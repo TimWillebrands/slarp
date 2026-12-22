@@ -1,0 +1,132 @@
+; The standard library on the allocator of ownership.slarp: freed blocks are
+; poisoned and never reused, so leaks, double frees and reads of freed memory
+; show up in the output. That is why this includes core.slarp, not std.slarp.
+(include "core.slarp")
+
+(def heap (static Byte 4096000)) ; 1000 blocks of 4096, byte 0 is 1 while in use
+(def allocs 0)
+(def live 0)
+
+(sig alloc (Fn [Int] (Ptr Byte)))
+(defn alloc [size]
+  (let [block (Pointer.add heap (* allocs 4096))]
+    (do (when (or (> size 4000) (>= allocs 1000)) (print "TEST HEAP FULL\n"))
+        (set! allocs (+ allocs 1))
+        (set! live (+ live 1))
+        (Pointer.set! block 0 (Int.to-byte 1))
+        (Pointer.add block 16))))
+
+(sig dealloc (Fn [(Ptr Byte)] Unit))
+(defn dealloc [p]
+  (let [i 0]
+    (do (when (/= (Pointer.get p -16) (Int.to-byte 1)) (print "BAD FREE\n"))
+        (Pointer.set! p -16 (Int.to-byte 0))
+        (set! live (- live 1))
+        (while (< i 4000) (do (Pointer.set! p i (Int.to-byte 119)) (set! i (+ i 1)))))))
+
+; Print a result, and how many allocations are still live when they should not be.
+(sig report (Fn [(Ptr Byte) Int] Unit))
+(defn report [name n]
+  (do (print name) (print " ") (print-int n)
+      (when (/= live 0) (do (print " LIVE ") (print-int live)))
+      (print "\n")))
+
+(sig flag (Fn [Bool] Int))
+(defn flag [b] (if b 1 0))
+
+(sig ints (Fn [] Int))
+(defn ints []
+  (+ (* 10000 (Int.min 3 -4))
+     (+ (* 100 (Int.max 3 -4)) (+ (Int.abs -5) (Int.abs 5)))))
+
+; What a C int looks like in an Int: only the low 32 bits count.
+(sig c-ints (Fn [] Int))
+(defn c-ints []
+  (+ (+ (flag (= (Int.from-c-int 4294967295) -1))
+        (* 10 (flag (= (Int.from-c-int (+ (* 7 4294967296) 4294967295)) -1))))
+     (+ (+ (* 100 (flag (= (Int.from-c-int 2147483647) 2147483647)))
+           (* 1000 (flag (= (Int.from-c-int 2147483648) -2147483648))))
+        (+ (* 10000 (flag (= (Int.from-c-int (- 5 (* 3 4294967296))) 5)))
+           (* 100000 (flag (= (Int.from-c-int -1) -1)))))))
+
+(sig bytes (Fn [] Int))
+(defn bytes []
+  (+ (+ (flag (Byte.is-digit \0)) (* 10 (flag (Byte.is-digit \9))))
+     (+ (+ (* 100 (flag (Byte.is-digit \a))) (* 1000 (flag (Byte.is-space \tab))))
+        (* 10000 (flag (Byte.is-space \x))))))
+
+(sig strings (Fn [] Int))
+(defn strings []
+  (let [a (String.from-cstr "slarp")
+        b (String.append-cstr (String.from-cstr "sl") "arp")
+        c (String.append (String.append (String.from-cstr "") &a) &b)
+        empty (String.from-cstr "")]
+    (do (String.print &c) (print "\n")
+        (+ (+ (flag (String.= &a &b)) (* 10 (flag (String.= &a &c))))
+           (+ (* 100 (flag (String.= &empty &(the (Array Byte) []))))
+              (* 1000 (Array.length &c)))))))
+
+; Text, to a number, and back to text.
+(sig round-trip (Fn [(Ptr Byte)] Unit))
+(defn round-trip [text]
+  (do (print text) (print " -> ")
+      (match (String.to-int &(String.from-cstr text))
+        (MaybeInt.Just n) (String.print &(Int.to-string n))
+        (MaybeInt.Nothing) (print "Nothing"))
+      (print "\n")))
+
+(sig numbers (Fn [] Unit))
+(defn numbers []
+  (do (round-trip "42")
+      (round-trip "-7")
+      (round-trip "0")
+      (round-trip "-0")
+      (round-trip "007")
+      (round-trip "999999999999999999")
+      (round-trip "-999999999999999999")
+      (round-trip "1000000000000000000")
+      (round-trip "")
+      (round-trip "-")
+      (round-trip "+5")
+      (round-trip "12x")
+      (round-trip " 1")
+      (print-int (- -922337203685477580 8)) (print "\n")
+      (print-int (- (* -922337203685477580 10) 8)) (print "\n")
+      (print-int (+ (* 922337203685477580 10) 7)) (print "\n")
+      (String.print &(Int.to-string (- (* -922337203685477580 10) 8))) (print "\n")))
+
+(sig length-of (Fn [MaybeString] Int))
+(defn length-of [m]
+  (match m
+    (MaybeString.Just s) (Array.length &s)
+    (MaybeString.Nothing) -1))
+
+(sig files (Fn [] Int))
+(defn files []
+  (let [text (String.from-cstr "written\nand read\n")
+        ok (write-file "build/std-test.txt" &text)]
+    (+ (+ (flag ok)
+          (* 10 (flag (match (read-file "build/std-test.txt")
+                        (MaybeString.Just s) (String.= &s &text)
+                        (MaybeString.Nothing) false))))
+       (+ (* 100 (flag (write-file "build/no-such-directory/x" &text)))
+          (+ (* 1000 (length-of (read-file "build/std-test.txt")))
+             (* 100000 (length-of (read-file "build/no-such-file"))))))))
+
+(sig main (Fn [] Int))
+(defn main []
+  (do
+    (println "println")
+    (report "ints" (ints))
+    (report "c-ints" (c-ints))
+    (report "open" (Int.from-c-int (c-open "build/no-such-file" 0)))
+    (report "bytes" (bytes))
+    (report "strings" (strings))
+    (numbers)
+    (report "numbers" 0)
+    (report "files" (files))
+    (assert (> allocs 10) "nothing was allocated")
+    (eprint "eprint\n")
+    (assert (/= live 0) "a failed assert panics") ; so this is how the test ends
+    (println "not reached")
+    0))

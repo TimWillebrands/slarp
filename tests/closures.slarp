@@ -1,0 +1,296 @@
+; Closures and function values, and who frees what they capture. The allocator
+; is the poisoning one from ownership.slarp: leaks, double frees and reads of
+; freed memory all show up in the output.
+(register write (Fn [Int (Ptr Byte) Int] Int))
+(register labs (Fn [Int] Int)) ; a C function is a function value too
+
+(def heap (static Byte 4096000)) ; 1000 blocks of 4096, byte 0 is 1 while in use
+(def allocs 0)
+(def live 0)
+
+(sig alloc (Fn [Int] (Ptr Byte)))
+(defn alloc [size]
+  (let [block (Pointer.add heap (* allocs 4096))]
+    (do (when (or (> size 4000) (>= allocs 1000)) (print "TEST HEAP FULL\n"))
+        (set! allocs (+ allocs 1))
+        (set! live (+ live 1))
+        (Pointer.set! block 0 (Int.to-byte 1))
+        (Pointer.add block 16))))
+
+(sig dealloc (Fn [(Ptr Byte)] Unit))
+(defn dealloc [p]
+  (let [i 0]
+    (do (when (/= (Pointer.get p -16) (Int.to-byte 1)) (print "BAD FREE\n"))
+        (Pointer.set! p -16 (Int.to-byte 0))
+        (set! live (- live 1))
+        (while (< i 4000) (do (Pointer.set! p i (Int.to-byte 119)) (set! i (+ i 1)))))))
+
+(sig print (Fn [(Ptr Byte)] Unit))
+(defn print [s]
+  (let [n 0]
+    (do (while (/= (Pointer.get s n) (Int.to-byte 0)) (set! n (+ n 1)))
+        (write 1 s n))))
+
+(def digit (static Byte 1))
+(sig print-int (Fn [Int] Unit))
+(defn print-int [n]
+  (cond (< n 0) (do (print "-") (print-int (- 0 n)))
+        (< n 10) (do (Pointer.set! digit 0 (Int.to-byte (+ n 48))) (write 1 digit 1) ())
+        (do (print-int (/ n 10)) (print-int (mod n 10)))))
+
+; Print a result, and how many allocations are still live when they should not be.
+(sig report (Fn [(Ptr Byte) Int] Unit))
+(defn report [name n]
+  (do (print name) (print " ") (print-int n)
+      (when (/= live 0) (do (print " LIVE ") (print-int live)))
+      (print "\n")))
+
+(sig sum (Fn [(Ref (Array Int))] Int))
+(defn sum [xs]
+  (let [i 0 total 0]
+    (do (while (< i (Array.length xs))
+          (do (set! total (+ total @(Array.nth xs i))) (set! i (+ i 1))))
+        total)))
+
+(sig range (Fn [Int] (Array Int)))
+(defn range [n]
+  (let [xs (the (Array Int) []) i 0]
+    (do (while (< i n) (do (set! xs (Array.push-back xs i)) (set! i (+ i 1))))
+        xs)))
+
+(sig inc (Fn [Int] Int))
+(defn inc [x] (+ x 1))
+(sig double (Fn [Int] Int))
+(defn double [x] (* x 2))
+
+; A function value as parameter: borrowed by each call, dropped at the end.
+(sig twice (Fn [(Fn [Int] Int) Int] Int))
+(defn twice [f x] (f (f x)))
+
+(sig call-ref (Fn [(Ref (Fn [Int] Int)) Int] Int))
+(defn call-ref [f x] (f x))
+
+; No captures: no allocation.
+(sig plain (Fn [] Int))
+(defn plain []
+  (let [before allocs
+        f inc                                  ; a top-level function is a value
+        g (the (Fn [Int] Int) (fn [x] (* x x)))
+        h @&g]
+    (+ (+ (* 1000 (twice f 1)) (* 100 (twice (fn [x] (- x 1)) 9)))
+       (+ (+ (* 10 (g 3)) (h 2)) (+ (labs -5) (+ (twice labs -6) (- allocs before)))))))
+
+; The result owns a copy of n.
+(sig adder (Fn [Int] (Fn [Int] Int)))
+(defn adder [n] (the (Fn [Int] Int) (fn [x] (+ x n))))
+
+(sig adders (Fn [] Int))
+(defn adders []
+  (let [add5 (adder 5) add7 (adder 7)]
+    (+ (+ (* 10000 (add5 1)) (* 100 (add7 (add5 1))))
+       (+ (twice (adder 20) 1) ((adder 1) 1))))) ; the head makes the function
+
+; f and g are moved into the result.
+(sig compose (Fn [(Fn [Int] Int) (Fn [Int] Int)] (Fn [Int] Int)))
+(defn compose [f g] (the (Fn [Int] Int) (fn [x] (f (g x)))))
+
+(sig composed (Fn [] Int))
+(defn composed []
+  (let [f (compose (adder 3) double)
+        g (compose (compose inc @&f) (adder 100))]
+    (+ (* 1000 (f 5)) (g 1))))
+
+; The state of a counter is an array that the closure owns.
+(sig counter (Fn [Int] (Fn [] Int)))
+(defn counter [start]
+  (let [cell [start]]
+    (the (Fn [] Int)
+      (fn [] (do (Array.aset! &cell 0 (+ @(Array.nth &cell 0) 1))
+                 @(Array.nth &cell 0))))))
+
+(sig counters (Fn [] Int))
+(defn counters []
+  (let [a (counter 0) n (+ (a) (a))  ; 1 + 2
+        b @&a                        ; a deep copy counts on its own
+        m (+ (b) (+ (b) (a)))]       ; 3 + 4 + 3
+    (+ (* 100 n) (+ (* 10 m) (a))))) ; 4
+
+; A closure that is never called still frees what it took.
+(sig unused (Fn [] Int))
+(defn unused []
+  (let [xs (range 10) ys (range 20)
+        f (the (Fn [] Int) (fn [] (+ (sum &xs) (sum &ys))))
+        g @&f]
+    (do (the (Fn [Int] Int) (fn [x] (+ x (sum &(range 3))))) ; no captures, not kept
+        (adder 1)
+        live)))                      ; f and g: an environment, xs and ys each
+
+; A reference into the captures borrows from the closure.
+(sig first-of (Fn [(Array Int)] (Fn [] (Ref Int))))
+(defn first-of [xs] (the (Fn [] (Ref Int)) (fn [] (Array.nth &xs 0))))
+
+(sig pick (Fn [(Ref (Array Int)) Int] (Ref Int)))
+(defn pick [xs i] (Array.nth xs i))
+
+(sig references (Fn [] Int))
+(defn references []
+  (let [f (first-of [7 8 9])
+        r (f)
+        xs (range 5)
+        nth (the (Fn [(Ref (Array Int)) Int] (Ref Int)) (fn [a i] (Array.nth a i)))
+        p pick]
+    (+ (* 100 @r) (+ (* 10 @(nth &xs 4)) @(p &xs 3)))))
+
+(deftype Point [x Int y Int])
+(deftype Named [name (Array Byte) p Point])
+(deftype Handler [run (Fn [Int] Int) uses Int])
+(deftype Op Nop (Bin [(Fn [Int Int] Int) Int]) (Un [(Fn [Int] Int)]))
+
+; Plain structs are copied in, managed ones moved in, both stay usable inside.
+(sig structs (Fn [] Int))
+(defn structs []
+  (let [p (Point.init 3 4)
+        n (Named.init [\a \b] (Point.init 5 6))
+        f (the (Fn [Int] Int)
+            (fn [k] (+ (* k @(Point.x &p))
+                       (+ (Array.length (Named.name &n)) @(Point.y (Named.p &n))))))]
+    (do (Point.set-x! &p 100) ; the closure has its own p
+        (+ (* 1000 @(Point.x &p)) (f 10)))))
+
+(sig run (Fn [(Ref Handler) Int] Int))
+(defn run [h x]
+  (do (Handler.set-uses! h (+ @(Handler.uses h) 1))
+      ((Handler.run h) x)))
+
+(sig eval (Fn [(Ref Op) Int] Int))
+(defn eval [op x]
+  (match-ref op
+    (Op.Nop) x
+    (Op.Bin f y) (f x @y)
+    (Op.Un f) (f x)))
+
+(sig in-types (Fn [] Int))
+(defn in-types []
+  (let [base (range 4)
+        h (Handler.init (fn [x] (+ x (sum &base))) 0)
+        h2 (Handler.set-run @&h inc)   ; drops the copied closure
+        ops [(Op.Bin (fn [a b] (- a b)) 3) (Op.Un (adder 10)) (Op.Nop) (Op.Un double)]
+        i 0 total 0]
+    (do (set! total (+ (run &h 1) (+ (run &h 2) (run &h2 100))))
+        (while (< i (Array.length &ops))
+          (do (set! total (+ (* total 10) (eval (Array.nth &ops i) 5)))
+              (set! i (+ i 1))))
+        (+ total @(Handler.uses &h)))))
+
+; Taking a function out of a sum moves it.
+(sig unwrap (Fn [Op] (Fn [Int] Int)))
+(defn unwrap [op]
+  (match op
+    (Op.Un f) f
+    (Op.Bin f y) (the (Fn [Int] Int) (fn [x] (f x y)))
+    (Op.Nop) inc))
+
+(sig unwrapped (Fn [] Int))
+(defn unwrapped []
+  (let [xs (range 3)
+        f (unwrap (Op.Bin (fn [a b] (+ (* a b) (sum &xs))) 7))
+        g (unwrap (Op.Un (adder 1)))
+        h (unwrap (Op.Nop))]
+    (+ (* 10000 (f 3)) (+ (* 100 (g 1)) (h 1)))))
+
+; An array of closures, each with its own i and its own copy of xs.
+(sig table (Fn [Int] (Array (Fn [Int] Int))))
+(defn table [n]
+  (let [fs (the (Array (Fn [Int] Int)) []) i 0 xs (range 3)]
+    (do (while (< i n)
+          (let [mine @&xs]
+            (do (set! fs (Array.push-back fs (fn [x] (+ (* x i) (sum &mine)))))
+                (set! i (+ i 1)))))
+        fs)))
+
+(sig arrays (Fn [] Int))
+(defn arrays []
+  (let [fs (table 4)
+        gs @&fs
+        total (let [f (Array.nth &fs 3)] (f 100))] ; f : (Ref (Fn [Int] Int))
+    (do (set! fs (Array.aset fs 0 double)) ; drops the old element
+        (+ (+ (* 100 total) (* 10 ((Array.nth &fs 0) 4)))
+           (+ ((Array.nth &gs 0) 4) (call-ref (Array.nth &gs 2) 1))))))
+
+(sig choose (Fn [Bool Int] (Fn [Int] Int)))
+(defn choose [first n]
+  (let [xs (range n)]
+    (if first
+      (the (Fn [Int] Int) (fn [x] (+ x (sum &xs)))) ; xs is moved in on this side only
+      inc)))
+
+(sig branches (Fn [] Int))
+(defn branches []
+  (let [f (choose true 4) g (choose false 4) i 0]
+    (do (while (< i 3)
+          (do (set! f (if (= i 1) (adder (g i)) (compose f @&g))) ; the old f is dropped or moved
+              (set! i (+ i 1))))
+        (+ (* 100 (f 1)) (g 1)))))
+
+; Lambdas in lambdas: the outer one captures what the inner one needs.
+(sig curry (Fn [(Array Int)] (Fn [Int] (Fn [Int] Int))))
+(defn curry [xs]
+  (the (Fn [Int] (Fn [Int] Int))
+    (fn [a] (let [mine @&xs]
+              (the (Fn [Int] Int) (fn [b] (+ (* a b) (sum &mine))))))))
+
+(sig nested (Fn [] Int))
+(defn nested []
+  (let [c (curry (range 4))
+        f (c 2) g (c 3)
+        n 7
+        k (the (Fn [] (Fn [] (Fn [] Int))) (fn [] (fn [] (fn [] (+ n (sum &(range 5)))))))]
+    (+ (+ (* 1000 (f 10)) (* 10 (g 10))) (+ (((k))) ((if (> n 0) &f &g) 0)))))
+
+; Names: a local wins from a function, an inner binding from a capture.
+(sig scale (Fn [Int] Int))
+(defn scale [x] (* x 1000))
+
+(sig names (Fn [Op] Int))
+(defn names [op]
+  (let [scale (adder 1) x 5 y 6
+        f (the (Fn [Int] Int)
+            (fn [y] (let [x (+ y 1)]               ; neither x nor y is captured
+                      (match-ref &op
+                        (Op.Bin scale x) (scale @x y) ; nor these
+                        _ x))))]
+    (+ (* 100 (f 3)) (+ (scale x) y))))
+
+; Arguments of every kind, a Unit result, and a parameter that is moved on.
+(sig effects (Fn [] Int))
+(defn effects []
+  (let [log (range 0)
+        show (the (Fn [(Ptr Byte) Bool Byte] Unit)
+               (fn [s yes c] (when yes (do (print s) (write 1 (Array.unsafe-raw &[c]) 1) ()))))
+        keep (the (Fn [(Array Int) (Ref (Array Int))] (Array Int))
+               (fn [xs ys] (Array.push-back xs (sum ys))))]
+    (do (show "effects" true \space)
+        (show "nothing" false \!)
+        (set! log (keep (range 4) &log))
+        (set! log (keep log &(range 5)))
+        (sum &log))))
+
+(sig main (Fn [] Int))
+(defn main []
+  (do
+    (report "plain" (plain))
+    (report "adders" (adders))
+    (report "composed" (composed))
+    (report "counters" (counters))
+    (report "unused" (unused))
+    (report "references" (references))
+    (report "structs" (structs))
+    (report "in-types" (in-types))
+    (report "unwrapped" (unwrapped))
+    (report "arrays" (arrays))
+    (report "branches" (branches))
+    (report "nested" (nested))
+    (report "names" (names (Op.Bin (fn [a b] (* a b)) 2)))
+    (report "effects" (effects))
+    (when (> allocs 60) (print "allocated\n"))
+    0))

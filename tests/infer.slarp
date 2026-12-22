@@ -1,0 +1,171 @@
+; Inferred and generic functions. Nothing here has a sig unless it says why. The
+; allocator is the poisoning one of ownership.slarp, so a generic function that
+; leaks, frees twice or reads freed memory shows up in the output.
+(register write (Fn [Int (Ptr Byte) Int] Int))
+
+(def heap (static Byte 4096000)) ; 1000 blocks of 4096, byte 0 is 1 while in use
+(def allocs 0)
+(def live 0)
+
+; The hooks of generated code are inferred too.
+(defn alloc [size]
+  (let [block (Pointer.add heap (* allocs 4096))]
+    (do (when (or (> size 4000) (>= allocs 1000)) (print "TEST HEAP FULL\n"))
+        (set! allocs (+ allocs 1))
+        (set! live (+ live 1))
+        (Pointer.set! block 0 (Int.to-byte 1))
+        (Pointer.add block 16))))
+
+(defn dealloc [p]
+  (let [i 0]
+    (do (when (/= (Pointer.get p -16) (Int.to-byte 1)) (print "BAD FREE\n"))
+        (Pointer.set! p -16 (Int.to-byte 0))
+        (set! live (- live 1))
+        (while (< i 4000) (do (Pointer.set! p i (Int.to-byte 119)) (set! i (+ i 1)))))))
+
+(defn print [s]
+  (let [n 0]
+    (do (while (/= (Pointer.get s n) (Int.to-byte 0)) (set! n (+ n 1)))
+        (write 1 s n)
+        ())))
+
+(def digit (static Byte 1))
+(defn print-int [n]
+  (cond (< n 0) (do (print "-") (print-int (- 0 n)))
+        (< n 10) (do (Pointer.set! digit 0 (Int.to-byte (+ n 48))) (write 1 digit 1) ())
+        (do (print-int (/ n 10)) (print-int (mod n 10)))))
+
+; Print a result, and how many allocations are still live when they should not be.
+(defn report [name n]
+  (do (print name) (print " ") (print-int n)
+      (when (/= live 0) (do (print " LIVE ") (print-int live)))
+      (print "\n")))
+
+(deftype Point [x Int y Int])
+(deftype Named [name (Array Byte) at Point])
+(deftype Shape Dot (Circle [Int]) (Poly [(Array Point)]))
+
+; Used before they are defined, and by each other.
+(defn collatz [n steps]
+  (cond (= n 1) steps
+        (is-even n) (collatz (/ n 2) (+ steps 1))
+        (collatz (+ (* 3 n) 1) (+ steps 1))))
+(defn is-even [n] (if (= n 0) true (is-odd (- n 1))))
+(defn is-odd [n] (if (= n 0) false (is-even (- n 1))))
+
+(defn id [x] x)
+(defn len [xs] (Array.length xs))
+(defn last [xs] (Array.nth xs (- (len xs) 1))) ; a reference into its argument
+(defn discard [x] ())                          ; owns x, so drops it
+(defn pick [c a b] (if c a b))                 ; and here the one not picked
+
+; `=` on a type that is still open: checked for every instance.
+(defn count [xs x]
+  (let [i 0 n 0]
+    (do (while (< i (len xs))
+          (do (when (= @(Array.nth xs i) x) (set! n (+ n 1))) (set! i (+ i 1))))
+        n)))
+
+; [] gets its type from what is pushed.
+(defn repeat [x n]
+  (let [xs [] i 0]
+    (do (while (< i n) (do (set! xs (Array.push-back xs @&x)) (set! i (+ i 1))))
+        xs)))
+
+(defn reversed [xs]
+  (let [ys [] i (len xs)]
+    (do (while (> i 0)
+          (do (set! i (- i 1)) (set! ys (Array.push-back ys @(Array.nth xs i)))))
+        ys)))
+
+; Takes both arrays, gives one back, frees the other.
+(defn append [xs ys]
+  (let [out xs i 0]
+    (do (while (< i (len &ys))
+          (do (set! out (Array.push-back out @(Array.nth &ys i))) (set! i (+ i 1))))
+        out)))
+
+(defn swap [xs i j]
+  (let [x @(Array.nth &xs i) y @(Array.nth &xs j)]
+    (Array.aset (Array.aset xs i y) j x)))
+
+; Generic functions that call each other.
+(defn zig [xs n]
+  (if (= n 0) xs (let [x @(last &xs)] (zag (Array.push-back xs x) (- n 1)))))
+(defn zag [xs n]
+  (if (= n 0) xs (let [j (- (len &xs) 1)] (zig (swap xs 0 j) (- n 1)))))
+
+; A sig with type variables. In the body `the` can use them.
+(sig singleton (Fn [(Ref a)] (Array a)))
+(defn singleton [x] (Array.push-back (the (Array a) []) @x))
+
+(defn flatten [xss]
+  (let [out [] i 0]
+    (do (while (< i (len xss))
+          (do (set! out (append out @(Array.nth xss i))) (set! i (+ i 1))))
+        out)))
+
+(defn sum [xs]
+  (let [i 0 total 0]
+    (do (while (< i (len xs))
+          (do (set! total (+ total @(Array.nth xs i))) (set! i (+ i 1))))
+        total)))
+
+(defn area [s extra]
+  (match-ref s
+    (Shape.Circle r) (* 3 (* @r @r))
+    (Shape.Poly ps) (len ps)
+    _ (len extra)))
+
+(defn points [s other]
+  (match s
+    (Shape.Poly ps) (len &ps)
+    _ (len other)))
+
+(defn name-length [n] (len (Named.name n)))
+(defn moved [p dx] (Point.set-x p (+ @(Point.x &p) dx)))
+
+; Raw memory of any element type.
+(defn head [xs] (Pointer.get (Array.unsafe-raw xs) 0))
+
+(defn scalars []
+  (+ (+ (+ (id 40) (Byte.to-int (id \space)))
+        (+ (count &[1 2 1 1] 1) (* 10 (count &[\a \b \b] \b))))
+     (+ (head &[5 6]) (Byte.to-int (head &[\a])))))
+
+(defn arrays []
+  (let [xs (reversed &[1 2 3])
+        bs (reversed &[\a \b])
+        xss (repeat (repeat 7 2) 3)
+        all (flatten &xss)]
+    (+ (+ (* 1000 @(last &xs)) (* 100 (Byte.to-int @(last &bs))))
+       (+ (+ (sum &all) (len &(singleton &all)))
+          (len &(append (id xs) (singleton &9)))))))
+
+(defn structs []
+  (let [ps (repeat (Point.init 1 2) 3)
+        ns (repeat (Named.init [\a \b] (Point.init 3 4)) 2)
+        n (pick false (Named.init [\x] (Point.init 0 0)) @(last &ns))
+        shapes [(Shape.Dot) (Shape.Circle 2) (Shape.Poly (reversed &ps))]]
+    (do (discard ns)
+        (discard @&shapes)
+        (+ (+ (+ (* 100 (name-length &n)) @(Point.y (last &ps)))
+              (+ (points (Shape.Poly (repeat (Point.init 0 0) 4)) &[\a])
+                 @(Point.x &(moved (Point.init 1 2) 10))))
+           (+ (area (Array.nth &shapes 0) &[\a \b \c \d \e])
+              (+ (area (Array.nth &shapes 1) &[1]) (area (last &shapes) &ps)))))))
+
+(defn mutual []
+  (let [xs (zig [1 2 3] 5) names (zag [[\a] [\b \c]] 4)]
+    (+ (+ (* 100 (len &xs)) (sum &xs)) (+ (* 10 (len &names)) (len (last &names))))))
+
+(defn main []
+  (do
+    (report "collatz" (collatz 27 0))
+    (report "scalars" (scalars))
+    (report "arrays" (arrays))
+    (report "structs" (structs))
+    (report "mutual" (mutual))
+    (report "empty" (let [n (len &(append [] (repeat [1] 0)))] n))
+    (when (> allocs 30) (print "allocated\n"))
+    0))

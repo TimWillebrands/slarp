@@ -1,0 +1,247 @@
+; The standard library, apart from the allocator: thin functions over libc.
+; A C string is a (Ptr Byte) that ends in a 0 byte, as a literal is. A String is
+; an (Array Byte) of exactly its characters; it needs alloc and dealloc.
+
+(register c-read (Fn [Int (Ptr Byte) Int] Int) "read")
+(register c-write (Fn [Int (Ptr Byte) Int] Int) "write")
+(register c-open (Fn [(Ptr Byte) Int] Int) "open")
+(register c-creat (Fn [(Ptr Byte) Int] Int) "creat")
+(register c-close (Fn [Int] Int) "close")
+(register exit (Fn [Int] Unit))
+
+; ------------------------------------------------------------ Int & Byte
+
+(sig Int.min (Fn [Int Int] Int))
+(defn Int.min [a b] (if (< a b) a b))
+
+(sig Int.max (Fn [Int Int] Int))
+(defn Int.max [a b] (if (> a b) a b))
+
+(sig Int.abs (Fn [Int] Int))
+(defn Int.abs [n] (if (< n 0) (- 0 n) n))
+
+; A C function that returns `int` only defines the low half of an Int: register
+; it as returning Int and pass the result through this. The same goes for the
+; argc of main. An Int given to C as an `int` needs nothing.
+(sig Int.from-c-int (Fn [Int] Int))
+(defn Int.from-c-int [n]
+  (let [low (mod (+ (mod n 4294967296) 4294967296) 4294967296)]
+    (if (< low 2147483648) low (- low 4294967296))))
+
+(sig Byte.is-digit (Fn [Byte] Bool))
+(defn Byte.is-digit [c] (and (>= c \0) (<= c \9)))
+
+(sig Byte.is-space (Fn [Byte] Bool))
+(defn Byte.is-space [c]
+  (or (or (= c \space) (= c \newline)) (or (= c \tab) (= c \return))))
+
+(def Int.buffer (static Byte 20)) ; the longest Int has a sign and 19 digits
+
+; Write n in decimal at the end of Int.buffer. Returns where it starts.
+(sig Int.format (Fn [Int] Int))
+(defn Int.format [n]
+  (let [i 20 m (if (< n 0) n (- 0 n))] ; negative: that has room for every Int
+    (do (while (or (= i 20) (/= m 0))
+          (do (set! i (- i 1))
+              (Pointer.set! Int.buffer i (Int.to-byte (- 48 (mod m 10))))
+              (set! m (/ m 10))))
+        (when (< n 0)
+          (do (set! i (- i 1)) (Pointer.set! Int.buffer i \-)))
+        i)))
+
+; ------------------------------------------------------------ output
+
+; Write len bytes, in as many calls as it takes. False when the OS refuses.
+(sig write-bytes (Fn [Int (Ptr Byte) Int] Bool))
+(defn write-bytes [fd p len]
+  (let [done 0 ok true]
+    (do (while (and ok (< done len))
+          (let [n (c-write fd (Pointer.add p done) (- len done))]
+            (if (> n 0) (set! done (+ done n)) (set! ok false))))
+        ok)))
+
+(sig cstr-length (Fn [(Ptr Byte)] Int))
+(defn cstr-length [s]
+  (let [n 0]
+    (do (while (/= (Pointer.get s n) (Int.to-byte 0)) (set! n (+ n 1)))
+        n)))
+
+(sig print (Fn [(Ptr Byte)] Unit))
+(defn print [s] (do (write-bytes 1 s (cstr-length s)) ()))
+
+(sig println (Fn [(Ptr Byte)] Unit))
+(defn println [s] (do (print s) (print "\n")))
+
+(sig eprint (Fn [(Ptr Byte)] Unit))
+(defn eprint [s] (do (write-bytes 2 s (cstr-length s)) ()))
+
+(sig print-int (Fn [Int] Unit))
+(defn print-int [n]
+  (let [i (Int.format n)]
+    (do (write-bytes 1 (Pointer.add Int.buffer i) (- 20 i)) ())))
+
+; Say why on stderr and stop the program with exit code 1.
+(sig panic (Fn [(Ptr Byte)] Unit))
+(defn panic [msg]
+  (do (eprint "panic: ") (eprint msg) (eprint "\n") (exit 1)))
+
+(sig assert (Fn [Bool (Ptr Byte)] Unit))
+(defn assert [ok msg] (when (not ok) (panic msg)))
+
+; ------------------------------------------------------------ Array
+; The functions passed in get references to the elements. A closure is used up by
+; the call; pass @&f to keep f.
+
+; The Ints from low up to, but not including, high.
+(sig Array.range (Fn [Int Int] (Array Int)))
+(defn Array.range [low high]
+  (let [xs [] i low]
+    (do (while (< i high) (do (set! xs (Array.push-back xs i)) (set! i (+ i 1))))
+        xs)))
+
+(sig Array.each (Fn [(Ref (Array a)) (Fn [(Ref a)] Unit)] Unit))
+(defn Array.each [xs f]
+  (let [i 0]
+    (while (< i (Array.length xs)) (do (f (Array.nth xs i)) (set! i (+ i 1))))))
+
+(sig Array.map (Fn [(Ref (Array a)) (Fn [(Ref a)] b)] (Array b)))
+(defn Array.map [xs f]
+  (let [ys [] i 0]
+    (do (while (< i (Array.length xs))
+          (do (set! ys (Array.push-back ys (f (Array.nth xs i)))) (set! i (+ i 1))))
+        ys)))
+
+; Copies of the elements that keep says true to.
+(sig Array.filter (Fn [(Ref (Array a)) (Fn [(Ref a)] Bool)] (Array a)))
+(defn Array.filter [xs keep]
+  (let [ys [] i 0]
+    (do (while (< i (Array.length xs))
+          (do (when (keep (Array.nth xs i)) (set! ys (Array.push-back ys @(Array.nth xs i))))
+              (set! i (+ i 1))))
+        ys)))
+
+; (f (f (f start x0) x1) x2)
+(sig Array.reduce (Fn [(Ref (Array a)) b (Fn [b (Ref a)] b)] b))
+(defn Array.reduce [xs start f]
+  (let [total start i 0]
+    (do (while (< i (Array.length xs))
+          (do (set! total (f total (Array.nth xs i))) (set! i (+ i 1))))
+        total)))
+
+; Copies of the elements in order, by merging sorted halves. Equal ones keep
+; their order. less tells whether its first argument comes before its second.
+(sig Array.sort (Fn [(Ref (Array a)) (Fn [(Ref a) (Ref a)] Bool)] (Array a)))
+(defn Array.sort [xs less] (Array.sort-part xs &less 0 (Array.length xs)))
+
+(sig Array.sort-part (Fn [(Ref (Array a)) (Ref (Fn [(Ref a) (Ref a)] Bool)) Int Int] (Array a)))
+(defn Array.sort-part [xs less low high]
+  (cond (= low high) []
+        (= (+ low 1) high) [@(Array.nth xs low)]
+        (let [middle (/ (+ low high) 2)
+              a (Array.sort-part xs less low middle)
+              b (Array.sort-part xs less middle high)
+              ys [] i 0 j 0]
+          (do (while (or (< i (Array.length &a)) (< j (Array.length &b)))
+                (if (or (= j (Array.length &b))
+                        (and (< i (Array.length &a))
+                             (not (less (Array.nth &b j) (Array.nth &a i)))))
+                  (do (set! ys (Array.push-back ys @(Array.nth &a i))) (set! i (+ i 1)))
+                  (do (set! ys (Array.push-back ys @(Array.nth &b j))) (set! j (+ j 1)))))
+              ys))))
+
+; ------------------------------------------------------------ String
+
+(deftype MaybeInt Nothing (Just [Int]))
+(deftype MaybeString Nothing (Just [(Array Byte)]))
+
+(sig String.append-cstr (Fn [(Array Byte) (Ptr Byte)] (Array Byte)))
+(defn String.append-cstr [s c]
+  (let [r s i 0]
+    (do (while (/= (Pointer.get c i) (Int.to-byte 0))
+          (do (set! r (Array.push-back r (Pointer.get c i))) (set! i (+ i 1))))
+        r)))
+
+(sig String.from-cstr (Fn [(Ptr Byte)] (Array Byte)))
+(defn String.from-cstr [c] (String.append-cstr (the (Array Byte) []) c))
+
+(sig String.append (Fn [(Array Byte) (Ref (Array Byte))] (Array Byte)))
+(defn String.append [s t]
+  (let [r s i 0]
+    (do (while (< i (Array.length t))
+          (do (set! r (Array.push-back r @(Array.nth t i))) (set! i (+ i 1))))
+        r)))
+
+(sig String.= (Fn [(Ref (Array Byte)) (Ref (Array Byte))] Bool))
+(defn String.= [a b]
+  (let [i 0 len (Array.length a)]
+    (if (/= len (Array.length b))
+      false
+      (do (while (and (< i len) (= @(Array.nth a i) @(Array.nth b i)))
+            (set! i (+ i 1)))
+          (= i len)))))
+
+(sig String.print (Fn [(Ref (Array Byte))] Unit))
+(defn String.print [s]
+  (do (write-bytes 1 (Array.unsafe-raw s) (Array.length s)) ()))
+
+(sig Int.to-string (Fn [Int] (Array Byte)))
+(defn Int.to-string [n]
+  ; Not by Int.format: alloc runs in between, and may print a number itself.
+  (let [s (if (< n 0) [\-] []) m (if (< n 0) n (- 0 n)) unit 1]
+    (do (while (<= (/ m unit) -10) (set! unit (* unit 10)))
+        (while (> unit 0)
+          (do (set! s (Array.push-back s (Int.to-byte (- 48 (mod (/ m unit) 10)))))
+              (set! unit (/ unit 10))))
+        s)))
+
+; An optional minus and 1 to 18 digits, nothing else.
+(sig String.to-int (Fn [(Ref (Array Byte))] MaybeInt))
+(defn String.to-int [s]
+  (let [len (Array.length s)
+        negative (and (> len 0) (= @(Array.nth s 0) \-))
+        i (if negative 1 0)
+        digits (- len i)
+        n 0]
+    (do (while (and (< i len) (Byte.is-digit @(Array.nth s i)))
+          (do (set! n (+ (* n 10) (- (Byte.to-int @(Array.nth s i)) 48)))
+              (set! i (+ i 1))))
+        (if (or (< i len) (or (< digits 1) (> digits 18)))
+          (MaybeInt.Nothing)
+          (MaybeInt.Just (if negative (- 0 n) n))))))
+
+; ------------------------------------------------------------ input & files
+
+(def IO.buffer (static Byte 65536))
+
+; Everything there is to read from a file descriptor. A read error ends it early.
+(sig read-fd (Fn [Int] (Array Byte)))
+(defn read-fd [fd]
+  (let [s (the (Array Byte) []) n 1]
+    (do (while (> n 0)
+          (let [i 0]
+            (do (set! n (c-read fd IO.buffer 65536))
+                (while (< i n)
+                  (do (set! s (Array.push-back s (Pointer.get IO.buffer i)))
+                      (set! i (+ i 1)))))))
+        s)))
+
+(sig read-stdin (Fn [] (Array Byte)))
+(defn read-stdin [] (read-fd 0))
+
+; Nothing when the file cannot be opened.
+(sig read-file (Fn [(Ptr Byte)] MaybeString))
+(defn read-file [path]
+  (let [fd (Int.from-c-int (c-open path 0))]
+    (if (< fd 0)
+      (MaybeString.Nothing)
+      (let [s (read-fd fd)]
+        (do (c-close fd) (MaybeString.Just s))))))
+
+; Create or replace a file. False when that fails.
+(sig write-file (Fn [(Ptr Byte) (Ref (Array Byte))] Bool))
+(defn write-file [path s]
+  (let [fd (Int.from-c-int (c-creat path 420))] ; rw-r--r--
+    (if (< fd 0)
+      false
+      (let [ok (write-bytes fd (Array.unsafe-raw s) (Array.length s))]
+        (do (c-close fd) ok)))))
