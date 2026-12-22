@@ -13,6 +13,7 @@ Clojure and thinks like Carp, but it is neither: habits from both will mislead y
 
 (deftype Point [x Int y Int])              ; struct
 (deftype Shape Dot (Circle [Point Int]))   ; sum type
+(deftype (Pair a b) [first a second b])    ; generic, as (Pair Int Bool)
 
 (sig area (Fn [(Ref Shape)] Int))          ; types are optional
 (defn area [s]
@@ -78,7 +79,10 @@ Use `(+ (cast Float64 n) 0.5)` to add half to an integer.
 | `(set! n (+ n 1))` in a `fn` | `Array.reduce`, or a loop | A closure has its own copy, and cannot change it |
 | `(Array.push-back xs 4)` | `(set! xs (Array.push-back xs 4))` | It takes the array and gives it back |
 | `(match &s ...)` | `(match-ref &s ...)` | `match` takes a value apart |
-| `(Maybe.Nothing)` | `(MaybeInt.Nothing)` | Types cannot be generic, functions can |
+| `Maybe.Nothing` | `(Maybe.Nothing)` | A variant without fields is still made by a call |
+| `(let [m (Maybe.Nothing)] ...)` | `(the (Maybe Int) (Maybe.Nothing))` | Only if nothing else says what could be in it, as for `[]` |
+| `(deftype Node [next (Maybe Node)])` | `(deftype Node [next (Array Node)])` | A `Maybe` holds its value directly, so `Node` would be infinitely large |
+| `(sig f (Fn [Maybe] Int))` | `(sig f (Fn [(Maybe a)] Int))` | A generic type needs its arguments |
 | `(println s)` with a `String` | `(String.print &s)` | A literal is a C string, a `String` is an `(Array Byte)` |
 | `(set! a 1)` with `a` a parameter | `(let [b a] ...)`, then `set!` `b` | Parameters do not change |
 | `"%d"` or `(str n)` | `print-int`, `Int.to-string` | There is no formatting |
@@ -88,7 +92,6 @@ Use `(+ (cast Float64 n) 0.5)` to add half to an integer.
 
 ## Not there yet
 
-- Generic data types, so no `(Maybe a)`
 - Macros, modules, namespaces
 - Structs with references in them, closures that capture references
 - 32-bit targets. It is tested on arm64 macOS and arm64 Linux
@@ -97,12 +100,11 @@ Use `(+ (cast Float64 n) 0.5)` to add half to an integer.
 
 ## For agents
 
-- Compile early: `./slarp x.slarp -o build/x && build/x; echo $?`. Keep the `&&`, or a
-  failed compile runs the previous executable.
+- Run early: `./slarp x.slarp; echo $?`. If you make an executable, keep the `&&` in
+  `./slarp com x.slarp -o build/x && build/x`, or a failed compile runs the previous one.
 - The compiler stops at the first error. Its line is that of the enclosing form, so
   look inside that form.
 - Do not guess a library function. [Library](library.md) lists all of them.
 - Do not work around an ownership error with `@&` before you read
   [what it means](ownership.md#when-the-compiler-says-no). A copy is right only if you need two values.
-- `build/slarpc < x.slarp > /dev/null` only checks a file. Run it from the directory of
-  the file, and set `SLARP_STD` to `std/` if it includes the library.
+- `./slarp mlir x.slarp > /dev/null` only checks a file.

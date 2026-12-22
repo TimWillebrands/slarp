@@ -1,0 +1,149 @@
+; Usage: docs, from the root of the repository.
+; The documentation: the examples in README.md and docs/ work, compiler messages
+; and library functions are explained, pages are listed and links go somewhere.
+(include "lib.slarp")
+
+(def failures 0)
+
+; Report a page that lacks something, unless it is fine.
+(defn need [ok page problem what]
+  (when (not ok)
+    (do (say (join &[(str "FAIL ") @page (str problem) @what]))
+        (set! failures (+ failures 1)))))
+
+(defn pages []
+  (Array.reduce &(String.split &(output-of "ls docs") \newline) [(str "README.md")]
+    (fn [all name]
+      (if (String.at name (- (Array.length name) 3) &(str ".md"))
+        (Array.push-back all (String.append (str "docs/") name))
+        all))))
+
+(defn quoted [name] (join &[(str "`") @name (str "`")]))
+
+; ------------------------------------------------------------ messages
+
+(defn is-name-byte [c]
+  (or (or (= c \-) (= c \_)) (or (Byte.is-digit c)
+      (or (and (>= c \a) (<= c \z)) (and (>= c \A) (<= c \Z))))))
+
+; Index of the string that a call to a function like die at i begins with, on
+; the same line or the next. -1 if it has none.
+(defn message-at [source i]
+  (let [at i len (Array.length source)]
+    (do (while (and (< at len) (and (/= @(Array.nth source at) \") (/= @(Array.nth source at) \newline)))
+          (set! at (+ at 1)))
+        (when (and (< at len) (= @(Array.nth source at) \newline))
+          (while (and (< at len) (Byte.is-space @(Array.nth source at))) (set! at (+ at 1))))
+        (if (and (< at len) (= @(Array.nth source at) \")) (+ at 1) -1))))
+
+; Without what varies: "slarp: " before it, a newline or colon after it.
+(defn trimmed [message]
+  (let [low (if (starts message "slarp: ") 7 0) high (Array.length message)]
+    (do (when (String.at message (- high 2) &(str "\\n")) (set! high (- high 2)))
+        (when (and (> high low) (= @(Array.nth message (- high 1)) \space)) (set! high (- high 1)))
+        (when (and (> high low) (= @(Array.nth message (- high 1)) \:)) (set! high (- high 1)))
+        (String.slice message low high))))
+
+; Every message that the source gives to a function whose name starts like this.
+(defn check-messages [source errors function]
+  (let [page (str "docs/errors.md") start (str function) i (String.find source &start 0)]
+    (while (>= i 0)
+      (let [at (message-at source i)]
+        (do (when (>= at 0)
+              (let [message (trimmed &(until source at "\""))]
+                (when (not (starts &message "usage: "))
+                  (need (>= (String.find errors &message 0) 0) &page " does not explain: " &message))))
+            (set! i (String.find source &start (+ i 1))))))))
+
+; ------------------------------------------------------------ library
+
+; Functions with a sig or register at the start of a line, unless their name
+; starts like this one: those are for the library itself.
+(defn check-library [path private]
+  (let [library (str "docs/library.md") page (read-text &library)
+        source (read-text &(str path)) hidden (str private)]
+    (Array.each &(String.split &source \newline)
+      (fn [line]
+        (let [name (until line (if (starts line "(sig ") 5 10) " ")]
+          (when (and (or (starts line "(sig ") (starts line "(register "))
+                     (not (String.at &name 0 &hidden)))
+            (need (>= (String.find &page &(quoted &name) 0) 0) &library " does not list: " &name)))))))
+
+; ------------------------------------------------------------ links
+
+; The text outside of code blocks.
+(defn prose [text]
+  (let [r (str "") in false lines (String.split text \newline) i 0]
+    (do (while (< i (Array.length &lines))
+          (let [line (Array.nth &lines i)]
+            (do (if (starts line "```")
+                  (set! in (not in))
+                  (when (not in) (set! r (Array.push-back (String.append r line) \newline))))
+                (set! i (+ i 1)))))
+        r)))
+
+; What docs/index.html, and GitHub, call the place of a heading.
+(defn anchor [heading]
+  (Array.reduce heading (str "")
+    (fn [all c]
+      (cond (and (>= @c \A) (<= @c \Z)) (Array.push-back all (Int.to-byte (+ (Byte.to-int @c) 32)))
+            (is-name-byte @c) (Array.push-back all @c)
+            (= @c \space) (Array.push-back all \-)
+            all))))
+
+(defn has-anchor [text wanted]
+  (let [mine @wanted]
+    (Array.reduce &(String.split text \newline) false
+      (fn [found line]
+        (or found
+            (and (starts line "##")
+                 (String.= &mine &(anchor &(String.slice line (+ 1 (String.find line &(str " ") 0))
+                                                         (Array.length line))))))))))
+
+(defn directory-of [path]
+  (let [i (Array.length path)]
+    (do (while (and (> i 0) (/= @(Array.nth path (- i 1)) \/)) (set! i (- i 1)))
+        (String.slice path 0 i))))
+
+(defn check-link [page link]
+  (let [hash (String.find link &(str "#") 0) len (Array.length link)
+        file (String.slice link 0 (if (< hash 0) len hash))
+        target (if (= (Array.length &file) 0) @page (join &[(directory-of page) @&file]))]
+    (cond (has link ":") () ; somewhere else
+          (not (exists &target)) (need false page " links to a missing file: " link)
+          (when (>= hash 0)
+            (need (has-anchor &(read-text &target) &(String.slice link (+ hash 1) len))
+                  page " links to a missing heading: " link)))))
+
+(defn check-links [page text]
+  (let [start (str "](") i (String.find text &start 0)]
+    (while (>= i 0)
+      (do (check-link page &(until text (+ i 2) ")"))
+          (set! i (String.find text &start (+ i 1)))))))
+
+; ------------------------------------------------------------
+
+(defn check-page [page listed]
+  (do (when (and (starts page "docs/") (not (is page "docs/README.md")))
+        (need (>= (String.find listed &(join &[(str "(") (String.slice page 5 (Array.length page)) (str ")")]) 0) 0)
+              &(str "docs/README.md") " does not list: " page))
+      (check-links page &(prose &(read-text page)))))
+
+(defn main []
+  (let [pages (pages)
+        checks (Array.reduce &pages [] (fn [all page] (markdown-checks all page)))]
+    (do (main-setup)
+        (Array.each &[(str "src/slarpc.slarp") (str "src/slarp.slarp")]
+          (fn [path]
+            (let [source (read-text path) errors (read-text &(str "docs/errors.md"))]
+              (do (check-messages &source &errors "(die")
+                  (check-messages &source &errors "(ifail")
+                  (check-messages &source &errors "(fatal")))))
+        (check-library "std/core.slarp" "c-")
+        (check-library "std/cmd.slarp" "os-")
+        (Array.each &pages (fn [page] (check-page page &(read-text &(str "docs/README.md")))))
+        (set! failures (+ failures (run-checks &checks &(str "build/run-docs"))))
+        (say (join &[(str (if (= failures 0) "ok: " "FAILED: ")) (Int.to-string (Array.length &checks))
+                     (str " programs in ") (Int.to-string (Array.length &pages)) (str " pages, ")
+                     (Int.to-string failures) (str " failed")]))
+        (if (= failures 0) 0 1))))

@@ -57,7 +57,7 @@ literal like `1` has a type of its own.
 ```
 
 ```text
-slarp: line 1: expected UInt16, got Int
+x.slarp:1: error: expected UInt16, got Int
 ```
 
 Write `(+ 2u16 1u16)` to keep the result in `UInt16`. To get a wider result,
@@ -96,7 +96,7 @@ The compiler checks integer literals when it reads them.
 ```
 
 ```text
-slarp: line 1: integer literal out of range for Byte
+x.slarp:1: error: integer literal out of range for Byte
 ```
 
 An expression can still overflow. Integer addition, subtraction and multiplication

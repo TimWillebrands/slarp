@@ -1,0 +1,115 @@
+#!./slarp
+; The build script, after nob.h: ./nob.slarp [COMMAND]. Run it from this directory.
+;
+; Slarp builds Slarp. README.md has the one command that makes ./slarp out of
+; bootstrap/slarp.mlir. That runs this script, which replaces it with a ./slarp
+; made from the source.
+;
+; As this has to work with the compiler in bootstrap/, it includes only
+; cmd.slarp and leaves everything clever to tests/.
+(include "cmd.slarp")
+
+(register chdir (Fn [(Ptr Byte)] Int))
+
+(sig print (Fn [(Ptr Byte)] Unit))
+(defn print [s] (do (os-write 1 s (cstr-len s)) ()))
+
+; Run the command, stop if it fails.
+(sig must-run (Fn [] Unit))
+(defn must-run [] (let [code (cmd-run)] (when (/= code 0) (os-exit code))))
+
+(sig run (Fn [(Ptr Byte)] Unit))
+(defn run [words] (do (cmd words) (must-run)))
+
+; As run, with stdout to a file.
+(sig run-to (Fn [(Ptr Byte) (Ptr Byte)] Unit))
+(defn run-to [path words]
+  (let [fd (file-create path)]
+    (do (cmd words)
+        (cmd-log)
+        (let [code (cmd-wait (cmd-start 0 fd 2))]
+          (do (os-close fd) (when (/= code 0) (os-exit code)))))))
+
+(sig same-files (Fn [(Ptr Byte) (Ptr Byte)] Bool))
+(defn same-files [a b]
+  (do (cmd "cmp -s") (cmd-arg a) (cmd-arg b) (= (cmd-wait (cmd-start 0 1 2)) 0)))
+
+; ------------------------------------------------------------ the compiler
+
+; bootstrap/slarp.mlir is an earlier version of the compiler. It builds stage1,
+; stage1 builds stage2, and stage2 must reproduce itself. Stage1 may differ from
+; stage2 when code generation has changed.
+;
+; What it was built from is kept, and compared by content: no timestamps.
+(sig build (Fn [] Unit))
+(defn build []
+  (do (run "mkdir -p build")
+      (run-to "build/inputs.new"
+              "cat bootstrap/slarp.mlir src/slarpc.slarp src/slarp.slarp std/cmd.slarp")
+      (when (not (and (same-files "build/inputs.new" "build/inputs")
+                      (same-files "build/stage2" "slarp")))
+        (do (run "./slarp com bootstrap/slarp.mlir -o build/stage0")
+            (run-to "build/stage1.mlir" "build/stage0 mlir src/slarp.slarp")
+            (run "build/stage0 com build/stage1.mlir -o build/stage1")
+            (run-to "build/stage2.mlir" "build/stage1 mlir src/slarp.slarp")
+            (run "build/stage1 com build/stage2.mlir -o build/stage2")
+            (run-to "build/stage3.mlir" "build/stage2 mlir src/slarp.slarp")
+            (run "cmp build/stage2.mlir build/stage3.mlir")
+            ; Not over the old one: that may be running.
+            (run "cp build/stage2 build/slarp.new")
+            (run "mv -f build/slarp.new slarp")
+            (run "mv build/inputs.new build/inputs")))))
+
+; ------------------------------------------------------------ commands
+
+(sig usage (Fn [] Unit))
+(defn usage []
+  (do (print "usage: ./nob.slarp [COMMAND]
+  build            build ./slarp and check that it reproduces itself (default)
+  test             run the tests
+  mutants [NAME]   check that the tests notice broken checker rules (1 min)
+  lean [SEED [N]]  check the proof, compare compiler and model (needs elan)
+  docs-test        check the examples in the documentation
+  bootstrap        make the current compiler, once it passes the tests, the new bootstrap
+  check-bootstrap  check that the committed bootstrap was not edited by hand
+  clean            delete build/, but not ./slarp
+")
+      (os-exit 1)))
+
+; Compile a program in tests/ to build/.
+(sig compile-test (Fn [(Ptr Byte)] Unit))
+(defn compile-test [name]
+  (do (cmd "./slarp com") (cmd-arg "tests/") (cmd-more name) (cmd-more ".slarp")
+      (cmd "-o") (cmd-arg "build/") (cmd-more name)
+      (must-run)))
+
+; Build the compiler and this test program, and run it with the arguments from
+; argv[2] on.
+(sig check (Fn [(Ptr Byte) Int (Ptr (Ptr Byte))] Unit))
+(defn check [name argc argv]
+  (let [i 2]
+    (do (build)
+        (compile-test name)
+        (cmd-arg "build/") (cmd-more name)
+        (while (< i argc) (do (cmd-arg (Pointer.get argv i)) (set! i (+ i 1))))
+        (must-run))))
+
+(sig main (Fn [Int (Ptr (Ptr Byte))] Int))
+(defn main [c-argc argv]
+  (let [argc (cmd-int c-argc)
+        command (if (> argc 1) (Pointer.get argv 1) "build")]
+    (do (cond (cstr= command "build") (build)
+              (cstr= command "test") (check "run" argc argv)
+              (cstr= command "mutants") (do (build) (compile-test "run") (check "mutants" argc argv))
+              (cstr= command "docs-test") (check "docs" argc argv)
+              (cstr= command "check-bootstrap") (check "bootstrap" argc argv)
+              (cstr= command "lean")
+              (do (chdir "formal") ; elan picks the version of Lean by directory
+                  (run "lake build")
+                  (chdir "..")
+                  (check "conformance" argc argv))
+              (cstr= command "bootstrap")
+              (do (check "run" 0 argv) (run "cp build/stage2.mlir bootstrap/slarp.mlir"))
+              (cstr= command "clean") (run "rm -rf build")
+              (usage))
+        0)))

@@ -18,7 +18,7 @@ it gives a better error. A `sig` is a promise: a body that does not keep it is r
 ```
 
 ```text
-slarp: line 2: expected Bool, got Int
+x.slarp:2: error: expected Bool, got Int
 ```
 
 Sometimes nothing decides a type, such as that of an empty array nobody uses. Then say it:
@@ -54,7 +54,8 @@ for any type.
 yo!7
 ```
 
-`last` came out as `(Fn [(Ref (Array a))] (Ref a))` without being told.
+`last` came out as `(Fn [(Ref (Array a))] (Ref a))` without being told. Data types can be
+[generic](data-types.md#generic-types) too. In a `sig` they get their arguments: `(Maybe a)`.
 
 Every type you use it with gets its own compiled copy, as in Rust or C++. There is no
 cost when it runs. It also means that some rules are only checked per copy: ownership, what
@@ -70,7 +71,7 @@ says which copy, and who asked for it.
 ```
 
 ```text
-slarp: line 3: cannot compare (Array Int), in same (Fn [(Array Int) (Array Int)] Bool) from line 5
+x.slarp:3: error: cannot compare (Array Int), in same (Fn [(Array Int) (Array Int)] Bool) from x.slarp:5
 ```
 
 Limits:

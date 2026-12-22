@@ -1,0 +1,204 @@
+; Run other programs, after nob.h. Collect the words of a command, then run it:
+;
+;   (cmd "clang -O2 -o") (cmd-arg out) (cmd-run)
+;
+; Not part of std.slarp, and on its own: it includes nothing and allocates
+; nothing. The compiler and nob.slarp use it, so it can only use what the
+; compiler in bootstrap/ knows.
+
+(register os-fork (Fn [] Int) "fork")
+(register os-execvp (Fn [(Ptr Byte) (Ptr (Ptr Byte))] Int) "execvp")
+(register os-waitpid (Fn [Int (Ptr Byte) Int] Int) "waitpid")
+(register os-alarm (Fn [Int] Int) "alarm")
+(register os-pipe (Fn [(Ptr Byte)] Int) "pipe")
+(register os-dup2 (Fn [Int Int] Int) "dup2")
+(register os-open (Fn [(Ptr Byte) Int] Int) "open")
+(register os-creat (Fn [(Ptr Byte) Int] Int) "creat")
+(register os-close (Fn [Int] Int) "close")
+(register os-write (Fn [Int (Ptr Byte) Int] Int) "write")
+(register os-setenv (Fn [(Ptr Byte) (Ptr Byte) Int] Int) "setenv")
+(register os-unsetenv (Fn [(Ptr Byte)] Int) "unsetenv")
+(register os-getenv (Fn [(Ptr Byte)] (Ptr Byte)) "getenv")
+(register os-exit (Fn [Int] Unit) "_exit")
+
+; A C int result only defines the low half of an Int.
+(sig cmd-int (Fn [Int] Int))
+(defn cmd-int [n]
+  (let [low (mod (+ (mod n 4294967296) 4294967296) 4294967296)]
+    (if (< low 2147483648) low (- low 4294967296))))
+
+; ------------------------------------------------------------ C strings
+
+(sig cstr= (Fn [(Ptr Byte) (Ptr Byte)] Bool))
+(defn cstr= [a b]
+  (let [i 0]
+    (do (while (and (= (Pointer.get a i) (Pointer.get b i)) (/= (Pointer.get a i) (Int.to-byte 0)))
+          (set! i (+ i 1)))
+        (= (Pointer.get a i) (Pointer.get b i)))))
+
+(sig cstr-len (Fn [(Ptr Byte)] Int))
+(defn cstr-len [s]
+  (let [n 0]
+    (do (while (/= (Pointer.get s n) (Int.to-byte 0)) (set! n (+ n 1)))
+        n)))
+
+; An environment variable, "" if there is none. getenv gives null for that, which
+; nothing here can test for: so give it a value first, and take that back.
+(sig env-get (Fn [(Ptr Byte)] (Ptr Byte)))
+(defn env-get [name]
+  (do (os-setenv name "" 0)
+      (let [value (os-getenv name)]
+        (if (= (Pointer.get value 0) (Int.to-byte 0))
+          (do (os-unsetenv name) "")
+          value))))
+
+; ------------------------------------------------------------ the command
+
+(def cmd-text (static Byte 1000001)) ; the arguments, each with a 0 after it
+(def cmd-len 0)
+(def cmd-argv (static (Ptr Byte) 10001))
+(def cmd-argc 0)
+(def cmd-null (static (Ptr Byte) 1)) ; stays zeroed: the null that ends an argv
+
+(sig cmd-put (Fn [Byte] Unit))
+(defn cmd-put [c]
+  (do (when (>= cmd-len 1000000)
+        (do (os-write 2 "cmd: command too long\n" 22) (os-exit 1)))
+      (Pointer.set! cmd-text cmd-len c)
+      (set! cmd-len (+ cmd-len 1))))
+
+; Forget the command. Starting it does that too.
+(sig cmd-reset (Fn [] Unit))
+(defn cmd-reset [] (do (set! cmd-len 0) (set! cmd-argc 0)))
+
+; Add one argument, spaces and all.
+(sig cmd-arg (Fn [(Ptr Byte)] Unit))
+(defn cmd-arg [s]
+  (do (when (>= cmd-argc 10000)
+        (do (os-write 2 "cmd: too many arguments\n" 24) (os-exit 1)))
+      (Pointer.set! cmd-argv cmd-argc (Pointer.add cmd-text cmd-len))
+      (set! cmd-argc (+ cmd-argc 1))
+      (cmd-put (Int.to-byte 0))
+      (cmd-more s)))
+
+; Add text to the end of the last argument.
+(sig cmd-more (Fn [(Ptr Byte)] Unit))
+(defn cmd-more [s]
+  (let [i 0]
+    (do (set! cmd-len (- cmd-len 1))
+        (while (/= (Pointer.get s i) (Int.to-byte 0))
+          (do (cmd-put (Pointer.get s i)) (set! i (+ i 1))))
+        (cmd-put (Int.to-byte 0)))))
+
+; Add every word of a text, split at single spaces.
+(sig cmd (Fn [(Ptr Byte)] Unit))
+(defn cmd [words]
+  (let [i 0]
+    (do (cmd-arg "")
+        (while (/= (Pointer.get words i) (Int.to-byte 0))
+          (do (if (= (Pointer.get words i) \space)
+                (cmd-arg "")
+                (do (set! cmd-len (- cmd-len 1))
+                    (cmd-put (Pointer.get words i))
+                    (cmd-put (Int.to-byte 0))))
+              (set! i (+ i 1)))))))
+
+; Argument i as it is now, to look at.
+(sig cmd-get (Fn [Int] (Ptr Byte)))
+(defn cmd-get [i] (Pointer.get cmd-argv i))
+
+(def cmd-line (static Byte 1000100))
+
+; Show the command on stderr, in one write so that parallel jobs do not mix.
+(sig cmd-log (Fn [] Unit))
+(defn cmd-log []
+  (let [head "[INFO] CMD: " n 0 i 0]
+    (do (while (/= (Pointer.get head n) (Int.to-byte 0))
+          (do (Pointer.set! cmd-line n (Pointer.get head n)) (set! n (+ n 1))))
+        (while (< i cmd-len)
+          (let [c (Pointer.get cmd-text i)]
+            (do (Pointer.set! cmd-line n (if (= c (Int.to-byte 0)) \space c))
+                (set! n (+ n 1))
+                (set! i (+ i 1)))))
+        (when (> cmd-len 0) (Pointer.set! cmd-line (- n 1) \newline))
+        (os-write 2 cmd-line n)
+        ())))
+
+; ------------------------------------------------------------ processes
+
+(def cmd-timeout 0) ; seconds a started program may take, 0 for no limit
+
+; Make these file descriptors stdin, stdout and stderr, and close all others.
+(sig cmd-streams (Fn [Int Int Int] Unit))
+(defn cmd-streams [in out err]
+  (let [i 3]
+    (do (os-dup2 in 0)
+        (os-dup2 err 2) ; before stdout: err may be 1
+        (os-dup2 out 1)
+        (while (< i 64) (do (os-close i) (set! i (+ i 1)))))))
+
+; Become the command. Only returns if that fails.
+(sig cmd-exec (Fn [] Unit))
+(defn cmd-exec []
+  (do (Pointer.set! cmd-argv cmd-argc (Pointer.get cmd-null 0))
+      (os-execvp (cmd-get 0) cmd-argv)
+      (os-write 2 "cmd: cannot run " 16)
+      (os-write 2 (cmd-get 0) (cstr-len (cmd-get 0)))
+      (os-write 2 "\n" 1)
+      ()))
+
+; Start the command with these file descriptors as its stdin, stdout and
+; stderr. Returns its process id, for cmd-wait.
+(sig cmd-start (Fn [Int Int Int] Int))
+(defn cmd-start [in out err]
+  (let [pid (cmd-int (os-fork))]
+    (do (when (= pid 0)
+          (do (cmd-streams in out err)
+              (os-alarm cmd-timeout)
+              (cmd-exec)
+              (os-exit 127)))
+        (when (< pid 0) (do (os-write 2 "cmd: cannot fork\n" 17) (os-exit 1)))
+        (cmd-reset)
+        pid)))
+
+(def cmd-status (static Byte 8))
+(def cmd-code 0) ; what the program that was last waited for exited with
+
+; Wait for this process, or for any with -1. Returns which one it was, or -1.
+(sig cmd-wait-pid (Fn [Int] Int))
+(defn cmd-wait-pid [pid]
+  (let [done (cmd-int (os-waitpid pid cmd-status 0))
+        signal (mod (Byte.to-int (Pointer.get cmd-status 0)) 128)]
+    (do (set! cmd-code (if (= signal 0) (Byte.to-int (Pointer.get cmd-status 1)) (+ 128 signal)))
+        done)))
+
+; Wait for this process. Returns its exit code, or 128 and the signal it died of.
+(sig cmd-wait (Fn [Int] Int))
+(defn cmd-wait [pid] (do (cmd-wait-pid pid) cmd-code))
+
+; Show the command, run it and return its exit code.
+(sig cmd-run (Fn [] Int))
+(defn cmd-run [] (do (cmd-log) (cmd-wait (cmd-start 0 1 2))))
+
+; ------------------------------------------------------------ files
+
+(def pipe-fds (static Byte 8))
+(def pipe-in 0)  ; write here
+(def pipe-out 0) ; read here
+
+(sig pipe-open (Fn [] Unit))
+(defn pipe-open []
+  (do (when (/= (cmd-int (os-pipe pipe-fds)) 0)
+        (do (os-write 2 "cmd: cannot make a pipe\n" 24) (os-exit 1)))
+      (set! pipe-out (pipe-fd 0))
+      (set! pipe-in (pipe-fd 4))))
+
+(sig pipe-fd (Fn [Int] Int))
+(defn pipe-fd [i] ; a C int, but a small one
+  (+ (Byte.to-int (Pointer.get pipe-fds i)) (* 256 (Byte.to-int (Pointer.get pipe-fds (+ i 1))))))
+
+; Open a file to read, or replace it to write. -1 if that fails.
+(sig file-open (Fn [(Ptr Byte)] Int))
+(defn file-open [path] (cmd-int (os-open path 0)))
+(sig file-create (Fn [(Ptr Byte)] Int))
+(defn file-create [path] (cmd-int (os-creat path 420))) ; rw-r--r--
