@@ -46,7 +46,7 @@ A new checker rule also needs an entry in `tests/mutants.py` that removes the ru
 
 The model has `Int`, `Bool`, `(Array Int)`, references to them, locals, temporaries, `let`, `do`, `if`, `while`, `set!`, `@`, `&`, `Array.length`, `Array.nth` and `Array.push-back`.
 
-Only `tests/run.sh` covers `deftype`, `match`, nested arrays, `Array.aset`, setters, parameters, `cond`, `when`, `and`, `or`, raw pointers, inference, generic functions, closures, `include` and `std/`.
+Only `tests/run.sh` covers `deftype`, `match`, nested arrays, `Array.aset`, setters, parameters, `cond`, `when`, `and`, `or`, raw pointers, inference, generic functions, closures, `include`, modules, macros and `std/`.
 
 Nothing covers these.
 

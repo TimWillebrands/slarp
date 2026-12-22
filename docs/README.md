@@ -11,6 +11,8 @@ Language
 - [Ownership](ownership.md): who frees what, moves, borrows, copies
 - [Data types](data-types.md): structs, sum types, `match`, memory layout
 - [Functions](functions.md): inference, generics, closures
+- [Modules](modules.md): `defmodule`, `use`, `private`, and what a name means
+- [Macros](macros.md): code that writes code, in the compiler
 - [Library](library.md): every function in `std/`
 - [C and raw memory](c.md): calling C, pointers, your own allocator
 

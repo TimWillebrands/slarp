@@ -54,8 +54,8 @@ make lean       # check the proof, compare compiler and model (needs Python 3 an
 25
 ```
 
-Inferred types, generic functions, closures, compact sum types, and a small standard
-library. No garbage collector, no runtime.
+Inferred types, generic functions, closures, compact sum types, modules, macros, and a
+small standard library. No garbage collector, no runtime.
 
 ## Documentation
 
@@ -63,7 +63,7 @@ library. No garbage collector, no runtime.
 | --- | --- |
 | Get started | [Start](docs/start.md) |
 | Write Slarp now, as a human or an agent | [Cheat sheet](docs/cheatsheet.md) |
-| Know how something works | [Syntax](docs/syntax.md), [Ownership](docs/ownership.md), [Data types](docs/data-types.md), [Functions](docs/functions.md), [C and raw memory](docs/c.md) |
+| Know how something works | [Syntax](docs/syntax.md), [Ownership](docs/ownership.md), [Data types](docs/data-types.md), [Functions](docs/functions.md), [Modules](docs/modules.md), [Macros](docs/macros.md), [C and raw memory](docs/c.md) |
 | Look something up | [Library](docs/library.md), [Errors](docs/errors.md) |
 | Change the language | [Compiler](docs/compiler.md), with [bootstrapping](docs/compiler.md#bootstrapping) |
 

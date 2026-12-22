@@ -1,0 +1,152 @@
+; Macros: functions of the compiler, from code to code. Their arguments are the
+; forms as written, their result takes the place of the call.
+(include "malloc.slarp")
+(include "core.slarp")
+(include "macros/loops.slarp")
+
+(defn say [what n] (do (print what) (print " ") (print-int n) (println "")))
+
+; ---------------------------------------------------------------- templates
+(defmacro unless-not [test body] `(when %test %body))
+(defmacro square [x] `(let [v# %x] (* v# v#)))        ; x is evaluated once
+(defmacro swap! [a b] `(let [tmp %a] (do (set! %a %b) (set! %b tmp))))   ; tmp is the macro's own
+(defmacro block [:rest steps] `(do %@steps))
+(defmacro pair-of [x] `[%x %x])                        ; arrays, & and @ too
+(defmacro first-of [xs] `@(Array.nth &%xs 0))
+
+; ---------------------------------------------------------------- deciding
+; A macro can call itself: each call is expanded where it ends up.
+(defmacro sum [x :rest more]
+  (if (empty? more) x `(+ %x (sum %@more))))
+
+(defmacro kind-of [x]
+  (cond (int? x) 1
+        (string? x) 2
+        (symbol? x) 3
+        (array? x) 4
+        (list? x) (if (= x '(the answer)) 42 5)
+        6))
+
+; ---------------------------------------------------------------- computing
+; defndynamic: a function for macros to call. It runs in the compiler too.
+(defndynamic reverse-onto [xs acc]
+  (if (empty? xs) acc (reverse-onto (cdr xs) (cons (car xs) acc))))
+(defndynamic power [base n]
+  (if (= n 0) 1 (* base (power base (- n 1)))))
+(defndynamic count-atoms [x]
+  (cond (and (not (list? x)) (not (array? x))) 1
+        (empty? x) 0
+        (+ (count-atoms (car x)) (count-atoms (cdr x)))))
+
+(defmacro postfix [:rest xs] (reverse-onto xs '()))    ; (postfix 1 2 +) is (+ 2 1)
+(defmacro two-to-the [n] (power 2 n))                  ; a number, not a call
+(defmacro atoms [x] (count-atoms x))
+(defmacro arithmetic []
+  (list 'sum (- 10 (/ 7 2)) (mod 7 4) (length (append '(1 2) [3 4])) (nth [5 6 7] 2)
+        (if (or (< 1 2) (macro-error "not evaluated")) 100 0)
+        (if (and (>= 2 2) (and (<= 1 1) (and (> 2 1) (/= 1 2)))) 1000 0)))
+
+; ---------------------------------------------------------------- names and text
+(defmacro show [x] `(say %(str x) %x))
+(defmacro text-length [x] `(cstr-length %(str x)))
+(defmacro call-twice [name x] `(%(Symbol.concat name '- 2 "x") %x))
+(defn double-2x [n] (* 2 n))
+(defmacro with-fresh [x]
+  (let [name (gensym)] (list 'let [name x] (list '+ name name))))
+
+; ---------------------------------------------------------------- definitions
+; At the top level a macro can make definitions. do holds more than one.
+(defmacro defconst [name value]
+  `(do (def %name %value)
+       (defn %(Symbol.concat name '-doubled) [] (* 2 %name))))
+(defconst seven 7)
+
+(defmacro defpoint [name :rest fields]
+  `(do (deftype %name [%@fields])
+       (defmodule %name
+         (defn sum [p] (sum-fields %name p %@(fields-of fields))))))
+(defndynamic fields-of [fields]
+  (if (empty? fields) '() (cons (car fields) (fields-of (cdr (cdr fields))))))
+(defmacro sum-fields [type p field :rest more]
+  (let [get `@(%(Symbol.concat type '. field) %p)]
+    (if (empty? more) get `(+ %get (sum-fields %type %p %@more)))))
+(defpoint Vec3 x Int y Int z Int)
+
+; A macro where a type or a pattern is expected.
+(defmacro Ints [] '(Array Int))
+(deftype Light Off (On [Int]))
+(defmacro lit [n] `(Light.On %n))
+(sig brightest (Fn [(Ref (Ints))] Int))
+(defn brightest [xs] (Array.reduce xs 0 (fn [best x] (Int.max best @x))))
+(defn level [light] (match light (lit n) n (Light.Off) 0))
+
+; ---------------------------------------------------------------- in a module
+(use Loop)
+
+(defn loops []
+  (let [end 100 total 0 i 5]
+    (do (upto [k 1 4] (set! total (+ total (* k end))))   ; the caller's own `end`
+        (Loop.times 3 (set! total (+ total i)))            ; and its own `i`
+        (times 2 (upto [j 0 2] (set! total (+ total 1))))
+        total)))
+
+; ---------------------------------------------------------------- whose name it is
+; A local binds the names that were written with it. So `total` here is two
+; locals, and the macro's `rate` and `bonus` are the ones it was written with.
+(def rate 3)
+(defn bonus [n] (+ n 1))
+(defmacro taxed [x] `(let [total (* rate %x)] (bonus total)))
+
+(defn whose []
+  (let [total 10 rate 100 bonus (fn [n] (* n 0))]
+    (+ (taxed total) (+ rate (bonus 5)))))
+
+; What a macro defines is in the module of its caller, and the macro finds it there.
+(defmacro defcounter [name]
+  `(do (def count# 0)
+       (defn %name [] (do (set! count# (+ count# 1)) count#))))
+(defmodule Clicks (defcounter click))
+(defcounter click)
+
+; ---------------------------------------------------------------- the library
+(defn library []
+  (let [xs [3 4 5] total 0 evens 0 end 7]
+    (do (for [i 0 4] (unless (= i 2) (set! total (+ total i))))
+        (foreach [x &xs] (set! total (+ total @x)))
+        (for [i 0 (Array.length &xs)]
+          (when (= (mod @(Array.nth &xs i) 2) 0) (set! evens (+ evens end))))
+        (+ (* 100 total) (+ (* 10 evens) (-> 1 (+ 2) double-2x (- 1)))))))
+
+(defn main []
+  (let [a 1 b 2 calls 0 xs (pair-of 21)]
+    (do (unless-not (< a b) (say "template" 1))
+        (say "square" (square (do (set! calls (+ calls 1)) 7)))
+        (say "calls" calls)
+        (swap! a b)
+        (say "swap" (+ (* 10 a) b))
+        (say "own name" (let [tmp 3 other 4] (do (swap! tmp other) (+ (* 10 tmp) other))))
+        (block (set! a 5) (set! b 6))
+        (say "block" (+ a b))
+        (say "array" (+ (first-of xs) (Array.length &xs)))
+        (say "sum" (sum 1 2 3 4 5))
+        (say "kinds" (sum (kind-of 7) (* 10 (kind-of "s")) (* 100 (kind-of a))
+                          (* 1000 (kind-of [1])) (* 10000 (kind-of (f x)))
+                          (* 100000 (kind-of \c)) (kind-of (the answer))))
+        (say "postfix" (postfix 1 20 -))
+        (say "power" (two-to-the 10))
+        (say "atoms" (atoms (a [b c] (d (e)) ())))
+        (say "arithmetic" (arithmetic))
+        (show (+ a (* b 2)))
+        (say "text" (text-length [x "a\n" \b &y]))
+        (say "concat" (call-twice double 4))
+        (say "gensym" (with-fresh (+ a 1)))
+        (say "defconst" (+ seven (seven-doubled)))
+        (say "defpoint" (Vec3.sum &(Vec3.init 1 2 3)))
+        (say "type" (brightest &[3 9 4]))
+        (say "pattern" (+ (level (lit 8)) (level (Light.Off))))
+        (say "loops" (loops))
+        (say "whose" (whose))
+        (say "counters" (do (Clicks.click) (Clicks.click) (click) (+ (* 10 (Clicks.click)) (click))))
+        (say "for" (let [i 4 n 0] (do (for [i 0 i] (set! n (+ n 1))) n)))   ; the bound is the i outside
+        (say "library" (library))
+        0)))

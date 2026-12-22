@@ -9,7 +9,11 @@ included file the path comes first: `slarp: lib/fish.slarp:line 3: ...`. If the 
 one copy of a [generic function](functions.md#generic-functions), it ends in which copy and
 who asked for it: `..., in same (Fn [Byte Byte] Bool) from line 5`. The mistake may be there.
 
-In a type, `_` is a part that is not known yet.
+If the error is in the code of a [macro](macros.md#when-it-goes-wrong), the line is the
+one in the macro, and it ends in the call that got there: `..., in macro first-of from line 3`.
+
+In a type, `_` is a part that is not known yet. A name like `total~7` is a local that a
+macro made, or one that had the name of something a macro meant.
 
 ## Ownership
 
@@ -54,11 +58,11 @@ In a type, `_` is a part that is not known yet.
 
 | Message | Cause | Fix |
 | --- | --- | --- |
-| `unbound symbol` | No variable with this name | |
-| `unknown function` | No function with this name. Also for a field or variant that does not exist | See [Library](library.md) |
-| `already defined` | Two things with one name | Included files share your names |
+| `unbound symbol` | No variable with this name. In the code of a macro: not a parameter or a local of the macro. In what a macro made: a template and its caller [do not see each other's locals](macros.md#where-a-name-comes-from). In `private`: the module has no such name | In a template, `%x` |
+| `unknown function` | No function with this name. Also for a field or variant that does not exist. `quote` or `unquote`: a `'` or `%` outside a macro | See [Library](library.md) |
+| `already defined` | Two things with one name. A macro and a function count. Or a macro with a name that is [taken](macros.md#when-it-goes-wrong) | Included files share your names. A [module](modules.md) keeps them apart |
 | `cannot set!` | A parameter, reference, captured value, function or `static` | Bind a new local with `let` |
-| `wrong number of arguments` | Often a body with two expressions, or `(+ 1 2 3)` | `do`, or nest |
+| `wrong number of arguments` | Often a body with two expressions, or `(+ 1 2 3)`. Also for a macro | `do`, or nest |
 | `cond needs a default` | An even number of parts | Add a last expression |
 | `bad let bindings` | Not `[name value ...]` | |
 | `expected a name` | Something else where a name belongs | |
@@ -70,11 +74,24 @@ In a type, `_` is a part that is not known yet.
 | `match-ref needs a reference, got` | | `match`, or `&` |
 | `cannot match` | Only sum types can be matched | `cond` |
 
+## Modules and macros
+
+| Message | Cause | Fix |
+| --- | --- | --- |
+| `private` | Named outside the [module](modules.md#private) that keeps it to itself | Use what the module offers |
+| `private outside a module` | `(private ...)` at the top level | Put it in the `defmodule` |
+| `unknown module` | `use` of a module that no `defmodule` or type makes | A typo, or a missing `include` |
+| `ambiguous, in more than one used module` | Two modules [in use](modules.md#use) have this name | Write the prefix |
+| `bad argument in macro` | The code of a macro got a form it cannot work with, such as `car` of a number, or made a number of more than 18 digits. It says which function | Test first, with `list?` or `empty?` |
+| `macro expands without end` | A macro makes a call of itself, a thousand times over | Stop when nothing is left |
+
+A message of your own, from [`macro-error`](macros.md#deciding), has no fixed text.
+
 ## Top level
 
 | Message | Cause | Fix |
 | --- | --- | --- |
-| `bad top-level form`, `unknown top-level form` | Only [these](syntax.md#top-level) can be there | Put code in a function |
+| `bad top-level form`, `unknown top-level form` | Only [these](syntax.md#top-level) can be there. Or a `defmodule`, `use`, `private` or `defmacro` without a name | Put code in a function |
 | `sig without defn` | Or a typo in one of the two | |
 | `expected (Fn [args] ret)` | A `sig` or `register` needs a function type | |
 | `def needs a literal or (static T n)` | A global cannot be computed | Set it in `main` |
@@ -97,7 +114,7 @@ In a type, `_` is a part that is not known yet.
 | `bad number`, `integer literal too large` | `12ab`, or more than 18 digits |
 | `unknown character name` | Only `\space`, `\newline`, `\tab`, `\return` and single characters |
 | `unknown string escape` | Only `\n`, `\t`, `\"` and `\\` |
-| `nested too deeply` | More than 1000 brackets inside each other |
+| `nested too deeply` | More than 1000 brackets inside each other, also in what a macro builds. Or a `defndynamic` that calls itself more than 2000 deep |
 
 ## Without a line
 
