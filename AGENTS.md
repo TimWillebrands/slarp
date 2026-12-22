@@ -1,6 +1,7 @@
 # Slarp
 
 Read `README.md` for the language, the layout and bootstrapping.
+Topics are in `docs/*.md`: find yours in `docs/README.md`, and list new ones there.
 
 ## Check your work
 

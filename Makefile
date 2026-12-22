@@ -31,7 +31,11 @@ bootstrap: test
 check-bootstrap:
 	tests/bootstrap.sh
 
+# Read docs/ in a browser, at http://localhost:8000 (needs Python 3).
+docs:
+	python3 -m http.server -b 127.0.0.1 -d docs
+
 clean:
 	rm -rf build
 
-.PHONY: test mutants lean bootstrap check-bootstrap clean
+.PHONY: test mutants lean bootstrap check-bootstrap docs clean
