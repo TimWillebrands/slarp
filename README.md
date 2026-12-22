@@ -2,7 +2,9 @@
 
 A [Carp](https://github.com/carp-lang/Carp)-inspired Lisp that compiles to
 [MLIR](https://mlir.llvm.org/), meant to eventually boot as an OS. Right now it
-is a minimal, self-hosted, statically typed subset.
+is small, self-hosted and statically typed, with Carp's central idea in place:
+memory is managed at compile time through ownership and borrowing, without a
+garbage collector.
 
 | Path | What |
 | --- | --- |
@@ -30,21 +32,75 @@ make test       # run the tests
   (if (<= n 1) 1 (* n (fact (- n 1)))))
 ```
 
-- **Types:** `Unit` `Bool` `Byte` `Int` (64-bit) `(Ptr T)`. Locals are inferred.
-- **Literals:** `42` `-1` `true` `\a` `\space` `\newline` `\tab` `\return` `"text\n"` (NUL-terminated) `()`
-- **Forms:** `do` `let` `if` `cond` `when` `while` `set!` `and` `or`. As in Carp,
+- **Types:** `Unit` `Bool` `Byte` `Int` (64-bit) `(Array T)` `(Ref T)` `(Ptr T)`
+  and your own. Locals are inferred.
+- **Literals:** `42` `-1` `true` `\a` `\space` `\newline` `\tab` `\return` `[1 2 3]`
+  `(the (Array Int) [])` `"text\n"` (a NUL-terminated `(Ptr Byte)`) `()`
+- **Forms:** `do` `let` `if` `cond` `when` `while` `set!` `and` `or` `match`
+  `match-ref` `the`. As in Carp,
   bodies are one expression, so use `do` for more. Parameters cannot be `set!`.
 - **Operators**, all binary: `+ - * / mod` on `Int`; `= /=` and `< <= > >=` on `Int`, `Byte`, `Bool`; `not`
 - **Conversion:** `Byte.to-int` `Int.to-byte` (truncates)
-- **Memory:** `(Pointer.get p i)` `(Pointer.set! p i v)` `(Pointer.add p i)`, unchecked
+- **Raw memory:** `(Pointer.get p i)` `(Pointer.set! p i v)` `(Pointer.add p i)`, unchecked
+
+### Data types
+
+```clojure
+(deftype Point [x Int y Int])
+(deftype Shape Dot (Circle [Point Int]) (Poly [(Array Point)]))
+
+(sig size (Fn [(Ref Shape)] Int))
+(defn size [s]
+  (match-ref s                           ; match takes a value apart, match-ref looks inside
+    (Shape.Circle _ r) @r                ; r : (Ref Int), @ copies out of a reference
+    (Shape.Poly points) (Array.length points)
+    _ 0))                                ; leaving out a variant is an error
+```
+
+A struct provides `(Point.init 1 2)`, `(Point.x &p)` (a reference to the field),
+`(Point.set-x p 5)` (takes `p`, returns the new one) and `(Point.set-x! &p 5)` (in
+place). Types can contain themselves through `Array`.
+
+### Ownership
+
+Arrays, and types containing them, are *managed*: each has one owner and is freed
+when that owner's scope ends. Everything else is plain data and is just copied.
+
+```clojure
+(let [xs [1 2 3]]
+  (do (print-all &xs)                    ; & lends xs out
+      (consume @&xs)                     ; @ makes a deep copy
+      (consume xs)                       ; moves xs: the callee frees it
+      (consume xs)))                     ; error: used after move: xs
+```
+
+- A value cannot be moved or replaced while a reference into it is in scope.
+- A reference cannot outlive what it points to. One returned by a function counts
+  as borrowing from every reference passed in.
+- References live in locals, parameters and results only, not in types or arrays,
+  and cannot be `set!`.
+- The in-place setters only work for plain data; use the ones that take and return
+  the owner for managed values.
+
+Arrays have `Array.length`, `Array.nth` (a reference), `Array.push-back` and
+`Array.aset` (both take and return the array), `Array.aset!`, and
+`Array.unsafe-raw` (a `Ptr`, for C). Out-of-bounds access and running out of
+memory trap. Unlike in Carp, `Array.nth` does not return a `Maybe`.
+
+The program brings its own allocator, by defining or registering two functions:
+
+```clojure
+(register alloc (Fn [Int] (Ptr Byte)) "malloc")
+(register dealloc (Fn [(Ptr Byte)] Unit) "free")
+```
 
 There is no runtime or allocator: the generated MLIR only references what the
 program `register`s. LLVM's optimizer can still turn loops into libcalls such as
 `strlen` or `memset`, so a freestanding build will have to disable or provide those.
 
-Known gaps: no ownership or borrowing, structs, generics, macros, closures,
-modules, or 32-bit C ints (a C `int` result has undefined upper bits). Functions
-keep their name as linker symbol, so do not define one called e.g. `write`.
+Known gaps: no generics, inferred function types, macros, closures, modules, or 32-bit C ints (a C `int` result has undefined upper bits). Functions
+keep their name as linker symbol, so do not define one called e.g. `write` or
+`malloc`. A sum type takes the space of all its variants together.
 Built-in form names cannot be redefined; the built-in silently wins.
 
 ## Bootstrapping
@@ -63,3 +119,7 @@ use a new language feature in the compiler itself:
 
 Never edit `bootstrap/slarpc.mlir` by hand, and never update it from a compiler
 that is not committed: git history is the only way back from a broken one.
+
+## License
+
+[The Slarp Covenant of the Ninefold Carp](LICENSE). Mind section 5.

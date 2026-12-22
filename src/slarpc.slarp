@@ -28,6 +28,8 @@
 (def k-sym 4)
 (def k-list 5)
 (def k-arr 6)
+(def k-ref 7)  ; &x
+(def k-copy 8) ; @x
 (def max-nodes 500000)
 (def node-count 1)
 (def node-kind (static Int 500000))
@@ -51,6 +53,7 @@
 (def sym-link (static Int 20000))    ; string node with the linker name, or 0
 (def sym-defined (static Bool 20000))
 (def sym-line (static Int 20000))
+(def sym-typedef (static Int 20000)) ; type declared with this name, or 0
 ; Globals in declaration order.
 (def global-count 0)
 (def global-sym (static Int 20000))
@@ -61,18 +64,64 @@
 (def env-sym (static Int 10000))
 (def env-val (static Int 10000))
 (def env-type (static Int 10000))
-(def env-slot (static Bool 10000)) ; true: value is a stack slot, false: parameter
+(def env-slot (static Bool 10000))  ; true: value is a stack slot, false: SSA value
+(def env-mut (static Bool 10000))   ; may be set!
+(def env-moved (static Bool 10000)) ; (possibly) moved out
+; References remember which locals they may borrow from, as an inclusive range of
+; environment indices. Empty (lo > hi) means it outlives the current function.
+(def env-lo (static Int 10000))
+(def env-hi (static Int 10000))
+(def no-lo 1000000000)
 
-; Types are ints: four base types, and (Ptr t) is t + 4.
+; Saved env-moved states of enclosing branches.
+(def max-snap 1000000)
+(def snap-top 0)
+(def snap (static Bool 1000000))
+
+; Argument values waiting for the instruction that uses them.
+(def arg-count 0)
+(def arg-val (static Int 10000))
+
+; Interned types. The first four are the base types below.
 (def t-unit 0)
 (def t-bool 1)
 (def t-byte 2)
 (def t-int 3)
+(def ty-ptr 1)
+(def ty-ref 2)
+(def ty-array 3)
+(def ty-struct 4)
+(def ty-sum 5)
+(def max-types 10000)
+(def type-count 4)
+(def type-kind (static Int 10000))
+(def type-arg (static Int 10000))      ; element type, or name symbol
+(def type-managed (static Bool 10000)) ; owns memory: moved, dropped and copied
+(def type-done (static Bool 10000))    ; struct and sum: fields are known
+(def type-variant (static Int 10000))  ; struct and sum: first variant
+(def type-variants (static Int 10000))
+(def type-field (static Int 10000))    ; first field
+(def type-fields (static Int 10000))
+(def first-array-line 0)
+
+; A struct is one unnamed variant. A sum is laid out as a tag followed by the
+; fields of all variants, with the inactive ones zero.
+(def max-variants 20000)
+(def variant-count 0)
+(def variant-sym (static Int 20000))
+(def variant-field (static Int 20000))
+(def variant-fields (static Int 20000))
+(def max-fields 50000)
+(def field-count 0)
+(def field-type (static Int 50000))
+(def field-sym (static Int 50000)) ; structs only
 
 ; SSA values of the current function. Value 0 is the unit value.
 (def max-vals 1000000)
 (def val-count 1)
 (def val-type (static Int 1000000))
+(def val-lo (static Int 1000000)) ; borrow range, see env-lo
+(def val-hi (static Int 1000000))
 
 (def max-strs 100000)
 (def str-count 0)
@@ -326,6 +375,11 @@
         (when (= pos start) (die line "unexpected character"))
         (new-node k-sym (intern start (- pos start)) line))))
 
+(sig read-prefix (Fn [Int] Int))
+(defn read-prefix [k]
+  (let [n (new-node k 0 line)]
+    (do (advance) (Pointer.set! node-val n (read-form)) n)))
+
 (sig read-form (Fn [] Int))
 (defn read-form []
   (do (skip-blank)
@@ -334,6 +388,8 @@
         (cond (= c \() (read-seq k-list \))
               (= c \[) (read-seq k-arr \])
               (= c \") (read-string)
+              (= c \&) (read-prefix k-ref)
+              (= c \@) (read-prefix k-copy)
               (= c \\) (read-char)
               (or (is-digit c)
                   (and (= c \-) (is-digit (Pointer.get src (+ pos 1))))) (read-number)
@@ -341,13 +397,46 @@
 
 ; ------------------------------------------------------------ types
 
+(sig ty-kind (Fn [Int] Int))
+(defn ty-kind [t] (Pointer.get type-kind t))
+(sig ty-arg (Fn [Int] Int))
+(defn ty-arg [t] (Pointer.get type-arg t))
+(sig managed (Fn [Int] Bool))
+(defn managed [t] (Pointer.get type-managed t))
+(sig is-ref (Fn [Int] Bool))
+(defn is-ref [t] (= (ty-kind t) ty-ref))
+(sig is-data (Fn [Int] Bool))
+(defn is-data [t] (>= (ty-kind t) ty-struct))
+
+(sig new-type (Fn [Int Int] Int))
+(defn new-type [k arg]
+  (let [t type-count]
+    (do (check-room t max-types)
+        (set! type-count (+ t 1))
+        (Pointer.set! type-kind t k)
+        (Pointer.set! type-arg t arg)
+        (Pointer.set! type-managed t (= k ty-array))
+        t)))
+
+; The type (Ptr arg), (Ref arg) or (Array arg).
+(sig make-type (Fn [Int Int] Int))
+(defn make-type [k arg]
+  (let [t 4]
+    (do (while (and (< t type-count) (not (and (= (ty-kind t) k) (= (ty-arg t) arg))))
+          (set! t (+ t 1)))
+        (if (= t type-count) (new-type k arg) t))))
+
 (sig emit-type-name (Fn [Int] Unit))
 (defn emit-type-name [t]
-  (cond (= t t-unit) (emit "Unit")
-        (= t t-bool) (emit "Bool")
-        (= t t-byte) (emit "Byte")
-        (= t t-int) (emit "Int")
-        (do (emit "(Ptr ") (emit-type-name (- t 4)) (emit ")"))))
+  (let [k (ty-kind t)]
+    (cond (= t t-unit) (emit "Unit")
+          (= t t-bool) (emit "Bool")
+          (= t t-byte) (emit "Byte")
+          (= t t-int) (emit "Int")
+          (is-data t) (emit-sym (ty-arg t))
+          (do (emit (cond (= k ty-ptr) "(Ptr " (= k ty-ref) "(Ref " "(Array "))
+              (emit-type-name (ty-arg t))
+              (emit ")")))))
 
 (sig emit-type (Fn [Int] Unit))
 (defn emit-type [t]
@@ -355,7 +444,20 @@
         (= t t-bool) (emit "i1")
         (= t t-byte) (emit "i8")
         (= t t-int) (emit "i64")
+        (= (ty-kind t) ty-array) (emit "!llvm.struct<(ptr, i64, i64)>") ; data, length, capacity
+        (is-data t) (emit-data-type t)
         (emit "!llvm.ptr")))
+
+(sig emit-data-type (Fn [Int] Unit))
+(defn emit-data-type [t]
+  (let [i 0 is-sum (= (ty-kind t) ty-sum)]
+    (do (emit "!llvm.struct<(")
+        (when is-sum (emit "i64"))
+        (while (< i (Pointer.get type-fields t))
+          (do (when (or is-sum (> i 0)) (emit ", "))
+              (emit-type (Pointer.get field-type (+ (Pointer.get type-field t) i)))
+              (set! i (+ i 1))))
+        (emit ")>"))))
 
 (sig parse-type (Fn [Int] Int))
 (defn parse-type [n]
@@ -363,11 +465,21 @@
         (node-is n "Bool") t-bool
         (node-is n "Byte") t-byte
         (node-is n "Int") t-int
-        (form-is n "Ptr" 2)
-        (let [t (parse-type (next (value n)))]
-          (do (when (= t t-unit) (die (line-of n) "bad type"))
-              (+ t 4)))
+        (form-is n "Ptr" 2) (make-type ty-ptr (parse-element (next (value n))))
+        (form-is n "Ref" 2) (make-type ty-ref (parse-element (next (value n))))
+        (form-is n "Array" 2)
+        (do (when (= first-array-line 0) (set! first-array-line (line-of n)))
+            (make-type ty-array (parse-element (next (value n)))))
+        (and (= (kind n) k-sym) (/= (Pointer.get sym-typedef (value n)) 0))
+        (Pointer.get sym-typedef (value n))
         (do (die (line-of n) "bad type") 0)))
+
+; Storage can hold neither Unit nor references.
+(sig parse-element (Fn [Int] Int))
+(defn parse-element [n]
+  (let [t (parse-type n)]
+    (do (when (or (= t t-unit) (is-ref t)) (die (line-of n) "bad type"))
+        t)))
 
 (sig type-of (Fn [Int] Int))
 (defn type-of [v] (Pointer.get val-type v))
@@ -398,6 +510,8 @@
     (do (check-room v max-vals)
         (set! val-count (+ v 1))
         (Pointer.set! val-type v t)
+        (Pointer.set! val-lo v no-lo)
+        (Pointer.set! val-hi v -1)
         v)))
 
 (sig emit-val (Fn [Int] Unit))
@@ -487,6 +601,83 @@
     (do (emit "llvm.mlir.addressof ") (emit-link s) (emit " : !llvm.ptr\n")
         v)))
 
+(sig emit-zero (Fn [Int] Int))
+(defn emit-zero [t]
+  (let [v (fresh t)]
+    (do (emit "llvm.mlir.zero : ") (emit-type t) (put \newline) v)))
+
+; Put a value in a new stack slot.
+(sig spill (Fn [Int] Int))
+(defn spill [v]
+  (let [s (new-slot (type-of v))] (do (emit-store v s) s)))
+
+; The pointer p itself, as a value of type t.
+(sig emit-retype (Fn [Int Int] Int))
+(defn emit-retype [p t]
+  (let [v (fresh t)]
+    (do (emit "llvm.getelementptr ") (emit-val p) (emit "[0] : (!llvm.ptr) -> !llvm.ptr, i8\n")
+        v)))
+
+; Pointer of type `result` to member `index` of the aggregate of type t at p.
+(sig emit-member (Fn [Int Int Int Int] Int))
+(defn emit-member [p t index result]
+  (let [v (fresh result)]
+    (do (emit "llvm.getelementptr ") (emit-val p) (emit "[0, ") (emit-int index)
+        (emit "] : (!llvm.ptr) -> !llvm.ptr, ") (emit-type t) (put \newline)
+        v)))
+
+(sig emit-insert (Fn [Int Int Int] Int))
+(defn emit-insert [aggregate x index]
+  (let [v (fresh (type-of aggregate))]
+    (do (emit "llvm.insertvalue ") (emit-val x) (emit ", ") (emit-val aggregate)
+        (put \[) (emit-int index) (emit "] : ") (emit-type (type-of aggregate))
+        (put \newline)
+        v)))
+
+(sig emit-extract (Fn [Int Int Int] Int))
+(defn emit-extract [aggregate index t]
+  (let [v (fresh t)]
+    (do (emit "llvm.extractvalue ") (emit-val aggregate)
+        (put \[) (emit-int index) (emit "] : ") (emit-type (type-of aggregate))
+        (put \newline)
+        v)))
+
+(sig emit-size (Fn [Int] Int))
+(defn emit-size [t]
+  (let [ptr (make-type ty-ptr t-byte) null (emit-zero ptr) end (fresh ptr)]
+    (do (emit "llvm.getelementptr ") (emit-val null)
+        (emit "[1] : (!llvm.ptr) -> !llvm.ptr, ") (emit-type t) (put \newline)
+        (let [v (fresh t-int)]
+          (do (emit "llvm.ptrtoint ") (emit-val end) (emit " : !llvm.ptr to i64\n") v)))))
+
+; Pointer of type `result` to element i of the data at p.
+(sig emit-element (Fn [Int Int Int Int] Int))
+(defn emit-element [p i t result]
+  (let [v (fresh result)]
+    (do (emit "llvm.getelementptr ") (emit-val p) (put \[) (emit-val i)
+        (emit "] : (!llvm.ptr, i64) -> !llvm.ptr, ") (emit-type t) (put \newline)
+        v)))
+
+; Drop the value stored at p. Moved-out storage is zero, for which this does nothing.
+(sig emit-drop (Fn [Int Int] Unit))
+(defn emit-drop [p t]
+  (when (managed t)
+    (do (emit "  func.call @\".drop") (emit-int t) (emit "\"(") (emit-val p)
+        (emit ") : (!llvm.ptr) -> ()\n"))))
+
+(sig drop-value (Fn [Int] Unit))
+(defn drop-value [v]
+  (when (managed (type-of v)) (emit-drop (spill v) (type-of v))))
+
+(sig emit-copy (Fn [Int Int] Int))
+(defn emit-copy [p t]
+  (if (managed t)
+    (let [v (fresh t)]
+      (do (emit "func.call @\".copy") (emit-int t) (emit "\"(") (emit-val p)
+          (emit ") : (!llvm.ptr) -> ") (emit-type t) (put \newline)
+          v))
+    (emit-load p t)))
+
 ; Comma separated types of a chain of type nodes.
 (sig emit-type-chain (Fn [Int] Unit))
 (defn emit-type-chain [first]
@@ -498,14 +689,26 @@
 
 ; ------------------------------------------------------------ environment
 
-(sig push-env (Fn [Int Int Int Bool] Unit))
-(defn push-env [s v t slot]
+(sig push-env (Fn [Int Int Int Bool Bool] Unit))
+(defn push-env [s v t slot mut]
   (do (check-room env-count max-env)
       (Pointer.set! env-sym env-count s)
       (Pointer.set! env-val env-count v)
       (Pointer.set! env-type env-count t)
       (Pointer.set! env-slot env-count slot)
+      (Pointer.set! env-mut env-count mut)
+      (Pointer.set! env-moved env-count false)
+      (Pointer.set! env-lo env-count no-lo)
+      (Pointer.set! env-hi env-count -1)
       (set! env-count (+ env-count 1))))
+
+; Bind s to a new slot holding v.
+(sig bind-value (Fn [Int Int] Unit))
+(defn bind-value [s v]
+  (let [slot (spill v)]
+    (do (push-env s slot (type-of v) true (not (is-ref (type-of v))))
+        (Pointer.set! env-lo (- env-count 1) (Pointer.get val-lo v))
+        (Pointer.set! env-hi (- env-count 1) (Pointer.get val-hi v)))))
 
 ; Index of the innermost binding, or -1.
 (sig lookup (Fn [Int] Int))
@@ -518,6 +721,92 @@
 (defn expect-name [n line]
   (when (/= (kind n) k-sym) (die line "expected a name")))
 
+; ------------------------------------------------------------ ownership
+
+(sig widen-borrow (Fn [Int Int Int] Unit))
+(defn widen-borrow [v lo hi]
+  (do (when (< lo (Pointer.get val-lo v)) (Pointer.set! val-lo v lo))
+      (when (> hi (Pointer.get val-hi v)) (Pointer.set! val-hi v hi))))
+
+; v is a reference that may borrow from whatever `from` borrows from.
+(sig borrow-from (Fn [Int Int] Unit))
+(defn borrow-from [v from]
+  (widen-borrow v (Pointer.get val-lo from) (Pointer.get val-hi from)))
+
+; Local e is about to lose its value: no live reference may point into it.
+(sig check-unborrowed (Fn [Int Int] Unit))
+(defn check-unborrowed [e line]
+  (let [i 0]
+    (do
+      (while (< i env-count)
+        (do (when (and (<= (Pointer.get env-lo i) e) (>= (Pointer.get env-hi i) e))
+              (die-sym line "still borrowed" (Pointer.get env-sym e)))
+            (set! i (+ i 1))))
+      (set! i 0)
+      (while (< i arg-count)
+        (let [v (Pointer.get arg-val i)]
+          (do (when (and (<= (Pointer.get val-lo v) e) (>= (Pointer.get val-hi v) e))
+                (die-sym line "still borrowed" (Pointer.get env-sym e)))
+              (set! i (+ i 1))))))))
+
+(sig check-unmoved (Fn [Int Int] Unit))
+(defn check-unmoved [e line]
+  (when (Pointer.get env-moved e)
+    (die-sym line "used after move" (Pointer.get env-sym e))))
+
+; Leave a scope with result v: drop every local from index `depth` on.
+(sig scope-end (Fn [Int Int Int] Unit))
+(defn scope-end [depth v line]
+  (do (when (>= (Pointer.get val-hi v) depth)
+        (die line "reference outlives the value it borrows"))
+      (while (> env-count depth)
+        (do (set! env-count (- env-count 1))
+            (emit-drop (Pointer.get env-val env-count) (Pointer.get env-type env-count))))))
+
+; Branches start from the same moved state, and a local counts as moved after
+; them if any branch moved it: push, first branch, swap, second branch, merge.
+(sig moves-push (Fn [] Unit))
+(defn moves-push []
+  (let [i 0]
+    (do (check-room (+ snap-top env-count) max-snap)
+        (while (< i env-count)
+          (do (Pointer.set! snap (+ snap-top i) (Pointer.get env-moved i))
+              (set! i (+ i 1))))
+        (set! snap-top (+ snap-top env-count)))))
+
+(sig moves-swap (Fn [] Unit))
+(defn moves-swap []
+  (let [i 0 base (- snap-top env-count)]
+    (while (< i env-count)
+      (let [saved (Pointer.get snap (+ base i))]
+        (do (Pointer.set! snap (+ base i) (Pointer.get env-moved i))
+            (Pointer.set! env-moved i saved)
+            (set! i (+ i 1)))))))
+
+(sig moves-merge (Fn [] Unit))
+(defn moves-merge []
+  (let [i 0]
+    (do (set! snap-top (- snap-top env-count))
+        (while (< i env-count)
+          (do (when (Pointer.get snap (+ snap-top i)) (Pointer.set! env-moved i true))
+              (set! i (+ i 1)))))))
+
+; A loop runs again, so it cannot leave an outer local moved.
+(sig check-loop-moves (Fn [Int] Unit))
+(defn check-loop-moves [line]
+  (let [i 0 base (- snap-top env-count)]
+    (while (< i env-count)
+      (do (when (and (Pointer.get env-moved i) (not (Pointer.get snap (+ base i))))
+            (die-sym line "moved in a loop" (Pointer.get env-sym i)))
+          (set! i (+ i 1))))))
+
+(sig push-arg (Fn [Int] Int))
+(defn push-arg [v]
+  (do (check-room arg-count max-env)
+      (Pointer.set! arg-val arg-count v)
+      (set! arg-count (+ arg-count 1))
+      v))
+
 ; ------------------------------------------------------------ expressions
 ; gen returns a value id. Arguments `a` are the first argument node.
 
@@ -529,7 +818,9 @@
           (= k k-str) (gen-string n)
           (= k k-sym) (gen-symbol n (value n))
           (= k k-list) (if (= (value n) 0) 0 (gen-list n))
-          (do (die (line-of n) "unexpected array") 0))))
+          (= k k-arr) (gen-array n (value n))
+          (= k k-ref) (gen-ref n (value n))
+          (gen-copy n (value n)))))
 
 ; Generate n and require type t.
 (sig gen-as (Fn [Int Int Int] Int))
@@ -542,7 +833,7 @@
     (do (check-room id max-strs)
         (Pointer.set! str-node id n)
         (set! str-count (+ id 1))
-        (let [v (fresh (+ t-byte 4))]
+        (let [v (fresh (make-type ty-ptr t-byte))]
           (do (emit "llvm.mlir.addressof @\".str") (emit-int id) (emit "\" : !llvm.ptr\n")
               v)))))
 
@@ -551,18 +842,69 @@
   (let [e (lookup s) k (Pointer.get sym-kind s) t (Pointer.get sym-type s)]
     (cond (sym-is s "true") (emit-const t-bool 1)
           (sym-is s "false") (emit-const t-bool 0)
-          (>= e 0) (if (Pointer.get env-slot e)
-                     (emit-load (Pointer.get env-val e) (Pointer.get env-type e))
-                     (Pointer.get env-val e))
+          (>= e 0) (if (Pointer.get env-slot e) (gen-local n e) (Pointer.get env-val e))
           (= k g-var) (emit-load (emit-address s t) t)
           (= k g-static) (emit-address s t)
           (do (die-sym (line-of n) "unbound symbol" s) 0))))
 
+; Reading a managed local moves it out and leaves zero behind.
+(sig gen-local (Fn [Int Int] Int))
+(defn gen-local [n e]
+  (let [slot (Pointer.get env-val e) t (Pointer.get env-type e)]
+    (do (check-unmoved e (line-of n))
+        (when (managed t) (check-unborrowed e (line-of n)))
+        (let [v (emit-load slot t)]
+          (do (when (managed t)
+                (do (emit-store (emit-zero t) slot)
+                    (Pointer.set! env-moved e true)))
+              (widen-borrow v (Pointer.get env-lo e) (Pointer.get env-hi e))
+              v)))))
+
+; &x: borrow a variable, or a temporary that lives until the end of the scope.
+(sig gen-ref (Fn [Int Int] Int))
+(defn gen-ref [n x]
+  (let [e (if (= (kind x) k-sym) (lookup (value x)) -1)]
+    (cond (and (= (kind x) k-sym)
+               (and (< e 0) (= (Pointer.get sym-kind (value x)) g-var)))
+          (emit-address (value x) (make-type ty-ref (Pointer.get sym-type (value x))))
+          (and (>= e 0) (Pointer.get env-slot e))
+          (do (check-unmoved e (line-of n))
+              (emit-ref n (Pointer.get env-val e) (Pointer.get env-type e) e))
+          (let [v (gen x)]
+            (do (when (= (type-of v) t-unit) (die (line-of n) "cannot borrow Unit"))
+                (bind-value -1 v)
+                (emit-ref n (Pointer.get env-val (- env-count 1)) (type-of v)
+                          (- env-count 1)))))))
+
+; Reference to local e of type t, stored at p.
+(sig emit-ref (Fn [Int Int Int Int] Int))
+(defn emit-ref [n p t e]
+  (do (when (is-ref t) (die (line-of n) "cannot borrow a reference"))
+      (let [v (emit-retype p (make-type ty-ref t))]
+        (do (widen-borrow v e e) v))))
+
+(sig gen-copy (Fn [Int Int] Int))
+(defn gen-copy [n x]
+  (let [r (gen x)]
+    (do (when (not (is-ref (type-of r)))
+          (die-type (line-of n) "expected a reference, got " (type-of r)))
+        (emit-copy r (ty-arg (type-of r))))))
+
+(sig gen-the (Fn [Int Int] Int))
+(defn gen-the [n a]
+  (let [t (parse-type a) x (next a)]
+    (if (and (= (ty-kind t) ty-array) (and (= (kind x) k-arr) (= (value x) 0)))
+      (emit-zero t)
+      (gen-as x t (line-of n)))))
+
+; Every step but the last is a scope, so its temporaries do not pile up.
 (sig gen-do (Fn [Int] Int))
 (defn gen-do [a]
-  (let [n a v 0]
-    (do (while (/= n 0) (do (set! v (gen n)) (set! n (next n))))
-        v)))
+  (let [n a]
+    (if (= a 0)
+      0
+      (do (while (/= (next n) 0) (do (gen-discard n) (set! n (next n))))
+          (gen n)))))
 
 (sig gen-let (Fn [Int Int] Int))
 (defn gen-let [n bindings]
@@ -571,14 +913,40 @@
           (die (line-of n) "bad let bindings"))
         (while (/= b 0)
           (do (expect-name b (line-of n))
-              (let [v (gen (next b)) t (type-of v)]
-                (do (when (= t t-unit) (die (line-of n) "cannot bind Unit"))
-                    (let [s (new-slot t)]
-                      (do (emit-store v s)
-                          (push-env (value b) s t true)))))
+              (let [v (gen (next b))]
+                (do (when (= (type-of v) t-unit) (die (line-of n) "cannot bind Unit"))
+                    (bind-value (value b) v)))
               (set! b (next (next b)))))
         (let [v (gen (next bindings))]
-          (do (set! env-count depth) v)))))
+          (do (scope-end depth v (line-of n)) v)))))
+
+; Generate a body whose result is not used, in its own scope.
+(sig gen-discard (Fn [Int] Unit))
+(defn gen-discard [n]
+  (let [depth env-count v (gen n)]
+    (do (drop-value v) (scope-end depth 0 (line-of n)))))
+
+; End the first branch, with result x. Returns the slot for the result, or 0.
+(sig branch-else (Fn [Int Int Int] Int))
+(defn branch-else [depth x line]
+  (do (scope-end depth x line)
+      (let [s (if (= (type-of x) t-unit) 0 (spill x))]
+        (do (emit "  } else {\n")
+            (moves-swap)
+            s))))
+
+; End the second branch, with result y, and produce the combined result.
+(sig branch-end (Fn [Int Int Int Int Int] Int))
+(defn branch-end [depth x y s line]
+  (do (scope-end depth y line)
+      (expect y (type-of x) line)
+      (when (/= s 0) (emit-store y s))
+      (emit "  }\n")
+      (moves-merge)
+      (if (= s 0)
+        0
+        (let [v (emit-load s (type-of x))]
+          (do (borrow-from v x) (borrow-from v y) v)))))
 
 ; a = test, value, test, value, ..., default. `if` is the 3-element case.
 (sig gen-cond (Fn [Int Int] Int))
@@ -589,28 +957,33 @@
       (gen a)
       (do
         (emit-if (gen-as a t-bool (line-of n)))
-        (let [x (gen (next a)) t (type-of x) s 0]
-          (do (when (/= t t-unit) (do (set! s (new-slot t)) (emit-store x s)))
-              (emit "  } else {\n")
-              (let [y (gen-cond n (next (next a)))]
-                (do (expect y t (line-of n))
-                    (when (/= t t-unit) (emit-store y s))
-                    (emit "  }\n")
-                    (if (/= t t-unit) (emit-load s t) 0)))))))))
+        (moves-push)
+        (let [depth env-count
+              x (gen (next a))
+              s (branch-else depth x (line-of n))
+              y (gen-cond n (next (next a)))]
+          (branch-end depth x y s (line-of n)))))))
 
 (sig gen-when (Fn [Int Int] Int))
 (defn gen-when [n a]
   (do (emit-if (gen-as a t-bool (line-of n)))
-      (gen (next a))
+      (moves-push)
+      (gen-discard (next a))
+      (moves-merge)
       (emit "  }\n")
       0))
 
 (sig gen-while (Fn [Int Int] Int))
 (defn gen-while [n a]
   (do (emit "  scf.while : () -> () {\n")
-      (let [c (gen-as a t-bool (line-of n))]
-        (do (emit "  scf.condition(") (emit-val c) (emit ")\n  } do {\n")))
-      (gen (next a))
+      (moves-push)
+      (let [depth env-count c (gen-as a t-bool (line-of n))]
+        (do (scope-end depth c (line-of n))
+            (check-loop-moves (line-of n))
+            (emit "  scf.condition(") (emit-val c) (emit ")\n  } do {\n")))
+      (gen-discard (next a))
+      (check-loop-moves (line-of n))
+      (moves-merge)
       (emit "  scf.yield\n  }\n")
       0))
 
@@ -619,7 +992,10 @@
   (let [x (gen-as a t-bool (line-of n)) s (new-slot t-bool)]
     (do (emit-store x s)
         (emit-if (if is-and x (emit-not x)))
-        (emit-store (gen-as (next a) t-bool (line-of n)) s)
+        (moves-push)
+        (let [depth env-count y (gen-as (next a) t-bool (line-of n))]
+          (do (emit-store y s) (scope-end depth y (line-of n))))
+        (moves-merge)
         (emit "  }\n")
         (emit-load s t-bool))))
 
@@ -629,9 +1005,12 @@
     (expect-name name (line-of n))
     (let [v (gen (next name)) s (value name) e (lookup s) t (Pointer.get sym-type s)]
       (do
-        (cond (and (>= e 0) (Pointer.get env-slot e))
+        (cond (and (>= e 0) (Pointer.get env-mut e))
               (do (expect v (Pointer.get env-type e) (line-of n))
-                  (emit-store v (Pointer.get env-val e)))
+                  (when (managed (type-of v)) (check-unborrowed e (line-of n)))
+                  (emit-drop (Pointer.get env-val e) (type-of v))
+                  (emit-store v (Pointer.get env-val e))
+                  (Pointer.set! env-moved e false))
               (and (< e 0) (= (Pointer.get sym-kind s) g-var))
               (do (expect v t (line-of n))
                   (emit-store v (emit-address s t)))
@@ -671,45 +1050,369 @@
 (sig gen-offset (Fn [Int Int] Int))
 (defn gen-offset [n a]
   (let [p (gen a) i (gen (next a)) t (type-of p)]
-    (do (when (< t 4) (die-type (line-of n) "expected a pointer, got " t))
+    (do (when (/= (ty-kind t) ty-ptr) (die-type (line-of n) "expected a pointer, got " t))
         (expect i t-int (line-of n))
-        (let [v (fresh t)]
-          (do (emit "llvm.getelementptr ") (emit-val p) (put \[) (emit-val i)
-              (emit "] : (!llvm.ptr, i64) -> !llvm.ptr, ") (emit-type (- t 4))
-              (put \newline)
-              v)))))
+        (emit-element p i (ty-arg t) t))))
+
+; Raw memory has no owner, so managed values cannot go through it.
+(sig check-raw (Fn [Int Int] Unit))
+(defn check-raw [n t]
+  (when (managed t) (die-type (line-of n) "needs an owner, cannot be used here: " t)))
 
 (sig gen-pointer-get (Fn [Int Int] Int))
 (defn gen-pointer-get [n a]
-  (let [p (gen-offset n a)] (emit-load p (- (type-of p) 4))))
+  (let [p (gen-offset n a) t (ty-arg (type-of p))]
+    (do (check-raw n t) (emit-load p t))))
 
 (sig gen-pointer-set (Fn [Int Int] Int))
 (defn gen-pointer-set [n a]
-  (let [p (gen-offset n a)]
-    (do (emit-store (gen-as (next (next a)) (- (type-of p) 4) (line-of n)) p)
+  (let [p (gen-offset n a) t (ty-arg (type-of p))]
+    (do (check-raw n t)
+        (emit-store (gen-as (next (next a)) t (line-of n)) p)
         0)))
 
-; Argument values are kept on the env stack, unnamed, until the call is emitted.
+; ------------------------------------------------------------ arrays
+
+(sig gen-array (Fn [Int Int] Int))
+(defn gen-array [n first]
+  (let [base arg-count a first len (chain-len first) i 0]
+    (do
+      (when (= first 0) (die (line-of n) "empty array needs a type: (the (Array T) [])"))
+      (while (/= a 0)
+        (do (push-arg (gen a))
+            (expect (Pointer.get arg-val (- arg-count 1))
+                    (type-of (Pointer.get arg-val base)) (line-of n))
+            (set! a (next a))))
+      (set! arg-count base)
+      (when (= first-array-line 0) (set! first-array-line (line-of n)))
+      (let [t (type-of (Pointer.get arg-val base))]
+        (do
+          (when (or (= t t-unit) (is-ref t)) (die-type (line-of n) "cannot store in an array: " t))
+          (let [count (emit-const t-int len)
+                bytes (emit-binary t-int "arith.muli" "" count (emit-size t))
+                data (fresh (make-type ty-ptr t))]
+            (do
+              (emit "func.call @\".alloc\"(") (emit-val bytes) (emit ") : (i64) -> !llvm.ptr\n")
+              (while (< i len)
+                (do (emit-store (Pointer.get arg-val (+ base i))
+                                (emit-element data (emit-const t-int i) t (type-of data)))
+                    (set! i (+ i 1))))
+              (emit-insert
+                (emit-insert (emit-insert (emit-zero (make-type ty-array t)) data 0) count 1)
+                count 2))))))))
+
+(sig check-array (Fn [Int Int] Unit))
+(defn check-array [n t]
+  (when (/= (ty-kind t) ty-array) (die-type (line-of n) "expected an array, got " t)))
+
+; Generate a reference to an array.
+(sig gen-array-ref (Fn [Int Int] Int))
+(defn gen-array-ref [n a]
+  (let [r (gen a) t (type-of r)]
+    (do (when (not (is-ref t)) (die-type (line-of n) "expected a reference, got " t))
+        (check-array n (ty-arg t))
+        r)))
+
+; Reference to element i of the array at p, bounds checked.
+(sig emit-nth (Fn [Int Int Int] Int))
+(defn emit-nth [p i t]
+  (let [size (emit-size t) v (fresh (make-type ty-ref t))]
+    (do (emit "func.call @\".nth\"(") (emit-val p) (emit ", ") (emit-val i) (emit ", ")
+        (emit-val size) (emit ") : (!llvm.ptr, i64, i64) -> !llvm.ptr\n")
+        v)))
+
+(sig gen-length (Fn [Int Int] Int))
+(defn gen-length [n a]
+  (let [r (gen-array-ref n a)]
+    (emit-load (emit-member r (ty-arg (type-of r)) 1 (type-of r)) t-int)))
+
+(sig gen-raw (Fn [Int Int] Int))
+(defn gen-raw [n a]
+  (let [r (gen-array-ref n a) t (ty-arg (type-of r))]
+    (emit-load (emit-member r t 0 (type-of r)) (make-type ty-ptr (ty-arg t)))))
+
+(sig gen-nth (Fn [Int Int] Int))
+(defn gen-nth [n a]
+  (let [base arg-count
+        r (push-arg (gen-array-ref n a))
+        i (gen-as (next a) t-int (line-of n))
+        v (emit-nth r i (ty-arg (ty-arg (type-of r))))]
+    (do (set! arg-count base) (borrow-from v r) v)))
+
+(sig gen-push-back (Fn [Int Int] Int))
+(defn gen-push-back [n a]
+  (let [array (gen a) t (type-of array)]
+    (do
+      (check-array n t)
+      (let [x (gen-as (next a) (ty-arg t) (line-of n)) size (emit-size (ty-arg t)) grown (fresh t)]
+        (do
+          (emit "func.call @\".grow\"(") (emit-val array) (emit ", ") (emit-val size)
+          (emit ") : (") (emit-type t) (emit ", i64) -> ") (emit-type t) (put \newline)
+          (let [data (emit-extract grown 0 (make-type ty-ptr (ty-arg t)))
+                len (emit-extract grown 1 t-int)]
+            (do (emit-store x (emit-element data len (ty-arg t) (type-of data)))
+                (emit-insert grown
+                             (emit-binary t-int "arith.addi" "" len (emit-const t-int 1))
+                             1))))))))
+
+; Array.aset: owned array in, owned array out.
+(sig gen-aset (Fn [Int Int] Int))
+(defn gen-aset [n a]
+  (let [array (gen a) t (type-of array)]
+    (do
+      (check-array n t)
+      (let [i (gen-as (next a) t-int (line-of n))
+            x (gen-as (next (next a)) (ty-arg t) (line-of n))
+            slot (spill array)
+            p (emit-nth slot i (ty-arg t))]
+        (do (emit-drop p (ty-arg t)) (emit-store x p) (emit-load slot t))))))
+
+; Array.aset!: in place. References are shared, so another one may point into
+; the old element; that is only harmless if the element owns nothing.
+(sig gen-aset-ref (Fn [Int Int] Int))
+(defn gen-aset-ref [n a]
+  (let [base arg-count r (push-arg (gen-array-ref n a)) t (ty-arg (ty-arg (type-of r)))]
+    (do
+      (check-raw n t)
+      (let [i (gen-as (next a) t-int (line-of n))
+            x (gen-as (next (next a)) t (line-of n))]
+        (emit-store x (emit-nth r i t)))
+      (set! arg-count base)
+      0)))
+
+; ------------------------------------------------------------ structs & sums
+
+; Position of the last dot of a symbol, or -1.
+(sig last-dot (Fn [Int] Int))
+(defn last-dot [s]
+  (let [i (- (Pointer.get sym-len s) 1)]
+    (do (while (and (>= i 0) (/= (Pointer.get src (+ (Pointer.get sym-off s) i)) \.))
+          (set! i (- i 1)))
+        i)))
+
+; For a symbol like Type.member: the type, or 0.
+(sig member-type (Fn [Int] Int))
+(defn member-type [s]
+  (let [dot (last-dot s) t 4 found 0]
+    (do (while (and (= found 0) (< t type-count))
+          (do (when (and (is-data t)
+                         (and (= dot (Pointer.get sym-len (ty-arg t)))
+                              (same-bytes (Pointer.add src (Pointer.get sym-off s))
+                                          (Pointer.add src (Pointer.get sym-off (ty-arg t)))
+                                          dot)))
+                (set! found t))
+              (set! t (+ t 1))))
+        found)))
+
+; Is this piece of source the name of symbol s?
+(sig source-is-sym (Fn [Int Int Int] Bool))
+(defn source-is-sym [off len s]
+  (and (= len (Pointer.get sym-len s))
+       (same-bytes (Pointer.add src off) (Pointer.add src (Pointer.get sym-off s)) len)))
+
+; Variant constructed by Type.<name>, or -1.
+(sig find-variant (Fn [Int Int Int] Int))
+(defn find-variant [t off len]
+  (let [i (Pointer.get type-variant t) end (+ i (Pointer.get type-variants t))]
+    (if (= (ty-kind t) ty-struct)
+      (if (source-is off len "init") i -1)
+      (do (while (and (< i end) (not (source-is-sym off len (Pointer.get variant-sym i))))
+            (set! i (+ i 1)))
+          (if (< i end) i -1)))))
+
+(sig find-field (Fn [Int Int Int] Int))
+(defn find-field [t off len]
+  (let [i (Pointer.get type-field t) end (+ i (Pointer.get type-fields t))]
+    (if (= (ty-kind t) ty-sum)
+      -1
+      (do (while (and (< i end) (not (source-is-sym off len (Pointer.get field-sym i))))
+            (set! i (+ i 1)))
+          (if (< i end) i -1)))))
+
+; Index of a field in the LLVM struct. A sum starts with its tag.
+(sig field-index (Fn [Int Int] Int))
+(defn field-index [t f]
+  (+ (- f (Pointer.get type-field t)) (if (= (ty-kind t) ty-sum) 1 0)))
+
+(sig gen-construct (Fn [Int Int Int Int] Int))
+(defn gen-construct [n t variant first]
+  (let [base arg-count a first f (Pointer.get variant-field variant) i 0
+        len (Pointer.get variant-fields variant)]
+    (do
+      (arity n len)
+      (while (/= a 0)
+        (do (push-arg (gen-as a (Pointer.get field-type (+ f (- arg-count base))) (line-of n)))
+            (set! a (next a))))
+      (set! arg-count base)
+      (let [v (emit-zero t)]
+        (do
+          (when (= (ty-kind t) ty-sum)
+            (set! v (emit-insert v (emit-const t-int (- variant (Pointer.get type-variant t))) 0)))
+          (while (< i len)
+            (do (set! v (emit-insert v (Pointer.get arg-val (+ base i)) (field-index t (+ f i))))
+                (set! i (+ i 1))))
+          v)))))
+
+(sig gen-field (Fn [Int Int Int Int] Int))
+(defn gen-field [n t f a]
+  (do (arity n 1)
+      (let [r (gen-as a (make-type ty-ref t) (line-of n))
+            v (emit-member r t (field-index t f) (make-type ty-ref (Pointer.get field-type f)))]
+        (do (borrow-from v r) v))))
+
+; Type.set-field: owned value in, owned value out.
+(sig gen-set-field (Fn [Int Int Int Int] Int))
+(defn gen-set-field [n t f a]
+  (do (arity n 2)
+      (let [ft (Pointer.get field-type f)
+            v (gen-as a t (line-of n))
+            x (gen-as (next a) ft (line-of n))
+            slot (spill v)
+            p (emit-member slot t (field-index t f) (make-type ty-ref ft))]
+        (do (emit-drop p ft) (emit-store x p) (emit-load slot t)))))
+
+; Type.set-field!: in place, see gen-aset-ref.
+(sig gen-set-field-ref (Fn [Int Int Int Int] Int))
+(defn gen-set-field-ref [n t f a]
+  (do (arity n 2)
+      (check-raw n (Pointer.get field-type f))
+      (let [base arg-count
+            r (push-arg (gen-as a (make-type ty-ref t) (line-of n)))
+            x (gen-as (next a) (Pointer.get field-type f) (line-of n))]
+        (do (emit-store x (emit-member r t (field-index t f) (type-of r)))
+            (set! arg-count base)
+            0))))
+
+; Call of a function that deftype provides.
+(sig gen-member (Fn [Int Int Int Int] Int))
+(defn gen-member [n s t a]
+  (let [skip (+ (last-dot s) 1)
+        off (+ (Pointer.get sym-off s) skip)
+        len (- (Pointer.get sym-len s) skip)
+        variant (find-variant t off len)
+        field (find-field t off len)
+        setter (and (> len 4) (same-bytes (Pointer.add src off) "set-" 4))
+        set (if setter (find-field t (+ off 4) (- len 4)) -1)
+        set-ref (if (and setter (= (Pointer.get src (+ off (- len 1))) \!))
+                  (find-field t (+ off 4) (- len 5))
+                  -1)]
+    (cond (>= variant 0) (gen-construct n t variant a)
+          (>= field 0) (gen-field n t field a)
+          (>= set 0) (gen-set-field n t set a)
+          (>= set-ref 0) (gen-set-field-ref n t set-ref a)
+          (do (die-sym (line-of n) "unknown function" s) 0))))
+
+; Variant matched by pattern (Type.Variant names...) of sum type t.
+(sig pattern-variant (Fn [Int Int] Int))
+(defn pattern-variant [p t]
+  (let [variant -1]
+    (do
+      (when (and (= (kind p) k-list) (= (kind (value p)) k-sym))
+        (let [s (value (value p)) skip (+ (last-dot s) 1)]
+          (when (= (member-type s) t)
+            (set! variant (find-variant t (+ (Pointer.get sym-off s) skip)
+                                        (- (Pointer.get sym-len s) skip))))))
+      (when (< variant 0) (die-type (line-of p) "not a pattern for " t))
+      (arity p (Pointer.get variant-fields variant))
+      variant)))
+
+(sig check-exhaustive (Fn [Int Int Int] Unit))
+(defn check-exhaustive [n cases t]
+  (let [i (Pointer.get type-variant t) end (+ i (Pointer.get type-variants t))]
+    (do
+      (when (or (= cases 0) (/= (mod (chain-len cases) 2) 0)) (die (line-of n) "bad match"))
+      (while (< i end)
+        (let [c cases covered false]
+          (do
+            (while (/= c 0)
+              (do (when (or (node-is c "_") (= i (if (node-is c "_") -1 (pattern-variant c t))))
+                    (set! covered true))
+                  (set! c (next (next c)))))
+            (when (not covered)
+              (die-sym (line-of n) "match does not cover" (Pointer.get variant-sym i)))
+            (set! i (+ i 1))))))))
+
+; Bind the fields of the value of type t at p. By reference if r is a reference
+; (then p = r), else by moving them out of p.
+(sig bind-pattern (Fn [Int Int Int Int] Unit))
+(defn bind-pattern [pattern t p r]
+  (when (not (node-is pattern "_"))
+    (let [name (next (value pattern))
+          f (Pointer.get variant-field (pattern-variant pattern t))]
+      (while (/= name 0)
+        (do
+          (expect-name name (line-of pattern))
+          (when (not (node-is name "_"))
+            (let [ft (Pointer.get field-type f)
+                  fp (emit-member p t (field-index t f) (make-type ty-ref ft))]
+              (if (is-ref (type-of r))
+                (do (borrow-from fp r) (bind-value (value name) fp))
+                (let [v (emit-load fp ft)]
+                  (do (when (managed ft) (emit-store (emit-zero ft) fp))
+                      (bind-value (value name) v))))))
+          (set! name (next name))
+          (set! f (+ f 1)))))))
+
+(sig gen-case (Fn [Int Int Int Int] Int))
+(defn gen-case [c t p r]
+  (do (bind-pattern c t p r) (gen (next c))))
+
+(sig gen-cases (Fn [Int Int Int Int Int Int] Int))
+(defn gen-cases [n c t p r tag]
+  (let [depth env-count rest (next (next c))]
+    (if (or (= rest 0) (node-is c "_"))
+      ; Exhaustive, so the last case needs no test.
+      (let [v (gen-case c t p r)] (do (scope-end depth v (line-of n)) v))
+      (let [index (emit-const t-int (- (pattern-variant c t) (Pointer.get type-variant t)))]
+        (do
+          (emit-if (emit-binary t-bool "arith.cmpi " "eq," tag index))
+          (moves-push)
+          (let [x (gen-case c t p r)
+                s (branch-else depth x (line-of n))
+                y (gen-cases n rest t p r tag)]
+            (branch-end depth x y s (line-of n))))))))
+
+(sig gen-match (Fn [Int Int Bool] Int))
+(defn gen-match [n a by-ref]
+  (let [r (gen a) t (type-of r)]
+    (do
+      (when (/= by-ref (is-ref t))
+        (die-type (line-of n) (if by-ref "match-ref needs a reference, got "
+                                         "match needs a value, use match-ref for ") t))
+      (when by-ref (set! t (ty-arg t)))
+      (when (/= (ty-kind t) ty-sum) (die-type (line-of n) "cannot match " t))
+      (check-exhaustive n (next a) t)
+      (let [depth env-count p r]
+        (do
+          ; Whatever the patterns do not take out is dropped with this temporary.
+          (when (not by-ref)
+            (do (bind-value -1 r) (set! p (Pointer.get env-val depth))))
+          (let [tag (emit-load (emit-member p t 0 (make-type ty-ref t-int)) t-int)
+                v (gen-cases n (next a) t p r tag)]
+            (do (scope-end depth v (line-of n)) v)))))))
+
 (sig gen-call (Fn [Int Int Int] Int))
 (defn gen-call [n s a]
   (do
     (when (/= (Pointer.get sym-kind s) g-fn) (die-sym (line-of n) "unknown function" s))
     (arity n (chain-len (Pointer.get sym-params s)))
-    (let [depth env-count arg a param (Pointer.get sym-params s)
+    (let [base arg-count arg a param (Pointer.get sym-params s)
           ret (Pointer.get sym-type s) r 0]
       (do
         (while (/= arg 0)
-          (do (push-env -1 (gen-as arg (parse-type param) (line-of n)) 0 false)
+          (do (push-arg (gen-as arg (parse-type param) (line-of n)))
               (set! arg (next arg))
               (set! param (next param))))
         (if (= ret t-unit) (emit "  ") (set! r (fresh ret)))
         (emit "func.call ") (emit-link s) (put \()
-        (let [i depth]
-          (while (< i env-count)
-            (do (when (> i depth) (emit ", "))
-                (emit-val (Pointer.get env-val i))
+        (let [i base]
+          (while (< i arg-count)
+            (do (when (> i base) (emit ", "))
+                (emit-val (Pointer.get arg-val i))
+                ; A returned reference may borrow from any reference passed in.
+                (when (is-ref ret) (borrow-from r (Pointer.get arg-val i)))
                 (set! i (+ i 1)))))
-        (set! env-count depth)
+        (set! arg-count base)
         (emit ") : (") (emit-type-chain (Pointer.get sym-params s))
         (emit ") -> ") (emit-type ret) (put \newline)
         r))))
@@ -746,6 +1449,17 @@
         (sym-is h "Pointer.add") (do (arity n 2) (gen-offset n a))
         (sym-is h "Pointer.get") (do (arity n 2) (gen-pointer-get n a))
         (sym-is h "Pointer.set!") (do (arity n 3) (gen-pointer-set n a))
+        (sym-is h "the") (do (arity n 2) (gen-the n a))
+        (sym-is h "match") (if (= a 0) (do (die (line-of n) "bad match") 0) (gen-match n a false))
+        (sym-is h "match-ref") (if (= a 0) (do (die (line-of n) "bad match") 0) (gen-match n a true))
+        (sym-is h "Array.length") (do (arity n 1) (gen-length n a))
+        (sym-is h "Array.nth") (do (arity n 2) (gen-nth n a))
+        (sym-is h "Array.push-back") (do (arity n 2) (gen-push-back n a))
+        (sym-is h "Array.aset") (do (arity n 3) (gen-aset n a))
+        (sym-is h "Array.aset!") (do (arity n 3) (gen-aset-ref n a))
+        (sym-is h "Array.unsafe-raw") (do (arity n 1) (gen-raw n a))
+        (and (= (Pointer.get sym-kind h) g-none) (/= (member-type h) 0))
+        (gen-member n h (member-type h) a)
         (gen-call n h a)))))
 
 ; ------------------------------------------------------------ top level
@@ -771,8 +1485,9 @@
 
 (sig declare-static (Fn [Int Int Int Int] Unit))
 (defn declare-static [f s t len]
-  (do (when (or (= t t-unit) (<= len 0)) (die (line-of f) "bad static"))
-      (add-global s g-static (+ t 4) (line-of f))
+  (do (when (or (or (= t t-unit) (is-ref t)) (<= len 0)) (die (line-of f) "bad static"))
+      (when (managed t) (die-type (line-of f) "needs an owner, cannot be used here: " t))
+      (add-global s g-static (make-type ty-ptr t) (line-of f))
       (emit "llvm.mlir.global internal ") (emit-link s) (emit "() : ")
       (emit-array-type len t)
       (emit " {\n  %z = llvm.mlir.zero : ") (emit-array-type len t)
@@ -810,27 +1525,117 @@
               (emit-type-chain (value args)) (emit ") -> ")
               (emit-type (Pointer.get sym-type s)) (put \newline)))))))
 
-(sig declare (Fn [Int] Unit))
-(defn declare [f]
+; Check the shape of a top-level form.
+(sig check-top (Fn [Int] Unit))
+(defn check-top [f]
   (do
     (when (or (/= (kind f) k-list) (/= (kind (value f)) k-sym))
       (die (line-of f) "bad top-level form"))
-    (let [head (value f) name (next head) is-defn (node-is head "defn")]
+    (let [head (value f) name (next head)]
+      (cond
+        (node-is head "deftype")
+        (when (< (chain-len head) 3) (arity f 2))
+        (form-is f "register" 4)
+        (when (/= (kind (next (next name))) k-str) (die (line-of f) "bad register"))
+        (or (node-is head "sig") (or (node-is head "register") (node-is head "def")))
+        (arity f 2)
+        (node-is head "defn")
+        (arity f 3)
+        (die-sym (line-of f) "unknown top-level form" (value head))))
+    (expect-name (next (value f)) (line-of f))))
+
+(sig declare (Fn [Int] Unit))
+(defn declare [f]
+  (let [head (value f) name (next head)]
+    (when (not (or (node-is head "defn") (node-is head "deftype")))
       (do
-        (when (not (or (or is-defn (node-is head "sig"))
-                       (or (node-is head "register") (node-is head "def"))))
-          (die-sym (line-of f) "unknown top-level form" (value head)))
-        (if (form-is f "register" 4)
-          (when (/= (kind (next (next name))) k-str) (die (line-of f) "bad register"))
-          (arity f (if is-defn 3 2)))
-        (expect-name name (line-of f))
-        (when (not is-defn)
-          (do
-            (when (/= (Pointer.get sym-kind (value name)) g-none)
-              (die-sym (line-of f) "already defined" (value name)))
-            (if (node-is head "def")
-              (declare-def f (value name) (next name))
-              (declare-fn f (value name) (next name)))))))))
+        (when (/= (Pointer.get sym-kind (value name)) g-none)
+          (die-sym (line-of f) "already defined" (value name)))
+        (if (node-is head "def")
+          (declare-def f (value name) (next name))
+          (declare-fn f (value name) (next name)))))))
+
+(sig declare-type (Fn [Int] Unit))
+(defn declare-type [f]
+  (let [name (next (value f)) s (value name)]
+    (do
+      (when (or (/= (Pointer.get sym-typedef s) 0)
+                (or (or (node-is name "Unit") (node-is name "Bool"))
+                    (or (or (node-is name "Byte") (node-is name "Int"))
+                        (or (node-is name "Array") (node-is name "Pointer")))))
+        (die-sym (line-of f) "already defined" s))
+      (Pointer.set! sym-typedef s
+                    (new-type (if (= (kind (next name)) k-arr) ty-struct ty-sum) s)))))
+
+(sig add-field (Fn [Int Int Int] Unit))
+(defn add-field [t s n]
+  (let [ft (parse-element n)]
+    (do (check-room field-count max-fields)
+        (when (and (is-data ft) (not (Pointer.get type-done ft)))
+          (die-sym (line-of n) "type must be defined earlier, or used through Array" (ty-arg ft)))
+        (Pointer.set! field-type field-count ft)
+        (Pointer.set! field-sym field-count s)
+        (set! field-count (+ field-count 1))
+        (Pointer.set! type-fields t (+ (Pointer.get type-fields t) 1))
+        (when (managed ft) (Pointer.set! type-managed t true)))))
+
+(sig add-variant (Fn [Int Int] Unit))
+(defn add-variant [t s]
+  (do (check-room variant-count max-variants)
+      (Pointer.set! variant-sym variant-count s)
+      (Pointer.set! variant-field variant-count field-count)
+      (set! variant-count (+ variant-count 1))
+      (Pointer.set! type-variants t (+ (Pointer.get type-variants t) 1))))
+
+(sig end-variant (Fn [] Unit))
+(defn end-variant []
+  (let [i (- variant-count 1)]
+    (Pointer.set! variant-fields i (- field-count (Pointer.get variant-field i)))))
+
+(sig define-struct (Fn [Int Int Int] Unit))
+(defn define-struct [f t first]
+  (let [n first]
+    (do
+      (when (or (/= (chain-len (value f)) 3) (/= (mod (chain-len first) 2) 0))
+        (die (line-of f) "bad deftype"))
+      (add-variant t 0)
+      (while (/= n 0)
+        (do (expect-name n (line-of f))
+            (when (>= (find-field t (Pointer.get sym-off (value n)) (Pointer.get sym-len (value n))) 0)
+              (die-sym (line-of f) "already defined" (value n)))
+            (add-field t (value n) (next n))
+            (set! n (next (next n)))))
+      (end-variant))))
+
+; A variant is (Name [types...]), or just Name.
+(sig define-sum (Fn [Int Int Int] Unit))
+(defn define-sum [f t first]
+  (let [n first]
+    (while (/= n 0)
+      (let [name (if (= (kind n) k-list) (value n) n)]
+        (do
+          (expect-name name (line-of f))
+          (when (and (= (kind n) k-list)
+                     (or (/= (chain-len name) 2) (/= (kind (next name)) k-arr)))
+            (die (line-of f) "bad deftype"))
+          (when (>= (find-variant t (Pointer.get sym-off (value name)) (Pointer.get sym-len (value name))) 0)
+            (die-sym (line-of f) "already defined" (value name)))
+          (add-variant t (value name))
+          (when (= (kind n) k-list)
+            (let [p (value (next name))]
+              (while (/= p 0) (do (add-field t 0 p) (set! p (next p))))))
+          (end-variant)
+          (set! n (next n)))))))
+
+(sig define-type (Fn [Int] Unit))
+(defn define-type [f]
+  (let [name (next (value f)) t (Pointer.get sym-typedef (value name))]
+    (do (Pointer.set! type-variant t variant-count)
+        (Pointer.set! type-field t field-count)
+        (if (= (ty-kind t) ty-struct)
+          (define-struct f t (value (next name)))
+          (define-sum f t (next name)))
+        (Pointer.set! type-done t true))))
 
 (sig define (Fn [Int] Unit))
 (defn define [f]
@@ -844,6 +1649,7 @@
                 (/= (chain-len (value params)) (chain-len (Pointer.get sym-params s))))
         (die (line-of f) "parameters do not match sig"))
       (set! env-count 0)
+      (set! arg-count 0)
       (set! val-count 1)
       (set! body-len 0)
       (emit "func.func ") (emit-link s) (put \()
@@ -851,17 +1657,28 @@
         (while (/= p 0)
           (do (expect-name p (line-of f))
               (let [v (new-val (parse-type t))]
-                (do (push-env (value p) v (type-of v) false)
-                    (emit-val v) (emit ": ") (emit-type (type-of v))))
+                (do (emit-val v) (emit ": ") (emit-type (type-of v))))
               (set! p (next p))
               (set! t (next t))
               (when (/= p 0) (emit ", ")))))
       (emit ") -> ") (emit-type ret) (emit " {\n  %one = arith.constant 1 : i64\n")
       (set! to-body true)
+      (let [p (value params) v 1]
+        (while (/= p 0)
+          (let [t (type-of v)]
+            (do (if (or (managed t) (is-data t))
+                  (do (bind-value (value p) v)
+                      (Pointer.set! env-mut (- env-count 1) false))
+                  (push-env (value p) v t false false))
+                (set! p (next p))
+                (set! v (+ v 1))))))
       (let [v (gen (next params))]
         (if (= ret t-unit)
-          (emit "  func.return\n}\n")
+          (do (drop-value v)
+              (scope-end 0 0 (line-of f))
+              (emit "  func.return\n}\n"))
           (do (expect v ret (line-of f))
+              (scope-end 0 v (line-of f))
               (emit "  func.return ") (emit-val v) (emit " : ") (emit-type ret)
               (emit "\n}\n"))))
       (set! to-body false)
@@ -877,6 +1694,177 @@
         (do (when (not (Pointer.get sym-defined s))
               (die-sym (Pointer.get sym-line s) "sig without defn" s))
             (set! i (+ i 1)))))))
+
+; ------------------------------------------------------------ generated functions
+; Every managed type t gets .drop<t> and .copy<t>, which take a pointer to the
+; value. Inactive variant fields are zero, so neither needs to look at the tag.
+
+(sig emit-internal (Fn [] Unit))
+(defn emit-internal []
+  (emit " attributes {llvm.linkage = #llvm.linkage<internal>} {\n"))
+
+(sig begin-helper (Fn [] Int))
+(defn begin-helper []
+  (do (set! val-count 1) (new-val (make-type ty-ptr t-byte))))
+
+(sig emit-for-elements (Fn [Int] Int))
+(defn emit-for-elements [len]
+  (let [zero (emit-const t-int 0) one (emit-const t-int 1) i (new-val t-int)]
+    (do (emit "  scf.for ") (emit-val i) (emit " = ") (emit-val zero) (emit " to ")
+        (emit-val len) (emit " step ") (emit-val one) (emit " : i64 {\n")
+        i)))
+
+(sig emit-drop-fn (Fn [Int] Unit))
+(defn emit-drop-fn [t]
+  (let [p (begin-helper)]
+    (do
+      (emit "func.func private @\".drop") (emit-int t) (emit "\"(%v1: !llvm.ptr)")
+      (emit-internal)
+      (if (= (ty-kind t) ty-array)
+        (let [et (ty-arg t) ptr (make-type ty-ptr et) array (emit-load p t)
+              data (emit-extract array 0 ptr)]
+          (do
+            (when (managed et)
+              (let [i (emit-for-elements (emit-extract array 1 t-int))]
+                (do (emit-drop (emit-element data i et ptr) et) (emit "  }\n"))))
+            (emit "  func.call @\".free\"(") (emit-val data) (emit ") : (!llvm.ptr) -> ()\n")))
+        (let [f (Pointer.get type-field t) end (+ f (Pointer.get type-fields t))]
+          (while (< f end)
+            (do (when (managed (Pointer.get field-type f))
+                  (emit-drop (emit-member p t (field-index t f) (type-of p))
+                             (Pointer.get field-type f)))
+                (set! f (+ f 1))))))
+      (emit "  func.return\n}\n"))))
+
+(sig emit-copy-array (Fn [Int Int] Int))
+(defn emit-copy-array [p t]
+  (let [et (ty-arg t) ptr (make-type ty-ptr et) array (emit-load p t)
+        data (emit-extract array 0 ptr) len (emit-extract array 1 t-int)
+        bytes (emit-binary t-int "arith.muli" "" len (emit-size et))
+        new (fresh ptr)]
+    (do
+      (emit "func.call @\".alloc\"(") (emit-val bytes) (emit ") : (i64) -> !llvm.ptr\n")
+      (let [i (emit-for-elements len)]
+        (do (emit-store (emit-copy (emit-element data i et ptr) et) (emit-element new i et ptr))
+            (emit "  }\n")))
+      (emit-insert (emit-insert array new 0) len 2))))
+
+(sig emit-copy-fn (Fn [Int] Unit))
+(defn emit-copy-fn [t]
+  (let [p (begin-helper) v 0]
+    (do
+      (emit "func.func private @\".copy") (emit-int t) (emit "\"(%v1: !llvm.ptr) -> ")
+      (emit-type t) (emit-internal)
+      (if (= (ty-kind t) ty-array)
+        (set! v (emit-copy-array p t))
+        (let [f (Pointer.get type-field t) end (+ f (Pointer.get type-fields t))]
+          (do
+            (set! v (emit-load p t))
+            (while (< f end)
+              (let [ft (Pointer.get field-type f)]
+                (do (when (managed ft)
+                      (set! v (emit-insert v
+                                           (emit-copy (emit-member p t (field-index t f) (type-of p)) ft)
+                                           (field-index t f))))
+                    (set! f (+ f 1))))))))
+      (emit "  func.return ") (emit-val v) (emit " : ") (emit-type t) (emit "\n}\n"))))
+
+; The program's own function with this name and one parameter, or -1.
+(sig find-hook (Fn [(Ptr Byte) Int Int] Int))
+(defn find-hook [name param ret]
+  (let [i 0]
+    (do (while (and (< i sym-count) (not (sym-is i name))) (set! i (+ i 1)))
+        (cond (= i sym-count) -1
+              (/= (Pointer.get sym-kind i) g-fn) -1
+              (/= (chain-len (Pointer.get sym-params i)) 1) -1
+              (/= (parse-type (Pointer.get sym-params i)) param) -1
+              (/= (Pointer.get sym-type i) ret) -1
+              i))))
+
+(sig emit-array-support (Fn [] Unit))
+(defn emit-array-support []
+  (let [bytes (make-type ty-ptr t-byte)
+        alloc (find-hook "alloc" t-int bytes)
+        dealloc (find-hook "dealloc" bytes t-unit)]
+    (do
+      (when (or (< alloc 0) (< dealloc 0))
+        (die first-array-line "Array needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)"))
+      ; Null for 0 bytes, trap when out of memory.
+      (emit "func.func private @\".alloc\"(%n: i64) -> !llvm.ptr") (emit-internal)
+      (emit "  %zero = arith.constant 0 : i64
+  %null = llvm.mlir.zero : !llvm.ptr
+  %empty = arith.cmpi eq, %n, %zero : i64
+  %r = scf.if %empty -> (!llvm.ptr) {
+    scf.yield %null : !llvm.ptr
+  } else {
+    %p = func.call ") (emit-link alloc) (emit "(%n) : (i64) -> !llvm.ptr
+    %failed = llvm.icmp \"eq\" %p, %null : !llvm.ptr
+    scf.if %failed {
+      \"llvm.intr.trap\"() : () -> ()
+    }
+    scf.yield %p : !llvm.ptr
+  }
+  func.return %r : !llvm.ptr
+}
+")
+      (emit "func.func private @\".free\"(%p: !llvm.ptr)") (emit-internal)
+      (emit "  %null = llvm.mlir.zero : !llvm.ptr
+  %some = llvm.icmp \"ne\" %p, %null : !llvm.ptr
+  scf.if %some {
+    func.call ") (emit-link dealloc) (emit "(%p) : (!llvm.ptr) -> ()
+  }
+  func.return
+}
+")
+      ; Address of an element, trap when out of bounds.
+      (emit "func.func private @\".nth\"(%a: !llvm.ptr, %i: i64, %size: i64) -> !llvm.ptr")
+      (emit-internal)
+      (emit "  %array = llvm.load %a : !llvm.ptr -> !llvm.struct<(ptr, i64, i64)>
+  %data = llvm.extractvalue %array[0] : !llvm.struct<(ptr, i64, i64)>
+  %len = llvm.extractvalue %array[1] : !llvm.struct<(ptr, i64, i64)>
+  %bad = arith.cmpi uge, %i, %len : i64
+  scf.if %bad {
+    \"llvm.intr.trap\"() : () -> ()
+  }
+  %offset = arith.muli %i, %size : i64
+  %p = llvm.getelementptr %data[%offset] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  func.return %p : !llvm.ptr
+}
+")
+      ; Make room for one more element.
+      (emit "func.func private @\".grow\"(%a: !llvm.struct<(ptr, i64, i64)>, %size: i64) -> !llvm.struct<(ptr, i64, i64)>")
+      (emit-internal)
+      (emit "  %data = llvm.extractvalue %a[0] : !llvm.struct<(ptr, i64, i64)>
+  %len = llvm.extractvalue %a[1] : !llvm.struct<(ptr, i64, i64)>
+  %cap = llvm.extractvalue %a[2] : !llvm.struct<(ptr, i64, i64)>
+  %full = arith.cmpi eq, %len, %cap : i64
+  %r = scf.if %full -> (!llvm.struct<(ptr, i64, i64)>) {
+    %min = arith.constant 4 : i64
+    %double = arith.addi %cap, %cap : i64
+    %new_cap = arith.maxsi %double, %min : i64
+    %bytes = arith.muli %new_cap, %size : i64
+    %new = func.call @\".alloc\"(%bytes) : (i64) -> !llvm.ptr
+    %used = arith.muli %len, %size : i64
+    \"llvm.intr.memcpy\"(%new, %data, %used) <{isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i64) -> ()
+    func.call @\".free\"(%data) : (!llvm.ptr) -> ()
+    %a1 = llvm.insertvalue %new, %a[0] : !llvm.struct<(ptr, i64, i64)>
+    %a2 = llvm.insertvalue %new_cap, %a1[2] : !llvm.struct<(ptr, i64, i64)>
+    scf.yield %a2 : !llvm.struct<(ptr, i64, i64)>
+  } else {
+    scf.yield %a : !llvm.struct<(ptr, i64, i64)>
+  }
+  func.return %r : !llvm.struct<(ptr, i64, i64)>
+}
+"))))
+
+(sig emit-type-functions (Fn [] Unit))
+(defn emit-type-functions []
+  (let [t 4]
+    (do
+      (when (/= first-array-line 0) (emit-array-support))
+      (while (< t type-count)
+        (do (when (managed t) (do (emit-drop-fn t) (emit-copy-fn t)))
+            (set! t (+ t 1)))))))
 
 (sig unescape (Fn [Byte Int] Byte))
 (defn unescape [c line]
@@ -909,6 +1897,8 @@
 (sig main (Fn [] Int))
 (defn main []
   (do
+    (Pointer.set! val-lo 0 no-lo) ; unit borrows nothing
+    (Pointer.set! val-hi 0 -1)
     (read-source)
     (skip-blank)
     (when (not (at-end))
@@ -919,11 +1909,20 @@
             (do (let [form (read-form)]
                   (do (Pointer.set! node-next last form) (set! last form)))
                 (skip-blank)))
+          (while (/= f 0)
+            (do (check-top f)
+                (when (node-is (value f) "deftype") (declare-type f))
+                (set! f (next f))))
+          (set! f first)
+          (while (/= f 0)
+            (do (when (node-is (value f) "deftype") (define-type f)) (set! f (next f))))
+          (set! f first)
           (while (/= f 0) (do (declare f) (set! f (next f))))
           (set! f first)
           (while (/= f 0)
             (do (when (node-is (value f) "defn") (define f)) (set! f (next f)))))))
     (check-defined)
+    (emit-type-functions)
     (let [i 0]
       (while (< i str-count)
         (do (emit-string-global i (Pointer.get str-node i)) (set! i (+ i 1)))))

@@ -1,0 +1,181 @@
+; Structs, sum types, arrays, and who frees what. The allocator is written here:
+; freed blocks are poisoned and never reused, so leaks, double frees and reads of
+; freed memory all show up in the output.
+(register write (Fn [Int (Ptr Byte) Int] Int))
+
+(def heap (static Byte 4096000)) ; 1000 blocks of 4096, byte 0 is 1 while in use
+(def allocs 0)
+(def live 0)
+
+(sig alloc (Fn [Int] (Ptr Byte)))
+(defn alloc [size]
+  (let [block (Pointer.add heap (* allocs 4096))]
+    (do (when (or (> size 4000) (>= allocs 1000)) (print "TEST HEAP FULL\n"))
+        (set! allocs (+ allocs 1))
+        (set! live (+ live 1))
+        (Pointer.set! block 0 (Int.to-byte 1))
+        (Pointer.add block 16))))
+
+(sig dealloc (Fn [(Ptr Byte)] Unit))
+(defn dealloc [p]
+  (let [i 0]
+    (do (when (/= (Pointer.get p -16) (Int.to-byte 1)) (print "BAD FREE\n"))
+        (Pointer.set! p -16 (Int.to-byte 0))
+        (set! live (- live 1))
+        (while (< i 4000) (do (Pointer.set! p i (Int.to-byte 119)) (set! i (+ i 1)))))))
+
+(sig print (Fn [(Ptr Byte)] Unit))
+(defn print [s]
+  (let [n 0]
+    (do (while (/= (Pointer.get s n) (Int.to-byte 0)) (set! n (+ n 1)))
+        (write 1 s n))))
+
+(def digit (static Byte 1))
+(sig print-int (Fn [Int] Unit))
+(defn print-int [n]
+  (cond (< n 0) (do (print "-") (print-int (- 0 n)))
+        (< n 10) (do (Pointer.set! digit 0 (Int.to-byte (+ n 48))) (write 1 digit 1) ())
+        (do (print-int (/ n 10)) (print-int (mod n 10)))))
+
+; Print a result, and how many allocations are still live when they should not be.
+(sig report (Fn [(Ptr Byte) Int] Unit))
+(defn report [name n]
+  (do (print name) (print " ") (print-int n)
+      (when (/= live 0) (do (print " LIVE ") (print-int live)))
+      (print "\n")))
+
+(deftype Point [x Int y Int])
+(deftype Line [name (Array Byte) from Point to Point])
+(deftype Shape Dot (Circle [Int]) (Poly [(Array Point) Int]) Empty)
+(deftype Tree (Leaf [Int]) (Node [(Array Tree)])) ; recursive through Array
+
+(sig sum (Fn [(Ref (Array Int))] Int))
+(defn sum [xs]
+  (let [i 0 total 0]
+    (do (while (< i (Array.length xs))
+          (do (set! total (+ total @(Array.nth xs i))) (set! i (+ i 1))))
+        total)))
+
+(sig range (Fn [Int] (Array Int)))
+(defn range [n]
+  (let [xs (the (Array Int) []) i 0]
+    (do (while (< i n) (do (set! xs (Array.push-back xs i)) (set! i (+ i 1))))
+        xs)))
+
+(sig eat (Fn [(Array Int)] Int))
+(defn eat [xs] (sum &xs))
+
+; A returned reference borrows from the argument.
+(sig last (Fn [(Ref (Array Int))] (Ref Int)))
+(defn last [xs] (Array.nth xs (- (Array.length xs) 1)))
+
+(sig maybe-eat (Fn [Bool] Int))
+(defn maybe-eat [yes]
+  (let [xs (range 5)] ; dropped here only if not eaten
+    (if yes (eat xs) -1)))
+
+(sig make-line (Fn [Int] Line))
+(defn make-line [n] (Line.init [\l \n] (Point.init n 2) (Point.init 3 4)))
+
+(sig structs (Fn [] Int))
+(defn structs []
+  (let [p (Point.init 1 2)
+        q (Point.set-y p 20) ; p is plain data, so this copies
+        l (Line.set-name (make-line 7) [\a \b \c])]
+    (do (Point.set-x! &p 5)
+        (Point.set-x! (Line.to &l) 100)
+        (+ (+ (* 10000 @(Point.x &p)) (* 100 @(Point.y &q)))
+           (+ @(Point.x (Line.to &l)) (Array.length (Line.name &l)))))))
+
+(sig area (Fn [(Ref Shape)] Int))
+(defn area [s]
+  (match-ref s
+    (Shape.Circle r) (* 3 (* @r @r))
+    (Shape.Poly ps _) (Array.length ps)
+    _ 0))
+
+(sig scale (Fn [Shape] Shape))
+(defn scale [s]
+  (match s
+    (Shape.Dot) (Shape.Circle 1)
+    (Shape.Circle r) (Shape.Circle (* r 2))
+    (Shape.Poly ps n) (Shape.Poly (Array.push-back ps (Point.init n n)) (+ n 1))
+    (Shape.Empty) (Shape.Empty)))
+
+(sig points-of (Fn [Shape] Int))
+(defn points-of [s]
+  (match s
+    (Shape.Poly _ n) n ; the unnamed array is dropped
+    _ -1))
+
+(sig tree (Fn [Int] Tree))
+(defn tree [depth]
+  (if (= depth 0)
+    (Tree.Leaf 1)
+    (Tree.Node [(tree (- depth 1)) (tree (- depth 1))])))
+
+(sig weigh (Fn [(Ref Tree)] Int))
+(defn weigh [t]
+  (match-ref t
+    (Tree.Leaf n) @n
+    (Tree.Node kids)
+    (let [i 0 total 0]
+      (do (while (< i (Array.length kids))
+            (do (set! total (+ total (weigh (Array.nth kids i)))) (set! i (+ i 1))))
+          total))))
+
+(sig copies (Fn [] Int))
+(defn copies []
+  (let [a (tree 2) b @&a c [@&a b]] ; deep copies: dropping one leaves the others
+    (do (set! a (Tree.Leaf 5))
+        (+ (weigh &a) (* 10 (+ (weigh (Array.nth &c 0)) (weigh (Array.nth &c 1))))))))
+
+(sig nested (Fn [] Int))
+(defn nested []
+  (let [xss [(range 2) (range 3) (range 4)]]
+    (do (set! xss (Array.aset xss 1 (range 10))) ; drops the old element
+        (Array.aset! (Array.nth &xss 0) 1 1000)
+        (+ (sum (Array.nth &xss 0)) (sum (Array.nth &xss 1))))))
+
+(sig loops (Fn [] Int))
+(defn loops []
+  (let [i 0 n 0 xs (range 3)]
+    (do (while (< i 10)
+          (let [ys (range i)]
+            (do (when (= (mod i 2) 0) (do (set! n (+ n (eat ys))) ()))
+                (set! xs (range i)) ; the previous one is dropped
+                (range 2)           ; so is an unused result
+                (set! i (+ i 1)))))
+        (while (< (Array.length &(range i)) 12) (set! i (+ i 1)))
+        (+ n (* 100 (sum &xs))))))
+
+(sig choose (Fn [Bool] Int))
+(defn choose [b]
+  (let [xs (range 3) ys (range 4) r (if b &xs &ys)]
+    (+ @(last r) (if (and b (= (eat [1 2]) 3)) 100 0))))
+
+(sig raw (Fn [] Int))
+(defn raw []
+  (let [text [\r \a \w \newline]]
+    (write 1 (Array.unsafe-raw &text) (Array.length &text))))
+
+(sig main (Fn [] Int))
+(defn main []
+  (do
+    ; `let` ends the life of the temporary before report looks.
+    (report "sum" (let [n (sum &(range 100))] n))
+    (report "eat" (eat (range 10)))
+    (report "maybe" (+ (* 100 (maybe-eat true)) (maybe-eat false)))
+    (report "structs" (structs))
+    (report "area" (let [n (+ (area &(Shape.Circle 2)) (* 100 (area &(Shape.Poly [(Point.init 1 1)] 0))))] n))
+    (report "scale" (let [n (area &(scale (scale (Shape.Dot))))] n))
+    (report "poly" (points-of (scale (Shape.Poly [(Point.init 1 1)] 6))))
+    (report "empty" (points-of (scale (Shape.Empty))))
+    (report "tree" (let [n (weigh &(tree 4))] n))
+    (report "copies" (copies))
+    (report "nested" (nested))
+    (report "loops" (loops))
+    (report "choose" (+ (* 1000 (choose true)) (choose false)))
+    (report "raw" (raw))
+    (when (> allocs 100) (print "allocated\n"))
+    0))

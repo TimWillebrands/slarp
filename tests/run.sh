@@ -25,9 +25,35 @@ rejects_expr() {
 (defn main [p] $1)" "2: $2"
 }
 
+# Compile and run tests/NAME.slarp and compare with tests/NAME.out.
+runs() {
+    SLARPC=$compiler ./slarp "tests/$1.slarp" -o "build/$1"
+    check "$1" "$(cat "tests/$1.out")" "$("build/$1"; echo "exit $?")"
+}
+
+# Must compile, but be stopped by a runtime check (signal, so exit code > 128).
+traps() {
+    printf '%s' "$2" > "build/$1.slarp"
+    SLARPC=$compiler ./slarp "build/$1.slarp" -o "build/$1"
+    code=$("build/$1" 2>/dev/null; echo $?)
+    [ "$code" -gt 128 ] && code=trapped
+    check "$1" trapped "$code"
+}
+
+# Executables take a while to build, so each runs in its own process.
 mkdir -p build
-SLARPC=$compiler ./slarp tests/basics.slarp -o build/basics
-check basics "$(cat tests/basics.out)" "$(build/basics; echo "exit $?")"
+pids=
+for name in basics ownership; do
+    (runs $name; exit $failed) & pids="$pids $!"
+done
+heap='(register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
+'
+main='(sig main (Fn [] Int)) (defn main [] '
+(traps bounds-high "$heap$main @(Array.nth &[1 2] 2))"; exit $failed) & pids="$pids $!"
+(traps bounds-low "$heap$main @(Array.nth &[1 2] -1))"; exit $failed) & pids="$pids $!"
+(traps bounds-moved "$heap(sig e (Fn [(Array Int)] Int)) (defn e [x] 0)
+$main (let [x [1]] (do (set! x (the (Array Int) [])) @(Array.nth &x 0))))"; exit $failed) & pids="$pids $!"
+count=5
 
 rejects_expr 'true' 'expected Int, got Bool'
 rejects_expr '"s"' 'expected Int, got (Ptr Byte)'
@@ -37,7 +63,8 @@ rejects_expr 'f' 'unbound symbol: f'
 rejects_expr '(nope 1)' 'unknown function: nope'
 rejects_expr '(g)' 'unknown function: g'
 rejects_expr '((f) 1)' 'cannot call this'
-rejects_expr '[1]' 'unexpected array'
+rejects_expr '[1]' 'expected Int, got (Array Int)'
+rejects_expr '[]' 'empty array needs a type: (the (Array T) [])'
 rejects_expr '(do (f) 1)' 'wrong number of arguments: f'
 rejects_expr '(do (f \a) 1)' 'expected Int, got Byte'
 rejects_expr '(+ 1 2 3)' 'wrong number of arguments: +'
@@ -79,5 +106,66 @@ rejects '(sig f (Fn [] Int)) (defn f [x] 1)' '1: parameters do not match sig'
 rejects '(sig f (Fn [] Int)) (defn f [] 1) (defn f [] 1)' '1: already defined: f'
 rejects '(sig f (Fn [] (Ptr Byte))) (defn f [] "\q")' '1: unknown string escape'
 
+# Ownership. a : (Array Int) is a parameter, so owned by the function.
+rejects_owned() {
+    rejects "$heap(deftype P [x Int xs (Array Int)]) (deftype S A (B [Int (Array Int)]))
+(sig use (Fn [(Ref (Array Int))] Int)) (defn use [r] 0)
+(sig eat (Fn [(Array Int)] Int)) (defn eat [a] 0)
+(sig same (Fn [(Ref Int) (Ref Int)] (Ref Int))) (defn same [a b] a)
+(sig f (Fn [(Array Int) (Ref (Array Int)) S Bool] Int)) (defn f [a r s c]
+$1)" "7: $2"
+}
+rejects_owned '(+ (eat a) (eat a))' 'used after move: a'
+rejects_owned '(+ (eat a) (use &a))' 'used after move: a'
+rejects_owned '(let [b a] (use &a))' 'used after move: a'
+rejects_owned '(do (if c (eat a) 0) (use &a))' 'used after move: a'
+rejects_owned '(do (if c 0 (eat a)) (use &a))' 'used after move: a'
+rejects_owned '(do (when c (eat a)) (use &a))' 'used after move: a'
+rejects_owned '(do (and c (= (eat a) 0)) (use &a))' 'used after move: a'
+rejects_owned '(do (while c (eat a)) 0)' 'moved in a loop: a'
+rejects_owned '(do (while (= (eat a) 0) ()) 0)' 'moved in a loop: a'
+rejects_owned '(let [p (P.init 1 a)] (use &a))' 'used after move: a'
+rejects_owned '(let [r2 &a] (+ (eat a) (use r2)))' 'still borrowed: a'
+rejects_owned '(let [e (Array.nth &a 0)] (+ (eat a) @e))' 'still borrowed: a'
+rejects_owned '(let [b [1] e (Array.nth &b 0)] (do (set! b [2]) @e))' 'still borrowed: b'
+rejects_owned '(let [b [1] e (same (Array.nth &b 0) (Array.nth r 0))] (do (set! b [2]) @e))' 'still borrowed: b'
+rejects_owned '(let [b [1] e (if c (Array.nth &b 0) (Array.nth r 0))] (do (set! b [2]) @e))' 'still borrowed: b'
+rejects_owned '@(same (Array.nth &a 0) &(eat a))' 'still borrowed: a'
+rejects_owned '@(let [b [1]] (Array.nth &b 0))' 'reference outlives the value it borrows'
+rejects_owned '@(if c (Array.nth &[1] 0) (Array.nth r 0))' 'reference outlives the value it borrows'
+rejects_owned '(let [r2 r] (do (set! r2 &a) 0))' 'cannot set!: r2'
+rejects_owned '(match-ref &s (S.B n xs) (match s (S.B m _) m _ @n) _ 0)' 'still borrowed: s'
+rejects_owned '(match s (S.B n _) n)' 'match does not cover: A'
+rejects_owned '(match s (S.B n) n _ 0)' 'wrong number of arguments: S.B'
+rejects_owned '(match s (S.C n) n _ 0)' 'not a pattern for S'
+rejects_owned '(match &s _ 0)' 'match needs a value, use match-ref for (Ref S)'
+rejects_owned '(match-ref s _ 0)' 'match-ref needs a reference, got S'
+rejects_owned '(match c _ 0)' 'cannot match Bool'
+rejects_owned '(eat r)' 'expected (Array Int), got (Ref (Array Int))'
+rejects_owned '(use a)' 'expected (Ref (Array Int)), got (Array Int)'
+rejects_owned '(do (Array.aset! &[a] 0 [1]) 0)' 'needs an owner, cannot be used here: (Array Int)'
+rejects_owned '(do (P.set-xs! &(P.init 1 a) [1]) 0)' 'needs an owner, cannot be used here: (Array Int)'
+rejects_owned '(do (P.y &(P.init 1 a)) 0)' 'unknown function: P.y'
+rejects_owned '(eat [1 true])' 'expected Int, got Bool'
+rejects_owned '(do [r] 0)' 'cannot store in an array: (Ref (Array Int))'
+rejects_owned '(do &r 0)' 'cannot borrow a reference'
+rejects_owned '@1' 'expected a reference, got Int'
+
+rejects '(deftype T [x T])' '1: type must be defined earlier, or used through Array: T'
+rejects '(deftype T [x (Ref Int)])' '1: bad type'
+rejects '(deftype T [x Int x Int])' '1: already defined: x'
+rejects '(deftype T A A)' '1: already defined: A'
+rejects '(deftype T A) (deftype T B)' '1: already defined: T'
+rejects '(deftype Int A)' '1: already defined: Int'
+rejects '(deftype T [x])' '1: bad deftype'
+rejects '(deftype T (A Int))' '1: bad deftype'
+rejects '(def x (static (Array Int) 4))' '1: needs an owner, cannot be used here: (Array Int)'
+rejects '(sig f (Fn [] (Ref Int))) (defn f [] &1)' '1: reference outlives the value it borrows'
+rejects '(sig f (Fn [(Array Int)] Int))
+(defn f [x] 1)' '1: Array needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)'
+
+for pid in $pids; do
+    wait "$pid" || failed=1
+done
 [ $failed = 0 ] && echo "ok: $count checks ($compiler)"
 exit $failed
