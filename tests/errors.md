@@ -1,0 +1,2515 @@
+# What the compiler rejects
+
+These are tests: `./nob.slarp test` runs every program here. Most have to be rejected, with exactly
+this message on this line. A few have to be accepted, because a rule may not be stricter
+than needed.
+
+Every block of Slarp is a whole program, followed by its error. A block with `___` in it is a
+frame: each row of the table after it is a program of its own, with `___` replaced by the
+first column. The error is on that line.
+
+## Forms
+
+What the reader and the top level do not take. The first line may be for the system, no other.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(def x 1` | `unclosed bracket` |
+| `)` | `unexpected character` |
+| `1` | `bad top-level form` |
+| `#!` | accepted |
+| `(nope)` | `unknown top-level form: nope` |
+| `(def x (f))` | `def needs a literal or (static T n)` |
+| `(def x (static Int 0))` | `bad static` |
+| `(sig f Int)` | `expected (Fn [args] ret)` |
+| `(sig f (Fn [Unit] Int))` | `bad type` |
+| `(sig f (Fn [] (Ptr Unit)))` | `bad type` |
+| `(sig f (Fn [] Int))` | `sig without defn: f` |
+| `(def f 1) (defn f [] 1)` | `already defined: f` |
+| `(defn f [x] x) (defn f [y] y)` | `already defined: f` |
+| `(defn f x 1)` | `bad parameters` |
+| `(sig f (Fn [] Int)) (defn f [x] 1)` | `parameters do not match sig` |
+| `(sig f (Fn [] Int)) (defn f [] 1) (defn f [] 1)` | `already defined: f` |
+| `(sig f (Fn [] (Ptr Byte))) (defn f [] "\q")` | `unknown string escape` |
+
+```clojure
+
+"abc
+```
+
+```text
+x.slarp:2: error: unclosed string
+```
+
+```clojure
+#!/usr/bin/env slarp
+(nope)
+```
+
+```text
+x.slarp:2: error: unknown top-level form: nope
+```
+
+```clojure
+(def x 1)
+#!/usr/bin/env slarp
+```
+
+```text
+x.slarp:2: error: bad top-level form
+```
+
+```clojure
+#!/usr/bin/env slarp
+(def x 1)
+```
+
+```clojure
+(def x 1)
+(def x 2)
+```
+
+```text
+x.slarp:2: error: already defined: x
+```
+
+## Expressions
+
+```clojure
+(register f (Fn [Int] Unit)) (def g 1) (def s (static Int 4)) (sig main (Fn [Int] Int))
+(defn main [p] ___)
+```
+
+| Program | Error |
+| --- | --- |
+| `true` | `expected Int, got Bool` |
+| `"s"` | `expected Int, got (Ptr Byte)` |
+| `()` | `expected Int, got Unit` |
+| `nope` | `unbound symbol: nope` |
+| `f` | `expected Int, got (Fn [Int] Unit)` |
+| `(nope 1)` | `unknown function: nope` |
+| `(g)` | `unknown function: g` |
+| `((f) 1)` | `wrong number of arguments: f` |
+| `(1 2)` | `expected a function, got Int` |
+| `(p 2)` | `expected a function, got Int` |
+| `(() 2)` | `expected a function, got Unit` |
+| `[1]` | `expected Int, got (Array Int)` |
+| `[]` | `expected Int, got (Array _)` |
+| `(do (f) 1)` | `wrong number of arguments: f` |
+| `(do (f \a) 1)` | `expected Int, got Byte` |
+| `(+ 1 2 3)` | `wrong number of arguments: +` |
+| `(+ 1 \a)` | `expected Int, got Byte` |
+| `(if 1 2 3)` | `expected Bool, got Int` |
+| `(if true 2 \a)` | `expected Int, got Byte` |
+| `(cond true 2)` | `cond needs a default` |
+| `(do (while 1 ()) 1)` | `expected Bool, got Int` |
+| `(do (and true 1) 1)` | `expected Bool, got Int` |
+| `(do (= "a" "b") 1)` | `cannot compare (Ptr Byte)` |
+| `(do (= 1 \a) 1)` | `expected Int, got Byte` |
+| `(do (let [x 1] (set! x true)) 1)` | `expected Int, got Bool` |
+| `(let [x] 1)` | `bad let bindings` |
+| `(let [x (f 1)] 1)` | `cannot bind Unit` |
+| `(do (let [x 1] x) x)` | `unbound symbol: x` |
+| `(do (set! p 1) 1)` | `cannot set!: p` |
+| `(do (set! s 1) 1)` | `cannot set!: s` |
+| `(do (set! g true) 1)` | `expected Int, got Bool` |
+| `(Pointer.get 1 2)` | `expected a pointer, got Int` |
+| `(do (Pointer.set! s 0 true) 1)` | `expected Int, got Bool` |
+| `1234567890123456789` | `integer literal too large` |
+| `12ab` | `bad number` |
+| `\bogus` | `unknown character name` |
+
+## Numbers
+
+Literals, operations and casts, in declared and in inferred functions.
+
+```clojure
+(register f (Fn [Int] Unit)) (def g 1) (def s (static Int 4)) (sig main (Fn [Int] Int))
+(defn main [p] ___)
+```
+
+| Program | Error |
+| --- | --- |
+| `1e+` | `bad number` |
+| `1.f32` | `bad number` |
+| `1.0i32` | `bad number` |
+| `1u7` | `bad number` |
+| `1.0f32x` | `bad number` |
+| `128i8` | `integer literal out of range for Int8` |
+| `-129i8` | `integer literal out of range for Int8` |
+| `-0u16` | `integer literal out of range for UInt16` |
+| `-1u16` | `integer literal out of range for UInt16` |
+| `256u8` | `integer literal out of range for Byte` |
+| `65536u16` | `integer literal out of range for UInt16` |
+| `2147483648i32` | `integer literal out of range for Int32` |
+| `4294967296u32` | `integer literal out of range for UInt32` |
+| `-9223372036854775809i64` | `integer literal out of range for Int` |
+| `9223372036854775808i64` | `integer literal out of range for Int` |
+| `18446744073709551616u64` | `integer literal out of range for UInt64` |
+| `(do (+ true false) 0)` | `expected Int, got Bool` |
+| `(do (+ true 1.0) 0)` | `expected Float64, got Bool` |
+| `(do (+ 1u32 2i32) 0)` | `expected UInt32, got Int32` |
+| `(do (< 1f32 1.0) 0)` | `expected Float32, got Float64` |
+| `(do (mod 3.0 2.0) 0)` | `mod needs integers` |
+| `(cast Int true)` | `expected a number, got Bool` |
+| `(do (cast Bool 1) 0)` | `expected a number, got Bool` |
+| `(cast Int)` | `wrong number of arguments: cast` |
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn decimals [] (do 1e+1 1.0E-2f32 1f64 0.1 3.14f32))` | accepted |
+| `(deftype Float32 T)` | `already defined: Float32` |
+| `(deftype UInt8 T)` | `already defined: UInt8` |
+| `(deftype Floats [x Float32 y Float64])` | accepted |
+| `(defn bad [] (+ 1.0 1))` | `expected Float64, got Int` |
+| `(defn bad [] (cast Int "x"))` | `expected a number, got (Ptr Byte)` |
+| `(defn bad [x] (do (cast Bool 1) x))` | `expected a number, got Bool` |
+| `(defn bad [x] (do (mod 1f32 2f32) x))` | `mod needs integers` |
+| `(defn good [x] (do (cast UInt32 1) (mod 1i32 2i32) x))` | accepted |
+| `(defn bad [] (mod 1f32 2f32))` | `mod needs integers` |
+
+```clojure
+(defn limits [] (do 000127i8 -128i8 255u8 65535u16 2147483647i32
+  4294967295u32 -9223372036854775808i64 9223372036854775807i64 18446744073709551615u64))
+```
+
+```clojure
+(defn twice [x] (+ x x))
+(defn main [] (do (twice true) 0))
+```
+
+```text
+x.slarp:1: error: expected Int, got Bool, in twice (Fn [Bool] Bool) from x.slarp:2
+```
+
+```clojure
+(defn twice [x] (+ x x))
+(defn main [] (cast Int (+ (twice 1.25) (cast Float64 (mod 7u32 2u32)))))
+```
+
+## Ownership
+
+`a : (Array Int)` is a parameter, so it is owned by the function.
+
+```clojure
+(register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
+(deftype P [x Int xs (Array Int)]) (deftype S A (B [Int (Array Int)]))
+(sig use (Fn [(Ref (Array Int))] Int)) (defn use [r] 0)
+(sig eat (Fn [(Array Int)] Int)) (defn eat [a] 0)
+(sig same (Fn [(Ref Int) (Ref Int)] (Ref Int))) (defn same [a b] a)
+(sig f (Fn [(Array Int) (Ref (Array Int)) S Bool] Int)) (defn f [a r s c]
+___)
+```
+
+| Program | Error |
+| --- | --- |
+| `(if c (eat a) (eat a))` | accepted |
+| `(cond c (eat a) (not c) 0 (eat a))` | accepted |
+| `(let [b [1]] (do (eat b) (set! b [2]) (eat b)))` | accepted |
+| `(let [b [1]] (do (while c (do (eat b) (set! b [2]))) (eat b)))` | accepted |
+| `(+ (let [r2 &a] (use r2)) (eat a))` | accepted |
+| `(+ @(same (Array.nth &a 0) (Array.nth r 0)) (eat a))` | accepted |
+| `(+ (eat a) (eat a))` | `used after move: a` |
+| `(+ (eat a) (use &a))` | `used after move: a` |
+| `(let [b a] (use &a))` | `used after move: a` |
+| `(do (if c (eat a) 0) (use &a))` | `used after move: a` |
+| `(do (if c 0 (eat a)) (use &a))` | `used after move: a` |
+| `(do (when c (eat a)) (use &a))` | `used after move: a` |
+| `(do (and c (= (eat a) 0)) (use &a))` | `used after move: a` |
+| `(do (while c (eat a)) 0)` | `moved in a loop: a` |
+| `(do (while (= (eat a) 0) ()) 0)` | `moved in a loop: a` |
+| `(let [p (P.init 1 a)] (use &a))` | `used after move: a` |
+| `(let [r2 &a] (+ (eat a) (use r2)))` | `still borrowed: a` |
+| `(let [e (Array.nth &a 0)] (+ (eat a) @e))` | `still borrowed: a` |
+| `(let [b [1] e (Array.nth &b 0)] (do (set! b [2]) @e))` | `still borrowed: b` |
+| `(let [b [1] e (same (Array.nth &b 0) (Array.nth r 0))] (do (set! b [2]) @e))` | `still borrowed: b` |
+| `(let [b [1] e (if c (Array.nth &b 0) (Array.nth r 0))] (do (set! b [2]) @e))` | `still borrowed: b` |
+| `@(same (Array.nth &a 0) &(eat a))` | `still borrowed: a` |
+| `@(let [b [1]] (Array.nth &b 0))` | `reference outlives the value it borrows` |
+| `@(if c (Array.nth &[1] 0) (Array.nth r 0))` | `reference outlives the value it borrows` |
+| `(let [r2 r] (do (set! r2 &a) 0))` | `cannot set!: r2` |
+| `(match-ref &s (S.B n xs) (match s (S.B m _) m _ @n) _ 0)` | `still borrowed: s` |
+| `(match s (S.B n _) n)` | `match does not cover: A` |
+| `(match s (S.B n) n _ 0)` | `wrong number of arguments: S.B` |
+| `(match s (S.C n) n _ 0)` | `not a pattern for S` |
+| `(match &s _ 0)` | `match needs a value, use match-ref for (Ref S)` |
+| `(match-ref s _ 0)` | `match-ref needs a reference, got S` |
+| `(match c _ 0)` | `cannot match Bool` |
+| `(eat r)` | `expected (Array Int), got (Ref (Array Int))` |
+| `(use a)` | `expected (Ref (Array Int)), got (Array Int)` |
+| `(do (Array.aset! &[a] 0 [1]) 0)` | `needs an owner, cannot be used here: (Array Int)` |
+| `(do (P.set-xs! &(P.init 1 a) [1]) 0)` | `needs an owner, cannot be used here: (Array Int)` |
+| `(do (P.y &(P.init 1 a)) 0)` | `unknown function: P.y` |
+| `(eat [1 true])` | `expected Int, got Bool` |
+| `(do [()] 0)` | `cannot store in an array: Unit` |
+| `(do &r 0)` | `cannot borrow a reference` |
+| `@1` | `expected a reference, got Int` |
+| `(let [b [1] x (let [r2 &b] r2)] (do (set! b [2]) (use x)))` | `still borrowed: b` |
+| `(let [b [1] e (if c (Array.nth r 0) (Array.nth &b 0))] (do (set! b [2]) @e))` | `still borrowed: b` |
+| `(let [p (P.init 1 a) xs (P.xs &p)] (do (set! p (P.init 1 [1])) (use xs)))` | `still borrowed: p` |
+| `@(Array.nth &a (eat a))` | `still borrowed: a` |
+| `(do (Array.aset! &a 0 (eat a)) 0)` | `still borrowed: a` |
+| `(let [p (P.init 1 a)] (do (P.set-x! &p (let [q p] 1)) 0))` | `still borrowed: p` |
+| `(do (Pointer.get (Array.unsafe-raw &[a]) 0) 0)` | `needs an owner, cannot be used here: (Array Int)` |
+| `(do (Pointer.set! (Array.unsafe-raw &[a]) 0 [1]) 0)` | `needs an owner, cannot be used here: (Array Int)` |
+| `(do (set! a [1]) 0)` | `cannot set!: a` |
+
+## Sums that own nothing
+
+The variants of a sum overlap, so replacing one is no better than moving it while a reference
+points inside, even when it owns nothing.
+
+```clojure
+(register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
+(deftype Q (I [Int]) (T [(Ptr Byte)])) (deftype W [n Int q Q]) (deftype E Lo Hi)
+(defn f [] ___)
+```
+
+| Program | Error |
+| --- | --- |
+| `(let [s (Q.T "x")] (match-ref &s (Q.T p) (do (set! s (Q.I 1)) @p) _ "y"))` | `still borrowed: s` |
+| `(let [w (W.init 1 (Q.T "x")) q (W.q &w)] (do (set! w (W.init 1 (Q.I 1))) @q))` | `still borrowed: w` |
+| `(let [w (W.init 1 (Q.T "x"))] (W.set-q! &w (Q.I 1)))` | `cannot be replaced in place: Q` |
+| `(let [xs [(Q.T "x")]] (Array.aset! &xs 0 (Q.I 1)))` | `cannot be replaced in place: Q` |
+| `(let [xs [(W.init 1 (Q.I 1))]] (Array.aset! &xs 0 (W.init 1 (Q.I 1))))` | `cannot be replaced in place: W` |
+| `(let [s (Q.T "x")] (do (match-ref &s (Q.T p) @p _ "y") (set! s (Q.I 1)) s))` | accepted |
+| `(let [w (W.init 1 (Q.I 1)) q (W.q &w)] (do (W.set-n! &w 2) @q))` | accepted |
+| `(let [es [(E.Lo)] e (Array.nth &es 0)] (do (Array.aset! &es 0 (E.Hi)) @e))` | accepted |
+| `(let [x 1 r &x] (do (set! x 2) @r))` | accepted |
+
+## Closures
+
+As above, `a : (Array Int)` is owned, `r` is a reference and `n` an `Int`.
+
+```clojure
+(register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
+(sig use (Fn [(Ref (Array Int))] Int)) (defn use [r] 0)
+(sig eat (Fn [(Array Int)] Int)) (defn eat [a] 0)
+(sig call (Fn [(Fn [] Int)] Int)) (defn call [g] (g))
+(sig once (Fn [(Fn [Int] Int)] Int)) (defn once [g] (g 1))
+(sig get (Fn [(Ref (Array Int))] (Fn [] (Ref Int)))) (defn get [r] (the (Fn [] (Ref Int)) (fn [] (Array.nth r 0))))
+(sig f (Fn [(Array Int) (Ref (Array Int)) Int Bool] Int)) (defn f [a r n c]
+___)
+```
+
+| Program | Error |
+| --- | --- |
+| `(let [g (fn [x] x)] 0)` | `cannot infer type, use the` |
+| `(the Int (fn [x] x))` | `expected Int, got (Fn [_] _)` |
+| `(call (fn [x] x))` | `expected (Fn [] Int), got (Fn [_] _)` |
+| `(call (fn x 1))` | `bad parameters` |
+| `(call (fn [] 1 2))` | `wrong number of arguments: fn` |
+| `(once (fn [1] 2))` | `expected a name` |
+| `(call (fn [] true))` | `expected (Fn [] Int), got (Fn [] Bool)` |
+| `(call (fn [] nope))` | `unbound symbol: nope` |
+| `(call once)` | `expected (Fn [] Int), got (Fn [(Fn [Int] Int)] Int)` |
+| `(do (= call call) 0)` | `cannot compare (Fn [(Fn [] Int)] Int)` |
+| `(call (fn [] (eat a)))` | `cannot move out of a closure: a` |
+| `(call (fn [] (call (fn [] (use &a)))))` | `cannot move out of a closure: a` |
+| `(call (fn [] (do (set! n 1) n)))` | `cannot set!: n` |
+| `(let [e (Array.nth &a 0)] (+ (call (fn [] (use &a))) @e))` | `still borrowed: a` |
+| `(+ (call (fn [] (use &a))) (use &a))` | `used after move: a` |
+| `(+ (eat a) (call (fn [] (use &a))))` | `used after move: a` |
+| `(do (if c (call (fn [] (use &a))) 0) (use &a))` | `used after move: a` |
+| `(do (while c (call (fn [] (use &a)))) 0)` | `moved in a loop: a` |
+| `(let [g (the (Fn [Int] Int) (fn [x] x))] (g (once g)))` | `still borrowed: g` |
+| `(let [g (the (Fn [Int] Int) (fn [x] x))] (g (do (set! g (the (Fn [Int] Int) (fn [x] x))) 1)))` | `still borrowed: g` |
+| `(let [g (the (Fn [Int] Int) (fn [x] x))] (+ (once g) (g 1)))` | `used after move: g` |
+| `(let [g (the (Fn [Int] Int) (fn [x] x))] (g))` | `wrong number of arguments: g` |
+| `((the (Fn [Int] Int) (fn [x] x)))` | `wrong number of arguments` |
+| `(let [g (the (Fn [Int] Int) (fn [x] x))] (g true))` | `expected Int, got Bool` |
+| `(let [g (the (Fn [Int] Int) (fn [x] x))] (do (Array.aset! &[g] 0 (the (Fn [Int] Int) (fn [x] x))) 0))` | `needs an owner, cannot be used here: (Fn [Int] Int)` |
+| `(let [g (get &a) e (g)] (+ (eat a) @e))` | `still borrowed: a` |
+| `(let [g (get &a) e (g)] (+ (eat [(once (fn [x] @((get &[x])))) 2]) (+ (call (fn [] @(g))) (+ (eat a) @e))))` | `still borrowed: a` |
+| `@(let [xs [1] g (get &xs)] (g))` | `reference outlives the value it borrows` |
+| `@((the (Fn [] (Ref Int)) (fn [] (Array.nth &a 0))))` | `reference outlives the value it borrows` |
+| `@((the (Fn [] (Ref Int)) (fn [] (let [s &n] s))))` | `reference outlives the value it borrows` |
+| `(call (fn [] @((the (Fn [(Array Int)] (Ref Int)) (fn [x] (Array.nth &x 0))) [1])))` | `reference outlives the value it borrows` |
+| `(let [use 1] (use r))` | `expected a function, got Int` |
+| `(let [if (the (Fn [Bool Int Int] Int) (fn [x y z] 7))] (if c 1 true))` | `expected Int, got Bool` |
+
+## What holds a reference
+
+`H` and `V` hold one, `L` also owns memory and `M` is a sum. The arrays `a` and `b` are owned by
+locals, `a` is the older one.
+
+The borrow follows the reference into whatever holds it, and out again.
+
+```clojure
+(register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
+(deftype H [r (Ref (Array Int)) n Int]) (deftype V [r (Ref Int)]) (deftype M N (J [(Ref (Array Int))]))
+(deftype L [r (Ref (Array Int)) xs (Array Int)])
+(defn eat [x] 0) (defn len [h] (Array.length @(H.r &h))) (defn call [g] (g)) (defn reader [r] (fn [] (Array.length r)))
+(sig top (Fn [(Ref (Array H))] H)) (defn top [hs] @(Array.nth hs 0))
+(sig pick (Fn [(Ref H)] (Ref Int))) (defn pick [h] (Array.nth @(H.r h) 0))
+(sig look (Fn [(Ref (Array Int))] V)) (register raw-cast (Fn [(Ref (Array Int))] (Ref Bool)) "cast") (defn look [r] (V.init (Array.nth r 0)))
+(sig f (Fn [Bool] Int))
+(defn f [c] (let [a [1] b [2] ___))
+```
+
+| Program | Error |
+| --- | --- |
+| `h (H.init &a 1)] (+ (eat a) (len h))` | `still borrowed: a` |
+| `h (H.init &a 1)] (+ (len h) (eat b))` | accepted |
+| `h (H.init &b 1)] (do (set! b [3]) (len h))` | `still borrowed: b` |
+| `] (do (let [h (H.init &b 1)] (len h)) (set! b [3]) (eat b))` | accepted |
+| `m (M.J &a)] (+ (eat a) (eat m))` | `still borrowed: a` |
+| `hs [(H.init &a 1)]] (+ (eat a) (eat hs))` | `still borrowed: a` |
+| `rs [&a]] (+ (eat a) (eat rs))` | `still borrowed: a` |
+| `l (L.init &a b)] (+ (eat a) (eat l))` | `still borrowed: a` |
+| `hs [] is (Array.push-back hs (H.init &a 1))] (+ (eat a) (eat is))` | `still borrowed: a` |
+| `hs (Array.push-back [(H.init &a 1)] (H.init &b 1))] (+ (eat a) (eat hs))` | `still borrowed: a` |
+| `hs (Array.aset [(H.init &b 1)] 0 (H.init &a 1))] (+ (eat a) (eat hs))` | `still borrowed: a` |
+| `h (H.set-r (H.init &b 1) &a)] (+ (eat a) (len h))` | `still borrowed: a` |
+| `h (H.set-n (H.init &a 1) 2)] (+ (eat a) (len h))` | `still borrowed: a` |
+| `r (match (M.J &a) (M.J r) r _ &b)] (+ (eat a) (Array.length r))` | `still borrowed: a` |
+| `h (H.init &a 1) i (if c (H.init &b 1) h)] (+ (eat b) (len i))` | `still borrowed: b` |
+| `h (H.init &a 1) i h] (+ (eat a) (len i))` | `still borrowed: a` |
+| `h @&(H.init &a 1)] (+ (eat a) (len h))` | `still borrowed: a` |
+| `r @(H.r &(H.init &a 1))] (+ (eat a) (Array.length r))` | `still borrowed: a` |
+| `] (len (let [d [3]] (H.init &d 1)))` | `reference outlives the value it borrows` |
+| `] (len (let [d [3] h (H.init &d 1)] @&h))` | `reference outlives the value it borrows` |
+| `] (+ (len (H.init &a 1)) (Array.length @(let [h (H.init &a 1)] (H.r &h))))` | `reference outlives the value it borrows` |
+| `] (Array.length (let [h (H.init &a 1)] @(H.r &h)))` | accepted |
+
+What was moved away does not hold anything here any more.
+
+```clojure
+(register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
+(deftype H [r (Ref (Array Int)) n Int]) (deftype V [r (Ref Int)]) (deftype M N (J [(Ref (Array Int))]))
+(deftype L [r (Ref (Array Int)) xs (Array Int)])
+(defn eat [x] 0) (defn len [h] (Array.length @(H.r &h))) (defn call [g] (g)) (defn reader [r] (fn [] (Array.length r)))
+(sig top (Fn [(Ref (Array H))] H)) (defn top [hs] @(Array.nth hs 0))
+(sig pick (Fn [(Ref H)] (Ref Int))) (defn pick [h] (Array.nth @(H.r h) 0))
+(sig look (Fn [(Ref (Array Int))] V)) (register raw-cast (Fn [(Ref (Array Int))] (Ref Bool)) "cast") (defn look [r] (V.init (Array.nth r 0)))
+(sig f (Fn [Bool] Int))
+(defn f [c] (let [a [1] b [2] ___))
+```
+
+| Program | Error |
+| --- | --- |
+| `l (L.init &a b)] (+ (eat l) (eat a))` | accepted |
+| `l (L.init &a b)] (+ (if c (eat l) 0) (+ (eat a) (eat l)))` | `used after move: l` |
+
+Values that wait for the rest of the expression borrow too.
+
+```clojure
+(register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
+(deftype H [r (Ref (Array Int)) n Int]) (deftype V [r (Ref Int)]) (deftype M N (J [(Ref (Array Int))]))
+(deftype L [r (Ref (Array Int)) xs (Array Int)])
+(defn eat [x] 0) (defn len [h] (Array.length @(H.r &h))) (defn call [g] (g)) (defn reader [r] (fn [] (Array.length r)))
+(sig top (Fn [(Ref (Array H))] H)) (defn top [hs] @(Array.nth hs 0))
+(sig pick (Fn [(Ref H)] (Ref Int))) (defn pick [h] (Array.nth @(H.r h) 0))
+(sig look (Fn [(Ref (Array Int))] V)) (register raw-cast (Fn [(Ref (Array Int))] (Ref Bool)) "cast") (defn look [r] (V.init (Array.nth r 0)))
+(sig f (Fn [Bool] Int))
+(defn f [c] (let [a [1] b [2] ___))
+```
+
+| Program | Error |
+| --- | --- |
+| `] (len (H.init &a (eat a)))` | `still borrowed: a` |
+| `] (eat (Array.push-back [&a] (let [d a] &b)))` | `still borrowed: a` |
+| `] (eat (Array.aset [&a] (eat a) &b))` | `still borrowed: a` |
+| `] (len (H.set-n (H.init &a 1) (eat a)))` | `still borrowed: a` |
+| `g (reader &a)] (call (fn [] (+ (g) (Array.length &a))))` | `still borrowed: a` |
+
+A copy borrows what the original does, but not the original.
+
+```clojure
+(register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
+(deftype H [r (Ref (Array Int)) n Int]) (deftype V [r (Ref Int)]) (deftype M N (J [(Ref (Array Int))]))
+(deftype L [r (Ref (Array Int)) xs (Array Int)])
+(defn eat [x] 0) (defn len [h] (Array.length @(H.r &h))) (defn call [g] (g)) (defn reader [r] (fn [] (Array.length r)))
+(sig top (Fn [(Ref (Array H))] H)) (defn top [hs] @(Array.nth hs 0))
+(sig pick (Fn [(Ref H)] (Ref Int))) (defn pick [h] (Array.nth @(H.r h) 0))
+(sig look (Fn [(Ref (Array Int))] V)) (register raw-cast (Fn [(Ref (Array Int))] (Ref Bool)) "cast") (defn look [r] (V.init (Array.nth r 0)))
+(sig f (Fn [Bool] Int))
+(defn f [c] (let [a [1] b [2] ___))
+```
+
+| Program | Error |
+| --- | --- |
+| `hs [(H.init &a 1)] h @(Array.nth &hs 0)] (+ (eat hs) (len h))` | accepted |
+| `hs [(H.init &a 1)] h (top &hs)] (+ (eat hs) (len h))` | accepted |
+| `hs [(H.init &a 1)] h @(Array.nth &hs 0)] (+ (eat a) (len h))` | `still borrowed: a` |
+| `hs [(H.init &a 1)] h (top &hs)] (+ (eat a) (len h))` | `still borrowed: a` |
+| `hs [(H.init &a 1)] h (Array.nth &hs 0)] (+ (eat hs) @(H.n h))` | `still borrowed: hs` |
+| `h (H.init &a 1) p (pick &h)] (+ (eat a) @p)` | `still borrowed: a` |
+
+Also when the original is gone, so that only the copy still knows.
+
+```clojure
+(register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
+(deftype H [r (Ref (Array Int)) n Int]) (deftype V [r (Ref Int)]) (deftype M N (J [(Ref (Array Int))]))
+(deftype L [r (Ref (Array Int)) xs (Array Int)])
+(defn eat [x] 0) (defn len [h] (Array.length @(H.r &h))) (defn call [g] (g)) (defn reader [r] (fn [] (Array.length r)))
+(sig top (Fn [(Ref (Array H))] H)) (defn top [hs] @(Array.nth hs 0))
+(sig pick (Fn [(Ref H)] (Ref Int))) (defn pick [h] (Array.nth @(H.r h) 0))
+(sig look (Fn [(Ref (Array Int))] V)) (register raw-cast (Fn [(Ref (Array Int))] (Ref Bool)) "cast") (defn look [r] (V.init (Array.nth r 0)))
+(sig f (Fn [Bool] Int))
+(defn f [c] (let [a [1] b [2] ___))
+```
+
+| Program | Error |
+| --- | --- |
+| `i (let [h (H.init &a 1) p &h] @p)] (+ (eat a) (len i))` | `still borrowed: a` |
+| `r (let [h (H.init &a 1)] @(H.r &h))] (+ (eat a) (Array.length r))` | `still borrowed: a` |
+| `h (let [hs [(H.init &a 1)]] (top &hs))] (+ (eat a) (len h))` | `still borrowed: a` |
+| `r ((the (Fn [(Ref (Array Int))] (Ref Int)) (fn [x] (Array.nth x 0))) &a)] (+ (eat a) @r)` | `still borrowed: a` |
+
+A call only lends what the type of its result has room for, except in C.
+
+```clojure
+(register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
+(deftype H [r (Ref (Array Int)) n Int]) (deftype V [r (Ref Int)]) (deftype M N (J [(Ref (Array Int))]))
+(deftype L [r (Ref (Array Int)) xs (Array Int)])
+(defn eat [x] 0) (defn len [h] (Array.length @(H.r &h))) (defn call [g] (g)) (defn reader [r] (fn [] (Array.length r)))
+(sig top (Fn [(Ref (Array H))] H)) (defn top [hs] @(Array.nth hs 0))
+(sig pick (Fn [(Ref H)] (Ref Int))) (defn pick [h] (Array.nth @(H.r h) 0))
+(sig look (Fn [(Ref (Array Int))] V)) (register raw-cast (Fn [(Ref (Array Int))] (Ref Bool)) "cast") (defn look [r] (V.init (Array.nth r 0)))
+(sig f (Fn [Bool] Int))
+(defn f [c] (let [a [1] b [2] ___))
+```
+
+| Program | Error |
+| --- | --- |
+| `v (look &a)] (+ (eat a) @@(V.r &v))` | `still borrowed: a` |
+| `h (H.init &b 1) t true r ((the (Fn [(Ref Bool) (Ref (Array Int))] (Ref Bool)) (fn [x y] x)) &t &a)] (if @r (eat a) 0)` | accepted |
+| `r (raw-cast &a)] (if @r (eat a) 0)` | `still borrowed: a` |
+
+set!: only what is older than the variable, and it does not forget.
+
+```clojure
+(register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
+(deftype H [r (Ref (Array Int)) n Int]) (deftype V [r (Ref Int)]) (deftype M N (J [(Ref (Array Int))]))
+(deftype L [r (Ref (Array Int)) xs (Array Int)])
+(defn eat [x] 0) (defn len [h] (Array.length @(H.r &h))) (defn call [g] (g)) (defn reader [r] (fn [] (Array.length r)))
+(sig top (Fn [(Ref (Array H))] H)) (defn top [hs] @(Array.nth hs 0))
+(sig pick (Fn [(Ref H)] (Ref Int))) (defn pick [h] (Array.nth @(H.r h) 0))
+(sig look (Fn [(Ref (Array Int))] V)) (register raw-cast (Fn [(Ref (Array Int))] (Ref Bool)) "cast") (defn look [r] (V.init (Array.nth r 0)))
+(sig f (Fn [Bool] Int))
+(defn f [c] (let [a [1] b [2] ___))
+```
+
+| Program | Error |
+| --- | --- |
+| `h (H.init &a 1)] (do (set! h (H.init &b 1)) (len h))` | accepted |
+| `h (H.init &a 1)] (do (set! h (H.init &b 1)) (+ (eat b) (len h)))` | `still borrowed: b` |
+| `h (H.init &a 1) d [3]] (do (set! h (H.init &d 1)) (len h))` | `reference outlives the value it borrows` |
+| `h (H.init &a 1)] (do (let [d [3]] (set! h (H.init &d 1))) (len h))` | `reference outlives the value it borrows` |
+| `h (H.init &a 1)] (do (set! h (H.init &[3] 1)) (len h))` | `reference outlives the value it borrows` |
+| `h (H.init &a 1)] (do (when c (set! h (H.init &b 1))) (+ (eat b) (len h)))` | `still borrowed: b` |
+| `h (H.init &a 1) r (H.r &h)] (do (set! h (H.init &b 1)) (+ (eat b) (Array.length @r)))` | `still borrowed: h` |
+| `h (H.init &a 1) n (H.n &h)] (do (H.set-n! &h 2) @n)` | accepted |
+
+In a loop, what comes later also comes before.
+
+```clojure
+(register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
+(deftype H [r (Ref (Array Int)) n Int]) (deftype V [r (Ref Int)]) (deftype M N (J [(Ref (Array Int))]))
+(deftype L [r (Ref (Array Int)) xs (Array Int)])
+(defn eat [x] 0) (defn len [h] (Array.length @(H.r &h))) (defn call [g] (g)) (defn reader [r] (fn [] (Array.length r)))
+(sig top (Fn [(Ref (Array H))] H)) (defn top [hs] @(Array.nth hs 0))
+(sig pick (Fn [(Ref H)] (Ref Int))) (defn pick [h] (Array.nth @(H.r h) 0))
+(sig look (Fn [(Ref (Array Int))] V)) (register raw-cast (Fn [(Ref (Array Int))] (Ref Bool)) "cast") (defn look [r] (V.init (Array.nth r 0)))
+(sig f (Fn [Bool] Int))
+(defn f [c] (let [a [1] b [2] ___))
+```
+
+| Program | Error |
+| --- | --- |
+| `h (H.init &a 1)] (do (while c (do (set! b [3]) (set! h (H.init &b 1)))) (len h))` | `still borrowed: b` |
+| `h (H.init &a 1) i h] (do (while c (do (set! i h) (set! h (H.init &b 1)))) (set! h (H.init &a 1)) (let [j i] (do (set! b [3]) (len j))))` | `still borrowed: b` |
+| `j (H.init &a 1)] (do (let [h j i j] (while c (do (set! j i) (set! i h) (set! h (H.init &b 1))))) (set! b [3]) (len j))` | `still borrowed: b` |
+| `g (reader &a) l [g]] (do (while c (do (set! b [3]) (while c (set! l (Array.push-back l (reader &b)))))) (eat l))` | `still borrowed: b` |
+| `h (H.init &a 1)] (do (while c (do (set! h (H.init &b 1)) (while c (set! h (H.init &a 1))))) (len h))` | accepted |
+| `h (H.init &a 1)] (do (while c (let [d [3] i (H.init &d 1)] (do (set! i h) (len i)))) (len h))` | accepted |
+
+In place nobody would notice, and raw memory does not know.
+
+```clojure
+(register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
+(deftype H [r (Ref (Array Int)) n Int]) (deftype V [r (Ref Int)]) (deftype M N (J [(Ref (Array Int))]))
+(deftype L [r (Ref (Array Int)) xs (Array Int)])
+(defn eat [x] 0) (defn len [h] (Array.length @(H.r &h))) (defn call [g] (g)) (defn reader [r] (fn [] (Array.length r)))
+(sig top (Fn [(Ref (Array H))] H)) (defn top [hs] @(Array.nth hs 0))
+(sig pick (Fn [(Ref H)] (Ref Int))) (defn pick [h] (Array.nth @(H.r h) 0))
+(sig look (Fn [(Ref (Array Int))] V)) (register raw-cast (Fn [(Ref (Array Int))] (Ref Bool)) "cast") (defn look [r] (V.init (Array.nth r 0)))
+(sig f (Fn [Bool] Int))
+(defn f [c] (let [a [1] b [2] ___))
+```
+
+| Program | Error |
+| --- | --- |
+| `h (H.init &a 1)] (do (H.set-r! &h &b) 0)` | `holds a reference, cannot be used here: (Ref (Array Int))` |
+| `hs [(H.init &a 1)]] (do (Array.aset! &hs 0 (H.init &b 1)) 0)` | `holds a reference, cannot be used here: H` |
+| `hs [(H.init &a 1)]] (len (Pointer.get (Array.unsafe-raw &hs) 0))` | `holds a reference, cannot be used here: H` |
+
+Closures: the same, although the type does not show it.
+
+```clojure
+(register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
+(deftype H [r (Ref (Array Int)) n Int]) (deftype V [r (Ref Int)]) (deftype M N (J [(Ref (Array Int))]))
+(deftype L [r (Ref (Array Int)) xs (Array Int)])
+(defn eat [x] 0) (defn len [h] (Array.length @(H.r &h))) (defn call [g] (g)) (defn reader [r] (fn [] (Array.length r)))
+(sig top (Fn [(Ref (Array H))] H)) (defn top [hs] @(Array.nth hs 0))
+(sig pick (Fn [(Ref H)] (Ref Int))) (defn pick [h] (Array.nth @(H.r h) 0))
+(sig look (Fn [(Ref (Array Int))] V)) (register raw-cast (Fn [(Ref (Array Int))] (Ref Bool)) "cast") (defn look [r] (V.init (Array.nth r 0)))
+(sig f (Fn [Bool] Int))
+(defn f [c] (let [a [1] b [2] ___))
+```
+
+| Program | Error |
+| --- | --- |
+| `g (fn [] (Array.length &a)) r &b] (+ (call g) (call (fn [] (Array.length r))))` | accepted |
+| `r &a g (fn [] (Array.length r))] (+ (eat a) (g))` | `still borrowed: a` |
+| `] (call (let [d [3] r &d] (fn [] (Array.length r))))` | `reference outlives the value it borrows` |
+| `] (call (let [d [3]] (reader &d)))` | `reference outlives the value it borrows` |
+| `g (reader &a) h @&g] (+ (eat a) (h))` | `still borrowed: a` |
+| `g (reader &a) h (fn [] (g))] (+ (eat a) (h))` | `still borrowed: a` |
+| `g (reader &a)] (do (set! g (reader &b)) (+ (eat b) (g)))` | `still borrowed: b` |
+| `g (reader &a)] (+ (call g) (eat a))` | accepted |
+| `r &a get (fn [] r) s (get)] (+ (eat a) (Array.length s))` | `still borrowed: a` |
+| `r &a g (fn [] (Array.nth r 0)) v (V.init (g))] (+ (eat g) @@(V.r &v))` | accepted |
+| `r &a g (fn [] (Array.nth r 0)) v (V.init (g))] (+ (eat a) @@(V.r &v))` | `still borrowed: a` |
+| `g (fn [] (H.init &a 1))] (len (g))` | `reference outlives the value it borrows` |
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(deftype H [r (Ref Int)]) (def x (static H 4))` | `holds a reference, cannot be used here: H` |
+| `(deftype H [r (Ref H) p (Ptr H)]) (defn f [h] @(H.r &h))` | accepted |
+
+So do instances of a generic type, if a type argument or a field does.
+
+```clojure
+(register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
+(deftype (Maybe a) Nothing (Just [a])) (deftype (Box a) [x a]) (deftype (Near a) [r (Ref a)]) (deftype H [r (Ref (Array Int))])
+(defn eat [x] 0) (defn some [x] (Maybe.Just x)) (defn len [m] (match m (Maybe.Just h) (Array.length @(H.r &h)) _ 0))
+(defn main [] (let [a [1] b [2] ___))
+```
+
+| Program | Error |
+| --- | --- |
+| `m (Maybe.Just (H.init &a))] (+ (eat a) (len m))` | `still borrowed: a` |
+| `m (Maybe.Just (H.init &a))] (+ (len m) (eat b))` | accepted |
+| `m (some (H.init &a))] (+ (eat a) (len m))` | `still borrowed: a` |
+| `m (some (H.init &a))] (+ (eat b) (len m))` | accepted |
+| `n (Near.init &a)] (+ (eat a) (Array.length @(Near.r &n)))` | `still borrowed: a` |
+| `n (Near.init &a)] (+ (Array.length @(Near.r &n)) (eat b))` | accepted |
+| `g (Maybe.Just (fn [] (Array.length &b))) r &a h (Maybe.Just (fn [] (Array.length r)))] (+ (eat a) (match h (Maybe.Just f) (f) _ 0))` | `still borrowed: a` |
+| `m (Maybe.Just (Array.length &a))] (+ (eat a) (match m (Maybe.Just n) n _ 0))` | accepted |
+| `] (len (let [d [3]] (some (H.init &d))))` | `reference outlives the value it borrows` |
+| `bs [(Box.init (H.init &a))]] (do (Array.aset! &bs 0 (Box.init (H.init &b))) 0)` | `holds a reference, cannot be used here: (Box H)` |
+| `bs [(Box.init 1)]] (do (Array.aset! &bs 0 (Box.init 2)) 0)` | accepted |
+
+## Data types
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(def x (static (Fn [] Int) 4))` | `needs an owner, cannot be used here: (Fn [] Int)` |
+| `(deftype T [x T])` | `type must be defined earlier, or used through Array: T` |
+| `(deftype T [x (Ptr (Ref Int))])` | `bad type` |
+| `(deftype T [x Int x Int])` | `already defined: x` |
+| `(deftype T A A)` | `already defined: A` |
+| `(deftype T A) (deftype T B)` | `already defined: T` |
+| `(deftype Int A)` | `already defined: Int` |
+| `(deftype T [x])` | `bad deftype` |
+| `(deftype T (A Int))` | `bad deftype` |
+| `(def x (static (Array Int) 4))` | `needs an owner, cannot be used here: (Array Int)` |
+| `(sig f (Fn [] (Ref Int))) (defn f [] &1)` | `reference outlives the value it borrows` |
+
+```clojure
+(sig f (Fn [(Array Int)] Int))
+(defn f [x] 1)
+```
+
+```text
+x.slarp:1: error: Array needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)
+```
+
+## Generic data types
+
+What a type holds directly has to come first, also when it holds that through a type argument.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(deftype Ref A)` | `already defined: Ref` |
+| `(deftype (T) [x Int])` | `bad deftype` |
+| `(deftype (T Int) [x Int])` | `bad deftype` |
+| `(deftype (T 1) [x Int])` | `expected a name` |
+| `(deftype (T a a) [x a])` | `already defined: a` |
+| `(deftype (T a) [x b])` | `bad type` |
+| `(deftype T [x a])` | `bad type` |
+| `(deftype (T a) [x (Ptr (Ref a))])` | `bad type` |
+| `(deftype (T a) [x (Ref a) y (Ref (T a))])` | accepted |
+| `(sig f (Fn [(Ptr (Ref Int))] Int)) (defn f [m] 0)` | `bad type` |
+| `(deftype (T a) [x a y (T a)])` | `type must be defined earlier, or used through Array: T` |
+| `(deftype T [x (Box Int)]) (deftype (Box a) [x a])` | `type must be defined earlier, or used through Array: Box` |
+| `(deftype (Box a) [x a]) (deftype T [x (Box T)])` | `type must be defined earlier, or used through Array: T` |
+| `(deftype (Box a) [x a]) (deftype (Two a b) [x Int y (Box b)]) (deftype T [x (Two Int T)])` | `type must be defined earlier, or used through Array: T` |
+| `(deftype (Far a) [x (Ptr a)]) (deftype (Two a b) [x a y (Far b)]) (deftype T [x (Two Int T)])` | accepted |
+| `(deftype (T a) [x a y (Ptr (T (Ptr a)))]) (sig f (Fn [(T Int)] Int)) (defn f [t] 0)` | `endless instances, polymorphic recursion: T` |
+| `(deftype (T a) [x a y (Ptr (T Int))]) (sig f (Fn [(T (Ptr Int))] Int)) (defn f [t] 0)` | accepted |
+
+```clojure
+(register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
+(deftype (Maybe a) Nothing (Just [a])) (deftype (Also a) Nothing (Just [a]))
+(deftype (Box a) [x a]) (deftype P [x Int])
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(sig f (Fn [Maybe] Int)) (defn f [m] 0)` | `wrong number of type arguments: Maybe` |
+| `(defn f [m] (the Maybe m))` | `wrong number of type arguments: Maybe` |
+| `(sig f (Fn [(Maybe)] Int)) (defn f [m] 0)` | `wrong number of type arguments: Maybe` |
+| `(defn f [m] (the (Maybe) m))` | `wrong number of type arguments: Maybe` |
+| `(sig f (Fn [(Maybe Int Int)] Int)) (defn f [m] 0)` | `wrong number of type arguments: Maybe` |
+| `(defn f [m] (the (Maybe Int Int) m))` | `wrong number of type arguments: Maybe` |
+| `(sig f (Fn [(P Int)] Int)) (defn f [p] 0)` | `wrong number of type arguments: P` |
+| `(sig f (Fn [(P)] Int)) (defn f [p] 0)` | `wrong number of type arguments: P` |
+| `(sig f (Fn [(Maybe Unit)] Int)) (defn f [m] 0)` | `bad type` |
+| `(sig f (Fn [(Maybe (Ref a))] Int)) (defn f [m] 0)` | `bad type` |
+| `(sig f (Fn [(Maybe (Ref Int))] Int)) (defn f [m] 0)` | `bad type` |
+| `(defn main [] (let [y 1] (match (Maybe.Just &y) _ 0)))` | `bad type: (Maybe (Ref Int))` |
+| `(defn main [] (match (Maybe.Just ()) _ 0))` | `bad type: (Maybe Unit)` |
+| `(defn main [] (match (Maybe.Nothing) _ 0))` | `cannot infer type, use the` |
+| `(defn main [] (match (the (Maybe Int) (Maybe.Nothing)) _ 0))` | accepted |
+| `(sig f (Fn [(Maybe Int)] Int)) (defn f [m] 0) (defn main [] (f (Maybe.Just \a)))` | `expected (Maybe Int), got (Maybe Byte)` |
+| `(sig f (Fn [(Maybe a)] (Also a))) (defn f [m] m)` | `expected (Also a), got (Maybe a)` |
+| `(sig f (Fn [(Maybe a)] (Maybe b))) (defn f [m] m)` | `expected (Maybe b), got (Maybe a)` |
+| `(defn f [m] (match m (Maybe.Just x) x (Also.Just y) y))` | `not a pattern for (Maybe _)` |
+| `(defn f [m] (match m (Maybe.Just x) x))` | `match does not cover: Nothing` |
+| `(defn f [b] (Box.y b))` | `unknown function: Box.y` |
+| `(defn main [] (Box.set-x (Box.init 1) true))` | `expected Int, got Bool` |
+| `(defn f [x] (f (Box.init x)))` | `expected _, got (Box _)` |
+| `(def x (static (Box (Ptr Int)) 4))` | accepted |
+| `(def x (static (Box (Array Int)) 4))` | `needs an owner, cannot be used here: (Box (Array Int))` |
+| `(sig f (Fn [(Ref (Box (Maybe Int)))] Unit)) (defn f [b] (Box.set-x! b (Maybe.Nothing)))` | `cannot be replaced in place: (Maybe Int)` |
+
+Whether an instance is managed depends on its type arguments.
+
+```clojure
+(register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
+(deftype (Maybe a) Nothing (Just [a])) (deftype (Also a) Nothing (Just [a]))
+(deftype (Box a) [x a]) (deftype P [x Int])
+(defn eat [m] 0) (defn twice [m] (+ (eat m) (eat m)))
+(defn main [] (+ (twice (Maybe.Just 1)) (twice (Maybe.Just [1]))))
+```
+
+```text
+x.slarp:4: error: used after move: m, in twice (Fn [(Maybe (Array Int))] Int) from x.slarp:5
+```
+
+## Inference
+
+Without a `sig` there is no code generation to report first, so inference does.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn f [x] (+ x true))` | `expected Int, got Bool` |
+| `(defn f [x] (if x 1 \a))` | `expected Int, got Byte` |
+| `(defn f [] nope)` | `unbound symbol: nope` |
+| `(defn f [] (nope 1))` | `unknown function: nope` |
+| `(defn f [x] (f [x]))` | `expected _, got (Array _)` |
+| `(defn f [x] (x x))` | `expected _, got (Fn [_] _)` |
+| `(defn f [p] (= "a" p))` | `cannot compare (Ptr Byte)` |
+| `(defn f [x] &&x)` | `cannot borrow a reference` |
+| `(defn f [x] (the Nope x))` | `bad type` |
+| `(defn main [x] 0)` | `cannot infer type, use the` |
+
+```clojure
+(register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn main [] (let [xs []] 0))` | `cannot infer type, use the` |
+| `(defn main [] (let [y 1 xs []] (Array.length &(Array.push-back xs &y))))` | accepted |
+
+```clojure
+(defn g [] (f 1))
+(defn f [x] (+ x true))
+```
+
+```text
+x.slarp:2: error: expected Int, got Bool
+```
+
+```clojure
+(defn a [n] (if (= n 0) 0 (b n)))
+(defn b [n] (a [n]))
+```
+
+```text
+x.slarp:2: error: expected Int, got (Array _)
+```
+
+```clojure
+(defn id [x] x)
+(defn main [] (id))
+```
+
+```text
+x.slarp:2: error: wrong number of arguments: id
+```
+
+```clojure
+(defn id [x] x)
+(defn main [] (do (id ()) 0))
+```
+
+```text
+x.slarp:2: error: bad type: (Fn [Unit] Unit)
+```
+
+```clojure
+(defn addr [x] &x)
+(defn main [] (let [y 1] @@(addr &y)))
+```
+
+```text
+x.slarp:1: error: cannot borrow a reference, in addr (Fn [(Ref Int)] (Ref (Ref Int))) from x.slarp:2
+```
+
+```clojure
+(defn f [] (f))
+(defn main [] (do (f) 0))
+```
+
+```text
+x.slarp:2: error: cannot infer type, use the
+```
+
+```clojure
+(register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
+(defn f [n] (if (= n 0) 0 (g n [])))
+(defn g [n xs] (f (- n 1)))
+```
+
+```text
+x.slarp:2: error: cannot infer type, use the
+```
+
+```clojure
+(register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
+(sig wrap (Fn [a] (Array a)))
+(defn wrap [x] [x])
+(defn main [] (let [y 1] (Array.length &(wrap &y))))
+```
+
+```clojure
+(deftype M N (J [Int]))
+(defn f [m] (match m (M.J x) x))
+```
+
+```text
+x.slarp:2: error: match does not cover: N
+```
+
+```clojure
+(deftype P [x Int])
+(defn f [p] (P.y p))
+```
+
+```text
+x.slarp:2: error: unknown function: P.y
+```
+
+## A sig is checked
+
+Not widened or narrowed.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(sig f (Fn [a] (Ptr (Ref a))))` | `bad type` |
+| `(register f (Fn [a] Int))` | `bad type` |
+| `(sig main (Fn [a] Int)) (defn main [x] 0)` | `cannot infer type, use the` |
+
+```clojure
+(defn wrap [p x] (do (Pointer.set! p 0 x) p))
+(sig f (Fn [(Ptr Byte) (Ref Int)] Int)) (defn f [p r] (do (fn [q] (wrap q r)) 0))
+```
+
+```text
+x.slarp:2: error: bad type: (Fn [(Ptr (Ref Int)) (Ref Int)] (Ptr (Ref Int)))
+```
+
+```clojure
+(sig id (Fn [a] a))
+(defn id [x] (+ x 1))
+```
+
+```text
+x.slarp:2: error: expected Int, got a
+```
+
+```clojure
+(sig f (Fn [a] b))
+(defn f [x] x)
+```
+
+```text
+x.slarp:2: error: expected b, got a
+```
+
+```clojure
+(sig f (Fn [a] a))
+(defn main [] (f 1))
+```
+
+```text
+x.slarp:1: error: sig without defn: f
+```
+
+## Instances
+
+What a generic function may do with its arguments depends on the instance.
+
+```clojure
+(register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
+(defn same [a b] (= a b))
+(defn main [] (if (same 1 2) 1
+  (if (same [1] [2]) 2 3)))
+```
+
+```text
+x.slarp:2: error: cannot compare (Array Int), in same (Fn [(Array Int) (Array Int)] Bool) from x.slarp:4
+```
+
+```clojure
+(register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
+(defn eat [xs] 0)
+(defn twice [xs] (+ (eat xs) (eat xs)))
+(defn main [] (+ (twice 1) (twice [1])))
+```
+
+```text
+x.slarp:3: error: used after move: xs, in twice (Fn [(Array Int)] Int) from x.slarp:4
+```
+
+```clojure
+(register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
+(defn first [xs] (Array.nth xs 0))
+(defn eat [xs] 0)
+(defn main [] (let [xs [1 2] r (first &xs)] (+ (eat xs) @r)))
+```
+
+```text
+x.slarp:4: error: still borrowed: xs
+```
+
+```clojure
+(deftype M N (J [Int]))
+(defn g [m] (match m _ 0))
+(defn main [] (g 1))
+```
+
+```text
+x.slarp:2: error: cannot match Int, in g (Fn [Int] Int) from x.slarp:3
+```
+
+```clojure
+(register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
+(sig f (Fn [a Int] Int))
+(defn f [x n] (if (= n 0) 0 (f [x] (- n 1))))
+(defn main [] (f 1 3))
+```
+
+```text
+x.slarp:3: error: endless instances, polymorphic recursion: f
+```
+
+## The allocator
+
+`alloc` and `dealloc` are inferred, but have to come out concrete.
+
+```clojure
+(sig f (Fn [Int] (Fn [] Int)))
+(defn f [n] (the (Fn [] Int)
+  (fn [] n)))
+```
+
+```text
+x.slarp:3: error: capturing needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)
+```
+
+```clojure
+(def heap (static Byte 64)) (defn alloc [n] (Pointer.add heap n)) (defn dealloc [p] ())
+(defn main [] (Array.length &[1]))
+```
+
+```text
+x.slarp:2: error: Array needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)
+```
+
+## Functions in functions
+
+Typed in one place, generated in another.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn f [x] (fn [y] (+ y true)))` | `expected Int, got Bool` |
+| `(defn f [] (fn x 1))` | `bad parameters` |
+| `(defn f [g] (+ (g 1) (g 1 2)))` | `wrong number of arguments: g` |
+| `(defn f [x] (let [g 1] (g x)))` | `cannot call this` |
+
+```clojure
+(defn g [] (the (Fn [Int] Byte) (f 1)))
+(defn f [x] (fn [y] (+ y x)))
+```
+
+```text
+x.slarp:1: error: expected (Fn [Int] Byte), got (Fn [Int] Int)
+```
+
+```clojure
+(defn apply [f x] (f x))
+(defn g [h] (+ (apply h 1) (apply h \a)))
+```
+
+```text
+x.slarp:2: error: expected Int, got Byte
+```
+
+```clojure
+(defn apply [f x] (f x))
+(defn g [] (apply (fn [a b] a) 1))
+```
+
+```text
+x.slarp:2: error: expected (Fn [_] _), got (Fn [_ _] _)
+```
+
+## Linker names
+
+One C function may have two names, with one type.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(register f (Fn [] Int) "")` | `bad register` |
+| `(register a (Fn [] Int) "f") (register b (Fn [Int] Int) "f")` | `registered with another type than: a` |
+| `(register f (Fn [] Int) "main")` | `linker name is reserved: main` |
+| `(register f (Fn [] Int) ".alloc")` | `linker name is reserved: .alloc` |
+| `(register slarp.f (Fn [] Int))` | `linker name is reserved: slarp.f` |
+
+```clojure
+(register a (Fn [] Int) "f")
+(register f (Fn [Int] Int))
+```
+
+```text
+x.slarp:2: error: registered with another type than: a
+```
+
+## main
+
+It is called by the system, whatever inference makes of it.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn main [] ())` | `main must be (Fn [] Int) or (Fn [Int (Ptr (Ptr Byte))] Int), got (Fn [] Unit)` |
+| `(defn main [f] (f 1))` | `cannot infer type, use the` |
+| `(defn main [f] (+ 1 (f 1)))` | `main must be (Fn [] Int) or (Fn [Int (Ptr (Ptr Byte))] Int), got (Fn [(Fn [Int] Int)] Int)` |
+| `(defn main [n b] (if b n 1))` | `main must be (Fn [] Int) or (Fn [Int (Ptr (Ptr Byte))] Int), got (Fn [Int Bool] Int)` |
+| `(sig main (Fn [Int (Ptr (Ptr Byte)) Int] Int)) (defn main [n v x] n)` | `main must be (Fn [] Int) or (Fn [Int (Ptr (Ptr Byte))] Int), got (Fn [Int (Ptr (Ptr Byte)) Int] Int)` |
+
+## Include
+
+An error in an included file names it. Names are looked up from the root of the repository.
+
+The same file again, also with `./` or `../` in front, is not read again. Paths are compared as
+written: with `..` further on, it is another file.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(include "/nope/nope.slarp")` | `include not found: /nope/nope.slarp` |
+| `(include "tests")` | `cannot read: tests` |
+| `(include)` | `bad include` |
+| `(include one.slarp)` | `bad include` |
+| `(include "")` | `bad include` |
+| `(include "a" "b")` | `bad include` |
+| `(sig f (Fn [] Int)) (defn f [] (include "tests/include/one.slarp"))` | `unknown function: include` |
+
+```clojure
+(def x 1)
+(include "nope.slarp")
+```
+
+```text
+x.slarp:2: error: include not found: nope.slarp
+```
+
+```clojure
+(include "tests/include/one.slarp")
+(def one 2)
+```
+
+```text
+x.slarp:2: error: already defined: one
+```
+
+```clojure
+(include "tests/include/one.slarp") (include "tests/include/one.slarp")
+(include "./tests/include/one.slarp") (def x nope)
+```
+
+```text
+x.slarp:2: error: def needs a literal or (static T n)
+```
+
+```clojure
+(include "tests/include/one.slarp")
+(include "tests/include/../include/one.slarp")
+```
+
+```text
+tests/include/../include/one.slarp:1: error: already defined: one
+```
+
+```clojure
+(include "tests/include/bad.slarp")
+```
+
+```text
+tests/include/bad.slarp:3: error: unbound symbol: nope
+```
+
+```clojure
+(def x 1)
+(include "tests/include/bad-outer.slarp")
+```
+
+```text
+tests/include/bad.slarp:3: error: unbound symbol: nope
+```
+
+```clojure
+(include "tests/include/missing.slarp")
+```
+
+```text
+tests/include/missing.slarp:2: error: include not found: nope.slarp
+```
+
+```clojure
+(include "tests/include/unclosed.slarp")
+```
+
+```text
+tests/include/unclosed.slarp:3: error: unclosed bracket
+```
+
+```clojure
+(include "tests/include/lonely.slarp")
+```
+
+```text
+tests/include/lonely.slarp:2: error: sig without defn: lonely
+```
+
+```clojure
+(include "tests/include/lonely.slarp") (defn lonely [xs] 1)
+```
+
+```text
+tests/include/lonely.slarp:2: error: Array needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)
+```
+## Modules
+
+A name means what it does where it was written: in its own module, in one around that, at the top level, or in a module in use.
+
+```clojure
+(defmodule M (private a T) (def a 1) (deftype T [x Int]) (defn make [] (T.init a))
+  (defn first [t] @(T.x t)) (defmodule In (defn get [] a)) (defmacro peek [] `a))
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn main [] (+ (M.In.get) (+ (M.peek) (M.first &(M.make)))))` | accepted |
+| `(defn main [] M.a)` | `private: M.a` |
+| `(use M) (defn main [] a)` | `private: M.a` |
+| `(defn main [] (set! M.a 2))` | `private: M.a` |
+| `(defn main [] @(M.T.x &(M.make)))` | `private: M.T` |
+| `(defn main [] (M.first &(M.T.init 1)))` | `private: M.T` |
+| `(sig f (Fn [M.T] Int))` | `private: M.T` |
+| `(defmodule Mx (defn get [] M.a))` | `private: M.a` |
+| `(defmodule M (defn again [] a))` | accepted |
+| `(defmodule M.Deep (defn get [] M.a))` | accepted |
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(private x) (def x 1)` | `private outside a module` |
+
+A local is not the private name that a module in use has. Nor is a type, or the word that begins a top-level form.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule M (private f) (defn f [x] x)) (use M) (defn app [f] (f 4))` | accepted |
+
+```clojure
+(defmodule M (private f) (defn f [x] x)) (use M)
+(defn app [] (f 4))
+```
+
+```text
+x.slarp:2: error: private: M.f
+```
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule M (private Fn) (defn Fn [] 1)) (use M) (sig f (Fn [] Int)) (defn f [] 0)` | accepted |
+
+```clojure
+(defmodule M (private Fn) (defn Fn [] 1)) (use M)
+(defn f [] (Fn))
+```
+
+```text
+x.slarp:2: error: private: M.Fn
+```
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule M (private use) (defn use [] 1)) (use M) (defn main [] 0)` | accepted |
+
+```clojure
+(defmodule M (private frob) (defn frob [] 1)) (use M)
+(frob)
+```
+
+```text
+x.slarp:2: error: unknown top-level form: frob
+```
+
+```clojure
+(defmodule A (defn frob [] 1)) (defmodule B (defn frob [] 1)) (use A B)
+(frob)
+```
+
+```text
+x.slarp:2: error: unknown top-level form: frob
+```
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule A (defn def [] 1)) (defmodule B (defn def [] 1)) (use A B) (def x 1)` | accepted |
+
+```clojure
+(defmodule M (private m) (defmacro m [] 1)) (use M)
+(defn f [] (m))
+```
+
+```text
+x.slarp:2: error: private: M.m
+```
+
+Private is for the module that says so, whatever is in the name.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule M (private In.a) (defmodule In (def a 1)) (defn f [] In.a))` | accepted |
+
+```clojure
+(defmodule M (private In.a) (defmodule In (def a 1)) (defn f [] In.a))
+(defn main [] M.In.a)
+```
+
+```text
+x.slarp:2: error: private: M.In.a
+```
+
+And it counts from the start, also inside a do.
+
+```clojure
+(M.m)
+(defmodule M (do (private m)) (defmacro m [] `(def x 1)))
+```
+
+```text
+x.slarp:1: error: private: M.m
+```
+
+```clojure
+(defmodule M (do (private m)) (defmacro m [] `(def x 1)) (m))
+```
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule M (private nope) (def x 1))` | `unbound symbol: M.nope` |
+| `(defmodule M (private x) (def x 1))` | accepted |
+| `(defmodule M (private))` | `bad top-level form` |
+| `(defmodule M (private 1))` | `expected a name` |
+
+```clojure
+(defmodule A (defn f [] 1) (defn g [] 1)) (defmodule B (defn f [] 2))
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(use A B) (defn main [] (f))` | `ambiguous, in more than one used module: f` |
+| `(use A B) (defn main [] (+ (A.f) (+ (B.f) (g))))` | accepted |
+| `(use A) (defmodule C (use B) (defn h [] (f)))` | accepted |
+| `(use A B) (defn f [] true) (defn main [] (if (f) 1 2))` | accepted |
+| `(use A B) (defn h [f] (f))` | accepted |
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule A (defn Ref [] 1)) (defmodule B (defn Ref [] 1)) (use A B) (sig f (Fn [(Ref Int)] Int)) (defn f [x] @x)` | accepted |
+
+```clojure
+(defmodule A (defmacro m [] 1)) (defmodule B (defn m [] 2)) (use A B)
+(defn f [] (m))
+```
+
+```text
+x.slarp:2: error: ambiguous, in more than one used module: m
+```
+
+```clojure
+(defmodule A (defn f [] 1) (defn g [] 1)) (defmodule B (defn f [] 2))
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(use A B) (defn main [] (if (f) 1 2))` | `ambiguous, in more than one used module: f` |
+| `(use A) (defn main [] (if (f) 1 2))` | `expected Bool, got Int` |
+
+```clojure
+(use Nope)
+(defn main [] 0)
+```
+
+```text
+x.slarp:1: error: unknown module: Nope
+```
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule A (use A.B) (def x 1))` | `unknown module: A.B` |
+| `(defmodule M) (use M) (defn main [] 0)` | accepted |
+
+The name of a module is looked up as any name: from the inside out.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule A (defmodule B (defn f [] 3)) (use B) (defn g [] (f)))` | accepted |
+| `(defmodule B (defn f [] true)) (defmodule A (defmodule B (defn f [] 3)) (use B) (defn g [] (+ 1 (f))))` | accepted |
+
+```clojure
+(defmodule B (defn f [] true)) (defmodule A (defmodule B (defn f [] 3))) (use B)
+(defn g [] (+ 1 (f)))
+```
+
+```text
+x.slarp:2: error: expected Int, got Bool
+```
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(deftype P [x Int]) (use P Array Pointer Int Byte) (defn f [] @(x &(init 1)))` | accepted |
+| `(use)` | `bad top-level form` |
+| `(use "A")` | `expected a name` |
+| `(defmodule)` | `bad top-level form` |
+| `(defmodule "M" (def x 1))` | `bad top-level form` |
+
+A use is for the module or the file it is in.
+
+```clojure
+(defmodule A (defn f [] 1) (defn g [] 1)) (defmodule B (defn f [] 2))
+(defmodule C (use A) (defn h [] (g)))
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn main [] (g))` | `unknown function: g` |
+| `(defn main [] (C.h))` | accepted |
+
+```clojure
+(include "std/std.slarp") (include "tests/modules/shapes.slarp")
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(def x (static Shape 1))` | `bad type` |
+| `(def x (static Shapes.Shape 1))` | accepted |
+
+Inside its module a name needs no prefix, and a local still wins.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule M (def x true) (defn f [] (let [y x] (+ y 1))))` | `expected Int, got Bool` |
+| `(defmodule M (def x true) (defn f [x] (let [y x] (+ y 1))))` | accepted |
+| `(defmodule M (def x true) (defn f [] (let [x 1] (+ x 1))))` | accepted |
+| `(defmodule M (def x true) (defn f [] ((fn [x] (+ x 1)) 1)))` | accepted |
+
+A type variable is not a name of the module, and only what a type has is in it.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule M (def a 1) (sig id (Fn [a] a)) (defn id [x] x) (defn f [] (id true)))` | accepted |
+| `(deftype P [x Int]) (defn top [] 1) (defmodule P (defn f [p] (+ (top) @(x p))))` | accepted |
+| `(defmodule M (def x true) (defn f [] (+ (let [x 1] x) x)))` | `expected Int, got Bool` |
+| `(defmodule M (deftype T [x Int]) (defn f [] (T.y 1)))` | `unknown function: T.y` |
+| `(defmodule M (def x 1)) (defn main [] x)` | `unbound symbol: x` |
+| `(defmodule M (def x 1) (def x 2))` | `already defined: M.x` |
+| `(defmodule M (def x 1)) (def M.x 2)` | `already defined: M.x` |
+| `(defmodule M (include "tests/include/one.slarp"))` | `unknown top-level form: include` |
+
+```clojure
+(defmodule M (defn f [] 1))
+(defn main [] (M.g))
+```
+
+```text
+x.slarp:2: error: unknown function: M.g
+```
+
+A use that a macro wrote means the module that the macro sees.
+
+```clojure
+(defmodule Lib (defmodule Helper (defn f [] 1))
+  (defmacro mk [n] `(defmodule %n (use Helper) (defn g [] (+ 1 (f))))))
+(defmodule Helper (defn f [] true))
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(Lib.mk N)` | accepted |
+| `(defmodule N (use Helper) (defn g [] (+ 1 (f))))` | `expected Int, got Bool` |
+
+A built-in type keeps its name, as a built-in form does.
+
+```clojure
+(defmodule M (defmacro Ptr [x] 'Int)) (use M)
+(register malloc (Fn [Int] (Ptr Byte)))
+(defn main [] (+ (malloc 8) 0))
+```
+
+```text
+x.slarp:3: error: expected Int, got (Ptr Byte)
+```
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule M (private Ref) (defmacro Ref [x] 1)) (use M) (sig f (Fn [(Ref Int)] Int)) (defn f [x] @x)` | accepted |
+| `(defmacro Num [] 'Int) (defn f [Num] (the (Num) Num))` | accepted |
+| `(defmodule M (deftype Int [x Bool]) (sig f (Fn [] Int)) (defn f [] 0)) (use M) (sig g (Fn [] Int)) (defn g [] 0)` | accepted |
+| `(defmodule M (deftype Int [x Bool]) (sig f (Fn [] M.Int)) (defn f [] 0))` | `expected M.Int, got Int` |
+
+A local with a dot in its name is still a local, and not what x means.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule M (def x true) (defn f [M.x] (if x M.x 0)) (defn g [] (f 1)))` | accepted |
+| `(defmodule M (def x true) (defn f [M.x] (+ x M.x)))` | `expected Int, got Bool` |
+
+Only main itself is main.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule M (defn main [] true))` | accepted |
+| `(defmodule M (register f (Fn [] Int) "main"))` | `linker name is reserved: main` |
+
+Every numeric type is built in, and the type that `cast` takes is a type. A type with parameters is a name like any other.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule M (deftype Int32 [x Int])) (use M) (sig f (Fn [Int32] Int32)) (defn f [x] x) (defn main [] (cast Int (f 1i32)))` | accepted |
+| `(defmodule M (deftype Int32 [x Int])) (use M) (sig f (Fn [M.Int32] Int32)) (defn f [x] 1i32) (defn main [] (cast Int (f 1i32)))` | `expected M.Int32, got Int32` |
+| `(defmodule M (def Int32 5) (defn f [] (cast Int32 1)))` | accepted |
+| `(defmodule M (def Int32 5) (defn f [] (cast Int33 1)))` | `bad type` |
+| `(defmodule M (deftype (Pair a b) [first a second b]) (defn swap [p] (Pair.init @(Pair.second p) @(Pair.first p)))) (use M) (defn main [] @(Pair.first &(swap &(M.Pair.init true 40))))` | accepted |
+| `(defmodule M (private Pair) (deftype (Pair a b) [first a second b])) (sig f (Fn [(M.Pair Int Int)] Int)) (defn f [p] 1)` | `private: M.Pair` |
+| `(defmodule M (deftype a [x Int]) (deftype (Box a) [v a]))` | `bad deftype` |
+| `(defmodule M (deftype b [x Int]) (deftype (Box a) [v a]))` | accepted |
+
+## Macros
+
+```clojure
+(defmacro m [a b] a)
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn main [] (m 1))` | `wrong number of arguments: m` |
+| `(defn main [] (m 1 2 3))` | `wrong number of arguments: m` |
+
+```clojure
+(defmacro m [a :rest more] a)
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn main [] (m))` | `wrong number of arguments: m` |
+| `(defn main [] (+ (m 1) (m 1 2 3)))` | accepted |
+
+```clojure
+(defndynamic f [a] a) (defmacro m [] (f 1 2))
+(defn main [] (m))
+```
+
+```text
+x.slarp:1: error: wrong number of arguments: f, in macro m from x.slarp:2
+```
+
+```clojure
+(defmacro m [x] (car x))
+(defn main []
+  (m 1))
+```
+
+```text
+x.slarp:1: error: bad argument in macro: car, in macro m from x.slarp:3
+```
+
+```clojure
+(defmacro m [x] (car x))
+(defn main [] (m (1)))
+```
+
+```clojure
+(defmacro m [x] (car x))
+(defn main [] (m ()))
+```
+
+```text
+x.slarp:1: error: bad argument in macro: car, in macro m from x.slarp:2
+```
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmacro m [x] (cdr x)) (defn main [] (m []))` | `bad argument in macro: cdr, in macro m from x.slarp:1` |
+| `(defmacro m [x] (nth x 2)) (defn main [] (m [1 2]))` | `bad argument in macro: nth, in macro m from x.slarp:1` |
+| `(defmacro m [x] (nth x -1)) (defn main [] (m [1 2]))` | `bad argument in macro: nth, in macro m from x.slarp:1` |
+| `(defmacro m [x] (+ x 1)) (defn main [] (m y))` | `bad argument in macro: +, in macro m from x.slarp:1` |
+| `(defmacro m [x] (/ 1 x)) (defn main [] (m 0))` | `bad argument in macro: /, in macro m from x.slarp:1` |
+| `(defmacro m [x] (mod 1 x)) (defn main [] (m 0))` | `bad argument in macro: mod, in macro m from x.slarp:1` |
+| `(defmacro m [x] (if x 1 2)) (defn main [] (m 0))` | `bad argument in macro: if, in macro m from x.slarp:1` |
+| `(defmacro m [x] (not x)) (defn main [] (m 0))` | `bad argument in macro: not, in macro m from x.slarp:1` |
+
+```clojure
+(defmacro m [x] `(+ %@x)) (defn main [] (m 0))
+```
+
+```text
+x.slarp:1: error: bad argument in macro: unquote-splicing, in macro m from x.slarp:1
+```
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmacro m [x] (Symbol.concat x [])) (defn main [] (m a))` | `bad argument in macro: Symbol.concat, in macro m from x.slarp:1` |
+| `(defmacro m [x] (macro-error x)) (defn main [] (m a))` | `bad argument in macro: macro-error, in macro m from x.slarp:1` |
+| `(defmacro m [x] (car x 1)) (defn main [] (m a))` | `wrong number of arguments: car, in macro m from x.slarp:1` |
+| `(defmacro m [x] (cons x)) (defn main [] (m a))` | `wrong number of arguments: cons, in macro m from x.slarp:1` |
+| `(defmacro m [x] (gensym x)) (defn main [] (m a))` | `wrong number of arguments: gensym, in macro m from x.slarp:1` |
+| `(defmacro m [x] (Symbol.concat)) (defn main [] (m a))` | `wrong number of arguments: Symbol.concat, in macro m from x.slarp:1` |
+| `(defmacro m [x] (if x 1)) (defn main [] (m a))` | `wrong number of arguments: if, in macro m from x.slarp:1` |
+| `(defmacro m [x] (cond false 1 false 2)) (defn main [] (m a))` | `cond needs a default, in macro m from x.slarp:1` |
+| `(defmacro m [x] (let [y] y)) (defn main [] (m a))` | `bad let bindings, in macro m from x.slarp:1` |
+| `(defmacro m [x] (let [1 2] 3)) (defn main [] (m a))` | `expected a name, in macro m from x.slarp:1` |
+| `(defmacro m [x] (1 2)) (defn main [] (m a))` | `cannot call this, in macro m from x.slarp:1` |
+
+```clojure
+(defmacro m [] nope)
+(defn main [] (m))
+```
+
+```text
+x.slarp:1: error: unbound symbol: nope, in macro m from x.slarp:2
+```
+
+```clojure
+(defmacro m [] (nope 1))
+(defn main [] (m))
+```
+
+```text
+x.slarp:1: error: unknown function: nope, in macro m from x.slarp:2
+```
+
+A macro body can make a call of a macro, not call one.
+
+```clojure
+(defmacro one [] 1) (defmacro m [] (one))
+(defn main [] (m))
+```
+
+```text
+x.slarp:1: error: unknown function: one, in macro m from x.slarp:2
+```
+
+```clojure
+(defmacro one [] 1) (defmacro m [] `(one))
+(defn main [] (m))
+```
+
+A defndynamic sees its own parameters, not those of its caller.
+
+```clojure
+(defndynamic f [] x) (defmacro m [x] (f))
+(defn main [] (m 1))
+```
+
+```text
+x.slarp:1: error: unbound symbol: x, in macro m from x.slarp:2
+```
+
+```clojure
+(defndynamic f [] 1)
+(defn main [] (f))
+```
+
+```text
+x.slarp:2: error: unknown function: f
+```
+
+```clojure
+(defmacro m [x] (if (int? x) x (macro-error "m wants a number")))
+(defn main [] (+ (m 1)
+  (m y)))
+```
+
+```text
+x.slarp:3: error: m wants a number
+```
+
+```clojure
+(defmacro m [] `(m))
+(defn main [] (m))
+```
+
+```text
+x.slarp:2: error: macro expands without end
+```
+
+```clojure
+(defmacro m [] `(+ 1 (m)))
+(defn main [] (m))
+```
+
+```text
+x.slarp:2: error: nested too deeply
+```
+
+```clojure
+(defmacro m [] `(do (m)))
+(m)
+```
+
+```text
+x.slarp:2: error: nested too deeply
+```
+
+```clojure
+(defndynamic f [x] (f x)) (defmacro m [] (f 1))
+(defn main [] (m))
+```
+
+```text
+x.slarp:1: error: nested too deeply, in macro m from x.slarp:2
+```
+
+A macro cannot go deeper than a program can be written, in its templates or in what it builds, and it does not compare without end.
+
+```clojure
+(defndynamic f [n] (if (= n 0) 1 `&&&&%(f (- n 1))))
+(defmacro m [] (length [(f 9)]))
+(defn main [] (m))
+```
+
+```clojure
+(defndynamic f [n x] (if (= n 0) [[[[[[[[[[[[[[[[[[[[[[[[x]]]]]]]]]]]]]]]]]]]]]]]] (f (- n 1) (f (- n 1) x))))
+(defmacro m [] (f 12 0))
+(defn main [] (m))
+```
+
+```text
+x.slarp:3: error: nested too deeply, in macro m from x.slarp:3
+```
+
+```clojure
+(defndynamic f [n x] (if (= n 0) [[[[[[[[[[[[[[[[[[[[[[[[x]]]]]]]]]]]]]]]]]]]]]]]] (f (- n 1) (f (- n 1) x))))
+(defmacro m [] (length [(str (f 12 0))]))
+(defn main [] (m))
+```
+
+```text
+x.slarp:3: error: nested too deeply, in macro m from x.slarp:3
+```
+
+```clojure
+(defndynamic f [n x] (if (= n 0) [[[[[[[[[[[[[[[[[[[[[[[[x]]]]]]]]]]]]]]]]]]]]]]]] (f (- n 1) (f (- n 1) x))))
+(defmacro m [] (if (= (f 12 0) (f 12 0)) 1 0))
+(defn main [] (m))
+```
+
+```text
+x.slarp:3: error: nested too deeply, in macro m from x.slarp:3
+```
+
+```clojure
+(defndynamic f [n x] (if (= n 0) [[[[[[[[[[[[[[[[[[[[[[[[x]]]]]]]]]]]]]]]]]]]]]]]] (f (- n 1) (f (- n 1) x))))
+(defmacro m [] (if (= (f 3 0) (f 3 0)) (length [(str (f 3 0))]) (f 3 0)))
+(defn main [] (m))
+```
+
+```clojure
+(defndynamic f [n x] (if (= n 0) (= x x) (f (- n 1) (list x x))))
+(defmacro m [] (if (f 64 0) 7 9))
+(defn main [] (m))
+```
+
+and, or and cond are as strict as they are in a program.
+
+```clojure
+(defmacro m [] (and true 42))
+(defn main [] (m))
+```
+
+```text
+x.slarp:1: error: bad argument in macro: and, in macro m from x.slarp:2
+```
+
+```clojure
+(defmacro m [] (or false 42))
+(defn main [] (m))
+```
+
+```text
+x.slarp:1: error: bad argument in macro: or, in macro m from x.slarp:2
+```
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmacro m [] (if (and true (or false true)) 1 2)) (defn main [] (m))` | accepted |
+
+```clojure
+(defmacro m [] (cond true 42 false 0))
+(defn main [] (m))
+```
+
+```text
+x.slarp:1: error: cond needs a default, in macro m from x.slarp:2
+```
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmacro m [] (cond false 42 true 5 0)) (defn main [] (m))` | accepted |
+
+A number is one that can be written.
+
+```clojure
+(defmacro m [] (+ 999999999999999999 1))
+(defn main [] (m))
+```
+
+```text
+x.slarp:1: error: bad argument in macro: +, in macro m from x.slarp:2
+```
+
+```clojure
+(defmacro m [] (- -999999999999999999 1))
+(defn main [] (m))
+```
+
+```text
+x.slarp:1: error: bad argument in macro: -, in macro m from x.slarp:2
+```
+
+```clojure
+(defmacro m [] (* 4294967296 4294967296))
+(defn main [] (m))
+```
+
+```text
+x.slarp:1: error: bad argument in macro: *, in macro m from x.slarp:2
+```
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmacro m [] (+ (* 999999999 1000000000) (- 0 999999999999999999))) (defn main [] (m))` | accepted |
+
+%@ is for inside a list.
+
+```clojure
+(defmacro m [x] `%@x)
+(defn main [] (m (1)))
+```
+
+```text
+x.slarp:1: error: bad argument in macro: unquote-splicing, in macro m from x.slarp:2
+```
+
+```clojure
+(defmacro m [x] `(+ %@x)) (defn main [] (m (1 2)))
+```
+
+The note names the macro, whatever its name. macro-error says its text as it reads.
+
+```clojure
+(m)
+(defmacro m [] (car 1))
+```
+
+```text
+x.slarp:2: error: bad argument in macro: car, in macro m from x.slarp:1
+```
+
+```clojure
+(defmacro m [] (macro-error "say \"hi\""))
+(defn main [] (m))
+```
+
+```text
+x.slarp:2: error: say "hi"
+```
+
+gensym and x# make names that the program does not have.
+
+```clojure
+(defmacro m [] `(def %(gensym) 42))
+(def #g1 3)
+(m)
+```
+
+```clojure
+(defmacro m [] `(do (def counter# 42) (defn get [] counter#))) (def counter#1 true)
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(m) (defn main [] (+ 0 (get)))` | accepted |
+| `(m) (defn main [] (+ 0 counter#1))` | `expected Int, got Bool` |
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmacro when [] 1)` | `already defined: when` |
+| `(defmacro static [a b] 1)` | `already defined: static` |
+| `(defndynamic append [a b] 9)` | `already defined: append` |
+| `(defmodule M (defndynamic car [a] 9))` | `already defined: M.car` |
+| `(defmacro append [a b] 9) (defn main [] (append 1 2))` | accepted |
+| `(defmacro defn [] 1)` | `already defined: defn` |
+| `(defmacro Array.length [] 1)` | `already defined: Array.length` |
+| `(defmodule M (defmacro when [] 1)) (defn main [] (M.when))` | accepted |
+| `(defmodule M (defmacro defn [a b c] 1))` | `already defined: M.defn` |
+| `(defmacro M.use [] 1)` | `already defined: M.use` |
+
+A local hides a macro, as it hides a function.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmacro m [] true) (defn f [m] (+ (m) 1))` | accepted |
+
+```clojure
+(defmacro m [] true)
+(defn f [] (+ (m) 1))
+```
+
+```text
+x.slarp:2: error: expected Int, got Bool
+```
+
+```clojure
+(defmacro one [] 1) (defmacro m [] `(one)) (defn f [one] (if one (m) 0))
+```
+
+```clojure
+(defmacro m [] 1)
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defndynamic m [] 1)` | `already defined: m` |
+| `(defn m [] 1)` | `already defined: m` |
+
+```clojure
+(defn m [] 1)
+(defmacro m [] 1)
+```
+
+```text
+x.slarp:2: error: already defined: m
+```
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmacro m x 1)` | `bad parameters` |
+| `(defmacro m [1] 1)` | `bad parameters` |
+| `(defmacro m [:rest] 1)` | `bad parameters` |
+| `(defmacro m [:rest a b] 1)` | `bad parameters` |
+| `(defmacro m [:rest :rest] 1)` | `bad parameters` |
+| `(defmacro m [])` | `wrong number of arguments: defmacro` |
+| `(defndynamic f [] 1 2)` | `wrong number of arguments: defndynamic` |
+| `(defmacro 1 [] 1)` | `expected a name` |
+
+Quoting is for macros. Without a form after it, a quote character is a name.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn main [] 'x)` | `unknown function: quote` |
+| `(defn main [] %x)` | `unknown function: unquote` |
+| `(defn main [] (+ ' 1))` | `unbound symbol: '` |
+
+What a macro makes is checked like what is written, on the line of the call.
+
+```clojure
+(defmacro m [x] `(+ %x true))
+(defn main []
+  (m 1))
+```
+
+```text
+x.slarp:3: error: expected Int, got Bool
+```
+
+```clojure
+(defmacro m [] (quote (nope)))
+(defn main [] (m))
+```
+
+```text
+x.slarp:2: error: unknown function: nope
+```
+
+```clojure
+(defmacro m [] (list (quote do) "\q" 0))
+(defn main [] (m))
+```
+
+```text
+x.slarp:2: error: unknown string escape
+```
+
+Also as the value of a global, or the size of its room.
+
+```clojure
+(defmacro m [] 42) (def x (m)) (def y (static Int (m))) (defmacro room [n] `(static Byte %n))
+(def z (room 8)) (defn main [] x)
+```
+
+```clojure
+(defmacro m [] (quote y))
+(def x (m))
+```
+
+```text
+x.slarp:2: error: def needs a literal or (static T n)
+```
+
+```clojure
+(defmacro m [] 5)
+(m)
+```
+
+```text
+x.slarp:2: error: bad top-level form
+```
+
+```clojure
+(defmacro m [] `(frob 1))
+(m)
+```
+
+```text
+x.slarp:2: error: unknown top-level form: frob
+```
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(do (def x 1) (def x 2))` | `already defined: x` |
+| `(do) (do (def x 1) (do (def y 2))) (defn main [] (+ x y))` | accepted |
+| `(do (defmacro a [] 1)) (defn main [] (a))` | accepted |
+
+Each expansion has its own x#, and a macro's names are those of its module.
+
+```clojure
+(defmacro m [x] `(let [v# %x] v))
+(defn main [] (m 1))
+```
+
+```text
+x.slarp:2: error: unbound symbol: v
+```
+
+```clojure
+(defmacro m [x] `(let [v# 1] %x))
+(defn f [] (+ 1 (let [v# true] (m v#))))
+```
+
+```text
+x.slarp:2: error: expected Int, got Bool
+```
+
+```clojure
+(defmodule M (def k 1) (defmacro m [] `k)) (def k true) (defn main [] (M.m))
+```
+
+```clojure
+(defmodule M (def k 1) (defmacro m [x] `(+ k %x))) (def k true)
+(defn main [] (M.m k))
+```
+
+```text
+x.slarp:2: error: expected Int, got Bool
+```
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule M (defmacro m [x] (quote k))) (defmodule M (def k 1)) (def k true) (defn main [] (M.m 1))` | accepted |
+
+A local binds the names that were written with it. A local of the caller is not what a macro means by that name, wherever the macro is.
+
+```clojure
+(defmodule M (def k 1) (defmacro m [] `k))
+(defn main [] (let [k true] (if k (M.m) 0)))
+```
+
+```clojure
+(def k 7) (defmacro m [] `k) (defn f [k] (if k (m) 0))
+```
+
+```clojure
+(def k 7) (defmacro m [] `k) (defn f [k] (+ (m) (if k 1 0)))
+```
+
+```clojure
+(def k true) (defmacro m [] `k)
+(defn f [k] (+ k (m)))
+```
+
+```text
+x.slarp:2: error: expected Int, got Bool
+```
+
+A local of a macro is not what the caller means by that name.
+
+```clojure
+(defmacro m [x] `(let [k true] (if k %x 0))) (defn f [] (let [k 2] (m k)))
+```
+
+```clojure
+(defmodule M (defmacro m [x] `(let [k 1] (+ k %x))))
+(defmodule N (def k true) (defn f [] (M.m k)))
+```
+
+```text
+x.slarp:2: error: expected Int, got Bool
+```
+
+```clojure
+(defmacro with-it [x body] `(let [it %x] %body))
+(defn main [] (with-it 1 (+ it 1)))
+```
+
+```text
+x.slarp:2: error: unbound symbol: it
+```
+
+```clojure
+(defmacro with [name x body] `(let [%name %x] %body))
+(defn main [] (with it 1 (+ it 1)))
+```
+
+```clojure
+(defmacro inc! [] `(set! i (+ i 1)))
+(defn main [] (let [i 0] (do (inc!) i)))
+```
+
+```text
+x.slarp:2: error: unbound symbol: i
+```
+
+```clojure
+(defmacro inc! [v] `(set! %v (+ %v 1)))
+(defn main [] (let [i 0] (do (inc! i) i)))
+```
+
+The name a local of a macro gets is not one the program wrote, nor one that is in scope, nor, for a local that makes way, one that was used before.
+
+```clojure
+(defmacro m [x] `(let [k true] (if k %x 0))) (defn f [] (let [k~1 2] (m k~1)))
+```
+
+```clojure
+(def k~1 2) (defmacro m [x] `(let [k true] (if k %x 0))) (defn f [] (m k~1))
+```
+
+```clojure
+(defmacro m [x y] `(let [k true] (if k %x %y))) (defmacro n [x] `(let [k 1] (+ k %x)))
+(defn f [] (m (n 1) 2))
+```
+
+```clojure
+(defmacro w [x] `(let [k true] (if k %x 0))) (def k true) (defmacro g [] `k)
+(defn f [] (let [k 5] (+ (w k) (if (g) k 0))))
+```
+
+```clojure
+(defmacro m [x] `(let [a#b true] (if a#b %x 0))) (defn f [] (let [a#b 5] (m a#b)))
+```
+
+A local that the program names like that comes later: the macro's makes way.
+
+```clojure
+(defmacro m [name] `(let [x 5] (let [%name true] (if %name x 0))))
+(defn main [] (m x~1))
+```
+
+```clojure
+(defmacro m [name] `(let [x 5] (let [%(Symbol.concat name 1) true] (if %(Symbol.concat name 1) x 0))))
+(defn main [] (m x~))
+```
+
+```clojure
+(defmacro m [name e] `(let [%name true] %e))
+(defn main [] (let [x~1 5] (m x~1 (+ x~1 1))))
+```
+
+```text
+x.slarp:2: error: expected Int, got Bool
+```
+
+A local with the name of a built-in form makes way for the form a macro means.
+
+```clojure
+(defmacro m [] `+)
+(defn main [] (let [+ 5] (m)))
+```
+
+```text
+x.slarp:2: error: unbound symbol: +
+```
+
+```clojure
+(defmacro m [x] `(+ %x 1))
+(defn main [] (let [+ 5] (m +)))
+```
+
+A built-in form is that also where a local of a macro has its name, and so are true and false.
+
+```clojure
+(defmacro rem [a b] `(let [mod %b] (mod %a mod))) (defn main [] (rem 7 3))
+```
+
+```clojure
+(defmacro m [] `(let [true 1] (if true 1 0))) (defn main [] (m))
+```
+
+Nor what another macro means by it.
+
+```clojure
+(defmacro inner [x] `(let [t 1] (+ t %x))) (defmacro outer [] `(let [t true] (inner (if t 1 0))))
+(defn f [] (outer))
+```
+
+```clojure
+(defmacro deff [name] `(defn %name [x] (+ x 1))) (deff f) (defn main [] (f 1))
+```
+
+Also when the macro is made by a macro: what its maker was given stays the caller's.
+
+```clojure
+(def t true) (defmacro gen [n e] `(defmacro %n [] '(let [t 1] (if %e t 0))))
+(gen m t) (defn main [] (m))
+```
+
+```clojure
+(defmacro gen [n e] `(defmacro %n [] '%e))
+(gen peek secret)
+(defmodule M (private secret) (def secret 9) (defn f [] (peek)))
+```
+
+```text
+x.slarp:3: error: unbound symbol: secret
+```
+
+Nor does it mean a local where the new macro is called, and the locals of the new macro are not its own.
+
+```clojure
+(def rate 3) (defmacro mk [name form] `(defmacro %name [] '%form)) (mk getrate rate)
+(defn main [] (let [rate true] (if rate (getrate) 0)))
+```
+
+```clojure
+(defmacro mk [name form] `(defmacro %name [] '%form)) (mk getrate rate)
+(defn main [] (let [rate 100] (getrate)))
+```
+
+```text
+x.slarp:2: error: unbound symbol: rate
+```
+
+```clojure
+(defmacro mk [name form] `(defmacro %name [] '%form)) (mk one (let [y 1] y))
+(defn main [] (let [y true] (if y (one) 0)))
+```
+
+```clojure
+(defmacro mk [name params body] `(defmacro %name %params (let [tmp true] %body))) (mk foo [tmp] tmp)
+(defn main [] (foo 7))
+```
+
+```clojure
+(defmacro mk [name params body] `(defmacro %name %params (let [tmp true] tmp))) (mk foo [tmp] tmp)
+(defn main [] (foo 7))
+```
+
+```text
+x.slarp:2: error: main must be (Fn [] Int) or (Fn [Int (Ptr (Ptr Byte))] Int), got (Fn [] Bool)
+```
+
+```clojure
+(defmacro mk [name params body] `(defmacro %name %params (let [tmp true] %body))) (mk foo [arg] tmp)
+(defn main [] (foo 7))
+```
+
+```text
+x.slarp:1: error: unbound symbol: tmp, in macro foo from x.slarp:2
+```
+
+A name with # is new in every expansion of the new macro too.
+
+```clojure
+(defmacro mk [name] `(defmacro %name [n a]
+  (cond (= n 0) a
+        (= n 2) (list 'let (array 't# 5) (list '%name 1 't#))
+        (list 'let (array 't# true) (list 'if 't# a 0)))))
+(mk w) (defn main [] (w 2 0))
+```
+
+```clojure
+(defmacro mk [name] `(defmacro %name [] (list 'let (array 't# true) (list '+ 't# 1))))
+(mk w) (defn main [] (w))
+```
+
+```text
+x.slarp:2: error: expected Int, got Bool
+```
+
+What the caller wrote means what it means there, wherever a macro puts it.
+
+```clojure
+(def k 1) (defmodule M (def k true)) (defmacro wrap [x] `(defmodule M (defn get [] %x)))
+(wrap k) (defn main [] (+ 0 (M.get)))
+```
+
+```clojure
+(defmodule M (private s) (def s 9)) (defmacro wrap [x] `(defmodule M (defn get [] %x)))
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(wrap M.s)` | `private: M.s` |
+| `(wrap s)` | `unbound symbol: s` |
+
+What a macro wrote, and what means nothing where the macro is, is looked up where it ended up. So a macro can define something and use it, in any module.
+
+```clojure
+(defmacro counter [] `(do (def n 0) (defn bump [] (set! n (+ n 1)))))
+(defmodule A (counter)) (defn main [] (do (A.bump) A.n))
+```
+
+```clojure
+(defmacro counter [] `(do (def n# 0) (defn bump [] (set! n# (+ n# 1)))))
+(defmodule A (counter)) (defn main [] (do (A.bump) 0))
+```
+
+What a macro defines is first of all for what it wrote with it, whatever else has that name: at the top level, or in a module in use.
+
+```clojure
+(def n true) (defmacro counter [] `(do (def n 0) (defn bump [] (set! n (+ n 1)))))
+(defmodule A (counter))
+```
+
+```clojure
+(defmacro mkm [n v] `(defmodule %n (def s %v) (defn g [] (set! s %v)))) (mkm Q true) (mkm R 2)
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(use Q) (defn main [] (do (R.g) 0))` | accepted |
+| `(use Q R) (defn main [] (do (R.g) 0))` | accepted |
+
+```clojure
+(defmacro mkt [n] `(defmodule %n (deftype T [v Int]) (defn make [] (T.init 1)))) (mkt Q) (mkt R) (use Q)
+(sig keep (Fn [R.T] R.T)) (defn keep [t] t) (defn main [] (let [t (keep (R.make))] 0))
+```
+
+```clojure
+(defmacro mkm [n] `(defmodule %n (private s) (def s 1) (defn g [] s))) (mkm Q) (use Q)
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn main [] (g))` | accepted |
+| `(defn main [] s)` | `private: Q.s` |
+
+What another macro defined there is not that: its own place comes first.
+
+```clojure
+(def n true) (defmacro a [] `(def n 0)) (defmacro b [] `(do (def other 0) (defn f [] (+ n 1))))
+(defmodule A (a) (b))
+```
+
+```text
+x.slarp:2: error: expected Int, got Bool
+```
+
+```clojure
+(defmacro a [] `(def n 0)) (defmacro b [] `(do (def other 0) (defn f [] (+ n 1))))
+(defmodule A (a) (b))
+```
+
+```clojure
+(defmodule M (defmacro m [] `secret) (private secret) (def secret 1) (defmacro leak [x] x))
+(defn main [] (+ (M.m) (M.leak M.secret)))
+```
+
+```text
+x.slarp:2: error: private: M.secret
+```
+
+A type that another macro defined there does not provide it either.
+
+```clojure
+(deftype T [v Bool]) (defmacro a [] `(deftype T [v Int])) (defmacro b [] `(do (def other 0) (defn f [] (T.init 1))))
+(defmodule A (a) (b))
+```
+
+```text
+x.slarp:2: error: expected Bool, got Int
+```
+
+```clojure
+(defmacro a [] `(deftype T [v Int])) (defmacro b [] `(do (def other 0) (defn f [] (T.init 1))))
+(defmodule A (a) (b))
+```
+
+A name with `#` is another one in every expansion, so a macro can define something twice.
+
+```clojure
+(defmacro counter [name] `(do (def n# 0) (defn %name [] (do (set! n# (+ n# 1)) n#))))
+(counter a) (counter b) (defn main [] (+ (a) (b)))
+```
+
+```clojure
+(defmacro counter [name] `(do (def n 0) (defn %name [] (do (set! n (+ n 1)) n))))
+(counter a) (counter b) (defn main [] (+ (a) (b)))
+```
+
+```text
+x.slarp:2: error: already defined: n
+```
+
+The macros of the library say what they need.
+
+```clojure
+(include "std/std.slarp")
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn main [] (do (for [i 0] ()) 0))` | `for needs [name from to]` |
+| `(defn main [] (do (foreach x ()) 0))` | `foreach needs [name &array]` |
+| `(defn unless [] 1)` | `already defined: unless` |
+| `(defn main [] (-> 1 ()))` | `-> needs a function in every step` |
+
+A number that is not a plain `Int` is a form like any other: a macro passes it on with its type, compares it and writes it, but does not calculate with it.
+
+```clojure
+(defmacro twice [x] `(+ %x %x)) (defn main [] (cast Int (twice 2u8)))
+```
+
+```clojure
+(defmacro twice [x] `(+ %x %x)) (defn main [] (twice 2u8))
+```
+
+```text
+x.slarp:1: error: main must be (Fn [] Int) or (Fn [Int (Ptr (Ptr Byte))] Int), got (Fn [] Byte)
+```
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmacro same [a b] (if (= a b) 1 true)) (defn main [] (+ (same 2u8 2u8) (same 1.5 1.5)))` | accepted |
+| `(defmacro same [a b] (if (= a b) 1 true)) (defn main [] (same 2u8 2u16))` | `main must be (Fn [] Int) or (Fn [Int (Ptr (Ptr Byte))] Int), got (Fn [] Bool)` |
+| `(defmacro same [a b] (if (= a b) 1 true)) (defn main [] (same 2u8 3u8))` | `main must be (Fn [] Int) or (Fn [Int (Ptr (Ptr Byte))] Int), got (Fn [] Bool)` |
+| `(defmacro m [x] (if (= (str x) "2u8") 1 true)) (defn main [] (m 2u8))` | accepted |
+| `(defmacro m [x] (if (= (str x) "2u8") 1 true)) (defn main [] (m 2u16))` | `main must be (Fn [] Int) or (Fn [Int (Ptr (Ptr Byte))] Int), got (Fn [] Bool)` |
+| `(defmacro m [x] (if (int? x) true 1)) (defn main [] (m 2u8))` | accepted |
+| `(defmacro m [x] (+ x 1)) (defn main [] (m 1.5))` | `bad argument in macro: +, in macro m from x.slarp:1` |

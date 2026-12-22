@@ -1,7 +1,7 @@
 import Slarp.Model
 /-!
 Checked programs never get stuck, and free everything they allocate:
-`program_safe` at the end. It is about the model; `tests/conformance.py`
+`program_safe` at the end. It is about the model; `tests/conformance.slarp`
 compares the model with the compiler.
 -/
 namespace Slarp

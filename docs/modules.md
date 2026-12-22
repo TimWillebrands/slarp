@@ -111,7 +111,7 @@ name them, with or without the prefix, with or without `use`.
 ```
 
 ```text
-slarp: line 6: private: Bank.balance
+x.slarp:6: error: private: Bank.balance
 ```
 
 Anything with a name can be private: a function, a global, a [macro](macros.md), a type. A

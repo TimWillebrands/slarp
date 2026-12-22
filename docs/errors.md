@@ -2,15 +2,15 @@
 
 The compiler stops at the first error and prints one line to stderr, with exit code 1:
 
-`slarp: line 12: used after move: xs`
+`x.slarp:12: error: used after move: xs`
 
-The line is that of the enclosing form, which can start a bit above the culprit. For an
-included file the path comes first: `slarp: lib/fish.slarp:line 3: ...`. If the error is in
-one copy of a [generic function](functions.md#generic-functions), it ends in which copy and
-who asked for it: `..., in same (Fn [Byte Byte] Bool) from line 5`. The mistake may be there.
+Editors know this format and jump to the place. The line is that of the enclosing form, which
+can start a bit above the culprit. If the error is in one copy of a
+[generic function](functions.md#generic-functions), it ends in which copy and who asked for it:
+`..., in same (Fn [Byte Byte] Bool) from x.slarp:5`. The mistake may be there.
 
 If the error is in the code of a [macro](macros.md#when-it-goes-wrong), the line is the
-one in the macro, and it ends in the call that got there: `..., in macro first-of from line 3`.
+one in the macro, and it ends in the call that got there: `..., in macro first-of from x.slarp:3`.
 
 In a type, `_` is a part that is not known yet. A name like `total~7` is a local that a
 macro made, or one that had the name of something a macro meant.
@@ -24,23 +24,25 @@ macro made, or one that had the name of something a macro meant.
 | `used after move` | The value was given away, maybe in one branch only | Lend it with `&`, or give away a copy: `@&x` |
 | `moved in a loop` | The second round would have nothing left | Same, or `set!` it again in the loop |
 | `still borrowed` | Moved or replaced while a reference into it is in scope | End the `let` of the reference, or copy with `@` |
-| `reference outlives the value it borrows` | A reference to a local or temporary leaves its scope | Return the value itself |
+| `reference outlives the value it borrows` | A reference to a local or temporary, or what holds one, leaves its scope. Or a closure returns one to what it owns. Or `set!` to something that borrows from a newer local | Return the value itself. Capture a reference. Declare what you borrow from first |
 | `cannot move out of a closure` | A closure keeps what it captured | `@&x` or `&x` |
-| `cannot capture a reference` | A `fn` uses a reference from outside | Capture a copy |
 | `cannot borrow a reference` | `&` on something that is a reference | Leave out the `&` |
 | `cannot borrow Unit` | `&` on something without a value | |
 | `needs an owner, cannot be used here` | `!` setter, `static` or raw pointer with a managed value | Use the version without `!` |
+| `holds a reference, cannot be used here` | `!` setter, `static` or raw pointer with something that borrows | Use the version without `!` |
 | `cannot be replaced in place` | `!` setter with a sum that has fields | Use the version without `!` |
-| `cannot store in an array` | A reference or `()` as element | Store a copy |
+| `cannot store in an array` | `()` as element | |
 
 ## Types
 
 | Message | Cause | Fix |
 | --- | --- | --- |
-| `expected X, got Y` | Two types do not fit. With `expected (Ref T), got T` you forgot `&`, the other way round `@` | |
-| `cannot infer type, use the` | Nothing decides the type, or `main` came out generic | `(the (Array Int) [])`, or a `sig` |
+| `expected X, got Y` | Two types do not fit. With `expected (Ref T), got T` you forgot `&`, the other way round `@` | For numbers, [match the operands](numbers.md#match-the-operands) |
+| `cannot infer type, use the` | Nothing decides the type, or `main` came out generic | `(the (Array Int) [])`, `(the (Maybe Int) (Maybe.Nothing))`, or a `sig` |
 | `expected _, got (Array _)` | A type would contain itself, as in `(f [f])` | |
-| `cannot compare` | `=` or `<` on something else than `Int`, `Byte`, `Bool` | Compare fields, or `String.=` |
+| `cannot compare` | Only numbers and booleans compare | Compare fields, or `String.=` |
+| `expected a number, got` | A cast uses a non-numeric type | Use a [numeric type](numbers.md#choose-a-type) for both the input and result |
+| `mod needs integers` | Floating-point remainder | Use integer operands |
 | `expected a reference, got` | `@`, or a function that wants `&` | |
 | `expected an array, got` | | |
 | `expected a pointer, got` | `Pointer.` functions work on a `(Ptr T)` | |
@@ -48,9 +50,10 @@ macro made, or one that had the name of something a macro meant.
 | `parameters do not match` | A `fn` has another number of parameters than its type | |
 | `parameters do not match sig` | Same, for `defn` and `sig` | |
 | `cannot bind Unit` | `let` with something without a value | Use `do` |
-| `bad type` | Not a type, or one that cannot be here: `Unit` as parameter, `Ref` in a data type | |
+| `bad type` | Not a type, or one that cannot be here: `Unit` as parameter, `(Ptr (Ref Int))`, a reference as type argument, a type parameter that the `deftype` does not have | |
+| `wrong number of type arguments` | A generic type without its arguments, or arguments for one that is not | `(Maybe Int)` |
 | `main must be (Fn [] Int) or (Fn [Int (Ptr (Ptr Byte))] Int), got` | | Return an `Int` from `main` |
-| `endless instances, polymorphic recursion` | A generic function calls itself with ever new types | |
+| `endless instances, polymorphic recursion` | A generic function calls itself, or a generic type contains itself, with ever new types | |
 | `calls nest too deeply to infer, add a sig` | Thousands of functions without a `sig` call each other in a chain | |
 | `type too large` | A type that doubles over and over | Add a data type in between |
 
@@ -97,7 +100,7 @@ A message of your own, from [`macro-error`](macros.md#deciding), has no fixed te
 | `def needs a literal or (static T n)` | A global cannot be computed | Set it in `main` |
 | `bad static` | The size must be a number above 0 | |
 | `bad deftype` | See [Data types](data-types.md) | |
-| `type must be defined earlier, or used through Array` | Contains itself, or a later type | Move it up, or use an array |
+| `type must be defined earlier, or used through Array` | Contains itself, or a later type. Also as an argument, as in `(Maybe Node)` in `Node` | Move it up, or use an array |
 | `Array needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)`<br>`capturing needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)` | No allocator | `(include "std.slarp")`, or [write one](c.md#your-own-allocator) |
 | `bad register` | The linker name is not a string, or empty | |
 | `registered with another type than` | One C function, two types | |
@@ -111,7 +114,9 @@ A message of your own, from [`macro-error`](macros.md#deciding), has no fixed te
 | --- | --- |
 | `unclosed bracket`, `unclosed string` | The line is where it was opened |
 | `unexpected character`, `unexpected end of input` | A bracket too many, or `&` and `@` with nothing after it |
-| `bad number`, `integer literal too large` | `12ab`, or more than 18 digits |
+| `bad number` | A malformed decimal, exponent or suffix, such as `1.`, `1e+`, `12ab` or `1.0i8` |
+| `integer literal too large` | More than 18 digits without a suffix. Use `i64` or `u64` |
+| `integer literal out of range for` | The integer does not fit its suffix, or an unsigned literal has a minus sign |
 | `unknown character name` | Only `\space`, `\newline`, `\tab`, `\return` and single characters |
 | `unknown string escape` | Only `\n`, `\t`, `\"` and `\\` |
 | `nested too deeply` | More than 1000 brackets inside each other, also in what a macro builds. Or a `defndynamic` that calls itself more than 2000 deep |
@@ -122,13 +127,20 @@ A message of your own, from [`macro-error`](macros.md#deciding), has no fixed te
 | --- | --- |
 | `input too large, a compiler table is full` | See [limits](compiler.md#limits) |
 | `cannot read input` | The compiler could not read stdin |
+| `cannot read` with a file | It does not exist, or is not yours to read |
+| `cannot write to` with a directory | There has to be room for a temporary file in `TMPDIR` or `/tmp` |
+| `no LLVM with MLIR found. Install one, or set LLVM=/prefix` | See [`LLVM`](compiler.md) |
+| `cannot fork` | The system is out of processes or memory |
+| `use -o, this is not a .slarp or .mlir file` | Without a known extension to take off, the executable would replace the source |
+| `this crashed` with a program | A bug in Slarp or LLVM: please keep the program |
 
-An error that does not start with `slarp:` comes from LLVM or the linker. From the linker it
-is usually a missing `main` or a registered function that does not exist. From `mlir-opt`
-it is a bug in Slarp: please keep the program.
+These start with `slarp:`. An error that has neither that nor a file and a line comes from LLVM or
+the linker. From the linker, or from `lli` if you run a script, it is usually a missing `main` or
+a registered function that does not exist. From `mlir-opt` it is a bug in Slarp: please keep the
+program.
 
 ## When it runs
 
 A program that dies from a signal, exit code above 128, hit one of these: an index
 outside an array, no memory left, a bad raw pointer, or a stack that ran out by recursion.
-There is no message. Use `assert` to find out where.
+There is no message, though a script shows a stack dump of `lli`. Use `assert` to find out where.

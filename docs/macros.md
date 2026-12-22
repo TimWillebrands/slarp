@@ -84,10 +84,10 @@ and choose what to make. `:rest` collects the arguments that are left in a list.
 (defmacro sum [x :rest more]
   (if (empty? more) x `(+ %x (sum %@more))))
 
-; (check test): stops the program, and says which test it was.
+; (check test): says which test it was that failed.
 (defmacro check [test]
   `(when (not %test)
-     (do (print "check failed: ") (println %(str test)) (exit 1))))
+     (do (print "check failed: ") (println %(str test)))))
 
 (defn main []
   (let [carp 2 herring 5]
@@ -100,7 +100,6 @@ and choose what to make. `:rest` collects the arguments that are left in a list.
 ```text
 caught 8 fish, 2 of them carp
 check failed: (= (sum carp herring) 8)
-exit 1
 ```
 
 A macro can make a call of a macro, itself included: what a macro returns is expanded
@@ -225,9 +224,10 @@ A macro in a [module](modules.md) is called from other places, and brings its mo
 So a macro can use the [private](modules.md#private) names of its module, and its caller
 still cannot.
 
-One thing is looked up where the call is: a name of the template that means nothing
-where the macro is. That is how `defcounter` above finds the `count#` it has just
-defined in `Stats`.
+Two things are looked up where the call is. What a macro defines there is first of all
+for the names it wrote along with it, whatever else has that name: that is how
+`defcounter` above finds the `count#` it has just defined in `Stats`. And a name of the
+template that means nothing where the macro is.
 
 ## When it goes wrong
 
@@ -241,7 +241,7 @@ mistake in the macro itself names the line in the macro, and the call that got t
 ```
 
 ```text
-slarp: line 1: bad argument in macro: car, in macro first-of from line 3
+x.slarp:1: error: bad argument in macro: car, in macro first-of from x.slarp:3
 ```
 
 Say what your macro wants with `macro-error`. That message gets the line of the call.
@@ -258,6 +258,10 @@ Say what your macro wants with `macro-error`. That message gets the line of the 
 | `` `(let %bindings ...) `` | A call cannot stand for the `[...]` of a `let`, a `defn` or a `deftype` | Make the `[...]` in the template: `[%@bindings]` |
 
 In a message, a name like `total~7` is the local `total` of a macro.
+
+A number with a decimal point or a suffix, such as `1.5` or `2u8`, is a form that a macro
+can pass on, compare with `=` and write with `str`. It cannot calculate with it, and
+`int?` is false for it.
 
 Limits: a template inside a template is not a template of its own. A macro that keeps
 making a call of itself stops with `macro expands without end`. What a macro builds can

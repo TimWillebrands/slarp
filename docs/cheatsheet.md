@@ -13,6 +13,7 @@ Clojure and thinks like Carp, but it is neither: habits from both will mislead y
 
 (deftype Point [x Int y Int])              ; struct
 (deftype Shape Dot (Circle [Point Int]))   ; sum type
+(deftype (Pair a b) [first a second b])    ; generic, as (Pair Int Bool)
 
 (sig area (Fn [(Ref Shape)] Int))          ; types are optional
 (defn area [s]
@@ -87,6 +88,13 @@ Clojure and thinks like Carp, but it is neither: habits from both will mislead y
 | `@r` | Copy what `r` points to. A deep copy, if it owns memory |
 | `@&x` | Copy `x` and keep it |
 
+## Numbers
+
+`42` is an `Int`, `1.5` a `Float64`. Pick the width with a suffix, as in `-7i16`,
+`255u8`, `42u32` or `1.5f32`. Arithmetic takes two of the same type.
+Use `(+ (cast Float64 n) 0.5)` to add half to an integer.
+[All widths and conversions](numbers.md).
+
 ## What trips you up
 
 | You write | It should be | Because |
@@ -98,34 +106,38 @@ Clojure and thinks like Carp, but it is neither: habits from both will mislead y
 | `(Array.each xs f)` | `(Array.each &xs f)` | It wants a reference. The compiler says `expected (Ref ...)` |
 | `(fn [x] (+ x 1))` in `Array.map` | `(fn [x] (+ @x 1))` | Elements arrive as references |
 | `(set! n (+ n 1))` in a `fn` | `Array.reduce`, or a loop | A closure has its own copy, and cannot change it |
+| `(fn [] (Array.length &xs))`, and then `xs` | `(let [r &xs] (fn [] (Array.length r)))` | The first moves `xs` into the closure, the second [borrows](ownership.md#hold-a-reference) |
+| `(let [v (view &a) b ...] (set! v (view &b)))` | Declare `b` before `v` | A variable can only borrow from what is older |
+| `(View.set-text! &v r)` | `(set! v (View.set-text v r))` | No setter with `!` for a field that is a reference |
 | `(Array.push-back xs 4)` | `(set! xs (Array.push-back xs 4))` | It takes the array and gives it back |
 | `(match &s ...)` | `(match-ref &s ...)` | `match` takes a value apart |
-| `(Maybe.Nothing)` | `(MaybeInt.Nothing)` | Types cannot be generic, functions can |
+| `Maybe.Nothing` | `(Maybe.Nothing)` | A variant without fields is still made by a call |
+| `(let [m (Maybe.Nothing)] ...)` | `(the (Maybe Int) (Maybe.Nothing))` | Only if nothing else says what could be in it, as for `[]` |
+| `(deftype Node [next (Maybe Node)])` | `(deftype Node [next (Array Node)])` | A `Maybe` holds its value directly, so `Node` would be infinitely large |
+| `(sig f (Fn [Maybe] Int))` | `(sig f (Fn [(Maybe a)] Int))` | A generic type needs its arguments |
 | `(println s)` with a `String` | `(String.print &s)` | A literal is a C string, a `String` is an `(Array Byte)` |
 | `(set! a 1)` with `a` a parameter | `(let [b a] ...)`, then `set!` `b` | Parameters do not change |
 | `"%d"` or `(str n)` | `print-int`, `Int.to-string` | There is no formatting |
-| `(- x)` | `(- 0 x)` | `-` takes two arguments. `-1` is a literal |
+| `(- x)` | `(- 0 x)` for `Int`, `(- 0.0 x)` for `Float64` | `-` takes two arguments of the same type |
+| `(+ 2u16 1)` | `(+ 2u16 1u16)` | A plain `1` is an `Int` |
+| `(print-float 1.5f32)` | `(print-float (cast Float64 1.5f32))` | `print-float` takes a `Float64` |
 | `` `(+ x 1) `` in a macro | `` `(+ %x 1) `` | Without `%` it is the name `x`, not the parameter |
 | `` `(set! i (+ i 1)) `` in a macro, for the caller's `i` | `` `(set! %v (+ %v 1)) `` | A macro has its own names. Pass in what it should share |
 | `(use M)` for a file you include | `(use M)` in that file | `use` is for one file, or one `defmodule` |
 
 ## Not there yet
 
-- Generic data types, so no `(Maybe a)`
-- Floats, and integers other than `Int` (64-bit) and `Byte`
-- Structs with references in them, closures that capture references
 - 32-bit targets. It is tested on arm64 macOS and arm64 Linux
 - Calling a method on a type you did not name: `Point.x` and `Point.init` are not values,
   wrap them as `(fn [p] ...)`
 
 ## For agents
 
-- Compile early: `./slarp x.slarp -o build/x && build/x; echo $?`. Keep the `&&`, or a
-  failed compile runs the previous executable.
+- Run early: `./slarp x.slarp; echo $?`. If you make an executable, keep the `&&` in
+  `./slarp com x.slarp -o build/x && build/x`, or a failed compile runs the previous one.
 - The compiler stops at the first error. Its line is that of the enclosing form, so
   look inside that form.
 - Do not guess a library function. [Library](library.md) lists all of them.
 - Do not work around an ownership error with `@&` before you read
   [what it means](ownership.md#when-the-compiler-says-no). A copy is right only if you need two values.
-- `build/slarpc < x.slarp > /dev/null` only checks a file. Run it from the directory of
-  the file, and set `SLARP_STD` to `std/` if it includes the library.
+- `./slarp mlir x.slarp > /dev/null` only checks a file.

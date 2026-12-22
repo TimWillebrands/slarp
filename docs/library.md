@@ -1,7 +1,7 @@
 # Library
 
-`(include "std.slarp")` gives you everything on this page. It is ordinary Slarp in
-[`std/`](../std), thin over C. What you do not use does not end up in your program.
+`(include "std.slarp")` gives you everything on this page, except for
+[running programs](#running-programs). It is ordinary Slarp in [`std/`](../std), thin over C. What you do not use does not end up in your program.
 
 `std.slarp` is `malloc.slarp`, the allocator, and `core.slarp`, the rest. With
 [your own allocator](c.md#your-own-allocator), include only `core.slarp`.
@@ -29,7 +29,7 @@ stops the program.
 | `Array.reduce` | `(Fn [(Ref (Array a)) b (Fn [b (Ref a)] b)] b)` | Array, start value, function |
 | `Array.sort` | `(Fn [(Ref (Array a)) (Fn [(Ref a) (Ref a)] Bool)] (Array a))` | Sorted copy. The function says whether the first comes first. Equal elements keep their order |
 
-`Array.sort-part` is what `Array.sort` calls itself with.
+`Array.sort-part` does the work for `Array.sort`. It returns the positions in order.
 
 ```clojure
 (include "std.slarp")
@@ -48,6 +48,52 @@ stops the program.
 25 16 9 4 54
 ```
 
+`Array.filter` and `Array.sort` copy elements. If those own memory, work on references instead:
+
+```clojure
+(include "std.slarp")
+
+(defn main []
+  (let [words [(String.from-cstr "eel") (String.from-cstr "sturgeon") (String.from-cstr "carp")]
+        refs (Array.map &words (fn [w] w))       ; an (Array (Ref (Array Byte)))
+        longest (Array.sort &refs (fn [a b] (> (Array.length @a) (Array.length @b))))]
+    (do (Array.each &longest (fn [w] (do (String.print @w) (println ""))))
+        0)))
+```
+
+```text
+sturgeon
+carp
+eel
+```
+
+`refs` and `longest` [borrow](ownership.md#hold-a-reference) from `words`. The result of `Array.reduce`
+cannot be a bare reference, because it is a variable that changes. A struct with a reference in it can.
+
+## Maybe
+
+A value that can be missing: `(deftype (Maybe a) Nothing (Just [a]))`. Look inside with
+[`match`](data-types.md#match), or use these. Both take the `Maybe`. To keep it, pass `@&m`.
+
+| Function | Type | |
+| --- | --- | --- |
+| `Maybe.or` | `(Fn [(Maybe a) a] a)` | What is in it, or else the second |
+| `Maybe.map` | `(Fn [(Maybe a) (Fn [a] b)] (Maybe b))` | Applies the function to what is in it. That gets the value itself, not a reference as in `Array.map` |
+
+```clojure
+(include "std.slarp")
+
+(defn doubled [text]
+  (Maybe.or (Maybe.map (String.to-int &(String.from-cstr text)) (fn [n] (* n 2))) 0))
+
+(defn main []
+  (do (print-int (doubled "21")) (print " ") (print-int (doubled "x")) (println "") 0))
+```
+
+```text
+42 0
+```
+
 ## Text
 
 There are two kinds. A literal such as `"hi"` is a *C string*: a `(Ptr Byte)` that ends in
@@ -60,7 +106,12 @@ is freed like any array. Text is bytes, there is no notion of Unicode.
 | `String.append` | `(Fn [(Array Byte) (Ref (Array Byte))] (Array Byte))` | |
 | `String.append-cstr` | `(Fn [(Array Byte) (Ptr Byte)] (Array Byte))` | |
 | `String.=` | `(Fn [(Ref (Array Byte)) (Ref (Array Byte))] Bool)` | |
-| `String.to-int` | `(Fn [(Ref (Array Byte))] MaybeInt)` | Optional `-`, then 1 to 18 digits. Otherwise `Nothing` |
+| `String.to-int` | `(Fn [(Ref (Array Byte))] (Maybe Int))` | Optional `-`, then 1 to 18 digits. Otherwise `Nothing` |
+| `String.slice` | `(Fn [(Ref (Array Byte)) Int Int] (Array Byte))` | Copy of a part. From the first index up to, not including, the second |
+| `String.find` | `(Fn [(Ref (Array Byte)) (Ref (Array Byte)) Int] Int)` | First index of the second in the first, from this index on. Otherwise -1 |
+| `String.at` | `(Fn [(Ref (Array Byte)) Int (Ref (Array Byte))] Bool)` | Is it at this index? |
+| `String.split` | `(Fn [(Ref (Array Byte)) Byte] (Array (Array Byte)))` | The parts between a separator |
+| `String.replace` | `(Fn [(Ref (Array Byte)) (Ref (Array Byte)) (Ref (Array Byte))] (Array Byte))` | Copy with the second replaced by the third, everywhere |
 | `cstr-length` | `(Fn [(Ptr Byte)] Int)` | Without the 0 |
 | `Byte.is-digit` `Byte.is-space` | `(Fn [Byte] Bool)` | |
 
@@ -71,8 +122,8 @@ is freed like any array. Text is bytes, there is no notion of Unicode.
   (let [s (String.append-cstr (Int.to-string 42) "1")]
     (do (String.print &s)
         (match (String.to-int &s)
-          (MaybeInt.Just n) (print-int (+ n 1))
-          (MaybeInt.Nothing) (print "not a number"))
+          (Maybe.Just n) (print-int (+ n 1))
+          (Maybe.Nothing) (print "not a number"))
         (println "")
         0)))
 ```
@@ -82,6 +133,9 @@ is freed like any array. Text is bytes, there is no notion of Unicode.
 ```
 
 ## Numbers
+
+The compiler provides [numeric types, arithmetic and casts](numbers.md).
+The functions below work on `Int`. See [Output](#output) for printing other widths.
 
 | Function | Type | |
 | --- | --- | --- |
@@ -96,10 +150,17 @@ is freed like any array. Text is bytes, there is no notion of Unicode.
 | Function | Type | |
 | --- | --- | --- |
 | `print` `println` | `(Fn [(Ptr Byte)] Unit)` | C string to stdout |
-| `print-int` | `(Fn [Int] Unit)` | |
+| `print-int` | `(Fn [Int] Unit)` | Signed decimal |
+| `print-uint` | `(Fn [UInt64] Unit)` | Unsigned decimal |
+| `print-float` | `(Fn [Float64] Unit)` | Up to 15 significant digits using C `gcvt` |
 | `String.print` | `(Fn [(Ref (Array Byte))] Unit)` | |
 | `eprint` | `(Fn [(Ptr Byte)] Unit)` | C string to stderr |
 | `write-bytes` | `(Fn [Int (Ptr Byte) Int] Bool)` | File descriptor, bytes, how many. False if it fails |
+
+For a smaller type, widen the value at the call site. Use `(print-int (cast Int x))`
+for a signed integer, `(print-uint (cast UInt64 x))` for an unsigned one and
+`(print-float (cast Float64 x))` for a `Float32`. All three leave the cursor on
+the same line. Add `(println "")` for a newline.
 
 Output is not buffered. Every call goes to the system, so build a String first if you
 print a lot.
@@ -109,7 +170,7 @@ print a lot.
 | Function | Type | |
 | --- | --- | --- |
 | `read-stdin` | `(Fn [] (Array Byte))` | Everything, until the end |
-| `read-file` | `(Fn [(Ptr Byte)] MaybeString)` | `Nothing` if it cannot be opened |
+| `read-file` | `(Fn [(Ptr Byte)] (Maybe (Array Byte)))` | `Nothing` if it cannot be opened |
 | `read-fd` | `(Fn [Int] (Array Byte))` | From an open file descriptor |
 | `write-file` | `(Fn [(Ptr Byte) (Ref (Array Byte))] Bool)` | Creates or replaces it. False if that fails |
 
@@ -154,7 +215,45 @@ can `set!` the locals around it, which a `fn` cannot.
 54
 ```
 
-## Types
+## Running programs
 
-- `MaybeInt`: `Nothing` or `(Just [Int])`
-- `MaybeString`: `Nothing` or `(Just [(Array Byte)])`
+`(include "cmd.slarp")` is for scripts, after [nob.h](https://github.com/tsoding/nob.h). It does
+not come with `std.slarp` and does not need it: it allocates nothing. You collect the words
+of one command at a time, then run it.
+
+```clojure
+(include "cmd.slarp")
+
+(defn main []
+  (do (cmd "sh -c")                 ; every word is an argument
+      (cmd-arg "echo hi; exit 3")   ; and this is one, spaces and all
+      (- (cmd-run) 3)))             ; shows it on stderr, returns the exit code
+```
+
+```text
+hi
+```
+
+| Function | Type | |
+| --- | --- | --- |
+| `cmd` | `(Fn [(Ptr Byte)] Unit)` | Adds arguments, split at spaces |
+| `cmd-arg` | `(Fn [(Ptr Byte)] Unit)` | Adds one argument |
+| `cmd-more` | `(Fn [(Ptr Byte)] Unit)` | Adds text to the end of the last argument |
+| `cmd-get` | `(Fn [Int] (Ptr Byte))` | An argument, as it is now |
+| `cmd-reset` | `(Fn [] Unit)` | Forgets them. Starting the command does too |
+| `cmd-run` | `(Fn [] Int)` | `cmd-log`, start and wait. Exit code, or 128 and the signal |
+| `cmd-log` | `(Fn [] Unit)` | Shows the command on stderr |
+| `cmd-start` | `(Fn [Int Int Int] Int)` | Starts it with these file descriptors as stdin, stdout and stderr. Process id |
+| `cmd-wait` | `(Fn [Int] Int)` | Waits for a process id. Exit code, as `cmd-run` |
+| `cmd-wait-pid` | `(Fn [Int] Int)` | Same, but returns which one it was. -1 waits for any. The exit code is in `cmd-code` |
+| `cmd-exec` | `(Fn [] Unit)` | Becomes the command. Only returns if that fails |
+| `pipe-open` | `(Fn [] Unit)` | Makes a pipe: write to `pipe-in`, read from `pipe-out` |
+| `file-open` `file-create` | `(Fn [(Ptr Byte)] Int)` | File descriptor to read, or to write a new file. -1 if that fails |
+| `env-get` | `(Fn [(Ptr Byte)] (Ptr Byte))` | Environment variable, or `""` |
+| `cstr=` | `(Fn [(Ptr Byte) (Ptr Byte)] Bool)` | |
+| `cstr-len` | `(Fn [(Ptr Byte)] Int)` | |
+
+Set `cmd-timeout` to a number of seconds to stop programs that take longer. [`nob.slarp`](../nob.slarp)
+is a larger example.
+
+The rest of the file supports these: `cmd-put`, `cmd-streams`, `cmd-int` and `pipe-fd`.

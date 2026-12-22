@@ -8,8 +8,9 @@ Learn
 Language
 
 - [Syntax](syntax.md): top-level forms, literals, control flow, operators
+- [Numbers](numbers.md): integer widths, floats, casts and overflow
 - [Ownership](ownership.md): who frees what, moves, borrows, copies
-- [Data types](data-types.md): structs, sum types, `match`, memory layout
+- [Data types](data-types.md): structs, sum types, generic types, `match`, memory layout
 - [Functions](functions.md): inference, generics, closures
 - [Modules](modules.md): `defmodule`, `use`, `private`, and what a name means
 - [Macros](macros.md): code that writes code, in the compiler

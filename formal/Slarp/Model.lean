@@ -4,7 +4,7 @@ A model of the core of Slarp: the type and ownership checker of
 
 `check` follows the compiler function by function (named in the comments),
 including the order of its checks, so both report the same error.
-`tests/conformance.py` compares them. `eval` gets *stuck* on everything
+`tests/conformance.slarp` compares them. `eval` gets *stuck* on everything
 ownership has to prevent: using a moved value, following a dangling reference
 and freeing twice. `Slarp/Sound.lean` proves that checked programs never do.
 -/
@@ -127,8 +127,8 @@ def check (args : List Range) (Γ : Env) : Expr → M (Ty × Range × Env)
     let (τ, _, Γ) ← check args Γ a
     match τ with
     | .base .int => return (.arr, .none, Γ)
-    | .base _ => throw "unsupported"
-    | _ => throw s!"cannot store in an array: {τ.name}"
+    | .base _ | .ref _ => throw "unsupported"                           -- fine, but not in Base
+    | .unit => throw s!"cannot store in an array: {τ.name}"
   | .len a => do                                                        -- gen-length
     let (τ, _, Γ) ← check args Γ a
     arrayRef τ
