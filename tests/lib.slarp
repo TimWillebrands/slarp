@@ -1,0 +1,246 @@
+; What the test programs share: text, running programs, and doing that in parallel.
+(include "../std/std.slarp") ; tests/std.slarp is something else
+(include "../std/cmd.slarp")
+
+(register os-mkdir (Fn [(Ptr Byte) Int] Int) "mkdir")
+(register os-access (Fn [(Ptr Byte) Int] Int) "access")
+
+; ------------------------------------------------------------ text
+
+(defn str [c] (String.from-cstr c))
+
+(defn join [parts]
+  (Array.reduce parts (str "") (fn [all part] (String.append all part))))
+
+(defn has [s c] (>= (String.find s &(str c) 0) 0))
+(defn starts [s c] (String.at s 0 &(str c)))
+(defn is [s c] (String.= s &(str c)))
+(defn say [s] (String.print &(Array.push-back s \newline)))
+
+; The part from index low to the first `end` after it, or to the end.
+(defn until [s low end]
+  (let [high (String.find s &(str end) low)]
+    (String.slice s low (if (< high 0) (Array.length s) high))))
+
+; How many newlines there are before an index.
+(defn lines-before [s end]
+  (let [i 0 n 0]
+    (do (while (< i end)
+          (do (when (= @(Array.nth s i) \newline) (set! n (+ n 1))) (set! i (+ i 1))))
+        n)))
+
+; With a 0 at the end, for C. Use its Array.unsafe-raw before it goes.
+(defn terminated [s] (Array.push-back @s (Int.to-byte 0)))
+
+(defn read-text [path]
+  (match (read-file (Array.unsafe-raw &(terminated path)))
+    (MaybeString.Just s) s
+    (MaybeString.Nothing)
+    (do (say (join &[(str "cannot read ") @path])) (exit 1) (str ""))))
+
+(defn write-text [path s]
+  (assert (write-file (Array.unsafe-raw &(terminated path)) s) "cannot write a test file"))
+
+(defn exists [path] (= (cmd-int (os-access (Array.unsafe-raw &(terminated path)) 0)) 0))
+
+(defn count-of [s] (match (String.to-int s) (MaybeInt.Just n) n (MaybeInt.Nothing) 1))
+
+; ------------------------------------------------------------ programs
+
+; Add an argument to the command, or text to the last one.
+(defn arg [s] (cmd-arg (Array.unsafe-raw &(terminated s))))
+(defn more [s] (cmd-more (Array.unsafe-raw &(terminated s))))
+
+(deftype Output [code Int text (Array Byte)])
+
+; What to keep of the output of a command.
+(def both 0)
+(def only-stdout 1)
+(def only-stderr 2)
+
+; Run the command with this file as stdin, and what is to be kept of its output
+; to another file.
+(defn capture [input output keep]
+  (let [in (file-open (Array.unsafe-raw &(terminated input)))
+        out (file-create (Array.unsafe-raw &(terminated output)))
+        nothing (file-create "/dev/null")]
+    (do (assert (and (>= in 0) (>= out 0)) "cannot open the files of a test")
+        (let [code (cmd-wait (cmd-start in (if (= keep only-stderr) nothing out)
+                                           (if (= keep only-stdout) nothing out)))]
+          (do (os-close in) (os-close out) (os-close nothing)
+              (Output.init code (read-text output)))))))
+
+; The output of a command that should not fail.
+(defn output-of [words]
+  (let [path (join &[(str "build/output-") (Int.to-string (cmd-int (os-getpid)))])]
+    (do (cmd words)
+        (let [out (capture &(str "/dev/null") &path only-stdout)]
+          (do (assert (= @(Output.code &out) 0) words)
+              (remove &path)
+              @(Output.text &out))))))
+
+(register os-getpid (Fn [] Int) "getpid")
+(register os-unlink (Fn [(Ptr Byte)] Int) "unlink")
+(defn remove [path] (do (os-unlink (Array.unsafe-raw &(terminated path))) ()))
+
+; An empty directory build/NAME for the files of a test program.
+(defn fresh-directory [path]
+  (do (cmd "rm -rf") (cmd-arg path) (cmd-wait (cmd-start 0 1 2))
+      (cmd "mkdir -p") (cmd-arg path)
+      (assert (= (cmd-wait (cmd-start 0 1 2)) 0) "cannot make a directory in build/")))
+
+; ------------------------------------------------------------ in parallel
+
+; How many programs to run at once: JOBS, or half the number of processors.
+(defn job-count []
+  (let [jobs (str (env-get "JOBS"))]
+    (if (is &jobs "")
+      (Int.max 1 (/ (count-of &(until &(output-of "getconf _NPROCESSORS_ONLN") 0 "\n")) 2))
+      (count-of &jobs))))
+
+; Call (f 0) up to (f (n - 1)), each in a process of its own, and return what
+; they returned: 0 to 100, or 128 and a signal. What f changes is lost.
+(sig fork-map (Fn [Int Int (Fn [Int] Int)] (Array Int)))
+(defn fork-map [n jobs f]
+  (let [codes [] pids [] running 0]
+    (do (while (or (< (Array.length &pids) n) (> running 0))
+          (if (and (< (Array.length &pids) n) (< running jobs))
+            (let [pid (cmd-int (os-fork))]
+              (do (when (= pid 0) (os-exit (f (Array.length &pids))))
+                  (assert (> pid 0) "cannot fork")
+                  (set! pids (Array.push-back pids pid))
+                  (set! codes (Array.push-back codes 0))
+                  (set! running (+ running 1))))
+            (let [pid (cmd-wait-pid -1) i 0]
+              (do (while (/= @(Array.nth &pids i) pid) (set! i (+ i 1)))
+                  (set! codes (Array.aset codes i cmd-code))
+                  (set! running (- running 1))))))
+        codes)))
+
+(defn count-failures [codes] (Array.length &(Array.filter codes (fn [code] (/= @code 0)))))
+
+; Say what went wrong, in one write. Returns the exit code for that.
+(defn fail [name expected actual]
+  (do (say (join &[(str "FAIL ") @name (str "\n  expected: ") @expected
+                   (str "\n  actual:   ") @actual]))
+      1))
+
+; ------------------------------------------------------------ checks
+
+(deftype Check
+  [name (Array Byte)       ; what to say when it fails
+   words (Array Byte)      ; the command. % is a file with the input, else that is stdin
+   input (Array Byte)
+   expected (Array Byte)   ; its output, then the exit code
+   keep Int])              ; which output: both, only-stdout or only-stderr
+
+(defn exit-line [code]
+  (if (> code 128) (str "trapped\n") (join &[(str "exit ") (Int.to-string code) (str "\n")])))
+
+; Check number i, with its files in a directory.
+(sig run-check (Fn [(Ref Check) Int (Ref (Array Byte))] Int))
+(defn run-check [check i directory]
+  (let [base (join &[@directory (str "/") (Int.to-string i)])
+        input (join &[@&base (str ".slarp")]) output (join &[@&base (str ".txt")])
+        words (Check.words check)]
+    (do (write-text &input (Check.input check))
+        (cmd (Array.unsafe-raw &(terminated &(String.replace words &(str "%") &input))))
+        (let [out (capture &(if (has words "%") (str "/dev/null") @&input) &output @(Check.keep check))
+              actual (String.append @(Output.text &out) &(exit-line @(Output.code &out)))]
+          (if (String.= &actual (Check.expected check))
+            0
+            (fail (Check.name check) (Check.expected check) &actual))))))
+
+; Run all of them. Returns how many failed.
+(defn run-checks [checks directory]
+  (do (fresh-directory (Array.unsafe-raw &(terminated directory)))
+      (let [mine @checks where @directory]
+        (count-failures
+          &(fork-map (Array.length checks) (job-count)
+                     (fn [i] (run-check (Array.nth &mine i) i &where)))))))
+
+; ------------------------------------------------------------ checks in Markdown
+
+; Every ```clojure block is a program. A ```text block right after it is what it
+; prints, or the error it is rejected with. Without one, it must compile.
+;
+; A ```clojure block with ___ in it is no program, but the frame for the rows of
+; the tables after it: | `what to put there` | `the error on that line` |. If the
+; second is the word accepted, it must compile.
+
+(sig is-error (Fn [(Ref (Array Byte))] Bool))
+(defn is-error [expected] (starts expected "slarp: "))
+
+(defn error-at [line message]
+  (join &[(str "slarp: line ") (Int.to-string line) (str ": ") @message (str "\n")]))
+
+(sig program-check (Fn [(Array Byte) (Array Byte) (Array Byte)] Check))
+(defn program-check [name source expected]
+  (cond (is &expected "")
+        (Check.init name (str "./slarp mlir") source (str "exit 0\n") only-stderr)
+        (is-error &expected)
+        (Check.init name (str "./slarp mlir") source (String.append-cstr expected "exit 1\n") both)
+        (Check.init name (str "./slarp %") source (String.append-cstr expected "exit 0\n") only-stdout)))
+
+(sig row-check (Fn [(Array Byte) (Ref (Array Byte)) (Ref (Array Byte))] Check))
+(defn row-check [name frame row]
+  (let [hole (str "___")
+        program (until row 3 "` | ")
+        rest (String.slice row (+ 7 (Array.length &program)) (Array.length row))
+        line (+ 1 (lines-before frame (String.find frame &hole 0)))]
+    (program-check name (String.replace frame &hole &program)
+      (if (starts &rest "accepted")
+        (str "")
+        (error-at line &(until &rest 1 "` |"))))))
+
+(sig markdown-checks (Fn [(Array Check) (Ref (Array Byte))] (Array Check)))
+(defn markdown-checks [before path]
+  (let [checks before
+        text (read-text path)
+        lines (String.split &text \newline)
+        i 0
+        in (str "") ; language of the block this line is in, if any
+        block (str "")
+        frame (str "")
+        name (str "")
+        program (str "") ; waits for the text after it
+        waiting false]
+    (do (while (< i (Array.length &lines))
+          (let [line (Array.nth &lines i)]
+            (do (cond (/= (Array.length &in) 0)
+                      (if (starts line "```")
+                        (do (cond (and (is &in "clojure") (has &block "___"))
+                                  (set! frame @&block)
+                                  (is &in "clojure")
+                                  (do (set! program @&block) (set! waiting true))
+                                  (and (is &in "text") waiting)
+                                  (do (set! checks (Array.push-back checks
+                                        (program-check @&name @&program @&block)))
+                                      (set! waiting false))
+                                  ())
+                            (set! in (str "")))
+                        (set! block (Array.push-back (String.append block line) \newline)))
+                      (starts line "```")
+                      (do (set! in (String.slice line 3 (Array.length line)))
+                          (when (is &in "") (set! in (str "?")))
+                          (when (and waiting (not (is &in "text")))
+                            (do (set! checks (Array.push-back checks
+                                  (program-check @&name @&program (str ""))))
+                                (set! waiting false)))
+                          (when (not waiting)
+                            (set! name (join &[@path (str ":") (Int.to-string (+ i 1))])))
+                          (set! block (str "")))
+                      (/= (Array.length line) 0)
+                      (do (when waiting
+                            (do (set! checks (Array.push-back checks
+                                  (program-check @&name @&program (str ""))))
+                                (set! waiting false)))
+                          (when (and (/= (Array.length &frame) 0) (starts line "| `"))
+                            (set! checks (Array.push-back checks
+                              (row-check (join &[@path (str ":") (Int.to-string (+ i 1))]) &frame line)))))
+                      ())
+                (set! i (+ i 1)))))
+        (when waiting
+          (set! checks (Array.push-back checks (program-check name program (str "")))))
+        (assert (= (Array.length &in) 0) "a ``` block is not closed")
+        checks)))

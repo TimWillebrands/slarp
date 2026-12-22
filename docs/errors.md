@@ -107,7 +107,8 @@ In a type, `_` is a part that is not known yet.
 | `cannot read input` | The compiler could not read stdin |
 | `cannot read` with a file | It does not exist, or is not yours to read |
 | `cannot write to` with a directory | There has to be room for a temporary file in `TMPDIR` or `/tmp` |
-| `no LLVM with MLIR found` | Install one, or set [`LLVM`](compiler.md) |
+| `no LLVM with MLIR found. Install one, or set LLVM=/prefix` | See [`LLVM`](compiler.md) |
+| `cannot fork` | The system is out of processes or memory |
 | `use -o, this is not a .slarp or .mlir file` | Without a known extension to take off, the executable would replace the source |
 | `this crashed` with a program | A bug in Slarp or LLVM: please keep the program |
 

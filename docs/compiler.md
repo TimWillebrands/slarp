@@ -74,8 +74,9 @@ that it needs.
 1. Write a program that uses it, in `tests/`, with the output you expect.
 2. For a built-in form, change `classify` and `infer-form` for its type, and `gen-list` for
    its code.
-3. For a new rule, add to `tests/run.sh` a program that is rejected and a similar one that is
-   accepted. Add to `tests/mutants.py` a version of the compiler without the rule.
+3. For a new rule, add to [`tests/errors.md`](../tests/errors.md) a program that is rejected and a
+   similar one that is accepted. Add to [`tests/mutants.md`](../tests/mutants.md) a change that
+   takes the rule out of the compiler.
 4. Document it. A new error message has to be in [Errors](errors.md).
 
 | Check | Tells you |

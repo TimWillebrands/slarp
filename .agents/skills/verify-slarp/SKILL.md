@@ -19,35 +19,37 @@ A new worktree has no `./slarp` yet: make it with the command in `README.md`.
 
 CI runs `./nob.slarp` with `test`, `mutants`, `lean`, `docs-test` and `check-bootstrap` on arm64 Linux.
 Steps 3 and 4 are for changes to types, moves, borrows, scopes, drops, their tests or `formal/`.
-If `./slarp` itself is broken, make it again with the command in `README.md`.
 
 ## Add a case
 
-Use the helpers in `tests/run.sh`.
+The tests are programs in `tests/`, and what they check is mostly data.
 
-- `rejects`, `rejects_expr` and `rejects_owned` check the exact message, line and exit code.
-- `accepts_owned` only type checks.
-- `traps` needs a runtime trap.
-- `runs NAME` compares output and exit code with `tests/NAME.out`.
+- An error: a row or a block in `tests/errors.md`. The top of that file says how it works. The message and line have to be exact.
+- Something a rule must not reject: the same, with `accepted` instead of the message.
+- A program that runs: `tests/NAME.slarp` and `tests/NAME.out`, which ends in its exit code or `trapped`. Add it to `programs` in `tests/run.slarp`. It runs as a script and as an executable.
+- Something about the `slarp` command: `special-checks` in `tests/run.slarp`.
 
-A new checker rule also needs an entry in `tests/mutants.py` that removes the rule. If the model covers that part of the language, change `check` in `formal/Slarp/Model.lean` and repair the proof.
+A new checker rule also needs an entry in `tests/mutants.md` that removes the rule. If the model covers that part of the language, change `check` in `formal/Slarp/Model.lean` and repair the proof.
 
 ## Judge a failure
 
 - `stale` mutant. The compiler source changed under the entry. Update the entry. Delete it only if the rule is gone.
 - `SURVIVED` mutant. No test covers that rule. Add a case.
 - `control failed`. `./nob.slarp test` fails too. Fix that first.
+- `broken` mutant. The change does not compile, or the tests crashed. It says why.
+- A mutant that is not killed leaves its files in `build/run-mutants/N/`.
 - A difference in `./nob.slarp lean`. Decide from `docs/ownership.md` which side is wrong. Do not bend the model to agree. Reproduce with the same seed: `./nob.slarp lean SEED`.
 - A failure in `./nob.slarp docs-test`. The page and the compiler disagree. Find out which one is right before you change the page.
-- `mlir-opt: No such file`. LLVM is missing or has no MLIR. This is not a compiler bug.
+- `no LLVM with MLIR found`, or `cannot run` with a program of LLVM. LLVM is missing or has no MLIR. This is not a compiler bug.
+- `./slarp` crashes or is missing. Make it again with the command in `README.md`.
 
 ## Know what is covered
 
-`formal/Slarp/Sound.lean` proves `program_safe` about the model, not about the compiler. `tests/conformance.py` compares the two on random programs. That is testing.
+`formal/Slarp/Sound.lean` proves `program_safe` about the model, not about the compiler. `tests/conformance.slarp` compares the two on random programs. That is testing.
 
 The model has `Int`, `Bool`, `(Array Int)`, references to them, locals, temporaries, `let`, `do`, `if`, `while`, `set!`, `@`, `&`, `Array.length`, `Array.nth` and `Array.push-back`.
 
-Only `tests/run.sh` covers `deftype`, `match`, nested arrays, `Array.aset`, setters, parameters, `cond`, `when`, `and`, `or`, raw pointers, inference, generic functions, closures, `include` and `std/`.
+Only `./nob.slarp test` covers `deftype`, `match`, nested arrays, `Array.aset`, setters, parameters, `cond`, `when`, `and`, `or`, raw pointers, inference, generic functions, closures, `include` and `std/`.
 
 Nothing covers these.
 

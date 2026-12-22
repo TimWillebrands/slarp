@@ -1,0 +1,35 @@
+; Usage: batch PATH ..., with slarpc.slarp next to it.
+; Compiles PATH.slarp to PATH.mlir for every path, with the errors and the exit
+; code in PATH.err. One process that forks, so that tests/mutants.slarp can run a
+; broken compiler with lli: making an executable of each is slower, and macOS
+; takes seconds to inspect a new one.
+(include "slarpc.slarp")
+(include "../../../std/cmd.slarp") ; from build/run-mutants/N/
+
+(def jobs 2)
+
+(sig with-extension (Fn [(Ptr Byte) (Ptr Byte)] (Ptr Byte)))
+(defn with-extension [path extension]
+  (do (cmd-reset) (cmd-arg path) (cmd-more extension) (cmd-get 0)))
+
+(sig start (Fn [(Ptr Byte)] Unit))
+(defn start [path]
+  (when (= (cmd-int (os-fork)) 0)
+    (let [in (file-open (with-extension path ".slarp")) out (file-create (with-extension path ".mlir"))
+          err (file-create (with-extension path ".err")) pid (cmd-int (os-fork))]
+      (do (when (= pid 0)
+            (do (cmd-streams in out err) (os-alarm 20) (compile) (sys-exit 0)))
+          (let [code (cmd-wait pid)]
+            (do (cond (= code 0) (os-write err "exit 0\n" 7)
+                      (= code 1) (os-write err "exit 1\n" 7)
+                      (os-write err "trapped\n" 8))
+                (os-exit 0)))))))
+
+(sig main (Fn [Int (Ptr (Ptr Byte))] Int))
+(defn main [argc argv]
+  (let [i 1 running 0]
+    (do (while (or (< i (cmd-int argc)) (> running 0))
+          (if (and (< i (cmd-int argc)) (< running jobs))
+            (do (start (Pointer.get argv i)) (set! i (+ i 1)) (set! running (+ running 1)))
+            (do (cmd-wait-pid -1) (set! running (- running 1)))))
+        0)))

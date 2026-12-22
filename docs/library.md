@@ -61,6 +61,11 @@ is freed like any array. Text is bytes, there is no notion of Unicode.
 | `String.append-cstr` | `(Fn [(Array Byte) (Ptr Byte)] (Array Byte))` | |
 | `String.=` | `(Fn [(Ref (Array Byte)) (Ref (Array Byte))] Bool)` | |
 | `String.to-int` | `(Fn [(Ref (Array Byte))] MaybeInt)` | Optional `-`, then 1 to 18 digits. Otherwise `Nothing` |
+| `String.slice` | `(Fn [(Ref (Array Byte)) Int Int] (Array Byte))` | Copy of a part. From the first index up to, not including, the second |
+| `String.find` | `(Fn [(Ref (Array Byte)) (Ref (Array Byte)) Int] Int)` | First index of the second in the first, from this index on. Otherwise -1 |
+| `String.at` | `(Fn [(Ref (Array Byte)) Int (Ref (Array Byte))] Bool)` | Is it at this index? |
+| `String.split` | `(Fn [(Ref (Array Byte)) Byte] (Array (Array Byte)))` | The parts between a separator |
+| `String.replace` | `(Fn [(Ref (Array Byte)) (Ref (Array Byte)) (Ref (Array Byte))] (Array Byte))` | Copy with the second replaced by the third, everywhere |
 | `cstr-length` | `(Fn [(Ptr Byte)] Int)` | Without the 0 |
 | `Byte.is-digit` `Byte.is-space` | `(Fn [Byte] Bool)` | |
 
