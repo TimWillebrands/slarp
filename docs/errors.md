@@ -33,11 +33,11 @@ In a type, `_` is a part that is not known yet.
 
 | Message | Cause | Fix |
 | --- | --- | --- |
-| `expected X, got Y` | Two types do not fit. With `expected (Ref T), got T` you forgot `&`, the other way round `@` | |
+| `expected X, got Y` | Two types do not fit. With `expected (Ref T), got T` you forgot `&`, the other way round `@` | For numbers, [match the operands](numbers.md#match-the-operands) |
 | `cannot infer type, use the` | Nothing decides the type, or `main` came out generic | `(the (Array Int) [])`, or a `sig` |
 | `expected _, got (Array _)` | A type would contain itself, as in `(f [f])` | |
 | `cannot compare` | Only numbers and booleans compare | Compare fields, or `String.=` |
-| `expected a number, got` | A cast uses a non-numeric type | Use a [number](syntax.md#numbers) |
+| `expected a number, got` | A cast uses a non-numeric type | Use a [numeric type](numbers.md#choose-a-type) for both the input and result |
 | `mod needs integers` | Floating-point remainder | Use integer operands |
 | `expected a reference, got` | `@`, or a function that wants `&` | |
 | `expected an array, got` | | |

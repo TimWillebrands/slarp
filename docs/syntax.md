@@ -40,50 +40,11 @@ In a string, `\n`, `\t`, `\"` and `\\` are escapes.
 
 ## Numbers
 
-Whole numbers default to `Int`. A decimal point or exponent gives `Float64`.
-A suffix picks the type, also when the number has no decimal point.
+`42` is an `Int` and `1.5` a `Float64`. Use a suffix to pick a width, as in
+`42u16` or `1.5f32`. Arithmetic keeps that type. Use `(cast Float64 n)` to
+convert an integer before dividing if you want a fractional result.
 
-| Bits | Signed | Unsigned | Floating point |
-| --- | --- | --- | --- |
-| 8 | `Int8` `-128i8` | `UInt8` `255u8` | |
-| 16 | `Int16` `-10i16` | `UInt16` `65535u16` | |
-| 32 | `Int32` `42i32` | `UInt32` `42u32` | `Float32` `1.5f32` |
-| 64 | `Int64` `42i64` | `UInt64` `42u64` | `Float64` `1e-3f64` |
-
-`Int64` is another name for `Int`, and `UInt8` for `Byte`. A plain integer has at most
-18 digits. Use `i64` or `u64` for larger literals, up to `9223372036854775807i64` or
-`18446744073709551615u64`. An integer literal must fit its type. Write a digit on
-both sides of a decimal point, and at least one after an exponent's optional sign.
-
-```clojure
-(include "std.slarp")
-
-(defn square [x] (* x x))
-
-(defn main []
-  (let [n 3u16 half 0.5f32]
-    (do (print-int (cast Int (square n))) (println "")
-        (print-float (square (+ (cast Float64 n) (cast Float64 half)))) (println "")
-        (print-uint 18446744073709551615u64) (println "")
-        0)))
-```
-
-```text
-9
-12.25
-18446744073709551615
-```
-
-`(cast T x)` converts a number to another numeric type. `(the T x)` checks that
-`x` already has that type. There are no implicit conversions.
-
-- A narrower integer keeps the low bits. At equal widths the bits stay the same.
-  A wider integer extends the sign of a signed source and adds zeroes for an unsigned one.
-  `(Byte.to-int b)` and `(Int.to-byte n)` still work.
-- Converting to a float rounds to the target precision.
-- A float converted to an integer rounds towards zero and stops at the limits of
-  the target type. NaN gives zero. So `(cast UInt8 300.5)` is `255u8`, while
-  `(cast UInt8 300)` is `44u8`.
+See [Numbers](numbers.md) for all the suffixes, conversions and overflow rules.
 
 ## Control flow
 
@@ -101,6 +62,7 @@ Everything is an expression, and every body is one expression.
 | `(and a b)` `(or a b)` | `Bool`. `b` is only evaluated if needed |
 | `(match x ...)` `(match-ref r ...)` | [The case that fits](data-types.md#match) |
 | `(the T x)` | `x`, which must be a `T` |
+| `(cast T x)` | The number `x` [converted to numeric type `T`](numbers.md#limits-and-conversions) |
 
 ```clojure
 (include "std.slarp")
