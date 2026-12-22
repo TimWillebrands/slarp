@@ -1,0 +1,931 @@
+; The Slarp compiler, in Slarp: Slarp on stdin, MLIR on stdout.
+;
+; Reader -> node table -> one pass that type checks and emits together.
+; No allocation: everything lives in fixed static tables with overflow checks.
+
+(register sys-read (Fn [Int (Ptr Byte) Int] Int) "read")
+(register sys-write (Fn [Int (Ptr Byte) Int] Int) "write")
+(register sys-exit (Fn [Int] Unit) "exit")
+
+; ------------------------------------------------------------ limits & tables
+
+(def max-src 4000000)
+(def src (static Byte 4000001)) ; one spare byte so (peek) reads 0 at the end
+(def src-len 0)
+
+(def max-out 16000000)
+(def out (static Byte 16000000))
+(def out-len 0)
+; Function bodies are buffered so stack slots can still be added to the entry.
+(def body (static Byte 16000000))
+(def body-len 0)
+(def to-body false)
+
+; Nodes. 0 is "no node". node-val: number, source offset, symbol id or first child.
+(def k-int 1)
+(def k-byte 2)
+(def k-str 3)
+(def k-sym 4)
+(def k-list 5)
+(def k-arr 6)
+(def max-nodes 500000)
+(def node-count 1)
+(def node-kind (static Int 500000))
+(def node-val (static Int 500000))
+(def node-len (static Int 500000)) ; strings only
+(def node-next (static Int 500000))
+(def node-line (static Int 500000))
+
+; Interned symbols, which double as the global environment.
+(def g-none 0)
+(def g-fn 1)
+(def g-var 2)
+(def g-static 3)
+(def max-syms 20000)
+(def sym-count 0)
+(def sym-off (static Int 20000))
+(def sym-len (static Int 20000))
+(def sym-kind (static Int 20000))
+(def sym-type (static Int 20000))    ; variable type, or return type
+(def sym-params (static Int 20000))  ; first parameter type node
+(def sym-link (static Int 20000))    ; string node with the linker name, or 0
+(def sym-defined (static Bool 20000))
+(def sym-line (static Int 20000))
+; Globals in declaration order.
+(def global-count 0)
+(def global-sym (static Int 20000))
+
+; Local environment.
+(def max-env 10000)
+(def env-count 0)
+(def env-sym (static Int 10000))
+(def env-val (static Int 10000))
+(def env-type (static Int 10000))
+(def env-slot (static Bool 10000)) ; true: value is a stack slot, false: parameter
+
+; Types are ints: four base types, and (Ptr t) is t + 4.
+(def t-unit 0)
+(def t-bool 1)
+(def t-byte 2)
+(def t-int 3)
+
+; SSA values of the current function. Value 0 is the unit value.
+(def max-vals 1000000)
+(def val-count 1)
+(def val-type (static Int 1000000))
+
+(def max-strs 100000)
+(def str-count 0)
+(def str-node (static Int 100000))
+
+; ------------------------------------------------------------ output & errors
+
+(sig str-len (Fn [(Ptr Byte)] Int))
+(defn str-len [s]
+  (let [i 0]
+    (do (while (/= (Pointer.get s i) (Int.to-byte 0)) (set! i (+ i 1)))
+        i)))
+
+(sig fatal (Fn [(Ptr Byte)] Unit))
+(defn fatal [msg]
+  (do (sys-write 2 msg (str-len msg)) (sys-exit 1)))
+
+; Every table push goes through this.
+(sig check-room (Fn [Int Int] Unit))
+(defn check-room [used limit]
+  (when (>= used limit) (fatal "slarp: input too large, a compiler table is full\n")))
+
+(sig put (Fn [Byte] Unit))
+(defn put [c]
+  (if to-body
+    (do (check-room body-len max-out)
+        (Pointer.set! body body-len c)
+        (set! body-len (+ body-len 1)))
+    (do (check-room out-len max-out)
+        (Pointer.set! out out-len c)
+        (set! out-len (+ out-len 1)))))
+
+(sig emit (Fn [(Ptr Byte)] Unit))
+(defn emit [s]
+  (let [i 0]
+    (while (/= (Pointer.get s i) (Int.to-byte 0))
+      (do (put (Pointer.get s i)) (set! i (+ i 1))))))
+
+(sig emit-int (Fn [Int] Unit))
+(defn emit-int [n]
+  (cond (< n 0) (do (put \-) (emit-int (- 0 n)))
+        (< n 10) (put (Int.to-byte (+ n 48)))
+        (do (emit-int (/ n 10)) (emit-int (mod n 10)))))
+
+(sig emit-source (Fn [Int Int] Unit))
+(defn emit-source [off len]
+  (let [i 0]
+    (while (< i len)
+      (do (put (Pointer.get src (+ off i))) (set! i (+ i 1))))))
+
+(sig emit-sym (Fn [Int] Unit))
+(defn emit-sym [s]
+  (emit-source (Pointer.get sym-off s) (Pointer.get sym-len s)))
+
+(sig write-all (Fn [Int (Ptr Byte) Int] Unit))
+(defn write-all [fd p len]
+  (let [done 0]
+    (while (< done len)
+      (let [n (sys-write fd (Pointer.add p done) (- len done))]
+        (if (<= n 0) (sys-exit 1) (set! done (+ done n)))))))
+
+; Diagnostics reuse the body buffer: (error-begin line) (emit ...) (error-end)
+(sig error-begin (Fn [Int] Unit))
+(defn error-begin [line]
+  (do (set! to-body true) (set! body-len 0)
+      (emit "slarp: line ") (emit-int line) (emit ": ")))
+
+(sig error-end (Fn [] Unit))
+(defn error-end []
+  (do (put \newline) (write-all 2 body body-len) (sys-exit 1)))
+
+(sig die (Fn [Int (Ptr Byte)] Unit))
+(defn die [line msg]
+  (do (error-begin line) (emit msg) (error-end)))
+
+(sig die-sym (Fn [Int (Ptr Byte) Int] Unit))
+(defn die-sym [line msg s]
+  (do (error-begin line) (emit msg) (emit ": ") (emit-sym s) (error-end)))
+
+; ------------------------------------------------------------ nodes & symbols
+
+(sig kind (Fn [Int] Int))
+(defn kind [n] (Pointer.get node-kind n))
+(sig value (Fn [Int] Int))
+(defn value [n] (Pointer.get node-val n))
+(sig next (Fn [Int] Int))
+(defn next [n] (Pointer.get node-next n))
+(sig line-of (Fn [Int] Int))
+(defn line-of [n] (Pointer.get node-line n))
+
+(sig new-node (Fn [Int Int Int] Int))
+(defn new-node [k v line]
+  (let [n node-count]
+    (do (check-room n max-nodes)
+        (set! node-count (+ n 1))
+        (Pointer.set! node-kind n k)
+        (Pointer.set! node-val n v)
+        (Pointer.set! node-line n line)
+        n)))
+
+; Number of nodes in a sibling chain.
+(sig chain-len (Fn [Int] Int))
+(defn chain-len [first]
+  (let [n first count 0]
+    (do (while (/= n 0) (do (set! count (+ count 1)) (set! n (next n))))
+        count)))
+
+(sig same-bytes (Fn [(Ptr Byte) (Ptr Byte) Int] Bool))
+(defn same-bytes [a b len]
+  (let [i 0]
+    (do (while (and (< i len) (= (Pointer.get a i) (Pointer.get b i)))
+          (set! i (+ i 1)))
+        (= i len))))
+
+(sig intern (Fn [Int Int] Int))
+(defn intern [off len]
+  (let [i 0]
+    (do (while (and (< i sym-count)
+                    (not (and (= len (Pointer.get sym-len i))
+                              (same-bytes (Pointer.add src off)
+                                          (Pointer.add src (Pointer.get sym-off i))
+                                          len))))
+          (set! i (+ i 1)))
+        (when (= i sym-count)
+          (do (check-room i max-syms)
+              (set! sym-count (+ i 1))
+              (Pointer.set! sym-off i off)
+              (Pointer.set! sym-len i len)))
+        i)))
+
+(sig source-is (Fn [Int Int (Ptr Byte)] Bool))
+(defn source-is [off len text]
+  (and (= len (str-len text)) (same-bytes (Pointer.add src off) text len)))
+
+(sig sym-is (Fn [Int (Ptr Byte)] Bool))
+(defn sym-is [s text]
+  (source-is (Pointer.get sym-off s) (Pointer.get sym-len s) text))
+
+; Is node n the symbol `text`?
+(sig node-is (Fn [Int (Ptr Byte)] Bool))
+(defn node-is [n text]
+  (and (= (kind n) k-sym) (sym-is (value n) text)))
+
+; Is node n a list of `len` elements starting with the symbol `text`?
+(sig form-is (Fn [Int (Ptr Byte) Int] Bool))
+(defn form-is [n text len]
+  (and (= (kind n) k-list)
+       (and (= (chain-len (value n)) len) (node-is (value n) text))))
+
+; ------------------------------------------------------------ reader
+
+(def pos 0)
+(def line 1)
+
+(sig peek (Fn [] Byte))
+(defn peek [] (Pointer.get src pos))
+
+(sig at-end (Fn [] Bool))
+(defn at-end [] (>= pos src-len))
+
+(sig advance (Fn [] Unit))
+(defn advance []
+  (do (when (= (peek) \newline) (set! line (+ line 1)))
+      (set! pos (+ pos 1))))
+
+(sig is-space (Fn [Byte] Bool))
+(defn is-space [c]
+  (or (or (= c \space) (= c \newline)) (or (= c \tab) (= c \return))))
+
+(sig is-digit (Fn [Byte] Bool))
+(defn is-digit [c] (and (>= c \0) (<= c \9)))
+
+(sig is-alpha (Fn [Byte] Bool))
+(defn is-alpha [c]
+  (or (and (>= c \a) (<= c \z)) (and (>= c \A) (<= c \Z))))
+
+(sig is-delimiter (Fn [Byte] Bool))
+(defn is-delimiter [c]
+  (or (or (is-space c) (or (= c \;) (= c \")))
+      (or (or (= c \() (= c \)))
+          (or (or (= c \[) (= c \])) (= c (Int.to-byte 0))))))
+
+(sig skip-blank (Fn [] Unit))
+(defn skip-blank []
+  (while (or (is-space (peek)) (= (peek) \;))
+    (if (= (peek) \;)
+      (while (and (not (at-end)) (/= (peek) \newline)) (advance))
+      (advance))))
+
+(sig read-seq (Fn [Int Byte] Int))
+(defn read-seq [k close]
+  (let [n (new-node k 0 line) last 0]
+    (do (advance)
+        (skip-blank)
+        (while (/= (peek) close)
+          (do (when (at-end) (die (line-of n) "unclosed bracket"))
+              (let [child (read-form)]
+                (do (if (= last 0)
+                      (Pointer.set! node-val n child)
+                      (Pointer.set! node-next last child))
+                    (set! last child)))
+              (skip-blank)))
+        (advance)
+        n)))
+
+(sig read-string (Fn [] Int))
+(defn read-string []
+  (let [n (new-node k-str (+ pos 1) line)]
+    (do (advance)
+        (while (/= (peek) \")
+          (do (when (= (peek) \\) (advance))
+              (when (at-end) (die (line-of n) "unclosed string"))
+              (advance)))
+        (Pointer.set! node-len n (- pos (value n)))
+        (advance)
+        n)))
+
+(sig char-named (Fn [Int Int] Int))
+(defn char-named [off len]
+  (cond (= len 1) (Byte.to-int (Pointer.get src off))
+        (source-is off len "space") 32
+        (source-is off len "newline") 10
+        (source-is off len "tab") 9
+        (source-is off len "return") 13
+        (do (die line "unknown character name") 0)))
+
+(sig read-char (Fn [] Int))
+(defn read-char []
+  (do (advance)
+      (let [start pos alpha (is-alpha (peek))]
+        (do (advance)
+            (while (and alpha (is-alpha (peek))) (advance))
+            (new-node k-byte (char-named start (- pos start)) line)))))
+
+(sig read-number (Fn [] Int))
+(defn read-number []
+  (let [neg (= (peek) \-) n 0 digits 0]
+    (do (when neg (advance))
+        (while (is-digit (peek))
+          (do (set! n (+ (* n 10) (- (Byte.to-int (peek)) 48)))
+              (set! digits (+ digits 1))
+              (advance)))
+        (when (> digits 18) (die line "integer literal too large"))
+        (when (not (is-delimiter (peek))) (die line "bad number"))
+        (new-node k-int (if neg (- 0 n) n) line))))
+
+(sig read-symbol (Fn [] Int))
+(defn read-symbol []
+  (let [start pos]
+    (do (while (not (is-delimiter (peek))) (advance))
+        (when (= pos start) (die line "unexpected character"))
+        (new-node k-sym (intern start (- pos start)) line))))
+
+(sig read-form (Fn [] Int))
+(defn read-form []
+  (do (skip-blank)
+      (when (at-end) (die line "unexpected end of input"))
+      (let [c (peek)]
+        (cond (= c \() (read-seq k-list \))
+              (= c \[) (read-seq k-arr \])
+              (= c \") (read-string)
+              (= c \\) (read-char)
+              (or (is-digit c)
+                  (and (= c \-) (is-digit (Pointer.get src (+ pos 1))))) (read-number)
+              (read-symbol)))))
+
+; ------------------------------------------------------------ types
+
+(sig emit-type-name (Fn [Int] Unit))
+(defn emit-type-name [t]
+  (cond (= t t-unit) (emit "Unit")
+        (= t t-bool) (emit "Bool")
+        (= t t-byte) (emit "Byte")
+        (= t t-int) (emit "Int")
+        (do (emit "(Ptr ") (emit-type-name (- t 4)) (emit ")"))))
+
+(sig emit-type (Fn [Int] Unit))
+(defn emit-type [t]
+  (cond (= t t-unit) (emit "()")
+        (= t t-bool) (emit "i1")
+        (= t t-byte) (emit "i8")
+        (= t t-int) (emit "i64")
+        (emit "!llvm.ptr")))
+
+(sig parse-type (Fn [Int] Int))
+(defn parse-type [n]
+  (cond (node-is n "Unit") t-unit
+        (node-is n "Bool") t-bool
+        (node-is n "Byte") t-byte
+        (node-is n "Int") t-int
+        (form-is n "Ptr" 2)
+        (let [t (parse-type (next (value n)))]
+          (do (when (= t t-unit) (die (line-of n) "bad type"))
+              (+ t 4)))
+        (do (die (line-of n) "bad type") 0)))
+
+(sig type-of (Fn [Int] Int))
+(defn type-of [v] (Pointer.get val-type v))
+
+(sig die-type (Fn [Int (Ptr Byte) Int] Unit))
+(defn die-type [line msg t]
+  (do (error-begin line) (emit msg) (emit-type-name t) (error-end)))
+
+(sig expect (Fn [Int Int Int] Unit))
+(defn expect [v t line]
+  (when (/= (type-of v) t)
+    (do (error-begin line)
+        (emit "expected ") (emit-type-name t)
+        (emit ", got ") (emit-type-name (type-of v))
+        (error-end))))
+
+; Check that list n has k arguments after its head.
+(sig arity (Fn [Int Int] Unit))
+(defn arity [n k]
+  (when (/= (chain-len (next (value n))) k)
+    (die-sym (line-of n) "wrong number of arguments" (value (value n)))))
+
+; ------------------------------------------------------------ instructions
+
+(sig new-val (Fn [Int] Int))
+(defn new-val [t]
+  (let [v val-count]
+    (do (check-room v max-vals)
+        (set! val-count (+ v 1))
+        (Pointer.set! val-type v t)
+        v)))
+
+(sig emit-val (Fn [Int] Unit))
+(defn emit-val [v] (do (emit "%v") (emit-int v)))
+
+; Start an instruction producing a value: "  %vN = "
+(sig fresh (Fn [Int] Int))
+(defn fresh [t]
+  (let [v (new-val t)]
+    (do (emit "  ") (emit-val v) (emit " = ") v)))
+
+; Stack slot. Goes to the function entry, so loops do not grow the stack.
+(sig new-slot (Fn [Int] Int))
+(defn new-slot [t]
+  (do (set! to-body false)
+      (let [v (fresh t)]
+        (do (emit "llvm.alloca %one x ") (emit-type t) (emit " : (i64) -> !llvm.ptr\n")
+            (set! to-body true)
+            v))))
+
+(sig emit-load (Fn [Int Int] Int))
+(defn emit-load [p t]
+  (let [v (fresh t)]
+    (do (emit "llvm.load ") (emit-val p) (emit " : !llvm.ptr -> ") (emit-type t)
+        (put \newline)
+        v)))
+
+(sig emit-store (Fn [Int Int] Unit))
+(defn emit-store [v p]
+  (do (emit "  llvm.store ") (emit-val v) (emit ", ") (emit-val p)
+      (emit " : ") (emit-type (type-of v)) (emit ", !llvm.ptr\n")))
+
+(sig emit-const (Fn [Int Int] Int))
+(defn emit-const [t n]
+  (let [v (fresh t)]
+    (do (emit "arith.constant ") (emit-int n) (emit " : ") (emit-type t)
+        (put \newline)
+        v)))
+
+(sig emit-binary (Fn [Int (Ptr Byte) (Ptr Byte) Int Int] Int))
+(defn emit-binary [t op op2 x y]
+  (let [v (fresh t)]
+    (do (emit op) (emit op2) (put \space) (emit-val x) (emit ", ") (emit-val y)
+        (emit " : ") (emit-type (type-of x)) (put \newline)
+        v)))
+
+(sig emit-not (Fn [Int] Int))
+(defn emit-not [x]
+  (emit-binary t-bool "arith.xori" "" x (emit-const t-bool 1)))
+
+(sig emit-if (Fn [Int] Unit))
+(defn emit-if [c]
+  (do (emit "  scf.if ") (emit-val c) (emit " {\n")))
+
+(sig emit-hex (Fn [Int] Unit))
+(defn emit-hex [d]
+  (put (Int.to-byte (+ d (if (< d 10) 48 55)))))
+
+; One byte inside an MLIR string literal.
+(sig emit-escaped (Fn [Byte] Unit))
+(defn emit-escaped [c]
+  (if (and (and (>= c \space) (<= c \~)) (and (/= c \") (/= c \\)))
+    (put c)
+    (do (put \\)
+        (emit-hex (/ (Byte.to-int c) 16))
+        (emit-hex (mod (Byte.to-int c) 16)))))
+
+(sig emit-escaped-source (Fn [Int Int] Unit))
+(defn emit-escaped-source [off len]
+  (let [i 0]
+    (while (< i len)
+      (do (emit-escaped (Pointer.get src (+ off i))) (set! i (+ i 1))))))
+
+; @"name" of a global.
+(sig emit-link (Fn [Int] Unit))
+(defn emit-link [s]
+  (let [link (Pointer.get sym-link s)]
+    (do (emit "@\"")
+        (if (/= link 0)
+          (emit-escaped-source (value link) (Pointer.get node-len link))
+          (emit-escaped-source (Pointer.get sym-off s) (Pointer.get sym-len s)))
+        (put \"))))
+
+(sig emit-address (Fn [Int Int] Int))
+(defn emit-address [s t]
+  (let [v (fresh t)]
+    (do (emit "llvm.mlir.addressof ") (emit-link s) (emit " : !llvm.ptr\n")
+        v)))
+
+; Comma separated types of a chain of type nodes.
+(sig emit-type-chain (Fn [Int] Unit))
+(defn emit-type-chain [first]
+  (let [n first]
+    (while (/= n 0)
+      (do (emit-type (parse-type n))
+          (set! n (next n))
+          (when (/= n 0) (emit ", "))))))
+
+; ------------------------------------------------------------ environment
+
+(sig push-env (Fn [Int Int Int Bool] Unit))
+(defn push-env [s v t slot]
+  (do (check-room env-count max-env)
+      (Pointer.set! env-sym env-count s)
+      (Pointer.set! env-val env-count v)
+      (Pointer.set! env-type env-count t)
+      (Pointer.set! env-slot env-count slot)
+      (set! env-count (+ env-count 1))))
+
+; Index of the innermost binding, or -1.
+(sig lookup (Fn [Int] Int))
+(defn lookup [s]
+  (let [i (- env-count 1)]
+    (do (while (and (>= i 0) (/= (Pointer.get env-sym i) s)) (set! i (- i 1)))
+        i)))
+
+(sig expect-name (Fn [Int Int] Unit))
+(defn expect-name [n line]
+  (when (/= (kind n) k-sym) (die line "expected a name")))
+
+; ------------------------------------------------------------ expressions
+; gen returns a value id. Arguments `a` are the first argument node.
+
+(sig gen (Fn [Int] Int))
+(defn gen [n]
+  (let [k (kind n)]
+    (cond (= k k-int) (emit-const t-int (value n))
+          (= k k-byte) (emit-const t-byte (value n))
+          (= k k-str) (gen-string n)
+          (= k k-sym) (gen-symbol n (value n))
+          (= k k-list) (if (= (value n) 0) 0 (gen-list n))
+          (do (die (line-of n) "unexpected array") 0))))
+
+; Generate n and require type t.
+(sig gen-as (Fn [Int Int Int] Int))
+(defn gen-as [n t line]
+  (let [v (gen n)] (do (expect v t line) v)))
+
+(sig gen-string (Fn [Int] Int))
+(defn gen-string [n]
+  (let [id str-count]
+    (do (check-room id max-strs)
+        (Pointer.set! str-node id n)
+        (set! str-count (+ id 1))
+        (let [v (fresh (+ t-byte 4))]
+          (do (emit "llvm.mlir.addressof @\".str") (emit-int id) (emit "\" : !llvm.ptr\n")
+              v)))))
+
+(sig gen-symbol (Fn [Int Int] Int))
+(defn gen-symbol [n s]
+  (let [e (lookup s) k (Pointer.get sym-kind s) t (Pointer.get sym-type s)]
+    (cond (sym-is s "true") (emit-const t-bool 1)
+          (sym-is s "false") (emit-const t-bool 0)
+          (>= e 0) (if (Pointer.get env-slot e)
+                     (emit-load (Pointer.get env-val e) (Pointer.get env-type e))
+                     (Pointer.get env-val e))
+          (= k g-var) (emit-load (emit-address s t) t)
+          (= k g-static) (emit-address s t)
+          (do (die-sym (line-of n) "unbound symbol" s) 0))))
+
+(sig gen-do (Fn [Int] Int))
+(defn gen-do [a]
+  (let [n a v 0]
+    (do (while (/= n 0) (do (set! v (gen n)) (set! n (next n))))
+        v)))
+
+(sig gen-let (Fn [Int Int] Int))
+(defn gen-let [n bindings]
+  (let [depth env-count b (value bindings)]
+    (do (when (or (/= (kind bindings) k-arr) (/= (mod (chain-len b) 2) 0))
+          (die (line-of n) "bad let bindings"))
+        (while (/= b 0)
+          (do (expect-name b (line-of n))
+              (let [v (gen (next b)) t (type-of v)]
+                (do (when (= t t-unit) (die (line-of n) "cannot bind Unit"))
+                    (let [s (new-slot t)]
+                      (do (emit-store v s)
+                          (push-env (value b) s t true)))))
+              (set! b (next (next b)))))
+        (let [v (gen (next bindings))]
+          (do (set! env-count depth) v)))))
+
+; a = test, value, test, value, ..., default. `if` is the 3-element case.
+(sig gen-cond (Fn [Int Int] Int))
+(defn gen-cond [n a]
+  (do
+    (when (or (= a 0) (= (chain-len a) 2)) (die (line-of n) "cond needs a default"))
+    (if (= (next a) 0)
+      (gen a)
+      (do
+        (emit-if (gen-as a t-bool (line-of n)))
+        (let [x (gen (next a)) t (type-of x) s 0]
+          (do (when (/= t t-unit) (do (set! s (new-slot t)) (emit-store x s)))
+              (emit "  } else {\n")
+              (let [y (gen-cond n (next (next a)))]
+                (do (expect y t (line-of n))
+                    (when (/= t t-unit) (emit-store y s))
+                    (emit "  }\n")
+                    (if (/= t t-unit) (emit-load s t) 0)))))))))
+
+(sig gen-when (Fn [Int Int] Int))
+(defn gen-when [n a]
+  (do (emit-if (gen-as a t-bool (line-of n)))
+      (gen (next a))
+      (emit "  }\n")
+      0))
+
+(sig gen-while (Fn [Int Int] Int))
+(defn gen-while [n a]
+  (do (emit "  scf.while : () -> () {\n")
+      (let [c (gen-as a t-bool (line-of n))]
+        (do (emit "  scf.condition(") (emit-val c) (emit ")\n  } do {\n")))
+      (gen (next a))
+      (emit "  scf.yield\n  }\n")
+      0))
+
+(sig gen-and-or (Fn [Int Int Bool] Int))
+(defn gen-and-or [n a is-and]
+  (let [x (gen-as a t-bool (line-of n)) s (new-slot t-bool)]
+    (do (emit-store x s)
+        (emit-if (if is-and x (emit-not x)))
+        (emit-store (gen-as (next a) t-bool (line-of n)) s)
+        (emit "  }\n")
+        (emit-load s t-bool))))
+
+(sig gen-set (Fn [Int Int] Int))
+(defn gen-set [n name]
+  (do
+    (expect-name name (line-of n))
+    (let [v (gen (next name)) s (value name) e (lookup s) t (Pointer.get sym-type s)]
+      (do
+        (cond (and (>= e 0) (Pointer.get env-slot e))
+              (do (expect v (Pointer.get env-type e) (line-of n))
+                  (emit-store v (Pointer.get env-val e)))
+              (and (< e 0) (= (Pointer.get sym-kind s) g-var))
+              (do (expect v t (line-of n))
+                  (emit-store v (emit-address s t)))
+              (die-sym (line-of n) "cannot set!" s))
+        0))))
+
+(sig gen-arith (Fn [Int Int (Ptr Byte)] Int))
+(defn gen-arith [n a op]
+  (do (arity n 2)
+      (let [x (gen a) y (gen (next a))]
+        (do (expect x t-int (line-of n))
+            (expect y t-int (line-of n))
+            (emit-binary t-int op "" x y)))))
+
+; Ordered predicates need a sign: Int is signed, Byte and Bool are not.
+(sig gen-compare (Fn [Int Int (Ptr Byte) Bool] Int))
+(defn gen-compare [n a op ordered]
+  (do (arity n 2)
+      (let [x (gen a) y (gen (next a)) t (type-of x)]
+        (do (when (or (= t t-unit) (>= t 4)) (die-type (line-of n) "cannot compare " t))
+            (expect y t (line-of n))
+            (emit-binary t-bool
+                         (cond (not ordered) "arith.cmpi "
+                               (= t t-int) "arith.cmpi s"
+                               "arith.cmpi u")
+                         op x y)))))
+
+(sig gen-convert (Fn [Int Int Int Int (Ptr Byte)] Int))
+(defn gen-convert [n a from to op]
+  (do (arity n 1)
+      (let [x (gen-as a from (line-of n)) v (fresh to)]
+        (do (emit op) (emit-val x) (emit " : ") (emit-type from)
+            (emit " to ") (emit-type to) (put \newline)
+            v))))
+
+; a = pointer, index
+(sig gen-offset (Fn [Int Int] Int))
+(defn gen-offset [n a]
+  (let [p (gen a) i (gen (next a)) t (type-of p)]
+    (do (when (< t 4) (die-type (line-of n) "expected a pointer, got " t))
+        (expect i t-int (line-of n))
+        (let [v (fresh t)]
+          (do (emit "llvm.getelementptr ") (emit-val p) (put \[) (emit-val i)
+              (emit "] : (!llvm.ptr, i64) -> !llvm.ptr, ") (emit-type (- t 4))
+              (put \newline)
+              v)))))
+
+(sig gen-pointer-get (Fn [Int Int] Int))
+(defn gen-pointer-get [n a]
+  (let [p (gen-offset n a)] (emit-load p (- (type-of p) 4))))
+
+(sig gen-pointer-set (Fn [Int Int] Int))
+(defn gen-pointer-set [n a]
+  (let [p (gen-offset n a)]
+    (do (emit-store (gen-as (next (next a)) (- (type-of p) 4) (line-of n)) p)
+        0)))
+
+; Argument values are kept on the env stack, unnamed, until the call is emitted.
+(sig gen-call (Fn [Int Int Int] Int))
+(defn gen-call [n s a]
+  (do
+    (when (/= (Pointer.get sym-kind s) g-fn) (die-sym (line-of n) "unknown function" s))
+    (arity n (chain-len (Pointer.get sym-params s)))
+    (let [depth env-count arg a param (Pointer.get sym-params s)
+          ret (Pointer.get sym-type s) r 0]
+      (do
+        (while (/= arg 0)
+          (do (push-env -1 (gen-as arg (parse-type param) (line-of n)) 0 false)
+              (set! arg (next arg))
+              (set! param (next param))))
+        (if (= ret t-unit) (emit "  ") (set! r (fresh ret)))
+        (emit "func.call ") (emit-link s) (put \()
+        (let [i depth]
+          (while (< i env-count)
+            (do (when (> i depth) (emit ", "))
+                (emit-val (Pointer.get env-val i))
+                (set! i (+ i 1)))))
+        (set! env-count depth)
+        (emit ") : (") (emit-type-chain (Pointer.get sym-params s))
+        (emit ") -> ") (emit-type ret) (put \newline)
+        r))))
+
+(sig gen-list (Fn [Int] Int))
+(defn gen-list [n]
+  (do
+    (when (/= (kind (value n)) k-sym) (die (line-of n) "cannot call this"))
+    (let [h (value (value n)) a (next (value n))]
+      (cond
+        (sym-is h "do") (gen-do a)
+        (sym-is h "let") (do (arity n 2) (gen-let n a))
+        (sym-is h "if") (do (arity n 3) (gen-cond n a))
+        (sym-is h "cond") (gen-cond n a)
+        (sym-is h "when") (do (arity n 2) (gen-when n a))
+        (sym-is h "while") (do (arity n 2) (gen-while n a))
+        (sym-is h "set!") (do (arity n 2) (gen-set n a))
+        (sym-is h "and") (do (arity n 2) (gen-and-or n a true))
+        (sym-is h "or") (do (arity n 2) (gen-and-or n a false))
+        (sym-is h "not") (do (arity n 1) (emit-not (gen-as a t-bool (line-of n))))
+        (sym-is h "+") (gen-arith n a "arith.addi")
+        (sym-is h "-") (gen-arith n a "arith.subi")
+        (sym-is h "*") (gen-arith n a "arith.muli")
+        (sym-is h "/") (gen-arith n a "arith.divsi")
+        (sym-is h "mod") (gen-arith n a "arith.remsi")
+        (sym-is h "=") (gen-compare n a "eq," false)
+        (sym-is h "/=") (gen-compare n a "ne," false)
+        (sym-is h "<") (gen-compare n a "lt," true)
+        (sym-is h "<=") (gen-compare n a "le," true)
+        (sym-is h ">") (gen-compare n a "gt," true)
+        (sym-is h ">=") (gen-compare n a "ge," true)
+        (sym-is h "Byte.to-int") (gen-convert n a t-byte t-int "arith.extui ")
+        (sym-is h "Int.to-byte") (gen-convert n a t-int t-byte "arith.trunci ")
+        (sym-is h "Pointer.add") (do (arity n 2) (gen-offset n a))
+        (sym-is h "Pointer.get") (do (arity n 2) (gen-pointer-get n a))
+        (sym-is h "Pointer.set!") (do (arity n 3) (gen-pointer-set n a))
+        (gen-call n h a)))))
+
+; ------------------------------------------------------------ top level
+
+(sig add-global (Fn [Int Int Int Int] Unit))
+(defn add-global [s k t line]
+  (do (Pointer.set! sym-kind s k)
+      (Pointer.set! sym-type s t)
+      (Pointer.set! sym-line s line)
+      (Pointer.set! sym-defined s true)
+      (Pointer.set! global-sym global-count s)
+      (set! global-count (+ global-count 1))))
+
+(sig declare-var (Fn [Int Int Int Int] Unit))
+(defn declare-var [f s t n]
+  (do (add-global s g-var t (line-of f))
+      (emit "llvm.mlir.global internal ") (emit-link s) (put \() (emit-int n)
+      (emit " : ") (emit-type t) (emit ") : ") (emit-type t) (put \newline)))
+
+(sig emit-array-type (Fn [Int Int] Unit))
+(defn emit-array-type [len t]
+  (do (emit "!llvm.array<") (emit-int len) (emit " x ") (emit-type t) (emit ">")))
+
+(sig declare-static (Fn [Int Int Int Int] Unit))
+(defn declare-static [f s t len]
+  (do (when (or (= t t-unit) (<= len 0)) (die (line-of f) "bad static"))
+      (add-global s g-static (+ t 4) (line-of f))
+      (emit "llvm.mlir.global internal ") (emit-link s) (emit "() : ")
+      (emit-array-type len t)
+      (emit " {\n  %z = llvm.mlir.zero : ") (emit-array-type len t)
+      (emit "\n  llvm.return %z : ") (emit-array-type len t)
+      (emit "\n}\n")))
+
+(sig declare-def (Fn [Int Int Int] Unit))
+(defn declare-def [f s init]
+  (cond (= (kind init) k-int) (declare-var f s t-int (value init))
+        (= (kind init) k-byte) (declare-var f s t-byte (value init))
+        (node-is init "true") (declare-var f s t-bool 1)
+        (node-is init "false") (declare-var f s t-bool 0)
+        (and (form-is init "static" 3) (= (kind (next (next (value init)))) k-int))
+        (declare-static f s (parse-type (next (value init)))
+                        (value (next (next (value init)))))
+        (die (line-of f) "def needs a literal or (static T n)")))
+
+; t = (Fn [args] ret)
+(sig declare-fn (Fn [Int Int Int] Unit))
+(defn declare-fn [f s t]
+  (do
+    (when (not (and (form-is t "Fn" 3) (= (kind (next (value t))) k-arr)))
+      (die (line-of f) "expected (Fn [args] ret)"))
+    (let [args (next (value t)) p (value args)]
+      (do
+        (while (/= p 0)
+          (do (when (= (parse-type p) t-unit) (die (line-of f) "bad type"))
+              (set! p (next p))))
+        (add-global s g-fn (parse-type (next args)) (line-of f))
+        (Pointer.set! sym-params s (value args))
+        (if (node-is (value f) "sig")
+          (Pointer.set! sym-defined s false)
+          (do (Pointer.set! sym-link s (next t))
+              (emit "func.func private ") (emit-link s) (put \()
+              (emit-type-chain (value args)) (emit ") -> ")
+              (emit-type (Pointer.get sym-type s)) (put \newline)))))))
+
+(sig declare (Fn [Int] Unit))
+(defn declare [f]
+  (do
+    (when (or (/= (kind f) k-list) (/= (kind (value f)) k-sym))
+      (die (line-of f) "bad top-level form"))
+    (let [head (value f) name (next head) is-defn (node-is head "defn")]
+      (do
+        (when (not (or (or is-defn (node-is head "sig"))
+                       (or (node-is head "register") (node-is head "def"))))
+          (die-sym (line-of f) "unknown top-level form" (value head)))
+        (if (form-is f "register" 4)
+          (when (/= (kind (next (next name))) k-str) (die (line-of f) "bad register"))
+          (arity f (if is-defn 3 2)))
+        (expect-name name (line-of f))
+        (when (not is-defn)
+          (do
+            (when (/= (Pointer.get sym-kind (value name)) g-none)
+              (die-sym (line-of f) "already defined" (value name)))
+            (if (node-is head "def")
+              (declare-def f (value name) (next name))
+              (declare-fn f (value name) (next name)))))))))
+
+(sig define (Fn [Int] Unit))
+(defn define [f]
+  (let [name (next (value f)) s (value name) params (next name)
+        ret (Pointer.get sym-type s)]
+    (do
+      (when (/= (Pointer.get sym-kind s) g-fn) (die-sym (line-of f) "defn without sig" s))
+      (when (Pointer.get sym-defined s) (die-sym (line-of f) "already defined" s))
+      (Pointer.set! sym-defined s true)
+      (when (or (/= (kind params) k-arr)
+                (/= (chain-len (value params)) (chain-len (Pointer.get sym-params s))))
+        (die (line-of f) "parameters do not match sig"))
+      (set! env-count 0)
+      (set! val-count 1)
+      (set! body-len 0)
+      (emit "func.func ") (emit-link s) (put \()
+      (let [p (value params) t (Pointer.get sym-params s)]
+        (while (/= p 0)
+          (do (expect-name p (line-of f))
+              (let [v (new-val (parse-type t))]
+                (do (push-env (value p) v (type-of v) false)
+                    (emit-val v) (emit ": ") (emit-type (type-of v))))
+              (set! p (next p))
+              (set! t (next t))
+              (when (/= p 0) (emit ", ")))))
+      (emit ") -> ") (emit-type ret) (emit " {\n  %one = arith.constant 1 : i64\n")
+      (set! to-body true)
+      (let [v (gen (next params))]
+        (if (= ret t-unit)
+          (emit "  func.return\n}\n")
+          (do (expect v ret (line-of f))
+              (emit "  func.return ") (emit-val v) (emit " : ") (emit-type ret)
+              (emit "\n}\n"))))
+      (set! to-body false)
+      (let [i 0]
+        (while (< i body-len)
+          (do (put (Pointer.get body i)) (set! i (+ i 1))))))))
+
+(sig check-defined (Fn [] Unit))
+(defn check-defined []
+  (let [i 0]
+    (while (< i global-count)
+      (let [s (Pointer.get global-sym i)]
+        (do (when (not (Pointer.get sym-defined s))
+              (die-sym (Pointer.get sym-line s) "sig without defn" s))
+            (set! i (+ i 1)))))))
+
+(sig unescape (Fn [Byte Int] Byte))
+(defn unescape [c line]
+  (cond (= c \n) \newline
+        (= c \t) \tab
+        (or (= c \") (= c \\)) c
+        (do (die line "unknown string escape") c)))
+
+(sig emit-string-global (Fn [Int Int] Unit))
+(defn emit-string-global [id n]
+  (let [i (value n) end (+ i (Pointer.get node-len n))]
+    (do (emit "llvm.mlir.global internal constant @\".str") (emit-int id) (emit "\"(\"")
+        (while (< i end)
+          (do (if (= (Pointer.get src i) \\)
+                (do (set! i (+ i 1))
+                    (emit-escaped (unescape (Pointer.get src i) (line-of n))))
+                (emit-escaped (Pointer.get src i)))
+              (set! i (+ i 1))))
+        (emit "\\00\")\n"))))
+
+(sig read-source (Fn [] Unit))
+(defn read-source []
+  (let [n 1]
+    (while (> n 0)
+      (do (set! n (sys-read 0 (Pointer.add src src-len) (- (+ max-src 1) src-len)))
+          (when (< n 0) (fatal "slarp: cannot read input\n"))
+          (set! src-len (+ src-len n))
+          (check-room src-len (+ max-src 1))))))
+
+(sig main (Fn [] Int))
+(defn main []
+  (do
+    (read-source)
+    (skip-blank)
+    (when (not (at-end))
+      (let [first (read-form) last first f first]
+        (do
+          (skip-blank)
+          (while (not (at-end))
+            (do (let [form (read-form)]
+                  (do (Pointer.set! node-next last form) (set! last form)))
+                (skip-blank)))
+          (while (/= f 0) (do (declare f) (set! f (next f))))
+          (set! f first)
+          (while (/= f 0)
+            (do (when (node-is (value f) "defn") (define f)) (set! f (next f)))))))
+    (check-defined)
+    (let [i 0]
+      (while (< i str-count)
+        (do (emit-string-global i (Pointer.get str-node i)) (set! i (+ i 1)))))
+    (write-all 1 out out-len)
+    0))
