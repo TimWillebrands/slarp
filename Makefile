@@ -27,7 +27,11 @@ lean: build/slarpc
 bootstrap: test
 	cp build/stage2.mlir bootstrap/slarpc.mlir
 
+# Check that the committed bootstrap was not edited by hand.
+check-bootstrap:
+	tests/bootstrap.sh
+
 clean:
 	rm -rf build
 
-.PHONY: test mutants lean bootstrap clean
+.PHONY: test mutants lean bootstrap check-bootstrap clean

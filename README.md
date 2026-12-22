@@ -120,6 +120,7 @@ use a new language feature in the compiler itself:
 2. Run `make bootstrap`. It runs the tests, then updates `bootstrap/slarpc.mlir`.
 3. Commit both. The compiler source can now use the feature.
 
+`make check-bootstrap` checks that the committed file is what its source compiles to.
 Never edit `bootstrap/slarpc.mlir` by hand, and never update it from a compiler
 that is not committed: git history is the only way back from a broken one.
 
