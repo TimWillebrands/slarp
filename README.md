@@ -67,7 +67,8 @@ library. No garbage collector, no runtime.
 | Look something up | [Library](docs/library.md), [Errors](docs/errors.md) |
 | Change the language | [Compiler](docs/compiler.md), with [bootstrapping](docs/compiler.md#bootstrapping) |
 
-`make docs` shows them in a browser. The examples in them are compiled and run by CI.
+Read them at [timwillebrands.github.io/slarp](https://timwillebrands.github.io/slarp/), or run
+`make docs` for your local version. The examples in them are compiled and run by CI.
 
 ## License
 
