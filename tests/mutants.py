@@ -126,9 +126,10 @@ def run(mutant):
             if built.returncode:
                 return "stale", name, "does not build: " + built.stderr.strip()[:200]
             # Programs are slow to build, so only for what the errors do not catch.
+            # A broken compiler can make them print freed memory, which is not always text.
             for part in ["errors", "programs"]:
-                tests = subprocess.run(["tests/run.sh", "build/mutant", part], cwd=tree,
-                                       capture_output=True, text=True, timeout=60)
+                tests = subprocess.run(["tests/run.sh", "build/mutant", part], cwd=tree, capture_output=True,
+                                       text=True, errors="replace", timeout=60)
                 if tests.returncode:
                     break
         except subprocess.TimeoutExpired:
