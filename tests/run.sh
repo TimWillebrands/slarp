@@ -56,7 +56,7 @@ traps() {
 # Executables take a while to build, so each runs in its own process.
 mkdir -p build
 pids=
-for name in basics ownership sums closures functions infer; do
+for name in basics ownership sums closures functions infer generics; do
     (runs $name; exit $failed) & pids="$pids $!"
 done
 heap='(register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
@@ -66,7 +66,7 @@ main='(sig main (Fn [] Int)) (defn main [] '
 (traps bounds-low "$heap$main @(Array.nth &[1 2] -1))"; exit $failed) & pids="$pids $!"
 (traps bounds-moved "$heap(sig e (Fn [(Array Int)] Int)) (defn e [x] 0)
 $main (let [x [1]] (do (set! x (the (Array Int) [])) @(Array.nth &x 0))))"; exit $failed) & pids="$pids $!"
-[ "$part" = errors ] || count=9
+[ "$part" = errors ] || count=10
 
 rejects_expr 'true' 'expected Int, got Bool'
 rejects_expr '"s"' 'expected Int, got (Ptr Byte)'
@@ -273,6 +273,65 @@ rejects '(deftype T A) (deftype T B)' '1: already defined: T'
 rejects '(deftype Int A)' '1: already defined: Int'
 rejects '(deftype T [x])' '1: bad deftype'
 rejects '(deftype T (A Int))' '1: bad deftype'
+rejects '(deftype Ref A)' '1: already defined: Ref'
+# Generic data types.
+rejects '(deftype (T) [x Int])' '1: bad deftype'
+rejects '(deftype (T Int) [x Int])' '1: bad deftype'
+rejects '(deftype (T 1) [x Int])' '1: expected a name'
+rejects '(deftype (T a a) [x a])' '1: already defined: a'
+rejects '(deftype (T a) [x b])' '1: bad type'
+rejects '(deftype T [x a])' '1: bad type'
+rejects '(deftype (T a) [x (Ref a)])' '1: bad type'
+# What a type holds directly comes first, also what it holds as a type argument.
+rejects '(deftype (T a) [x a y (T a)])' '1: type must be defined earlier, or used through Array: T'
+rejects '(deftype T [x (Box Int)]) (deftype (Box a) [x a])' '1: type must be defined earlier, or used through Array: Box'
+rejects '(deftype (Box a) [x a]) (deftype T [x (Box T)])' '1: type must be defined earlier, or used through Array: T'
+rejects '(deftype (Box a) [x a]) (deftype (Two a b) [x Int y (Box b)]) (deftype T [x (Two Int T)])' '1: type must be defined earlier, or used through Array: T'
+accepts '(deftype (Far a) [x (Ptr a)]) (deftype (Two a b) [x a y (Far b)]) (deftype T [x (Two Int T)])'
+rejects '(deftype (T a) [x a y (Ptr (T (Ptr a)))])
+(sig f (Fn [(T Int)] Int)) (defn f [t] 0)' '2: endless instances, polymorphic recursion: T'
+accepts '(deftype (T a) [x a y (Ptr (T Int))])
+(sig f (Fn [(T (Ptr Int))] Int)) (defn f [t] 0)'
+maybe='(deftype (Maybe a) Nothing (Just [a])) (deftype (Also a) Nothing (Just [a])) (deftype (Box a) [x a]) (deftype P [x Int])
+'
+for type in Maybe '(Maybe)' '(Maybe Int Int)'; do
+    rejects "$maybe(sig f (Fn [$type] Int)) (defn f [m] 0)" '2: wrong number of type arguments: Maybe'
+    rejects "$maybe(defn f [m] (the $type m))" '2: wrong number of type arguments: Maybe'
+done
+# Deep types take no longer than long ones.
+deep=Int
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32; do
+    deep="(Fn [(Box $deep)] Int)"
+done
+accepts "$maybe(sig f (Fn [$deep] Int)) (defn f [g] 0)"
+rejects "$maybe(sig f (Fn [(P Int)] Int)) (defn f [p] 0)" '2: wrong number of type arguments: P'
+rejects "$maybe(sig f (Fn [(P)] Int)) (defn f [p] 0)" '2: wrong number of type arguments: P'
+rejects "$maybe(sig f (Fn [(Maybe Unit)] Int)) (defn f [m] 0)" '2: bad type'
+rejects "$maybe(sig f (Fn [(Maybe (Ref a))] Int)) (defn f [m] 0)" '2: bad type'
+rejects "$maybe(sig f (Fn [(Maybe (Ref Int))] Int)) (defn f [m] 0)" '2: bad type'
+rejects '(sig f (Fn [(Array (Ref Int))] Int)) (defn f [m] 0)' '1: bad type'
+rejects "$maybe(defn main [] (let [y 1] (match (Maybe.Just &y) _ 0)))" '2: bad type: (Maybe (Ref Int))'
+rejects "$maybe(defn main [] (match (Maybe.Just ()) _ 0))" '2: bad type: (Maybe Unit)'
+rejects "$maybe(defn main [] (match (Maybe.Nothing) _ 0))" '2: cannot infer type, use the'
+accepts "$maybe(defn main [] (match (the (Maybe Int) (Maybe.Nothing)) _ 0))"
+rejects "$maybe(sig f (Fn [(Maybe Int)] Int)) (defn f [m] 0)
+(defn main [] (f (Maybe.Just \\a)))" '3: expected (Maybe Int), got (Maybe Byte)'
+rejects "$maybe(sig f (Fn [(Maybe a)] (Also a)))
+(defn f [m] m)" '3: expected (Also a), got (Maybe a)'
+rejects "$maybe(sig f (Fn [(Maybe a)] (Maybe b)))
+(defn f [m] m)" '3: expected (Maybe b), got (Maybe a)'
+rejects "$maybe(defn f [m] (match m (Maybe.Just x) x (Also.Just y) y))" '2: not a pattern for (Maybe _)'
+rejects "$maybe(defn f [m] (match m (Maybe.Just x) x))" '2: match does not cover: Nothing'
+rejects "$maybe(defn f [b] (Box.y b))" '2: unknown function: Box.y'
+rejects "$maybe(defn main [] (Box.set-x (Box.init 1) true))" '2: expected Int, got Bool'
+rejects "$maybe(defn f [x] (f (Box.init x)))" '2: expected _, got (Box _)'
+# Whether an instance is managed depends on its type arguments.
+rejects "$heap$maybe(defn eat [m] 0) (defn twice [m] (+ (eat m) (eat m)))
+(defn main [] (+ (twice (Maybe.Just 1)) (twice (Maybe.Just [1]))))" '3: used after move: m, in twice (Fn [(Maybe (Array Int))] Int) from line 4'
+rejects "$heap$maybe(def x (static (Box (Array Int)) 4))" '3: needs an owner, cannot be used here: (Box (Array Int))'
+accepts "$heap$maybe(def x (static (Box (Ptr Int)) 4))"
+rejects "$maybe(sig f (Fn [(Ref (Box (Maybe Int)))] Unit))
+(defn f [b] (Box.set-x! b (Maybe.Nothing)))" '3: cannot be replaced in place: (Maybe Int)'
 rejects '(def x (static (Array Int) 4))' '1: needs an owner, cannot be used here: (Array Int)'
 rejects '(sig f (Fn [] (Ref Int))) (defn f [] &1)' '1: reference outlives the value it borrows'
 rejects '(sig f (Fn [(Array Int)] Int))

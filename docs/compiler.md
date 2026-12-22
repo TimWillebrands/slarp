@@ -17,6 +17,8 @@ stdin and writes MLIR to stdout. The [`slarp`](../slarp) script does the rest.
 1. **Read.** Text becomes a table of nodes. `include` reads the other file on the spot. A line
    number also says which file it is in.
 2. **Declare.** First all types, then all globals and signatures. That is why order is free.
+   The fields of a generic type are kept as terms with variables in them. Each type it is
+   used at gets fields and a layout of its own, in `settle`.
 3. **Infer.** Each function body is typed by unification. Functions that call each other are
    done together. What stays open becomes a type variable. This leaves the types that are
    not obvious, such as that of `[]`, in `node-type`.

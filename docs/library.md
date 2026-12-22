@@ -48,6 +48,30 @@ stops the program.
 25 16 9 4 54
 ```
 
+## Maybe
+
+A value that can be missing: `(deftype (Maybe a) Nothing (Just [a]))`. Look inside with
+[`match`](data-types.md#match), or use these.
+
+| Function | Type | |
+| --- | --- | --- |
+| `Maybe.or` | `(Fn [(Maybe a) a] a)` | What is in it, or else the second |
+| `Maybe.map` | `(Fn [(Maybe a) (Fn [a] b)] (Maybe b))` | Applies the function to what is in it |
+
+```clojure
+(include "std.slarp")
+
+(defn doubled [text]
+  (Maybe.or (Maybe.map (String.to-int &(String.from-cstr text)) (fn [n] (* n 2))) 0))
+
+(defn main []
+  (do (print-int (doubled "21")) (print " ") (print-int (doubled "x")) (println "") 0))
+```
+
+```text
+42 0
+```
+
 ## Text
 
 There are two kinds. A literal such as `"hi"` is a *C string*: a `(Ptr Byte)` that ends in
@@ -60,7 +84,7 @@ is freed like any array. Text is bytes, there is no notion of Unicode.
 | `String.append` | `(Fn [(Array Byte) (Ref (Array Byte))] (Array Byte))` | |
 | `String.append-cstr` | `(Fn [(Array Byte) (Ptr Byte)] (Array Byte))` | |
 | `String.=` | `(Fn [(Ref (Array Byte)) (Ref (Array Byte))] Bool)` | |
-| `String.to-int` | `(Fn [(Ref (Array Byte))] MaybeInt)` | Optional `-`, then 1 to 18 digits. Otherwise `Nothing` |
+| `String.to-int` | `(Fn [(Ref (Array Byte))] (Maybe Int))` | Optional `-`, then 1 to 18 digits. Otherwise `Nothing` |
 | `cstr-length` | `(Fn [(Ptr Byte)] Int)` | Without the 0 |
 | `Byte.is-digit` `Byte.is-space` | `(Fn [Byte] Bool)` | |
 
@@ -71,8 +95,8 @@ is freed like any array. Text is bytes, there is no notion of Unicode.
   (let [s (String.append-cstr (Int.to-string 42) "1")]
     (do (String.print &s)
         (match (String.to-int &s)
-          (MaybeInt.Just n) (print-int (+ n 1))
-          (MaybeInt.Nothing) (print "not a number"))
+          (Maybe.Just n) (print-int (+ n 1))
+          (Maybe.Nothing) (print "not a number"))
         (println "")
         0)))
 ```
@@ -109,7 +133,7 @@ print a lot.
 | Function | Type | |
 | --- | --- | --- |
 | `read-stdin` | `(Fn [] (Array Byte))` | Everything, until the end |
-| `read-file` | `(Fn [(Ptr Byte)] MaybeString)` | `Nothing` if it cannot be opened |
+| `read-file` | `(Fn [(Ptr Byte)] (Maybe (Array Byte)))` | `Nothing` if it cannot be opened |
 | `read-fd` | `(Fn [Int] (Array Byte))` | From an open file descriptor |
 | `write-file` | `(Fn [(Ptr Byte) (Ref (Array Byte))] Bool)` | Creates or replaces it. False if that fails |
 
@@ -125,8 +149,3 @@ A read error halfway looks like the end of the file.
 
 The compiler does not know that `panic` never returns. Where a value is needed, add one:
 `(do (panic "no way") 0)`.
-
-## Types
-
-- `MaybeInt`: `Nothing` or `(Just [Int])`
-- `MaybeString`: `Nothing` or `(Just [(Array Byte)])`

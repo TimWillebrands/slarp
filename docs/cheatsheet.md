@@ -13,6 +13,7 @@ Clojure and thinks like Carp, but it is neither: habits from both will mislead y
 
 (deftype Point [x Int y Int])              ; struct
 (deftype Shape Dot (Circle [Point Int]))   ; sum type
+(deftype (Pair a b) [first a second b])    ; generic, as (Pair Int Bool)
 
 (sig area (Fn [(Ref Shape)] Int))          ; types are optional
 (defn area [s]
@@ -71,7 +72,9 @@ Clojure and thinks like Carp, but it is neither: habits from both will mislead y
 | `(set! n (+ n 1))` in a `fn` | `Array.reduce`, or a loop | A closure has its own copy, and cannot change it |
 | `(Array.push-back xs 4)` | `(set! xs (Array.push-back xs 4))` | It takes the array and gives it back |
 | `(match &s ...)` | `(match-ref &s ...)` | `match` takes a value apart |
-| `(Maybe.Nothing)` | `(MaybeInt.Nothing)` | Types cannot be generic, functions can |
+| `Maybe.Nothing` | `(Maybe.Nothing)` | A variant without fields is still made by a call |
+| `(let [m (Maybe.Nothing)] ...)` | `(the (Maybe Int) (Maybe.Nothing))` | Only if nothing else says what could be in it, as for `[]` |
+| `(sig f (Fn [Maybe] Int))` | `(sig f (Fn [(Maybe a)] Int))` | A generic type needs its arguments |
 | `(println s)` with a `String` | `(String.print &s)` | A literal is a C string, a `String` is an `(Array Byte)` |
 | `(set! a 1)` with `a` a parameter | `(let [b a] ...)`, then `set!` `b` | Parameters do not change |
 | `"%d"` or `(str n)` | `print-int`, `Int.to-string` | There is no formatting |
@@ -79,7 +82,6 @@ Clojure and thinks like Carp, but it is neither: habits from both will mislead y
 
 ## Not there yet
 
-- Generic data types, so no `(Maybe a)`
 - Macros, modules, namespaces
 - Floats, and integers other than `Int` (64-bit) and `Byte`
 - Structs with references in them, closures that capture references

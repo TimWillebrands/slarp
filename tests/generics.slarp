@@ -1,0 +1,137 @@
+; Generic data types. The allocator is the poisoning one of ownership.slarp, so
+; a drop or copy that is missing for some instance shows up in the output.
+(include "core.slarp")
+
+(def heap (static Byte 4096000)) ; 1000 blocks of 4096, byte 0 is 1 while in use
+(def allocs 0)
+(def live 0)
+
+(sig alloc (Fn [Int] (Ptr Byte)))
+(defn alloc [size]
+  (let [block (Pointer.add heap (* allocs 4096))]
+    (do (when (or (> size 4000) (>= allocs 1000)) (print "TEST HEAP FULL\n"))
+        (set! allocs (+ allocs 1))
+        (set! live (+ live 1))
+        (Pointer.set! block 0 (Int.to-byte 1))
+        (Pointer.add block 16))))
+
+(sig dealloc (Fn [(Ptr Byte)] Unit))
+(defn dealloc [p]
+  (let [i 0]
+    (do (when (/= (Pointer.get p -16) (Int.to-byte 1)) (print "BAD FREE\n"))
+        (Pointer.set! p -16 (Int.to-byte 0))
+        (set! live (- live 1))
+        (while (< i 4000) (do (Pointer.set! p i (Int.to-byte 119)) (set! i (+ i 1)))))))
+
+(sig report (Fn [(Ptr Byte) Int] Unit))
+(defn report [name n]
+  (do (print name) (print " ") (print-int n)
+      (when (/= live 0) (do (print " LIVE ") (print-int live)))
+      (print "\n")))
+
+; Used before the types it is made of are defined, and through an array.
+(deftype Forest [trees (Array (Tree Int))])
+(deftype (Tree a) Leaf (Node [a (Array (Tree a))]))
+
+(deftype (Pair a b) [first a second b])
+(deftype (Either a b) (Left [a]) (Right [b]))
+(deftype (Tagged a) [tag Byte value (Maybe a)])  ; one generic type inside another
+(deftype (Table k v) [rows (Array (Pair k v))])
+(deftype (Lazy a) (Later [(Fn [] a)]) (Now [a]))
+(deftype (Typed a) [id Int])                     ; no field uses a
+(deftype Item [name (Array Byte) next (Maybe Int)])
+
+(sig sum (Fn [(Ref (Tree Int))] Int))
+(defn sum [t]
+  (match-ref t
+    (Tree.Node x kids) (Array.reduce kids @x (fn [n kid] (+ n (sum kid))))
+    (Tree.Leaf) 0))
+
+(defn trees []
+  (let [f (Forest.init [(Tree.Node 1 [(Tree.Node 2 []) (Tree.Leaf)]) (Tree.Node 4 [])])
+        g @&f]
+    (+ (* 100 (Array.reduce (Forest.trees &f) 0 (fn [n t] (+ n (sum t)))))
+       (Array.length (Forest.trees &g)))))
+
+; Inferred: (Fn [(Pair a b)] (Pair b a)).
+(defn swap [p] (Pair.init @(Pair.second &p) @(Pair.first &p)))
+
+; Both sizes, both orders, one of them managed.
+(defn pairs []
+  (let [p (swap (Pair.init \a 7)) q (Pair.set-second (Pair.init 1 [1 2]) [1 2 3])
+        r (swap @&q)]
+    (do (Pair.set-first! &p 8)
+        (+ (+ (* 1000 @(Pair.first &p)) (* 100 (Array.length (Pair.second &q))))
+           (+ (* 10 (Array.length (Pair.first &r))) @(Pair.second &r))))))
+
+(sig either (Fn [(Either Int (Array Byte))] Int))
+(defn either [e]
+  (match e
+    (Either.Left n) n
+    (Either.Right xs) (Array.length &xs)))
+(defn eithers [] (+ (* 10 (either (Either.Left 4))) (either (Either.Right [\a \b]))))
+
+(sig find (Fn [(Ref (Table k v)) (Fn [(Ref k)] Bool)] (Maybe v)))
+(defn find [t is-it]
+  (let [found (the (Maybe v) (Maybe.Nothing)) i 0 rows (Table.rows t)]
+    (do (while (< i (Array.length rows))
+          (do (when (is-it (Pair.first (Array.nth rows i)))
+                (set! found (Maybe.Just @(Pair.second (Array.nth rows i)))))
+              (set! i (+ i 1))))
+        found)))
+
+(defn tables []
+  (let [t (Table.init [(Pair.init [\a] [1]) (Pair.init [\b \c] [2 3])])
+        size (fn [m] (match-ref m (Maybe.Just xs) (Array.length xs) (Maybe.Nothing) 9))]
+    (+ (* 10 (size &(find &t (fn [k] (= (Array.length k) 2)))))
+       (size &(find &t (fn [k] (= (Array.length k) 5)))))))
+
+(defn force [l]
+  (match l
+    (Lazy.Later f) (f)
+    (Lazy.Now x) x))
+(defn lazies []
+  (let [xs [1 2 3] later (Lazy.Later (fn [] @&xs)) again @&later]
+    (+ (* 100 (Array.length &(force later)))
+       (+ (* 10 (Array.length &(force again))) (force (Lazy.Now 5))))))
+
+; Layout per instance: neighbours in an array would run into each other.
+(defn layouts []
+  (let [xs [(Tagged.init \x (Maybe.Just 5)) (Tagged.init \y (Maybe.Nothing)) (Tagged.init \z (Maybe.Just 7))]
+        ys [(Maybe.Just \a) (Maybe.Nothing) (Maybe.Just \c)]]
+    (+ (* 100 (Array.reduce &xs 0 (fn [n t] (+ n (Maybe.or @(Tagged.value t) 1)))))
+       (Array.reduce &ys 0 (fn [n m] (+ n (- (Byte.to-int (Maybe.or @m \a)) 97)))))))
+
+(sig bump (Fn [(Typed a)] (Typed a)))
+(defn bump [t] (Typed.set-id t (+ @(Typed.id &t) 1)))
+(defn phantoms [] @(Typed.id &(bump (the (Typed Bool) (Typed.init 1)))))
+
+(defn nested []
+  (let [m (Maybe.Just (Maybe.Just [1 2]))]
+    (match @&m
+      (Maybe.Nothing) 0
+      (Maybe.Just inner) (Array.length &(Maybe.or inner [])))))
+
+(defn items []
+  (let [xs [(Item.init (String.from-cstr "ab") (Maybe.Just 3)) (Item.init [] (Maybe.Nothing))]
+        next (fn [i] (Maybe.or @(Item.next i) 0))]
+    (+ (* 10 (next (Array.nth &xs 0))) (next (Array.nth &xs 1)))))
+
+(def slots (static (Maybe Int) 3)) ; zeroes: the first variant
+(defn statics []
+  (do (Pointer.set! slots 1 (Maybe.Just 6))
+      (+ (* 10 (Maybe.or (Pointer.get slots 1) 0)) (Maybe.or (Pointer.get slots 2) 1))))
+
+(defn main []
+  (do (report "trees" (trees))
+      (report "pairs" (pairs))
+      (report "eithers" (eithers))
+      (report "tables" (tables))
+      (report "lazies" (lazies))
+      (report "layouts" (layouts))
+      (report "phantoms" (phantoms))
+      (report "nested" (nested))
+      (report "items" (items))
+      (report "statics" (statics))
+      (assert (> allocs 10) "nothing was allocated")
+      0))

@@ -53,7 +53,7 @@
 (def sym-link (static Int 20000))    ; string node with the linker name, or 0
 (def sym-defined (static Bool 20000))
 (def sym-line (static Int 20000))
-(def sym-typedef (static Int 20000)) ; type declared with this name, or 0
+(def sym-typedef (static Int 20000)) ; its definition, if a deftype has this name, or 0
 ; Globals in declaration order.
 (def global-count 0)
 (def global-sym (static Int 20000))
@@ -99,16 +99,20 @@
 (def type-arg (static Int 10000))      ; element type, name symbol, or function result
 (def type-managed (static Bool 10000)) ; owns memory: moved, dropped and copied
 (def type-overlaps (static Bool 10000)) ; contains a sum with fields, see check-in-place
-(def type-done (static Bool 10000))    ; struct and sum: fields are known
+(def type-defined (static Bool 10000)) ; definition: its deftype has been read
+(def type-done (static Bool 10000))    ; struct and sum: settled, see there
+(def type-line (static Int 10000))     ; struct and sum: who asked for this instance
+(def type-parent (static Int 10000))   ; and the one whose fields did, or 0
 (def type-variant (static Int 10000))  ; struct and sum: first variant
 (def type-variants (static Int 10000))
 (def type-field (static Int 10000))    ; first field
 (def type-fields (static Int 10000))
-(def type-param (static Int 10000))    ; function: first parameter in param-type
+(def type-param (static Int 10000))    ; first parameter of a function, or type argument of a struct or sum
 (def type-params (static Int 10000))
 (def max-params 50000)
 (def param-count 0)
 (def param-type (static Int 50000))
+(def param-inline (static Bool 50000)) ; type parameter of a definition: some field holds it directly
 (def first-array-line 0)
 
 ; A struct is one unnamed variant. For the layout of a sum see "sum layout".
@@ -119,7 +123,7 @@
 (def variant-fields (static Int 20000))
 (def max-fields 50000)
 (def field-count 0)
-(def field-type (static Int 50000))
+(def field-type (static Int 50000)) ; a term in the definition of a generic type
 (def field-sym (static Int 50000)) ; structs only
 
 ; SSA values of the current function. Value 0 is the unit value.
@@ -428,7 +432,9 @@
 (sig is-ref (Fn [Int] Bool))
 (defn is-ref [t] (= (ty-kind t) ty-ref))
 (sig is-data (Fn [Int] Bool))
-(defn is-data [t] (>= (ty-kind t) ty-struct))
+(defn is-data [t] (is-data-kind (ty-kind t)))
+(sig is-data-kind (Fn [Int] Bool))
+(defn is-data-kind [k] (or (= k ty-struct) (= k ty-sum)))
 
 (sig new-type (Fn [Int Int] Int))
 (defn new-type [k arg]
@@ -460,52 +466,33 @@
       (Pointer.set! param-type param-count t)
       (set! param-count (+ param-count 1))))
 
-; Is t the function type with this result and the parameters from `base` on?
-(sig is-fn-type (Fn [Int Int Int] Bool))
-(defn is-fn-type [t base ret]
+; Is t of kind k with this arg and the parameters from `base` on?
+(sig is-applied (Fn [Int Int Int Int] Bool))
+(defn is-applied [t k base arg]
   (let [i 0 len (- param-count base)]
-    (if (and (= (ty-kind t) ty-fn) (and (= (ty-arg t) ret) (= (params-of t) len)))
+    (if (and (= (ty-kind t) k) (and (= (ty-arg t) arg) (= (params-of t) len)))
       (do (while (and (< i len) (= (param-of t i) (Pointer.get param-type (+ base i))))
             (set! i (+ i 1)))
           (= i len))
       false)))
 
-; Function type whose parameters were just pushed, from index `base` on.
-(sig make-fn-type (Fn [Int Int] Int))
-(defn make-fn-type [base ret]
+; The function type with result arg, or the struct or sum called arg. Its
+; parameters or type arguments were just pushed, from index `base` on.
+(sig make-applied (Fn [Int Int Int] Int))
+(defn make-applied [k base arg]
   (let [t 4 len (- param-count base)]
-    (do (while (and (< t type-count) (not (is-fn-type t base ret))) (set! t (+ t 1)))
+    (do (while (and (< t type-count) (not (is-applied t k base arg))) (set! t (+ t 1)))
         (if (< t type-count)
           (set! param-count base)
-          (do (new-type ty-fn ret)
+          (do (new-type k arg)
               (Pointer.set! type-param t base)
-              (Pointer.set! type-params t len)))
+              (Pointer.set! type-params t len)
+              (when (is-data-kind k)
+                (do (Pointer.set! type-line t inf-line)
+                    (Pointer.set! type-parent t settling)
+                    (check-type-depth t)
+                    (settle-types)))))
         t)))
-
-(sig emit-fn-type-name (Fn [Int] Unit))
-(defn emit-fn-type-name [t]
-  (let [i 0]
-    (do (emit "(Fn [")
-        (while (< i (params-of t))
-          (do (when (> i 0) (put \space))
-              (emit-type-name (param-of t i))
-              (set! i (+ i 1))))
-        (emit "] ")
-        (emit-type-name (ty-arg t))
-        (emit ")"))))
-
-(sig emit-type-name (Fn [Int] Unit))
-(defn emit-type-name [t]
-  (let [k (ty-kind t)]
-    (cond (= t t-unit) (emit "Unit")
-          (= t t-bool) (emit "Bool")
-          (= t t-byte) (emit "Byte")
-          (= t t-int) (emit "Int")
-          (is-data t) (emit-sym (ty-arg t))
-          (= k ty-fn) (emit-fn-type-name t)
-          (do (emit (cond (= k ty-ptr) "(Ptr " (= k ty-ref) "(Ref " "(Array "))
-              (emit-type-name (ty-arg t))
-              (emit ")")))))
 
 (sig emit-type (Fn [Int] Unit))
 (defn emit-type [t]
@@ -529,20 +516,42 @@
               (set! i (+ i 1))))
         (emit ")>"))))
 
-; n = (Fn [args] ret). Parsing a nested function type leaves param-count alone
-; once that type exists, so parsing the parameters twice keeps them adjacent.
+; n = (Fn [args] ret)
 (sig parse-fn-type (Fn [Int] Int))
 (defn parse-fn-type [n]
-  (let [args (next (value n)) p (value args) ret 0 base 0]
+  (let [args (next (value n)) p (value args) base ts-count]
     (do (when (/= (kind args) k-arr) (die (line-of n) "expected (Fn [args] ret)"))
         (while (/= p 0)
-          (do (when (= (parse-type p) t-unit) (die (line-of n) "bad type"))
-              (set! p (next p))))
-        (set! ret (parse-type (next args)))
-        (set! base param-count)
-        (set! p (value args))
-        (while (/= p 0) (do (push-param (parse-type p)) (set! p (next p))))
-        (make-fn-type base ret))))
+          (let [t (parse-type p)]
+            (do (when (= t t-unit) (die (line-of n) "bad type"))
+                (ts-push t)
+                (set! p (next p)))))
+        (tm-make-fn base (parse-type (next args))))))
+
+; The definition that n names, alone or as (Name arguments...), or 0.
+(sig named-type (Fn [Int] Int))
+(defn named-type [n]
+  (let [name (if (= (kind n) k-list) (value n) n)]
+    (if (= (kind name) k-sym) (Pointer.get sym-typedef (value name)) 0)))
+
+(sig type-args (Fn [Int] Int))
+(defn type-args [n] (if (= (kind n) k-list) (next (value n)) 0))
+
+; Does n give definition d as many type arguments as it has parameters?
+(sig type-args-fit (Fn [Int Int] Bool))
+(defn type-args-fit [n d]
+  (and (= (chain-len (type-args n)) (params-of d))
+       (or (= (kind n) k-sym) (/= (type-args n) 0))))
+
+; n names definition d.
+(sig parse-data-type (Fn [Int Int] Int))
+(defn parse-data-type [n d]
+  (let [a (type-args n) base ts-count]
+    (do (when (not (type-args-fit n d))
+          (die-sym (line-of n) "wrong number of type arguments" (ty-arg d)))
+        (while (/= a 0) (do (ts-push (parse-element a)) (set! a (next a))))
+        (set! inf-line (line-of n))
+        (if (= ts-count base) d (tm-make-applied (ty-kind d) base (ty-arg d))))))
 
 (sig parse-type (Fn [Int] Int))
 (defn parse-type [n]
@@ -556,8 +565,7 @@
         (form-is n "Array" 2)
         (do (when (= first-array-line 0) (set! first-array-line (line-of n)))
             (make-type ty-array (parse-element (next (value n)))))
-        (and (= (kind n) k-sym) (/= (Pointer.get sym-typedef (value n)) 0))
-        (Pointer.get sym-typedef (value n))
+        (/= (named-type n) 0) (parse-data-type n (named-type n))
         (and (= (kind n) k-sym) (>= (scoped-type n) 0))
         (scoped-type n)
         (do (die (line-of n) "bad type") 0)))
@@ -574,14 +582,14 @@
 
 (sig die-type (Fn [Int (Ptr Byte) Int] Unit))
 (defn die-type [line msg t]
-  (do (error-begin line) (emit msg) (emit-type-name t) (error-end)))
+  (do (error-begin line) (emit msg) (emit-term t) (error-end)))
 
 (sig expect (Fn [Int Int Int] Unit))
 (defn expect [v t line]
   (when (/= (type-of v) t)
     (do (error-begin line)
-        (emit "expected ") (emit-type-name t)
-        (emit ", got ") (emit-type-name (type-of v))
+        (emit "expected ") (emit-term t)
+        (emit ", got ") (emit-term (type-of v))
         (error-end))))
 
 ; Check that list n has k arguments after its head.
@@ -1449,7 +1457,8 @@
           (set! i (- i 1)))
         i)))
 
-; For a symbol like Type.member: the type, or 0.
+; For a symbol like Type.member: the definition of the type, or 0. Definitions
+; come before all other types, so the first with this name is it.
 (sig member-type (Fn [Int] Int))
 (defn member-type [s]
   (let [dot (last-dot s) t 4 found 0]
@@ -1541,10 +1550,12 @@
             (set! arg-count base)
             0))))
 
-; Call of a function that deftype provides.
+; Call of a function that deftype provides, for definition d. Inference found
+; which instance of a generic one.
 (sig gen-member (Fn [Int Int Int Int] Int))
-(defn gen-member [n s t a]
-  (let [skip (+ (last-dot s) 1)
+(defn gen-member [n s d a]
+  (let [t (if (is-generic d) (node-type-of n) d)
+        skip (+ (last-dot s) 1)
         off (+ (Pointer.get sym-off s) skip)
         len (- (Pointer.get sym-len s) skip)
         variant (find-variant t off len)
@@ -1560,23 +1571,34 @@
           (>= set-ref 0) (gen-set-field-ref n t set-ref a)
           (do (die-sym (line-of n) "unknown function" s) 0))))
 
-; Variant matched by pattern (Type.Variant names...) of sum type t.
+; The type that has the variants of t: t itself, or while it is an open term its
+; definition.
+(sig shape-of (Fn [Int] Int))
+(defn shape-of [t] (if (< (tm-find t) max-types) (tm-find t) (def-of t)))
+
+; Variant that pattern (Type.Variant names...) of sum type t names, or -1.
+(sig find-pattern (Fn [Int Int] Int))
+(defn find-pattern [p t]
+  (if (and (= (kind p) k-list) (= (kind (value p)) k-sym))
+    (let [s (value (value p)) skip (+ (last-dot s) 1)]
+      (if (= (member-type s) (def-of t))
+        (find-variant (shape-of t) (+ (Pointer.get sym-off s) skip)
+                      (- (Pointer.get sym-len s) skip))
+        -1))
+    -1))
+
 (sig pattern-variant (Fn [Int Int] Int))
 (defn pattern-variant [p t]
-  (let [variant -1]
+  (let [variant (find-pattern p t)]
     (do
-      (when (and (= (kind p) k-list) (= (kind (value p)) k-sym))
-        (let [s (value (value p)) skip (+ (last-dot s) 1)]
-          (when (= (member-type s) t)
-            (set! variant (find-variant t (+ (Pointer.get sym-off s) skip)
-                                        (- (Pointer.get sym-len s) skip))))))
       (when (< variant 0) (die-type (line-of p) "not a pattern for " t))
       (arity p (Pointer.get variant-fields variant))
       variant)))
 
 (sig check-exhaustive (Fn [Int Int Int] Unit))
 (defn check-exhaustive [n cases t]
-  (let [i (Pointer.get type-variant t) end (+ i (Pointer.get type-variants t))]
+  (let [i (Pointer.get type-variant (shape-of t))
+        end (+ i (Pointer.get type-variants (shape-of t)))]
     (do
       (when (or (= cases 0) (/= (mod (chain-len cases) 2) 0)) (die (line-of n) "bad match"))
       (while (< i end)
@@ -2180,20 +2202,22 @@
 ; A term below max-types is that interned type itself, so concrete code needs no
 ; terms at all. The others live in the tm tables.
 
-(def node-type (static Int 500000)) ; Fn type of a fn node or of a use of a generic function, type of []. 0: unknown
+; Fn type of a fn node or of a use of a generic function, type of [], instance
+; that a member of a generic type belongs to. 0: unknown.
+(def node-type (static Int 500000))
 
 (def tk-var 100) ; variable. tm-a: the term it is bound to, or -1
-(def tk-gen 101) ; variable of a scheme, fixed inside its own function. tm-a: name or -1, tm-b: number
+(def tk-gen 101) ; variable of a scheme or a deftype, fixed inside its own function. tm-a: name or -1, tm-b: number
 (def max-terms 1000000)
 (def tm-count 0)
-(def tm-kind (static Int 1000000)) ; tk-var, tk-gen, ty-ptr, ty-ref, ty-array or ty-fn
-(def tm-a (static Int 1000000))    ; element or result
-(def tm-b (static Int 1000000))    ; function: first parameter in tp
-(def tm-n (static Int 1000000))    ; function: number of parameters
+(def tm-kind (static Int 1000000)) ; tk-var, tk-gen, or the kind of a type
+(def tm-a (static Int 1000000))    ; element, result or name symbol, as type-arg
+(def tm-b (static Int 1000000))    ; first parameter or type argument in tp
+(def tm-n (static Int 1000000))    ; and how many
 (def tm-keep 0)                    ; terms below this are part of a scheme
 (def tp-count 0)
 (def tp (static Int 1000000))
-; Scratch stack: the parameters of a function term being built.
+; Scratch stack: the parameters or type arguments of a term being built.
 (def max-scratch 100000)
 (def ts-count 0)
 (def ts (static Int 100000))
@@ -2280,6 +2304,7 @@
             (set! tm-count (+ x 1))
             (Pointer.set! tm-kind x k)
             (Pointer.set! tm-a x a)
+            (Pointer.set! tm-n x 0)
             x))))
 
 (sig new-var (Fn [] Int))
@@ -2324,21 +2349,22 @@
           (make-type k a))
       (new-term k a))))
 
-; (Fn [...] ret) of the parameters on the scratch stack from `base` on.
-(sig tm-make-fn (Fn [Int Int] Int))
-(defn tm-make-fn [base ret]
-  (let [i base r (tm-find ret) concrete (< r max-types)]
+; Kind k with this arg, as make-applied, and the parameters on the scratch stack
+; from `base` on. Interned if that is a type that may exist.
+(sig tm-make-applied (Fn [Int Int Int] Int))
+(defn tm-make-applied [k base arg]
+  (let [i base r 0 concrete (or (is-data-kind k) (< arg max-types))]
     (do (while (< i ts-count)
           (let [p (tm-find (Pointer.get ts i))]
             (do (Pointer.set! ts i p)
-                (when (or (>= p max-types) (= p t-unit)) (set! concrete false))
+                (when (or (>= p max-types) (not (may-be-param k p))) (set! concrete false))
                 (set! i (+ i 1)))))
         (set! i base)
         (if concrete
           (let [first param-count]
             (do (while (< i ts-count) (do (push-param (Pointer.get ts i)) (set! i (+ i 1))))
-                (set! r (make-fn-type first r))))
-          (do (set! r (new-term ty-fn r))
+                (set! r (make-applied k first arg))))
+          (do (set! r (new-term k arg))
               (Pointer.set! tm-b r tp-count)
               (Pointer.set! tm-n r (- ts-count base))
               (check-room (+ tp-count (- ts-count base)) max-terms)
@@ -2348,6 +2374,32 @@
                     (set! i (+ i 1))))))
         (set! ts-count base)
         r)))
+
+; May type p be a parameter of a function, or the argument of a data type? That
+; one is stored, so it can be neither Unit nor a reference.
+(sig may-be-param (Fn [Int Int] Bool))
+(defn may-be-param [k p] (and (/= p t-unit) (or (= k ty-fn) (not (is-ref p)))))
+
+(sig tm-make-fn (Fn [Int Int] Int))
+(defn tm-make-fn [base ret] (tm-make-applied ty-fn base (tm-find ret)))
+
+; Definition d with new variables for its type parameters.
+(sig open-data (Fn [Int] Int))
+(defn open-data [d]
+  (let [base ts-count i 0]
+    (if (= (params-of d) 0)
+      d
+      (do (while (< i (params-of d)) (do (ts-push (new-var)) (set! i (+ i 1))))
+          (tm-make-applied (ty-kind d) base (ty-arg d))))))
+
+; Definition of the struct or sum t, a type or a term.
+(sig def-of (Fn [Int] Int))
+(defn def-of [t] (Pointer.get sym-typedef (tm-arg (tm-find t))))
+
+; Is type t the definition of a generic type? That is no type of any value: its
+; type arguments are its own parameters.
+(sig is-generic (Fn [Int] Bool))
+(defn is-generic [t] (and (is-data t) (and (> (params-of t) 0) (= (def-of t) t))))
 
 ; A type that uses its parts more than once can be exponentially larger than the
 ; source, and the functions below walk all of it.
@@ -2367,18 +2419,18 @@
           (too-much-work) false
           (= t v) true
           (or (= k tk-var) (= k tk-gen)) false
-          (= k ty-fn)
           (do (while (and (not found) (< i (tm-params t)))
                 (do (set! found (occurs v (tm-param t i))) (set! i (+ i 1))))
-              (or found (occurs v (tm-arg t))))
-          (occurs v (tm-arg t)))))
+              (or found (and (not (is-data-kind k)) (occurs v (tm-arg t))))))))
 
-(sig unify-fn (Fn [Int Int] Bool))
-(defn unify-fn [a b]
-  (let [i 0 n (tm-params a) ok (= n (tm-params b))]
+; For two terms of the same kind.
+(sig unify-parts (Fn [Int Int] Bool))
+(defn unify-parts [a b]
+  (let [i 0 n (tm-params a) data (is-data-kind (tm-kind-of a))
+        ok (and (= n (tm-params b)) (or (not data) (= (tm-arg a) (tm-arg b))))]
     (do (while (and ok (< i n))
           (do (set! ok (unify (tm-param a i) (tm-param b i))) (set! i (+ i 1))))
-        (and ok (unify (tm-arg a) (tm-arg b))))))
+        (and ok (or data (unify (tm-arg a) (tm-arg b)))))))
 
 ; Make x and y the same type. Two different interned types never are.
 (sig unify (Fn [Int Int] Bool))
@@ -2389,9 +2441,8 @@
           (is-var b) (if (occurs b a) false (do (Pointer.set! tm-a b a) true))
           (and (< a max-types) (< b max-types)) false
           (/= (tm-kind-of a) (tm-kind-of b)) false
-          (= (tm-kind-of a) ty-fn) (unify-fn a b)
           (= (tm-kind-of a) tk-gen) false
-          (unify (tm-arg a) (tm-arg b)))))
+          (unify-parts a b))))
 
 ; The argument of x, which has to be (k argument). A variable becomes that; -1
 ; when x is something else.
@@ -2404,25 +2455,32 @@
 
 (sig emit-term (Fn [Int] Unit))
 (defn emit-term [x]
-  (let [t (tm-find x) k (tm-kind-of t) i 0]
-    (cond (< t max-types) (emit-type-name t)
+  (let [t (tm-find x) k (tm-kind-of t)]
+    (cond (= t t-unit) (emit "Unit")
+          (= t t-bool) (emit "Bool")
+          (= t t-byte) (emit "Byte")
+          (= t t-int) (emit "Int")
           (= k tk-var) (put \_)
           (= k tk-gen)
           (if (>= (Pointer.get tm-a t) 0)
             (emit-sym (Pointer.get tm-a t))
             (put (Int.to-byte (+ 97 (mod (Pointer.get tm-b t) 26)))))
           (= k ty-fn)
-          (do (emit "(Fn [")
-              (while (< i (tm-params t))
-                (do (when (> i 0) (put \space))
-                    (emit-term (tm-param t i))
-                    (set! i (+ i 1))))
-              (emit "] ")
-              (emit-term (tm-arg t))
-              (emit ")"))
+          (do (emit "(Fn [") (emit-term-params t) (emit "] ") (emit-term (tm-arg t)) (emit ")"))
+          (and (is-data-kind k) (= (tm-params t) 0)) (emit-sym (tm-arg t))
+          (is-data-kind k)
+          (do (emit "(") (emit-sym (tm-arg t)) (put \space) (emit-term-params t) (emit ")"))
           (do (emit (cond (= k ty-ptr) "(Ptr " (= k ty-ref) "(Ref " "(Array "))
               (emit-term (tm-arg t))
               (emit ")")))))
+
+(sig emit-term-params (Fn [Int] Unit))
+(defn emit-term-params [t]
+  (let [i 0]
+    (while (< i (tm-params t))
+      (do (when (> i 0) (put \space))
+          (emit-term (tm-param t i))
+          (set! i (+ i 1))))))
 
 ; The interned type of a term. -1 while a variable is left in it, -2 if it is a
 ; type that may not exist, such as an array of references.
@@ -2432,7 +2490,7 @@
     (cond (< t max-types) t
           (or (= k tk-var) (= k tk-gen)) -1
           (too-much-work) -1
-          (= k ty-fn) (know-type t (fn-term-type t))
+          (or (= k ty-fn) (is-data-kind k)) (know-type t (applied-term-type t k))
           (let [e (term-type (tm-arg t))]
             (cond (< e 0) e
                   (or (= e t-unit) (is-ref e)) -2
@@ -2446,22 +2504,23 @@
   (do (when (>= t 0) (do (Pointer.set! tm-kind x tk-var) (Pointer.set! tm-a x t)))
       t))
 
-; As parse-fn-type: the first round makes the types of the parameters, so that
-; the second can push them next to each other.
-(sig fn-term-type (Fn [Int] Int))
-(defn fn-term-type [t]
-  (let [i 0 n (tm-params t) ret (term-type (tm-arg t)) worst (if (< ret 0) ret 0) base 0]
+; Making a type can push parameters of its own. So the first round makes the types
+; of all parameters, and the second pushes them next to each other.
+(sig applied-term-type (Fn [Int Int] Int))
+(defn applied-term-type [t k]
+  (let [i 0 n (tm-params t) arg (if (= k ty-fn) (term-type (tm-arg t)) (tm-arg t))
+        worst (if (< arg 0) arg 0) base 0]
     (do (while (< i n)
           (let [p (term-type (tm-param t i))]
-            (do (when (= p t-unit) (set! worst -2))
-                (when (< p worst) (set! worst p))
+            (do (when (< p worst) (set! worst p))
+                (when (and (>= p 0) (not (may-be-param k p))) (set! worst -2))
                 (set! i (+ i 1)))))
         (if (< worst 0)
           worst
           (do (set! base param-count)
               (set! i 0)
               (while (< i n) (do (push-param (term-type (tm-param t i))) (set! i (+ i 1))))
-              (make-fn-type base ret))))))
+              (make-applied k base arg))))))
 
 ; Turn the variables left in x into scheme variables. Returns how many x has.
 (sig generalize (Fn [Int] Int))
@@ -2475,11 +2534,9 @@
               (Pointer.set! tm-b t gen-count)
               (set! gen-count (+ gen-count 1))
               1)
-          (= k ty-fn)
           (do (while (< i (tm-params t))
                 (do (set! count (+ count (generalize (tm-param t i)))) (set! i (+ i 1))))
-              (+ count (generalize (tm-arg t))))
-          (generalize (tm-arg t)))))
+              (+ count (if (is-data-kind k) 0 (generalize (tm-arg t))))))))
 
 ; The variable that stands for scheme variable g in the instance being made.
 (sig mapped (Fn [Int] Int))
@@ -2493,19 +2550,27 @@
               (Pointer.set! mp-term i (new-var))))
         (Pointer.get mp-term i))))
 
-; A copy of scheme x with its scheme variables replaced, see mapped.
-(sig copy-term (Fn [Int] Int))
-(defn copy-term [x]
+; A copy of x with its scheme variables replaced: see mapped, or if x is part of
+; the definition of `owner`, a type or a term, by the type arguments of that.
+(sig copy-term (Fn [Int Int] Int))
+(defn copy-term [x owner]
   (let [t (tm-find x) k (tm-kind-of t) i 0 base ts-count]
     (cond (< t max-types) t
-          (= k tk-gen) (mapped t)
+          (= k tk-gen)
+          (if (= owner 0) (mapped t) (tm-param (tm-find owner) (Pointer.get tm-b t)))
           (= k tk-var) t
           (too-much-work) t
-          (= k ty-fn)
+          (or (= k ty-fn) (is-data-kind k))
           (do (while (< i (tm-params t))
-                (do (ts-push (copy-term (tm-param t i))) (set! i (+ i 1))))
-              (tm-make-fn base (copy-term (tm-arg t))))
-          (tm-make k (copy-term (tm-arg t))))))
+                (do (ts-push (copy-term (tm-param t i) owner)) (set! i (+ i 1))))
+              (if (= k ty-fn)
+                (tm-make-fn base (copy-term (tm-arg t) owner))
+                (tm-make-applied k base (tm-arg t))))
+          (tm-make k (copy-term (tm-arg t) owner)))))
+
+; Type of field f of t, a type or a term. f is a field of its shape.
+(sig field-term (Fn [Int Int] Int))
+(defn field-term [t f] (copy-term (Pointer.get field-type f) t))
 
 ; ------------------------------------------------------------ inference: errors
 
@@ -2643,8 +2708,7 @@
         (form-is n "Ref" 2) (parse-term-of n ty-ref)
         (form-is n "Array" 2) (parse-term-of n ty-array)
         (form-is n "Fn" 3) (parse-fn-term n)
-        (and (= (kind n) k-sym) (/= (Pointer.get sym-typedef (value n)) 0))
-        (Pointer.get sym-typedef (value n))
+        (/= (named-type n) 0) (parse-data-term n (named-type n))
         (is-tyvar n) (scoped-var (value n))
         (do (ifail (line-of n) "bad type") (new-var))))
 
@@ -2666,6 +2730,21 @@
                   (ts-push t)
                   (set! p (next p)))))
           (tm-make-fn base (parse-term (next args)))))))
+
+; n names definition d.
+(sig parse-data-term (Fn [Int Int] Int))
+(defn parse-data-term [n d]
+  (let [a (type-args n) base ts-count]
+    (cond (not (type-args-fit n d))
+          (do (ifail-sym (line-of n) "wrong number of type arguments" (ty-arg d)) (new-var))
+          (= a 0) d
+          (do (while (/= a 0)
+                (let [t (tm-find (parse-term a))]
+                  (do (when (or (= t t-unit) (= (tm-kind-of t) ty-ref)) (ifail (line-of a) "bad type"))
+                      (ts-push t)
+                      (set! a (next a)))))
+              (set! inf-line (line-of n))
+              (tm-make-applied (ty-kind d) base (ty-arg d))))))
 
 ; ------------------------------------------------------------ inference: functions
 
@@ -2871,7 +2950,7 @@
         (when (Pointer.get fn-generic i)
           (do (set! mp-start 0)
               (set! mp-count 0)
-              (unify (copy-term (Pointer.get fn-scheme i)) ft)
+              (unify (copy-term (Pointer.get fn-scheme i) 0) ft)
               (scope-sig i true)
               (set! mp-keep mp-count)
               (set! inst-scc (Pointer.get fn-scc i))))
@@ -2897,7 +2976,7 @@
     (let [together (and (/= inst-scc 0) (= (Pointer.get fn-scc i) inst-scc))
           t (do (set! mp-start (if together 0 mp-keep))
                 (set! mp-count mp-keep)
-                (copy-term (Pointer.get fn-scheme i)))]
+                (copy-term (Pointer.get fn-scheme i) 0))]
       (do (record n t) t))
     (Pointer.get fn-scheme i)))
 
@@ -3171,44 +3250,42 @@
   (let [a first f (Pointer.get variant-field variant)]
     (do (when (iarity n (Pointer.get variant-fields variant))
           (while (/= a 0)
-            (do (expect-term (infer a) (Pointer.get field-type f) (line-of n))
+            (do (expect-term (infer a) (field-term t f) (line-of n))
                 (set! a (next a))
                 (set! f (+ f 1)))))
         t)))
 
 ; Call of a function that deftype provides, as gen-member.
 (sig infer-member (Fn [Int Int Int Int] Int))
-(defn infer-member [n s t a]
-  (let [skip (+ (last-dot s) 1)
+(defn infer-member [n s d a]
+  (let [t (open-data d)
+        skip (+ (last-dot s) 1)
         off (+ (Pointer.get sym-off s) skip)
         len (- (Pointer.get sym-len s) skip)
-        variant (find-variant t off len)
-        field (find-field t off len)
+        variant (find-variant d off len)
+        field (find-field d off len)
         setter (and (> len 4) (same-bytes (Pointer.add src off) "set-" 4))
-        set (if setter (find-field t (+ off 4) (- len 4)) -1)
+        set (if setter (find-field d (+ off 4) (- len 4)) -1)
         set-ref (if (and setter (= (Pointer.get src (+ off (- len 1))) \!))
-                  (find-field t (+ off 4) (- len 5))
+                  (find-field d (+ off 4) (- len 5))
                   -1)
-        ref (make-type ty-ref t)]
-    (cond (>= variant 0) (infer-construct n t variant a)
-          (>= field 0) (infer-args n a ref -1 (make-type ty-ref (Pointer.get field-type field)))
-          (>= set 0) (infer-args n a t (Pointer.get field-type set) t)
-          (>= set-ref 0) (infer-args n a ref (Pointer.get field-type set-ref) t-unit)
-          (do (ifail-sym (line-of n) "unknown function" s) (new-var)))))
+        ref (tm-make ty-ref t)]
+    (do
+      (when (is-generic d) (record n t))
+      (cond (>= variant 0) (infer-construct n t variant a)
+            (>= field 0) (infer-args n a ref -1 (tm-make ty-ref (field-term t field)))
+            (>= set 0) (infer-args n a t (field-term t set) t)
+            (>= set-ref 0) (infer-args n a ref (field-term t set-ref) t-unit)
+            (do (ifail-sym (line-of n) "unknown function" s) (new-var))))))
 
 ; Variant that pattern c of sum type t matches, or -1 if it is not one.
 (sig case-variant (Fn [Int Int] Int))
 (defn case-variant [c t]
-  (let [variant -1]
-    (do (when (and (= (kind c) k-list) (= (kind (value c)) k-sym))
-          (let [s (value (value c)) skip (+ (last-dot s) 1)]
-            (when (= (member-type s) t)
-              (set! variant (find-variant t (+ (Pointer.get sym-off s) skip)
-                                          (- (Pointer.get sym-len s) skip))))))
-        (if (and (>= variant 0)
-                 (= (chain-len (next (value c))) (Pointer.get variant-fields variant)))
-          variant
-          -1))))
+  (let [variant (find-pattern c t)]
+    (if (and (>= variant 0)
+             (= (chain-len (next (value c))) (Pointer.get variant-fields variant)))
+      variant
+      -1)))
 
 ; Bind the names of pattern c of sum type t, which is -1 if not known.
 (sig bind-case (Fn [Int Int Bool] Unit))
@@ -3222,8 +3299,8 @@
             (do (when (and (= (kind name) k-sym) (not (node-is name "_")))
                   (ienv-push (value name)
                              (cond (< f 0) (new-var)
-                                   by-ref (make-type ty-ref (Pointer.get field-type f))
-                                   (Pointer.get field-type f))))
+                                   by-ref (tm-make ty-ref (field-term t f))
+                                   (field-term t f))))
                 (when (>= f 0) (set! f (+ f 1)))
                 (set! name (next name))))))))
 
@@ -3249,10 +3326,10 @@
           (do (when (and (= (kind c) k-list) (= (kind (value c)) k-sym))
                 (set! found (member-type (value (value c)))))
               (set! c (next (next c)))))
-        (when (/= found 0) (unify x found))
+        (when (/= found 0) (unify x (open-data found)))
         (let [t (tm-find x)]
           (cond (is-var t) -1
-                (and (< t max-types) (= (ty-kind t) ty-sum)) t
+                (= (tm-kind-of t) ty-sum) t
                 (do (ifail-term (line-of n) "cannot match " t) -1))))))
 
 (sig infer-match (Fn [Int Int Bool] Int))
@@ -3441,7 +3518,7 @@
     (do (emit ", in ")
         (emit-sym (Pointer.get fn-sym (Pointer.get inst-fn cur-inst)))
         (put \space)
-        (emit-type-name (Pointer.get inst-type cur-inst))
+        (emit-term (Pointer.get inst-type cur-inst))
         (emit " from ")
         (emit-line (Pointer.get inst-line cur-inst)))))
 
@@ -3519,7 +3596,9 @@
     (let [head (value f) name (next head)]
       (cond
         (node-is head "deftype")
-        (when (< (chain-len head) 3) (arity f 2))
+        (do (when (< (chain-len head) 3) (arity f 2))
+            (when (and (= (kind name) k-list) (< (chain-len (value name)) 2))
+              (die (line-of f) "bad deftype")))
         (form-is f "register" 4)
         (when (or (/= (kind (next (next name))) k-str)
                   (= (Pointer.get node-len (next (next name))) 0))
@@ -3529,7 +3608,14 @@
         (node-is head "defn")
         (arity f 3)
         (die-sym (line-of f) "unknown top-level form" (value head))))
-    (expect-name (next (value f)) (line-of f))))
+    (expect-name (form-name f) (line-of f))))
+
+; The node with the name that top-level form f defines: what comes after its
+; head, or for (deftype (Name parameters...) ...) the first in there.
+(sig form-name (Fn [Int] Int))
+(defn form-name [f]
+  (let [name (next (value f))]
+    (if (and (node-is (value f) "deftype") (= (kind name) k-list)) (value name) name)))
 
 (sig declare (Fn [Int] Unit))
 (defn declare [f]
@@ -3542,30 +3628,71 @@
           (declare-def f (value name) (next name))
           (declare-fn f (value name) (next name)))))))
 
+; Names of the types that are built in, and of what they provide.
+(sig is-builtin-type (Fn [Int] Bool))
+(defn is-builtin-type [n]
+  (or (or (or (node-is n "Unit") (node-is n "Bool")) (or (node-is n "Byte") (node-is n "Int")))
+      (or (or (node-is n "Array") (or (node-is n "Ptr") (node-is n "Pointer")))
+          (or (node-is n "Ref") (node-is n "Fn")))))
+
 (sig declare-type (Fn [Int] Unit))
 (defn declare-type [f]
-  (let [name (next (value f)) s (value name)]
+  (let [name (form-name f) s (value name) t type-count]
     (do
-      (when (or (/= (Pointer.get sym-typedef s) 0)
-                (or (or (node-is name "Unit") (node-is name "Bool"))
-                    (or (or (node-is name "Byte") (node-is name "Int"))
-                        (or (node-is name "Array") (node-is name "Pointer")))))
+      (when (or (/= (Pointer.get sym-typedef s) 0) (is-builtin-type name))
         (die-sym (line-of f) "already defined" s))
-      (Pointer.set! sym-typedef s
-                    (new-type (if (= (kind (next name)) k-arr) ty-struct ty-sum) s)))))
+      (new-type (if (= (kind (next (next (value f)))) k-arr) ty-struct ty-sum) s)
+      (Pointer.set! sym-typedef s t)
+      (declare-params f t (type-args (next (value f)))))))
+
+; The type parameters of definition t, whose nodes start at `first`.
+(sig declare-params (Fn [Int Int Int] Unit))
+(defn declare-params [f t first]
+  (let [p first i 0]
+    (do
+      (Pointer.set! type-param t param-count)
+      (while (/= p 0)
+        (do (expect-name p (line-of f))
+            (let [g (new-term tk-gen (value p)) j 0]
+              (do (while (< j i)
+                    (do (when (= (Pointer.get tm-a (param-of t j)) (value p))
+                          (die-sym (line-of f) "already defined" (value p)))
+                        (set! j (+ j 1))))
+                  (Pointer.set! tm-b g i)
+                  (push-param g)))
+            (set! i (+ i 1))
+            (Pointer.set! type-params t i)
+            (set! p (next p)))))))
+
+; x is held directly by a field of definition t, not through a pointer. So its
+; size has to be known first: what it holds directly itself comes earlier.
+(sig check-inline (Fn [Int Int Int] Unit))
+(defn check-inline [x t line]
+  (let [r (tm-find x) k (tm-kind-of r) i 0]
+    (cond (= k tk-gen)
+          (Pointer.set! param-inline (+ (Pointer.get type-param t) (Pointer.get tm-b r)) true)
+          (is-data-kind k)
+          (let [d (def-of r)]
+            (do (when (not (Pointer.get type-defined d))
+                  (die-sym line "type must be defined earlier, or used through Array" (ty-arg d)))
+                (while (< i (tm-params r))
+                  (do (when (Pointer.get param-inline (+ (Pointer.get type-param d) i))
+                        (check-inline (tm-param r i) t line))
+                      (set! i (+ i 1))))))
+          ())))
 
 (sig add-field (Fn [Int Int Int] Unit))
 (defn add-field [t s n]
-  (let [ft (parse-element n)]
+  (let [x (tm-find (parse-term n))]
     (do (check-room field-count max-fields)
-        (when (and (is-data ft) (not (Pointer.get type-done ft)))
-          (die-sym (line-of n) "type must be defined earlier, or used through Array" (ty-arg ft)))
-        (Pointer.set! field-type field-count ft)
+        ; A type variable that parse-term had to add is not a parameter of t.
+        (when (or (or (= x t-unit) (= (tm-kind-of x) ty-ref)) (> sv-count (params-of t)))
+          (die (line-of n) "bad type"))
+        (check-inline x t (line-of n))
+        (Pointer.set! field-type field-count x)
         (Pointer.set! field-sym field-count s)
         (set! field-count (+ field-count 1))
-        (Pointer.set! type-fields t (+ (Pointer.get type-fields t) 1))
-        (when (or (= (ty-kind t) ty-sum) (overlaps ft)) (Pointer.set! type-overlaps t true))
-        (when (managed ft) (Pointer.set! type-managed t true)))))
+        (Pointer.set! type-fields t (+ (Pointer.get type-fields t) 1)))))
 
 (sig add-variant (Fn [Int Int] Unit))
 (defn add-variant [t s]
@@ -3617,14 +3744,99 @@
 
 (sig define-type (Fn [Int] Unit))
 (defn define-type [f]
-  (let [name (next (value f)) t (Pointer.get sym-typedef (value name))]
-    (do (Pointer.set! type-variant t variant-count)
+  (let [name (next (value f)) t (Pointer.get sym-typedef (value (form-name f)))
+        p (type-args name) i 0]
+    (do (set! sig-mode true)
+        (while (/= p 0)
+          (do (when (not (is-tyvar p)) (die (line-of f) "bad deftype"))
+              (push-scoped (value p) (param-of t i))
+              (set! i (+ i 1))
+              (set! p (next p))))
+        (Pointer.set! type-variant t variant-count)
         (Pointer.set! type-field t field-count)
         (if (= (ty-kind t) ty-struct)
           (define-struct f t (value (next name)))
           (define-sum f t (next name)))
-        (layout-type t)
-        (Pointer.set! type-done t true))))
+        (set! sig-mode false)
+        (set! sv-count 0)
+        (Pointer.set! type-defined t true))))
+
+; ------------------------------------------------------------ settling types
+; A deftype only says what the fields are. Settling a type also finds out whether
+; it is managed, and its layout. An instance of a generic type first gets variants
+; and fields of its own, with its type arguments filled in.
+;
+; Types cannot be settled before all definitions are read, and from then on are
+; as soon as they are made. Settling one can make others, which wait their turn,
+; unless a field holds them directly.
+
+(def types-defined false)
+(def settled 4)  ; all types below this are
+(def settling 0) ; type being settled, or 0
+
+(sig settle-types (Fn [] Unit))
+(defn settle-types []
+  (when (and types-defined (= settling 0))
+    (while (< settled type-count) (do (settle settled) (set! settled (+ settled 1))))))
+
+(sig settle (Fn [Int] Unit))
+(defn settle [t]
+  (when (and (is-data t) (not (or (is-generic t) (Pointer.get type-done t))))
+    (let [outer settling outer-line inf-line]
+      (do (set! settling t)
+          (set! inf-line (Pointer.get type-line t))
+          (when (/= (def-of t) t) (copy-variants (def-of t) t))
+          (settle-fields t)
+          (layout-type t)
+          (Pointer.set! type-done t true)
+          (set! settling outer)
+          (set! inf-line outer-line)))))
+
+; Give instance t the variants and fields of definition d.
+(sig copy-variants (Fn [Int Int] Unit))
+(defn copy-variants [d t]
+  (let [from (Pointer.get type-variant d) to variant-count variants (Pointer.get type-variants d)
+        from-field (Pointer.get type-field d) to-field field-count fields (Pointer.get type-fields d)
+        i 0]
+    (do (check-room (+ to variants) max-variants)
+        (check-room (+ to-field fields) max-fields)
+        (set! variant-count (+ to variants))
+        (set! field-count (+ to-field fields))
+        (Pointer.set! type-variant t to)
+        (Pointer.set! type-variants t variants)
+        (Pointer.set! type-field t to-field)
+        (Pointer.set! type-fields t fields)
+        (while (< i variants)
+          (do (Pointer.set! variant-sym (+ to i) (Pointer.get variant-sym (+ from i)))
+              (Pointer.set! variant-fields (+ to i) (Pointer.get variant-fields (+ from i)))
+              (Pointer.set! variant-field (+ to i)
+                            (+ to-field (- (Pointer.get variant-field (+ from i)) from-field)))
+              (set! i (+ i 1))))
+        (set! i 0)
+        (while (< i fields)
+          (do (Pointer.set! field-sym (+ to-field i) (Pointer.get field-sym (+ from-field i)))
+              (Pointer.set! field-type (+ to-field i) (field-term t (+ from-field i)))
+              (set! i (+ i 1)))))))
+
+(sig settle-fields (Fn [Int] Unit))
+(defn settle-fields [t]
+  (let [f (Pointer.get type-field t) end (+ f (Pointer.get type-fields t))]
+    (while (< f end)
+      (let [ft (Pointer.get field-type f)]
+        (do (settle ft)
+            (when (or (= (ty-kind t) ty-sum) (overlaps ft)) (Pointer.set! type-overlaps t true))
+            (when (managed ft) (Pointer.set! type-managed t true))
+            (set! f (+ f 1)))))))
+
+; As check-depth: fields that need ever new instances of their own type.
+(sig check-type-depth (Fn [Int] Unit))
+(defn check-type-depth [t]
+  (let [k (Pointer.get type-parent t) same 0]
+    (do (while (/= k 0)
+          (do (when (= (ty-arg k) (ty-arg t)) (set! same (+ same 1)))
+              (set! k (Pointer.get type-parent k))))
+        (when (>= same max-depth)
+          (die-sym inf-line "endless instances, polymorphic recursion" (ty-arg t))))))
 
 ; Generate defn f, as the function or the instance that define-top or
 ; define-instances has just inferred.
@@ -4186,6 +4398,8 @@
           (set! f first)
           (while (/= f 0)
             (do (when (node-is (value f) "deftype") (define-type f)) (set! f (next f))))
+          (set! types-defined true)
+          (settle-types)
           (set! f first)
           (while (/= f 0) (do (declare f) (set! f (next f))))
           (set! f first)
