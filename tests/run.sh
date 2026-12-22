@@ -56,7 +56,7 @@ traps() {
 # Executables take a while to build, so each runs in its own process.
 mkdir -p build
 pids=
-for name in basics ownership sums closures functions infer; do
+for name in basics ownership sums closures functions infer numbers; do
     (runs $name; exit $failed) & pids="$pids $!"
 done
 heap='(register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
@@ -66,7 +66,7 @@ main='(sig main (Fn [] Int)) (defn main [] '
 (traps bounds-low "$heap$main @(Array.nth &[1 2] -1))"; exit $failed) & pids="$pids $!"
 (traps bounds-moved "$heap(sig e (Fn [(Array Int)] Int)) (defn e [x] 0)
 $main (let [x [1]] (do (set! x (the (Array Int) [])) @(Array.nth &x 0))))"; exit $failed) & pids="$pids $!"
-[ "$part" = errors ] || count=9
+[ "$part" = errors ] || count=10
 
 rejects_expr 'true' 'expected Int, got Bool'
 rejects_expr '"s"' 'expected Int, got (Ptr Byte)'
@@ -103,6 +103,49 @@ rejects_expr '(Pointer.get 1 2)' 'expected a pointer, got Int'
 rejects_expr '(do (Pointer.set! s 0 true) 1)' 'expected Int, got Bool'
 rejects_expr '1234567890123456789' 'integer literal too large'
 rejects_expr '12ab' 'bad number'
+
+# Numeric literals, operations and casts. Both inferred and declared bodies.
+rejects_expr '1e+' 'bad number'
+rejects_expr '1.f32' 'bad number'
+rejects_expr '1.0i32' 'bad number'
+rejects_expr '1u7' 'bad number'
+rejects_expr '1.0f32x' 'bad number'
+rejects_expr '128i8' 'integer literal out of range for Int8'
+rejects_expr '-129i8' 'integer literal out of range for Int8'
+rejects_expr '-0u16' 'integer literal out of range for UInt16'
+rejects_expr '-1u16' 'integer literal out of range for UInt16'
+rejects_expr '256u8' 'integer literal out of range for Byte'
+rejects_expr '65536u16' 'integer literal out of range for UInt16'
+rejects_expr '2147483648i32' 'integer literal out of range for Int32'
+rejects_expr '4294967296u32' 'integer literal out of range for UInt32'
+rejects_expr '-9223372036854775809i64' 'integer literal out of range for Int'
+rejects_expr '9223372036854775808i64' 'integer literal out of range for Int'
+rejects_expr '18446744073709551616u64' 'integer literal out of range for UInt64'
+accepts '(defn limits [] (do 000127i8 -128i8 255u8 65535u16 2147483647i32
+  4294967295u32 -9223372036854775808i64 9223372036854775807i64 18446744073709551615u64))'
+accepts '(defn decimals [] (do 1e+1 1.0E-2f32 1f64 0.1 3.14f32))'
+rejects '(deftype Float32 T)' '1: already defined: Float32'
+rejects '(deftype UInt8 T)' '1: already defined: UInt8'
+accepts '(deftype Floats [x Float32 y Float64])'
+rejects_expr '(do (+ true false) 0)' 'expected Int, got Bool'
+rejects_expr '(do (+ true 1.0) 0)' 'expected Float64, got Bool'
+rejects_expr '(do (+ 1u32 2i32) 0)' 'expected UInt32, got Int32'
+rejects_expr '(do (< 1f32 1.0) 0)' 'expected Float32, got Float64'
+rejects_expr '(do (mod 3.0 2.0) 0)' 'mod needs integers'
+rejects_expr '(cast Int true)' 'expected a number, got Bool'
+rejects_expr '(do (cast Bool 1) 0)' 'expected a number, got Bool'
+rejects_expr '(cast Int)' 'wrong number of arguments: cast'
+rejects '(defn bad [] (+ 1.0 1))' '1: expected Float64, got Int'
+rejects '(defn bad [] (cast Int "x"))' '1: expected a number, got (Ptr Byte)'
+rejects '(defn bad [x] (do (cast Bool 1) x))' '1: expected a number, got Bool'
+rejects '(defn bad [x] (do (mod 1f32 2f32) x))' '1: mod needs integers'
+accepts '(defn good [x] (do (cast UInt32 1) (mod 1i32 2i32) x))'
+rejects '(defn bad [] (mod 1f32 2f32))' '1: mod needs integers'
+rejects '(defn twice [x] (+ x x))
+(defn main [] (do (twice true) 0))' '1: expected Int, got Bool, in twice (Fn [Bool] Bool) from line 2'
+accepts '(defn twice [x] (+ x x))
+(defn main [] (cast Int (+ (twice 1.25) (cast Float64 (mod 7u32 2u32)))))'
+
 rejects_expr '\bogus' 'unknown character name'
 
 rejects '(def x 1' '1: unclosed bracket'

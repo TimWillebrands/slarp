@@ -31,11 +31,12 @@
 (def k-arr 6)
 (def k-ref 7)  ; &x
 (def k-copy 8) ; @x
+(def k-number 9) ; decimal or suffixed literal: source span without suffix, node-type
 (def max-nodes 500000)
 (def node-count 1)
 (def node-kind (static Int 500000))
 (def node-val (static Int 500000))
-(def node-len (static Int 500000)) ; strings only
+(def node-len (static Int 500000)) ; strings and k-number
 (def node-next (static Int 500000))
 (def node-line (static Int 500000))
 
@@ -82,11 +83,12 @@
 (def arg-count 0)
 (def arg-val (static Int 10000))
 
-; Interned types. The first four are the base types below.
+; Interned types. Unit, Bool and the numbers precede all constructed types.
 (def t-unit 0)
 (def t-bool 1)
-(def t-byte 2)
-(def t-int 3)
+(def t-byte 0) ; set by init-numbers
+(def t-int 0)
+(def t-f64 0)
 (def ty-ptr 1)
 (def ty-ref 2)
 (def ty-array 3)
@@ -94,7 +96,8 @@
 (def ty-struct 5)
 (def ty-sum 6)
 (def max-types 10000)
-(def type-count 4)
+(def type-count 2)
+(def first-derived 0)
 (def type-kind (static Int 10000))
 (def type-arg (static Int 10000))      ; element type, name symbol, or function result
 (def type-managed (static Bool 10000)) ; owns memory: moved, dropped and copied
@@ -366,17 +369,134 @@
             (while (and alpha (is-alpha (peek))) (advance))
             (new-node k-byte (char-named start (- pos start)) line)))))
 
+; ------------------------------------------------------------ numbers
+; The suffix selects the arithmetic family (i, u, f). Keep the limits in
+; decimal: neither the bootstrap nor an Int can hold the largest UInt64.
+(def num-name (static (Ptr Byte) 12))
+(def num-suffix (static (Ptr Byte) 12))
+(def num-bits (static Int 12))
+(def num-max (static (Ptr Byte) 12))
+(def num-min (static (Ptr Byte) 12)) ; magnitude
+
+(sig add-number (Fn [(Ptr Byte) (Ptr Byte) Int (Ptr Byte) (Ptr Byte)] Int))
+(defn add-number [name suffix bits high low]
+  (let [t type-count]
+    (do (check-room t 12)
+        (Pointer.set! num-name t name)
+        (Pointer.set! num-suffix t suffix)
+        (Pointer.set! num-bits t bits)
+        (Pointer.set! num-max t high)
+        (Pointer.set! num-min t low)
+        (set! type-count (+ t 1))
+        t)))
+
+(sig init-numbers (Fn [] Unit))
+(defn init-numbers []
+  (do (set! t-byte (add-number "Byte"    "u8"  8  "255" ""))
+      (set! t-int (add-number "Int"     "i64" 64 "9223372036854775807" "9223372036854775808"))
+      (set! t-f64 (add-number "Float64" "f64" 64 "" ""))
+      (add-number "Float32" "f32" 32 "" "")
+      (add-number "Int8"    "i8"  8  "127" "128")
+      (add-number "Int16"   "i16" 16 "32767" "32768")
+      (add-number "Int32"   "i32" 32 "2147483647" "2147483648")
+      (add-number "UInt16"  "u16" 16 "65535" "")
+      (add-number "UInt32"  "u32" 32 "4294967295" "")
+      (add-number "UInt64"  "u64" 64 "18446744073709551615" "")
+      (set! first-derived type-count)))
+
+(sig numeric (Fn [Int] Bool))
+(defn numeric [t] (and (>= t t-byte) (< t first-derived)))
+
+(sig floating (Fn [Int] Bool))
+(defn floating [t] (and (numeric t) (= (Pointer.get (Pointer.get num-suffix t) 0) \f)))
+
+(sig signed-int (Fn [Int] Bool))
+(defn signed-int [t] (and (numeric t) (= (Pointer.get (Pointer.get num-suffix t) 0) \i)))
+
+(sig number-type (Fn [Int] Int))
+(defn number-type [n]
+  (cond (/= (kind n) k-sym) 0
+        (node-is n "Int64") t-int
+        (node-is n "UInt8") t-byte
+        (let [t t-byte]
+          (do (while (and (< t first-derived) (not (node-is n (Pointer.get num-name t))))
+                (set! t (+ t 1)))
+              (if (< t first-derived) t 0)))))
+
+(sig read-digits (Fn [] Unit))
+(defn read-digits []
+  (do (when (not (is-digit (peek))) (die line "bad number"))
+      (while (is-digit (peek)) (advance))))
+
+; Compare significant digits without accumulating a machine integer.
+(sig exceeds (Fn [Int Int (Ptr Byte)] Bool))
+(defn exceeds [start end limit]
+  (let [i start j 0 len (str-len limit)]
+    (do (while (and (< i end) (= (Pointer.get src i) \0)) (set! i (+ i 1)))
+        (if (/= (- end i) len)
+          (> (- end i) len)
+          (do (while (and (< j len) (= (Pointer.get src (+ i j)) (Pointer.get limit j)))
+                (set! j (+ j 1)))
+              (and (< j len) (> (Pointer.get src (+ i j)) (Pointer.get limit j))))))))
+
+; Plain Int literals also supply the length of a static.
+(sig plain-int (Fn [Int Bool] Int))
+(defn plain-int [start neg]
+  (let [i start x 0]
+    (do (when (> (- pos start) 18) (die line "integer literal too large"))
+        (while (< i pos)
+          (do (set! x (+ (* x 10) (- (Byte.to-int (Pointer.get src i)) 48)))
+              (set! i (+ i 1))))
+        (new-node k-int (if neg (- 0 x) x) line))))
+
+(sig read-suffix (Fn [] Int))
+(defn read-suffix []
+  (if (is-delimiter (peek))
+    t-f64
+    (let [off pos t t-byte]
+      (do (while (not (is-delimiter (peek))) (advance))
+          (while (and (< t first-derived)
+                      (not (source-is off (- pos off) (Pointer.get num-suffix t))))
+            (set! t (+ t 1)))
+          (when (= t first-derived) (die line "bad number"))
+          t))))
+
 (sig read-number (Fn [] Int))
 (defn read-number []
-  (let [neg (= (peek) \-) n 0 digits 0]
+  (let [start pos neg (= (peek) \-) digits (if neg (+ start 1) start) decimal false]
     (do (when neg (advance))
-        (while (is-digit (peek))
-          (do (set! n (+ (* n 10) (- (Byte.to-int (peek)) 48)))
-              (set! digits (+ digits 1))
-              (advance)))
-        (when (> digits 18) (die line "integer literal too large"))
-        (when (not (is-delimiter (peek))) (die line "bad number"))
-        (new-node k-int (if neg (- 0 n) n) line))))
+        (read-digits)
+        (when (= (peek) \.)
+          (do (set! decimal true) (advance) (read-digits)))
+        (when (or (= (peek) \e) (= (peek) \E))
+          (do (set! decimal true) (advance)
+              (when (or (= (peek) \+) (= (peek) \-)) (advance))
+              (read-digits)))
+        (if (and (not decimal) (is-delimiter (peek)))
+          (plain-int digits neg)
+          (let [end pos t (read-suffix) n (new-node k-number start line)]
+            (do (when (not (floating t))
+                  (do (when decimal (die line "bad number"))
+                      (when (or (and neg (not (signed-int t)))
+                                (exceeds digits end (if neg (Pointer.get num-min t)
+                                                            (Pointer.get num-max t))))
+                        (die-type line "integer literal out of range for " t))))
+                (Pointer.set! node-type n t)
+                (Pointer.set! node-len n (- end start))
+                n))))))
+
+; MLIR requires a decimal point even for 1e3 and 1f32. Let it round
+; directly to the target precision, including subnormals and signed zero.
+(sig emit-number (Fn [Int] Unit))
+(defn emit-number [n]
+  (let [start (value n) len (Pointer.get node-len n) end (+ start len) i start]
+    (if (floating (node-type-of n))
+      (do (while (and (< i end) (or (= (Pointer.get src i) \-) (is-digit (Pointer.get src i))))
+            (set! i (+ i 1)))
+          (emit-source start (- i start))
+          (when (or (= i end) (/= (Pointer.get src i) \.)) (emit ".0"))
+          (emit-source i (- end i)))
+      (emit-source start len))))
 
 (sig read-symbol (Fn [] Int))
 (defn read-symbol []
@@ -443,7 +563,7 @@
 ; The type (Ptr arg), (Ref arg) or (Array arg).
 (sig make-type (Fn [Int Int] Int))
 (defn make-type [k arg]
-  (let [t 4]
+  (let [t first-derived]
     (do (while (and (< t type-count) (not (and (= (ty-kind t) k) (= (ty-arg t) arg))))
           (set! t (+ t 1)))
         (if (= t type-count) (new-type k arg) t))))
@@ -473,7 +593,7 @@
 ; Function type whose parameters were just pushed, from index `base` on.
 (sig make-fn-type (Fn [Int Int] Int))
 (defn make-fn-type [base ret]
-  (let [t 4 len (- param-count base)]
+  (let [t first-derived len (- param-count base)]
     (do (while (and (< t type-count) (not (is-fn-type t base ret))) (set! t (+ t 1)))
         (if (< t type-count)
           (set! param-count base)
@@ -499,8 +619,7 @@
   (let [k (ty-kind t)]
     (cond (= t t-unit) (emit "Unit")
           (= t t-bool) (emit "Bool")
-          (= t t-byte) (emit "Byte")
-          (= t t-int) (emit "Int")
+          (numeric t) (emit (Pointer.get num-name t))
           (is-data t) (emit-sym (ty-arg t))
           (= k ty-fn) (emit-fn-type-name t)
           (do (emit (cond (= k ty-ptr) "(Ptr " (= k ty-ref) "(Ref " "(Array "))
@@ -511,8 +630,7 @@
 (defn emit-type [t]
   (cond (= t t-unit) (emit "()")
         (= t t-bool) (emit "i1")
-        (= t t-byte) (emit "i8")
-        (= t t-int) (emit "i64")
+        (numeric t) (do (put (if (floating t) \f \i)) (emit-int (Pointer.get num-bits t)))
         (= (ty-kind t) ty-array) (emit "!llvm.struct<(ptr, i64, i64)>") ; data, length, capacity
         (= (ty-kind t) ty-fn) (emit "!llvm.struct<(ptr, ptr)>") ; code, environment
         (= (ty-kind t) ty-sum) (emit-sum-type t)
@@ -548,8 +666,7 @@
 (defn parse-type [n]
   (cond (node-is n "Unit") t-unit
         (node-is n "Bool") t-bool
-        (node-is n "Byte") t-byte
-        (node-is n "Int") t-int
+        (/= (number-type n) 0) (number-type n)
         (form-is n "Ptr" 2) (make-type ty-ptr (parse-element (next (value n))))
         (form-is n "Ref" 2) (make-type ty-ref (parse-element (next (value n))))
         (form-is n "Fn" 3) (parse-fn-type n)
@@ -910,6 +1027,10 @@
   (let [k (kind n)]
     (cond (= k k-int) (emit-const t-int (value n))
           (= k k-byte) (emit-const t-byte (value n))
+          (= k k-number)
+          (let [t (node-type-of n) v (fresh t)]
+            (do (emit "arith.constant ") (emit-number n) (emit " : ") (emit-type t)
+                (put \newline) v))
           (= k k-str) (gen-string n)
           (= k k-sym) (gen-symbol n (value n))
           (= k k-list) (if (= (value n) 0) 0 (gen-list n))
@@ -1116,34 +1237,78 @@
               (die-sym (line-of n) "cannot set!" s))
         0))))
 
-(sig gen-arith (Fn [Int Int (Ptr Byte)] Int))
-(defn gen-arith [n a op]
-  (do (arity n 2)
-      (let [x (gen a) y (gen (next a))]
-        (do (expect x t-int (line-of n))
-            (expect y t-int (line-of n))
-            (emit-binary t-int op "" x y)))))
+; Either operand can determine the type. With two open terms, unify them
+; and check each instance. For a non-number with no numeric neighbour,
+; report the default integer type as before.
+(sig arithmetic-type (Fn [Int Int] Int))
+(defn arithmetic-type [x y]
+  (cond (numeric x) x
+        (numeric y) y
+        (or (known-term x) (known-term y)) t-int
+        x))
 
-; Ordered predicates need a sign: Int is signed, Byte and Bool are not.
+(sig gen-arith (Fn [Int Int Int] Int))
+(defn gen-arith [n a h]
+  (do (arity n 2)
+      (let [x (gen a) y (gen (next a)) t (arithmetic-type (type-of x) (type-of y))]
+        (do (expect x t (line-of n))
+            (expect y t (line-of n))
+            (when (and (sym-is h "mod") (floating t)) (die (line-of n) "mod needs integers"))
+            (emit-binary t
+              (cond (sym-is h "+") "arith.add"
+                    (sym-is h "-") "arith.sub"
+                    (sym-is h "*") "arith.mul"
+                    (sym-is h "/") "arith.div"
+                    "arith.rem")
+              (cond (floating t) "f"
+                    (or (sym-is h "/") (sym-is h "mod")) (if (signed-int t) "si" "ui")
+                    "i")
+              x y)))))
+
+; IEEE comparisons are ordered except for /=, which is true for NaN.
 (sig gen-compare (Fn [Int Int (Ptr Byte) Bool] Int))
 (defn gen-compare [n a op ordered]
   (do (arity n 2)
       (let [x (gen a) y (gen (next a)) t (type-of x)]
-        (do (when (or (= t t-unit) (>= t 4)) (die-type (line-of n) "cannot compare " t))
+        (do (when (not (or (= t t-bool) (numeric t))) (die-type (line-of n) "cannot compare " t))
             (expect y t (line-of n))
             (emit-binary t-bool
-                         (cond (not ordered) "arith.cmpi "
-                               (= t t-int) "arith.cmpi s"
+                         (cond (floating t)
+                               (if (sym-is (value (value n)) "/=") "arith.cmpf u" "arith.cmpf o")
+                               (not ordered) "arith.cmpi "
+                               (signed-int t) "arith.cmpi s"
                                "arith.cmpi u")
                          op x y)))))
 
-(sig gen-convert (Fn [Int Int Int Int (Ptr Byte)] Int))
-(defn gen-convert [n a from to op]
-  (do (arity n 1)
-      (let [x (gen-as a from (line-of n)) v (fresh to)]
-        (do (emit op) (emit-val x) (emit " : ") (emit-type from)
-            (emit " to ") (emit-type to) (put \newline)
-            v))))
+; Float-to-integer uses the saturating intrinsic. Ordinary fptosi/fptoui
+; produce poison outside the representable range and on NaN.
+(sig convert (Fn [Int Int] Int))
+(defn convert [x to]
+  (let [from (type-of x) a (Pointer.get num-bits from) b (Pointer.get num-bits to)]
+    (if (= from to)
+      x
+      (let [v (fresh to)]
+        (do (if (and (floating from) (not (floating to)))
+              (do (emit "llvm.call_intrinsic \"llvm.")
+                  (emit (if (signed-int to) "fptosi" "fptoui"))
+                  (emit ".sat.") (emit-type to) (put \.) (emit-type from)
+                  (emit "\"(") (emit-val x) (emit ") : (") (emit-type from) (emit ") -> "))
+              (do (emit (cond (floating from) (if (< a b) "arith.extf " "arith.truncf ")
+                              (floating to) (if (signed-int from) "arith.sitofp " "arith.uitofp ")
+                              (= a b) "arith.bitcast "
+                              (> a b) "arith.trunci "
+                              (signed-int from) "arith.extsi "
+                              "arith.extui "))
+                  (emit-val x) (emit " : ") (emit-type from) (emit " to ")))
+            (emit-type to) (put \newline)
+            v)))))
+
+(sig gen-cast (Fn [Int Int] Int))
+(defn gen-cast [n a]
+  (let [to (parse-type a) x (gen (next a))]
+    (do (when (not (numeric to)) (die-type (line-of n) "expected a number, got " to))
+        (when (not (numeric (type-of x))) (die-type (line-of n) "expected a number, got " (type-of x)))
+        (convert x to))))
 
 ; a = pointer, index
 (sig gen-offset (Fn [Int Int] Int))
@@ -1299,15 +1464,15 @@
 
 (sig size-of (Fn [Int] Int))
 (defn size-of [t]
-  (cond (or (= t t-bool) (= t t-byte)) 1
-        (is-data t) (Pointer.get type-size t)
+  (cond (is-data t) (Pointer.get type-size t)
         (= (ty-kind t) ty-array) 24
         (= (ty-kind t) ty-fn) 16
-        8))
+        (align-of t)))
 
 (sig align-of (Fn [Int] Int))
 (defn align-of [t]
-  (cond (or (= t t-bool) (= t t-byte)) 1
+  (cond (= t t-bool) 1
+        (numeric t) (/ (Pointer.get num-bits t) 8)
         (is-data t) (Pointer.get type-align t)
         8))
 
@@ -1452,7 +1617,7 @@
 ; For a symbol like Type.member: the type, or 0.
 (sig member-type (Fn [Int] Int))
 (defn member-type [s]
-  (let [dot (last-dot s) t 4 found 0]
+  (let [dot (last-dot s) t first-derived found 0]
     (do (while (and (= found 0) (< t type-count))
           (do (when (and (is-data t)
                          (and (= dot (Pointer.get sym-len (ty-arg t)))
@@ -1690,19 +1855,16 @@
         (sym-is h "and") (do (arity n 2) (gen-and-or n a true))
         (sym-is h "or") (do (arity n 2) (gen-and-or n a false))
         (sym-is h "not") (do (arity n 1) (emit-not (gen-as a t-bool (line-of n))))
-        (sym-is h "+") (gen-arith n a "arith.addi")
-        (sym-is h "-") (gen-arith n a "arith.subi")
-        (sym-is h "*") (gen-arith n a "arith.muli")
-        (sym-is h "/") (gen-arith n a "arith.divsi")
-        (sym-is h "mod") (gen-arith n a "arith.remsi")
+        (= (form-of h) f-arith) (gen-arith n a h)
         (sym-is h "=") (gen-compare n a "eq," false)
         (sym-is h "/=") (gen-compare n a "ne," false)
         (sym-is h "<") (gen-compare n a "lt," true)
         (sym-is h "<=") (gen-compare n a "le," true)
         (sym-is h ">") (gen-compare n a "gt," true)
         (sym-is h ">=") (gen-compare n a "ge," true)
-        (sym-is h "Byte.to-int") (gen-convert n a t-byte t-int "arith.extui ")
-        (sym-is h "Int.to-byte") (gen-convert n a t-int t-byte "arith.trunci ")
+        (sym-is h "cast") (do (arity n 2) (gen-cast n a))
+        (sym-is h "Byte.to-int") (do (arity n 1) (convert (gen-as a t-byte (line-of n)) t-int))
+        (sym-is h "Int.to-byte") (do (arity n 1) (convert (gen-as a t-int (line-of n)) t-byte))
         (sym-is h "Pointer.add") (do (arity n 2) (gen-offset n a))
         (sym-is h "Pointer.get") (do (arity n 2) (gen-pointer-get n a))
         (sym-is h "Pointer.set!") (do (arity n 3) (gen-pointer-set n a))
@@ -1841,7 +2003,7 @@
                   (scan-all (next a)))
               (or (node-is head "match") (node-is head "match-ref"))
               (do (scan a) (scan-cases (next a)))
-              (node-is head "the") (scan-all (next a)) ; a is a type
+              (or (node-is head "the") (node-is head "cast")) (scan-all (next a)) ; a is a type
               (do (when (or (/= (kind head) k-sym) (not (is-form (value head)))) (scan head))
                   (scan-all a)))
         (set! bound-count depth))))
@@ -2180,7 +2342,7 @@
 ; A term below max-types is that interned type itself, so concrete code needs no
 ; terms at all. The others live in the tm tables.
 
-(def node-type (static Int 500000)) ; Fn type of a fn node or of a use of a generic function, type of []. 0: unknown
+(def node-type (static Int 500000)) ; k-number, fn, generic function use or []. 0: unknown
 
 (def tk-var 100) ; variable. tm-a: the term it is bound to, or -1
 (def tk-gen 101) ; variable of a scheme, fixed inside its own function. tm-a: name or -1, tm-b: number
@@ -2637,8 +2799,7 @@
 (defn parse-term [n]
   (cond (node-is n "Unit") t-unit
         (node-is n "Bool") t-bool
-        (node-is n "Byte") t-byte
-        (node-is n "Int") t-int
+        (/= (number-type n) 0) (number-type n)
         (form-is n "Ptr" 2) (parse-term-of n ty-ptr)
         (form-is n "Ref" 2) (parse-term-of n ty-ref)
         (form-is n "Array" 2) (parse-term-of n ty-array)
@@ -2949,6 +3110,7 @@
 (def f-nth 29)
 (def f-push-back 30)
 (def f-fn 31)
+(def f-cast 32)
 (def f-if 40) ; 3
 (def f-pointer-set 41)
 (def f-aset 42)
@@ -2974,6 +3136,7 @@
         (sym-is s "Pointer.get") f-pointer-get
         (sym-is s "Pointer.set!") f-pointer-set
         (sym-is s "the") f-the
+        (sym-is s "cast") f-cast
         (sym-is s "match") f-match
         (sym-is s "match-ref") f-match-ref
         (sym-is s "Array.length") f-length
@@ -3011,6 +3174,7 @@
   (let [k (kind n)]
     (cond (= k k-int) t-int
           (= k k-byte) t-byte
+          (= k k-number) (node-type-of n)
           (= k k-str) (make-type ty-ptr t-byte)
           (= k k-sym) (infer-symbol n (value n))
           (= k k-list) (if (= (value n) 0) t-unit (infer-list n))
@@ -3095,20 +3259,29 @@
                 (ifail-sym (line-of n) "cannot set!" s))
           t-unit))))
 
-(sig infer-arith (Fn [Int Int] Int))
-(defn infer-arith [n a]
-  (let [x (infer a) y (infer (next a))]
-    (do (expect-term x t-int (line-of n))
-        (expect-term y t-int (line-of n))
-        t-int)))
+; As for comparisons, an open type is checked again for each instance.
+(sig known-term (Fn [Int] Bool))
+(defn known-term [t] (and (not (is-var t)) (/= (tm-kind-of t) tk-gen)))
 
-; Only Int, Byte and Bool compare. For a type that is still open, gen checks
-; that in every instance.
+(sig check-number (Fn [Int Int] Unit))
+(defn check-number [line x]
+  (let [t (tm-find x)]
+    (when (and (known-term t) (not (numeric t)))
+      (ifail-term line "expected a number, got " t))))
+
+(sig infer-arith (Fn [Int Int Int] Int))
+(defn infer-arith [n a s]
+  (let [x (infer a) y (infer (next a)) line (line-of n)
+        t (arithmetic-type (tm-find x) (tm-find y))]
+    (do (expect-term x t line)
+        (expect-term y t line)
+        (when (and (sym-is s "mod") (floating t)) (ifail line "mod needs integers"))
+        t)))
+
 (sig check-comparable (Fn [Int Int] Unit))
 (defn check-comparable [n x]
   (let [t (tm-find x)]
-    (when (and (or (= t t-unit) (>= t 4))
-               (and (not (is-var t)) (/= (tm-kind-of t) tk-gen)))
+    (when (and (not (or (= t t-bool) (numeric t))) (known-term t))
       (ifail-term (line-of n) "cannot compare " t))))
 
 (sig infer-compare (Fn [Int Int] Int))
@@ -3331,7 +3504,10 @@
       (= f f-and-or)
       (do (expect-term (infer a) t-bool line) (expect-term (infer (next a)) t-bool line) t-bool)
       (= f f-not) (do (expect-term (infer a) t-bool line) t-bool)
-      (= f f-arith) (infer-arith n a)
+      (= f f-arith) (infer-arith n a s)
+      (= f f-cast)
+      (let [to (parse-term a) x (infer (next a))]
+        (do (check-number line to) (check-number line x) to))
       (= f f-compare) (infer-compare n a)
       (= f f-to-int) (do (expect-term (infer a) t-byte line) t-int)
       (= f f-to-byte) (do (expect-term (infer a) t-int line) t-byte)
@@ -3463,9 +3639,12 @@
       (set! global-count (+ global-count 1))))
 
 (sig declare-var (Fn [Int Int Int Int] Unit))
-(defn declare-var [f s t n]
+(defn declare-var [f s t init]
   (do (add-global s g-var t (line-of f))
-      (emit "llvm.mlir.global internal ") (emit-link s) (put \() (emit-int n)
+      (emit "llvm.mlir.global internal ") (emit-link s) (put \()
+      (cond (= (kind init) k-number) (emit-number init)
+            (= t t-bool) (emit-int (if (node-is init "true") 1 0))
+            (emit-int (value init)))
       (emit " : ") (emit-type t) (emit ") : ") (emit-type t) (put \newline)))
 
 (sig emit-array-type (Fn [Int Int] Unit))
@@ -3485,10 +3664,10 @@
 
 (sig declare-def (Fn [Int Int Int] Unit))
 (defn declare-def [f s init]
-  (cond (= (kind init) k-int) (declare-var f s t-int (value init))
-        (= (kind init) k-byte) (declare-var f s t-byte (value init))
-        (node-is init "true") (declare-var f s t-bool 1)
-        (node-is init "false") (declare-var f s t-bool 0)
+  (cond (= (kind init) k-int) (declare-var f s t-int init)
+        (= (kind init) k-number) (declare-var f s (node-type-of init) init)
+        (= (kind init) k-byte) (declare-var f s t-byte init)
+        (or (node-is init "true") (node-is init "false")) (declare-var f s t-bool init)
         (and (form-is init "static" 3) (= (kind (next (next (value init)))) k-int))
         (declare-static f s (parse-type (next (value init)))
                         (value (next (next (value init)))))
@@ -3548,7 +3727,7 @@
     (do
       (when (or (/= (Pointer.get sym-typedef s) 0)
                 (or (or (node-is name "Unit") (node-is name "Bool"))
-                    (or (or (node-is name "Byte") (node-is name "Int"))
+                    (or (/= (number-type name) 0)
                         (or (node-is name "Array") (node-is name "Pointer")))))
         (die-sym (line-of f) "already defined" s))
       (Pointer.set! sym-typedef s
@@ -3871,7 +4050,7 @@
 
 (sig emit-type-functions (Fn [] Unit))
 (defn emit-type-functions []
-  (let [t 4]
+  (let [t first-derived]
     (do
       (when (/= first-array-line 0) (emit-array-support))
       (while (< t type-count)
@@ -4174,6 +4353,7 @@
   (do
     (Pointer.set! val-lo 0 no-lo) ; unit borrows nothing
     (Pointer.set! val-hi 0 -1)
+    (init-numbers)
     (read-source)
     (read-program)
     (when (/= top-first 0)

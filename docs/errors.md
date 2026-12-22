@@ -36,7 +36,9 @@ In a type, `_` is a part that is not known yet.
 | `expected X, got Y` | Two types do not fit. With `expected (Ref T), got T` you forgot `&`, the other way round `@` | |
 | `cannot infer type, use the` | Nothing decides the type, or `main` came out generic | `(the (Array Int) [])`, or a `sig` |
 | `expected _, got (Array _)` | A type would contain itself, as in `(f [f])` | |
-| `cannot compare` | `=` or `<` on something else than `Int`, `Byte`, `Bool` | Compare fields, or `String.=` |
+| `cannot compare` | Only numbers and booleans compare | Compare fields, or `String.=` |
+| `expected a number, got` | A cast uses a non-numeric type | Use a [number](syntax.md#numbers) |
+| `mod needs integers` | Floating-point remainder | Use integer operands |
 | `expected a reference, got` | `@`, or a function that wants `&` | |
 | `expected an array, got` | | |
 | `expected a pointer, got` | `Pointer.` functions work on a `(Ptr T)` | |
@@ -94,7 +96,9 @@ In a type, `_` is a part that is not known yet.
 | --- | --- |
 | `unclosed bracket`, `unclosed string` | The line is where it was opened |
 | `unexpected character`, `unexpected end of input` | A bracket too many, or `&` and `@` with nothing after it |
-| `bad number`, `integer literal too large` | `12ab`, or more than 18 digits |
+| `bad number` | A malformed decimal, exponent or suffix, such as `1.`, `1e+`, `12ab` or `1.0i8` |
+| `integer literal too large` | More than 18 digits without a suffix. Use `i64` or `u64` |
+| `integer literal out of range for` | The integer does not fit its suffix, or an unsigned literal has a minus sign |
 | `unknown character name` | Only `\space`, `\newline`, `\tab`, `\return` and single characters |
 | `unknown string escape` | Only `\n`, `\t`, `\"` and `\\` |
 | `nested too deeply` | More than 1000 brackets inside each other |

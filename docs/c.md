@@ -7,7 +7,7 @@ pointer is your crash.
 ## Call a C function
 
 ```clojure
-(register puts (Fn [(Ptr Byte)] Int))
+(register puts (Fn [(Ptr Byte)] Int32))
 (register absolute (Fn [Int] Int) "labs")   ; other name in Slarp
 
 (defn main []
@@ -21,8 +21,12 @@ hello from C
 
 | Slarp | C |
 | --- | --- |
-| `Int` | `long`, `size_t`, `int64_t` |
-| `Byte` | `unsigned char` |
+| `Int`, `Int64` | `long`, `int64_t` |
+| `UInt64` | `size_t`, `uint64_t` |
+| `Int32`, `UInt32` | `int`, `unsigned int` |
+| `Int16`, `UInt16` | `int16_t`, `uint16_t` |
+| `Int8`, `Byte` or `UInt8` | `int8_t`, `unsigned char` |
+| `Float32`, `Float64` | `float`, `double` |
 | `Bool` | `bool` |
 | `(Ptr Byte)` | `char *`, `void *` |
 | `(Ptr T)` | `T *` |
@@ -36,12 +40,22 @@ Only `main` and what you register is visible to the linker. You can call your ow
 
 ## C int
 
-A C `int` is 32 bits. If a function returns one, the upper half of your `Int` is
-undefined, and -1 may arrive as 4294967295. Register it as returning `Int` and clean it up:
+Register a C `int` as `Int32`. Convert it with `cast` when you need an `Int`.
 
-`(Int.from-c-int (c-open path 0))`
+```clojure
+(include "std.slarp")
+(register absolute (Fn [Int32] Int32) "abs")
 
-An `Int` that you pass as a C `int` needs nothing.
+(defn main []
+  (do (print-int (cast Int (absolute -42i32))) (println "") 0))
+```
+
+```text
+42
+```
+
+For `argc` and older registrations that receive a C `int` as `Int`, use
+`Int.from-c-int` to discard the undefined upper half and extend the sign.
 
 ## Command line arguments
 

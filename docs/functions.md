@@ -5,7 +5,9 @@
 You can leave out every type. The compiler looks at what the body does with a parameter,
 and at what comes out.
 
-`(defn double [x] (* x 2))` must be a `(Fn [Int] Int)`, because `*` only takes `Int`.
+`(defn double [x] (* x 2))` must be a `(Fn [Int] Int)`, because `2` is an `Int`
+and both operands must have the same type. With `2.0` it takes and returns a `Float64`.
+With `(* x x)` it works for any numeric type.
 
 Write a `sig` where it helps the reader, at the edges of a program for example, or where
 it gives a better error. A `sig` is a promise: a body that does not keep it is rejected.
@@ -56,7 +58,7 @@ yo!7
 
 Every type you use it with gets its own compiled copy, as in Rust or C++. There is no
 cost when it runs. It also means that some rules are only checked per copy: ownership, what
-can be stored in an array, and that `=` works for `Int`, `Byte` and `Bool` only. The error then
+can be stored in an array, and whether a type supports arithmetic or comparison. The error then
 says which copy, and who asked for it.
 
 ```clojure

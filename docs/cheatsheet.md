@@ -58,6 +58,13 @@ Clojure and thinks like Carp, but it is neither: habits from both will mislead y
 | `@r` | Copy what `r` points to. A deep copy, if it owns memory |
 | `@&x` | Copy `x` and keep it |
 
+## Numbers
+
+`42` is an `Int`, `1.5` a `Float64`. Pick the width with a suffix, as in `-7i16`,
+`255u8`, `42u32` or `1.5f32`. Arithmetic takes two of the same type.
+Use `(+ (cast Float64 n) 0.5)` to add half to an integer.
+[All widths and conversions](syntax.md#numbers).
+
 ## What trips you up
 
 | You write | It should be | Because |
@@ -81,7 +88,6 @@ Clojure and thinks like Carp, but it is neither: habits from both will mislead y
 
 - Generic data types, so no `(Maybe a)`
 - Macros, modules, namespaces
-- Floats, and integers other than `Int` (64-bit) and `Byte`
 - Structs with references in them, closures that capture references
 - 32-bit targets. It is tested on arm64 macOS and arm64 Linux
 - Calling a method on a type you did not name: `Point.x` and `Point.init` are not values,

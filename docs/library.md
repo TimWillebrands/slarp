@@ -96,7 +96,9 @@ is freed like any array. Text is bytes, there is no notion of Unicode.
 | Function | Type | |
 | --- | --- | --- |
 | `print` `println` | `(Fn [(Ptr Byte)] Unit)` | C string to stdout |
-| `print-int` | `(Fn [Int] Unit)` | |
+| `print-int` | `(Fn [Int] Unit)` | Signed decimal |
+| `print-uint` | `(Fn [UInt64] Unit)` | Unsigned decimal |
+| `print-float` | `(Fn [Float64] Unit)` | Up to 15 significant digits using C `gcvt`. Use `(cast Float64 x)` for a `Float32` |
 | `String.print` | `(Fn [(Ref (Array Byte))] Unit)` | |
 | `eprint` | `(Fn [(Ptr Byte)] Unit)` | C string to stderr |
 | `write-bytes` | `(Fn [Int (Ptr Byte) Int] Bool)` | File descriptor, bytes, how many. False if it fails |
