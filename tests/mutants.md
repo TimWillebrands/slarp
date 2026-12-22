@@ -21,8 +21,15 @@ shows without that. So the entries that say "Also without inference." get this c
 ## borrow check: env
 
 ```diff
--(when (and (<= (Pointer.get env-lo i) e) (>= (Pointer.get env-hi i) e))
-+(when false
+-(and (<= (Pointer.get env-lo i) e) (>= (Pointer.get env-hi i) e))
++false
+```
+
+## borrow check: moved locals
+
+```diff
+-(when (and (not (Pointer.get env-moved i))
++(when (and true
 ```
 
 ## borrow check: pending args
@@ -93,6 +100,40 @@ shows without that. So the entries that say "Also without inference." get this c
 -              (widen-borrow v (Pointer.get env-lo e) (Pointer.get env-hi e))
 ```
 
+## read ref keeps inner borrow
+
+```diff
+-                (widen-inner v (Pointer.get env-in-lo e) (Pointer.get env-in-hi e)))
++                ())
+```
+
+## ref: inner borrow
+
+```diff
+-            (widen-inner v (Pointer.get env-lo e) (Pointer.get env-hi e))
+```
+
+## ref: member keeps inner borrow
+
+```diff
+-        (widen-inner v (Pointer.get val-in-lo from) (Pointer.get val-in-hi from)))))
++        ())))
+```
+
+## copy borrows
+
+```diff
+-(do (absorb-inner v r) v)
++v
+```
+
+## copy does not borrow the original
+
+```diff
+-(do (absorb-inner v r) v)
++(do (absorb-value v r) v)
+```
+
 ## ref: unmoved
 
 ```diff
@@ -104,8 +145,54 @@ shows without that. So the entries that say "Also without inference." get this c
 ## set!: borrow check
 
 ```diff
--                  (when (or (managed (type-of v)) (overlaps (type-of v)))
+-                  (when (or (managed (type-of v)) (or (overlaps (type-of v)) (borrows (type-of v))))
 -                    (check-unborrowed e (line-of n)))
+```
+
+## set!: borrower is borrowed
+
+```diff
+-(or (overlaps (type-of v)) (borrows (type-of v)))
++(overlaps (type-of v))
+```
+
+## set!: older only
+
+```diff
+-(when (>= (Pointer.get val-hi v) e)
++(when false
+```
+
+## set!: borrows
+
+```diff
+-                  (widen-local e v)
+```
+
+## while: again
+
+```diff
+-(when (/= (borrow-sum) borrowed)
++(when false
+```
+
+## while: until nothing changes
+
+```diff
+-              (gen-while n a)
++              (gen-loop n a)
+```
+
+## while: lambdas once
+
+```diff
+-              (set! lambda-count lambdas)
+```
+
+## while: slots once
+
+```diff
+-              (set! out-len out-mark)
 ```
 
 ## set!: drop old
@@ -147,8 +234,86 @@ Also without inference.
 ## call: result borrows args
 
 ```diff
--(when (is-ref ret) (borrow-from r (Pointer.get arg-val i)))
-+()
+-                    (absorb-argument r (Pointer.get arg-val i))))
++                    ()))
+```
+
+## call: C may return anything
+
+```diff
+-(if (= (Pointer.get sym-fn s) 0)
+-                    (absorb
++(if false
++                    (absorb
+```
+
+## call: only what fits
+
+```diff
+-(if (and (is-ref (type-of x)) (not (points-into (type-of v) (ty-arg (type-of x)))))
++(if false
+```
+
+## call: into parts
+
+```diff
+-(or (or (= into -1) (is-part (ty-arg t) into)) (find-borrow (ty-arg t) into))
++(or (or (= into -1) (= (ty-arg t) into)) (find-borrow (ty-arg t) into))
+```
+
+## call: what an arg points to
+
+```diff
+-    (absorb-inner v x)
+-    (absorb-value v x)
++    ()
++    (absorb-value v x)
+```
+
+## absorb: args
+
+```diff
+-            (absorb-value v (Pointer.get arg-val arg-count))
++            ()
+```
+
+## push-back: pending array
+
+```diff
+-array (push-arg (gen a)) t (type-of array)]
+-    (do
+-      (check-array n t)
+-      (let [x 
++array (gen a) t (type-of array)]
++    (do
++      (check-array n t)
++      (let [x 
+```
+
+## aset: pending array
+
+```diff
+-array (push-arg (gen a)) t (type-of array)]
+-    (do
+-      (check-array n t)
+-      (let [i 
++array (gen a) t (type-of array)]
++    (do
++      (check-array n t)
++      (let [i 
+```
+
+## set-field: pending
+
+```diff
+-v (push-arg (gen-as a t (line-of n)))
++v (gen-as a t (line-of n))
+```
+
+## match: field borrows
+
+```diff
+-                      (absorb-value v r)
 ```
 
 ## nth: result borrows
@@ -208,8 +373,8 @@ Also without inference.
 ## aset: drop old
 
 ```diff
--(do (emit-drop p (ty-arg t)) (emit-store x p) (emit-load slot t))
-+(do (emit-store x p) (emit-load slot t))
+-(do (emit-drop p (ty-arg t)) (emit-store x p) (absorb
++(do (emit-store x p) (absorb
 ```
 
 ## set-field!: managed
@@ -228,8 +393,8 @@ Also without inference.
 ## set-field: drop old
 
 ```diff
--(do (emit-drop p ft) (emit-store x p) (emit-load slot t))
-+(do (emit-store x p) (emit-load slot t))
+-(do (emit-drop p ft) (emit-store x p) (absorb
++(do (emit-store x p) (absorb
 ```
 
 ## Pointer.get managed
@@ -289,20 +454,18 @@ Also without inference.
 +(scope-end depth 0 (line-of n))
 ```
 
-## no refs in storage
+## no refs in raw memory
 
 ```diff
--(when (or (= t t-unit) (is-ref t)) (die (line-of n) "bad type"))
-+(when (= t t-unit) (die (line-of n) "bad type"))
+-(do (when (is-ref t) (die (line-of n) "bad type"))
++(do
 ```
 
-## no refs in arrays
-
-Also without inference.
+## no borrows in raw memory
 
 ```diff
--(when (or (= t t-unit) (is-ref t)) (die-type (line-of n) "cannot store
-+(when (= t t-unit) (die-type (line-of n) "cannot store
+-      (when (borrows t) (die-type (line-of n) "holds a reference, cannot be used here: " t))
++      ()
 ```
 
 ## no ref to ref
@@ -359,8 +522,8 @@ Also without inference.
 ## sum: set! while borrowed
 
 ```diff
--(or (managed (type-of v)) (overlaps (type-of v)))
-+(managed (type-of v))
+-(or (overlaps (type-of v)) (borrows (type-of v)))
++(borrows (type-of v))
 ```
 
 ## sum: in place
@@ -383,11 +546,34 @@ Also without inference.
 -        (when (managed t) (check-not-captured e (line-of n)))
 ```
 
-## closure: no references
+## closure: borrows captures
 
 ```diff
--          (do (when (is-ref (Pointer.get env-type e))
-+          (do (when false
+-(absorb-args (emit-insert f (gen-captures n q) 1) base)
++(do (set! f (emit-insert f (gen-captures n q) 1)) (set! arg-count base) f)
+```
+
+## closure: result borrows from where it does
+
+```diff
+-          (do (absorb-inner v r)
++          (do
+```
+
+## closure: keeps what it owns
+
+```diff
+-(when (>= (Pointer.get val-hi v) 0)
++(when false
+```
+
+## closure: type does not tell
+
+```diff
+-        (= (ty-kind t) ty-fn) true
+-        (is-ref t)
++        (= (ty-kind t) ty-fn) false
++        (is-ref t)
 ```
 
 ## closure: pending callee
@@ -400,7 +586,7 @@ Also without inference.
 ## closure: result borrows
 
 ```diff
--(do (borrow-from v (Pointer.get arg-val i)) (set! i (+ i 1)))
+-(do (absorb-argument v (Pointer.get arg-val i)) (set! i (+ i 1)))
 +(set! i (+ i 1))
 ```
 
@@ -463,8 +649,8 @@ Also without inference.
 ## generic data: unknown parameter
 
 ```diff
--(or (or (= x t-unit) (= (tm-kind-of x) ty-ref)) (> sv-count (params-of t)))
-+(or (= x t-unit) (= (tm-kind-of x) ty-ref))
+-(when (or (= x t-unit) (> sv-count (params-of t)))
++(when (= x t-unit)
 ```
 
 ## generic data: parameter names

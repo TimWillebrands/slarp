@@ -44,7 +44,14 @@ both see an error, the one from `gen` is shown.
 ## Ownership, inside
 
 Every local knows whether it was moved, and which range of locals it may borrow from. That
-is all there is: no lifetimes, no analysis afterwards.
+is all there is: no lifetimes in types, no analysis afterwards.
+
+- The range belongs to the value, not to its type. Whatever is built from a value gets its
+  range (`absorb-value`), if its type can hold a reference or a function (`borrows`).
+- A reference has a second range, for what it points to. That is what `@` leaves.
+- Ranges only grow. `gen-while` generates a loop again if a `set!` in it made one grow,
+  because the start of the loop also follows its end. It throws away the first attempt.
+- At runtime there is nothing of this: a reference in a struct or a closure is a pointer.
 
 Moving a value out of a slot leaves zeroes, and dropping zeroes does nothing. So each
 scope can simply drop all its locals. It does not need to know what was moved at runtime.

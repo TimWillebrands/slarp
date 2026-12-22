@@ -1,0 +1,191 @@
+; References inside structs, sums, arrays and closures. The allocator is the
+; poisoning one from ownership.slarp: leaks, double frees and reads of freed
+; memory all show up in the output.
+(include "core.slarp")
+
+(def heap (static Byte 4096000)) ; 1000 blocks of 4096, byte 0 is 1 while in use
+(def allocs 0)
+(def live 0)
+
+(sig alloc (Fn [Int] (Ptr Byte)))
+(defn alloc [size]
+  (let [block (Pointer.add heap (* allocs 4096))]
+    (do (when (or (> size 4000) (>= allocs 1000)) (print "TEST HEAP FULL\n"))
+        (set! allocs (+ allocs 1))
+        (set! live (+ live 1))
+        (Pointer.set! block 0 (Int.to-byte 1))
+        (Pointer.add block 16))))
+
+(sig dealloc (Fn [(Ptr Byte)] Unit))
+(defn dealloc [p]
+  (let [i 0]
+    (do (when (/= (Pointer.get p -16) (Int.to-byte 1)) (print "BAD FREE\n"))
+        (Pointer.set! p -16 (Int.to-byte 0))
+        (set! live (- live 1))
+        (while (< i 4000) (do (Pointer.set! p i (Int.to-byte 119)) (set! i (+ i 1)))))))
+
+; Print a result, and how many allocations are still live when they should not be.
+(sig report (Fn [(Ptr Byte) Int] Unit))
+(defn report [name n]
+  (do (print name) (print " ") (print-int n)
+      (when (/= live 0) (do (print " LIVE ") (print-int live)))
+      (print "\n")))
+
+; ------------------------------------------------------------ a view of a string
+
+(deftype View [text (Ref (Array Byte)) start Int end Int])
+(deftype Token End (Number [Int]) (Word [View]))
+(deftype Step [token Token rest View])
+
+(defn view [s] (View.init s 0 (Array.length s)))
+(defn view-length [v] (- @(View.end &v) @(View.start &v)))
+(defn view-nth [v i] @(Array.nth @(View.text &v) (+ @(View.start &v) i)))
+(defn view-print [v]
+  (write-bytes 1 (Pointer.add (Array.unsafe-raw @(View.text &v)) @(View.start &v)) (view-length v)))
+(defn view-from [v n] (View.set-start v (+ @(View.start &v) n)))
+(defn view-to [v n] (View.set-end v (+ @(View.start &v) n)))
+
+; How many characters at the start of v does the function hold for?
+(sig span (Fn [View (Fn [Byte] Bool)] Int))
+(defn span [v holds]
+  (let [n 0]
+    (do (while (and (< n (view-length v)) (holds (view-nth v n))) (set! n (+ n 1)))
+        n)))
+
+(defn number [v]
+  (let [n 0 i 0]
+    (do (while (< i (view-length v))
+          (do (set! n (+ (* n 10) (- (Byte.to-int (view-nth v i)) 48))) (set! i (+ i 1))))
+        n)))
+
+(defn next-token [v0]
+  (let [v (view-from v0 (span v0 Byte.is-space))
+        digits (span v Byte.is-digit)
+        letters (span v (fn [c] (not (Byte.is-space c))))]
+    (cond (= letters 0) (Step.init (Token.End) v)
+          (= digits letters) (Step.init (Token.Number (number (view-to v digits))) (view-from v digits))
+          (Step.init (Token.Word (view-to v letters)) (view-from v letters)))))
+
+(sig tokens (Fn [(Ref (Array Byte))] (Array Token)))
+(defn tokens [text]
+  (let [all [] rest (view text) more true]
+    (do (while more
+          (let [step (next-token rest)]
+            (do (set! rest @(Step.rest &step))
+                (match-ref (Step.token &step)
+                  (Token.End) (set! more false)
+                  _ (set! all (Array.push-back all @(Step.token &step)))))))
+        all)))
+
+(defn print-token [t]
+  (do (match-ref t
+        (Token.Number n) (do (print "#") (print-int @n))
+        (Token.Word v) (do (view-print @v) ())
+        (Token.End) (print "END"))
+      (print "\n")))
+
+(sig test-tokens (Fn [] Int))
+(defn test-tokens []
+  (let [text (String.from-cstr "the 12 quick  7 foxes") all (tokens &text)]
+    (do (Array.each &all print-token)
+        (let [last @(Array.nth &all 4)]
+          (do (set! all [])                      ; last points into text, not into all
+              (print-token &last)
+              (Array.length &all))))))
+
+; ------------------------------------------------------------ closures
+
+(sig test-shared (Fn [] Int))
+(defn test-shared []
+  (let [xs [1 2 3] r &xs
+        nth (fn [i] @(Array.nth r i))
+        total (fn [] (Array.reduce r 0 (fn [sum x] (+ sum @x))))
+        copy @&total]
+    (do (Array.aset! &xs 0 10)                   ; seen by both
+        (+ (nth 0) (+ (total) (* 100 (copy)))))))
+
+(defn adder [r] (fn [x] (+ x @r)))
+(sig test-returned (Fn [] Int))
+(defn test-returned []
+  (let [n 1 add (adder &n) a (add 10)]
+    (do (set! n 5)
+        (+ (* a 100) (add 10)))))
+
+(sig print-result (Fn [(Ref (Fn [] Int))] Unit))
+(defn print-result [f] (do (print-int (f)) (print " ")))
+
+; A closure in a closure, and an array of them.
+(sig test-nested (Fn [] Int))
+(defn test-nested []
+  (let [xs [1 2 3] r &xs
+        makers (fn [k] (fn [] (* k (Array.length r))))
+        all [(makers 1) (makers 10)]
+        n 0]
+    (do (set! all (Array.push-back all (makers 100)))
+        (Array.each &all print-result)
+        (Array.length &all))))
+
+; ------------------------------------------------------------ set!, loops, moves
+
+(sig longest (Fn [(Ref (Array (Array Byte)))] (Ref (Array Byte))))
+(defn longest [words]
+  (let [best (view (Array.nth words 0)) i 1]
+    (do (while (< i (Array.length words))
+          (let [v (view (Array.nth words i))]
+            (do (when (> (view-length v) (view-length best)) (set! best v))
+                (set! i (+ i 1)))))
+        @(View.text &best))))
+
+(sig test-longest (Fn [] Int))
+(defn test-longest []
+  (let [words [(String.from-cstr "a") (String.from-cstr "abcd") (String.from-cstr "abc")]
+        w (longest &words)]
+    (do (String.print w) (print "\n") (Array.length w))))
+
+; The strings in the loop are only known to be borrowed at the end of it. They
+; are made once, however often the compiler looked.
+(sig test-loop (Fn [] Int))
+(defn test-loop []
+  (let [a [1] b [2 3] v (the (Array (Ref (Array Int))) []) i 0 sum 0]
+    (do (while (< i 3)
+          (do (let [f (fn [x] (+ x (Array.length &[i i])))] (set! sum (f sum)))
+              (print "round ")
+              (set! v (Array.push-back v (if (= i 1) &a &b)))
+              (set! i (+ i 1))))
+        (print "\n")
+        (Array.each &v (fn [r] (set! loops (+ loops (Array.length @r)))))
+        (+ (* 10 sum) loops))))
+(def loops 0)
+
+(deftype Owner [name (Array Int) of (Ref (Array Int))])
+(sig use-up (Fn [Owner] Int))
+(defn use-up [o] (+ (Array.length (Owner.name &o)) (Array.length @(Owner.of &o))))
+(sig eat (Fn [(Array Int)] Int))
+(defn eat [xs] (Array.length &xs))
+
+(sig test-moved (Fn [] Int))
+(defn test-moved []
+  (let [xs [1 2 3] o (Owner.init [1] &xs) p @&o]
+    (+ (* 100 (+ (use-up o) (use-up p)))         ; nothing borrows xs from here on
+       (eat xs))))
+
+; ------------------------------------------------------------ library functions
+
+(sig test-library (Fn [] Int))
+(defn test-library []
+  (let [words [[3 1] [5] [2 2 2]]
+        refs (Array.map &words (fn [w] w))       ; references, sorted without copying
+        sorted (Array.sort &refs (fn [a b] (> (Array.length @a) (Array.length @b))))]
+    (do (set! refs [])
+        (Array.reduce &sorted 0 (fn [n w] (+ (* n 10) (Array.length @w)))))))
+
+(defn main []
+  (do (report "tokens" (test-tokens))
+      (report "shared" (test-shared))
+      (report "returned" (test-returned))
+      (report "nested" (test-nested))
+      (report "longest" (test-longest))
+      (report "loop" (test-loop))
+      (report "moved" (test-moved))
+      (report "library" (test-library))
+      0))

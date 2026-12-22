@@ -110,7 +110,7 @@ A `fn` captures what it uses from around it:
 | --- | --- |
 | Plain data | Copied in. A later `set!` outside does not change it inside |
 | Managed values | Moved in. The closure owns them now, and frees them |
-| References | Not allowed. Capture a copy |
+| References | Copied in. The closure [borrows](ownership.md#hold-a-reference) from the same place, so it cannot outlive that |
 
 A closure can be called many times, so its captures stay in it. Use them as `&x`, or copy
 them with `@&x`. They cannot be `set!`. To keep state, capture an array and change that:
@@ -133,6 +133,30 @@ them with `@&x`. They cannot be `set!`. To keep state, capture an array and chan
 ```text
 1233
 ```
+
+To look at something without taking it, make a reference first and capture that:
+
+```clojure
+(include "std.slarp")
+
+(defn main []
+  (let [prices [5 7 9] r &prices
+        price (fn [i] @(Array.nth r i))]
+    (do (print-int (+ (price 0) (price 2)))
+        (print-int (Array.length &prices))   ; still here
+        (println "")
+        0)))
+```
+
+```text
+143
+```
+
+With `&prices` inside the `fn` instead, `prices` itself would be captured, so it would have
+moved in.
+
+A closure can return a reference that it captured, but not one to what it owns: that would
+be gone when the closure is. To return a reference into an array, capture a reference to it.
 
 A function value is [managed](ownership.md), like an array. Passing `f` moves it, calling `(f x)`
 only borrows it. Library functions such as `Array.map` take the function: to use it
