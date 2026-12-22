@@ -61,7 +61,8 @@ fields lists their types.
 Make one with `(Expr.Number 1)`. A variant without fields also needs parentheses:
 `(Maybe.Nothing)`.
 
-A type can only contain itself through `Array`, or it would be infinitely large.
+A type cannot hold itself directly, or it would be infinitely large. Put an `Array` in
+between, as `Expr` does. A `Ptr` or a `Fn` works too.
 
 ## Generic types
 
@@ -101,6 +102,24 @@ argument, say it, as you would for `[]`: `(the (Maybe Int) (Maybe.Nothing))`.
 Like a [generic function](functions.md#generic-functions), a generic type is compiled once
 for every type you use it with. Each has its own layout, and is [managed](ownership.md) only
 if its fields are: `(Maybe Int)` is plain data, `(Maybe (Array Int))` is not.
+
+So whether you can use a field twice, or change it with `Pair.set-first!`, depends on the
+arguments. In a generic function that is checked for each copy, and the error says which.
+
+A `Maybe` holds its value directly, not through a pointer. That makes it cheap, but it
+does not help a type to contain itself:
+
+```clojure
+(include "std.slarp")
+
+(deftype Node [value Int next (Maybe Node)])
+```
+
+```text
+slarp: line 3: type must be defined earlier, or used through Array: Node
+```
+
+Use `next (Array Node)` instead, with no elements for the last one.
 
 Limits:
 

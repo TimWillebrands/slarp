@@ -51,12 +51,12 @@ stops the program.
 ## Maybe
 
 A value that can be missing: `(deftype (Maybe a) Nothing (Just [a]))`. Look inside with
-[`match`](data-types.md#match), or use these.
+[`match`](data-types.md#match), or use these. Both take the `Maybe`. To keep it, pass `@&m`.
 
 | Function | Type | |
 | --- | --- | --- |
 | `Maybe.or` | `(Fn [(Maybe a) a] a)` | What is in it, or else the second |
-| `Maybe.map` | `(Fn [(Maybe a) (Fn [a] b)] (Maybe b))` | Applies the function to what is in it |
+| `Maybe.map` | `(Fn [(Maybe a) (Fn [a] b)] (Maybe b))` | Applies the function to what is in it. That gets the value itself, not a reference as in `Array.map` |
 
 ```clojure
 (include "std.slarp")

@@ -77,6 +77,8 @@ Types are inferred, functions are values, and nothing here leaks.
 - `deftype` makes a [data type](data-types.md). `match-ref` has to cover every variant.
 - `&bucket` lends the array out, `@grams` copies a number out of a reference.
   That is most of [ownership](ownership.md).
+- Types can have parameters. `(Maybe Int)` is an `Int` that can be missing, and the
+  library's [`Maybe`](library.md#maybe) is an ordinary [generic type](data-types.md#generic-types).
 - `price` and `above` have no type annotations. They are [inferred](functions.md).
 - `bucket`, `keep` and the closure are freed at the end of `let`.
 

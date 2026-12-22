@@ -81,7 +81,7 @@ In a type, `_` is a part that is not known yet.
 | `def needs a literal or (static T n)` | A global cannot be computed | Set it in `main` |
 | `bad static` | The size must be a number above 0 | |
 | `bad deftype` | See [Data types](data-types.md) | |
-| `type must be defined earlier, or used through Array` | Contains itself, or a later type | Move it up, or use an array |
+| `type must be defined earlier, or used through Array` | Contains itself, or a later type. Also as an argument, as in `(Maybe Node)` in `Node` | Move it up, or use an array |
 | `Array needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)`<br>`capturing needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)` | No allocator | `(include "std.slarp")`, or [write one](c.md#your-own-allocator) |
 | `bad register` | The linker name is not a string, or empty | |
 | `registered with another type than` | One C function, two types | |
