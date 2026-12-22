@@ -525,6 +525,114 @@ Also without inference.
 +(= (ty-kind t) ty-sum)
 ```
 
+## numeric: digits
+
+```diff
+-(when (not (is-digit (peek))) (die line "bad number"))
++()
+```
+
+## numeric: suffix
+
+```diff
+-(when (= t first-derived) (die line "bad number"))
++(when (= t first-derived) (set! t t-int))
+```
+
+## numeric: fractional integer
+
+```diff
+-(when decimal (die line "bad number"))
++()
+```
+
+## numeric: unsigned sign
+
+```diff
+-(and neg (not (signed-int t)))
++false
+```
+
+## numeric: magnitude
+
+```diff
+-(if (/= (- end i) len)
++(if true
+```
+
+```diff
+-(> (- end i) len)
++false
+```
+
+## numeric: reserved type
+
+```diff
+-(or (or (node-is n "Unit") (node-is n "Bool")) (/= (number-type n) 0))
++(or (or (node-is n "Unit") (node-is n "Bool")) false)
+```
+
+## numeric: arithmetic
+
+Also without inference.
+
+```diff
+-(do (expect x t (line-of n))
+-            (expect y t (line-of n))
++(do (expect y t (line-of n))
+```
+
+## numeric: same operands
+
+Also without inference.
+
+```diff
+-            (expect y t (line-of n))
+-            (when (and (sym-is h "mod")
++            (when (and (sym-is h "mod")
+```
+
+## numeric: integer mod
+
+Also without inference.
+
+```diff
+-(when (and (sym-is h "mod") (floating t))
++(when false
+```
+
+## numeric: cast source
+
+Also without inference.
+
+```diff
+-(when (not (numeric (type-of x)))
++(when false
+```
+
+## numeric: cast target
+
+Also without inference.
+
+```diff
+-(when (not (numeric to))
++(when false
+```
+
+## numeric: inference
+
+```diff
+-(when (and (known-term t) (not (numeric t)))
++(when false
+```
+
+## numeric: inferred mod
+
+```diff
+-(when (and (sym-is s "mod") (floating t))
++(when false
+```
+
 ## inference: recursion
 
 ```diff

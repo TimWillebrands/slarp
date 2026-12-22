@@ -112,6 +112,9 @@ is freed like any array. Text is bytes, there is no notion of Unicode.
 
 ## Numbers
 
+The compiler provides [numeric types, arithmetic and casts](numbers.md).
+The functions below work on `Int`. See [Output](#output) for printing other widths.
+
 | Function | Type | |
 | --- | --- | --- |
 | `Int.min` `Int.max` | `(Fn [Int Int] Int)` | |
@@ -125,10 +128,17 @@ is freed like any array. Text is bytes, there is no notion of Unicode.
 | Function | Type | |
 | --- | --- | --- |
 | `print` `println` | `(Fn [(Ptr Byte)] Unit)` | C string to stdout |
-| `print-int` | `(Fn [Int] Unit)` | |
+| `print-int` | `(Fn [Int] Unit)` | Signed decimal |
+| `print-uint` | `(Fn [UInt64] Unit)` | Unsigned decimal |
+| `print-float` | `(Fn [Float64] Unit)` | Up to 15 significant digits using C `gcvt` |
 | `String.print` | `(Fn [(Ref (Array Byte))] Unit)` | |
 | `eprint` | `(Fn [(Ptr Byte)] Unit)` | C string to stderr |
 | `write-bytes` | `(Fn [Int (Ptr Byte) Int] Bool)` | File descriptor, bytes, how many. False if it fails |
+
+For a smaller type, widen the value at the call site. Use `(print-int (cast Int x))`
+for a signed integer, `(print-uint (cast UInt64 x))` for an unsigned one and
+`(print-float (cast Float64 x))` for a `Float32`. All three leave the cursor on
+the same line. Add `(println "")` for a newline.
 
 Output is not buffered. Every call goes to the system, so build a String first if you
 print a lot.

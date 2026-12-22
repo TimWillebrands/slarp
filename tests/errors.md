@@ -123,6 +123,78 @@ x.slarp:2: error: already defined: x
 | `12ab` | `bad number` |
 | `\bogus` | `unknown character name` |
 
+## Numbers
+
+Literals, operations and casts, in declared and in inferred functions.
+
+```clojure
+(register f (Fn [Int] Unit)) (def g 1) (def s (static Int 4)) (sig main (Fn [Int] Int))
+(defn main [p] ___)
+```
+
+| Program | Error |
+| --- | --- |
+| `1e+` | `bad number` |
+| `1.f32` | `bad number` |
+| `1.0i32` | `bad number` |
+| `1u7` | `bad number` |
+| `1.0f32x` | `bad number` |
+| `128i8` | `integer literal out of range for Int8` |
+| `-129i8` | `integer literal out of range for Int8` |
+| `-0u16` | `integer literal out of range for UInt16` |
+| `-1u16` | `integer literal out of range for UInt16` |
+| `256u8` | `integer literal out of range for Byte` |
+| `65536u16` | `integer literal out of range for UInt16` |
+| `2147483648i32` | `integer literal out of range for Int32` |
+| `4294967296u32` | `integer literal out of range for UInt32` |
+| `-9223372036854775809i64` | `integer literal out of range for Int` |
+| `9223372036854775808i64` | `integer literal out of range for Int` |
+| `18446744073709551616u64` | `integer literal out of range for UInt64` |
+| `(do (+ true false) 0)` | `expected Int, got Bool` |
+| `(do (+ true 1.0) 0)` | `expected Float64, got Bool` |
+| `(do (+ 1u32 2i32) 0)` | `expected UInt32, got Int32` |
+| `(do (< 1f32 1.0) 0)` | `expected Float32, got Float64` |
+| `(do (mod 3.0 2.0) 0)` | `mod needs integers` |
+| `(cast Int true)` | `expected a number, got Bool` |
+| `(do (cast Bool 1) 0)` | `expected a number, got Bool` |
+| `(cast Int)` | `wrong number of arguments: cast` |
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn decimals [] (do 1e+1 1.0E-2f32 1f64 0.1 3.14f32))` | accepted |
+| `(deftype Float32 T)` | `already defined: Float32` |
+| `(deftype UInt8 T)` | `already defined: UInt8` |
+| `(deftype Floats [x Float32 y Float64])` | accepted |
+| `(defn bad [] (+ 1.0 1))` | `expected Float64, got Int` |
+| `(defn bad [] (cast Int "x"))` | `expected a number, got (Ptr Byte)` |
+| `(defn bad [x] (do (cast Bool 1) x))` | `expected a number, got Bool` |
+| `(defn bad [x] (do (mod 1f32 2f32) x))` | `mod needs integers` |
+| `(defn good [x] (do (cast UInt32 1) (mod 1i32 2i32) x))` | accepted |
+| `(defn bad [] (mod 1f32 2f32))` | `mod needs integers` |
+
+```clojure
+(defn limits [] (do 000127i8 -128i8 255u8 65535u16 2147483647i32
+  4294967295u32 -9223372036854775808i64 9223372036854775807i64 18446744073709551615u64))
+```
+
+```clojure
+(defn twice [x] (+ x x))
+(defn main [] (do (twice true) 0))
+```
+
+```text
+x.slarp:1: error: expected Int, got Bool, in twice (Fn [Bool] Bool) from x.slarp:2
+```
+
+```clojure
+(defn twice [x] (+ x x))
+(defn main [] (cast Int (+ (twice 1.25) (cast Float64 (mod 7u32 2u32)))))
+```
+
 ## Ownership
 
 `a : (Array Int)` is a parameter, so it is owned by the function.

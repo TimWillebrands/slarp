@@ -59,6 +59,13 @@ Clojure and thinks like Carp, but it is neither: habits from both will mislead y
 | `@r` | Copy what `r` points to. A deep copy, if it owns memory |
 | `@&x` | Copy `x` and keep it |
 
+## Numbers
+
+`42` is an `Int`, `1.5` a `Float64`. Pick the width with a suffix, as in `-7i16`,
+`255u8`, `42u32` or `1.5f32`. Arithmetic takes two of the same type.
+Use `(+ (cast Float64 n) 0.5)` to add half to an integer.
+[All widths and conversions](numbers.md).
+
 ## What trips you up
 
 | You write | It should be | Because |
@@ -79,12 +86,13 @@ Clojure and thinks like Carp, but it is neither: habits from both will mislead y
 | `(println s)` with a `String` | `(String.print &s)` | A literal is a C string, a `String` is an `(Array Byte)` |
 | `(set! a 1)` with `a` a parameter | `(let [b a] ...)`, then `set!` `b` | Parameters do not change |
 | `"%d"` or `(str n)` | `print-int`, `Int.to-string` | There is no formatting |
-| `(- x)` | `(- 0 x)` | `-` takes two arguments. `-1` is a literal |
+| `(- x)` | `(- 0 x)` for `Int`, `(- 0.0 x)` for `Float64` | `-` takes two arguments of the same type |
+| `(+ 2u16 1)` | `(+ 2u16 1u16)` | A plain `1` is an `Int` |
+| `(print-float 1.5f32)` | `(print-float (cast Float64 1.5f32))` | `print-float` takes a `Float64` |
 
 ## Not there yet
 
 - Macros, modules, namespaces
-- Floats, and integers other than `Int` (64-bit) and `Byte`
 - Structs with references in them, closures that capture references
 - 32-bit targets. It is tested on arm64 macOS and arm64 Linux
 - Calling a method on a type you did not name: `Point.x` and `Point.init` are not values,
