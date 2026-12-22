@@ -1,0 +1,239 @@
+; slarp: run or compile a Slarp program.
+;
+;   compile (a fork) | mlir-opt | mlir-translate > LLVM IR | lli, or clang
+;
+; Slarp has no null, no library here and no formatting: see std/cmd.slarp for how
+; the commands are put together.
+(include "slarpc.slarp")
+(include "../std/cmd.slarp")
+
+(register sys-mkstemp (Fn [(Ptr Byte)] Int) "mkstemp")
+(register sys-unlink (Fn [(Ptr Byte)] Int) "unlink")
+(register sys-lseek (Fn [Int Int Int] Int) "lseek")
+(register sys-access (Fn [(Ptr Byte) Int] Int) "access")
+(register sys-realpath (Fn [(Ptr Byte) (Ptr Byte)] (Ptr Byte)) "realpath")
+
+(sig usage (Fn [] Unit))
+(defn usage []
+  (fatal "usage: slarp FILE [ARGUMENT ...]    run a program
+       slarp com FILE [-o OUT]     compile it to an executable
+       slarp mlir [FILE]           print the MLIR it compiles to, FILE or stdin
+FILE is Slarp, or MLIR if it ends in .mlir.
+LLVM=/prefix picks an LLVM, SLARP_STD=/directory a standard library.
+"))
+
+(sig fatal-name (Fn [(Ptr Byte) (Ptr Byte)] Unit))
+(defn fatal-name [msg name]
+  (do (sys-write 2 msg (str-len msg)) (sys-write 2 name (str-len name)) (fatal "\n")))
+
+; ------------------------------------------------------------ paths
+
+(sig is-empty (Fn [(Ptr Byte)] Bool))
+(defn is-empty [s] (= (Pointer.get s 0) (Int.to-byte 0)))
+
+; Where the last `c` in a text is, -1 if it is not there.
+(sig last-index (Fn [(Ptr Byte) Byte] Int))
+(defn last-index [s c]
+  (let [i (- (str-len s) 1)]
+    (do (while (and (>= i 0) (/= (Pointer.get s i) c)) (set! i (- i 1)))
+        i)))
+
+(sig ends-in (Fn [(Ptr Byte) (Ptr Byte)] Bool))
+(defn ends-in [s end]
+  (let [at (- (str-len s) (str-len end))]
+    (and (>= at 0) (cstr= (Pointer.add s at) end))))
+
+; Text that is put together from parts, in one of these.
+(def temp-path (static Byte 5000))
+(def self-path (static Byte 5000))
+(def std-path (static Byte 5000))
+(def out-path (static Byte 5000))
+
+; Write the first len bytes of s at i, and a 0. Returns where that 0 is.
+(sig copy-text (Fn [(Ptr Byte) Int (Ptr Byte) Int] Int))
+(defn copy-text [to i s len]
+  (let [n 0]
+    (do (check-room (+ i len) 4999)
+        (while (< n len)
+          (do (Pointer.set! to (+ i n) (Pointer.get s n)) (set! n (+ n 1))))
+        (Pointer.set! to (+ i len) (Int.to-byte 0))
+        (+ i len))))
+
+(sig is-program (Fn [(Ptr Byte)] Bool))
+(defn is-program [path] (= (from-c-int (sys-access path 1)) 0))
+
+; Find this program in PATH, for when it was started by name only.
+(sig search-path (Fn [(Ptr Byte)] Unit))
+(defn search-path [name]
+  (let [dirs (env-get "PATH") i 0 going true]
+    (while going
+      (let [end i]
+        (do (while (and (/= (Pointer.get dirs end) \:) (/= (Pointer.get dirs end) (Int.to-byte 0)))
+              (set! end (+ end 1)))
+            (let [n (copy-text self-path 0 (Pointer.add dirs i) (- end i))]
+              (copy-text self-path (copy-text self-path n "/" 1) name (str-len name)))
+            (set! going (and (not (is-program self-path)) (= (Pointer.get dirs end) \:)))
+            (set! i (+ end 1)))))))
+
+; Tell the compiler where std/ is, next to this program, unless the user did.
+(sig find-std (Fn [(Ptr Byte)] Unit))
+(defn find-std [self]
+  (when (is-empty (env-get "SLARP_STD"))
+    (do (if (< (last-index self \/) 0)
+          (search-path self)
+          (do (copy-text self-path 0 self (str-len self)) ()))
+        (when (is-program self-path)
+          (do (sys-realpath self-path std-path) ; through symlinks
+              (copy-text std-path (+ (last-index std-path \/) 1) "std" 3)
+              (sys-setenv "SLARP_STD" std-path 1)
+              ())))))
+
+(sig has-mlir (Fn [(Ptr Byte)] Bool))
+(defn has-mlir [prefix]
+  (do (cmd-arg prefix)
+      (cmd-more "/bin/mlir-opt")
+      (let [found (is-program (cmd-get 0))] (do (cmd-reset) found))))
+
+(sig llvm-prefix (Fn [] (Ptr Byte)))
+(defn llvm-prefix []
+  (let [set (env-get "LLVM")]
+    (cond (not (is-empty set)) set
+          (has-mlir "/opt/homebrew/opt/llvm") "/opt/homebrew/opt/llvm"
+          (has-mlir "/usr/local/opt/llvm") "/usr/local/opt/llvm"
+          (has-mlir "/usr/lib/llvm-23") "/usr/lib/llvm-23"
+          (has-mlir "/usr") "/usr"
+          (do (fatal "slarp: no LLVM with MLIR found. Install one, or set LLVM=/prefix\n") ""))))
+
+; Begin a command with a program of LLVM.
+(sig llvm (Fn [(Ptr Byte)] Unit))
+(defn llvm [name]
+  (let [prefix (llvm-prefix)]
+    (do (cmd-arg prefix) (cmd-more "/bin/") (cmd-more name))))
+
+; ------------------------------------------------------------ from Slarp to LLVM IR
+
+; Compile the source on file descriptor `in` in another process, so that it can
+; give up at any time and so that its tables are gone afterwards.
+(sig start-compile (Fn [Int Int (Ptr Byte)] Int))
+(defn start-compile [in out path]
+  (let [pid (from-c-int (os-fork))]
+    (do (when (< pid 0) (fatal "slarp: cannot fork\n"))
+        (when (= pid 0)
+          (do (cmd-streams in out 2)
+              (sys-setenv "SLARP_FILE" path 1)
+              (compile)
+              (sys-exit 0)))
+        pid)))
+
+(sig open-source (Fn [(Ptr Byte)] Int))
+(defn open-source [path]
+  (let [fd (file-open path)]
+    (do (when (< fd 0) (fatal-name "slarp: cannot read " path))
+        fd)))
+
+; A new file that is open but has no name any more, so it cannot be left behind.
+(sig open-temp (Fn [] Int))
+(defn open-temp []
+  (let [set (env-get "TMPDIR") dir (if (is-empty set) "/tmp" set)
+        n (copy-text temp-path 0 dir (str-len dir))]
+    (do (copy-text temp-path n "/slarp-XXXXXX" 13)
+        (let [fd (from-c-int (sys-mkstemp temp-path))]
+          (do (when (< fd 0) (fatal-name "slarp: cannot write to " dir))
+              (sys-unlink temp-path)
+              fd)))))
+
+; Stop if one of the steps failed. It has already said why, unless it crashed.
+(sig check-step (Fn [Int (Ptr Byte)] Unit))
+(defn check-step [code name]
+  (do (when (> code 128) (fatal-name "slarp: this crashed: " name))
+      (when (/= code 0) (sys-exit 1))))
+
+; Compile a file to LLVM IR. Returns the file descriptor to read that from.
+(sig to-llvm (Fn [(Ptr Byte)] Int))
+(defn to-llvm [path]
+  (let [source (open-source path) ir (open-temp) from source compiler 0]
+    (do (when (not (ends-in path ".mlir"))
+          (do (pipe-open)
+              (set! from pipe-out)
+              (set! compiler (start-compile source pipe-in path))
+              (sys-close pipe-in)
+              ()))
+        (pipe-open)
+        (llvm "mlir-opt")
+        (cmd "--convert-scf-to-cf --convert-cf-to-llvm --convert-arith-to-llvm")
+        (cmd "--convert-func-to-llvm --reconcile-unrealized-casts")
+        (let [opt (cmd-start from pipe-in 2) mlir pipe-out]
+          (do (sys-close pipe-in)
+              (llvm "mlir-translate")
+              (cmd "--mlir-to-llvmir")
+              (let [translate (cmd-start mlir ir 2)]
+                (do (sys-close mlir)
+                    (sys-close source)
+                    (when (/= from source) (do (sys-close from) ()))
+                    (when (/= compiler 0) (check-step (cmd-wait compiler) "the compiler"))
+                    (check-step (cmd-wait opt) "mlir-opt")
+                    (check-step (cmd-wait translate) "mlir-translate")))))
+        (sys-lseek ir 0 0)
+        ir)))
+
+; ------------------------------------------------------------ commands
+
+; Become the program: lli compiles it in memory. It gets the arguments from
+; `first` on, and stdin is still that of the user. Argument 0 is what lli reads.
+(sig run-program (Fn [(Ptr Byte) Int (Ptr (Ptr Byte)) Int] Unit))
+(defn run-program [path argc argv first]
+  (let [ir (to-llvm path) i first]
+    (do (llvm "lli")
+        (cmd-arg "/dev/fd/")
+        (cmd-digits ir)
+        (while (< i argc)
+          (do (cmd-arg (Pointer.get argv i)) (set! i (+ i 1))))
+        (cmd-exec)
+        (sys-exit 127))))
+
+(def digit (static Byte 2))
+(sig cmd-digits (Fn [Int] Unit))
+(defn cmd-digits [n]
+  (do (when (>= n 10) (cmd-digits (/ n 10)))
+      (Pointer.set! digit 0 (Int.to-byte (+ 48 (mod n 10))))
+      (cmd-more digit)))
+
+(sig compile-program (Fn [(Ptr Byte) (Ptr Byte)] Unit))
+(defn compile-program [path out]
+  (let [ir (to-llvm path)]
+    (do (llvm "clang")
+        (cmd "-O2 -Wno-override-module -x ir - -o")
+        (cmd-arg out)
+        (check-step (cmd-wait (cmd-start ir 1 2)) "clang"))))
+
+; The path without its extension. That has to be a known one, or the executable
+; would replace the source.
+(sig default-out (Fn [(Ptr Byte)] (Ptr Byte)))
+(defn default-out [path]
+  (do (when (not (or (ends-in path ".slarp") (ends-in path ".mlir")))
+        (fatal-name "slarp: use -o, this is not a .slarp or .mlir file: " path))
+      (copy-text out-path 0 path (last-index path \.))
+      out-path))
+
+(sig main (Fn [Int (Ptr (Ptr Byte))] Int))
+(defn main [c-argc argv]
+  (let [argc (from-c-int c-argc)
+        command (if (> argc 1) (Pointer.get argv 1) "--help")]
+    (do (find-std (Pointer.get argv 0))
+        (cond (or (cstr= command "--help") (cstr= command "-h"))
+              (usage)
+              (cstr= command "com")
+              (cond (= argc 3)
+                    (compile-program (Pointer.get argv 2) (default-out (Pointer.get argv 2)))
+                    (and (= argc 5) (cstr= (Pointer.get argv 3) "-o"))
+                    (compile-program (Pointer.get argv 2) (Pointer.get argv 4))
+                    (usage))
+              (cstr= command "mlir")
+              (do (when (> argc 3) (usage))
+                  (when (= argc 3)
+                    (do (os-dup2 (open-source (Pointer.get argv 2)) 0)
+                        (sys-setenv "SLARP_FILE" (Pointer.get argv 2) 1)
+                        ()))
+                  (compile))
+              (run-program command argc argv 2))
+        0)))

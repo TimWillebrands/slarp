@@ -1,6 +1,7 @@
 # Syntax
 
-A program is a list of forms in parentheses. `;` starts a comment. Order does not
+A program is a list of forms in parentheses. `;` starts a comment. If the first line
+starts with `#!`, it is skipped, so that a program can be a script. Order does not
 matter: a function may use one that is defined further down. Only data types must
 come before the types that contain them.
 
@@ -10,9 +11,10 @@ come before the types that contain them.
 | --- | --- |
 | `(defn name [a b] body)` | Defines a function |
 | `(sig name (Fn [Int Int] Int))` | Gives its type. [Optional](functions.md#types-are-inferred) |
-| `(def name 0)` | Mutable global. Starts as an `Int`, `Byte` or `Bool` literal |
+| `(def name 0)` | Mutable global. Starts with a number, character or `Bool` literal |
 | `(def name (static T n))` | Room for `n` values of `T`, zeroed. `name` is a `(Ptr T)` |
 | `(deftype Name ...)` | [Struct or sum type](data-types.md) |
+| `(deftype (Name a b) ...)` | [Generic](data-types.md#generic-types) struct or sum type |
 | `(register name (Fn [Int] Int) "c_name")` | [C function](c.md). Without a string it has the same name |
 | `(include "file.slarp")` | Reads that file here |
 
@@ -27,7 +29,7 @@ name such as `String.append` is only a habit.
 
 | Type | Values |
 | --- | --- |
-| `Int` | 64-bit signed: `42` `-1` |
+| [Numbers](#numbers) | `42` `-1i16` `1.5` `3e-4f32` |
 | `Byte` | 0 to 255: `\a` `\space` `\newline` `\tab` `\return` |
 | `Bool` | `true` `false` |
 | `Unit` | `()`, for functions with nothing to say |
@@ -36,9 +38,15 @@ name such as `String.append` is only a habit.
 | `(Fn [A B] R)` | `(fn [a b] ...)`, or the name of a function |
 | `(Ptr T)` | [Raw memory](c.md#raw-memory). `"text\n"` is a `(Ptr Byte)` that ends in a 0 byte |
 
-In a string, `\n`, `\t`, `\"` and `\\` are escapes. A literal has at most 18 digits.
+In a string, `\n`, `\t`, `\"` and `\\` are escapes.
 
-`(Byte.to-int b)` and `(Int.to-byte n)` convert. The second keeps the low 8 bits.
+## Numbers
+
+`42` is an `Int` and `1.5` a `Float64`. Use a suffix to pick a width, as in
+`42u16` or `1.5f32`. Arithmetic keeps that type. Use `(cast Float64 n)` to
+convert an integer before dividing if you want a fractional result.
+
+See [Numbers](numbers.md) for all the suffixes, conversions and overflow rules.
 
 ## Control flow
 
@@ -56,6 +64,7 @@ Everything is an expression, and every body is one expression.
 | `(and a b)` `(or a b)` | `Bool`. `b` is only evaluated if needed |
 | `(match x ...)` `(match-ref r ...)` | [The case that fits](data-types.md#match) |
 | `(the T x)` | `x`, which must be a `T` |
+| `(cast T x)` | The number `x` [converted to numeric type `T`](numbers.md#limits-and-conversions) |
 
 ```clojure
 (include "std.slarp")
@@ -80,12 +89,19 @@ All take two arguments, except `not`.
 
 | Operators | On |
 | --- | --- |
-| `+` `-` `*` `/` `mod` | `Int` |
-| `=` `/=` `<` `<=` `>` `>=` | Two `Int`, two `Byte` or two `Bool` |
+| `+` `-` `*` `/` | Two numbers of the same type |
+| `mod` | Two integers of the same type |
+| `=` `/=` `<` `<=` `>` `>=` | Two numbers of the same type or two `Bool` values |
 | `and` `or` `not` | `Bool` |
 
-`/` rounds towards zero, so `(/ -7 2)` is `-3` and `(mod -7 2)` is `-1`. Overflow and
-division by zero are not checked. Dividing by zero is undefined: test for it first.
+Arithmetic keeps the operand type. Integer addition, subtraction and multiplication
+wrap at its width. Integer division rounds towards zero, so `(/ -7 2)` is `-3` and
+`(mod -7 2)` is `-1`. Avoid a zero divisor and dividing the smallest signed integer
+by `-1`. The compiler does not check these cases.
+
+Floats use IEEE 754 single or double precision. `(/ 3.0 2.0)` gives `1.5`,
+`(/ 1.0 0.0)` gives infinity and `(/ 0.0 0.0)` gives NaN. Of the comparisons,
+only `/=` is true when either operand is NaN.
 
 ## Names
 

@@ -20,13 +20,9 @@
 (sig Int.abs (Fn [Int] Int))
 (defn Int.abs [n] (if (< n 0) (- 0 n) n))
 
-; A C function that returns `int` only defines the low half of an Int: register
-; it as returning Int and pass the result through this. The same goes for the
-; argc of main. An Int given to C as an `int` needs nothing.
+; For argc and older registrations that return a C int as Int.
 (sig Int.from-c-int (Fn [Int] Int))
-(defn Int.from-c-int [n]
-  (let [low (mod (+ (mod n 4294967296) 4294967296) 4294967296)]
-    (if (< low 2147483648) low (- low 4294967296))))
+(defn Int.from-c-int [n] (cast Int (cast Int32 n)))
 
 (sig Byte.is-digit (Fn [Byte] Bool))
 (defn Byte.is-digit [c] (and (>= c \0) (<= c \9)))
@@ -80,6 +76,22 @@
   (let [i (Int.format n)]
     (do (write-bytes 1 (Pointer.add Int.buffer i) (- 20 i)) ())))
 
+(sig print-uint (Fn [UInt64] Unit))
+(defn print-uint [n]
+  (let [i 20 m n]
+    (do (while (or (= i 20) (/= m 0u64))
+          (do (set! i (- i 1))
+              (Pointer.set! Int.buffer i (cast Byte (+ 48u64 (mod m 10u64))))
+              (set! m (/ m 10u64))))
+        (write-bytes 1 (Pointer.add Int.buffer i) (- 20 i))
+        ())))
+
+(register c-gcvt (Fn [Float64 Int32 (Ptr Byte)] (Ptr Byte)) "gcvt")
+(def Float64.buffer (static Byte 64))
+
+(sig print-float (Fn [Float64] Unit))
+(defn print-float [x] (print (c-gcvt x 15i32 Float64.buffer)))
+
 ; Say why on stderr and stop the program with exit code 1.
 (sig panic (Fn [(Ptr Byte)] Unit))
 (defn panic [msg]
@@ -87,6 +99,23 @@
 
 (sig assert (Fn [Bool (Ptr Byte)] Unit))
 (defn assert [ok msg] (when (not ok) (panic msg)))
+
+; ------------------------------------------------------------ Maybe
+
+(deftype (Maybe a) Nothing (Just [a]))
+
+; What is in it, or else other.
+(sig Maybe.or (Fn [(Maybe a) a] a))
+(defn Maybe.or [m other]
+  (match m
+    (Maybe.Just x) x
+    (Maybe.Nothing) other))
+
+(sig Maybe.map (Fn [(Maybe a) (Fn [a] b)] (Maybe b)))
+(defn Maybe.map [m f]
+  (match m
+    (Maybe.Just x) (Maybe.Just (f x))
+    (Maybe.Nothing) (Maybe.Nothing)))
 
 ; ------------------------------------------------------------ Array
 ; The functions passed in get references to the elements. A closure is used up by
@@ -159,9 +188,6 @@
 
 ; ------------------------------------------------------------ String
 
-(deftype MaybeInt Nothing (Just [Int]))
-(deftype MaybeString Nothing (Just [(Array Byte)]))
-
 (sig String.append-cstr (Fn [(Array Byte) (Ptr Byte)] (Array Byte)))
 (defn String.append-cstr [s c]
   (let [r s i 0]
@@ -188,6 +214,53 @@
             (set! i (+ i 1)))
           (= i len)))))
 
+; The part from low up to, but not including, high.
+(sig String.slice (Fn [(Ref (Array Byte)) Int Int] (Array Byte)))
+(defn String.slice [s low high]
+  (let [r (the (Array Byte) []) i low]
+    (do (while (< i high)
+          (do (set! r (Array.push-back r @(Array.nth s i))) (set! i (+ i 1))))
+        r)))
+
+; Is t in s at this index?
+(sig String.at (Fn [(Ref (Array Byte)) Int (Ref (Array Byte))] Bool))
+(defn String.at [s start t]
+  (let [i 0 len (Array.length t)]
+    (if (or (< start 0) (> (+ start len) (Array.length s)))
+      false
+      (do (while (and (< i len) (= @(Array.nth s (+ start i)) @(Array.nth t i)))
+            (set! i (+ i 1)))
+          (= i len)))))
+
+; The first index of t in s, from start on. -1 if it is not there.
+(sig String.find (Fn [(Ref (Array Byte)) (Ref (Array Byte)) Int] Int))
+(defn String.find [s t start]
+  (let [i start last (- (Array.length s) (Array.length t))]
+    (do (while (and (<= i last) (not (String.at s i t))) (set! i (+ i 1)))
+        (if (<= i last) i -1))))
+
+; The parts between the separators: one more than there are separators.
+(sig String.split (Fn [(Ref (Array Byte)) Byte] (Array (Array Byte))))
+(defn String.split [s separator]
+  (let [parts [] low 0 i 0 len (Array.length s)]
+    (do (while (<= i len)
+          (do (when (or (= i len) (= @(Array.nth s i) separator))
+                (do (set! parts (Array.push-back parts (String.slice s low i)))
+                    (set! low (+ i 1))))
+              (set! i (+ i 1))))
+        parts)))
+
+; A copy with every `old` replaced, from left to right. `old` cannot be empty.
+(sig String.replace (Fn [(Ref (Array Byte)) (Ref (Array Byte)) (Ref (Array Byte))] (Array Byte)))
+(defn String.replace [s old new]
+  (let [r (the (Array Byte) []) i 0 len (Array.length s)]
+    (do (assert (> (Array.length old) 0) "String.replace: nothing to look for")
+        (while (< i len)
+          (if (String.at s i old)
+            (do (set! r (String.append r new)) (set! i (+ i (Array.length old))))
+            (do (set! r (Array.push-back r @(Array.nth s i))) (set! i (+ i 1)))))
+        r)))
+
 (sig String.print (Fn [(Ref (Array Byte))] Unit))
 (defn String.print [s]
   (do (write-bytes 1 (Array.unsafe-raw s) (Array.length s)) ()))
@@ -203,7 +276,7 @@
         s)))
 
 ; An optional minus and 1 to 18 digits, nothing else.
-(sig String.to-int (Fn [(Ref (Array Byte))] MaybeInt))
+(sig String.to-int (Fn [(Ref (Array Byte))] (Maybe Int)))
 (defn String.to-int [s]
   (let [len (Array.length s)
         negative (and (> len 0) (= @(Array.nth s 0) \-))
@@ -214,8 +287,8 @@
           (do (set! n (+ (* n 10) (- (Byte.to-int @(Array.nth s i)) 48)))
               (set! i (+ i 1))))
         (if (or (< i len) (or (< digits 1) (> digits 18)))
-          (MaybeInt.Nothing)
-          (MaybeInt.Just (if negative (- 0 n) n))))))
+          (Maybe.Nothing)
+          (Maybe.Just (if negative (- 0 n) n))))))
 
 ; ------------------------------------------------------------ input & files
 
@@ -237,13 +310,13 @@
 (defn read-stdin [] (read-fd 0))
 
 ; Nothing when the file cannot be opened.
-(sig read-file (Fn [(Ptr Byte)] MaybeString))
+(sig read-file (Fn [(Ptr Byte)] (Maybe (Array Byte))))
 (defn read-file [path]
   (let [fd (Int.from-c-int (c-open path 0))]
     (if (< fd 0)
-      (MaybeString.Nothing)
+      (Maybe.Nothing)
       (let [s (read-fd fd)]
-        (do (c-close fd) (MaybeString.Just s))))))
+        (do (c-close fd) (Maybe.Just s))))))
 
 ; Create or replace a file. False when that fails.
 (sig write-file (Fn [(Ptr Byte) (Ref (Array Byte))] Bool))

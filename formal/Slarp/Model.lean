@@ -4,7 +4,7 @@ A model of the core of Slarp: the type and ownership checker of
 
 `check` follows the compiler function by function (named in the comments),
 including the order of its checks, so both report the same error.
-`tests/conformance.py` compares them. `eval` gets *stuck* on everything
+`tests/conformance.slarp` compares them. `eval` gets *stuck* on everything
 ownership has to prevent: using a moved value, following a dangling reference
 and freeing twice. `Slarp/Sound.lean` proves that checked programs never do.
 -/

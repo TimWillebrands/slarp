@@ -1,0 +1,153 @@
+; Usage: conformance [SEED [COUNT]], from the root of the repository.
+; Compares the compiler with its Lean model: formal/ has a program that prints
+; random programs with the verdict of the model. The compiler has to give the
+; same error, or accept the program. Accepted programs are also run, on the
+; allocator of model-prelude.slarp, and have to give the same result with nothing
+; leaked and nothing freed twice.
+(include "lib.slarp")
+
+(deftype Case [verdict (Array Byte) detail (Array Byte) program (Array Byte)])
+
+(defn verdict-is [case c] (is (Case.verdict case) c))
+(defn with-verdict [cases c]
+  (let [wanted (str c)]
+    (Array.filter cases (fn [case] (String.= (Case.verdict case) &wanted)))))
+
+; The model prints verdict, detail and program with tabs between them.
+(defn read-cases [seed count]
+  (let [output (str "build/run-conformance/cases")]
+    (do (cmd "formal/.lake/build/bin/cases") (cmd-arg seed) (cmd-arg count)
+        (let [out (capture &(str "/dev/null") &output only-stdout)]
+          (do (assert (= @(Output.code &out) 0) "cannot run formal/.lake/build/bin/cases")
+              (Array.reduce &(String.split (Output.text &out) \newline) []
+                (fn [all line]
+                  (let [parts (String.split line \tab)]
+                    (if (or (/= (Array.length &parts) 3) (is (Array.nth &parts 1) "unsupported"))
+                      all
+                      (Array.push-back all
+                        (Case.init @(Array.nth &parts 0) @(Array.nth &parts 1) @(Array.nth &parts 2))))))))))))
+
+(defn prelude [] (read-text &(str "tests/model-prelude.slarp")))
+(defn main-start [] (String.append-cstr (prelude) "(sig main (Fn [] Int)) (defn main [] "))
+
+(defn file [name i extension]
+  (join &[(str "build/run-conformance/") (str name) (Int.to-string i) (str extension)]))
+
+; How many chunks of this size there are in n.
+(defn chunks [n size] (/ (+ n (- size 1)) size))
+
+; ------------------------------------------------------------ the same verdict
+
+; Compile the cases of one chunk. Returns how many differ, and shows the first.
+(def compile-size 60)
+(defn compile-chunk [cases start chunk]
+  (let [i (* chunk compile-size) end (Int.min (+ i compile-size) (Array.length cases))
+        line (+ 1 (lines-before start (Array.length start)))
+        input (file "compile" chunk ".slarp") output (file "compile" chunk ".txt") bad 0]
+    (do (while (< i end)
+          (let [case (Array.nth cases i) rejected (verdict-is case "reject")]
+            (do (write-text &input &(join &[@start @(Case.program case) (str ")")]))
+                (cmd "./slarp mlir")
+                (let [out (capture &input &output only-stderr)
+                      expected (if rejected (error-at line (Case.detail case)) (str ""))]
+                  (when (not (and (= @(Output.code &out) (if rejected 1 0))
+                                  (String.= (Output.text &out) &expected)))
+                    (do (when (= bad 0)
+                          (do (fail (Case.program case) &(join &[@(Case.verdict case) (str " ") @&expected])
+                                    &(join &[@(Output.text &out) (exit-line @(Output.code &out))]))
+                              ()))
+                        (set! bad (+ bad 1)))))
+                (set! i (+ i 1)))))
+        bad)))
+
+; ------------------------------------------------------------ the same result
+
+(defn build-and-run [name i source]
+  (let [input (file name i ".slarp") output (file name i ".txt") program (file name i "")]
+    (do (write-text &input source)
+        (cmd "./slarp com") (arg &input) (cmd "-o") (arg &program)
+        (assert (= (cmd-wait (cmd-start 0 1 2)) 0) "an accepted program does not compile")
+        (arg &program)
+        (capture &(str "/dev/null") &output only-stdout))))
+
+; One program with a function for each case of the chunk.
+(def run-size 150)
+(defn run-chunk [cases chunk]
+  (let [first (* chunk run-size) end (Int.min (+ first run-size) (Array.length cases))
+        source (prelude) calls (str "") i first bad 0]
+    (do (while (< i end)
+          (let [name (String.append (str "p") &(Int.to-string i))]
+            (do (set! source (String.append source
+                  &(join &[(str "(sig ") @&name (str " (Fn [] Int)) (defn ") @&name (str " [] ")
+                           @(Case.program (Array.nth cases i)) (str ")\n")])))
+                (set! calls (String.append calls &(join &[(str "(report (") @&name (str ")) ")])))
+                (set! i (+ i 1)))))
+        (let [out (build-and-run "values" chunk
+                    &(join &[source (str "(sig main (Fn [] Int)) (defn main [] (do ") calls (str "0))")]))
+              lines (String.split (Output.text &out) \newline)]
+          (do (set! i first)
+              (while (< i end)
+                (let [case (Array.nth cases i) n (- i first)
+                      expected (String.append-cstr @(Case.detail case) " 0 0")
+                      actual (if (< n (Array.length &lines)) @(Array.nth &lines n) (str "stopped before this"))]
+                  (do (when (not (String.= &expected &actual))
+                        (do (when (= bad 0) (do (fail (Case.program case) &expected &actual) ()))
+                            (set! bad (+ bad 1))))
+                      (set! i (+ i 1)))))
+              (if (and (= bad 0) (/= @(Output.code &out) 0))
+                (fail &(file "values" chunk ".slarp") &(exit-line 0) &(exit-line @(Output.code &out)))
+                bad))))))
+
+(defn run-trap [cases start i]
+  (let [program (Case.program (Array.nth cases i))
+        out (build-and-run "trap" i &(join &[@start @program (str ")")]))]
+    (if (> @(Output.code &out) 128) 0 (fail program &(str "a trap") &(exit-line @(Output.code &out))))))
+
+; ------------------------------------------------------------
+
+; How many kinds of error there are: a message without the name after ": v".
+(defn error-kinds [rejected]
+  (Array.length
+    &(Array.reduce rejected []
+       (fn [kinds case]
+         (let [kind (until (Case.detail case) 0 ": v") same @&kind]
+           (if (Array.reduce &kinds false (fn [found k] (or found (String.= k &same))))
+             kinds
+             (Array.push-back kinds kind)))))))
+
+(defn sum [codes] (Array.reduce codes 0 (fn [n code] (+ n @code))))
+
+(sig main (Fn [Int (Ptr (Ptr Byte))] Int))
+(defn main [c-argc argv]
+  (let [argc (cmd-int c-argc)
+        seed (if (> argc 1) (Pointer.get argv 1) "1") wanted (if (> argc 2) (Pointer.get argv 2) "6000")
+        jobs (do (fresh-directory "build/run-conformance") (main-setup) (job-count))
+        cases (read-cases seed wanted) start (main-start)
+        rejected (with-verdict &cases "reject") values (with-verdict &cases "value")
+        traps (with-verdict &cases "trap") endless (with-verdict &cases "timeout")
+        kinds (error-kinds &rejected) count (Array.length &cases) failed 0]
+    (do ; The model never says "stuck" or "leak": that is what formal/ proves.
+        (Array.each &cases
+          (fn [case]
+            (when (or (verdict-is case "stuck") (verdict-is case "leak"))
+              (do (fail (Case.program case) &(str "a verdict") (Case.verdict case)) (exit 1)))))
+        (let [mine @&cases start @&start]
+          (set! failed (sum &(fork-map (chunks count compile-size) jobs
+                               (fn [i] (compile-chunk &mine &start i))))))
+        (when (= failed 0) ; running programs the two disagree on proves nothing more
+          (let [mine @&values some @&traps start @&start]
+            (do (set! failed (sum &(fork-map (chunks (Array.length &values) run-size) jobs
+                                     (fn [i] (run-chunk &mine i)))))
+                (set! failed (+ failed (sum &(fork-map (Int.min 5 (Array.length &traps)) jobs
+                                               (fn [i] (run-trap &some &start i)))))))))
+        (when (and (= failed 0) (or (< (* 20 (Array.length &values)) count) (< kinds 10)))
+          (do (println "too few accepted programs or kinds of error to mean anything")
+              (set! failed 1)))
+        (say (join &[(str (if (= failed 0) "ok: " "FAILED: ")) (Int.to-string count) (str " programs, ")
+                     (Int.to-string failed) (str " differences (seed ") (str seed) (str "; ")
+                     (Int.to-string (Array.length &rejected)) (str " rejected with ")
+                     (Int.to-string kinds) (str " kinds of error, ")
+                     (Int.to-string (Array.length &values)) (str " run, ")
+                     (Int.to-string (Array.length &traps)) (str " trap, ")
+                     (Int.to-string (Array.length &endless)) (str " endless)")]))
+        (if (= failed 0) 0 1))))
