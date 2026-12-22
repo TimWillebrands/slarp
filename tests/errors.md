@@ -42,7 +42,7 @@ ___
 ```
 
 ```text
-slarp: line 2: unclosed string
+x.slarp:2: error: unclosed string
 ```
 
 ```clojure
@@ -51,7 +51,7 @@ slarp: line 2: unclosed string
 ```
 
 ```text
-slarp: line 2: unknown top-level form: nope
+x.slarp:2: error: unknown top-level form: nope
 ```
 
 ```clojure
@@ -60,7 +60,7 @@ slarp: line 2: unknown top-level form: nope
 ```
 
 ```text
-slarp: line 2: bad top-level form
+x.slarp:2: error: bad top-level form
 ```
 
 ```clojure
@@ -74,7 +74,7 @@ slarp: line 2: bad top-level form
 ```
 
 ```text
-slarp: line 2: already defined: x
+x.slarp:2: error: already defined: x
 ```
 
 ## Expressions
@@ -290,7 +290,7 @@ ___
 ```
 
 ```text
-slarp: line 1: Array needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)
+x.slarp:1: error: Array needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)
 ```
 
 ## Inference
@@ -330,7 +330,7 @@ ___
 ```
 
 ```text
-slarp: line 2: expected Int, got Bool
+x.slarp:2: error: expected Int, got Bool
 ```
 
 ```clojure
@@ -339,7 +339,7 @@ slarp: line 2: expected Int, got Bool
 ```
 
 ```text
-slarp: line 2: expected Int, got (Array _)
+x.slarp:2: error: expected Int, got (Array _)
 ```
 
 ```clojure
@@ -348,7 +348,7 @@ slarp: line 2: expected Int, got (Array _)
 ```
 
 ```text
-slarp: line 2: wrong number of arguments: id
+x.slarp:2: error: wrong number of arguments: id
 ```
 
 ```clojure
@@ -357,7 +357,7 @@ slarp: line 2: wrong number of arguments: id
 ```
 
 ```text
-slarp: line 2: bad type: (Fn [Unit] Unit)
+x.slarp:2: error: bad type: (Fn [Unit] Unit)
 ```
 
 ```clojure
@@ -366,7 +366,7 @@ slarp: line 2: bad type: (Fn [Unit] Unit)
 ```
 
 ```text
-slarp: line 2: bad type: (Fn [(Ref Int)] (Ref (Ref Int)))
+x.slarp:2: error: bad type: (Fn [(Ref Int)] (Ref (Ref Int)))
 ```
 
 ```clojure
@@ -375,7 +375,7 @@ slarp: line 2: bad type: (Fn [(Ref Int)] (Ref (Ref Int)))
 ```
 
 ```text
-slarp: line 2: cannot infer type, use the
+x.slarp:2: error: cannot infer type, use the
 ```
 
 ```clojure
@@ -385,7 +385,7 @@ slarp: line 2: cannot infer type, use the
 ```
 
 ```text
-slarp: line 2: cannot infer type, use the
+x.slarp:2: error: cannot infer type, use the
 ```
 
 ```clojure
@@ -396,7 +396,7 @@ slarp: line 2: cannot infer type, use the
 ```
 
 ```text
-slarp: line 4: bad type: (Fn [(Ref Int)] (Array (Ref Int)))
+x.slarp:4: error: bad type: (Fn [(Ref Int)] (Array (Ref Int)))
 ```
 
 ```clojure
@@ -405,7 +405,7 @@ slarp: line 4: bad type: (Fn [(Ref Int)] (Array (Ref Int)))
 ```
 
 ```text
-slarp: line 2: match does not cover: N
+x.slarp:2: error: match does not cover: N
 ```
 
 ```clojure
@@ -414,7 +414,7 @@ slarp: line 2: match does not cover: N
 ```
 
 ```text
-slarp: line 2: unknown function: P.y
+x.slarp:2: error: unknown function: P.y
 ```
 
 ## A sig is checked
@@ -437,7 +437,7 @@ ___
 ```
 
 ```text
-slarp: line 2: expected Int, got a
+x.slarp:2: error: expected Int, got a
 ```
 
 ```clojure
@@ -446,7 +446,7 @@ slarp: line 2: expected Int, got a
 ```
 
 ```text
-slarp: line 2: expected b, got a
+x.slarp:2: error: expected b, got a
 ```
 
 ```clojure
@@ -455,7 +455,7 @@ slarp: line 2: expected b, got a
 ```
 
 ```text
-slarp: line 1: sig without defn: f
+x.slarp:1: error: sig without defn: f
 ```
 
 ## Instances
@@ -470,7 +470,7 @@ What a generic function may do with its arguments depends on the instance.
 ```
 
 ```text
-slarp: line 2: cannot compare (Array Int), in same (Fn [(Array Int) (Array Int)] Bool) from line 4
+x.slarp:2: error: cannot compare (Array Int), in same (Fn [(Array Int) (Array Int)] Bool) from x.slarp:4
 ```
 
 ```clojure
@@ -481,7 +481,7 @@ slarp: line 2: cannot compare (Array Int), in same (Fn [(Array Int) (Array Int)]
 ```
 
 ```text
-slarp: line 3: used after move: xs, in twice (Fn [(Array Int)] Int) from line 4
+x.slarp:3: error: used after move: xs, in twice (Fn [(Array Int)] Int) from x.slarp:4
 ```
 
 ```clojure
@@ -492,7 +492,7 @@ slarp: line 3: used after move: xs, in twice (Fn [(Array Int)] Int) from line 4
 ```
 
 ```text
-slarp: line 4: still borrowed: xs
+x.slarp:4: error: still borrowed: xs
 ```
 
 ```clojure
@@ -502,7 +502,7 @@ slarp: line 4: still borrowed: xs
 ```
 
 ```text
-slarp: line 2: cannot match Int, in g (Fn [Int] Int) from line 3
+x.slarp:2: error: cannot match Int, in g (Fn [Int] Int) from x.slarp:3
 ```
 
 ```clojure
@@ -513,7 +513,7 @@ slarp: line 2: cannot match Int, in g (Fn [Int] Int) from line 3
 ```
 
 ```text
-slarp: line 3: endless instances, polymorphic recursion: f
+x.slarp:3: error: endless instances, polymorphic recursion: f
 ```
 
 ## The allocator
@@ -527,7 +527,7 @@ slarp: line 3: endless instances, polymorphic recursion: f
 ```
 
 ```text
-slarp: line 3: capturing needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)
+x.slarp:3: error: capturing needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)
 ```
 
 ```clojure
@@ -536,7 +536,7 @@ slarp: line 3: capturing needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr
 ```
 
 ```text
-slarp: line 2: Array needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)
+x.slarp:2: error: Array needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)
 ```
 
 ## Functions in functions
@@ -560,7 +560,7 @@ ___
 ```
 
 ```text
-slarp: line 1: expected (Fn [Int] Byte), got (Fn [Int] Int)
+x.slarp:1: error: expected (Fn [Int] Byte), got (Fn [Int] Int)
 ```
 
 ```clojure
@@ -569,7 +569,7 @@ slarp: line 1: expected (Fn [Int] Byte), got (Fn [Int] Int)
 ```
 
 ```text
-slarp: line 2: expected Int, got Byte
+x.slarp:2: error: expected Int, got Byte
 ```
 
 ```clojure
@@ -578,7 +578,7 @@ slarp: line 2: expected Int, got Byte
 ```
 
 ```text
-slarp: line 2: expected (Fn [_] _), got (Fn [_ _] _)
+x.slarp:2: error: expected (Fn [_] _), got (Fn [_ _] _)
 ```
 
 ## Linker names
@@ -603,7 +603,7 @@ ___
 ```
 
 ```text
-slarp: line 2: registered with another type than: a
+x.slarp:2: error: registered with another type than: a
 ```
 
 ## main
@@ -649,7 +649,7 @@ ___
 ```
 
 ```text
-slarp: line 2: include not found: nope.slarp
+x.slarp:2: error: include not found: nope.slarp
 ```
 
 ```clojure
@@ -658,7 +658,7 @@ slarp: line 2: include not found: nope.slarp
 ```
 
 ```text
-slarp: line 2: already defined: one
+x.slarp:2: error: already defined: one
 ```
 
 ```clojure
@@ -667,7 +667,7 @@ slarp: line 2: already defined: one
 ```
 
 ```text
-slarp: line 2: def needs a literal or (static T n)
+x.slarp:2: error: def needs a literal or (static T n)
 ```
 
 ```clojure
@@ -676,7 +676,7 @@ slarp: line 2: def needs a literal or (static T n)
 ```
 
 ```text
-slarp: tests/include/../include/one.slarp:line 1: already defined: one
+tests/include/../include/one.slarp:1: error: already defined: one
 ```
 
 ```clojure
@@ -684,7 +684,7 @@ slarp: tests/include/../include/one.slarp:line 1: already defined: one
 ```
 
 ```text
-slarp: tests/include/bad.slarp:line 3: unbound symbol: nope
+tests/include/bad.slarp:3: error: unbound symbol: nope
 ```
 
 ```clojure
@@ -693,7 +693,7 @@ slarp: tests/include/bad.slarp:line 3: unbound symbol: nope
 ```
 
 ```text
-slarp: tests/include/bad.slarp:line 3: unbound symbol: nope
+tests/include/bad.slarp:3: error: unbound symbol: nope
 ```
 
 ```clojure
@@ -701,7 +701,7 @@ slarp: tests/include/bad.slarp:line 3: unbound symbol: nope
 ```
 
 ```text
-slarp: tests/include/missing.slarp:line 2: include not found: nope.slarp
+tests/include/missing.slarp:2: error: include not found: nope.slarp
 ```
 
 ```clojure
@@ -709,7 +709,7 @@ slarp: tests/include/missing.slarp:line 2: include not found: nope.slarp
 ```
 
 ```text
-slarp: tests/include/unclosed.slarp:line 3: unclosed bracket
+tests/include/unclosed.slarp:3: error: unclosed bracket
 ```
 
 ```clojure
@@ -717,7 +717,7 @@ slarp: tests/include/unclosed.slarp:line 3: unclosed bracket
 ```
 
 ```text
-slarp: tests/include/lonely.slarp:line 2: sig without defn: lonely
+tests/include/lonely.slarp:2: error: sig without defn: lonely
 ```
 
 ```clojure
@@ -725,5 +725,5 @@ slarp: tests/include/lonely.slarp:line 2: sig without defn: lonely
 ```
 
 ```text
-slarp: tests/include/lonely.slarp:line 2: Array needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)
+tests/include/lonely.slarp:2: error: Array needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)
 ```

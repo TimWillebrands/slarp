@@ -19,7 +19,7 @@ from there.
 | --- | --- | --- |
 | `LLVM` | The LLVM, by its prefix | The usual places of Homebrew and apt |
 | `SLARP_STD` | The standard library | `std/` next to `slarp` |
-| `SLARP_FILE` | The name of a program on stdin, to find what it includes | The current directory |
+| `SLARP_FILE` | The path of a program on stdin, for errors and to find what it includes | `<stdin>`, and the current directory |
 
 ## From source to MLIR
 
