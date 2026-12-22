@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Usage: tests/conformance.py COMPILER CASES [SEED [COUNT]]
+"""Usage: tests/conformance.py COMPILER [SEED [COUNT]]
 
-Compares the compiler with its Lean model (formal/): CASES prints random
-programs with the model's verdict. The compiler has to give the same error, or
+Compares the compiler with its Lean model: formal/ has a program that prints
+random programs with the verdict of the model. The compiler has to give the same error, or
 accept the program. Accepted programs are also run, on an allocator that poisons
 freed blocks and never reuses them, and have to give the same result with
 nothing leaked and nothing freed twice.
@@ -56,7 +56,7 @@ LINE = MAIN.count("\n") + 1
 
 def compile_one(case):
     verdict, detail, program = case
-    r = subprocess.run([compiler], input=MAIN + program + ")", capture_output=True, text=True)
+    r = subprocess.run([compiler, "mlir"], input=MAIN + program + ")", capture_output=True, text=True)
     want = "slarp: line %d: %s\n" % (LINE, detail) if verdict == "reject" else ""
     if (r.returncode, r.stderr) == (int(verdict == "reject"), want):
         return None
@@ -68,8 +68,7 @@ def build_and_run(name, source):
     path = os.path.join(work, name)
     with open(path + ".slarp", "w") as f:
         f.write(source)
-    subprocess.run([root + "/slarp", path + ".slarp", "-o", path], check=True,
-                   env={**os.environ, "SLARPC": compiler})
+    subprocess.run([compiler, "com", path + ".slarp", "-o", path], check=True)
     return subprocess.run([path], capture_output=True, text=True, timeout=60)
 
 
@@ -95,13 +94,13 @@ def run_trap(numbered):
     return [] if code < 0 else ["%s\n  model:    trap\n  compiled: exit %d" % (case[2], code)]
 
 
-seed = sys.argv[3] if len(sys.argv) > 3 else "1"
-count = sys.argv[4] if len(sys.argv) > 4 else "6000"
+seed = sys.argv[2] if len(sys.argv) > 2 else "1"
+count = sys.argv[3] if len(sys.argv) > 3 else "6000"
 start = time.time()
 with tempfile.TemporaryDirectory() as work, ThreadPoolExecutor(max(1, (os.cpu_count() or 2) // 3)) as pool:
     # A copy, so rebuilding the compiler meanwhile does not mix versions.
-    compiler = shutil.copy(sys.argv[1], work + "/slarpc")
-    out = subprocess.run([sys.argv[2], seed, count], capture_output=True, text=True, check=True).stdout
+    compiler = shutil.copy(sys.argv[1], work + "/slarp")
+    out = subprocess.run([root + "/formal/.lake/build/bin/cases", seed, count], capture_output=True, text=True, check=True).stdout
     everything = [line.split("\t") for line in out.splitlines()]
     cases = [c for c in everything if c[1] != "unsupported"]
     seen = Counter(c[0] for c in cases)

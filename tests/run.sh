@@ -17,14 +17,14 @@ check() { # name expected actual
 # Source must be rejected with this message, exit code 1 and no output.
 rejects() {
     [ "$part" = programs ] && return
-    actual=$(printf '%s' "$1" | $compiler 2>&1; echo "exit $?")
+    actual=$(printf '%s' "$1" | $compiler mlir 2>&1; echo "exit $?")
     check "$1" "slarp: line $2
 exit 1" "$actual"
 }
 
 accepts() {
     [ "$part" = programs ] && return
-    actual=$(printf '%s' "$1" | $compiler 2>&1 >/dev/null; echo "exit $?")
+    actual=$(printf '%s' "$1" | $compiler mlir 2>&1 >/dev/null; echo "exit $?")
     check "$1" "exit 0" "$actual"
 }
 
@@ -38,7 +38,7 @@ rejects_expr() {
 runs() {
     [ "$part" = errors ] && return
     rm -f "build/$1" # or a failed compile would run the previous one
-    SLARPC=$compiler ./slarp "tests/$1.slarp" -o "build/$1"
+    $compiler com "tests/$1.slarp" -o "build/$1"
     check "$1" "$(cat "tests/$1.out")" "$("build/$1"; echo "exit $?")"
 }
 
@@ -47,7 +47,7 @@ traps() {
     [ "$part" = errors ] && return
     rm -f "build/$1"
     printf '%s' "$2" > "build/$1.slarp"
-    SLARPC=$compiler ./slarp "build/$1.slarp" -o "build/$1"
+    $compiler com "build/$1.slarp" -o "build/$1"
     code=$("build/$1" 2>/dev/null; echo $?)
     [ "$code" -gt 128 ] && code=trapped
     check "$1" trapped "$code"
@@ -390,7 +390,7 @@ rejects '(sig main (Fn [Int (Ptr (Ptr Byte)) Int] Int)) (defn main [n v x] n)' "
 # root without the driver, so that is where names are looked up.
 rejects_in() { # source, file:line: message
     [ "$part" = programs ] && return
-    actual=$(printf '%s' "$1" | $compiler 2>&1; echo "exit $?")
+    actual=$(printf '%s' "$1" | $compiler mlir 2>&1; echo "exit $?")
     check "$1" "slarp: $2
 exit 1" "$actual"
 }
@@ -421,14 +421,14 @@ rejects_in '(include "tests/include/unclosed.slarp")' 'tests/include/unclosed.sl
 rejects_in '(include "tests/include/lonely.slarp")' 'tests/include/lonely.slarp:line 2: sig without defn: lonely'
 rejects_in '(include "tests/include/lonely.slarp") (defn lonely [xs] 1)' 'tests/include/lonely.slarp:line 2: Array needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)'
 # What the driver exports: the program's own path, and a directory to fall back on.
-actual=$(printf '%s' '(include "include/bad.slarp")' | SLARP_FILE=tests/x.slarp $compiler 2>&1; echo "exit $?")
+actual=$(printf '%s' '(include "include/bad.slarp")' | SLARP_FILE=tests/x.slarp $compiler mlir 2>&1; echo "exit $?")
 check 'SLARP_FILE' 'slarp: tests/include/bad.slarp:line 3: unbound symbol: nope
 exit 1' "$actual"
 actual=$(printf '%s' '(include "x.slarp") (include "../tests/x.slarp") (def x nope)' |
-    SLARP_FILE=tests/x.slarp $compiler 2>&1; echo "exit $?")
+    SLARP_FILE=tests/x.slarp $compiler mlir 2>&1; echo "exit $?")
 check 'SLARP_FILE itself' 'slarp: line 1: def needs a literal or (static T n)
 exit 1' "$actual"
-actual=$(printf '%s' '(include "bad.slarp")' | SLARP_STD=tests/include $compiler 2>&1; echo "exit $?")
+actual=$(printf '%s' '(include "bad.slarp")' | SLARP_STD=tests/include $compiler mlir 2>&1; echo "exit $?")
 check 'SLARP_STD' 'slarp: tests/include/bad.slarp:line 3: unbound symbol: nope
 exit 1' "$actual"
 
@@ -439,7 +439,7 @@ program() {
     dir=$1 name=$2
     shift 2
     rm -f "build/$dir-$name"
-    SLARPC=$compiler ./slarp "$dir/$name.slarp" -o "build/$dir-$name" < /dev/null
+    $compiler com "$dir/$name.slarp" -o "build/$dir-$name" < /dev/null
     check "$dir/$name" "$(cat "$dir/$name.out")" "$("build/$dir-$name" "$@" 2>&1; echo "exit $?")"
 }
 for name in std linkage include together loud; do

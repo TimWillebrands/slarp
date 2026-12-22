@@ -88,21 +88,19 @@ def run(mutant):
             return "stale", name, "matches %d times" % text.count(old)
         text = text.replace(old, new)
     with tempfile.TemporaryDirectory() as tree:
-        for part in ["tests", "std", "examples"]:
+        for part in ["src", "tests", "std", "examples"]:
             shutil.copytree(os.path.join(root, part), tree + "/" + part)
-        shutil.copy(os.path.join(root, "slarp"), tree)
         os.mkdir(tree + "/build")
-        with open(tree + "/mutant.slarp", "w") as f:
+        with open(tree + "/src/slarpc.slarp", "w") as f:
             f.write(text)
         try:
-            built = subprocess.run(["./slarp", "mutant.slarp", "-o", "build/mutant"], cwd=tree,
-                                   env={**os.environ, "SLARPC": compiler}, capture_output=True,
-                                   text=True, timeout=60)
+            built = subprocess.run([compiler, "com", "src/slarp.slarp", "-o", "mutant"], cwd=tree,
+                                   capture_output=True, text=True, timeout=60)
             if built.returncode:
                 return "stale", name, "does not build: " + built.stderr.strip()[:200]
             # Programs are slow to build, so only for what the errors do not catch.
             for part in ["errors", "programs"]:
-                tests = subprocess.run(["tests/run.sh", "build/mutant", part], cwd=tree,
+                tests = subprocess.run(["tests/run.sh", "./mutant", part], cwd=tree,
                                        capture_output=True, text=True, timeout=60)
                 if tests.returncode:
                     break
@@ -117,7 +115,7 @@ def run(mutant):
 
 with tempfile.TemporaryDirectory() as pinned:
     # A copy, so rebuilding the compiler meanwhile does not mix versions.
-    compiler = shutil.copy(sys.argv[1], pinned + "/slarpc")
+    compiler = shutil.copy(sys.argv[1], pinned + "/slarp")
     part = sys.argv[2] if len(sys.argv) > 2 else ""
     chosen = [("control", "; The Slarp compiler", "; The Slarp compiler")]
     chosen += [m for m in MUTANTS if part in m[0]]

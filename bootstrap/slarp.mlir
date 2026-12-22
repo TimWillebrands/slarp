@@ -550,6 +550,70 @@ llvm.mlir.global internal @"slarp.file-path-len"() : !llvm.array<1000 x i64> {
 llvm.mlir.global internal @"slarp.src-end"(0 : i64) : i64
 llvm.mlir.global internal @"slarp.top-first"(0 : i64) : i64
 llvm.mlir.global internal @"slarp.top-last"(0 : i64) : i64
+func.func private @"fork"() -> i64
+func.func private @"execvp"(!llvm.ptr, !llvm.ptr) -> i64
+func.func private @"waitpid"(i64, !llvm.ptr, i64) -> i64
+func.func private @"alarm"(i64) -> i64
+func.func private @"pipe"(!llvm.ptr) -> i64
+func.func private @"dup2"(i64, i64) -> i64
+func.func private @"creat"(!llvm.ptr, i64) -> i64
+func.func private @"unsetenv"(!llvm.ptr) -> i64
+func.func private @"_exit"(i64) -> ()
+llvm.mlir.global internal @"slarp.cmd-text"() : !llvm.array<1000001 x i8> {
+  %z = llvm.mlir.zero : !llvm.array<1000001 x i8>
+  llvm.return %z : !llvm.array<1000001 x i8>
+}
+llvm.mlir.global internal @"slarp.cmd-len"(0 : i64) : i64
+llvm.mlir.global internal @"slarp.cmd-argv"() : !llvm.array<10001 x !llvm.ptr> {
+  %z = llvm.mlir.zero : !llvm.array<10001 x !llvm.ptr>
+  llvm.return %z : !llvm.array<10001 x !llvm.ptr>
+}
+llvm.mlir.global internal @"slarp.cmd-argc"(0 : i64) : i64
+llvm.mlir.global internal @"slarp.cmd-null"() : !llvm.array<1 x !llvm.ptr> {
+  %z = llvm.mlir.zero : !llvm.array<1 x !llvm.ptr>
+  llvm.return %z : !llvm.array<1 x !llvm.ptr>
+}
+llvm.mlir.global internal @"slarp.cmd-line"() : !llvm.array<1000100 x i8> {
+  %z = llvm.mlir.zero : !llvm.array<1000100 x i8>
+  llvm.return %z : !llvm.array<1000100 x i8>
+}
+llvm.mlir.global internal @"slarp.cmd-timeout"(0 : i64) : i64
+llvm.mlir.global internal @"slarp.cmd-status"() : !llvm.array<8 x i8> {
+  %z = llvm.mlir.zero : !llvm.array<8 x i8>
+  llvm.return %z : !llvm.array<8 x i8>
+}
+llvm.mlir.global internal @"slarp.cmd-code"(0 : i64) : i64
+llvm.mlir.global internal @"slarp.pipe-fds"() : !llvm.array<8 x i8> {
+  %z = llvm.mlir.zero : !llvm.array<8 x i8>
+  llvm.return %z : !llvm.array<8 x i8>
+}
+llvm.mlir.global internal @"slarp.pipe-in"(0 : i64) : i64
+llvm.mlir.global internal @"slarp.pipe-out"(0 : i64) : i64
+func.func private @"mkstemp"(!llvm.ptr) -> i64
+func.func private @"unlink"(!llvm.ptr) -> i64
+func.func private @"lseek"(i64, i64, i64) -> i64
+func.func private @"access"(!llvm.ptr, i64) -> i64
+func.func private @"realpath"(!llvm.ptr, !llvm.ptr) -> !llvm.ptr
+llvm.mlir.global internal @"slarp.temp-path"() : !llvm.array<5000 x i8> {
+  %z = llvm.mlir.zero : !llvm.array<5000 x i8>
+  llvm.return %z : !llvm.array<5000 x i8>
+}
+llvm.mlir.global internal @"slarp.self-path"() : !llvm.array<5000 x i8> {
+  %z = llvm.mlir.zero : !llvm.array<5000 x i8>
+  llvm.return %z : !llvm.array<5000 x i8>
+}
+llvm.mlir.global internal @"slarp.std-path"() : !llvm.array<5000 x i8> {
+  %z = llvm.mlir.zero : !llvm.array<5000 x i8>
+  llvm.return %z : !llvm.array<5000 x i8>
+}
+llvm.mlir.global internal @"slarp.out-path"() : !llvm.array<5000 x i8> {
+  %z = llvm.mlir.zero : !llvm.array<5000 x i8>
+  llvm.return %z : !llvm.array<5000 x i8>
+}
+llvm.mlir.global internal @"slarp.digit"() : !llvm.array<2 x i8> {
+  %z = llvm.mlir.zero : !llvm.array<2 x i8>
+  llvm.return %z : !llvm.array<2 x i8>
+}
 func.func private @"slarp.str-len"(%v1: !llvm.ptr) -> i64 attributes {llvm.linkage = #llvm.linkage<internal>} {
   %one = arith.constant 1 : i64
   %v3 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
@@ -19575,7 +19639,7 @@ func.func private @"slarp.read-program"() -> () attributes {llvm.linkage = #llvm
   func.call @"slarp.read-top"() : () -> ()
   func.return
 }
-func.func @"main"() -> i64 {
+func.func private @"slarp.compile"() -> () attributes {llvm.linkage = #llvm.linkage<internal>} {
   %one = arith.constant 1 : i64
   %v16 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
   %v18 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
@@ -19732,8 +19796,1365 @@ func.func @"main"() -> i64 {
   %v86 = llvm.mlir.addressof @"slarp.out-len" : !llvm.ptr
   %v87 = llvm.load %v86 : !llvm.ptr -> i64
   func.call @"slarp.write-all"(%v84, %v85, %v87) : (i64, !llvm.ptr, i64) -> ()
-  %v88 = arith.constant 0 : i64
-  func.return %v88 : i64
+  func.return
+}
+func.func private @"slarp.cmd-int"(%v1: i64) -> i64 attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v8 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
+  %v13 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
+  %v2 = arith.constant 4294967296 : i64
+  %v3 = arith.remsi %v1, %v2 : i64
+  %v4 = arith.constant 4294967296 : i64
+  %v5 = arith.addi %v3, %v4 : i64
+  %v6 = arith.constant 4294967296 : i64
+  %v7 = arith.remsi %v5, %v6 : i64
+  llvm.store %v7, %v8 : i64, !llvm.ptr
+  %v9 = llvm.load %v8 : !llvm.ptr -> i64
+  %v10 = arith.constant 2147483648 : i64
+  %v11 = arith.cmpi slt, %v9, %v10 : i64
+  scf.if %v11 {
+  %v12 = llvm.load %v8 : !llvm.ptr -> i64
+  llvm.store %v12, %v13 : i64, !llvm.ptr
+  } else {
+  %v14 = llvm.load %v8 : !llvm.ptr -> i64
+  %v15 = arith.constant 4294967296 : i64
+  %v16 = arith.subi %v14, %v15 : i64
+  llvm.store %v16, %v13 : i64, !llvm.ptr
+  }
+  %v17 = llvm.load %v13 : !llvm.ptr -> i64
+  func.return %v17 : i64
+}
+func.func private @"slarp.cstr="(%v1: !llvm.ptr, %v2: !llvm.ptr) -> i1 attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v4 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
+  %v12 = llvm.alloca %one x i1 : (i64) -> !llvm.ptr
+  %v3 = arith.constant 0 : i64
+  llvm.store %v3, %v4 : i64, !llvm.ptr
+  scf.while : () -> () {
+  %v5 = llvm.load %v4 : !llvm.ptr -> i64
+  %v6 = llvm.getelementptr %v1[%v5] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  %v7 = llvm.load %v6 : !llvm.ptr -> i8
+  %v8 = llvm.load %v4 : !llvm.ptr -> i64
+  %v9 = llvm.getelementptr %v2[%v8] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  %v10 = llvm.load %v9 : !llvm.ptr -> i8
+  %v11 = arith.cmpi eq, %v7, %v10 : i8
+  llvm.store %v11, %v12 : i1, !llvm.ptr
+  scf.if %v11 {
+  %v13 = llvm.load %v4 : !llvm.ptr -> i64
+  %v14 = llvm.getelementptr %v1[%v13] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  %v15 = llvm.load %v14 : !llvm.ptr -> i8
+  %v16 = arith.constant 0 : i64
+  %v17 = arith.trunci %v16 : i64 to i8
+  %v18 = arith.cmpi ne, %v15, %v17 : i8
+  llvm.store %v18, %v12 : i1, !llvm.ptr
+  }
+  %v19 = llvm.load %v12 : !llvm.ptr -> i1
+  scf.condition(%v19)
+  } do {
+  %v20 = llvm.load %v4 : !llvm.ptr -> i64
+  %v21 = arith.constant 1 : i64
+  %v22 = arith.addi %v20, %v21 : i64
+  llvm.store %v22, %v4 : i64, !llvm.ptr
+  scf.yield
+  }
+  %v23 = llvm.load %v4 : !llvm.ptr -> i64
+  %v24 = llvm.getelementptr %v1[%v23] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  %v25 = llvm.load %v24 : !llvm.ptr -> i8
+  %v26 = llvm.load %v4 : !llvm.ptr -> i64
+  %v27 = llvm.getelementptr %v2[%v26] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  %v28 = llvm.load %v27 : !llvm.ptr -> i8
+  %v29 = arith.cmpi eq, %v25, %v28 : i8
+  func.return %v29 : i1
+}
+func.func private @"slarp.cstr-len"(%v1: !llvm.ptr) -> i64 attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v3 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
+  %v2 = arith.constant 0 : i64
+  llvm.store %v2, %v3 : i64, !llvm.ptr
+  scf.while : () -> () {
+  %v4 = llvm.load %v3 : !llvm.ptr -> i64
+  %v5 = llvm.getelementptr %v1[%v4] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  %v6 = llvm.load %v5 : !llvm.ptr -> i8
+  %v7 = arith.constant 0 : i64
+  %v8 = arith.trunci %v7 : i64 to i8
+  %v9 = arith.cmpi ne, %v6, %v8 : i8
+  scf.condition(%v9)
+  } do {
+  %v10 = llvm.load %v3 : !llvm.ptr -> i64
+  %v11 = arith.constant 1 : i64
+  %v12 = arith.addi %v10, %v11 : i64
+  llvm.store %v12, %v3 : i64, !llvm.ptr
+  scf.yield
+  }
+  %v13 = llvm.load %v3 : !llvm.ptr -> i64
+  func.return %v13 : i64
+}
+func.func private @"slarp.env-get"(%v1: !llvm.ptr) -> !llvm.ptr attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v6 = llvm.alloca %one x !llvm.ptr : (i64) -> !llvm.ptr
+  %v16 = llvm.alloca %one x !llvm.ptr : (i64) -> !llvm.ptr
+  %v2 = llvm.mlir.addressof @".str570" : !llvm.ptr
+  %v3 = arith.constant 0 : i64
+  %v4 = func.call @"setenv"(%v1, %v2, %v3) : (!llvm.ptr, !llvm.ptr, i64) -> i64
+  %v5 = func.call @"getenv"(%v1) : (!llvm.ptr) -> !llvm.ptr
+  llvm.store %v5, %v6 : !llvm.ptr, !llvm.ptr
+  %v7 = llvm.load %v6 : !llvm.ptr -> !llvm.ptr
+  %v8 = arith.constant 0 : i64
+  %v9 = llvm.getelementptr %v7[%v8] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  %v10 = llvm.load %v9 : !llvm.ptr -> i8
+  %v11 = arith.constant 0 : i64
+  %v12 = arith.trunci %v11 : i64 to i8
+  %v13 = arith.cmpi eq, %v10, %v12 : i8
+  scf.if %v13 {
+  %v14 = func.call @"unsetenv"(%v1) : (!llvm.ptr) -> i64
+  %v15 = llvm.mlir.addressof @".str571" : !llvm.ptr
+  llvm.store %v15, %v16 : !llvm.ptr, !llvm.ptr
+  } else {
+  %v17 = llvm.load %v6 : !llvm.ptr -> !llvm.ptr
+  llvm.store %v17, %v16 : !llvm.ptr, !llvm.ptr
+  }
+  %v18 = llvm.load %v16 : !llvm.ptr -> !llvm.ptr
+  func.return %v18 : !llvm.ptr
+}
+func.func private @"slarp.cmd-put"(%v1: i8) -> () attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v2 = llvm.mlir.addressof @"slarp.cmd-len" : !llvm.ptr
+  %v3 = llvm.load %v2 : !llvm.ptr -> i64
+  %v4 = arith.constant 1000000 : i64
+  %v5 = arith.cmpi sge, %v3, %v4 : i64
+  scf.if %v5 {
+  %v6 = arith.constant 2 : i64
+  %v7 = llvm.mlir.addressof @".str572" : !llvm.ptr
+  %v8 = arith.constant 22 : i64
+  %v9 = func.call @"write"(%v6, %v7, %v8) : (i64, !llvm.ptr, i64) -> i64
+  %v10 = arith.constant 1 : i64
+  func.call @"_exit"(%v10) : (i64) -> ()
+  }
+  %v11 = llvm.mlir.addressof @"slarp.cmd-text" : !llvm.ptr
+  %v12 = llvm.mlir.addressof @"slarp.cmd-len" : !llvm.ptr
+  %v13 = llvm.load %v12 : !llvm.ptr -> i64
+  %v14 = llvm.getelementptr %v11[%v13] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  llvm.store %v1, %v14 : i8, !llvm.ptr
+  %v15 = llvm.mlir.addressof @"slarp.cmd-len" : !llvm.ptr
+  %v16 = llvm.load %v15 : !llvm.ptr -> i64
+  %v17 = arith.constant 1 : i64
+  %v18 = arith.addi %v16, %v17 : i64
+  %v19 = llvm.mlir.addressof @"slarp.cmd-len" : !llvm.ptr
+  llvm.store %v18, %v19 : i64, !llvm.ptr
+  func.return
+}
+func.func private @"slarp.cmd-reset"() -> () attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v1 = arith.constant 0 : i64
+  %v2 = llvm.mlir.addressof @"slarp.cmd-len" : !llvm.ptr
+  llvm.store %v1, %v2 : i64, !llvm.ptr
+  %v3 = arith.constant 0 : i64
+  %v4 = llvm.mlir.addressof @"slarp.cmd-argc" : !llvm.ptr
+  llvm.store %v3, %v4 : i64, !llvm.ptr
+  func.return
+}
+func.func private @"slarp.cmd-arg"(%v1: !llvm.ptr) -> () attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v2 = llvm.mlir.addressof @"slarp.cmd-argc" : !llvm.ptr
+  %v3 = llvm.load %v2 : !llvm.ptr -> i64
+  %v4 = arith.constant 10000 : i64
+  %v5 = arith.cmpi sge, %v3, %v4 : i64
+  scf.if %v5 {
+  %v6 = arith.constant 2 : i64
+  %v7 = llvm.mlir.addressof @".str573" : !llvm.ptr
+  %v8 = arith.constant 24 : i64
+  %v9 = func.call @"write"(%v6, %v7, %v8) : (i64, !llvm.ptr, i64) -> i64
+  %v10 = arith.constant 1 : i64
+  func.call @"_exit"(%v10) : (i64) -> ()
+  }
+  %v11 = llvm.mlir.addressof @"slarp.cmd-argv" : !llvm.ptr
+  %v12 = llvm.mlir.addressof @"slarp.cmd-argc" : !llvm.ptr
+  %v13 = llvm.load %v12 : !llvm.ptr -> i64
+  %v14 = llvm.getelementptr %v11[%v13] : (!llvm.ptr, i64) -> !llvm.ptr, !llvm.ptr
+  %v15 = llvm.mlir.addressof @"slarp.cmd-text" : !llvm.ptr
+  %v16 = llvm.mlir.addressof @"slarp.cmd-len" : !llvm.ptr
+  %v17 = llvm.load %v16 : !llvm.ptr -> i64
+  %v18 = llvm.getelementptr %v15[%v17] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  llvm.store %v18, %v14 : !llvm.ptr, !llvm.ptr
+  %v19 = llvm.mlir.addressof @"slarp.cmd-argc" : !llvm.ptr
+  %v20 = llvm.load %v19 : !llvm.ptr -> i64
+  %v21 = arith.constant 1 : i64
+  %v22 = arith.addi %v20, %v21 : i64
+  %v23 = llvm.mlir.addressof @"slarp.cmd-argc" : !llvm.ptr
+  llvm.store %v22, %v23 : i64, !llvm.ptr
+  %v24 = arith.constant 0 : i64
+  %v25 = arith.trunci %v24 : i64 to i8
+  func.call @"slarp.cmd-put"(%v25) : (i8) -> ()
+  func.call @"slarp.cmd-more"(%v1) : (!llvm.ptr) -> ()
+  func.return
+}
+func.func private @"slarp.cmd-more"(%v1: !llvm.ptr) -> () attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v3 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
+  %v2 = arith.constant 0 : i64
+  llvm.store %v2, %v3 : i64, !llvm.ptr
+  %v4 = llvm.mlir.addressof @"slarp.cmd-len" : !llvm.ptr
+  %v5 = llvm.load %v4 : !llvm.ptr -> i64
+  %v6 = arith.constant 1 : i64
+  %v7 = arith.subi %v5, %v6 : i64
+  %v8 = llvm.mlir.addressof @"slarp.cmd-len" : !llvm.ptr
+  llvm.store %v7, %v8 : i64, !llvm.ptr
+  scf.while : () -> () {
+  %v9 = llvm.load %v3 : !llvm.ptr -> i64
+  %v10 = llvm.getelementptr %v1[%v9] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  %v11 = llvm.load %v10 : !llvm.ptr -> i8
+  %v12 = arith.constant 0 : i64
+  %v13 = arith.trunci %v12 : i64 to i8
+  %v14 = arith.cmpi ne, %v11, %v13 : i8
+  scf.condition(%v14)
+  } do {
+  %v15 = llvm.load %v3 : !llvm.ptr -> i64
+  %v16 = llvm.getelementptr %v1[%v15] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  %v17 = llvm.load %v16 : !llvm.ptr -> i8
+  func.call @"slarp.cmd-put"(%v17) : (i8) -> ()
+  %v18 = llvm.load %v3 : !llvm.ptr -> i64
+  %v19 = arith.constant 1 : i64
+  %v20 = arith.addi %v18, %v19 : i64
+  llvm.store %v20, %v3 : i64, !llvm.ptr
+  scf.yield
+  }
+  %v21 = arith.constant 0 : i64
+  %v22 = arith.trunci %v21 : i64 to i8
+  func.call @"slarp.cmd-put"(%v22) : (i8) -> ()
+  func.return
+}
+func.func private @"slarp.cmd"(%v1: !llvm.ptr) -> () attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v3 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
+  %v2 = arith.constant 0 : i64
+  llvm.store %v2, %v3 : i64, !llvm.ptr
+  %v4 = llvm.mlir.addressof @".str574" : !llvm.ptr
+  func.call @"slarp.cmd-arg"(%v4) : (!llvm.ptr) -> ()
+  scf.while : () -> () {
+  %v5 = llvm.load %v3 : !llvm.ptr -> i64
+  %v6 = llvm.getelementptr %v1[%v5] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  %v7 = llvm.load %v6 : !llvm.ptr -> i8
+  %v8 = arith.constant 0 : i64
+  %v9 = arith.trunci %v8 : i64 to i8
+  %v10 = arith.cmpi ne, %v7, %v9 : i8
+  scf.condition(%v10)
+  } do {
+  %v11 = llvm.load %v3 : !llvm.ptr -> i64
+  %v12 = llvm.getelementptr %v1[%v11] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  %v13 = llvm.load %v12 : !llvm.ptr -> i8
+  %v14 = arith.constant 32 : i8
+  %v15 = arith.cmpi eq, %v13, %v14 : i8
+  scf.if %v15 {
+  %v16 = llvm.mlir.addressof @".str575" : !llvm.ptr
+  func.call @"slarp.cmd-arg"(%v16) : (!llvm.ptr) -> ()
+  } else {
+  %v17 = llvm.mlir.addressof @"slarp.cmd-len" : !llvm.ptr
+  %v18 = llvm.load %v17 : !llvm.ptr -> i64
+  %v19 = arith.constant 1 : i64
+  %v20 = arith.subi %v18, %v19 : i64
+  %v21 = llvm.mlir.addressof @"slarp.cmd-len" : !llvm.ptr
+  llvm.store %v20, %v21 : i64, !llvm.ptr
+  %v22 = llvm.load %v3 : !llvm.ptr -> i64
+  %v23 = llvm.getelementptr %v1[%v22] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  %v24 = llvm.load %v23 : !llvm.ptr -> i8
+  func.call @"slarp.cmd-put"(%v24) : (i8) -> ()
+  %v25 = arith.constant 0 : i64
+  %v26 = arith.trunci %v25 : i64 to i8
+  func.call @"slarp.cmd-put"(%v26) : (i8) -> ()
+  }
+  %v27 = llvm.load %v3 : !llvm.ptr -> i64
+  %v28 = arith.constant 1 : i64
+  %v29 = arith.addi %v27, %v28 : i64
+  llvm.store %v29, %v3 : i64, !llvm.ptr
+  scf.yield
+  }
+  func.return
+}
+func.func private @"slarp.cmd-get"(%v1: i64) -> !llvm.ptr attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v2 = llvm.mlir.addressof @"slarp.cmd-argv" : !llvm.ptr
+  %v3 = llvm.getelementptr %v2[%v1] : (!llvm.ptr, i64) -> !llvm.ptr, !llvm.ptr
+  %v4 = llvm.load %v3 : !llvm.ptr -> !llvm.ptr
+  func.return %v4 : !llvm.ptr
+}
+func.func private @"slarp.cmd-log"() -> () attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v2 = llvm.alloca %one x !llvm.ptr : (i64) -> !llvm.ptr
+  %v4 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
+  %v6 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
+  %v32 = llvm.alloca %one x i8 : (i64) -> !llvm.ptr
+  %v41 = llvm.alloca %one x i8 : (i64) -> !llvm.ptr
+  %v1 = llvm.mlir.addressof @".str576" : !llvm.ptr
+  llvm.store %v1, %v2 : !llvm.ptr, !llvm.ptr
+  %v3 = arith.constant 0 : i64
+  llvm.store %v3, %v4 : i64, !llvm.ptr
+  %v5 = arith.constant 0 : i64
+  llvm.store %v5, %v6 : i64, !llvm.ptr
+  scf.while : () -> () {
+  %v7 = llvm.load %v2 : !llvm.ptr -> !llvm.ptr
+  %v8 = llvm.load %v4 : !llvm.ptr -> i64
+  %v9 = llvm.getelementptr %v7[%v8] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  %v10 = llvm.load %v9 : !llvm.ptr -> i8
+  %v11 = arith.constant 0 : i64
+  %v12 = arith.trunci %v11 : i64 to i8
+  %v13 = arith.cmpi ne, %v10, %v12 : i8
+  scf.condition(%v13)
+  } do {
+  %v14 = llvm.mlir.addressof @"slarp.cmd-line" : !llvm.ptr
+  %v15 = llvm.load %v4 : !llvm.ptr -> i64
+  %v16 = llvm.getelementptr %v14[%v15] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  %v17 = llvm.load %v2 : !llvm.ptr -> !llvm.ptr
+  %v18 = llvm.load %v4 : !llvm.ptr -> i64
+  %v19 = llvm.getelementptr %v17[%v18] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  %v20 = llvm.load %v19 : !llvm.ptr -> i8
+  llvm.store %v20, %v16 : i8, !llvm.ptr
+  %v21 = llvm.load %v4 : !llvm.ptr -> i64
+  %v22 = arith.constant 1 : i64
+  %v23 = arith.addi %v21, %v22 : i64
+  llvm.store %v23, %v4 : i64, !llvm.ptr
+  scf.yield
+  }
+  scf.while : () -> () {
+  %v24 = llvm.load %v6 : !llvm.ptr -> i64
+  %v25 = llvm.mlir.addressof @"slarp.cmd-len" : !llvm.ptr
+  %v26 = llvm.load %v25 : !llvm.ptr -> i64
+  %v27 = arith.cmpi slt, %v24, %v26 : i64
+  scf.condition(%v27)
+  } do {
+  %v28 = llvm.mlir.addressof @"slarp.cmd-text" : !llvm.ptr
+  %v29 = llvm.load %v6 : !llvm.ptr -> i64
+  %v30 = llvm.getelementptr %v28[%v29] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  %v31 = llvm.load %v30 : !llvm.ptr -> i8
+  llvm.store %v31, %v32 : i8, !llvm.ptr
+  %v33 = llvm.mlir.addressof @"slarp.cmd-line" : !llvm.ptr
+  %v34 = llvm.load %v4 : !llvm.ptr -> i64
+  %v35 = llvm.getelementptr %v33[%v34] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  %v36 = llvm.load %v32 : !llvm.ptr -> i8
+  %v37 = arith.constant 0 : i64
+  %v38 = arith.trunci %v37 : i64 to i8
+  %v39 = arith.cmpi eq, %v36, %v38 : i8
+  scf.if %v39 {
+  %v40 = arith.constant 32 : i8
+  llvm.store %v40, %v41 : i8, !llvm.ptr
+  } else {
+  %v42 = llvm.load %v32 : !llvm.ptr -> i8
+  llvm.store %v42, %v41 : i8, !llvm.ptr
+  }
+  %v43 = llvm.load %v41 : !llvm.ptr -> i8
+  llvm.store %v43, %v35 : i8, !llvm.ptr
+  %v44 = llvm.load %v4 : !llvm.ptr -> i64
+  %v45 = arith.constant 1 : i64
+  %v46 = arith.addi %v44, %v45 : i64
+  llvm.store %v46, %v4 : i64, !llvm.ptr
+  %v47 = llvm.load %v6 : !llvm.ptr -> i64
+  %v48 = arith.constant 1 : i64
+  %v49 = arith.addi %v47, %v48 : i64
+  llvm.store %v49, %v6 : i64, !llvm.ptr
+  scf.yield
+  }
+  %v50 = llvm.mlir.addressof @"slarp.cmd-len" : !llvm.ptr
+  %v51 = llvm.load %v50 : !llvm.ptr -> i64
+  %v52 = arith.constant 0 : i64
+  %v53 = arith.cmpi sgt, %v51, %v52 : i64
+  scf.if %v53 {
+  %v54 = llvm.mlir.addressof @"slarp.cmd-line" : !llvm.ptr
+  %v55 = llvm.load %v4 : !llvm.ptr -> i64
+  %v56 = arith.constant 1 : i64
+  %v57 = arith.subi %v55, %v56 : i64
+  %v58 = llvm.getelementptr %v54[%v57] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  %v59 = arith.constant 10 : i8
+  llvm.store %v59, %v58 : i8, !llvm.ptr
+  }
+  %v60 = arith.constant 2 : i64
+  %v61 = llvm.mlir.addressof @"slarp.cmd-line" : !llvm.ptr
+  %v62 = llvm.load %v4 : !llvm.ptr -> i64
+  %v63 = func.call @"write"(%v60, %v61, %v62) : (i64, !llvm.ptr, i64) -> i64
+  func.return
+}
+func.func private @"slarp.cmd-streams"(%v1: i64, %v2: i64, %v3: i64) -> () attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v5 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
+  %v4 = arith.constant 3 : i64
+  llvm.store %v4, %v5 : i64, !llvm.ptr
+  %v6 = arith.constant 0 : i64
+  %v7 = func.call @"dup2"(%v1, %v6) : (i64, i64) -> i64
+  %v8 = arith.constant 2 : i64
+  %v9 = func.call @"dup2"(%v3, %v8) : (i64, i64) -> i64
+  %v10 = arith.constant 1 : i64
+  %v11 = func.call @"dup2"(%v2, %v10) : (i64, i64) -> i64
+  scf.while : () -> () {
+  %v12 = llvm.load %v5 : !llvm.ptr -> i64
+  %v13 = arith.constant 64 : i64
+  %v14 = arith.cmpi slt, %v12, %v13 : i64
+  scf.condition(%v14)
+  } do {
+  %v15 = llvm.load %v5 : !llvm.ptr -> i64
+  %v16 = func.call @"close"(%v15) : (i64) -> i64
+  %v17 = llvm.load %v5 : !llvm.ptr -> i64
+  %v18 = arith.constant 1 : i64
+  %v19 = arith.addi %v17, %v18 : i64
+  llvm.store %v19, %v5 : i64, !llvm.ptr
+  scf.yield
+  }
+  func.return
+}
+func.func private @"slarp.cmd-exec"() -> () attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v1 = llvm.mlir.addressof @"slarp.cmd-argv" : !llvm.ptr
+  %v2 = llvm.mlir.addressof @"slarp.cmd-argc" : !llvm.ptr
+  %v3 = llvm.load %v2 : !llvm.ptr -> i64
+  %v4 = llvm.getelementptr %v1[%v3] : (!llvm.ptr, i64) -> !llvm.ptr, !llvm.ptr
+  %v5 = llvm.mlir.addressof @"slarp.cmd-null" : !llvm.ptr
+  %v6 = arith.constant 0 : i64
+  %v7 = llvm.getelementptr %v5[%v6] : (!llvm.ptr, i64) -> !llvm.ptr, !llvm.ptr
+  %v8 = llvm.load %v7 : !llvm.ptr -> !llvm.ptr
+  llvm.store %v8, %v4 : !llvm.ptr, !llvm.ptr
+  %v9 = arith.constant 0 : i64
+  %v10 = func.call @"slarp.cmd-get"(%v9) : (i64) -> !llvm.ptr
+  %v11 = llvm.mlir.addressof @"slarp.cmd-argv" : !llvm.ptr
+  %v12 = func.call @"execvp"(%v10, %v11) : (!llvm.ptr, !llvm.ptr) -> i64
+  %v13 = arith.constant 2 : i64
+  %v14 = llvm.mlir.addressof @".str577" : !llvm.ptr
+  %v15 = arith.constant 16 : i64
+  %v16 = func.call @"write"(%v13, %v14, %v15) : (i64, !llvm.ptr, i64) -> i64
+  %v17 = arith.constant 2 : i64
+  %v18 = arith.constant 0 : i64
+  %v19 = func.call @"slarp.cmd-get"(%v18) : (i64) -> !llvm.ptr
+  %v20 = arith.constant 0 : i64
+  %v21 = func.call @"slarp.cmd-get"(%v20) : (i64) -> !llvm.ptr
+  %v22 = func.call @"slarp.cstr-len"(%v21) : (!llvm.ptr) -> i64
+  %v23 = func.call @"write"(%v17, %v19, %v22) : (i64, !llvm.ptr, i64) -> i64
+  %v24 = arith.constant 2 : i64
+  %v25 = llvm.mlir.addressof @".str578" : !llvm.ptr
+  %v26 = arith.constant 1 : i64
+  %v27 = func.call @"write"(%v24, %v25, %v26) : (i64, !llvm.ptr, i64) -> i64
+  func.return
+}
+func.func private @"slarp.cmd-start"(%v1: i64, %v2: i64, %v3: i64) -> i64 attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v6 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
+  %v4 = func.call @"fork"() : () -> i64
+  %v5 = func.call @"slarp.cmd-int"(%v4) : (i64) -> i64
+  llvm.store %v5, %v6 : i64, !llvm.ptr
+  %v7 = llvm.load %v6 : !llvm.ptr -> i64
+  %v8 = arith.constant 0 : i64
+  %v9 = arith.cmpi eq, %v7, %v8 : i64
+  scf.if %v9 {
+  func.call @"slarp.cmd-streams"(%v1, %v2, %v3) : (i64, i64, i64) -> ()
+  %v10 = llvm.mlir.addressof @"slarp.cmd-timeout" : !llvm.ptr
+  %v11 = llvm.load %v10 : !llvm.ptr -> i64
+  %v12 = func.call @"alarm"(%v11) : (i64) -> i64
+  func.call @"slarp.cmd-exec"() : () -> ()
+  %v13 = arith.constant 127 : i64
+  func.call @"_exit"(%v13) : (i64) -> ()
+  }
+  %v14 = llvm.load %v6 : !llvm.ptr -> i64
+  %v15 = arith.constant 0 : i64
+  %v16 = arith.cmpi slt, %v14, %v15 : i64
+  scf.if %v16 {
+  %v17 = arith.constant 2 : i64
+  %v18 = llvm.mlir.addressof @".str579" : !llvm.ptr
+  %v19 = arith.constant 17 : i64
+  %v20 = func.call @"write"(%v17, %v18, %v19) : (i64, !llvm.ptr, i64) -> i64
+  %v21 = arith.constant 1 : i64
+  func.call @"_exit"(%v21) : (i64) -> ()
+  }
+  func.call @"slarp.cmd-reset"() : () -> ()
+  %v22 = llvm.load %v6 : !llvm.ptr -> i64
+  func.return %v22 : i64
+}
+func.func private @"slarp.cmd-wait-pid"(%v1: i64) -> i64 attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v6 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
+  %v14 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
+  %v23 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
+  %v2 = llvm.mlir.addressof @"slarp.cmd-status" : !llvm.ptr
+  %v3 = arith.constant 0 : i64
+  %v4 = func.call @"waitpid"(%v1, %v2, %v3) : (i64, !llvm.ptr, i64) -> i64
+  %v5 = func.call @"slarp.cmd-int"(%v4) : (i64) -> i64
+  llvm.store %v5, %v6 : i64, !llvm.ptr
+  %v7 = llvm.mlir.addressof @"slarp.cmd-status" : !llvm.ptr
+  %v8 = arith.constant 0 : i64
+  %v9 = llvm.getelementptr %v7[%v8] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  %v10 = llvm.load %v9 : !llvm.ptr -> i8
+  %v11 = arith.extui %v10 : i8 to i64
+  %v12 = arith.constant 128 : i64
+  %v13 = arith.remsi %v11, %v12 : i64
+  llvm.store %v13, %v14 : i64, !llvm.ptr
+  %v15 = llvm.load %v14 : !llvm.ptr -> i64
+  %v16 = arith.constant 0 : i64
+  %v17 = arith.cmpi eq, %v15, %v16 : i64
+  scf.if %v17 {
+  %v18 = llvm.mlir.addressof @"slarp.cmd-status" : !llvm.ptr
+  %v19 = arith.constant 1 : i64
+  %v20 = llvm.getelementptr %v18[%v19] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  %v21 = llvm.load %v20 : !llvm.ptr -> i8
+  %v22 = arith.extui %v21 : i8 to i64
+  llvm.store %v22, %v23 : i64, !llvm.ptr
+  } else {
+  %v24 = arith.constant 128 : i64
+  %v25 = llvm.load %v14 : !llvm.ptr -> i64
+  %v26 = arith.addi %v24, %v25 : i64
+  llvm.store %v26, %v23 : i64, !llvm.ptr
+  }
+  %v27 = llvm.load %v23 : !llvm.ptr -> i64
+  %v28 = llvm.mlir.addressof @"slarp.cmd-code" : !llvm.ptr
+  llvm.store %v27, %v28 : i64, !llvm.ptr
+  %v29 = llvm.load %v6 : !llvm.ptr -> i64
+  func.return %v29 : i64
+}
+func.func private @"slarp.cmd-wait"(%v1: i64) -> i64 attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v2 = func.call @"slarp.cmd-wait-pid"(%v1) : (i64) -> i64
+  %v3 = llvm.mlir.addressof @"slarp.cmd-code" : !llvm.ptr
+  %v4 = llvm.load %v3 : !llvm.ptr -> i64
+  func.return %v4 : i64
+}
+func.func private @"slarp.cmd-run"() -> i64 attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  func.call @"slarp.cmd-log"() : () -> ()
+  %v1 = arith.constant 0 : i64
+  %v2 = arith.constant 1 : i64
+  %v3 = arith.constant 2 : i64
+  %v4 = func.call @"slarp.cmd-start"(%v1, %v2, %v3) : (i64, i64, i64) -> i64
+  %v5 = func.call @"slarp.cmd-wait"(%v4) : (i64) -> i64
+  func.return %v5 : i64
+}
+func.func private @"slarp.pipe-open"() -> () attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v1 = llvm.mlir.addressof @"slarp.pipe-fds" : !llvm.ptr
+  %v2 = func.call @"pipe"(%v1) : (!llvm.ptr) -> i64
+  %v3 = func.call @"slarp.cmd-int"(%v2) : (i64) -> i64
+  %v4 = arith.constant 0 : i64
+  %v5 = arith.cmpi ne, %v3, %v4 : i64
+  scf.if %v5 {
+  %v6 = arith.constant 2 : i64
+  %v7 = llvm.mlir.addressof @".str580" : !llvm.ptr
+  %v8 = arith.constant 24 : i64
+  %v9 = func.call @"write"(%v6, %v7, %v8) : (i64, !llvm.ptr, i64) -> i64
+  %v10 = arith.constant 1 : i64
+  func.call @"_exit"(%v10) : (i64) -> ()
+  }
+  %v11 = arith.constant 0 : i64
+  %v12 = func.call @"slarp.pipe-fd"(%v11) : (i64) -> i64
+  %v13 = llvm.mlir.addressof @"slarp.pipe-out" : !llvm.ptr
+  llvm.store %v12, %v13 : i64, !llvm.ptr
+  %v14 = arith.constant 4 : i64
+  %v15 = func.call @"slarp.pipe-fd"(%v14) : (i64) -> i64
+  %v16 = llvm.mlir.addressof @"slarp.pipe-in" : !llvm.ptr
+  llvm.store %v15, %v16 : i64, !llvm.ptr
+  func.return
+}
+func.func private @"slarp.pipe-fd"(%v1: i64) -> i64 attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v2 = llvm.mlir.addressof @"slarp.pipe-fds" : !llvm.ptr
+  %v3 = llvm.getelementptr %v2[%v1] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  %v4 = llvm.load %v3 : !llvm.ptr -> i8
+  %v5 = arith.extui %v4 : i8 to i64
+  %v6 = arith.constant 256 : i64
+  %v7 = llvm.mlir.addressof @"slarp.pipe-fds" : !llvm.ptr
+  %v8 = arith.constant 1 : i64
+  %v9 = arith.addi %v1, %v8 : i64
+  %v10 = llvm.getelementptr %v7[%v9] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  %v11 = llvm.load %v10 : !llvm.ptr -> i8
+  %v12 = arith.extui %v11 : i8 to i64
+  %v13 = arith.muli %v6, %v12 : i64
+  %v14 = arith.addi %v5, %v13 : i64
+  func.return %v14 : i64
+}
+func.func private @"slarp.file-open"(%v1: !llvm.ptr) -> i64 attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v2 = arith.constant 0 : i64
+  %v3 = func.call @"open"(%v1, %v2) : (!llvm.ptr, i64) -> i64
+  %v4 = func.call @"slarp.cmd-int"(%v3) : (i64) -> i64
+  func.return %v4 : i64
+}
+func.func private @"slarp.file-create"(%v1: !llvm.ptr) -> i64 attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v2 = arith.constant 420 : i64
+  %v3 = func.call @"creat"(%v1, %v2) : (!llvm.ptr, i64) -> i64
+  %v4 = func.call @"slarp.cmd-int"(%v3) : (i64) -> i64
+  func.return %v4 : i64
+}
+func.func private @"slarp.usage"() -> () attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v1 = llvm.mlir.addressof @".str581" : !llvm.ptr
+  func.call @"slarp.fatal"(%v1) : (!llvm.ptr) -> ()
+  func.return
+}
+func.func private @"slarp.fatal-name"(%v1: !llvm.ptr, %v2: !llvm.ptr) -> () attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v3 = arith.constant 2 : i64
+  %v4 = func.call @"slarp.str-len"(%v1) : (!llvm.ptr) -> i64
+  %v5 = func.call @"write"(%v3, %v1, %v4) : (i64, !llvm.ptr, i64) -> i64
+  %v6 = arith.constant 2 : i64
+  %v7 = func.call @"slarp.str-len"(%v2) : (!llvm.ptr) -> i64
+  %v8 = func.call @"write"(%v6, %v2, %v7) : (i64, !llvm.ptr, i64) -> i64
+  %v9 = llvm.mlir.addressof @".str582" : !llvm.ptr
+  func.call @"slarp.fatal"(%v9) : (!llvm.ptr) -> ()
+  func.return
+}
+func.func private @"slarp.is-empty"(%v1: !llvm.ptr) -> i1 attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v2 = arith.constant 0 : i64
+  %v3 = llvm.getelementptr %v1[%v2] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  %v4 = llvm.load %v3 : !llvm.ptr -> i8
+  %v5 = arith.constant 0 : i64
+  %v6 = arith.trunci %v5 : i64 to i8
+  %v7 = arith.cmpi eq, %v4, %v6 : i8
+  func.return %v7 : i1
+}
+func.func private @"slarp.last-index"(%v1: !llvm.ptr, %v2: i8) -> i64 attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v6 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
+  %v10 = llvm.alloca %one x i1 : (i64) -> !llvm.ptr
+  %v3 = func.call @"slarp.str-len"(%v1) : (!llvm.ptr) -> i64
+  %v4 = arith.constant 1 : i64
+  %v5 = arith.subi %v3, %v4 : i64
+  llvm.store %v5, %v6 : i64, !llvm.ptr
+  scf.while : () -> () {
+  %v7 = llvm.load %v6 : !llvm.ptr -> i64
+  %v8 = arith.constant 0 : i64
+  %v9 = arith.cmpi sge, %v7, %v8 : i64
+  llvm.store %v9, %v10 : i1, !llvm.ptr
+  scf.if %v9 {
+  %v11 = llvm.load %v6 : !llvm.ptr -> i64
+  %v12 = llvm.getelementptr %v1[%v11] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  %v13 = llvm.load %v12 : !llvm.ptr -> i8
+  %v14 = arith.cmpi ne, %v13, %v2 : i8
+  llvm.store %v14, %v10 : i1, !llvm.ptr
+  }
+  %v15 = llvm.load %v10 : !llvm.ptr -> i1
+  scf.condition(%v15)
+  } do {
+  %v16 = llvm.load %v6 : !llvm.ptr -> i64
+  %v17 = arith.constant 1 : i64
+  %v18 = arith.subi %v16, %v17 : i64
+  llvm.store %v18, %v6 : i64, !llvm.ptr
+  scf.yield
+  }
+  %v19 = llvm.load %v6 : !llvm.ptr -> i64
+  func.return %v19 : i64
+}
+func.func private @"slarp.ends-in"(%v1: !llvm.ptr, %v2: !llvm.ptr) -> i1 attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v6 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
+  %v10 = llvm.alloca %one x i1 : (i64) -> !llvm.ptr
+  %v3 = func.call @"slarp.str-len"(%v1) : (!llvm.ptr) -> i64
+  %v4 = func.call @"slarp.str-len"(%v2) : (!llvm.ptr) -> i64
+  %v5 = arith.subi %v3, %v4 : i64
+  llvm.store %v5, %v6 : i64, !llvm.ptr
+  %v7 = llvm.load %v6 : !llvm.ptr -> i64
+  %v8 = arith.constant 0 : i64
+  %v9 = arith.cmpi sge, %v7, %v8 : i64
+  llvm.store %v9, %v10 : i1, !llvm.ptr
+  scf.if %v9 {
+  %v11 = llvm.load %v6 : !llvm.ptr -> i64
+  %v12 = llvm.getelementptr %v1[%v11] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  %v13 = func.call @"slarp.cstr="(%v12, %v2) : (!llvm.ptr, !llvm.ptr) -> i1
+  llvm.store %v13, %v10 : i1, !llvm.ptr
+  }
+  %v14 = llvm.load %v10 : !llvm.ptr -> i1
+  func.return %v14 : i1
+}
+func.func private @"slarp.copy-text"(%v1: !llvm.ptr, %v2: i64, %v3: !llvm.ptr, %v4: i64) -> i64 attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v6 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
+  %v5 = arith.constant 0 : i64
+  llvm.store %v5, %v6 : i64, !llvm.ptr
+  %v7 = arith.addi %v2, %v4 : i64
+  %v8 = arith.constant 4999 : i64
+  func.call @"slarp.check-room"(%v7, %v8) : (i64, i64) -> ()
+  scf.while : () -> () {
+  %v9 = llvm.load %v6 : !llvm.ptr -> i64
+  %v10 = arith.cmpi slt, %v9, %v4 : i64
+  scf.condition(%v10)
+  } do {
+  %v11 = llvm.load %v6 : !llvm.ptr -> i64
+  %v12 = arith.addi %v2, %v11 : i64
+  %v13 = llvm.getelementptr %v1[%v12] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  %v14 = llvm.load %v6 : !llvm.ptr -> i64
+  %v15 = llvm.getelementptr %v3[%v14] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  %v16 = llvm.load %v15 : !llvm.ptr -> i8
+  llvm.store %v16, %v13 : i8, !llvm.ptr
+  %v17 = llvm.load %v6 : !llvm.ptr -> i64
+  %v18 = arith.constant 1 : i64
+  %v19 = arith.addi %v17, %v18 : i64
+  llvm.store %v19, %v6 : i64, !llvm.ptr
+  scf.yield
+  }
+  %v20 = arith.addi %v2, %v4 : i64
+  %v21 = llvm.getelementptr %v1[%v20] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  %v22 = arith.constant 0 : i64
+  %v23 = arith.trunci %v22 : i64 to i8
+  llvm.store %v23, %v21 : i8, !llvm.ptr
+  %v24 = arith.addi %v2, %v4 : i64
+  func.return %v24 : i64
+}
+func.func private @"slarp.is-program"(%v1: !llvm.ptr) -> i1 attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v2 = arith.constant 1 : i64
+  %v3 = func.call @"access"(%v1, %v2) : (!llvm.ptr, i64) -> i64
+  %v4 = func.call @"slarp.from-c-int"(%v3) : (i64) -> i64
+  %v5 = arith.constant 0 : i64
+  %v6 = arith.cmpi eq, %v4, %v5 : i64
+  func.return %v6 : i1
+}
+func.func private @"slarp.search-path"(%v1: !llvm.ptr) -> () attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v4 = llvm.alloca %one x !llvm.ptr : (i64) -> !llvm.ptr
+  %v6 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
+  %v8 = llvm.alloca %one x i1 : (i64) -> !llvm.ptr
+  %v11 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
+  %v18 = llvm.alloca %one x i1 : (i64) -> !llvm.ptr
+  %v39 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
+  %v52 = llvm.alloca %one x i1 : (i64) -> !llvm.ptr
+  %v2 = llvm.mlir.addressof @".str583" : !llvm.ptr
+  %v3 = func.call @"slarp.env-get"(%v2) : (!llvm.ptr) -> !llvm.ptr
+  llvm.store %v3, %v4 : !llvm.ptr, !llvm.ptr
+  %v5 = arith.constant 0 : i64
+  llvm.store %v5, %v6 : i64, !llvm.ptr
+  %v7 = arith.constant 1 : i1
+  llvm.store %v7, %v8 : i1, !llvm.ptr
+  scf.while : () -> () {
+  %v9 = llvm.load %v8 : !llvm.ptr -> i1
+  scf.condition(%v9)
+  } do {
+  %v10 = llvm.load %v6 : !llvm.ptr -> i64
+  llvm.store %v10, %v11 : i64, !llvm.ptr
+  scf.while : () -> () {
+  %v12 = llvm.load %v4 : !llvm.ptr -> !llvm.ptr
+  %v13 = llvm.load %v11 : !llvm.ptr -> i64
+  %v14 = llvm.getelementptr %v12[%v13] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  %v15 = llvm.load %v14 : !llvm.ptr -> i8
+  %v16 = arith.constant 58 : i8
+  %v17 = arith.cmpi ne, %v15, %v16 : i8
+  llvm.store %v17, %v18 : i1, !llvm.ptr
+  scf.if %v17 {
+  %v19 = llvm.load %v4 : !llvm.ptr -> !llvm.ptr
+  %v20 = llvm.load %v11 : !llvm.ptr -> i64
+  %v21 = llvm.getelementptr %v19[%v20] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  %v22 = llvm.load %v21 : !llvm.ptr -> i8
+  %v23 = arith.constant 0 : i64
+  %v24 = arith.trunci %v23 : i64 to i8
+  %v25 = arith.cmpi ne, %v22, %v24 : i8
+  llvm.store %v25, %v18 : i1, !llvm.ptr
+  }
+  %v26 = llvm.load %v18 : !llvm.ptr -> i1
+  scf.condition(%v26)
+  } do {
+  %v27 = llvm.load %v11 : !llvm.ptr -> i64
+  %v28 = arith.constant 1 : i64
+  %v29 = arith.addi %v27, %v28 : i64
+  llvm.store %v29, %v11 : i64, !llvm.ptr
+  scf.yield
+  }
+  %v30 = llvm.mlir.addressof @"slarp.self-path" : !llvm.ptr
+  %v31 = arith.constant 0 : i64
+  %v32 = llvm.load %v4 : !llvm.ptr -> !llvm.ptr
+  %v33 = llvm.load %v6 : !llvm.ptr -> i64
+  %v34 = llvm.getelementptr %v32[%v33] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  %v35 = llvm.load %v11 : !llvm.ptr -> i64
+  %v36 = llvm.load %v6 : !llvm.ptr -> i64
+  %v37 = arith.subi %v35, %v36 : i64
+  %v38 = func.call @"slarp.copy-text"(%v30, %v31, %v34, %v37) : (!llvm.ptr, i64, !llvm.ptr, i64) -> i64
+  llvm.store %v38, %v39 : i64, !llvm.ptr
+  %v40 = llvm.mlir.addressof @"slarp.self-path" : !llvm.ptr
+  %v41 = llvm.mlir.addressof @"slarp.self-path" : !llvm.ptr
+  %v42 = llvm.load %v39 : !llvm.ptr -> i64
+  %v43 = llvm.mlir.addressof @".str584" : !llvm.ptr
+  %v44 = arith.constant 1 : i64
+  %v45 = func.call @"slarp.copy-text"(%v41, %v42, %v43, %v44) : (!llvm.ptr, i64, !llvm.ptr, i64) -> i64
+  %v46 = func.call @"slarp.str-len"(%v1) : (!llvm.ptr) -> i64
+  %v47 = func.call @"slarp.copy-text"(%v40, %v45, %v1, %v46) : (!llvm.ptr, i64, !llvm.ptr, i64) -> i64
+  %v48 = llvm.mlir.addressof @"slarp.self-path" : !llvm.ptr
+  %v49 = func.call @"slarp.is-program"(%v48) : (!llvm.ptr) -> i1
+  %v50 = arith.constant 1 : i1
+  %v51 = arith.xori %v49, %v50 : i1
+  llvm.store %v51, %v52 : i1, !llvm.ptr
+  scf.if %v51 {
+  %v53 = llvm.load %v4 : !llvm.ptr -> !llvm.ptr
+  %v54 = llvm.load %v11 : !llvm.ptr -> i64
+  %v55 = llvm.getelementptr %v53[%v54] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  %v56 = llvm.load %v55 : !llvm.ptr -> i8
+  %v57 = arith.constant 58 : i8
+  %v58 = arith.cmpi eq, %v56, %v57 : i8
+  llvm.store %v58, %v52 : i1, !llvm.ptr
+  }
+  %v59 = llvm.load %v52 : !llvm.ptr -> i1
+  llvm.store %v59, %v8 : i1, !llvm.ptr
+  %v60 = llvm.load %v11 : !llvm.ptr -> i64
+  %v61 = arith.constant 1 : i64
+  %v62 = arith.addi %v60, %v61 : i64
+  llvm.store %v62, %v6 : i64, !llvm.ptr
+  scf.yield
+  }
+  func.return
+}
+func.func private @"slarp.find-std"(%v1: !llvm.ptr) -> () attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v2 = llvm.mlir.addressof @".str585" : !llvm.ptr
+  %v3 = func.call @"slarp.env-get"(%v2) : (!llvm.ptr) -> !llvm.ptr
+  %v4 = func.call @"slarp.is-empty"(%v3) : (!llvm.ptr) -> i1
+  scf.if %v4 {
+  %v5 = arith.constant 47 : i8
+  %v6 = func.call @"slarp.last-index"(%v1, %v5) : (!llvm.ptr, i8) -> i64
+  %v7 = arith.constant 0 : i64
+  %v8 = arith.cmpi slt, %v6, %v7 : i64
+  scf.if %v8 {
+  func.call @"slarp.search-path"(%v1) : (!llvm.ptr) -> ()
+  } else {
+  %v9 = llvm.mlir.addressof @"slarp.self-path" : !llvm.ptr
+  %v10 = arith.constant 0 : i64
+  %v11 = func.call @"slarp.str-len"(%v1) : (!llvm.ptr) -> i64
+  %v12 = func.call @"slarp.copy-text"(%v9, %v10, %v1, %v11) : (!llvm.ptr, i64, !llvm.ptr, i64) -> i64
+  }
+  %v13 = llvm.mlir.addressof @"slarp.self-path" : !llvm.ptr
+  %v14 = func.call @"slarp.is-program"(%v13) : (!llvm.ptr) -> i1
+  scf.if %v14 {
+  %v15 = llvm.mlir.addressof @"slarp.self-path" : !llvm.ptr
+  %v16 = llvm.mlir.addressof @"slarp.std-path" : !llvm.ptr
+  %v17 = func.call @"realpath"(%v15, %v16) : (!llvm.ptr, !llvm.ptr) -> !llvm.ptr
+  %v18 = llvm.mlir.addressof @"slarp.std-path" : !llvm.ptr
+  %v19 = llvm.mlir.addressof @"slarp.std-path" : !llvm.ptr
+  %v20 = arith.constant 47 : i8
+  %v21 = func.call @"slarp.last-index"(%v19, %v20) : (!llvm.ptr, i8) -> i64
+  %v22 = arith.constant 1 : i64
+  %v23 = arith.addi %v21, %v22 : i64
+  %v24 = llvm.mlir.addressof @".str586" : !llvm.ptr
+  %v25 = arith.constant 3 : i64
+  %v26 = func.call @"slarp.copy-text"(%v18, %v23, %v24, %v25) : (!llvm.ptr, i64, !llvm.ptr, i64) -> i64
+  %v27 = llvm.mlir.addressof @".str587" : !llvm.ptr
+  %v28 = llvm.mlir.addressof @"slarp.std-path" : !llvm.ptr
+  %v29 = arith.constant 1 : i64
+  %v30 = func.call @"setenv"(%v27, %v28, %v29) : (!llvm.ptr, !llvm.ptr, i64) -> i64
+  }
+  }
+  func.return
+}
+func.func private @"slarp.has-mlir"(%v1: !llvm.ptr) -> i1 attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v6 = llvm.alloca %one x i1 : (i64) -> !llvm.ptr
+  func.call @"slarp.cmd-arg"(%v1) : (!llvm.ptr) -> ()
+  %v2 = llvm.mlir.addressof @".str588" : !llvm.ptr
+  func.call @"slarp.cmd-more"(%v2) : (!llvm.ptr) -> ()
+  %v3 = arith.constant 0 : i64
+  %v4 = func.call @"slarp.cmd-get"(%v3) : (i64) -> !llvm.ptr
+  %v5 = func.call @"slarp.is-program"(%v4) : (!llvm.ptr) -> i1
+  llvm.store %v5, %v6 : i1, !llvm.ptr
+  func.call @"slarp.cmd-reset"() : () -> ()
+  %v7 = llvm.load %v6 : !llvm.ptr -> i1
+  func.return %v7 : i1
+}
+func.func private @"slarp.llvm-prefix"() -> !llvm.ptr attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v3 = llvm.alloca %one x !llvm.ptr : (i64) -> !llvm.ptr
+  %v9 = llvm.alloca %one x !llvm.ptr : (i64) -> !llvm.ptr
+  %v13 = llvm.alloca %one x !llvm.ptr : (i64) -> !llvm.ptr
+  %v17 = llvm.alloca %one x !llvm.ptr : (i64) -> !llvm.ptr
+  %v21 = llvm.alloca %one x !llvm.ptr : (i64) -> !llvm.ptr
+  %v25 = llvm.alloca %one x !llvm.ptr : (i64) -> !llvm.ptr
+  %v1 = llvm.mlir.addressof @".str589" : !llvm.ptr
+  %v2 = func.call @"slarp.env-get"(%v1) : (!llvm.ptr) -> !llvm.ptr
+  llvm.store %v2, %v3 : !llvm.ptr, !llvm.ptr
+  %v4 = llvm.load %v3 : !llvm.ptr -> !llvm.ptr
+  %v5 = func.call @"slarp.is-empty"(%v4) : (!llvm.ptr) -> i1
+  %v6 = arith.constant 1 : i1
+  %v7 = arith.xori %v5, %v6 : i1
+  scf.if %v7 {
+  %v8 = llvm.load %v3 : !llvm.ptr -> !llvm.ptr
+  llvm.store %v8, %v9 : !llvm.ptr, !llvm.ptr
+  } else {
+  %v10 = llvm.mlir.addressof @".str590" : !llvm.ptr
+  %v11 = func.call @"slarp.has-mlir"(%v10) : (!llvm.ptr) -> i1
+  scf.if %v11 {
+  %v12 = llvm.mlir.addressof @".str591" : !llvm.ptr
+  llvm.store %v12, %v13 : !llvm.ptr, !llvm.ptr
+  } else {
+  %v14 = llvm.mlir.addressof @".str592" : !llvm.ptr
+  %v15 = func.call @"slarp.has-mlir"(%v14) : (!llvm.ptr) -> i1
+  scf.if %v15 {
+  %v16 = llvm.mlir.addressof @".str593" : !llvm.ptr
+  llvm.store %v16, %v17 : !llvm.ptr, !llvm.ptr
+  } else {
+  %v18 = llvm.mlir.addressof @".str594" : !llvm.ptr
+  %v19 = func.call @"slarp.has-mlir"(%v18) : (!llvm.ptr) -> i1
+  scf.if %v19 {
+  %v20 = llvm.mlir.addressof @".str595" : !llvm.ptr
+  llvm.store %v20, %v21 : !llvm.ptr, !llvm.ptr
+  } else {
+  %v22 = llvm.mlir.addressof @".str596" : !llvm.ptr
+  %v23 = func.call @"slarp.has-mlir"(%v22) : (!llvm.ptr) -> i1
+  scf.if %v23 {
+  %v24 = llvm.mlir.addressof @".str597" : !llvm.ptr
+  llvm.store %v24, %v25 : !llvm.ptr, !llvm.ptr
+  } else {
+  %v26 = llvm.mlir.addressof @".str598" : !llvm.ptr
+  func.call @"slarp.fatal"(%v26) : (!llvm.ptr) -> ()
+  %v27 = llvm.mlir.addressof @".str599" : !llvm.ptr
+  llvm.store %v27, %v25 : !llvm.ptr, !llvm.ptr
+  }
+  %v28 = llvm.load %v25 : !llvm.ptr -> !llvm.ptr
+  llvm.store %v28, %v21 : !llvm.ptr, !llvm.ptr
+  }
+  %v29 = llvm.load %v21 : !llvm.ptr -> !llvm.ptr
+  llvm.store %v29, %v17 : !llvm.ptr, !llvm.ptr
+  }
+  %v30 = llvm.load %v17 : !llvm.ptr -> !llvm.ptr
+  llvm.store %v30, %v13 : !llvm.ptr, !llvm.ptr
+  }
+  %v31 = llvm.load %v13 : !llvm.ptr -> !llvm.ptr
+  llvm.store %v31, %v9 : !llvm.ptr, !llvm.ptr
+  }
+  %v32 = llvm.load %v9 : !llvm.ptr -> !llvm.ptr
+  func.return %v32 : !llvm.ptr
+}
+func.func private @"slarp.llvm"(%v1: !llvm.ptr) -> () attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v3 = llvm.alloca %one x !llvm.ptr : (i64) -> !llvm.ptr
+  %v2 = func.call @"slarp.llvm-prefix"() : () -> !llvm.ptr
+  llvm.store %v2, %v3 : !llvm.ptr, !llvm.ptr
+  %v4 = llvm.load %v3 : !llvm.ptr -> !llvm.ptr
+  func.call @"slarp.cmd-arg"(%v4) : (!llvm.ptr) -> ()
+  %v5 = llvm.mlir.addressof @".str600" : !llvm.ptr
+  func.call @"slarp.cmd-more"(%v5) : (!llvm.ptr) -> ()
+  func.call @"slarp.cmd-more"(%v1) : (!llvm.ptr) -> ()
+  func.return
+}
+func.func private @"slarp.start-compile"(%v1: i64, %v2: i64, %v3: !llvm.ptr) -> i64 attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v6 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
+  %v4 = func.call @"fork"() : () -> i64
+  %v5 = func.call @"slarp.from-c-int"(%v4) : (i64) -> i64
+  llvm.store %v5, %v6 : i64, !llvm.ptr
+  %v7 = llvm.load %v6 : !llvm.ptr -> i64
+  %v8 = arith.constant 0 : i64
+  %v9 = arith.cmpi slt, %v7, %v8 : i64
+  scf.if %v9 {
+  %v10 = llvm.mlir.addressof @".str601" : !llvm.ptr
+  func.call @"slarp.fatal"(%v10) : (!llvm.ptr) -> ()
+  }
+  %v11 = llvm.load %v6 : !llvm.ptr -> i64
+  %v12 = arith.constant 0 : i64
+  %v13 = arith.cmpi eq, %v11, %v12 : i64
+  scf.if %v13 {
+  %v14 = arith.constant 2 : i64
+  func.call @"slarp.cmd-streams"(%v1, %v2, %v14) : (i64, i64, i64) -> ()
+  %v15 = llvm.mlir.addressof @".str602" : !llvm.ptr
+  %v16 = arith.constant 1 : i64
+  %v17 = func.call @"setenv"(%v15, %v3, %v16) : (!llvm.ptr, !llvm.ptr, i64) -> i64
+  func.call @"slarp.compile"() : () -> ()
+  %v18 = arith.constant 0 : i64
+  func.call @"exit"(%v18) : (i64) -> ()
+  }
+  %v19 = llvm.load %v6 : !llvm.ptr -> i64
+  func.return %v19 : i64
+}
+func.func private @"slarp.open-source"(%v1: !llvm.ptr) -> i64 attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v3 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
+  %v2 = func.call @"slarp.file-open"(%v1) : (!llvm.ptr) -> i64
+  llvm.store %v2, %v3 : i64, !llvm.ptr
+  %v4 = llvm.load %v3 : !llvm.ptr -> i64
+  %v5 = arith.constant 0 : i64
+  %v6 = arith.cmpi slt, %v4, %v5 : i64
+  scf.if %v6 {
+  %v7 = llvm.mlir.addressof @".str603" : !llvm.ptr
+  func.call @"slarp.fatal-name"(%v7, %v1) : (!llvm.ptr, !llvm.ptr) -> ()
+  }
+  %v8 = llvm.load %v3 : !llvm.ptr -> i64
+  func.return %v8 : i64
+}
+func.func private @"slarp.open-temp"() -> i64 attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v3 = llvm.alloca %one x !llvm.ptr : (i64) -> !llvm.ptr
+  %v7 = llvm.alloca %one x !llvm.ptr : (i64) -> !llvm.ptr
+  %v10 = llvm.alloca %one x !llvm.ptr : (i64) -> !llvm.ptr
+  %v17 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
+  %v26 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
+  %v1 = llvm.mlir.addressof @".str604" : !llvm.ptr
+  %v2 = func.call @"slarp.env-get"(%v1) : (!llvm.ptr) -> !llvm.ptr
+  llvm.store %v2, %v3 : !llvm.ptr, !llvm.ptr
+  %v4 = llvm.load %v3 : !llvm.ptr -> !llvm.ptr
+  %v5 = func.call @"slarp.is-empty"(%v4) : (!llvm.ptr) -> i1
+  scf.if %v5 {
+  %v6 = llvm.mlir.addressof @".str605" : !llvm.ptr
+  llvm.store %v6, %v7 : !llvm.ptr, !llvm.ptr
+  } else {
+  %v8 = llvm.load %v3 : !llvm.ptr -> !llvm.ptr
+  llvm.store %v8, %v7 : !llvm.ptr, !llvm.ptr
+  }
+  %v9 = llvm.load %v7 : !llvm.ptr -> !llvm.ptr
+  llvm.store %v9, %v10 : !llvm.ptr, !llvm.ptr
+  %v11 = llvm.mlir.addressof @"slarp.temp-path" : !llvm.ptr
+  %v12 = arith.constant 0 : i64
+  %v13 = llvm.load %v10 : !llvm.ptr -> !llvm.ptr
+  %v14 = llvm.load %v10 : !llvm.ptr -> !llvm.ptr
+  %v15 = func.call @"slarp.str-len"(%v14) : (!llvm.ptr) -> i64
+  %v16 = func.call @"slarp.copy-text"(%v11, %v12, %v13, %v15) : (!llvm.ptr, i64, !llvm.ptr, i64) -> i64
+  llvm.store %v16, %v17 : i64, !llvm.ptr
+  %v18 = llvm.mlir.addressof @"slarp.temp-path" : !llvm.ptr
+  %v19 = llvm.load %v17 : !llvm.ptr -> i64
+  %v20 = llvm.mlir.addressof @".str606" : !llvm.ptr
+  %v21 = arith.constant 13 : i64
+  %v22 = func.call @"slarp.copy-text"(%v18, %v19, %v20, %v21) : (!llvm.ptr, i64, !llvm.ptr, i64) -> i64
+  %v23 = llvm.mlir.addressof @"slarp.temp-path" : !llvm.ptr
+  %v24 = func.call @"mkstemp"(%v23) : (!llvm.ptr) -> i64
+  %v25 = func.call @"slarp.from-c-int"(%v24) : (i64) -> i64
+  llvm.store %v25, %v26 : i64, !llvm.ptr
+  %v27 = llvm.load %v26 : !llvm.ptr -> i64
+  %v28 = arith.constant 0 : i64
+  %v29 = arith.cmpi slt, %v27, %v28 : i64
+  scf.if %v29 {
+  %v30 = llvm.mlir.addressof @".str607" : !llvm.ptr
+  %v31 = llvm.load %v10 : !llvm.ptr -> !llvm.ptr
+  func.call @"slarp.fatal-name"(%v30, %v31) : (!llvm.ptr, !llvm.ptr) -> ()
+  }
+  %v32 = llvm.mlir.addressof @"slarp.temp-path" : !llvm.ptr
+  %v33 = func.call @"unlink"(%v32) : (!llvm.ptr) -> i64
+  %v34 = llvm.load %v26 : !llvm.ptr -> i64
+  func.return %v34 : i64
+}
+func.func private @"slarp.check-step"(%v1: i64, %v2: !llvm.ptr) -> () attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v3 = arith.constant 128 : i64
+  %v4 = arith.cmpi sgt, %v1, %v3 : i64
+  scf.if %v4 {
+  %v5 = llvm.mlir.addressof @".str608" : !llvm.ptr
+  func.call @"slarp.fatal-name"(%v5, %v2) : (!llvm.ptr, !llvm.ptr) -> ()
+  }
+  %v6 = arith.constant 0 : i64
+  %v7 = arith.cmpi ne, %v1, %v6 : i64
+  scf.if %v7 {
+  %v8 = arith.constant 1 : i64
+  func.call @"exit"(%v8) : (i64) -> ()
+  }
+  func.return
+}
+func.func private @"slarp.to-llvm"(%v1: !llvm.ptr) -> i64 attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v3 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
+  %v5 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
+  %v7 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
+  %v9 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
+  %v31 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
+  %v34 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
+  %v44 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
+  %v2 = func.call @"slarp.open-source"(%v1) : (!llvm.ptr) -> i64
+  llvm.store %v2, %v3 : i64, !llvm.ptr
+  %v4 = func.call @"slarp.open-temp"() : () -> i64
+  llvm.store %v4, %v5 : i64, !llvm.ptr
+  %v6 = llvm.load %v3 : !llvm.ptr -> i64
+  llvm.store %v6, %v7 : i64, !llvm.ptr
+  %v8 = arith.constant 0 : i64
+  llvm.store %v8, %v9 : i64, !llvm.ptr
+  %v10 = llvm.mlir.addressof @".str609" : !llvm.ptr
+  %v11 = func.call @"slarp.ends-in"(%v1, %v10) : (!llvm.ptr, !llvm.ptr) -> i1
+  %v12 = arith.constant 1 : i1
+  %v13 = arith.xori %v11, %v12 : i1
+  scf.if %v13 {
+  func.call @"slarp.pipe-open"() : () -> ()
+  %v14 = llvm.mlir.addressof @"slarp.pipe-out" : !llvm.ptr
+  %v15 = llvm.load %v14 : !llvm.ptr -> i64
+  llvm.store %v15, %v7 : i64, !llvm.ptr
+  %v16 = llvm.load %v3 : !llvm.ptr -> i64
+  %v17 = llvm.mlir.addressof @"slarp.pipe-in" : !llvm.ptr
+  %v18 = llvm.load %v17 : !llvm.ptr -> i64
+  %v19 = func.call @"slarp.start-compile"(%v16, %v18, %v1) : (i64, i64, !llvm.ptr) -> i64
+  llvm.store %v19, %v9 : i64, !llvm.ptr
+  %v20 = llvm.mlir.addressof @"slarp.pipe-in" : !llvm.ptr
+  %v21 = llvm.load %v20 : !llvm.ptr -> i64
+  %v22 = func.call @"close"(%v21) : (i64) -> i64
+  }
+  func.call @"slarp.pipe-open"() : () -> ()
+  %v23 = llvm.mlir.addressof @".str610" : !llvm.ptr
+  func.call @"slarp.llvm"(%v23) : (!llvm.ptr) -> ()
+  %v24 = llvm.mlir.addressof @".str611" : !llvm.ptr
+  func.call @"slarp.cmd"(%v24) : (!llvm.ptr) -> ()
+  %v25 = llvm.mlir.addressof @".str612" : !llvm.ptr
+  func.call @"slarp.cmd"(%v25) : (!llvm.ptr) -> ()
+  %v26 = llvm.load %v7 : !llvm.ptr -> i64
+  %v27 = llvm.mlir.addressof @"slarp.pipe-in" : !llvm.ptr
+  %v28 = llvm.load %v27 : !llvm.ptr -> i64
+  %v29 = arith.constant 2 : i64
+  %v30 = func.call @"slarp.cmd-start"(%v26, %v28, %v29) : (i64, i64, i64) -> i64
+  llvm.store %v30, %v31 : i64, !llvm.ptr
+  %v32 = llvm.mlir.addressof @"slarp.pipe-out" : !llvm.ptr
+  %v33 = llvm.load %v32 : !llvm.ptr -> i64
+  llvm.store %v33, %v34 : i64, !llvm.ptr
+  %v35 = llvm.mlir.addressof @"slarp.pipe-in" : !llvm.ptr
+  %v36 = llvm.load %v35 : !llvm.ptr -> i64
+  %v37 = func.call @"close"(%v36) : (i64) -> i64
+  %v38 = llvm.mlir.addressof @".str613" : !llvm.ptr
+  func.call @"slarp.llvm"(%v38) : (!llvm.ptr) -> ()
+  %v39 = llvm.mlir.addressof @".str614" : !llvm.ptr
+  func.call @"slarp.cmd"(%v39) : (!llvm.ptr) -> ()
+  %v40 = llvm.load %v34 : !llvm.ptr -> i64
+  %v41 = llvm.load %v5 : !llvm.ptr -> i64
+  %v42 = arith.constant 2 : i64
+  %v43 = func.call @"slarp.cmd-start"(%v40, %v41, %v42) : (i64, i64, i64) -> i64
+  llvm.store %v43, %v44 : i64, !llvm.ptr
+  %v45 = llvm.load %v34 : !llvm.ptr -> i64
+  %v46 = func.call @"close"(%v45) : (i64) -> i64
+  %v47 = llvm.load %v3 : !llvm.ptr -> i64
+  %v48 = func.call @"close"(%v47) : (i64) -> i64
+  %v49 = llvm.load %v7 : !llvm.ptr -> i64
+  %v50 = llvm.load %v3 : !llvm.ptr -> i64
+  %v51 = arith.cmpi ne, %v49, %v50 : i64
+  scf.if %v51 {
+  %v52 = llvm.load %v7 : !llvm.ptr -> i64
+  %v53 = func.call @"close"(%v52) : (i64) -> i64
+  }
+  %v54 = llvm.load %v9 : !llvm.ptr -> i64
+  %v55 = arith.constant 0 : i64
+  %v56 = arith.cmpi ne, %v54, %v55 : i64
+  scf.if %v56 {
+  %v57 = llvm.load %v9 : !llvm.ptr -> i64
+  %v58 = func.call @"slarp.cmd-wait"(%v57) : (i64) -> i64
+  %v59 = llvm.mlir.addressof @".str615" : !llvm.ptr
+  func.call @"slarp.check-step"(%v58, %v59) : (i64, !llvm.ptr) -> ()
+  }
+  %v60 = llvm.load %v31 : !llvm.ptr -> i64
+  %v61 = func.call @"slarp.cmd-wait"(%v60) : (i64) -> i64
+  %v62 = llvm.mlir.addressof @".str616" : !llvm.ptr
+  func.call @"slarp.check-step"(%v61, %v62) : (i64, !llvm.ptr) -> ()
+  %v63 = llvm.load %v44 : !llvm.ptr -> i64
+  %v64 = func.call @"slarp.cmd-wait"(%v63) : (i64) -> i64
+  %v65 = llvm.mlir.addressof @".str617" : !llvm.ptr
+  func.call @"slarp.check-step"(%v64, %v65) : (i64, !llvm.ptr) -> ()
+  %v66 = llvm.load %v5 : !llvm.ptr -> i64
+  %v67 = arith.constant 0 : i64
+  %v68 = arith.constant 0 : i64
+  %v69 = func.call @"lseek"(%v66, %v67, %v68) : (i64, i64, i64) -> i64
+  %v70 = llvm.load %v5 : !llvm.ptr -> i64
+  func.return %v70 : i64
+}
+func.func private @"slarp.run-program"(%v1: !llvm.ptr, %v2: i64, %v3: !llvm.ptr, %v4: i64) -> () attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v6 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
+  %v7 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
+  %v5 = func.call @"slarp.to-llvm"(%v1) : (!llvm.ptr) -> i64
+  llvm.store %v5, %v6 : i64, !llvm.ptr
+  llvm.store %v4, %v7 : i64, !llvm.ptr
+  %v8 = llvm.mlir.addressof @".str618" : !llvm.ptr
+  func.call @"slarp.llvm"(%v8) : (!llvm.ptr) -> ()
+  %v9 = llvm.mlir.addressof @".str619" : !llvm.ptr
+  func.call @"slarp.cmd-arg"(%v9) : (!llvm.ptr) -> ()
+  %v10 = llvm.load %v6 : !llvm.ptr -> i64
+  func.call @"slarp.cmd-digits"(%v10) : (i64) -> ()
+  scf.while : () -> () {
+  %v11 = llvm.load %v7 : !llvm.ptr -> i64
+  %v12 = arith.cmpi slt, %v11, %v2 : i64
+  scf.condition(%v12)
+  } do {
+  %v13 = llvm.load %v7 : !llvm.ptr -> i64
+  %v14 = llvm.getelementptr %v3[%v13] : (!llvm.ptr, i64) -> !llvm.ptr, !llvm.ptr
+  %v15 = llvm.load %v14 : !llvm.ptr -> !llvm.ptr
+  func.call @"slarp.cmd-arg"(%v15) : (!llvm.ptr) -> ()
+  %v16 = llvm.load %v7 : !llvm.ptr -> i64
+  %v17 = arith.constant 1 : i64
+  %v18 = arith.addi %v16, %v17 : i64
+  llvm.store %v18, %v7 : i64, !llvm.ptr
+  scf.yield
+  }
+  func.call @"slarp.cmd-exec"() : () -> ()
+  %v19 = arith.constant 127 : i64
+  func.call @"exit"(%v19) : (i64) -> ()
+  func.return
+}
+func.func private @"slarp.cmd-digits"(%v1: i64) -> () attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v2 = arith.constant 10 : i64
+  %v3 = arith.cmpi sge, %v1, %v2 : i64
+  scf.if %v3 {
+  %v4 = arith.constant 10 : i64
+  %v5 = arith.divsi %v1, %v4 : i64
+  func.call @"slarp.cmd-digits"(%v5) : (i64) -> ()
+  }
+  %v6 = llvm.mlir.addressof @"slarp.digit" : !llvm.ptr
+  %v7 = arith.constant 0 : i64
+  %v8 = llvm.getelementptr %v6[%v7] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  %v9 = arith.constant 48 : i64
+  %v10 = arith.constant 10 : i64
+  %v11 = arith.remsi %v1, %v10 : i64
+  %v12 = arith.addi %v9, %v11 : i64
+  %v13 = arith.trunci %v12 : i64 to i8
+  llvm.store %v13, %v8 : i8, !llvm.ptr
+  %v14 = llvm.mlir.addressof @"slarp.digit" : !llvm.ptr
+  func.call @"slarp.cmd-more"(%v14) : (!llvm.ptr) -> ()
+  func.return
+}
+func.func private @"slarp.compile-program"(%v1: !llvm.ptr, %v2: !llvm.ptr) -> () attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v4 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
+  %v3 = func.call @"slarp.to-llvm"(%v1) : (!llvm.ptr) -> i64
+  llvm.store %v3, %v4 : i64, !llvm.ptr
+  %v5 = llvm.mlir.addressof @".str620" : !llvm.ptr
+  func.call @"slarp.llvm"(%v5) : (!llvm.ptr) -> ()
+  %v6 = llvm.mlir.addressof @".str621" : !llvm.ptr
+  func.call @"slarp.cmd"(%v6) : (!llvm.ptr) -> ()
+  func.call @"slarp.cmd-arg"(%v2) : (!llvm.ptr) -> ()
+  %v7 = llvm.load %v4 : !llvm.ptr -> i64
+  %v8 = arith.constant 1 : i64
+  %v9 = arith.constant 2 : i64
+  %v10 = func.call @"slarp.cmd-start"(%v7, %v8, %v9) : (i64, i64, i64) -> i64
+  %v11 = func.call @"slarp.cmd-wait"(%v10) : (i64) -> i64
+  %v12 = llvm.mlir.addressof @".str622" : !llvm.ptr
+  func.call @"slarp.check-step"(%v11, %v12) : (i64, !llvm.ptr) -> ()
+  func.return
+}
+func.func private @"slarp.default-out"(%v1: !llvm.ptr) -> !llvm.ptr attributes {llvm.linkage = #llvm.linkage<internal>} {
+  %one = arith.constant 1 : i64
+  %v4 = llvm.alloca %one x i1 : (i64) -> !llvm.ptr
+  %v2 = llvm.mlir.addressof @".str623" : !llvm.ptr
+  %v3 = func.call @"slarp.ends-in"(%v1, %v2) : (!llvm.ptr, !llvm.ptr) -> i1
+  llvm.store %v3, %v4 : i1, !llvm.ptr
+  %v5 = arith.constant 1 : i1
+  %v6 = arith.xori %v3, %v5 : i1
+  scf.if %v6 {
+  %v7 = llvm.mlir.addressof @".str624" : !llvm.ptr
+  %v8 = func.call @"slarp.ends-in"(%v1, %v7) : (!llvm.ptr, !llvm.ptr) -> i1
+  llvm.store %v8, %v4 : i1, !llvm.ptr
+  }
+  %v9 = llvm.load %v4 : !llvm.ptr -> i1
+  %v10 = arith.constant 1 : i1
+  %v11 = arith.xori %v9, %v10 : i1
+  scf.if %v11 {
+  %v12 = llvm.mlir.addressof @".str625" : !llvm.ptr
+  func.call @"slarp.fatal-name"(%v12, %v1) : (!llvm.ptr, !llvm.ptr) -> ()
+  }
+  %v13 = llvm.mlir.addressof @"slarp.out-path" : !llvm.ptr
+  %v14 = arith.constant 0 : i64
+  %v15 = arith.constant 46 : i8
+  %v16 = func.call @"slarp.last-index"(%v1, %v15) : (!llvm.ptr, i8) -> i64
+  %v17 = func.call @"slarp.copy-text"(%v13, %v14, %v1, %v16) : (!llvm.ptr, i64, !llvm.ptr, i64) -> i64
+  %v18 = llvm.mlir.addressof @"slarp.out-path" : !llvm.ptr
+  func.return %v18 : !llvm.ptr
+}
+func.func @"main"(%v1: i64, %v2: !llvm.ptr) -> i64 {
+  %one = arith.constant 1 : i64
+  %v4 = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
+  %v11 = llvm.alloca %one x !llvm.ptr : (i64) -> !llvm.ptr
+  %v14 = llvm.alloca %one x !llvm.ptr : (i64) -> !llvm.ptr
+  %v21 = llvm.alloca %one x i1 : (i64) -> !llvm.ptr
+  %v44 = llvm.alloca %one x i1 : (i64) -> !llvm.ptr
+  %v3 = func.call @"slarp.from-c-int"(%v1) : (i64) -> i64
+  llvm.store %v3, %v4 : i64, !llvm.ptr
+  %v5 = llvm.load %v4 : !llvm.ptr -> i64
+  %v6 = arith.constant 1 : i64
+  %v7 = arith.cmpi sgt, %v5, %v6 : i64
+  scf.if %v7 {
+  %v8 = arith.constant 1 : i64
+  %v9 = llvm.getelementptr %v2[%v8] : (!llvm.ptr, i64) -> !llvm.ptr, !llvm.ptr
+  %v10 = llvm.load %v9 : !llvm.ptr -> !llvm.ptr
+  llvm.store %v10, %v11 : !llvm.ptr, !llvm.ptr
+  } else {
+  %v12 = llvm.mlir.addressof @".str626" : !llvm.ptr
+  llvm.store %v12, %v11 : !llvm.ptr, !llvm.ptr
+  }
+  %v13 = llvm.load %v11 : !llvm.ptr -> !llvm.ptr
+  llvm.store %v13, %v14 : !llvm.ptr, !llvm.ptr
+  %v15 = arith.constant 0 : i64
+  %v16 = llvm.getelementptr %v2[%v15] : (!llvm.ptr, i64) -> !llvm.ptr, !llvm.ptr
+  %v17 = llvm.load %v16 : !llvm.ptr -> !llvm.ptr
+  func.call @"slarp.find-std"(%v17) : (!llvm.ptr) -> ()
+  %v18 = llvm.load %v14 : !llvm.ptr -> !llvm.ptr
+  %v19 = llvm.mlir.addressof @".str627" : !llvm.ptr
+  %v20 = func.call @"slarp.cstr="(%v18, %v19) : (!llvm.ptr, !llvm.ptr) -> i1
+  llvm.store %v20, %v21 : i1, !llvm.ptr
+  %v22 = arith.constant 1 : i1
+  %v23 = arith.xori %v20, %v22 : i1
+  scf.if %v23 {
+  %v24 = llvm.load %v14 : !llvm.ptr -> !llvm.ptr
+  %v25 = llvm.mlir.addressof @".str628" : !llvm.ptr
+  %v26 = func.call @"slarp.cstr="(%v24, %v25) : (!llvm.ptr, !llvm.ptr) -> i1
+  llvm.store %v26, %v21 : i1, !llvm.ptr
+  }
+  %v27 = llvm.load %v21 : !llvm.ptr -> i1
+  scf.if %v27 {
+  func.call @"slarp.usage"() : () -> ()
+  } else {
+  %v28 = llvm.load %v14 : !llvm.ptr -> !llvm.ptr
+  %v29 = llvm.mlir.addressof @".str629" : !llvm.ptr
+  %v30 = func.call @"slarp.cstr="(%v28, %v29) : (!llvm.ptr, !llvm.ptr) -> i1
+  scf.if %v30 {
+  %v31 = llvm.load %v4 : !llvm.ptr -> i64
+  %v32 = arith.constant 3 : i64
+  %v33 = arith.cmpi eq, %v31, %v32 : i64
+  scf.if %v33 {
+  %v34 = arith.constant 2 : i64
+  %v35 = llvm.getelementptr %v2[%v34] : (!llvm.ptr, i64) -> !llvm.ptr, !llvm.ptr
+  %v36 = llvm.load %v35 : !llvm.ptr -> !llvm.ptr
+  %v37 = arith.constant 2 : i64
+  %v38 = llvm.getelementptr %v2[%v37] : (!llvm.ptr, i64) -> !llvm.ptr, !llvm.ptr
+  %v39 = llvm.load %v38 : !llvm.ptr -> !llvm.ptr
+  %v40 = func.call @"slarp.default-out"(%v39) : (!llvm.ptr) -> !llvm.ptr
+  func.call @"slarp.compile-program"(%v36, %v40) : (!llvm.ptr, !llvm.ptr) -> ()
+  } else {
+  %v41 = llvm.load %v4 : !llvm.ptr -> i64
+  %v42 = arith.constant 5 : i64
+  %v43 = arith.cmpi eq, %v41, %v42 : i64
+  llvm.store %v43, %v44 : i1, !llvm.ptr
+  scf.if %v43 {
+  %v45 = arith.constant 3 : i64
+  %v46 = llvm.getelementptr %v2[%v45] : (!llvm.ptr, i64) -> !llvm.ptr, !llvm.ptr
+  %v47 = llvm.load %v46 : !llvm.ptr -> !llvm.ptr
+  %v48 = llvm.mlir.addressof @".str630" : !llvm.ptr
+  %v49 = func.call @"slarp.cstr="(%v47, %v48) : (!llvm.ptr, !llvm.ptr) -> i1
+  llvm.store %v49, %v44 : i1, !llvm.ptr
+  }
+  %v50 = llvm.load %v44 : !llvm.ptr -> i1
+  scf.if %v50 {
+  %v51 = arith.constant 2 : i64
+  %v52 = llvm.getelementptr %v2[%v51] : (!llvm.ptr, i64) -> !llvm.ptr, !llvm.ptr
+  %v53 = llvm.load %v52 : !llvm.ptr -> !llvm.ptr
+  %v54 = arith.constant 4 : i64
+  %v55 = llvm.getelementptr %v2[%v54] : (!llvm.ptr, i64) -> !llvm.ptr, !llvm.ptr
+  %v56 = llvm.load %v55 : !llvm.ptr -> !llvm.ptr
+  func.call @"slarp.compile-program"(%v53, %v56) : (!llvm.ptr, !llvm.ptr) -> ()
+  } else {
+  func.call @"slarp.usage"() : () -> ()
+  }
+  }
+  } else {
+  %v57 = llvm.load %v14 : !llvm.ptr -> !llvm.ptr
+  %v58 = llvm.mlir.addressof @".str631" : !llvm.ptr
+  %v59 = func.call @"slarp.cstr="(%v57, %v58) : (!llvm.ptr, !llvm.ptr) -> i1
+  scf.if %v59 {
+  %v60 = llvm.load %v4 : !llvm.ptr -> i64
+  %v61 = arith.constant 3 : i64
+  %v62 = arith.cmpi sgt, %v60, %v61 : i64
+  scf.if %v62 {
+  func.call @"slarp.usage"() : () -> ()
+  }
+  %v63 = llvm.load %v4 : !llvm.ptr -> i64
+  %v64 = arith.constant 3 : i64
+  %v65 = arith.cmpi eq, %v63, %v64 : i64
+  scf.if %v65 {
+  %v66 = arith.constant 2 : i64
+  %v67 = llvm.getelementptr %v2[%v66] : (!llvm.ptr, i64) -> !llvm.ptr, !llvm.ptr
+  %v68 = llvm.load %v67 : !llvm.ptr -> !llvm.ptr
+  %v69 = func.call @"slarp.open-source"(%v68) : (!llvm.ptr) -> i64
+  %v70 = arith.constant 0 : i64
+  %v71 = func.call @"dup2"(%v69, %v70) : (i64, i64) -> i64
+  %v72 = llvm.mlir.addressof @".str632" : !llvm.ptr
+  %v73 = arith.constant 2 : i64
+  %v74 = llvm.getelementptr %v2[%v73] : (!llvm.ptr, i64) -> !llvm.ptr, !llvm.ptr
+  %v75 = llvm.load %v74 : !llvm.ptr -> !llvm.ptr
+  %v76 = arith.constant 1 : i64
+  %v77 = func.call @"setenv"(%v72, %v75, %v76) : (!llvm.ptr, !llvm.ptr, i64) -> i64
+  }
+  func.call @"slarp.compile"() : () -> ()
+  } else {
+  %v78 = llvm.load %v14 : !llvm.ptr -> !llvm.ptr
+  %v79 = llvm.load %v4 : !llvm.ptr -> i64
+  %v80 = arith.constant 2 : i64
+  func.call @"slarp.run-program"(%v78, %v79, %v2, %v80) : (!llvm.ptr, i64, !llvm.ptr, i64) -> ()
+  }
+  }
+  }
+  %v81 = arith.constant 0 : i64
+  func.return %v81 : i64
 }
 llvm.mlir.global internal constant @".str0"("slarp: input too large, a compiler table is full\0A\00")
 llvm.mlir.global internal constant @".str1"("line \00")
@@ -20305,3 +21726,66 @@ llvm.mlir.global internal constant @".str566"("deftype\00")
 llvm.mlir.global internal constant @".str567"("deftype\00")
 llvm.mlir.global internal constant @".str568"("defn\00")
 llvm.mlir.global internal constant @".str569"("defn\00")
+llvm.mlir.global internal constant @".str570"("\00")
+llvm.mlir.global internal constant @".str571"("\00")
+llvm.mlir.global internal constant @".str572"("cmd: command too long\0A\00")
+llvm.mlir.global internal constant @".str573"("cmd: too many arguments\0A\00")
+llvm.mlir.global internal constant @".str574"("\00")
+llvm.mlir.global internal constant @".str575"("\00")
+llvm.mlir.global internal constant @".str576"("[INFO] CMD: \00")
+llvm.mlir.global internal constant @".str577"("cmd: cannot run \00")
+llvm.mlir.global internal constant @".str578"("\0A\00")
+llvm.mlir.global internal constant @".str579"("cmd: cannot fork\0A\00")
+llvm.mlir.global internal constant @".str580"("cmd: cannot make a pipe\0A\00")
+llvm.mlir.global internal constant @".str581"("usage: slarp FILE [ARGUMENT ...]    run a program\0A       slarp com FILE [-o OUT]     compile it to an executable\0A       slarp mlir [FILE]           print the MLIR it compiles to, FILE or stdin\0AFILE is Slarp, or MLIR if it ends in .mlir.\0ALLVM=/prefix picks an LLVM, SLARP_STD=/directory a standard library.\0A\00")
+llvm.mlir.global internal constant @".str582"("\0A\00")
+llvm.mlir.global internal constant @".str583"("PATH\00")
+llvm.mlir.global internal constant @".str584"("/\00")
+llvm.mlir.global internal constant @".str585"("SLARP_STD\00")
+llvm.mlir.global internal constant @".str586"("std\00")
+llvm.mlir.global internal constant @".str587"("SLARP_STD\00")
+llvm.mlir.global internal constant @".str588"("/bin/mlir-opt\00")
+llvm.mlir.global internal constant @".str589"("LLVM\00")
+llvm.mlir.global internal constant @".str590"("/opt/homebrew/opt/llvm\00")
+llvm.mlir.global internal constant @".str591"("/opt/homebrew/opt/llvm\00")
+llvm.mlir.global internal constant @".str592"("/usr/local/opt/llvm\00")
+llvm.mlir.global internal constant @".str593"("/usr/local/opt/llvm\00")
+llvm.mlir.global internal constant @".str594"("/usr/lib/llvm-23\00")
+llvm.mlir.global internal constant @".str595"("/usr/lib/llvm-23\00")
+llvm.mlir.global internal constant @".str596"("/usr\00")
+llvm.mlir.global internal constant @".str597"("/usr\00")
+llvm.mlir.global internal constant @".str598"("slarp: no LLVM with MLIR found. Install one, or set LLVM=/prefix\0A\00")
+llvm.mlir.global internal constant @".str599"("\00")
+llvm.mlir.global internal constant @".str600"("/bin/\00")
+llvm.mlir.global internal constant @".str601"("slarp: cannot fork\0A\00")
+llvm.mlir.global internal constant @".str602"("SLARP_FILE\00")
+llvm.mlir.global internal constant @".str603"("slarp: cannot read \00")
+llvm.mlir.global internal constant @".str604"("TMPDIR\00")
+llvm.mlir.global internal constant @".str605"("/tmp\00")
+llvm.mlir.global internal constant @".str606"("/slarp-XXXXXX\00")
+llvm.mlir.global internal constant @".str607"("slarp: cannot write to \00")
+llvm.mlir.global internal constant @".str608"("slarp: this crashed: \00")
+llvm.mlir.global internal constant @".str609"(".mlir\00")
+llvm.mlir.global internal constant @".str610"("mlir-opt\00")
+llvm.mlir.global internal constant @".str611"("--convert-scf-to-cf --convert-cf-to-llvm --convert-arith-to-llvm\00")
+llvm.mlir.global internal constant @".str612"("--convert-func-to-llvm --reconcile-unrealized-casts\00")
+llvm.mlir.global internal constant @".str613"("mlir-translate\00")
+llvm.mlir.global internal constant @".str614"("--mlir-to-llvmir\00")
+llvm.mlir.global internal constant @".str615"("the compiler\00")
+llvm.mlir.global internal constant @".str616"("mlir-opt\00")
+llvm.mlir.global internal constant @".str617"("mlir-translate\00")
+llvm.mlir.global internal constant @".str618"("lli\00")
+llvm.mlir.global internal constant @".str619"("/dev/fd/\00")
+llvm.mlir.global internal constant @".str620"("clang\00")
+llvm.mlir.global internal constant @".str621"("-O2 -Wno-override-module -x ir - -o\00")
+llvm.mlir.global internal constant @".str622"("clang\00")
+llvm.mlir.global internal constant @".str623"(".slarp\00")
+llvm.mlir.global internal constant @".str624"(".mlir\00")
+llvm.mlir.global internal constant @".str625"("slarp: use -o, this is not a .slarp or .mlir file: \00")
+llvm.mlir.global internal constant @".str626"("--help\00")
+llvm.mlir.global internal constant @".str627"("--help\00")
+llvm.mlir.global internal constant @".str628"("-h\00")
+llvm.mlir.global internal constant @".str629"("com\00")
+llvm.mlir.global internal constant @".str630"("-o\00")
+llvm.mlir.global internal constant @".str631"("mlir\00")
+llvm.mlir.global internal constant @".str632"("SLARP_FILE\00")

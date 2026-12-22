@@ -45,7 +45,8 @@ An `Int` that you pass as a C `int` needs nothing.
 
 ## Command line arguments
 
-Give `main` the parameters that C has. The first argument is at 1, as 0 is the program.
+Give `main` the parameters that C has. The first argument is at 1. What is at 0 depends on
+how the program was started: for a script it is not its name.
 
 ```clojure
 (include "std.slarp")

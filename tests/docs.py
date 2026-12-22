@@ -28,11 +28,10 @@ def check(block):
             f.write(source)
         if expected is None or expected.startswith("slarp: "):
             env = {**os.environ, "SLARP_FILE": tree + "/x.slarp", "SLARP_STD": root + "/std"}
-            run = subprocess.run([compiler], input=source, env=env, capture_output=True, text=True, timeout=60)
+            run = subprocess.run([compiler, "mlir"], input=source, env=env, capture_output=True, text=True, timeout=60)
             actual = run.stderr
         else:
-            run = subprocess.run(["./slarp", tree + "/x.slarp", "-o", tree + "/x"], capture_output=True,
-                                 env={**os.environ, "SLARPC": compiler}, text=True, timeout=60)
+            run = subprocess.run([compiler, "com", tree + "/x.slarp", "-o", tree + "/x"], capture_output=True, text=True, timeout=60)
             actual = run.stderr
             if run.returncode == 0:
                 run = subprocess.run([tree + "/x"], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)

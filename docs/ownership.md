@@ -140,7 +140,7 @@ A reference to other plain data just sees the new value.
 
 For the core of the language there is a proof: [`formal/`](../formal) has a model in Lean of
 arrays, references, locals, `if`, `while` and `set!`, and a theorem that a program that passes
-the checks never uses freed memory or frees twice. `make lean` compares the compiler to
+the checks never uses freed memory or frees twice. `./nob.slarp lean` compares the compiler to
 that model on thousands of random programs.
 
 Data types, closures, generic functions and raw pointers are not in the model. Those

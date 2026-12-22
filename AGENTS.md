@@ -11,9 +11,9 @@ Before you change the compiler, read `docs/compiler.md`. Other topics are listed
 ## Rules
 
 - Give every new checker rule a rejected case, an accepted neighbour and a mutant.
-- Change the docs together with the behaviour. `make docs-test` runs their examples.
+- Change the docs together with the behaviour. `./nob.slarp docs-test` runs their examples.
 - When the proof breaks, suspect the rule. Never weaken `program_safe` or a test to get to green.
-- Work in your own git worktree. Sessions that share a checkout overwrite each other's `build/`.
+- Work in your own git worktree. Sessions that share a checkout overwrite each other's `build/` and `./slarp`.
 - Leave edits you did not make alone, and keep them out of your commits.
 
 ## Cootje roles

@@ -1,24 +1,25 @@
 ---
 name: verify-slarp
-description: Verify the Slarp compiler, add test cases, and judge failures of make test, make mutants or make lean. Use after changing src/slarpc.slarp, slarp, the Makefile, tests or formal, or when asked whether Slarp works.
+description: Verify the Slarp compiler, add test cases, and judge failures of ./nob.slarp test, mutants or lean. Use after changing src/, nob.slarp, std/, tests or formal, or when asked whether Slarp works.
 ---
 
 # Verify Slarp
 
-Work in your own worktree. Another session's `make` replaces `build/slarpc` under your run.
+Work in your own worktree. Another session's `./nob.slarp` replaces `./slarp` under your run.
+A new worktree has no `./slarp` yet: make it with the command in `README.md`.
 
 | Step | Run | Pass |
 | --- | --- | --- |
-| 1 | `make` | Exit 0. The compiler reproduces itself. |
-| 2 | `make test` | `ok: N checks` |
-| 3 | `make mutants` (1 min, Python 3) | `ok: N of N mutants killed` |
-| 4 | `make lean` (25 s, Python 3 and `elan`) | `ok: N programs, 0 differences` |
-| 5 | `make docs-test` (Python 3) | `ok: N programs in N pages` |
-| 6 | `./slarp x.slarp -o build/x && build/x; echo $?` | The output and exit code you expect from a program that uses your change |
+| 1 | `./nob.slarp` | Exit 0. The compiler reproduces itself. |
+| 2 | `./nob.slarp test` | `ok: N checks` |
+| 3 | `./nob.slarp mutants` (1 min) | `ok: N of N mutants killed` |
+| 4 | `./nob.slarp lean` (25 s, `elan`) | `ok: N programs, 0 differences` |
+| 5 | `./nob.slarp docs-test` | `ok: N programs in N pages` |
+| 6 | `./slarp x.slarp; echo $?` | The output and exit code you expect from a program that uses your change |
 
-CI runs `make test`, `make mutants`, `make lean`, `make docs-test` and `make check-bootstrap` on arm64 Linux.
+CI runs `./nob.slarp` with `test`, `mutants`, `lean`, `docs-test` and `check-bootstrap` on arm64 Linux.
 Steps 3 and 4 are for changes to types, moves, borrows, scopes, drops, their tests or `formal/`.
-Keep the `&&` in step 6. A failed compile leaves the previous executable in place.
+If `./slarp` itself is broken, make it again with the command in `README.md`.
 
 ## Add a case
 
@@ -35,9 +36,9 @@ A new checker rule also needs an entry in `tests/mutants.py` that removes the ru
 
 - `stale` mutant. The compiler source changed under the entry. Update the entry. Delete it only if the rule is gone.
 - `SURVIVED` mutant. No test covers that rule. Add a case.
-- `control failed`. `make test` fails too. Fix that first.
-- A difference in `make lean`. Decide from `docs/ownership.md` which side is wrong. Do not bend the model to agree. Reproduce with the same `SEED=n`.
-- A failure in `make docs-test`. The page and the compiler disagree. Find out which one is right before you change the page.
+- `control failed`. `./nob.slarp test` fails too. Fix that first.
+- A difference in `./nob.slarp lean`. Decide from `docs/ownership.md` which side is wrong. Do not bend the model to agree. Reproduce with the same seed: `./nob.slarp lean SEED`.
+- A failure in `./nob.slarp docs-test`. The page and the compiler disagree. Find out which one is right before you change the page.
 - `mlir-opt: No such file`. LLVM is missing or has no MLIR. This is not a compiler bug.
 
 ## Know what is covered
