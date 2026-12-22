@@ -29,7 +29,7 @@ stops the program.
 | `Array.reduce` | `(Fn [(Ref (Array a)) b (Fn [b (Ref a)] b)] b)` | Array, start value, function |
 | `Array.sort` | `(Fn [(Ref (Array a)) (Fn [(Ref a) (Ref a)] Bool)] (Array a))` | Sorted copy. The function says whether the first comes first. Equal elements keep their order |
 
-`Array.sort-part` is what `Array.sort` calls itself with.
+`Array.sort-part` does the work for `Array.sort`. It returns the positions in order.
 
 ```clojure
 (include "std.slarp")
@@ -47,6 +47,28 @@ stops the program.
 ```text
 25 16 9 4 54
 ```
+
+`Array.filter` and `Array.sort` copy elements. If those own memory, work on references instead:
+
+```clojure
+(include "std.slarp")
+
+(defn main []
+  (let [words [(String.from-cstr "eel") (String.from-cstr "sturgeon") (String.from-cstr "carp")]
+        refs (Array.map &words (fn [w] w))       ; an (Array (Ref (Array Byte)))
+        longest (Array.sort &refs (fn [a b] (> (Array.length @a) (Array.length @b))))]
+    (do (Array.each &longest (fn [w] (do (String.print @w) (println ""))))
+        0)))
+```
+
+```text
+sturgeon
+carp
+eel
+```
+
+`refs` and `longest` [borrow](ownership.md#hold-a-reference) from `words`. The result of `Array.reduce`
+cannot be a bare reference, because it is a variable that changes. A struct with a reference in it can.
 
 ## Text
 

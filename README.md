@@ -54,8 +54,8 @@ make lean       # check the proof, compare compiler and model (needs Python 3 an
 25
 ```
 
-Inferred types, generic functions, closures, compact sum types, and a small standard
-library. No garbage collector, no runtime.
+Inferred types, generic functions, closures, references in data without lifetime
+annotations, compact sum types, and a small standard library. No garbage collector, no runtime.
 
 ## Documentation
 

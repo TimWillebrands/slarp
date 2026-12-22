@@ -93,11 +93,74 @@ And a reference cannot outlive what it points to.
 slarp: line 5: reference outlives the value it borrows
 ```
 
-References live in locals, parameters and results. They cannot be in an array, a data
-type or a closure, and cannot be `set!`.
+A local that is itself a reference cannot be `set!`. One that [holds a reference](#hold-a-reference) can.
 
 A function that returns a reference must get it from somewhere. The compiler assumes that
-it may point into *every* reference you passed in, and into the closure if you called one.
+it may point into *everything* you passed in where such a thing can be: a `(Ref Int)` may
+come out of a `(Ref (Array Int))`, but not out of a `(Ref Bool)`.
+
+## Hold a reference
+
+Structs, sums, arrays and closures can hold references. Use that to look at data from
+several places without copying it. What holds a reference borrows, exactly as the reference
+itself does. There is nothing to declare: no lifetimes, no special syntax.
+
+```clojure
+(include "std.slarp")
+
+(deftype View [text (Ref (Array Byte)) start Int end Int])   ; a piece of a string
+
+(defn view [s] (View.init s 0 (Array.length s)))
+(defn size [v] (- @(View.end &v) @(View.start &v)))
+(defn at [v i] @(Array.nth @(View.text &v) (+ @(View.start &v) i)))
+(defn trim [v]
+  (let [start @(View.start &v) end @(View.end &v)]
+    (do (while (and (< start end) (= (at v (- start @(View.start &v))) \space))
+          (set! start (+ start 1)))
+        (View.init @(View.text &v) start end))))
+
+(defn main []
+  (let [line (String.from-cstr "   carp") v (trim (view &line))]   ; no text is copied
+    (do (print-int (size v)) (println "") 0)))
+```
+
+```text
+4
+```
+
+`View` owns nothing, so it is plain data: passing it around copies three words. But `line`
+has to stay as it is while there is a view of it:
+
+```clojure
+(include "std.slarp")
+
+(deftype View [text (Ref (Array Byte)) start Int end Int])
+
+(defn main []
+  (let [line (String.from-cstr "carp") v (View.init &line 0 4)]
+    (do (set! line (String.from-cstr "pike"))
+        @(View.end &v))))
+```
+
+```text
+slarp: line 7: still borrowed: line
+```
+
+The rules that follow from this:
+
+- `@` copies the reference, not what it points to. The copy borrows from the same place, and
+  no longer from what you copied it out of: `@(Array.nth &views 0)` needs the text, not `views`.
+- `set!` can make a variable borrow from something else, but only from what was declared
+  *before* it. So in a `let`, put what you borrow from first. After the `set!` the variable
+  counts as borrowing from both the old and the new.
+- The setters with `!` do not work for a field or element that holds a reference: the owner
+  would not know that it now borrows from somewhere else. Use the version without `!`.
+- Raw memory cannot hold references, so no `static` or `Pointer.set!`.
+- A closure can return a reference that it captured, but not one to what it owns.
+- The type of a function does not show what it captured. If you pass a reference to a function
+  and get a closure back, or something with a closure in it, the compiler assumes that it
+  borrows from what you passed.
+- What borrows from two locals also counts as borrowing from those declared in between.
 
 ## Copy
 
@@ -112,7 +175,7 @@ memory was copied.
 | A local | `(set! x value)` | Everything, if not borrowed |
 | An array you own | `(set! xs (Array.aset xs i value))` | Every element |
 | A struct you own | `(set! p (Point.set-x p value))` | Every field |
-| A reference to an array | `(Array.aset! r i value)` | Plain elements without a sum that has fields |
+| A reference to an array | `(Array.aset! r i value)` | Plain elements, without a sum that has fields or a reference in them |
 | A reference to a struct | `(Point.set-x! r value)` | Plain fields, same |
 
 The versions without `!` take the owner and return it. The versions with `!` work in
@@ -120,7 +183,8 @@ place. Several references may point to the same place, so those are limited to v
 that no one can be looking inside: replacing a [sum](data-types.md#layout) can turn an `Int`
 into a pointer under someone's eyes.
 
-For the same reason, `set!` of a local that holds such a sum counts as replacing it.
+For the same reason, `set!` of a local that holds such a sum, or a reference, counts as
+replacing it.
 A reference to other plain data just sees the new value.
 
 ## When the compiler says no
@@ -132,8 +196,8 @@ A reference to other plain data just sees the new value.
 | `moved in a loop` | Same, for every round | `&x`, or `set!` a new value in the loop |
 | `still borrowed` | Is the reference still needed? | End its `let` first, or copy what you need: `@(Array.nth &xs 0)` |
 | `reference outlives the value it borrows` | Who should own the result? | Return the value, not a reference |
+| | Was it a `set!`? | Declare what you borrow from before the variable |
 | `cannot move out of a closure` | Can it be called again? | `@&x`, so the closure keeps its own |
-| `cannot capture a reference` | | Capture a copy: `(let [mine @r] (fn [] ...))` |
 | `cannot be replaced in place` | | Use the version without `!` on the owner |
 
 ## Is it true?
@@ -143,5 +207,5 @@ arrays, references, locals, `if`, `while` and `set!`, and a theorem that a progr
 the checks never uses freed memory or frees twice. `make lean` compares the compiler to
 that model on thousands of random programs.
 
-Data types, closures, generic functions and raw pointers are not in the model. Those
-rest on tests.
+Data types, closures, references inside them, generic functions and raw pointers are not in
+the model. Those rest on tests.

@@ -127,8 +127,8 @@ def check (args : List Range) (Γ : Env) : Expr → M (Ty × Range × Env)
     let (τ, _, Γ) ← check args Γ a
     match τ with
     | .base .int => return (.arr, .none, Γ)
-    | .base _ => throw "unsupported"
-    | _ => throw s!"cannot store in an array: {τ.name}"
+    | .base _ | .ref _ => throw "unsupported"                           -- fine, but not in Base
+    | .unit => throw s!"cannot store in an array: {τ.name}"
   | .len a => do                                                        -- gen-length
     let (τ, _, Γ) ← check args Γ a
     arrayRef τ

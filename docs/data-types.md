@@ -30,6 +30,9 @@ A struct has named fields. `deftype` gives you functions to make, read and chang
 | `Point.set-x` | `(Fn [Point Int] Point)` | Takes the struct, returns the new one |
 | `Point.set-x!` | `(Fn [(Ref Point) Int] Unit)` | In place, [for plain data](ownership.md#change-something) |
 
+A field can be a reference. The struct then [borrows](ownership.md#hold-a-reference), and
+that field can only be changed with the version without `!`.
+
 These are not values. To pass one along, wrap it: `(fn [p] @(Point.x p))`.
 
 ## Sum types
@@ -61,8 +64,31 @@ fields lists their types.
 Make one with `(Expr.Number 1)`. A variant without fields also needs parentheses:
 `(MaybeInt.Nothing)`.
 
-A type can only contain itself through `Array`, or it would be infinitely large. Types
-cannot be generic yet, so make a `MaybeInt` and a `MaybeString`.
+A type can only contain itself through `Array` or `Ref`, or it would be infinitely large.
+With an `Array` it owns the inner ones, with a `Ref` it borrows them. That makes a chain
+without allocating anything:
+
+```clojure
+(include "std.slarp")
+
+(deftype Scope Top (Inner [Int (Ref Scope)]))
+
+(sig depth (Fn [(Ref Scope)] Int))
+(defn depth [s]
+  (match-ref s
+    (Scope.Top) 0
+    (Scope.Inner _ outer) (+ 1 (depth @outer))))     ; outer : (Ref (Ref Scope))
+
+(defn main []
+  (let [top (Scope.Top) f (Scope.Inner 10 &top) body (Scope.Inner 20 &f)]
+    (do (print-int (depth &body)) (println "") 0)))
+```
+
+```text
+2
+```
+
+Types cannot be generic yet, so make a `MaybeInt` and a `MaybeString`.
 
 ## Match
 

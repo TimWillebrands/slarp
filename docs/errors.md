@@ -20,14 +20,14 @@ In a type, `_` is a part that is not known yet.
 | `used after move` | The value was given away, maybe in one branch only | Lend it with `&`, or give away a copy: `@&x` |
 | `moved in a loop` | The second round would have nothing left | Same, or `set!` it again in the loop |
 | `still borrowed` | Moved or replaced while a reference into it is in scope | End the `let` of the reference, or copy with `@` |
-| `reference outlives the value it borrows` | A reference to a local or temporary leaves its scope | Return the value itself |
+| `reference outlives the value it borrows` | A reference to a local or temporary, or what holds one, leaves its scope. Or a closure returns one to what it owns. Or `set!` to something that borrows from a newer local | Return the value itself. Capture a reference. Declare what you borrow from first |
 | `cannot move out of a closure` | A closure keeps what it captured | `@&x` or `&x` |
-| `cannot capture a reference` | A `fn` uses a reference from outside | Capture a copy |
 | `cannot borrow a reference` | `&` on something that is a reference | Leave out the `&` |
 | `cannot borrow Unit` | `&` on something without a value | |
 | `needs an owner, cannot be used here` | `!` setter, `static` or raw pointer with a managed value | Use the version without `!` |
+| `holds a reference, cannot be used here` | `!` setter, `static` or raw pointer with something that borrows | Use the version without `!` |
 | `cannot be replaced in place` | `!` setter with a sum that has fields | Use the version without `!` |
-| `cannot store in an array` | A reference or `()` as element | Store a copy |
+| `cannot store in an array` | `()` as element | |
 
 ## Types
 
@@ -44,7 +44,7 @@ In a type, `_` is a part that is not known yet.
 | `parameters do not match` | A `fn` has another number of parameters than its type | |
 | `parameters do not match sig` | Same, for `defn` and `sig` | |
 | `cannot bind Unit` | `let` with something without a value | Use `do` |
-| `bad type` | Not a type, or one that cannot be here: `Unit` as parameter, `Ref` in a data type | |
+| `bad type` | Not a type, or one that cannot be here: `Unit` as parameter, `(Ptr (Ref Int))` | |
 | `main must be (Fn [] Int) or (Fn [Int (Ptr (Ptr Byte))] Int), got` | | Return an `Int` from `main` |
 | `endless instances, polymorphic recursion` | A generic function calls itself with ever new types | |
 | `calls nest too deeply to infer, add a sig` | Thousands of functions without a `sig` call each other in a chain | |

@@ -69,6 +69,9 @@ Clojure and thinks like Carp, but it is neither: habits from both will mislead y
 | `(Array.each xs f)` | `(Array.each &xs f)` | It wants a reference. The compiler says `expected (Ref ...)` |
 | `(fn [x] (+ x 1))` in `Array.map` | `(fn [x] (+ @x 1))` | Elements arrive as references |
 | `(set! n (+ n 1))` in a `fn` | `Array.reduce`, or a loop | A closure has its own copy, and cannot change it |
+| `(fn [] (Array.length &xs))`, and then `xs` | `(let [r &xs] (fn [] (Array.length r)))` | The first moves `xs` into the closure, the second [borrows](ownership.md#hold-a-reference) |
+| `(let [v (view &a) b ...] (set! v (view &b)))` | Declare `b` before `v` | A variable can only borrow from what is older |
+| `(View.set-text! &v r)` | `(set! v (View.set-text v r))` | No setter with `!` for a field that is a reference |
 | `(Array.push-back xs 4)` | `(set! xs (Array.push-back xs 4))` | It takes the array and gives it back |
 | `(match &s ...)` | `(match-ref &s ...)` | `match` takes a value apart |
 | `(Maybe.Nothing)` | `(MaybeInt.Nothing)` | Types cannot be generic, functions can |
@@ -82,7 +85,6 @@ Clojure and thinks like Carp, but it is neither: habits from both will mislead y
 - Generic data types, so no `(Maybe a)`
 - Macros, modules, namespaces
 - Floats, and integers other than `Int` (64-bit) and `Byte`
-- Structs with references in them, closures that capture references
 - 32-bit targets. It is tested on arm64 macOS and arm64 Linux
 - Calling a method on a type you did not name: `Point.x` and `Point.init` are not values,
   wrap them as `(fn [p] ...)`

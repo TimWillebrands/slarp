@@ -56,7 +56,7 @@ traps() {
 # Executables take a while to build, so each runs in its own process.
 mkdir -p build
 pids=
-for name in basics ownership sums closures functions infer; do
+for name in basics ownership sums closures functions infer borrows; do
     (runs $name; exit $failed) & pids="$pids $!"
 done
 heap='(register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
@@ -66,7 +66,7 @@ main='(sig main (Fn [] Int)) (defn main [] '
 (traps bounds-low "$heap$main @(Array.nth &[1 2] -1))"; exit $failed) & pids="$pids $!"
 (traps bounds-moved "$heap(sig e (Fn [(Array Int)] Int)) (defn e [x] 0)
 $main (let [x [1]] (do (set! x (the (Array Int) [])) @(Array.nth &x 0))))"; exit $failed) & pids="$pids $!"
-[ "$part" = errors ] || count=9
+[ "$part" = errors ] || count=10
 
 rejects_expr 'true' 'expected Int, got Bool'
 rejects_expr '"s"' 'expected Int, got (Ptr Byte)'
@@ -179,7 +179,7 @@ rejects_owned '(do (Array.aset! &[a] 0 [1]) 0)' 'needs an owner, cannot be used 
 rejects_owned '(do (P.set-xs! &(P.init 1 a) [1]) 0)' 'needs an owner, cannot be used here: (Array Int)'
 rejects_owned '(do (P.y &(P.init 1 a)) 0)' 'unknown function: P.y'
 rejects_owned '(eat [1 true])' 'expected Int, got Bool'
-rejects_owned '(do [r] 0)' 'cannot store in an array: (Ref (Array Int))'
+rejects_owned '(do [()] 0)' 'cannot store in an array: Unit'
 rejects_owned '(do &r 0)' 'cannot borrow a reference'
 rejects_owned '@1' 'expected a reference, got Int'
 rejects_owned '(let [b [1] x (let [r2 &b] r2)] (do (set! b [2]) (use x)))' 'still borrowed: b'
@@ -222,7 +222,7 @@ rejects_closure() {
 (sig eat (Fn [(Array Int)] Int)) (defn eat [a] 0)
 (sig call (Fn [(Fn [] Int)] Int)) (defn call [g] (g))
 (sig once (Fn [(Fn [Int] Int)] Int)) (defn once [g] (g 1))
-(sig get (Fn [(Array Int)] (Fn [] (Ref Int)))) (defn get [a] (the (Fn [] (Ref Int)) (fn [] (Array.nth &a 0))))
+(sig get (Fn [(Ref (Array Int))] (Fn [] (Ref Int)))) (defn get [r] (the (Fn [] (Ref Int)) (fn [] (Array.nth r 0))))
 (sig f (Fn [(Array Int) (Ref (Array Int)) Int Bool] Int)) (defn f [a r n c]
 $1)" "8: $2"
 }
@@ -240,8 +240,6 @@ rejects_closure '(do (= call call) 0)' 'cannot compare (Fn [(Fn [] Int)] Int)'
 rejects_closure '(call (fn [] (eat a)))' 'cannot move out of a closure: a'
 rejects_closure '(call (fn [] (call (fn [] (use &a)))))' 'cannot move out of a closure: a'
 rejects_closure '(call (fn [] (do (set! n 1) n)))' 'cannot set!: n'
-rejects_closure '(call (fn [] (use r)))' 'cannot capture a reference: r'
-rejects_closure '(let [e (Array.nth &a 0)] (call (fn [] @e)))' 'cannot capture a reference: e'
 rejects_closure '(let [e (Array.nth &a 0)] (+ (call (fn [] (use &a))) @e))' 'still borrowed: a'
 rejects_closure '(+ (call (fn [] (use &a))) (use &a))' 'used after move: a'
 rejects_closure '(+ (eat a) (call (fn [] (use &a))))' 'used after move: a'
@@ -254,9 +252,11 @@ rejects_closure "(let [g $id] (g))" 'wrong number of arguments: g'
 rejects_closure "($id)" 'wrong number of arguments'
 rejects_closure "(let [g $id] (g true))" 'expected Int, got Bool'
 rejects_closure "(let [g $id] (do (Array.aset! &[g] 0 $id) 0))" 'needs an owner, cannot be used here: (Fn [Int] Int)'
-rejects_closure '(let [g (get a) e (g)] (do (set! g (get [1])) @e))' 'still borrowed: g'
-rejects_closure '(let [g (get a) e (g)] (+ (eat [(once (fn [x] @((get [x])))) 2]) (+ (call (fn [] @(g))) @e)))' 'still borrowed: g'
-rejects_closure '@(let [g (get a)] (g))' 'reference outlives the value it borrows'
+rejects_closure '(let [g (get &a) e (g)] (+ (eat a) @e))' 'still borrowed: a'
+rejects_closure '(let [g (get &a) e (g)] (+ (eat [(once (fn [x] @((get &[x])))) 2]) (+ (call (fn [] @(g))) (+ (eat a) @e))))' 'still borrowed: a'
+rejects_closure '@(let [xs [1] g (get &xs)] (g))' 'reference outlives the value it borrows'
+rejects_closure '@((the (Fn [] (Ref Int)) (fn [] (Array.nth &a 0))))' 'reference outlives the value it borrows'
+rejects_closure '@((the (Fn [] (Ref Int)) (fn [] (let [s &n] s))))' 'reference outlives the value it borrows'
 rejects_closure '(call (fn [] @((the (Fn [(Array Int)] (Ref Int)) (fn [x] (Array.nth &x 0))) [1])))' 'reference outlives the value it borrows'
 rejects_closure '(let [use 1] (use r))' 'expected a function, got Int'
 rejects_closure '(let [if (the (Fn [Bool Int Int] Int) (fn [x y z] 7))] (if c 1 true))' 'expected Int, got Bool'
@@ -265,8 +265,109 @@ rejects '(sig f (Fn [Int] (Fn [] Int)))
   (fn [] n)))' '3: capturing needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)'
 rejects '(def x (static (Fn [] Int) 4))' '1: needs an owner, cannot be used here: (Fn [] Int)'
 
+# What holds a reference. H and V hold one, L also owns memory, M is a sum. The
+# arrays a and b are owned by locals, a is the older one.
+holders='(deftype H [r (Ref (Array Int)) n Int]) (deftype V [r (Ref Int)]) (deftype M N (J [(Ref (Array Int))]))
+(deftype L [r (Ref (Array Int)) xs (Array Int)])
+(defn eat [x] 0) (defn len [h] (Array.length @(H.r &h))) (defn call [g] (g)) (defn reader [r] (fn [] (Array.length r)))
+(sig top (Fn [(Ref (Array H))] H)) (defn top [hs] @(Array.nth hs 0))
+(sig pick (Fn [(Ref H)] (Ref Int))) (defn pick [h] (Array.nth @(H.r h) 0))
+(sig cast (Fn [(Ref (Array Int))] V)) (register raw-cast (Fn [(Ref (Array Int))] (Ref Bool)) "cast") (defn cast [r] (V.init (Array.nth r 0)))
+(sig f (Fn [Bool] Int))
+'
+rejects_held() {
+    rejects "$heap$holders(defn f [c] (let [a [1] b [2] $1))" "9: $2"
+}
+accepts_held() {
+    accepts "$heap$holders(defn f [c] (let [a [1] b [2] $1))"
+}
+gone='reference outlives the value it borrows'
+# The borrow follows the reference into whatever holds it, and out again.
+rejects_held 'h (H.init &a 1)] (+ (eat a) (len h))' 'still borrowed: a'
+accepts_held 'h (H.init &a 1)] (+ (len h) (eat b))'
+rejects_held 'h (H.init &b 1)] (do (set! b [3]) (len h))' 'still borrowed: b'
+accepts_held '] (do (let [h (H.init &b 1)] (len h)) (set! b [3]) (eat b))'
+rejects_held 'm (M.J &a)] (+ (eat a) (eat m))' 'still borrowed: a'
+rejects_held 'hs [(H.init &a 1)]] (+ (eat a) (eat hs))' 'still borrowed: a'
+rejects_held 'rs [&a]] (+ (eat a) (eat rs))' 'still borrowed: a'
+rejects_held 'l (L.init &a b)] (+ (eat a) (eat l))' 'still borrowed: a'
+rejects_held 'hs [] is (Array.push-back hs (H.init &a 1))] (+ (eat a) (eat is))' 'still borrowed: a'
+rejects_held 'hs (Array.push-back [(H.init &a 1)] (H.init &b 1))] (+ (eat a) (eat hs))' 'still borrowed: a'
+rejects_held 'hs (Array.aset [(H.init &b 1)] 0 (H.init &a 1))] (+ (eat a) (eat hs))' 'still borrowed: a'
+rejects_held 'h (H.set-r (H.init &b 1) &a)] (+ (eat a) (len h))' 'still borrowed: a'
+rejects_held 'h (H.set-n (H.init &a 1) 2)] (+ (eat a) (len h))' 'still borrowed: a'
+rejects_held 'r (match (M.J &a) (M.J r) r _ &b)] (+ (eat a) (Array.length r))' 'still borrowed: a'
+rejects_held 'h (H.init &a 1) i (if c (H.init &b 1) h)] (+ (eat b) (len i))' 'still borrowed: b'
+rejects_held 'h (H.init &a 1) i h] (+ (eat a) (len i))' 'still borrowed: a'
+rejects_held 'h @&(H.init &a 1)] (+ (eat a) (len h))' 'still borrowed: a'
+rejects_held 'r @(H.r &(H.init &a 1))] (+ (eat a) (Array.length r))' 'still borrowed: a'
+rejects_held '] (len (let [d [3]] (H.init &d 1)))' "$gone"
+rejects_held '] (len (let [d [3] h (H.init &d 1)] @&h))' "$gone"
+rejects_held '] (+ (len (H.init &a 1)) (Array.length @(let [h (H.init &a 1)] (H.r &h))))' "$gone"
+accepts_held '] (Array.length (let [h (H.init &a 1)] @(H.r &h)))'
+# What was moved away does not hold anything here any more.
+accepts_held 'l (L.init &a b)] (+ (eat l) (eat a))'
+rejects_held 'l (L.init &a b)] (+ (if c (eat l) 0) (+ (eat a) (eat l)))' 'used after move: l'
+# Values that wait for the rest of the expression borrow too.
+rejects_held '] (len (H.init &a (eat a)))' 'still borrowed: a'
+rejects_held '] (eat (Array.push-back [&a] (let [d a] &b)))' 'still borrowed: a'
+rejects_held '] (eat (Array.aset [&a] (eat a) &b))' 'still borrowed: a'
+rejects_held '] (len (H.set-n (H.init &a 1) (eat a)))' 'still borrowed: a'
+rejects_held 'g (reader &a)] (call (fn [] (+ (g) (Array.length &a))))' 'still borrowed: a'
+# A copy borrows what the original does, but not the original.
+accepts_held 'hs [(H.init &a 1)] h @(Array.nth &hs 0)] (+ (eat hs) (len h))'
+accepts_held 'hs [(H.init &a 1)] h (top &hs)] (+ (eat hs) (len h))'
+rejects_held 'hs [(H.init &a 1)] h @(Array.nth &hs 0)] (+ (eat a) (len h))' 'still borrowed: a'
+rejects_held 'hs [(H.init &a 1)] h (top &hs)] (+ (eat a) (len h))' 'still borrowed: a'
+rejects_held 'hs [(H.init &a 1)] h (Array.nth &hs 0)] (+ (eat hs) @(H.n h))' 'still borrowed: hs'
+rejects_held 'h (H.init &a 1) p (pick &h)] (+ (eat a) @p)' 'still borrowed: a'
+# Also when the original is gone, so that only the copy still knows.
+rejects_held 'i (let [h (H.init &a 1) p &h] @p)] (+ (eat a) (len i))' 'still borrowed: a'
+rejects_held 'r (let [h (H.init &a 1)] @(H.r &h))] (+ (eat a) (Array.length r))' 'still borrowed: a'
+rejects_held 'h (let [hs [(H.init &a 1)]] (top &hs))] (+ (eat a) (len h))' 'still borrowed: a'
+rejects_held 'r ((the (Fn [(Ref (Array Int))] (Ref Int)) (fn [x] (Array.nth x 0))) &a)] (+ (eat a) @r)' 'still borrowed: a'
+# A call only lends what the type of its result has room for, except in C.
+rejects_held 'v (cast &a)] (+ (eat a) @@(V.r &v))' 'still borrowed: a'
+accepts_held 'h (H.init &b 1) t true r ((the (Fn [(Ref Bool) (Ref (Array Int))] (Ref Bool)) (fn [x y] x)) &t &a)] (if @r (eat a) 0)'
+rejects_held 'r (raw-cast &a)] (if @r (eat a) 0)' 'still borrowed: a'
+# set!: only what is older than the variable, and it does not forget.
+accepts_held 'h (H.init &a 1)] (do (set! h (H.init &b 1)) (len h))'
+rejects_held 'h (H.init &a 1)] (do (set! h (H.init &b 1)) (+ (eat b) (len h)))' 'still borrowed: b'
+rejects_held 'h (H.init &a 1) d [3]] (do (set! h (H.init &d 1)) (len h))' "$gone"
+rejects_held 'h (H.init &a 1)] (do (let [d [3]] (set! h (H.init &d 1))) (len h))' "$gone"
+rejects_held 'h (H.init &a 1)] (do (set! h (H.init &[3] 1)) (len h))' "$gone"
+rejects_held 'h (H.init &a 1)] (do (when c (set! h (H.init &b 1))) (+ (eat b) (len h)))' 'still borrowed: b'
+rejects_held 'h (H.init &a 1) r (H.r &h)] (do (set! h (H.init &b 1)) (+ (eat b) (Array.length @r)))' 'still borrowed: h'
+accepts_held 'h (H.init &a 1) n (H.n &h)] (do (H.set-n! &h 2) @n)'
+# In a loop, what comes later also comes before.
+rejects_held 'h (H.init &a 1)] (do (while c (do (set! b [3]) (set! h (H.init &b 1)))) (len h))' 'still borrowed: b'
+rejects_held 'h (H.init &a 1) i h] (do (while c (do (set! i h) (set! h (H.init &b 1)))) (set! h (H.init &a 1)) (let [j i] (do (set! b [3]) (len j))))' 'still borrowed: b'
+rejects_held 'j (H.init &a 1)] (do (let [h j i j] (while c (do (set! j i) (set! i h) (set! h (H.init &b 1))))) (set! b [3]) (len j))' 'still borrowed: b'
+rejects_held 'g (reader &a) l [g]] (do (while c (do (set! b [3]) (while c (set! l (Array.push-back l (reader &b)))))) (eat l))' 'still borrowed: b'
+accepts_held 'h (H.init &a 1)] (do (while c (do (set! h (H.init &b 1)) (while c (set! h (H.init &a 1))))) (len h))'
+accepts_held 'h (H.init &a 1)] (do (while c (let [d [3] i (H.init &d 1)] (do (set! i h) (len i)))) (len h))'
+# In place nobody would notice, and raw memory does not know.
+rejects_held 'h (H.init &a 1)] (do (H.set-r! &h &b) 0)' 'holds a reference, cannot be used here: (Ref (Array Int))'
+rejects_held 'hs [(H.init &a 1)]] (do (Array.aset! &hs 0 (H.init &b 1)) 0)' 'holds a reference, cannot be used here: H'
+rejects_held 'hs [(H.init &a 1)]] (len (Pointer.get (Array.unsafe-raw &hs) 0))' 'holds a reference, cannot be used here: H'
+rejects '(deftype H [r (Ref Int)]) (def x (static H 4))' '1: holds a reference, cannot be used here: H'
+accepts '(deftype H [r (Ref H) p (Ptr H)]) (defn f [h] @(H.r &h))'
+# Closures: the same, although the type does not show it.
+accepts_held 'g (fn [] (Array.length &a)) r &b] (+ (call g) (call (fn [] (Array.length r))))'
+rejects_held 'r &a g (fn [] (Array.length r))] (+ (eat a) (g))' 'still borrowed: a'
+rejects_held '] (call (let [d [3] r &d] (fn [] (Array.length r))))' "$gone"
+rejects_held '] (call (let [d [3]] (reader &d)))' "$gone"
+rejects_held 'g (reader &a) h @&g] (+ (eat a) (h))' 'still borrowed: a'
+rejects_held 'g (reader &a) h (fn [] (g))] (+ (eat a) (h))' 'still borrowed: a'
+rejects_held 'g (reader &a)] (do (set! g (reader &b)) (+ (eat b) (g)))' 'still borrowed: b'
+accepts_held 'g (reader &a)] (+ (call g) (eat a))'
+rejects_held 'r &a get (fn [] r) s (get)] (+ (eat a) (Array.length s))' 'still borrowed: a'
+accepts_held 'r &a g (fn [] (Array.nth r 0)) v (V.init (g))] (+ (eat g) @@(V.r &v))'
+rejects_held 'r &a g (fn [] (Array.nth r 0)) v (V.init (g))] (+ (eat a) @@(V.r &v))' 'still borrowed: a'
+rejects_held 'g (fn [] (H.init &a 1))] (len (g))' "$gone"
+
 rejects '(deftype T [x T])' '1: type must be defined earlier, or used through Array: T'
-rejects '(deftype T [x (Ref Int)])' '1: bad type'
+rejects '(deftype T [x (Ptr (Ref Int))])' '1: bad type'
 rejects '(deftype T [x Int x Int])' '1: already defined: x'
 rejects '(deftype T A A)' '1: already defined: A'
 rejects '(deftype T A) (deftype T B)' '1: already defined: T'
@@ -297,17 +398,17 @@ rejects '(defn id [x] x)
 rejects '(defn id [x] x)
 (defn main [] (do (id ()) 0))' '2: bad type: (Fn [Unit] Unit)'
 rejects '(defn addr [x] &x)
-(defn main [] (let [y 1] @@(addr &y)))' '2: bad type: (Fn [(Ref Int)] (Ref (Ref Int)))'
+(defn main [] (let [y 1] @@(addr &y)))' '1: cannot borrow a reference, in addr (Fn [(Ref Int)] (Ref (Ref Int))) from line 2'
 rejects '(defn main [x] 0)' '1: cannot infer type, use the'
 rejects '(defn f [] (f))
 (defn main [] (do (f) 0))' '2: cannot infer type, use the'
 rejects "$heap(defn main [] (let [xs []] 0))" '2: cannot infer type, use the'
 rejects "$heap(defn f [n] (if (= n 0) 0 (g n [])))
 (defn g [n xs] (f (- n 1)))" '2: cannot infer type, use the'
-rejects "$heap(defn main [] (let [xs [] y 1] (Array.length &(Array.push-back xs &y))))" '2: bad type: (Array (Ref Int))'
-rejects "$heap(sig wrap (Fn [a] (Array a)))
+accepts "$heap(defn main [] (let [y 1 xs []] (Array.length &(Array.push-back xs &y))))"
+accepts "$heap(sig wrap (Fn [a] (Array a)))
 (defn wrap [x] [x])
-(defn main [] (let [y 1] (Array.length &(wrap &y))))" '4: bad type: (Fn [(Ref Int)] (Array (Ref Int)))'
+(defn main [] (let [y 1] (Array.length &(wrap &y))))"
 rejects '(deftype M N (J [Int]))
 (defn f [m] (match m (M.J x) x))' '2: match does not cover: N'
 rejects '(deftype P [x Int])
@@ -317,7 +418,9 @@ rejects '(sig id (Fn [a] a))
 (defn id [x] (+ x 1))' '2: expected Int, got a'
 rejects '(sig f (Fn [a] b))
 (defn f [x] x)' '2: expected b, got a'
-rejects '(sig f (Fn [a] (Array (Ref a))))' '1: bad type'
+rejects '(sig f (Fn [a] (Ptr (Ref a))))' '1: bad type'
+rejects '(defn wrap [p x] (do (Pointer.set! p 0 x) p))
+(sig f (Fn [(Ptr Byte) (Ref Int)] Int)) (defn f [p r] (do (fn [q] (wrap q r)) 0))' '2: bad type: (Fn [(Ptr (Ref Int)) (Ref Int)] (Ptr (Ref Int)))'
 rejects '(register f (Fn [a] Int))' '1: bad type'
 rejects '(sig f (Fn [a] a))
 (defn main [] (f 1))' '1: sig without defn: f'

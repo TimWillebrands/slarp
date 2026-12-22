@@ -67,10 +67,14 @@
 (def env-slot (static Bool 10000))  ; true: value is a stack slot, false: SSA value
 (def env-mut (static Bool 10000))   ; may be set!
 (def env-moved (static Bool 10000)) ; (possibly) moved out
-; References remember which locals they may borrow from, as an inclusive range of
-; environment indices. Empty (lo > hi) means it outlives the current function.
+; A reference, and everything that can hold one, remembers which locals it may
+; borrow from, as an inclusive range of environment indices. Empty (lo > hi) means
+; that outlives the current function. A reference also knows this about what it
+; points to, in env-in-lo and env-in-hi: a copy of that borrows from there only.
 (def env-lo (static Int 10000))
 (def env-hi (static Int 10000))
+(def env-in-lo (static Int 10000))
+(def env-in-hi (static Int 10000))
 (def no-lo 1000000000)
 
 ; Saved env-moved states of enclosing branches.
@@ -100,6 +104,7 @@
 (def type-managed (static Bool 10000)) ; owns memory: moved, dropped and copied
 (def type-overlaps (static Bool 10000)) ; contains a sum with fields, see check-in-place
 (def type-done (static Bool 10000))    ; struct and sum: fields are known
+(def type-borrows (static Int 10000))  ; see borrows. 0: not looked up yet, 1: no, 2: yes
 (def type-variant (static Int 10000))  ; struct and sum: first variant
 (def type-variants (static Int 10000))
 (def type-field (static Int 10000))    ; first field
@@ -128,6 +133,8 @@
 (def val-type (static Int 1000000))
 (def val-lo (static Int 1000000)) ; borrow range, see env-lo
 (def val-hi (static Int 1000000))
+(def val-in-lo (static Int 1000000))
+(def val-in-hi (static Int 1000000))
 
 (def max-strs 100000)
 (def str-count 0)
@@ -550,7 +557,7 @@
         (node-is n "Bool") t-bool
         (node-is n "Byte") t-byte
         (node-is n "Int") t-int
-        (form-is n "Ptr" 2) (make-type ty-ptr (parse-element (next (value n))))
+        (form-is n "Ptr" 2) (make-type ty-ptr (parse-pointee (next (value n))))
         (form-is n "Ref" 2) (make-type ty-ref (parse-element (next (value n))))
         (form-is n "Fn" 3) (parse-fn-type n)
         (form-is n "Array" 2)
@@ -562,11 +569,18 @@
         (scoped-type n)
         (do (die (line-of n) "bad type") 0)))
 
-; Storage can hold neither Unit nor references.
+; Storage cannot hold Unit.
 (sig parse-element (Fn [Int] Int))
 (defn parse-element [n]
   (let [t (parse-type n)]
-    (do (when (or (= t t-unit) (is-ref t)) (die (line-of n) "bad type"))
+    (do (when (= t t-unit) (die (line-of n) "bad type"))
+        t)))
+
+; Nobody knows what raw memory borrows from, so it cannot hold references.
+(sig parse-pointee (Fn [Int] Int))
+(defn parse-pointee [n]
+  (let [t (parse-element n)]
+    (do (when (is-ref t) (die (line-of n) "bad type"))
         t)))
 
 (sig type-of (Fn [Int] Int))
@@ -600,6 +614,8 @@
         (Pointer.set! val-type v t)
         (Pointer.set! val-lo v no-lo)
         (Pointer.set! val-hi v -1)
+        (Pointer.set! val-in-lo v no-lo)
+        (Pointer.set! val-in-hi v -1)
         v)))
 
 (sig emit-val (Fn [Int] Unit))
@@ -795,6 +811,8 @@
       (Pointer.set! env-moved env-count false)
       (Pointer.set! env-lo env-count no-lo)
       (Pointer.set! env-hi env-count -1)
+      (Pointer.set! env-in-lo env-count no-lo)
+      (Pointer.set! env-in-hi env-count -1)
       (set! env-count (+ env-count 1))))
 
 ; Bind s to a new slot holding v.
@@ -802,8 +820,7 @@
 (defn bind-value [s v]
   (let [slot (spill v)]
     (do (push-env s slot (type-of v) true (not (is-ref (type-of v))))
-        (Pointer.set! env-lo (- env-count 1) (Pointer.get val-lo v))
-        (Pointer.set! env-hi (- env-count 1) (Pointer.get val-hi v)))))
+        (widen-local (- env-count 1) v))))
 
 ; Index of the innermost binding, or -1.
 (sig lookup (Fn [Int] Int))
@@ -818,23 +835,147 @@
 
 ; ------------------------------------------------------------ ownership
 
+; Which types were seen in the walk at hand. Walks can be inside each other.
+(def walk 0)
+(def seen-by (static Int 10000))
+(def part-walk 0)
+(def part-seen-by (static Int 10000))
+
+; May a value of type t borrow: is there a reference in it? For a function that
+; depends on what it captured, which its type does not tell, so it may.
+(sig borrows (Fn [Int] Bool))
+(defn borrows [t]
+  (do (when (= (Pointer.get type-borrows t) 0)
+        (do (set! walk (+ walk 1))
+            (Pointer.set! type-borrows t (if (find-borrow t -1) 2 1))))
+      (= (Pointer.get type-borrows t) 2)))
+
+; Is there a reference in type t that may point into a value of type `into`? With
+; -1 for that: is there any? Arrays can make a type contain itself.
+(sig find-borrow (Fn [Int Int] Bool))
+(defn find-borrow [t into]
+  (cond (= (Pointer.get seen-by t) walk) false
+        (= (ty-kind t) ty-fn) true
+        (is-ref t)
+        (do (Pointer.set! seen-by t walk)
+            (set! part-walk (+ part-walk 1))
+            (or (or (= into -1) (is-part (ty-arg t) into)) (find-borrow (ty-arg t) into)))
+        (= (ty-kind t) ty-array)
+        (do (Pointer.set! seen-by t walk) (find-borrow (ty-arg t) into))
+        (is-data t)
+        (let [f (Pointer.get type-field t) end (+ f (Pointer.get type-fields t))]
+          (do (Pointer.set! seen-by t walk)
+              (while (and (< f end) (not (find-borrow (Pointer.get field-type f) into)))
+                (set! f (+ f 1)))
+              (< f end)))
+        false))
+
+; Can a value of type `part` be inside one of type t, not counting what that only
+; refers to? What a function owns never comes out, see emit-lambda.
+(sig is-part (Fn [Int Int] Bool))
+(defn is-part [part t]
+  (cond (= part t) true
+        (= (Pointer.get part-seen-by t) part-walk) false
+        (= (ty-kind t) ty-array)
+        (do (Pointer.set! part-seen-by t part-walk) (is-part part (ty-arg t)))
+        (is-data t)
+        (let [f (Pointer.get type-field t) end (+ f (Pointer.get type-fields t))]
+          (do (Pointer.set! part-seen-by t part-walk)
+              (while (and (< f end) (not (is-part part (Pointer.get field-type f))))
+                (set! f (+ f 1)))
+              (< f end)))
+        false))
+
+(sig points-into (Fn [Int Int] Bool))
+(defn points-into [t into]
+  (do (set! walk (+ walk 1)) (find-borrow t into)))
+
 (sig widen-borrow (Fn [Int Int Int] Unit))
 (defn widen-borrow [v lo hi]
   (do (when (< lo (Pointer.get val-lo v)) (Pointer.set! val-lo v lo))
       (when (> hi (Pointer.get val-hi v)) (Pointer.set! val-hi v hi))))
 
-; v is a reference that may borrow from whatever `from` borrows from.
+; The same for what the reference v points to.
+(sig widen-inner (Fn [Int Int Int] Unit))
+(defn widen-inner [v lo hi]
+  (when (borrows (ty-arg (type-of v)))
+    (do (when (< lo (Pointer.get val-in-lo v)) (Pointer.set! val-in-lo v lo))
+        (when (> hi (Pointer.get val-in-hi v)) (Pointer.set! val-in-hi v hi)))))
+
+; v borrows what `from` does: a reference into the same value, or one of the two.
 (sig borrow-from (Fn [Int Int] Unit))
 (defn borrow-from [v from]
-  (widen-borrow v (Pointer.get val-lo from) (Pointer.get val-hi from)))
+  (do (widen-borrow v (Pointer.get val-lo from) (Pointer.get val-hi from))
+      (when (is-ref (type-of v))
+        (widen-inner v (Pointer.get val-in-lo from) (Pointer.get val-in-hi from)))))
 
-; Local e is about to lose its value: no live reference may point into it.
+; Something in v may borrow from this range, at whatever depth.
+(sig absorb (Fn [Int Int Int] Unit))
+(defn absorb [v lo hi]
+  (when (borrows (type-of v))
+    (do (widen-borrow v lo hi)
+        (when (is-ref (type-of v)) (widen-inner v lo hi)))))
+
+; v was made from the contents of x, not from x itself if that is a reference.
+(sig absorb-inner (Fn [Int Int] Unit))
+(defn absorb-inner [v x]
+  (absorb v (Pointer.get val-in-lo x) (Pointer.get val-in-hi x)))
+
+; v may hold x or a part of it.
+(sig absorb-value (Fn [Int Int] Unit))
+(defn absorb-value [v x]
+  (do (absorb v (Pointer.get val-lo x) (Pointer.get val-hi x))
+      (absorb-inner v x)))
+
+; v is the result of a call with argument x. It can only point into what x refers
+; to if there is something of the right type in there.
+(sig absorb-argument (Fn [Int Int] Unit))
+(defn absorb-argument [v x]
+  (if (and (is-ref (type-of x)) (not (points-into (type-of v) (ty-arg (type-of x)))))
+    (absorb-inner v x)
+    (absorb-value v x)))
+
+; Absorb the waiting arguments from index `base` on, and take them off.
+(sig absorb-args (Fn [Int Int] Int))
+(defn absorb-args [v base]
+  (do (while (> arg-count base)
+        (do (set! arg-count (- arg-count 1))
+            (absorb-value v (Pointer.get arg-val arg-count))))
+      v))
+
+; Local e may now hold v. It keeps what it borrowed before: another branch, or
+; the previous round of a loop, may not have come here.
+(sig widen-local (Fn [Int Int] Unit))
+(defn widen-local [e v]
+  (do (when (< (Pointer.get val-lo v) (Pointer.get env-lo e))
+        (Pointer.set! env-lo e (Pointer.get val-lo v)))
+      (when (> (Pointer.get val-hi v) (Pointer.get env-hi e))
+        (Pointer.set! env-hi e (Pointer.get val-hi v)))
+      (when (< (Pointer.get val-in-lo v) (Pointer.get env-in-lo e))
+        (Pointer.set! env-in-lo e (Pointer.get val-in-lo v)))
+      (when (> (Pointer.get val-in-hi v) (Pointer.get env-in-hi e))
+        (Pointer.set! env-in-hi e (Pointer.get val-in-hi v)))))
+
+; Changes whenever widen-local widened a local, as ranges only grow.
+(sig borrow-sum (Fn [] Int))
+(defn borrow-sum []
+  (let [i 0 sum 0]
+    (do (while (< i env-count)
+          (do (set! sum (+ sum (+ (- (Pointer.get env-hi i) (Pointer.get env-lo i))
+                                  (- (Pointer.get env-in-hi i) (Pointer.get env-in-lo i)))))
+              (set! i (+ i 1))))
+        sum)))
+
+; Local e is about to lose its value: no live reference may point into it. What
+; was moved out of a local is no longer its concern. What a reference points to
+; borrows only from what is still in another local, so that needs no check here.
 (sig check-unborrowed (Fn [Int Int] Unit))
 (defn check-unborrowed [e line]
   (let [i 0]
     (do
       (while (< i env-count)
-        (do (when (and (<= (Pointer.get env-lo i) e) (>= (Pointer.get env-hi i) e))
+        (do (when (and (not (Pointer.get env-moved i))
+                       (and (<= (Pointer.get env-lo i) e) (>= (Pointer.get env-hi i) e)))
               (die-sym line "still borrowed" (Pointer.get env-sym e)))
             (set! i (+ i 1))))
       (set! i 0)
@@ -955,6 +1096,8 @@
                 (do (emit-store (emit-zero t) slot)
                     (Pointer.set! env-moved e true)))
               (widen-borrow v (Pointer.get env-lo e) (Pointer.get env-hi e))
+              (when (is-ref t)
+                (widen-inner v (Pointer.get env-in-lo e) (Pointer.get env-in-hi e)))
               v)))))
 
 ; &x: borrow a variable, or a temporary that lives until the end of the scope.
@@ -978,14 +1121,16 @@
 (defn emit-ref [n p t e]
   (do (when (is-ref t) (die (line-of n) "cannot borrow a reference"))
       (let [v (emit-retype p (make-type ty-ref t))]
-        (do (widen-borrow v e e) v))))
+        (do (widen-borrow v e e)
+            (widen-inner v (Pointer.get env-lo e) (Pointer.get env-hi e))
+            v))))
 
 (sig gen-copy (Fn [Int Int] Int))
 (defn gen-copy [n x]
   (let [r (gen x)]
     (do (when (not (is-ref (type-of r)))
           (die-type (line-of n) "expected a reference, got " (type-of r)))
-        (emit-copy r (ty-arg (type-of r))))))
+        (let [v (emit-copy r (ty-arg (type-of r)))] (do (absorb-inner v r) v)))))
 
 (sig gen-the (Fn [Int Int] Int))
 (defn gen-the [n a]
@@ -1070,8 +1215,28 @@
       (emit "  }\n")
       0))
 
+; The start of a loop also follows its end. If a local came to borrow more on the
+; way, that was not known when the first part was checked: again, from the start,
+; until nothing changes.
 (sig gen-while (Fn [Int Int] Int))
 (defn gen-while [n a]
+  (let [borrowed (borrow-sum) body-mark body-len out-mark out-len vals val-count
+        strs str-count lambdas lambda-count names lambda-names caps cap-count]
+    (do (gen-loop n a)
+        (when (/= (borrow-sum) borrowed)
+          (do (set! body-len body-mark)
+              (set! out-len out-mark)
+              (set! val-count vals)
+              (set! str-count strs)
+              (set! lambda-count lambdas)
+              (set! lambda-names names)
+              (set! cap-count caps)
+              (gen-while n a)
+              ()))
+        0)))
+
+(sig gen-loop (Fn [Int Int] Int))
+(defn gen-loop [n a]
   (do (emit "  scf.while : () -> () {\n")
       (moves-push)
       (let [depth env-count c (gen-as a t-bool (line-of n))]
@@ -1105,8 +1270,12 @@
         (cond (and (>= e 0) (Pointer.get env-mut e))
               (do (expect v (Pointer.get env-type e) (line-of n))
                   ; Of other plain data, a reference just sees the new value.
-                  (when (or (managed (type-of v)) (overlaps (type-of v)))
+                  (when (or (managed (type-of v)) (or (overlaps (type-of v)) (borrows (type-of v))))
                     (check-unborrowed e (line-of n)))
+                  ; Locals go in reverse order, so what v borrows from has to be older.
+                  (when (>= (Pointer.get val-hi v) e)
+                    (die (line-of n) "reference outlives the value it borrows"))
+                  (widen-local e v)
                   (emit-drop (Pointer.get env-val e) (type-of v))
                   (emit-store v (Pointer.get env-val e))
                   (Pointer.set! env-moved e false))
@@ -1153,10 +1322,12 @@
         (expect i t-int (line-of n))
         (emit-element p i (ty-arg t) t))))
 
-; Raw memory has no owner, so managed values cannot go through it.
+; Raw memory has no owner, so managed values cannot go through it. Nor can what
+; borrows, as nobody would know from where.
 (sig check-raw (Fn [Int Int] Unit))
 (defn check-raw [n t]
-  (when (managed t) (die-type (line-of n) "needs an owner, cannot be used here: " t)))
+  (do (when (managed t) (die-type (line-of n) "needs an owner, cannot be used here: " t))
+      (when (borrows t) (die-type (line-of n) "holds a reference, cannot be used here: " t))))
 
 (sig gen-pointer-get (Fn [Int Int] Int))
 (defn gen-pointer-get [n a]
@@ -1181,11 +1352,10 @@
             (expect (Pointer.get arg-val (- arg-count 1))
                     (type-of (Pointer.get arg-val base)) (line-of n))
             (set! a (next a))))
-      (set! arg-count base)
       (when (= first-array-line 0) (set! first-array-line (line-of n)))
       (let [t (type-of (Pointer.get arg-val base))]
         (do
-          (when (or (= t t-unit) (is-ref t)) (die-type (line-of n) "cannot store in an array: " t))
+          (when (= t t-unit) (die-type (line-of n) "cannot store in an array: " t))
           (let [count (emit-const t-int len)
                 bytes (emit-binary t-int "arith.muli" "" count (emit-size t))
                 data (fresh (make-type ty-ptr t))]
@@ -1195,9 +1365,11 @@
                 (do (emit-store (Pointer.get arg-val (+ base i))
                                 (emit-element data (emit-const t-int i) t (type-of data)))
                     (set! i (+ i 1))))
-              (emit-insert
-                (emit-insert (emit-insert (emit-zero (make-type ty-array t)) data 0) count 1)
-                count 2))))))))
+              (absorb-args
+                (emit-insert
+                  (emit-insert (emit-insert (emit-zero (make-type ty-array t)) data 0) count 1)
+                  count 2)
+                base))))))))
 
 (sig check-array (Fn [Int Int] Unit))
 (defn check-array [n t]
@@ -1239,35 +1411,38 @@
 
 (sig gen-push-back (Fn [Int Int] Int))
 (defn gen-push-back [n a]
-  (let [array (gen a) t (type-of array)]
+  (let [base arg-count array (push-arg (gen a)) t (type-of array)]
     (do
       (check-array n t)
-      (let [x (gen-as (next a) (ty-arg t) (line-of n)) size (emit-size (ty-arg t)) grown (fresh t)]
+      (let [x (push-arg (gen-as (next a) (ty-arg t) (line-of n))) size (emit-size (ty-arg t)) grown (fresh t)]
         (do
           (emit "func.call @\".grow\"(") (emit-val array) (emit ", ") (emit-val size)
           (emit ") : (") (emit-type t) (emit ", i64) -> ") (emit-type t) (put \newline)
           (let [data (emit-extract grown 0 (make-type ty-ptr (ty-arg t)))
                 len (emit-extract grown 1 t-int)]
             (do (emit-store x (emit-element data len (ty-arg t) (type-of data)))
-                (emit-insert grown
-                             (emit-binary t-int "arith.addi" "" len (emit-const t-int 1))
-                             1))))))))
+                (absorb-args
+                  (emit-insert grown
+                               (emit-binary t-int "arith.addi" "" len (emit-const t-int 1))
+                               1)
+                  base))))))))
 
 ; Array.aset: owned array in, owned array out.
 (sig gen-aset (Fn [Int Int] Int))
 (defn gen-aset [n a]
-  (let [array (gen a) t (type-of array)]
+  (let [base arg-count array (push-arg (gen a)) t (type-of array)]
     (do
       (check-array n t)
       (let [i (gen-as (next a) t-int (line-of n))
-            x (gen-as (next (next a)) (ty-arg t) (line-of n))
+            x (push-arg (gen-as (next (next a)) (ty-arg t) (line-of n)))
             slot (spill array)
             p (emit-nth slot i (ty-arg t))]
-        (do (emit-drop p (ty-arg t)) (emit-store x p) (emit-load slot t))))))
+        (do (emit-drop p (ty-arg t)) (emit-store x p) (absorb-args (emit-load slot t) base))))))
 
 ; Values of type t are replaced through a reference. References are shared, so
 ; another one may point into the old value. That is only harmless if it owns
-; nothing, and if what was a field cannot become part of another variant.
+; nothing, and if what was a field cannot become part of another variant. And
+; who owns the place would not hear what a new reference in it borrows from.
 (sig check-in-place (Fn [Int Int] Unit))
 (defn check-in-place [n t]
   (do (check-raw n t)
@@ -1501,15 +1676,14 @@
       (while (/= a 0)
         (do (push-arg (gen-as a (Pointer.get field-type (+ f (- arg-count base))) (line-of n)))
             (set! a (next a))))
-      (set! arg-count base)
       (if (= (ty-kind t) ty-sum)
-        (emit-sum t variant base)
+        (absorb-args (emit-sum t variant base) base)
         (let [v (emit-zero t)]
           (do
             (while (< i len)
               (do (set! v (emit-insert v (Pointer.get arg-val (+ base i)) (field-index t (+ f i))))
                   (set! i (+ i 1))))
-            v))))))
+            (absorb-args v base)))))))
 
 (sig gen-field (Fn [Int Int Int Int] Int))
 (defn gen-field [n t f a]
@@ -1523,11 +1697,12 @@
 (defn gen-set-field [n t f a]
   (do (arity n 2)
       (let [ft (Pointer.get field-type f)
-            v (gen-as a t (line-of n))
-            x (gen-as (next a) ft (line-of n))
+            base arg-count
+            v (push-arg (gen-as a t (line-of n)))
+            x (push-arg (gen-as (next a) ft (line-of n)))
             slot (spill v)
             p (emit-member slot t (field-index t f) (make-type ty-ref ft))]
-        (do (emit-drop p ft) (emit-store x p) (emit-load slot t)))))
+        (do (emit-drop p ft) (emit-store x p) (absorb-args (emit-load slot t) base)))))
 
 ; Type.set-field!: in place.
 (sig gen-set-field-ref (Fn [Int Int Int Int] Int))
@@ -1608,6 +1783,7 @@
                 (do (borrow-from fp r) (bind-value (value name) fp))
                 (let [v (emit-load fp ft)]
                   (do (when (managed ft) (emit-store (emit-zero ft) fp))
+                      (absorb-value v r)
                       (bind-value (value name) v))))))
           (set! name (next name))
           (set! f (+ f 1)))))))
@@ -1666,8 +1842,12 @@
           (while (< i arg-count)
             (do (when (> i base) (emit ", "))
                 (emit-val (Pointer.get arg-val i))
-                ; A returned reference may borrow from any reference passed in.
-                (when (is-ref ret) (borrow-from r (Pointer.get arg-val i)))
+                ; What comes out may borrow from whatever went in. For a C function
+                ; types say nothing about that.
+                (when (borrows ret)
+                  (if (= (Pointer.get sym-fn s) 0)
+                    (absorb-value r (Pointer.get arg-val i))
+                    (absorb-argument r (Pointer.get arg-val i))))
                 (set! i (+ i 1)))))
         (set! arg-count base)
         (emit ") : (") (emit-params t)
@@ -1916,24 +2096,23 @@
                     (emit-env-member block q 1))
         block)))
 
-; Fill a new environment for lambda q: plain data is copied in, managed locals
-; are moved in.
+; Fill a new environment for lambda q: plain data and references are copied in,
+; managed locals are moved in. Leaves them as waiting arguments, as the closure
+; borrows what they do.
 (sig gen-captures (Fn [Int Int] Int))
 (defn gen-captures [n q]
   (let [first (Pointer.get lambda-cap q) len (Pointer.get lambda-caps q) i 0 block 0]
     (do
       (while (< i len)
         (let [use (Pointer.get cap-node (+ first i)) e (lookup (value use))]
-          (do (when (is-ref (Pointer.get env-type e))
-                (die-sym (line-of use) "cannot capture a reference" (value use)))
-              (Pointer.set! cap-type (+ first i) (Pointer.get env-type e))
+          (do (Pointer.set! cap-type (+ first i) (Pointer.get env-type e))
               (set! i (+ i 1)))))
       (when (= first-capture-line 0) (set! first-capture-line (line-of n)))
       (set! block (emit-env-new q))
       (set! i 0)
       (while (< i len)
         (let [use (Pointer.get cap-node (+ first i)) e (lookup (value use))]
-          (do (emit-store (if (Pointer.get env-slot e) (gen-local use e) (Pointer.get env-val e))
+          (do (emit-store (push-arg (if (Pointer.get env-slot e) (gen-local use e) (Pointer.get env-val e)))
                           (emit-env-member block q (+ i 2)))
               (set! i (+ i 1)))))
       block)))
@@ -1958,10 +2137,11 @@
       (set! bound-count 0)
       (scan n)
       (Pointer.set! lambda-caps q (- cap-count scan-base))
-      (let [f (emit-insert (emit-zero t) (emit-fn-pointer ".fn" (Pointer.get lambda-name q) "" "" t) 0)]
+      (let [f (emit-insert (emit-zero t) (emit-fn-pointer ".fn" (Pointer.get lambda-name q) "" "" t) 0)
+            base arg-count]
         (if (= cap-count scan-base)
           f
-          (emit-insert f (gen-captures n q) 1))))))
+          (absorb-args (emit-insert f (gen-captures n q) 1) base))))))
 
 ; The function to call, as a reference: it is only borrowed. One that the head
 ; computes lives in a temporary until the end of the scope.
@@ -1999,11 +2179,13 @@
           (while (< i arg-count)
             (do (emit ", ") (emit-val (Pointer.get arg-val i)) (set! i (+ i 1))))
           (emit ") : !llvm.ptr, ") (emit-code-type t) (put \newline)))
-      ; A returned reference may borrow from the closure and any reference passed in.
-      (when (is-ref ret)
-        (let [i base]
-          (while (< i arg-count)
-            (do (borrow-from v (Pointer.get arg-val i)) (set! i (+ i 1))))))
+      ; What comes out may borrow from whatever went in, and from where the closure
+      ; does. Not from the closure itself, see emit-lambda.
+      (when (borrows ret)
+        (let [i (+ base 1)]
+          (do (absorb-inner v r)
+              (while (< i arg-count)
+                (do (absorb-argument v (Pointer.get arg-val i)) (set! i (+ i 1)))))))
       (set! arg-count base)
       v)))
 
@@ -2078,6 +2260,10 @@
               (scope-end capture-count 0 (line-of n))
               (emit "  func.return\n}\n"))
           (do (expect v ret (line-of n))
+              ; Nor can the result borrow from the captures: a function that is
+              ; passed a closure can then keep what it returns, and drop it.
+              (when (>= (Pointer.get val-hi v) 0)
+                (die (line-of n) "reference outlives the value it borrows"))
               (scope-end capture-count v (line-of n))
               (emit "  func.return ") (emit-val v) (emit " : ") (emit-type ret)
               (emit "\n}\n"))))
@@ -2319,7 +2505,7 @@
 (sig tm-make (Fn [Int Int] Int))
 (defn tm-make [k x]
   (let [a (tm-find x)]
-    (if (and (< a max-types) (and (/= a t-unit) (not (is-ref a))))
+    (if (and (< a max-types) (and (/= a t-unit) (not (and (= k ty-ptr) (is-ref a)))))
       (do (when (and (= k ty-array) (= first-array-line 0)) (set! first-array-line inf-line))
           (make-type k a))
       (new-term k a))))
@@ -2425,7 +2611,7 @@
               (emit ")")))))
 
 ; The interned type of a term. -1 while a variable is left in it, -2 if it is a
-; type that may not exist, such as an array of references.
+; type that may not exist, such as a pointer to a reference.
 (sig term-type (Fn [Int] Int))
 (defn term-type [x]
   (let [t (tm-find x) k (tm-kind-of t)]
@@ -2435,7 +2621,7 @@
           (= k ty-fn) (know-type t (fn-term-type t))
           (let [e (term-type (tm-arg t))]
             (cond (< e 0) e
-                  (or (= e t-unit) (is-ref e)) -2
+                  (or (= e t-unit) (and (= k ty-ptr) (is-ref e))) -2
                   (do (when (and (= k ty-array) (= first-array-line 0))
                         (set! first-array-line inf-line))
                       (know-type t (make-type k e))))))))
@@ -2651,7 +2837,8 @@
 (sig parse-term-of (Fn [Int Int] Int))
 (defn parse-term-of [n k]
   (let [e (tm-find (parse-term (next (value n))))]
-    (do (when (or (= e t-unit) (= (tm-kind-of e) ty-ref)) (ifail (line-of n) "bad type"))
+    (do (when (or (= e t-unit) (and (= k ty-ptr) (= (tm-kind-of e) ty-ref)))
+          (ifail (line-of n) "bad type"))
         (set! inf-line (line-of n))
         (tm-make k e))))
 
@@ -3049,7 +3236,7 @@
     (let [e (infer first) a (next first)]
       (do (while (/= a 0)
             (do (expect-term (infer a) e (line-of n)) (set! a (next a))))
-          (when (or (= (tm-find e) t-unit) (= (tm-kind-of (tm-find e)) ty-ref))
+          (when (= (tm-find e) t-unit)
             (ifail-term (line-of n) "cannot store in an array: " e))
           (set! inf-line (line-of n))
           (tm-make ty-array e)))))
@@ -3475,7 +3662,7 @@
 (sig declare-static (Fn [Int Int Int Int] Unit))
 (defn declare-static [f s t len]
   (do (when (or (or (= t t-unit) (is-ref t)) (<= len 0)) (die (line-of f) "bad static"))
-      (when (managed t) (die-type (line-of f) "needs an owner, cannot be used here: " t))
+      (check-raw f t)
       (add-global s g-static (make-type ty-ptr t) (line-of f))
       (emit "llvm.mlir.global internal ") (emit-link s) (emit "() : ")
       (emit-array-type len t)
@@ -4174,6 +4361,8 @@
   (do
     (Pointer.set! val-lo 0 no-lo) ; unit borrows nothing
     (Pointer.set! val-hi 0 -1)
+    (Pointer.set! val-in-lo 0 no-lo)
+    (Pointer.set! val-in-hi 0 -1)
     (read-source)
     (read-program)
     (when (/= top-first 0)
