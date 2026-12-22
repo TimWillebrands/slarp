@@ -15,6 +15,7 @@ Work in your own worktree. Another session's `make` replaces `build/slarpc` unde
 | 4 | `make lean` (25 s, Python 3 and `elan`) | `ok: N programs, 0 differences` |
 | 5 | `./slarp x.slarp -o build/x && build/x; echo $?` | The output and exit code you expect from a program that uses your change |
 
+CI runs `make test`, `make mutants`, `make lean` and `make check-bootstrap` on arm64 Linux.
 Steps 3 and 4 are for changes to types, moves, borrows, scopes, drops, their tests or `formal/`.
 Keep the `&&` in step 5. A failed compile leaves the previous executable in place.
 
@@ -51,4 +52,4 @@ Nothing covers these.
 - the compiler's table limits in `check-room`
 - integer division by zero
 - 64-bit overflow
-- platforms other than macOS on arm64
+- platforms other than arm64 macOS and arm64 Linux

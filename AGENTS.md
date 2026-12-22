@@ -4,14 +4,11 @@ Read `README.md` for the language, the layout and bootstrapping.
 
 ## Check your work
 
-- Run `make test` after every change.
-- Also run `make mutants` and `make lean` after touching types, moves, borrows, scopes or drops.
 - Run a program that uses what you changed. Look at its output and exit code.
-- Follow `.agents/skills/verify-slarp/SKILL.md` to add cases or judge a failure.
+- Follow `.agents/skills/verify-slarp/SKILL.md` to run the checks, add cases or judge a failure. CI runs all of them on every push.
 
 ## Rules
 
-- Never edit `bootstrap/slarpc.mlir` by hand. Only `make bootstrap` writes it.
 - Give every new checker rule a rejected case, an accepted neighbour and a mutant.
 - When the proof breaks, suspect the rule. Never weaken `program_safe` or a test to get to green.
 - Work in your own git worktree. Sessions that share a checkout overwrite each other's `build/`.
