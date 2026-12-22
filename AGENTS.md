@@ -1,7 +1,7 @@
 # Slarp
 
-Read `README.md` for the language, the layout and bootstrapping.
-Topics are in `docs/*.md`: find yours in `docs/README.md`, and list new ones there.
+Read `README.md` for the layout. Before you write Slarp, read `docs/cheatsheet.md`: it is not Carp or Clojure.
+Before you change the compiler, read `docs/compiler.md`. Other topics are listed in `docs/README.md`.
 
 ## Check your work
 
@@ -11,6 +11,7 @@ Topics are in `docs/*.md`: find yours in `docs/README.md`, and list new ones the
 ## Rules
 
 - Give every new checker rule a rejected case, an accepted neighbour and a mutant.
+- Change the docs together with the behaviour. `make docs-test` runs their examples.
 - When the proof breaks, suspect the rule. Never weaken `program_safe` or a test to get to green.
 - Work in your own git worktree. Sessions that share a checkout overwrite each other's `build/`.
 - Leave edits you did not make alone, and keep them out of your commits.

@@ -1,0 +1,119 @@
+# C and raw memory
+
+Slarp has no runtime. Anything from the outside world comes in through C functions that
+you `register`. Here the compiler has to take your word for it: a wrong type or a bad
+pointer is your crash.
+
+## Call a C function
+
+```clojure
+(register puts (Fn [(Ptr Byte)] Int))
+(register absolute (Fn [Int] Int) "labs")   ; other name in Slarp
+
+(defn main []
+  (do (puts "hello from C")
+      (- (absolute -3) 3)))
+```
+
+```text
+hello from C
+```
+
+| Slarp | C |
+| --- | --- |
+| `Int` | `long`, `size_t`, `int64_t` |
+| `Byte` | `unsigned char` |
+| `Bool` | `bool` |
+| `(Ptr Byte)` | `char *`, `void *` |
+| `(Ptr T)` | `T *` |
+| `Unit` as result | `void` |
+
+Pass an array as `(Array.unsafe-raw &xs)` and `(Array.length &xs)`. The pointer is valid
+until `xs` is changed or freed. It does not end in a 0 byte, so it is not a C string.
+
+Only `main` and what you register is visible to the linker. You can call your own function
+`write` or `malloc` without upsetting C.
+
+## C int
+
+A C `int` is 32 bits. If a function returns one, the upper half of your `Int` is
+undefined, and -1 may arrive as 4294967295. Register it as returning `Int` and clean it up:
+
+`(Int.from-c-int (c-open path 0))`
+
+An `Int` that you pass as a C `int` needs nothing.
+
+## Command line arguments
+
+Give `main` the parameters that C has. The first argument is at 1, as 0 is the program.
+
+```clojure
+(include "std.slarp")
+
+(sig main (Fn [Int (Ptr (Ptr Byte))] Int))
+(defn main [argc argv]
+  (let [count (Int.from-c-int argc) i 1]
+    (do (while (< i count)
+          (do (println (Pointer.get argv i)) (set! i (+ i 1))))
+        (print-int (- count 1)) (println " arguments")
+        0)))
+```
+
+```text
+0 arguments
+```
+
+## Raw memory
+
+| Form | Does |
+| --- | --- |
+| `(Pointer.get p i)` | Reads element `i` |
+| `(Pointer.set! p i value)` | Writes it |
+| `(Pointer.add p i)` | Points `i` elements further |
+| `(def buf (static Byte 64))` | 64 zeroed bytes that are always there |
+
+Nothing is checked: not the bounds, not whether the memory is still there. Managed
+values cannot go through a pointer, because it owns nothing. There is no null and no way
+to compare pointers, so let C do that where you need it.
+
+## Your own allocator
+
+Arrays and closures get memory from two functions with these types. Define or register
+them, or include `std.slarp`, which uses `malloc` and `free`. A program that needs neither
+arrays nor capturing closures does not need them.
+
+- `alloc`, a `(Fn [Int] (Ptr Byte))`. Aligned to 8 bytes. A null pointer means out of memory,
+  which stops the program.
+- `dealloc`, a `(Fn [(Ptr Byte)] Unit)`. Only gets what `alloc` gave, once.
+
+This one hands out memory and never takes it back:
+
+```clojure
+(include "core.slarp")                     ; the library without malloc
+
+(def heap (static Byte 65536))
+(def used 0)
+
+(defn alloc [size]
+  (let [block (Pointer.add heap used)]
+    (do (assert (<= (+ used size) 65528) "out of memory")
+        (set! used (* 8 (/ (+ (+ used size) 7) 8)))
+        block)))
+
+(sig dealloc (Fn [(Ptr Byte)] Unit))
+(defn dealloc [p] ())
+
+(defn main []
+  (do (Array.range 0 100)
+      (print-int used) (println " bytes used")
+      0))
+```
+
+```text
+2016 bytes used
+```
+
+That is 4, 8, 16, 32, 64 and 128 elements of 8 bytes: an array doubles when it is full.
+
+For a system without C, note that LLVM may turn a loop into a call to `memset` or `strlen`.
+Provide those, or turn that off.

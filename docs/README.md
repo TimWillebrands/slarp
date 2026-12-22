@@ -1,3 +1,20 @@
 # Slarp docs
 
-- [Start](start.md): what is here and how to add to it
+Learn
+
+- [Start](start.md): install, run a program, take the tour
+- [Cheat sheet](cheatsheet.md): the whole language on one page, and what trips people and agents up
+
+Language
+
+- [Syntax](syntax.md): top-level forms, literals, control flow, operators
+- [Ownership](ownership.md): who frees what, moves, borrows, copies
+- [Data types](data-types.md): structs, sum types, `match`, memory layout
+- [Functions](functions.md): inference, generics, closures
+- [Library](library.md): every function in `std/`
+- [C and raw memory](c.md): calling C, pointers, your own allocator
+
+Look up
+
+- [Errors](errors.md): every compiler message, its cause and the fix
+- [Compiler](compiler.md): how it works, how to change it, bootstrapping

@@ -23,6 +23,10 @@ lean: build/slarpc
 	cd formal && lake build
 	tests/conformance.py build/slarpc formal/.lake/build/bin/cases $(SEED)
 
+# Compile and run the examples in README.md and docs/, check that nothing is missing.
+docs-test: build/slarpc
+	tests/docs.py build/slarpc
+
 # Make the current compiler, once it passes the tests, the new bootstrap.
 bootstrap: test
 	cp build/stage2.mlir bootstrap/slarpc.mlir
@@ -38,4 +42,4 @@ docs:
 clean:
 	rm -rf build
 
-.PHONY: test mutants lean bootstrap check-bootstrap docs clean
+.PHONY: test mutants lean docs-test bootstrap check-bootstrap docs clean
