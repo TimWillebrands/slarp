@@ -108,15 +108,16 @@ def run(mutant):
         with open(tree + "/mutant.slarp", "w") as f:
             f.write(text)
         try:
+            # A broken compiler can print any bytes, so they need not be UTF-8.
             built = subprocess.run(["./slarp", "mutant.slarp", "-o", "build/mutant"], cwd=tree,
                                    env={**os.environ, "SLARPC": compiler}, capture_output=True,
-                                   text=True, timeout=60)
+                                   text=True, errors="replace", timeout=60)
             if built.returncode:
                 return "stale", name, "does not build: " + built.stderr.strip()[:200]
             # Programs are slow to build, so only for what the errors do not catch.
             for part in ["errors", "programs"]:
                 tests = subprocess.run(["tests/run.sh", "build/mutant", part], cwd=tree,
-                                       capture_output=True, text=True, timeout=60)
+                                       capture_output=True, text=True, errors="replace", timeout=60)
                 if tests.returncode:
                     break
         except subprocess.TimeoutExpired:
