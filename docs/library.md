@@ -48,6 +48,30 @@ stops the program.
 25 16 9 4 54
 ```
 
+## Maybe
+
+A value that can be missing: `(deftype (Maybe a) Nothing (Just [a]))`. Look inside with
+[`match`](data-types.md#match), or use these. Both take the `Maybe`. To keep it, pass `@&m`.
+
+| Function | Type | |
+| --- | --- | --- |
+| `Maybe.or` | `(Fn [(Maybe a) a] a)` | What is in it, or else the second |
+| `Maybe.map` | `(Fn [(Maybe a) (Fn [a] b)] (Maybe b))` | Applies the function to what is in it. That gets the value itself, not a reference as in `Array.map` |
+
+```clojure
+(include "std.slarp")
+
+(defn doubled [text]
+  (Maybe.or (Maybe.map (String.to-int &(String.from-cstr text)) (fn [n] (* n 2))) 0))
+
+(defn main []
+  (do (print-int (doubled "21")) (print " ") (print-int (doubled "x")) (println "") 0))
+```
+
+```text
+42 0
+```
+
 ## Text
 
 There are two kinds. A literal such as `"hi"` is a *C string*: a `(Ptr Byte)` that ends in
@@ -60,7 +84,7 @@ is freed like any array. Text is bytes, there is no notion of Unicode.
 | `String.append` | `(Fn [(Array Byte) (Ref (Array Byte))] (Array Byte))` | |
 | `String.append-cstr` | `(Fn [(Array Byte) (Ptr Byte)] (Array Byte))` | |
 | `String.=` | `(Fn [(Ref (Array Byte)) (Ref (Array Byte))] Bool)` | |
-| `String.to-int` | `(Fn [(Ref (Array Byte))] MaybeInt)` | Optional `-`, then 1 to 18 digits. Otherwise `Nothing` |
+| `String.to-int` | `(Fn [(Ref (Array Byte))] (Maybe Int))` | Optional `-`, then 1 to 18 digits. Otherwise `Nothing` |
 | `String.slice` | `(Fn [(Ref (Array Byte)) Int Int] (Array Byte))` | Copy of a part. From the first index up to, not including, the second |
 | `String.find` | `(Fn [(Ref (Array Byte)) (Ref (Array Byte)) Int] Int)` | First index of the second in the first, from this index on. Otherwise -1 |
 | `String.at` | `(Fn [(Ref (Array Byte)) Int (Ref (Array Byte))] Bool)` | Is it at this index? |
@@ -76,8 +100,8 @@ is freed like any array. Text is bytes, there is no notion of Unicode.
   (let [s (String.append-cstr (Int.to-string 42) "1")]
     (do (String.print &s)
         (match (String.to-int &s)
-          (MaybeInt.Just n) (print-int (+ n 1))
-          (MaybeInt.Nothing) (print "not a number"))
+          (Maybe.Just n) (print-int (+ n 1))
+          (Maybe.Nothing) (print "not a number"))
         (println "")
         0)))
 ```
@@ -114,7 +138,7 @@ print a lot.
 | Function | Type | |
 | --- | --- | --- |
 | `read-stdin` | `(Fn [] (Array Byte))` | Everything, until the end |
-| `read-file` | `(Fn [(Ptr Byte)] MaybeString)` | `Nothing` if it cannot be opened |
+| `read-file` | `(Fn [(Ptr Byte)] (Maybe (Array Byte)))` | `Nothing` if it cannot be opened |
 | `read-fd` | `(Fn [Int] (Array Byte))` | From an open file descriptor |
 | `write-file` | `(Fn [(Ptr Byte) (Ref (Array Byte))] Bool)` | Creates or replaces it. False if that fails |
 
@@ -173,8 +197,3 @@ Set `cmd-timeout` to a number of seconds to stop programs that take longer. [`no
 is a larger example.
 
 The rest of the file supports these: `cmd-put`, `cmd-streams`, `cmd-int` and `pipe-fd`.
-
-## Types
-
-- `MaybeInt`: `Nothing` or `(Just [Int])`
-- `MaybeString`: `Nothing` or `(Just [(Array Byte)])`

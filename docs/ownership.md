@@ -8,7 +8,9 @@ follows one rule: **memory has one owner**.
 
 Arrays, function values, and types that contain them are *managed*: they own memory.
 Everything else is plain data, such as an `Int` or a struct of two of them. Plain data
-is copied when you use it, and none of the rules on moving apply.
+is copied when you use it, and none of the rules on moving apply. For a
+[generic type](data-types.md#generic-types) it depends on the arguments: `(Maybe Int)` is
+plain data, `(Maybe (Array Int))` is managed.
 
 A managed value belongs to a variable, a field, an array element or a parameter. When
 its owner goes out of scope, it is freed.

@@ -14,6 +14,7 @@ come before the types that contain them.
 | `(def name 0)` | Mutable global. Starts as an `Int`, `Byte` or `Bool` literal |
 | `(def name (static T n))` | Room for `n` values of `T`, zeroed. `name` is a `(Ptr T)` |
 | `(deftype Name ...)` | [Struct or sum type](data-types.md) |
+| `(deftype (Name a b) ...)` | [Generic](data-types.md#generic-types) struct or sum type |
 | `(register name (Fn [Int] Int) "c_name")` | [C function](c.md). Without a string it has the same name |
 | `(include "file.slarp")` | Reads that file here |
 

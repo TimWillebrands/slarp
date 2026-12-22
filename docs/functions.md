@@ -52,7 +52,8 @@ for any type.
 yo!7
 ```
 
-`last` came out as `(Fn [(Ref (Array a))] (Ref a))` without being told.
+`last` came out as `(Fn [(Ref (Array a))] (Ref a))` without being told. Data types can be
+[generic](data-types.md#generic-types) too. In a `sig` they get their arguments: `(Maybe a)`.
 
 Every type you use it with gets its own compiled copy, as in Rust or C++. There is no
 cost when it runs. It also means that some rules are only checked per copy: ownership, what

@@ -34,7 +34,7 @@ In a type, `_` is a part that is not known yet.
 | Message | Cause | Fix |
 | --- | --- | --- |
 | `expected X, got Y` | Two types do not fit. With `expected (Ref T), got T` you forgot `&`, the other way round `@` | |
-| `cannot infer type, use the` | Nothing decides the type, or `main` came out generic | `(the (Array Int) [])`, or a `sig` |
+| `cannot infer type, use the` | Nothing decides the type, or `main` came out generic | `(the (Array Int) [])`, `(the (Maybe Int) (Maybe.Nothing))`, or a `sig` |
 | `expected _, got (Array _)` | A type would contain itself, as in `(f [f])` | |
 | `cannot compare` | `=` or `<` on something else than `Int`, `Byte`, `Bool` | Compare fields, or `String.=` |
 | `expected a reference, got` | `@`, or a function that wants `&` | |
@@ -44,9 +44,10 @@ In a type, `_` is a part that is not known yet.
 | `parameters do not match` | A `fn` has another number of parameters than its type | |
 | `parameters do not match sig` | Same, for `defn` and `sig` | |
 | `cannot bind Unit` | `let` with something without a value | Use `do` |
-| `bad type` | Not a type, or one that cannot be here: `Unit` as parameter, `Ref` in a data type | |
+| `bad type` | Not a type, or one that cannot be here: `Unit` as parameter, `Ref` in a data type, a type parameter that the `deftype` does not have | |
+| `wrong number of type arguments` | A generic type without its arguments, or arguments for one that is not | `(Maybe Int)` |
 | `main must be (Fn [] Int) or (Fn [Int (Ptr (Ptr Byte))] Int), got` | | Return an `Int` from `main` |
-| `endless instances, polymorphic recursion` | A generic function calls itself with ever new types | |
+| `endless instances, polymorphic recursion` | A generic function calls itself, or a generic type contains itself, with ever new types | |
 | `calls nest too deeply to infer, add a sig` | Thousands of functions without a `sig` call each other in a chain | |
 | `type too large` | A type that doubles over and over | Add a data type in between |
 
@@ -80,7 +81,7 @@ In a type, `_` is a part that is not known yet.
 | `def needs a literal or (static T n)` | A global cannot be computed | Set it in `main` |
 | `bad static` | The size must be a number above 0 | |
 | `bad deftype` | See [Data types](data-types.md) | |
-| `type must be defined earlier, or used through Array` | Contains itself, or a later type | Move it up, or use an array |
+| `type must be defined earlier, or used through Array` | Contains itself, or a later type. Also as an argument, as in `(Maybe Node)` in `Node` | Move it up, or use an array |
 | `Array needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)`<br>`capturing needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)` | No allocator | `(include "std.slarp")`, or [write one](c.md#your-own-allocator) |
 | `bad register` | The linker name is not a string, or empty | |
 | `registered with another type than` | One C function, two types | |

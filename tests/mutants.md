@@ -432,6 +432,99 @@ Also without inference.
 +()
 ```
 
+## generic data: number of arguments
+
+```diff
+-  (and (= (chain-len (type-args n)) (params-of d))
++  (and true
+```
+
+## generic data: arguments are stored
+
+```diff
+-(or (= k ty-fn) (not (is-ref p)))
++true
+```
+
+## generic data: same name
+
+```diff
+-(or (not data) (= (tm-arg a) (tm-arg b)))
++true
+```
+
+## generic data: same arguments
+
+```diff
+-(do (set! ok (unify (tm-param a i) (tm-param b i))) (set! i (+ i 1)))
++(do (when (not data) (set! ok (unify (tm-param a i) (tm-param b i)))) (set! i (+ i 1)))
+```
+
+## generic data: unknown parameter
+
+```diff
+-(or (or (= x t-unit) (= (tm-kind-of x) ty-ref)) (> sv-count (params-of t)))
++(or (= x t-unit) (= (tm-kind-of x) ty-ref))
+```
+
+## generic data: parameter names
+
+```diff
+-          (do (when (not (is-tyvar p)) (die (line-of f) "bad deftype"))
++          (do
+```
+
+## generic data: pattern of the type
+
+```diff
+-(if (= (member-type s) (def-of t))
++(if true
+```
+
+## data: defined earlier
+
+```diff
+-(when (not (Pointer.get type-defined d))
++(when false
+```
+
+## data: held through an argument
+
+```diff
+-          (Pointer.set! param-inline (+ (Pointer.get type-param t) (Pointer.get tm-b r)) true)
++          ()
+```
+
+## data: argument not held
+
+```diff
+-(do (when (Pointer.get param-inline (+ (Pointer.get type-param d) i))
++(do (when true
+```
+
+## data: endless instances
+
+```diff
+-        (when (>= same max-depth)
+-          (die-sym inf-line
++        (when false
++          (die-sym inf-line
+```
+
+## data: managed by a field
+
+```diff
+-(when (managed ft) (Pointer.set! type-managed t true))
++()
+```
+
+## data: overlaps by a field
+
+```diff
+-(or (= (ty-kind t) ty-sum) (overlaps ft))
++(= (ty-kind t) ty-sum)
+```
+
 ## inference: recursion
 
 ```diff

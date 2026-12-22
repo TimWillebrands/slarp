@@ -9,7 +9,7 @@ Language
 
 - [Syntax](syntax.md): top-level forms, literals, control flow, operators
 - [Ownership](ownership.md): who frees what, moves, borrows, copies
-- [Data types](data-types.md): structs, sum types, `match`, memory layout
+- [Data types](data-types.md): structs, sum types, generic types, `match`, memory layout
 - [Functions](functions.md): inference, generics, closures
 - [Library](library.md): every function in `std/`
 - [C and raw memory](c.md): calling C, pointers, your own allocator

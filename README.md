@@ -74,8 +74,8 @@ your `PATH`. A symlink will do.
 25
 ```
 
-Inferred types, generic functions, closures, compact sum types, and a small standard
-library. No garbage collector, no runtime.
+Inferred types, generic functions and data types, closures, compact sums, and a small
+standard library. No garbage collector, no runtime.
 
 ## Documentation
 

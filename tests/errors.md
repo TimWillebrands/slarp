@@ -293,6 +293,83 @@ ___
 x.slarp:1: error: Array needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)
 ```
 
+## Generic data types
+
+What a type holds directly has to come first, also when it holds that through a type argument.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(deftype Ref A)` | `already defined: Ref` |
+| `(deftype (T) [x Int])` | `bad deftype` |
+| `(deftype (T Int) [x Int])` | `bad deftype` |
+| `(deftype (T 1) [x Int])` | `expected a name` |
+| `(deftype (T a a) [x a])` | `already defined: a` |
+| `(deftype (T a) [x b])` | `bad type` |
+| `(deftype T [x a])` | `bad type` |
+| `(deftype (T a) [x (Ref a)])` | `bad type` |
+| `(sig f (Fn [(Array (Ref Int))] Int)) (defn f [m] 0)` | `bad type` |
+| `(deftype (T a) [x a y (T a)])` | `type must be defined earlier, or used through Array: T` |
+| `(deftype T [x (Box Int)]) (deftype (Box a) [x a])` | `type must be defined earlier, or used through Array: Box` |
+| `(deftype (Box a) [x a]) (deftype T [x (Box T)])` | `type must be defined earlier, or used through Array: T` |
+| `(deftype (Box a) [x a]) (deftype (Two a b) [x Int y (Box b)]) (deftype T [x (Two Int T)])` | `type must be defined earlier, or used through Array: T` |
+| `(deftype (Far a) [x (Ptr a)]) (deftype (Two a b) [x a y (Far b)]) (deftype T [x (Two Int T)])` | accepted |
+| `(deftype (T a) [x a y (Ptr (T (Ptr a)))]) (sig f (Fn [(T Int)] Int)) (defn f [t] 0)` | `endless instances, polymorphic recursion: T` |
+| `(deftype (T a) [x a y (Ptr (T Int))]) (sig f (Fn [(T (Ptr Int))] Int)) (defn f [t] 0)` | accepted |
+
+```clojure
+(register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
+(deftype (Maybe a) Nothing (Just [a])) (deftype (Also a) Nothing (Just [a]))
+(deftype (Box a) [x a]) (deftype P [x Int])
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(sig f (Fn [Maybe] Int)) (defn f [m] 0)` | `wrong number of type arguments: Maybe` |
+| `(defn f [m] (the Maybe m))` | `wrong number of type arguments: Maybe` |
+| `(sig f (Fn [(Maybe)] Int)) (defn f [m] 0)` | `wrong number of type arguments: Maybe` |
+| `(defn f [m] (the (Maybe) m))` | `wrong number of type arguments: Maybe` |
+| `(sig f (Fn [(Maybe Int Int)] Int)) (defn f [m] 0)` | `wrong number of type arguments: Maybe` |
+| `(defn f [m] (the (Maybe Int Int) m))` | `wrong number of type arguments: Maybe` |
+| `(sig f (Fn [(P Int)] Int)) (defn f [p] 0)` | `wrong number of type arguments: P` |
+| `(sig f (Fn [(P)] Int)) (defn f [p] 0)` | `wrong number of type arguments: P` |
+| `(sig f (Fn [(Maybe Unit)] Int)) (defn f [m] 0)` | `bad type` |
+| `(sig f (Fn [(Maybe (Ref a))] Int)) (defn f [m] 0)` | `bad type` |
+| `(sig f (Fn [(Maybe (Ref Int))] Int)) (defn f [m] 0)` | `bad type` |
+| `(defn main [] (let [y 1] (match (Maybe.Just &y) _ 0)))` | `bad type: (Maybe (Ref Int))` |
+| `(defn main [] (match (Maybe.Just ()) _ 0))` | `bad type: (Maybe Unit)` |
+| `(defn main [] (match (Maybe.Nothing) _ 0))` | `cannot infer type, use the` |
+| `(defn main [] (match (the (Maybe Int) (Maybe.Nothing)) _ 0))` | accepted |
+| `(sig f (Fn [(Maybe Int)] Int)) (defn f [m] 0) (defn main [] (f (Maybe.Just \a)))` | `expected (Maybe Int), got (Maybe Byte)` |
+| `(sig f (Fn [(Maybe a)] (Also a))) (defn f [m] m)` | `expected (Also a), got (Maybe a)` |
+| `(sig f (Fn [(Maybe a)] (Maybe b))) (defn f [m] m)` | `expected (Maybe b), got (Maybe a)` |
+| `(defn f [m] (match m (Maybe.Just x) x (Also.Just y) y))` | `not a pattern for (Maybe _)` |
+| `(defn f [m] (match m (Maybe.Just x) x))` | `match does not cover: Nothing` |
+| `(defn f [b] (Box.y b))` | `unknown function: Box.y` |
+| `(defn main [] (Box.set-x (Box.init 1) true))` | `expected Int, got Bool` |
+| `(defn f [x] (f (Box.init x)))` | `expected _, got (Box _)` |
+| `(def x (static (Box (Ptr Int)) 4))` | accepted |
+| `(def x (static (Box (Array Int)) 4))` | `needs an owner, cannot be used here: (Box (Array Int))` |
+| `(sig f (Fn [(Ref (Box (Maybe Int)))] Unit)) (defn f [b] (Box.set-x! b (Maybe.Nothing)))` | `cannot be replaced in place: (Maybe Int)` |
+
+Whether an instance is managed depends on its type arguments.
+
+```clojure
+(register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
+(deftype (Maybe a) Nothing (Just [a])) (deftype (Also a) Nothing (Just [a]))
+(deftype (Box a) [x a]) (deftype P [x Int])
+(defn eat [m] 0) (defn twice [m] (+ (eat m) (eat m)))
+(defn main [] (+ (twice (Maybe.Just 1)) (twice (Maybe.Just [1]))))
+```
+
+```text
+x.slarp:4: error: used after move: m, in twice (Fn [(Maybe (Array Int))] Int) from x.slarp:5
+```
+
 ## Inference
 
 Without a `sig` there is no code generation to report first, so inference does.
