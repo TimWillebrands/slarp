@@ -1,6 +1,7 @@
 # Syntax
 
-A program is a list of forms in parentheses. `;` starts a comment. Order does not
+A program is a list of forms in parentheses. `;` starts a comment. If the first line
+starts with `#!`, it is skipped, so that a program can be a script. Order does not
 matter: a function may use one that is defined further down. Only data types must
 come before the types that contain them.
 

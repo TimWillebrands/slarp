@@ -110,6 +110,14 @@ rejects '
 "abc' '2: unclosed string'
 rejects ')' '1: unexpected character'
 rejects '1' '1: bad top-level form'
+# The first line may be for the system, no other.
+rejects '#!/usr/bin/env slarp
+(nope)' '2: unknown top-level form: nope'
+rejects '(def x 1)
+#!/usr/bin/env slarp' '2: bad top-level form'
+accepts '#!/usr/bin/env slarp
+(def x 1)'
+accepts '#!'
 rejects '(nope)' '1: unknown top-level form: nope'
 rejects '(def x (f))' '1: def needs a literal or (static T n)'
 rejects '(def x (static Int 0))' '1: bad static'
