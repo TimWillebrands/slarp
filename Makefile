@@ -12,6 +12,17 @@ build/slarpc: src/slarpc.slarp bootstrap/slarpc.mlir slarp
 test: build/slarpc
 	tests/run.sh build/slarpc
 
+# Test the tests: break each checker rule in turn, the tests must notice (1 min).
+mutants: build/slarpc
+	tests/mutants.py build/slarpc
+
+# Check the proof in formal/ and compare the compiler with the model it is about
+# (20 s, needs elan). Try other programs with SEED=n.
+SEED = 1
+lean: build/slarpc
+	cd formal && lake build
+	tests/conformance.py build/slarpc formal/.lake/build/bin/cases $(SEED)
+
 # Make the current compiler, once it passes the tests, the new bootstrap.
 bootstrap: test
 	cp build/stage2.mlir bootstrap/slarpc.mlir
@@ -19,4 +30,4 @@ bootstrap: test
 clean:
 	rm -rf build
 
-.PHONY: test bootstrap clean
+.PHONY: test mutants lean bootstrap clean

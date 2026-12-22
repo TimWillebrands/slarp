@@ -75,6 +75,8 @@ rejects_expr '(cond true 2)' 'cond needs a default'
 rejects_expr '(do (while 1 ()) 1)' 'expected Bool, got Int'
 rejects_expr '(do (and true 1) 1)' 'expected Bool, got Int'
 rejects_expr '(do (= "a" "b") 1)' 'cannot compare (Ptr Byte)'
+rejects_expr '(do (= 1 \a) 1)' 'expected Int, got Byte'
+rejects_expr '(do (let [x 1] (set! x true)) 1)' 'expected Int, got Bool'
 rejects_expr '(let [x] 1)' 'bad let bindings'
 rejects_expr '(let [x (f 1)] 1)' 'cannot bind Unit'
 rejects_expr '(do (let [x 1] x) x)' 'unbound symbol: x'
@@ -107,14 +109,27 @@ rejects '(sig f (Fn [] Int)) (defn f [] 1) (defn f [] 1)' '1: already defined: f
 rejects '(sig f (Fn [] (Ptr Byte))) (defn f [] "\q")' '1: unknown string escape'
 
 # Ownership. a : (Array Int) is a parameter, so owned by the function.
-rejects_owned() {
-    rejects "$heap(deftype P [x Int xs (Array Int)]) (deftype S A (B [Int (Array Int)]))
+owned="$heap(deftype P [x Int xs (Array Int)]) (deftype S A (B [Int (Array Int)]))
 (sig use (Fn [(Ref (Array Int))] Int)) (defn use [r] 0)
 (sig eat (Fn [(Array Int)] Int)) (defn eat [a] 0)
 (sig same (Fn [(Ref Int) (Ref Int)] (Ref Int))) (defn same [a b] a)
 (sig f (Fn [(Array Int) (Ref (Array Int)) S Bool] Int)) (defn f [a r s c]
-$1)" "7: $2"
+"
+rejects_owned() {
+    rejects "$owned$1)" "7: $2"
 }
+
+# Must type check: the ownership rules may not be stricter than this.
+accepts_owned() {
+    actual=$(printf '%s' "$owned$1)" | $compiler 2>&1 >/dev/null; echo "exit $?")
+    check "$1" "exit 0" "$actual"
+}
+accepts_owned '(if c (eat a) (eat a))'
+accepts_owned '(cond c (eat a) (not c) 0 (eat a))'
+accepts_owned '(let [b [1]] (do (eat b) (set! b [2]) (eat b)))'
+accepts_owned '(let [b [1]] (do (while c (do (eat b) (set! b [2]))) (eat b)))'
+accepts_owned '(+ (let [r2 &a] (use r2)) (eat a))'
+accepts_owned '(+ @(same (Array.nth &a 0) (Array.nth r 0)) (eat a))'
 rejects_owned '(+ (eat a) (eat a))' 'used after move: a'
 rejects_owned '(+ (eat a) (use &a))' 'used after move: a'
 rejects_owned '(let [b a] (use &a))' 'used after move: a'
@@ -150,6 +165,15 @@ rejects_owned '(eat [1 true])' 'expected Int, got Bool'
 rejects_owned '(do [r] 0)' 'cannot store in an array: (Ref (Array Int))'
 rejects_owned '(do &r 0)' 'cannot borrow a reference'
 rejects_owned '@1' 'expected a reference, got Int'
+rejects_owned '(let [b [1] x (let [r2 &b] r2)] (do (set! b [2]) (use x)))' 'still borrowed: b'
+rejects_owned '(let [b [1] e (if c (Array.nth r 0) (Array.nth &b 0))] (do (set! b [2]) @e))' 'still borrowed: b'
+rejects_owned '(let [p (P.init 1 a) xs (P.xs &p)] (do (set! p (P.init 1 [1])) (use xs)))' 'still borrowed: p'
+rejects_owned '@(Array.nth &a (eat a))' 'still borrowed: a'
+rejects_owned '(do (Array.aset! &a 0 (eat a)) 0)' 'still borrowed: a'
+rejects_owned '(let [p (P.init 1 a)] (do (P.set-x! &p (let [q p] 1)) 0))' 'still borrowed: p'
+rejects_owned '(do (Pointer.get (Array.unsafe-raw &[a]) 0) 0)' 'needs an owner, cannot be used here: (Array Int)'
+rejects_owned '(do (Pointer.set! (Array.unsafe-raw &[a]) 0 [1]) 0)' 'needs an owner, cannot be used here: (Array Int)'
+rejects_owned '(do (set! a [1]) 0)' 'cannot set!: a'
 
 rejects '(deftype T [x T])' '1: type must be defined earlier, or used through Array: T'
 rejects '(deftype T [x (Ref Int)])' '1: bad type'
