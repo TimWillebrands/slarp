@@ -10,14 +10,21 @@ before you plan something big.
 
 ## Run your first program
 
-You need `make` and an LLVM that includes MLIR. On macOS that is `brew install llvm`.
-Anywhere else, set `LLVM` to its prefix, such as `LLVM=/usr/lib/llvm-23`.
+You need an LLVM that includes MLIR. On macOS that is `brew install llvm`.
 
-1. Build the compiler. This takes a few seconds.
+1. Make a first `./slarp` from the compiled copy in the repository, and let that build the
+   real one from source. This takes a few seconds.
 
    ```sh
-   make
+   LLVM=$(brew --prefix llvm)    # or /usr/lib/llvm-23, for example
+   $LLVM/bin/mlir-opt --convert-scf-to-cf --convert-cf-to-llvm --convert-arith-to-llvm \
+       --convert-func-to-llvm --reconcile-unrealized-casts bootstrap/slarp.mlir |
+     $LLVM/bin/mlir-translate --mlir-to-llvmir |
+     $LLVM/bin/clang -O2 -Wno-override-module -x ir - -o slarp
+   ./nob.slarp
    ```
+
+   `slarp` finds LLVM in the usual places. If yours is somewhere else, keep `LLVM` set to it.
 
 2. Save this as `hello.slarp`:
 
@@ -33,14 +40,37 @@ Anywhere else, set `LLVM` to its prefix, such as `LLVM=/usr/lib/llvm-23`.
 hello, pond
 ```
 
-3. Compile and run it:
+3. Run it:
 
    ```sh
-   ./slarp hello.slarp -o build/hello && build/hello
+   ./slarp hello.slarp
    ```
 
-The number that `main` returns is the exit code. Next to the executable you also
-find what the compiler made on the way: `.mlir`, `.llvm.mlir` and `.ll`.
+The number that `main` returns is the exit code.
+
+## Scripts and executables
+
+| Command | Does |
+| --- | --- |
+| `slarp x.slarp a b` | Compiles in memory and runs, with arguments `a` and `b`. Leaves no files |
+| `slarp com x.slarp -o x` | Makes an executable. That takes longer, but it is optimised |
+| `slarp mlir x.slarp` | Prints the MLIR. Reads stdin without a file |
+
+To run a program by its own name, put `slarp` in your `PATH`, as a symlink if you like, and
+start the file with a line for the system:
+
+```clojure
+#!/usr/bin/env slarp
+(include "std.slarp")
+
+(defn main [] (do (println "a script") 0))
+```
+
+```text
+a script
+```
+
+Then `chmod +x hello.slarp` and `./hello.slarp`.
 
 ## The tour
 
@@ -94,10 +124,9 @@ More programs are in [`examples/`](../examples). They run in the tests, so they 
 
 1. Write `docs/<topic>.md`, starting with a `# Title`.
 2. Add it to [the topic list](README.md) with a one-line description.
-3. Run `make docs-test`.
+3. Run `./nob.slarp docs-test`.
 
-Link to other topics by file name, like `[Start](start.md)`. `make docs` shows the
-pages in a browser.
+Link to other topics by file name, like `[Start](start.md)`.
 
 A `clojure` block has to be a whole program: it is compiled by the tests. Put a
 `text` block after it with what it prints, or with the error you want to show. Use

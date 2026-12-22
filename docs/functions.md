@@ -16,7 +16,7 @@ it gives a better error. A `sig` is a promise: a body that does not keep it is r
 ```
 
 ```text
-slarp: line 2: expected Bool, got Int
+x.slarp:2: error: expected Bool, got Int
 ```
 
 Sometimes nothing decides a type, such as that of an empty array nobody uses. Then say it:
@@ -69,7 +69,7 @@ says which copy, and who asked for it.
 ```
 
 ```text
-slarp: line 3: cannot compare (Array Int), in same (Fn [(Array Int) (Array Int)] Bool) from line 5
+x.slarp:3: error: cannot compare (Array Int), in same (Fn [(Array Int) (Array Int)] Bool) from x.slarp:5
 ```
 
 Limits:

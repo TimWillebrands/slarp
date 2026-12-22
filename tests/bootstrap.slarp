@@ -1,0 +1,45 @@
+; Usage: bootstrap, from the root of the repository.
+; The committed bootstrap must be what its own commit's source compiles to.
+; Built with the bootstrap before it, so a changed one cannot vouch for itself.
+(include "lib.slarp")
+
+(defn must-run [what] (assert (= (cmd-wait (cmd-start 0 1 2)) 0) what))
+
+; Write a file as it was in a commit. False if it was not there.
+(defn show [commit path output]
+  (do (cmd "git show") (arg commit) (cmd-more path)
+      (= @(Output.code &(capture &(str "/dev/null") output only-stdout)) 0)))
+
+(defn stage [i] (join &[(str "stage") (Int.to-string i)]))
+
+(defn main []
+  (let [commit (until &(output-of "git log -1 --format=%H -- bootstrap/slarp.mlir") 0 "\n")
+        first (str "build/run-bootstrap/stage0.mlir") i 0]
+    (do (fresh-directory "build/run-bootstrap")
+        (cmd "git archive -o build/run-bootstrap/source.tar") (arg &commit)
+        (must-run "git archive failed")
+        (cmd "tar -x -C build/run-bootstrap -f build/run-bootstrap/source.tar")
+        (must-run "tar failed")
+        ; It was called slarpc.mlir when the compiler was only a filter.
+        (assert (or (show &commit "^:bootstrap/slarp.mlir" &first)
+                    (show &commit "^:bootstrap/slarpc.mlir" &first))
+                "there is no bootstrap before this one")
+        (os-chdir "build/run-bootstrap")
+        (os-setenv "SLARP_FILE" "src/slarp.slarp" 1) ; that filter knows no other way
+        (while (< i 3)
+          (do (cmd "../../slarp com") (arg &(stage i)) (cmd-more ".mlir")
+              (cmd "-o") (arg &(stage i))
+              (must-run "a stage does not compile")
+              (cmd-arg "./") (more &(stage i)) (cmd "mlir")
+              (assert (= @(Output.code &(capture &(str "src/slarp.slarp")
+                                                 &(String.append-cstr (stage (+ i 1)) ".mlir")
+                                                 only-stdout)) 0)
+                      "a stage cannot compile the source")
+              (set! i (+ i 1))))
+        (cmd "cmp stage2.mlir stage3.mlir") (must-run "the compiler does not reproduce itself")
+        (cmd "cmp stage2.mlir bootstrap/slarp.mlir")
+        (must-run "bootstrap/slarp.mlir is not what './nob.slarp bootstrap' writes")
+        (say (join &[(str "ok: bootstrap/slarp.mlir matches its source at ") commit]))
+        0)))
+
+(register os-chdir (Fn [(Ptr Byte)] Int) "chdir")

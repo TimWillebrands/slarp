@@ -116,7 +116,7 @@ does not help a type to contain itself:
 ```
 
 ```text
-slarp: line 3: type must be defined earlier, or used through Array: Node
+x.slarp:3: error: type must be defined earlier, or used through Array: Node
 ```
 
 Use `next (Array Node)` instead, with no elements for the last one.
@@ -151,7 +151,7 @@ one by one, the places to update.
 ```
 
 ```text
-slarp: line 4: match does not cover: Orange
+x.slarp:4: error: match does not cover: Orange
 ```
 
 ## Layout

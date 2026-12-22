@@ -1,0 +1,231 @@
+; Usage: run [errors|scripts|programs|mutant], from the root of the repository.
+; The tests: what must be rejected, and what must run, as a script and compiled.
+(include "lib.slarp")
+
+; ------------------------------------------------------------ errors
+
+(defn check [name words input expected]
+  (Check.init (str name) (str words) input (str expected) both))
+
+(defn repeat [text n]
+  (let [all (str "") i 0]
+    (do (while (< i n) (do (set! all (String.append-cstr all text)) (set! i (+ i 1)))) all)))
+
+; Types and call chains far larger than the source.
+(defn dup [rest]
+  (String.append (str "(sig dup (Fn [(Ref a)] (Fn [a a] Int))) (defn dup [x] (fn [p q] 1)) ") &rest))
+
+(defn chain [n]
+  (let [all (str "") i 0]
+    (do (while (< i n)
+          (do (set! all (String.append all
+                &(join &[(str "x") (Int.to-string (+ i 1)) (str " (dup &x") (Int.to-string i) (str ") ")])))
+              (set! i (+ i 1))))
+        all)))
+
+(defn deep-calls []
+  (let [all (str "") i 0]
+    (do (while (< i 40)
+          (do (set! all (String.append all
+                &(join &[(str "(defn f") (Int.to-string i) (str " [x] ") (repeat "(+ 1 " 900)
+                         (str "(f") (Int.to-string (+ i 1)) (str " x)") (repeat ")" 900) (str ")")])))
+              (set! i (+ i 1))))
+        (String.append-cstr all "\n(defn f40 [x] x)"))))
+
+(defn here [] (until &(output-of "pwd") 0 "\n"))
+
+; What does not fit in errors.md: too large, or about more than the program.
+(defn special-checks [checks]
+  (let [large "x.slarp:1: error: type too large\nexit 1\n"
+        absolute (join &[(str "(include \"") (here) (str "/tests/include/one.slarp\")")])]
+    (Array.reduce
+      &[(check "nested lists" "./slarp mlir" (repeat "(" 3000) "x.slarp:1: error: nested too deeply\nexit 1\n")
+        (check "nested references" "./slarp mlir" (repeat "&" 3000) "x.slarp:1: error: nested too deeply\nexit 1\n")
+        (Check.init (str "a large type") (str "./slarp mlir")
+                    (dup (join &[(str "(defn main [] (let [x0 1 ") (chain 15) (str "] 0))")]))
+                    (str "exit 0\n") only-stderr)
+        (check "a type too large" "./slarp mlir"
+               (dup (join &[(str "(defn main [] (let [x0 1 ") (chain 40) (str "] 0))")])) large)
+        (check "a generic type too large" "./slarp mlir"
+               (dup (join &[(str "(defn f [x0] (let [") (chain 40) (str "] 0))")])) large)
+        ; Deep types take no longer than long ones.
+        (Check.init (str "a deep type") (str "./slarp mlir")
+                    (join &[(str "(deftype (Box a) [x a]) (sig f (Fn [") (repeat "(Fn [(Box " 32) (str "Int")
+                            (repeat ")] Int)" 32) (str "] Int)) (defn f [g] 0)")])
+                    (str "exit 0\n") only-stderr)
+        (check "deep calls" "./slarp mlir" (deep-calls)
+               "x.slarp:1: error: calls nest too deeply to infer, add a sig\nexit 1\n")
+        (check "the same absolute path" "./slarp mlir"
+               (join &[@&absolute (str " ") @&absolute (str "\n(def one 2)")])
+               "x.slarp:2: error: already defined: one\nexit 1\n")
+        ; What tells the compiler where a program on stdin is, and the library.
+        (check "SLARP_FILE" "env SLARP_FILE=tests/x.slarp ./slarp mlir"
+               (str "(include \"include/bad.slarp\")")
+               "tests/include/bad.slarp:3: error: unbound symbol: nope\nexit 1\n")
+        (check "SLARP_FILE itself" "env SLARP_FILE=tests/x.slarp ./slarp mlir"
+               (str "(include \"x.slarp\") (include \"../tests/x.slarp\") (def x nope)")
+               "tests/x.slarp:1: error: def needs a literal or (static T n)\nexit 1\n")
+        (check "SLARP_STD" "env SLARP_STD=tests/include ./slarp mlir" (str "(include \"bad.slarp\")")
+               "tests/include/bad.slarp:3: error: unbound symbol: nope\nexit 1\n")
+        (check "no name" "env SLARP_FILE= ./slarp mlir" (str "\nnope") "<stdin>:2: error: bad top-level form\nexit 1\n")
+        ; The command itself.
+        (check "a file" "./slarp mlir tests/include/bad.slarp" (str "")
+               "tests/include/bad.slarp:3: error: unbound symbol: nope\nexit 1\n")
+        (check "an error in a script" "./slarp tests/include/bad.slarp" (str "")
+               "tests/include/bad.slarp:3: error: unbound symbol: nope\nexit 1\n")
+        (check "an error in a program" "./slarp com tests/include/bad.slarp -o build/bad" (str "")
+               "tests/include/bad.slarp:3: error: unbound symbol: nope\nexit 1\n")
+        (check "no such script" "./slarp tests/nope.slarp" (str "")
+               "slarp: cannot read tests/nope.slarp\nexit 1\n")
+        (check "no such program" "./slarp com tests/nope.slarp -o build/nope" (str "")
+               "slarp: cannot read tests/nope.slarp\nexit 1\n")
+        (check "a script is a directory" "./slarp tests" (str "") "slarp: cannot read input\nexit 1\n")
+        (check "no extension" "./slarp com tests/nope" (str "")
+               "slarp: use -o, this is not a .slarp or .mlir file: tests/nope\nexit 1\n")
+        (check "no temporary directory" "env TMPDIR=/nope ./slarp tests/script.slarp" (str "")
+               "slarp: cannot write to /nope\nexit 1\n")]
+      checks
+      (fn [all check] (Array.push-back all @check)))))
+
+(defn run-errors []
+  (let [checks (special-checks (markdown-checks [] &(str "tests/errors.md")))]
+    (do (set! count (+ count (Array.length &checks)))
+        (run-checks &checks &(str "build/run-errors")))))
+
+; ------------------------------------------------------------ programs
+
+; The output of PATH.slarp, with its exit code, has to be PATH.out.
+(deftype Program [path (Array Byte) arguments (Array Byte) input (Array Byte)])
+
+(defn program [path arguments input] (Program.init (str path) (str arguments) input))
+
+(defn programs []
+  [(program "tests/basics" "" (str ""))
+   (program "tests/ownership" "" (str ""))
+   (program "tests/sums" "" (str ""))
+   (program "tests/closures" "" (str ""))
+   (program "tests/functions" "" (str ""))
+   (program "tests/infer" "" (str ""))
+   (program "tests/generics" "" (str ""))
+   (program "tests/std" "" (str ""))
+   (program "tests/linkage" "" (str ""))
+   (program "tests/include" "" (str ""))
+   (program "tests/together" "" (str ""))
+   (program "tests/loud" "" (str ""))
+   (program "examples/fizzbuzz" "" (str ""))
+   (program "examples/primes" " 60" (str ""))
+   (program "examples/wc" "" (repeat "the quick brown fox\n" 20000)) ; more than one buffer full
+   (program "examples/cat" " tests/include/one.slarp - examples/nope" (str "from stdin\n"))
+   (program "examples/words" "" (str "the quick brown fox is on a slippery carp\n"))])
+
+; Stopped by a check when they run. A script is, too, but then lli has a lot to say.
+(defn trapping-programs []
+  [(program "tests/bounds-high" "" (str ""))
+   (program "tests/bounds-low" "" (str ""))
+   (program "tests/bounds-moved" "" (str ""))])
+
+(defn program-check-of [program words]
+  (Check.init (join &[(str words) (str " ") @(Program.path program)])
+              (join &[(str words) @(Program.path program) (str (if (cstr= words "./slarp ") ".slarp" ""))
+                      @(Program.arguments program)])
+              @(Program.input program)
+              (read-text &(join &[@(Program.path program) (str ".out")]))
+              both))
+
+(defn run-scripts []
+  (let [checks (Array.push-back
+                 (Array.map &(programs) (fn [p] (program-check-of p "./slarp ")))
+                 (check "a script by its own name" "tests/script.slarp a -o" (str "input\n")
+                        "a\n-o\ninput\nexit 7\n"))]
+    (do
+        (set! count (+ count (Array.length &checks)))
+        (run-checks &checks &(str "build/run-scripts")))))
+
+; Compile all of them, then run what came out.
+(defn run-programs []
+  (let [all (Array.reduce &(trapping-programs) (programs) (fn [all p] (Array.push-back all @p)))
+        directory "build/run-programs/"
+        mine @&all]
+    (do (cmd "mkdir -p build/run-programs/tests build/run-programs/examples")
+        (cmd-wait (cmd-start 0 1 2))
+        (set! count (+ count (Array.length &all)))
+        (let [failed (count-failures
+                &(fork-map (Array.length &all) (job-count)
+                    (fn [i]
+                      (let [path (Program.path (Array.nth &mine i))
+                            out (join &[(str directory) @path])]
+                        (do (remove &out) ; or a failed compile would run the previous one
+                            (cmd "./slarp com") (arg path) (cmd-more ".slarp") (cmd "-o") (arg &out)
+                            (if (= (cmd-wait (cmd-start 0 1 2)) 0)
+                              0
+                              (fail path &(str "compiles") &(str "does not"))))))))]
+          (+ failed
+             (run-checks &(Array.map &all (fn [p] (program-check-of p "build/run-programs/")))
+                         &(str "build/run-output")))))))
+
+; ------------------------------------------------------------ a broken compiler
+
+; Compile the errors and the programs with batch.slarp, in this directory, and
+; look at the results. What is about the command, not the compiler, is left out.
+; So are the deep calls: without optimisation they need more stack than there is.
+(defn run-mutant []
+  (let [checks (Array.filter &(special-checks (markdown-checks [] &(str "tests/errors.md")))
+                 (fn [check] (and (is (Check.words check) "./slarp mlir")
+                                  (not (is (Check.name check) "deep calls")))))
+        all (Array.reduce &(trapping-programs) (programs) (fn [all p] (Array.push-back all @p)))
+        mine @&checks ours @&all base (str "build/") i 0 failed 0]
+    (do (while (< i (Array.length &checks))
+          (do (write-text &(join &[@&base (Int.to-string i) (str ".slarp")])
+                          (Check.input (Array.nth &checks i)))
+              (set! i (+ i 1))))
+        (set! i 0)
+        ; An include, so that the results come here and what the program includes is found there.
+        (while (< i (Array.length &all))
+          (let [path (Program.path (Array.nth &all i))]
+            (do (write-text &(join &[@&base @path (str ".slarp")])
+                            &(join &[(str "(include \"") @path (str ".slarp\")")]))
+                (set! i (+ i 1)))))
+        (cmd "./slarp batch.slarp")
+        (set! i 0)
+        (while (< i (Array.length &checks))
+          (do (arg &base) (more &(Int.to-string i)) (set! i (+ i 1))))
+        (set! i 0)
+        (while (< i (Array.length &all))
+          (do (arg &base) (more (Program.path (Array.nth &all i))) (set! i (+ i 1))))
+        (assert (= (cmd-wait (cmd-start 0 1 2)) 0) "cannot compile the broken compiler")
+        (set! count (+ (Array.length &checks) (Array.length &all)))
+        (set! i 0)
+        (while (< i (Array.length &checks))
+          (let [check (Array.nth &mine i) err (read-text &(join &[@&base (Int.to-string i) (str ".err")]))
+                actual (if (= @(Check.keep check) only-stderr) err
+                         (String.append (read-text &(join &[@&base (Int.to-string i) (str ".mlir")])) &err))]
+            (do (when (not (String.= &actual (Check.expected check)))
+                  (set! failed (+ failed (fail (Check.name check) (Check.expected check) &actual))))
+                (set! i (+ i 1)))))
+        (if (/= failed 0)
+          failed
+          (run-checks
+            &(Array.map &ours
+               (fn [p]
+                 (Check.init @(Program.path p)
+                   (join &[(str "./slarp build/") @(Program.path p) (str ".mlir") @(Program.arguments p)])
+                   @(Program.input p)
+                   (read-text &(join &[@(Program.path p) (str ".out")]))
+                   (if (String.at (Program.path p) 0 &(str "tests/bounds")) only-stdout both))))
+            &(str "build/run-output"))))))
+
+; ------------------------------------------------------------
+
+(def count 0)
+
+(sig main (Fn [Int (Ptr (Ptr Byte))] Int))
+(defn main [argc argv]
+  (let [part (if (> (cmd-int argc) 1) (Pointer.get argv 1) "all") failed 0]
+    (do (main-setup)
+        (when (or (cstr= part "all") (cstr= part "errors")) (set! failed (+ failed (run-errors))))
+        (when (or (cstr= part "all") (cstr= part "scripts")) (set! failed (+ failed (run-scripts))))
+        (when (or (cstr= part "all") (cstr= part "programs")) (set! failed (+ failed (run-programs))))
+        (when (cstr= part "mutant") (set! failed (+ failed (run-mutant))))
+        (say (join &[(str (if (= failed 0) "ok: " "FAILED: ")) (Int.to-string count) (str " checks, ")
+                     (Int.to-string failed) (str " failed")]))
+        (if (= failed 0) 0 1))))

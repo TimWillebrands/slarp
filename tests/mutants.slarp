@@ -1,0 +1,129 @@
+; Usage: mutants [NAME-PART], from the root of the repository, after
+; tests/run.slarp was compiled to build/run.
+; Tests the tests: breaks one rule of the type and ownership checker at a time, as
+; in mutants.md, and requires the tests to notice. Each gets a directory of its own,
+; where `run mutant` compiles all test programs with it.
+(include "lib.slarp")
+
+(deftype Mutant [name (Array Byte) changes (Array (Array Byte))]) ; old, new, old, new ...
+
+; ------------------------------------------------------------ reading mutants.md
+
+; The lines of a diff that start with this byte, without it.
+(defn side [block mark]
+  (let [r (str "") lines (String.split block \newline) i 0]
+    (do (while (< i (Array.length &lines))
+          (let [line (Array.nth &lines i) len (Array.length line)]
+            (do (when (and (> len 0) (= @(Array.nth line 0) mark))
+                  (do (when (/= (Array.length &r) 0) (set! r (Array.push-back r \newline)))
+                      (set! r (String.append r &(String.slice line 1 len)))))
+                (set! i (+ i 1)))))
+        r)))
+
+; The changes in a section: every ```diff block, as its old and its new text.
+(defn changes-in [section]
+  (let [fence (str "```diff\n") end (str "\n```") changes [] i (String.find section &fence 0)]
+    (do (while (>= i 0)
+          (let [stop (String.find section &end i) block (String.slice section (+ i 8) stop)]
+            (do (set! changes (Array.push-back changes (side &block \-)))
+                (set! changes (Array.push-back changes (side &block \+)))
+                (set! i (String.find section &fence stop)))))
+        changes)))
+
+; The first section is about the ones that say "Also without inference."
+(defn read-mutants [part]
+  (let [text (String.append (str "\n") &(read-text &(str "tests/mutants.md")))
+        heading (str "\n## ") mutants [] without (the (Array (Array Byte)) [])
+        i (String.find &text &heading 0)]
+    (do (while (>= i 0)
+          (let [next (String.find &text &heading (+ i 1))
+                section (String.slice &text (+ i 4) (if (< next 0) (Array.length &text) next))
+                name (until &section 0 "\n")
+                changes (changes-in &section)]
+            (do (if (= (Array.length &without) 0)
+                  (set! without changes)
+                  (when (>= (String.find &name part 0) 0)
+                    (set! mutants (Array.push-back mutants
+                      (Mutant.init name
+                        (if (has &section "\nAlso without inference.\n")
+                          (Array.reduce &without changes (fn [all change] (Array.push-back all @change)))
+                          changes))))))
+                (set! i next))))
+        mutants)))
+
+; ------------------------------------------------------------ trying one
+
+(def killed 0)
+(def not-killed 1)
+(def passed 2) ; no test failed
+
+(defn report [result name detail]
+  (do (say (join &[(str result) (str " ") @name (str " ") @detail])) not-killed))
+
+(defn times-in [text part]
+  (let [n 0 i (String.find text part 0)]
+    (do (while (>= i 0) (do (set! n (+ n 1)) (set! i (String.find text part (+ i 1))))) n)))
+
+; Run the tests here, on the compiler that is here.
+(defn try-tests [name]
+  (let [output (str "output.txt")]
+    (do (cmd "../../run mutant")
+        (let [out (capture &(str "/dev/null") &output both) code @(Output.code &out)]
+          (cond (= code 0) passed
+                (= code (+ 128 14)) (report "timeout " name &(str ""))
+                (has (Output.text &out) "FAIL ") killed
+                (report "broken  " name (Output.text &out)))))))
+
+(sig try-mutant (Fn [(Ref Mutant) Int] Int))
+(defn try-mutant [mutant i]
+  (let [name (Mutant.name mutant) changes (Mutant.changes mutant)
+        source (read-text &(str "src/slarpc.slarp")) j 0 result killed
+        directory (join &[(str "build/run-mutants/") (Int.to-string i)])]
+    (do (while (and (= result killed) (< j (Array.length changes)))
+          (let [n (times-in &source (Array.nth changes j))]
+            (do (if (= n 1)
+                  (set! source (String.replace &source (Array.nth changes j) (Array.nth changes (+ j 1))))
+                  (set! result (report "stale   " name &(join &[(str "matches ") (Int.to-string n) (str " times")]))))
+                (set! j (+ j 2)))))
+        (if (= result not-killed)
+          not-killed
+          (do (cmd "mkdir -p") (arg &directory) (more &(str "/build")) (cmd-wait (cmd-start 0 1 2))
+              (cmd "cp tests/batch.slarp") (arg &directory) (cmd-wait (cmd-start 0 1 2))
+              (write-text &(join &[@&directory (str "/slarpc.slarp")]) &source)
+              (os-chdir (Array.unsafe-raw &(terminated &directory)))
+              (cmd "mkdir build/tests build/examples") (cmd-wait (cmd-start 0 1 2))
+              (cmd "ln -s ../../../slarp ../../../std ../../../tests ../../../examples .")
+              (assert (= (cmd-wait (cmd-start 0 1 2)) 0) "cannot link to the tests")
+              (set! result (try-tests name))
+              (os-chdir "../../..")
+              (when (/= result not-killed)
+                (do (cmd "rm -rf") (arg &directory) (cmd-wait (cmd-start 0 1 2)) ()))
+              result)))))
+
+(register os-chdir (Fn [(Ptr Byte)] Int) "chdir")
+
+(sig main (Fn [Int (Ptr (Ptr Byte))] Int))
+(defn main [argc argv]
+  (let [part (str (if (> (cmd-int argc) 1) (Pointer.get argv 1) ""))
+        ; The first one changes nothing: that has to pass.
+        mutants (Array.reduce &(read-mutants &part) [(Mutant.init (str "control") [])]
+                  (fn [all mutant] (Array.push-back all @mutant)))
+        count (- (Array.length &mutants) 1) mine @&mutants
+        jobs (job-count)]
+    (do (assert (> count 0) "no mutant is called that")
+        (fresh-directory "build/run-mutants")
+        (set! cmd-timeout 120)
+        (os-setenv "JOBS" "2" 1) ; for the tests of each mutant
+        (let [codes (fork-map (Array.length &mutants) jobs
+                      (fn [i]
+                        (let [mutant (Array.nth &mine i) result (try-mutant mutant i)]
+                          (cond (= i 0) (if (= result passed) 0
+                                          (do (say (str "control failed: the unmodified compiler does not pass the tests"))
+                                              not-killed))
+                                (= result passed) (report "SURVIVED" (Mutant.name mutant) &(str ""))
+                                result))))
+              failed (count-failures &codes)
+              alive (- failed (if (= @(Array.nth &codes 0) 0) 0 1))]
+          (do (say (join &[(str (if (= failed 0) "ok: " "FAILED: ")) (Int.to-string (- count alive))
+                           (str " of ") (Int.to-string count) (str " mutants killed")]))
+              (if (= failed 0) 0 1))))))

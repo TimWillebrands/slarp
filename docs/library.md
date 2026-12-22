@@ -1,7 +1,7 @@
 # Library
 
-`(include "std.slarp")` gives you everything on this page. It is ordinary Slarp in
-[`std/`](../std), thin over C. What you do not use does not end up in your program.
+`(include "std.slarp")` gives you everything on this page, except for
+[running programs](#running-programs). It is ordinary Slarp in [`std/`](../std), thin over C. What you do not use does not end up in your program.
 
 `std.slarp` is `malloc.slarp`, the allocator, and `core.slarp`, the rest. With
 [your own allocator](c.md#your-own-allocator), include only `core.slarp`.
@@ -85,6 +85,11 @@ is freed like any array. Text is bytes, there is no notion of Unicode.
 | `String.append-cstr` | `(Fn [(Array Byte) (Ptr Byte)] (Array Byte))` | |
 | `String.=` | `(Fn [(Ref (Array Byte)) (Ref (Array Byte))] Bool)` | |
 | `String.to-int` | `(Fn [(Ref (Array Byte))] (Maybe Int))` | Optional `-`, then 1 to 18 digits. Otherwise `Nothing` |
+| `String.slice` | `(Fn [(Ref (Array Byte)) Int Int] (Array Byte))` | Copy of a part. From the first index up to, not including, the second |
+| `String.find` | `(Fn [(Ref (Array Byte)) (Ref (Array Byte)) Int] Int)` | First index of the second in the first, from this index on. Otherwise -1 |
+| `String.at` | `(Fn [(Ref (Array Byte)) Int (Ref (Array Byte))] Bool)` | Is it at this index? |
+| `String.split` | `(Fn [(Ref (Array Byte)) Byte] (Array (Array Byte)))` | The parts between a separator |
+| `String.replace` | `(Fn [(Ref (Array Byte)) (Ref (Array Byte)) (Ref (Array Byte))] (Array Byte))` | Copy with the second replaced by the third, everywhere |
 | `cstr-length` | `(Fn [(Ptr Byte)] Int)` | Without the 0 |
 | `Byte.is-digit` `Byte.is-space` | `(Fn [Byte] Bool)` | |
 
@@ -149,3 +154,46 @@ A read error halfway looks like the end of the file.
 
 The compiler does not know that `panic` never returns. Where a value is needed, add one:
 `(do (panic "no way") 0)`.
+
+## Running programs
+
+`(include "cmd.slarp")` is for scripts, after [nob.h](https://github.com/tsoding/nob.h). It does
+not come with `std.slarp` and does not need it: it allocates nothing. You collect the words
+of one command at a time, then run it.
+
+```clojure
+(include "cmd.slarp")
+
+(defn main []
+  (do (cmd "sh -c")                 ; every word is an argument
+      (cmd-arg "echo hi; exit 3")   ; and this is one, spaces and all
+      (- (cmd-run) 3)))             ; shows it on stderr, returns the exit code
+```
+
+```text
+hi
+```
+
+| Function | Type | |
+| --- | --- | --- |
+| `cmd` | `(Fn [(Ptr Byte)] Unit)` | Adds arguments, split at spaces |
+| `cmd-arg` | `(Fn [(Ptr Byte)] Unit)` | Adds one argument |
+| `cmd-more` | `(Fn [(Ptr Byte)] Unit)` | Adds text to the end of the last argument |
+| `cmd-get` | `(Fn [Int] (Ptr Byte))` | An argument, as it is now |
+| `cmd-reset` | `(Fn [] Unit)` | Forgets them. Starting the command does too |
+| `cmd-run` | `(Fn [] Int)` | `cmd-log`, start and wait. Exit code, or 128 and the signal |
+| `cmd-log` | `(Fn [] Unit)` | Shows the command on stderr |
+| `cmd-start` | `(Fn [Int Int Int] Int)` | Starts it with these file descriptors as stdin, stdout and stderr. Process id |
+| `cmd-wait` | `(Fn [Int] Int)` | Waits for a process id. Exit code, as `cmd-run` |
+| `cmd-wait-pid` | `(Fn [Int] Int)` | Same, but returns which one it was. -1 waits for any. The exit code is in `cmd-code` |
+| `cmd-exec` | `(Fn [] Unit)` | Becomes the command. Only returns if that fails |
+| `pipe-open` | `(Fn [] Unit)` | Makes a pipe: write to `pipe-in`, read from `pipe-out` |
+| `file-open` `file-create` | `(Fn [(Ptr Byte)] Int)` | File descriptor to read, or to write a new file. -1 if that fails |
+| `env-get` | `(Fn [(Ptr Byte)] (Ptr Byte))` | Environment variable, or `""` |
+| `cstr=` | `(Fn [(Ptr Byte) (Ptr Byte)] Bool)` | |
+| `cstr-len` | `(Fn [(Ptr Byte)] Int)` | |
+
+Set `cmd-timeout` to a number of seconds to stop programs that take longer. [`nob.slarp`](../nob.slarp)
+is a larger example.
+
+The rest of the file supports these: `cmd-put`, `cmd-streams`, `cmd-int` and `pipe-fd`.
