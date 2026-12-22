@@ -2,12 +2,12 @@
 
 The compiler stops at the first error and prints one line to stderr, with exit code 1:
 
-`slarp: line 12: used after move: xs`
+`x.slarp:12: error: used after move: xs`
 
-The line is that of the enclosing form, which can start a bit above the culprit. For an
-included file the path comes first: `slarp: lib/fish.slarp:line 3: ...`. If the error is in
-one copy of a [generic function](functions.md#generic-functions), it ends in which copy and
-who asked for it: `..., in same (Fn [Byte Byte] Bool) from line 5`. The mistake may be there.
+Editors know this format and jump to the place. The line is that of the enclosing form, which
+can start a bit above the culprit. If the error is in one copy of a
+[generic function](functions.md#generic-functions), it ends in which copy and who asked for it:
+`..., in same (Fn [Byte Byte] Bool) from x.slarp:5`. The mistake may be there.
 
 In a type, `_` is a part that is not known yet.
 
@@ -105,13 +105,20 @@ In a type, `_` is a part that is not known yet.
 | --- | --- |
 | `input too large, a compiler table is full` | See [limits](compiler.md#limits) |
 | `cannot read input` | The compiler could not read stdin |
+| `cannot read` with a file | It does not exist, or is not yours to read |
+| `cannot write to` with a directory | There has to be room for a temporary file in `TMPDIR` or `/tmp` |
+| `no LLVM with MLIR found. Install one, or set LLVM=/prefix` | See [`LLVM`](compiler.md) |
+| `cannot fork` | The system is out of processes or memory |
+| `use -o, this is not a .slarp or .mlir file` | Without a known extension to take off, the executable would replace the source |
+| `this crashed` with a program | A bug in Slarp or LLVM: please keep the program |
 
-An error that does not start with `slarp:` comes from LLVM or the linker. From the linker it
-is usually a missing `main` or a registered function that does not exist. From `mlir-opt`
-it is a bug in Slarp: please keep the program.
+These start with `slarp:`. An error that has neither that nor a file and a line comes from LLVM or
+the linker. From the linker, or from `lli` if you run a script, it is usually a missing `main` or
+a registered function that does not exist. From `mlir-opt` it is a bug in Slarp: please keep the
+program.
 
 ## When it runs
 
 A program that dies from a signal, exit code above 128, hit one of these: an index
 outside an array, no memory left, a bad raw pointer, or a stack that ran out by recursion.
-There is no message. Use `assert` to find out where.
+There is no message, though a script shows a stack dump of `lli`. Use `assert` to find out where.

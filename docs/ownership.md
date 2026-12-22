@@ -29,7 +29,7 @@ Using a managed variable gives it away. The new owner frees it.
 ```
 
 ```text
-slarp: line 8: used after move: xs
+x.slarp:8: error: used after move: xs
 ```
 
 `if` counts too: if one branch moves `xs`, it is gone after both. A loop cannot move a
@@ -76,7 +76,7 @@ moved or replaced.
 ```
 
 ```text
-slarp: line 5: still borrowed: xs
+x.slarp:5: error: still borrowed: xs
 ```
 
 And a reference cannot outlive what it points to.
@@ -90,7 +90,7 @@ And a reference cannot outlive what it points to.
 ```
 
 ```text
-slarp: line 5: reference outlives the value it borrows
+x.slarp:5: error: reference outlives the value it borrows
 ```
 
 References live in locals, parameters and results. They cannot be in an array, a data
@@ -140,7 +140,7 @@ A reference to other plain data just sees the new value.
 
 For the core of the language there is a proof: [`formal/`](../formal) has a model in Lean of
 arrays, references, locals, `if`, `while` and `set!`, and a theorem that a program that passes
-the checks never uses freed memory or frees twice. `make lean` compares the compiler to
+the checks never uses freed memory or frees twice. `./nob.slarp lean` compares the compiler to
 that model on thousands of random programs.
 
 Data types, closures, generic functions and raw pointers are not in the model. Those

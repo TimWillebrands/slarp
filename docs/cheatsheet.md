@@ -89,12 +89,11 @@ Clojure and thinks like Carp, but it is neither: habits from both will mislead y
 
 ## For agents
 
-- Compile early: `./slarp x.slarp -o build/x && build/x; echo $?`. Keep the `&&`, or a
-  failed compile runs the previous executable.
+- Run early: `./slarp x.slarp; echo $?`. If you make an executable, keep the `&&` in
+  `./slarp com x.slarp -o build/x && build/x`, or a failed compile runs the previous one.
 - The compiler stops at the first error. Its line is that of the enclosing form, so
   look inside that form.
 - Do not guess a library function. [Library](library.md) lists all of them.
 - Do not work around an ownership error with `@&` before you read
   [what it means](ownership.md#when-the-compiler-says-no). A copy is right only if you need two values.
-- `build/slarpc < x.slarp > /dev/null` only checks a file. Run it from the directory of
-  the file, and set `SLARP_STD` to `std/` if it includes the library.
+- `./slarp mlir x.slarp > /dev/null` only checks a file.

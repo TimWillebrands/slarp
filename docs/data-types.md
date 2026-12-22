@@ -89,7 +89,7 @@ one by one, the places to update.
 ```
 
 ```text
-slarp: line 4: match does not cover: Orange
+x.slarp:4: error: match does not cover: Orange
 ```
 
 ## Layout
