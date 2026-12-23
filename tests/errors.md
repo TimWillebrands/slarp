@@ -2826,6 +2826,11 @@ ___
 | `(defn main [] (do (foreach x ()) 0))` | `foreach needs [name &array]` |
 | `(defn unless [] 1)` | `already defined: unless` |
 | `(defn main [] (-> 1 ()))` | `-> needs a function in every step` |
+| `(defn main [] (Result.or (try [x] (Result.Ok 1)) 0))` | `try needs [name result ...]` |
+| `(defn main [] (Result.or (try x (Result.Ok 1)) 0))` | `try needs [name result ...]` |
+| `(defn main [] (Result.or (try [x (Result.Ok 1)] (the (Result Int Int) (Result.Ok x))) 0))` | accepted |
+| `(defn main [] (Result.or (try [x (Result.Ok 1)] x) 0))` | `expected Int, got (Result _ _)` |
+| `(defn f [] (the (Result Int Bool) (Result.Err true))) (defn main [] (Result.or (try [x (f)] (the (Result Int Int) (Result.Ok x))) 0))` | `expected (Result Int Int), got (Result Int Bool)` |
 
 A number that is not a plain `Int` is a form like any other: a macro passes it on with its type, compares it and writes it, but does not calculate with it.
 

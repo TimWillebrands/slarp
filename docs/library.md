@@ -79,6 +79,7 @@ A value that can be missing: `(deftype (Maybe a) Nothing (Just [a]))`. Look insi
 | --- | --- | --- |
 | `Maybe.or` | `(Fn [(Maybe a) a] a)` | What is in it, or else the second |
 | `Maybe.map` | `(Fn [(Maybe a) (Fn [a] b)] (Maybe b))` | Applies the function to what is in it. That gets the value itself, not a reference as in `Array.map` |
+| `Maybe.ok-or` | `(Fn [(Maybe a) e] (Result a e))` | What is in it as a [`Result`](#result), or else the second as the reason |
 
 ```clojure
 (include "std.slarp")
@@ -194,6 +195,60 @@ A read error halfway looks like the end of the file.
 | `panic` | `(Fn [(Ptr Byte)] Unit)` | Prints the message to stderr, exit code 1 |
 | `assert` | `(Fn [Bool (Ptr Byte)] Unit)` | Panics if the first is false |
 
+## Result
+
+What was asked for, or why it could not be given: `(deftype (Result a e) (Ok [a]) (Err [e]))`.
+The reason is a value of a type you choose, so whoever gets it can decide what to do. Use
+`panic` for what should never happen, and a `Result` for what can.
+
+`(try [x (f) y (g x)] body)` is `body` with `x` and `y` what is in the `Ok` of `(f)` and
+`(g x)`. The first that is an `Err` is the answer instead, and nothing after it runs. So
+`body` gives a `Result` too, with the same type of reason.
+
+```clojure
+(include "std.slarp")
+
+(deftype Problem (NotANumber [(Array Byte)]) TooBig)
+
+(defn number [text]
+  (Maybe.ok-or (String.to-int &(String.from-cstr text)) (Problem.NotANumber (String.from-cstr text))))
+
+(defn small [n] (if (< n 100) (Result.Ok n) (Result.Err (Problem.TooBig))))
+
+(defn sum [a b]
+  (try [x (number a)
+        x (small x)
+        y (number b)]
+    (Result.Ok (+ x y))))
+
+(defn say [r]
+  (match r
+    (Result.Ok n) (do (print-int n) (println ""))
+    (Result.Err why)
+    (match why
+      (Problem.NotANumber text) (do (print "not a number: ") (String.print &text) (println ""))
+      (Problem.TooBig) (println "too big"))))
+
+(defn main []
+  (do (say (sum "40" "2")) (say (sum "40" "two")) (say (sum "400" "two")) 0))
+```
+
+```text
+42
+not a number: two
+too big
+```
+
+| Function | Type | |
+| --- | --- | --- |
+| `Result.or` | `(Fn [(Result a e) a] a)` | What is in the `Ok`, or else the second |
+| `Result.map` | `(Fn [(Result a e) (Fn [a] b)] (Result b e))` | Applies the function to what is in the `Ok` |
+| `Result.map-err` | `(Fn [(Result a e) (Fn [e] f)] (Result a f))` | Applies the function to the reason |
+| `Result.ok` | `(Fn [(Result a e)] (Maybe a))` | Forgets the reason |
+
+All take the `Result`, as those of [`Maybe`](#maybe) do. There is no early return in Slarp:
+`try` is a [macro](macros.md) that writes the `match` for every step.
+
 The compiler does not know that `panic` never returns. Where a value is needed, add one:
 `(do (panic "no way") 0)`.
 
@@ -208,6 +263,7 @@ can `set!` the locals around it, which a `fn` cannot.
 | `(foreach [x &xs] body)` | `body` for every element of an array, with `x` a reference to it |
 | `(unless test body)` | `body` if `test` is false |
 | `(-> x (f a) g)` | `(g (f x a))`: every step gets what came before it as its first argument |
+| `(try [x (f)] body)` | `body` with what is in the `Ok` of `(f)`, or its `Err`: see [Result](#result) |
 
 ```clojure
 (include "std.slarp")
@@ -270,6 +326,7 @@ carp
 | --- | --- | --- |
 | `Command.run` | `(Fn [Command] Int)` | Exit code, or 128 and the signal that stopped it. Of the last program in a pipe. 127 if it could not be started, which it also says on stderr |
 | `Command.capture` | `(Fn [Command] Capture)` | The same, and what it wrote to stdout: `Capture.code` and `Capture.text` |
+| `Command.output` | `(Fn [Command] (Result (Array Byte) Int))` | What it wrote to stdout if it ended with 0, or else how it ended. For [`try`](#result) |
 | `Command.exec` | `(Fn [Command] Unit)` | Becomes the command. Only returns if that fails |
 | `Command.of` | `(Fn [(Array (Array Byte))] Command)` | From words you already have. `sh` makes this |
 | `Command.pipe` | `(Fn [Command Command] Command)` | `pipe` makes this |
