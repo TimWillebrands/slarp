@@ -255,7 +255,8 @@ carp
 
 | In `(sh ...)` and `(run ...)` | Is |
 | --- | --- |
-| A name or a whole number: `ls`, `-O2`, `src/x.c`, `7` | That text |
+| A name: `ls`, `-O2`, `src/x.c` | That text |
+| A whole number: `7`, `-3` | Its value in decimal. `007` and `0x7` are both `7`: write `"007"` to keep the zeroes |
 | `"a string"` | That text, for what a name cannot be: with a space, `;`, quotes or brackets, a `.` in a number, or `&`, `@`, `%`, `'` or a backtick in front |
 | Anything else | Slarp that gives a String, which becomes one word: `(Int.to-string n)`, or `@&s` to keep `s` |
 
@@ -312,8 +313,8 @@ hi
 | `cmd-wait` | `(Fn [Int] Int)` | Waits for a process id. Exit code, as `cmd-run` |
 | `cmd-wait-pid` | `(Fn [Int] Int)` | Same, but returns which one it was. -1 waits for any. The exit code is in `cmd-code` |
 | `cmd-exec` | `(Fn [] Unit)` | Becomes the command. Only returns if that fails |
-| `pipe-open` | `(Fn [] Unit)` | Makes a pipe: write to `pipe-in`, read from `pipe-out` |
-| `file-open` `file-create` | `(Fn [(Ptr Byte)] Int)` | File descriptor to read, or to write a new file. -1 if that fails |
+| `pipe-open` | `(Fn [] Unit)` | Makes a pipe: write to `pipe-in`, read from `pipe-out`. Neither is 0, 1 or 2 |
+| `file-open` `file-create` | `(Fn [(Ptr Byte)] Int)` | File descriptor to read, or to write a new file. -1 if that fails. Never 0, 1 or 2, also if the program was started without one of those |
 | `env-get` | `(Fn [(Ptr Byte)] (Ptr Byte))` | Environment variable, or `""` |
 | `cstr=` | `(Fn [(Ptr Byte) (Ptr Byte)] Bool)` | |
 | `cstr-len` | `(Fn [(Ptr Byte)] Int)` | |
@@ -321,4 +322,5 @@ hi
 Set `cmd-timeout` to a number of seconds to stop programs that take longer. [`nob.slarp`](../nob.slarp)
 is a larger example.
 
-The rest of the file supports these: `cmd-put`, `cmd-streams`, `cmd-int` and `pipe-fd`.
+The rest of the file supports these: `cmd-put`, `cmd-streams`, `cmd-stream`, `cmd-above`,
+`cmd-raise`, `cmd-int` and `pipe-fd`.

@@ -12,6 +12,7 @@
 (register os-alarm (Fn [Int] Int) "alarm")
 (register os-pipe (Fn [(Ptr Byte)] Int) "pipe")
 (register os-dup2 (Fn [Int Int] Int) "dup2")
+(register os-dup (Fn [Int] Int) "dup")
 (register os-open (Fn [(Ptr Byte) Int] Int) "open")
 (register os-creat (Fn [(Ptr Byte) Int] Int) "creat")
 (register os-close (Fn [Int] Int) "close")
@@ -128,13 +129,39 @@
 
 (def cmd-timeout 0) ; seconds a started program may take, 0 for no limit
 
+; Another file descriptor for the same file that is not 0, 1 or 2. -1 if fd is
+; not open. A program can be started with one of those three closed, and then
+; the next file or pipe it opens gets that number.
+(sig cmd-above (Fn [Int] Int))
+(defn cmd-above [fd]
+  (let [copy (cmd-int (os-dup fd))]
+    (if (and (>= copy 0) (< copy 3))
+      (let [higher (cmd-above fd)] (do (os-close copy) higher))
+      copy)))
+
+; The same file descriptor if it is not 0, 1 or 2, or else another one for it.
+(sig cmd-raise (Fn [Int] Int))
+(defn cmd-raise [fd]
+  (if (and (>= fd 0) (< fd 3))
+    (let [copy (cmd-above fd)] (do (os-close fd) copy))
+    fd))
+
+; Make `from` file descriptor `to`. If it is not open, neither is `to` afterwards.
+(sig cmd-stream (Fn [Int Int] Unit))
+(defn cmd-stream [from to]
+  (do (if (< from 0) (os-close to) (os-dup2 from to)) ()))
+
 ; Make these file descriptors stdin, stdout and stderr, and close all others.
+; Each may be any of 0, 1 and 2 itself, so they are moved out of the way first.
 (sig cmd-streams (Fn [Int Int Int] Unit))
 (defn cmd-streams [in out err]
-  (let [i 3]
-    (do (os-dup2 in 0)
-        (os-dup2 err 2) ; before stdout: err may be 1
-        (os-dup2 out 1)
+  (let [i 3
+        from-in (if (< in 3) (cmd-above in) in)
+        from-out (if (< out 3) (cmd-above out) out)
+        from-err (if (< err 3) (cmd-above err) err)]
+    (do (cmd-stream from-in 0)
+        (cmd-stream from-out 1)
+        (cmd-stream from-err 2)
         (while (< i 64) (do (os-close i) (set! i (+ i 1)))))))
 
 ; Become the command. Only returns if that fails.
@@ -190,15 +217,16 @@
 (defn pipe-open []
   (do (when (/= (cmd-int (os-pipe pipe-fds)) 0)
         (do (os-write 2 "cmd: cannot make a pipe\n" 24) (os-exit 1)))
-      (set! pipe-out (pipe-fd 0))
-      (set! pipe-in (pipe-fd 4))))
+      (set! pipe-out (cmd-raise (pipe-fd 0))) ; never 0, 1 or 2: see cmd-above
+      (set! pipe-in (cmd-raise (pipe-fd 4)))))
 
 (sig pipe-fd (Fn [Int] Int))
 (defn pipe-fd [i] ; a C int, but a small one
   (+ (Byte.to-int (Pointer.get pipe-fds i)) (* 256 (Byte.to-int (Pointer.get pipe-fds (+ i 1))))))
 
-; Open a file to read, or replace it to write. -1 if that fails.
+; Open a file to read, or replace it to write. -1 if that fails. Never 0, 1 or 2:
+; see cmd-above.
 (sig file-open (Fn [(Ptr Byte)] Int))
-(defn file-open [path] (cmd-int (os-open path 0)))
+(defn file-open [path] (cmd-raise (cmd-int (os-open path 0))))
 (sig file-create (Fn [(Ptr Byte)] Int))
-(defn file-create [path] (cmd-int (os-creat path 420))) ; rw-r--r--
+(defn file-create [path] (cmd-raise (cmd-int (os-creat path 420)))) ; rw-r--r--

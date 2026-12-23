@@ -1965,3 +1965,10 @@ Also without inference.
 -                                (dy-is-decimal (value v) (Pointer.get node-len v))))
 +                (when true
 ```
+
+## names: a form keeps its name
+
+```diff
+-          (when (and (not (node-is (value f) "deftype")) (/= (ns-classify q) f-call))
++          (when (and (not (node-is (value f) "deftype")) false)
+```

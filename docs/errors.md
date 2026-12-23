@@ -64,7 +64,7 @@ macro made, or one that had the name of something a macro meant.
 | --- | --- | --- |
 | `unbound symbol` | No variable with this name. In the code of a macro: not a parameter or a local of the macro. In what a macro made: a template and its caller [do not see each other's locals](macros.md#where-a-name-comes-from). In `private`: the module has no such name | In a template, `%x` |
 | `unknown function` | No function with this name. Also for a field or variant that does not exist. `quote` or `unquote`: a `'` or `%` outside a macro | See [Library](library.md) |
-| `already defined` | Two things with one name. A macro and a function count. Or a macro with a name that is [taken](macros.md#when-it-goes-wrong) | Included files share your names. A [module](modules.md) keeps them apart |
+| `already defined` | Two things with one name. A macro and a function count. Or the name of a form of the language, such as `mod`, `not` or `Pointer.at`: a call would never reach your definition. Or a macro with a name that is [taken](macros.md#when-it-goes-wrong) | Included files share your names. A [module](modules.md) keeps them apart |
 | `cannot set!` | A parameter, reference, captured value, function or `static` | Bind a new local with `let` |
 | `wrong number of arguments` | Often a body with two expressions, or `(+ 1 2 3)`. Also for a macro | `do`, or nest |
 | `cond needs a default` | An even number of parts | Add a last expression |

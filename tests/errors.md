@@ -36,6 +36,12 @@ ___
 | `(sig f (Fn [] Int))` | `sig without defn: f` |
 | `(def f 1) (defn f [] 1)` | `already defined: f` |
 | `(defn f [x] x) (defn f [y] y)` | `already defined: f` |
+| `(defn bit-not [x] 99) (defn main [] (bit-not 6))` | `already defined: bit-not` |
+| `(defn mod [a b] 1) (defn main [] (mod 5 6))` | `already defined: mod` |
+| `(def true 0) (defn main [] 0)` | `already defined: true` |
+| `(register not (Fn [Int] Int) "labs") (defn main [] 0)` | `already defined: not` |
+| `(defmodule Pointer (defn at [x y] 99)) (defn main [] (Pointer.at 5 6))` | `already defined: Pointer.at` |
+| `(defmodule M (defn not [x] 5)) (defn main [] (M.not 6))` | accepted |
 | `(defn f x 1)` | `bad parameters` |
 | `(sig f (Fn [] Int)) (defn f [x] 1)` | `parameters do not match sig` |
 | `(sig f (Fn [] Int)) (defn f [] 1) (defn f [] 1)` | `already defined: f` |

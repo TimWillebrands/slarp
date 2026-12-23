@@ -60,7 +60,8 @@ A script that runs a second time without a change is compiled in the background,
 `slarp com` would. From the third time on that executable runs: it starts in a few
 milliseconds and is optimised. Change the script, what it includes or the compiler, and
 it starts over. The executables are in `~/.cache/slarp`, or in `$XDG_CACHE_HOME/slarp`,
-and go when they were not used for 30 days. `SLARP_CACHE=/directory` picks another place,
+each next to the MLIR it was made of: it only runs for exactly that MLIR. They go when
+they were not used for 30 days. `SLARP_CACHE=/directory` picks another place,
 which has to be yours alone: what is in it runs as you. `SLARP_CACHE=off` keeps
 everything in memory.
 

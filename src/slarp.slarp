@@ -23,6 +23,7 @@
 (register sys-execv (Fn [(Ptr Byte) (Ptr (Ptr Byte))] Int) "execv")
 (register sys-setsid (Fn [] Int) "setsid")
 (register sys-getpid (Fn [] Int) "getpid")
+(register sys-flock (Fn [Int Int] Int) "flock")
 
 (sig usage (Fn [] Unit))
 (defn usage []
@@ -151,7 +152,7 @@ SLARP_CACHE=/directory is where programs that run again are kept, off for nowher
   (let [set (env-get "TMPDIR") dir (if (is-empty set) "/tmp" set)
         n (copy-text temp-path 0 dir (str-len dir))]
     (do (copy-text temp-path n "/slarp-XXXXXX" 13)
-        (let [fd (from-c-int (sys-mkstemp temp-path))]
+        (let [fd (cmd-raise (from-c-int (sys-mkstemp temp-path)))] ; not 0, 1 or 2: those are the program's
           (do (when (< fd 0) (fatal-name "slarp: cannot write to " dir))
               fd)))))
 
@@ -212,19 +213,23 @@ SLARP_CACHE=/directory is where programs that run again are kept, off for nowher
 ; instead: no LLVM starts, and the code is optimised. What says that nothing
 ; changed is the MLIR: the program, what it includes and the compiler, all in one.
 ;
-; In the cache a program is slarp-KEY, with 32 hexadecimal digits. slarp-KEY.seen
-; says that it ran once, slarp-KEY.busy that it is being compiled or that this
-; failed, and slarp-KEY.PID is what the compiler is writing. A file is never written where it is used: it
-; gets its name when it is whole.
+; In the cache a program is slarp-KEY, with 32 hexadecimal digits, and
+; slarp-KEY.mlir is the MLIR it was made of. The key only finds the program: it
+; runs if that MLIR is the same, byte for byte. slarp-KEY.seen says that it ran
+; once. slarp-KEY.busy is locked by who compiles it, so that one that nobody
+; holds was left by a compiler that was stopped, and the next run takes over.
+; slarp-KEY.failed says that clang refused it. slarp-KEY.PID and
+; slarp-KEY.PID.mlir are being written: a file gets its name when it is whole.
 
 (def key-buffer (static Byte 65536))
+(def same-buffer (static Byte 65536))
 (def key-low 0)
 (def key-high 0)
 
 ; Read all of a file and make its key, then go back to its start. The key starts
-; at cache-version: give that another value when compile-later makes another
-; program of the same MLIR, so that what is in the cache is not taken for it.
-(def cache-version 1)
+; at cache-version: give that another value when the cache is used in another
+; way, so that what is in it is not taken for something else.
+(def cache-version 2)
 
 (sig read-key (Fn [Int] Unit))
 (defn read-key [fd]
@@ -244,6 +249,28 @@ SLARP_CACHE=/directory is where programs that run again are kept, off for nowher
         (set! key-high (+ (* key-high 998244359987710471) total))
         (sys-lseek fd 0 0)
         ())))
+
+; Read until the buffer of 65536 bytes is full or the file ends. Returns how
+; many bytes that were.
+(sig read-full (Fn [Int (Ptr Byte)] Int))
+(defn read-full [fd to]
+  (let [total 0 n 1]
+    (do (while (and (> n 0) (< total 65536))
+          (do (set! n (sys-read fd (Pointer.add to total) (- 65536 total)))
+              (when (> n 0) (set! total (+ total n)))))
+        total)))
+
+; Do both files hold the same from where they are? Then goes back to the start
+; of the first.
+(sig same-files (Fn [Int Int] Bool))
+(defn same-files [a b]
+  (let [same true n 1]
+    (do (while (and same (> n 0))
+          (do (set! n (read-full a key-buffer))
+              (set! same (and (= (read-full b same-buffer) n)
+                              (Nodes.same-bytes key-buffer same-buffer n)))))
+        (sys-lseek a 0 0)
+        same)))
 
 ; Write the `count` lowest hexadecimal digits of n, which is not negative, at i.
 ; Returns where they end.
@@ -269,26 +296,34 @@ SLARP_CACHE=/directory is where programs that run again are kept, off for nowher
         high (mod (+ (/ (- n low) 4294967296) 4294967296) 4294967296)]
     (copy-hex to (copy-hex to i high 8) low 8)))
 
+; Put `rest` after a directory in cache-path. Returns how long that is, or -1 if
+; it leaves no room for the names in it.
+(sig cache-in (Fn [(Ptr Byte) (Ptr Byte)] Int))
+(defn cache-in [directory rest]
+  (if (> (str-len directory) 4800)
+    -1
+    (copy-text cache-path (copy-text cache-path 0 directory (str-len directory)) rest (str-len rest))))
+
 ; Put the directory of the cache in cache-path. Returns how long it is, or -1 if
-; there is none.
+; there is none. XDG_CACHE_HOME only counts as a full path, as its standard says.
 (sig cache-directory (Fn [] Int))
 (defn cache-directory []
   (let [set (env-get "SLARP_CACHE") xdg (env-get "XDG_CACHE_HOME") home (env-get "HOME")]
     (cond (cstr= set "off") -1
-          (not (is-empty set)) (copy-text cache-path 0 set (str-len set))
-          (not (is-empty xdg)) (copy-text cache-path (copy-text cache-path 0 xdg (str-len xdg)) "/slarp" 6)
-          (not (is-empty home))
-          (copy-text cache-path (copy-text cache-path 0 home (str-len home)) "/.cache/slarp" 13)
+          (not (is-empty set)) (cache-in set "")
+          (= (Pointer.get xdg 0) \/) (cache-in xdg "/slarp")
+          (not (is-empty home)) (cache-in home "/.cache/slarp")
           -1)))
 
 (def cache-directory-len 0)
 (def cache-key-end 0) ; where the key ends in cache-path
 
-; Make cache-path the place of the program with this MLIR. False if there is no cache.
+; Make cache-path the place of the program with this MLIR. False if there is no
+; cache, or if the MLIR cannot be read twice, as from a pipe.
 (sig cache-entry (Fn [Int] Bool))
 (defn cache-entry [mlir]
   (let [n (cache-directory)]
-    (if (< n 0)
+    (if (or (< n 0) (< (sys-lseek mlir 0 1) 0))
       false
       (do (read-key mlir)
           (set! cache-directory-len n)
@@ -302,6 +337,16 @@ SLARP_CACHE=/directory is where programs that run again are kept, off for nowher
   (do (copy-text other-path (copy-text other-path 0 cache-path cache-key-end) suffix (str-len suffix))
       other-path))
 
+; The same with the number of this process in between, in part-path: a name that
+; nobody else writes to.
+(def part-path (static Byte 5000))
+
+(sig cache-part (Fn [(Ptr Byte)] (Ptr Byte)))
+(defn cache-part [suffix]
+  (let [dot (copy-text part-path (copy-text part-path 0 cache-path cache-key-end) "." 1)]
+    (do (copy-text part-path (copy-digits part-path dot (from-c-int (sys-getpid))) suffix (str-len suffix))
+        part-path)))
+
 ; Make the directory of the cache, and those it is in, for the user only.
 (sig make-cache-directory (Fn [] Unit))
 (defn make-cache-directory []
@@ -314,68 +359,113 @@ SLARP_CACHE=/directory is where programs that run again are kept, off for nowher
                     (when (< i cache-directory-len) (Pointer.set! other-path i \/))))
               (set! i (+ i 1)))))))
 
-; Become the program in the cache, if it is there. It gets the arguments from
-; `first` on, and the path of the script as argument 0.
+; Is the program in the cache there, and made of this MLIR?
+(sig is-cached (Fn [Int] Bool))
+(defn is-cached [mlir]
+  (and (is-program cache-path)
+       (let [kept (file-open (cache-other ".mlir"))]
+         (and (>= kept 0)
+              (let [same (same-files mlir kept)] (do (sys-close kept) same))))))
+
+; Become the program in the cache. It gets the arguments from `first` on, and
+; the path of the script as argument 0. Only returns if that fails.
 (sig run-cached (Fn [(Ptr Byte) Int (Ptr (Ptr Byte)) Int] Unit))
 (defn run-cached [path argc argv first]
-  (when (is-program cache-path)
-    (let [i first]
-      (do (sys-utimes cache-path (Pointer.get cmd-null 0)) ; used now: stays for another 30 days
-          (cmd-arg path)
-          (while (< i argc)
-            (do (cmd-arg (Pointer.get argv i)) (set! i (+ i 1))))
-          (Pointer.set! cmd-argv cmd-argc (Pointer.get cmd-null 0))
-          (sys-execv cache-path cmd-argv)
-          (cmd-reset)))))
-
-; Has this program run before, and is nobody compiling it? Notes that it ran.
-(sig runs-again (Fn [] Bool))
-(defn runs-again []
-  (cond (= (from-c-int (sys-rename (cache-other ".seen") cache-busy)) 0) true
-        (= (from-c-int (sys-access cache-busy 0)) 0) false
-        (let [seen (cache-other ".seen") fd (file-create seen)]
-          (do (when (< fd 0)
-                (do (make-cache-directory) (set! fd (file-create (cache-other ".seen")))))
-              (when (>= fd 0) (do (sys-close fd) ()))
-              false))))
+  (let [i first]
+    (do (sys-utimes cache-path (Pointer.get cmd-null 0)) ; used now: both stay for another 30 days
+        (sys-utimes (cache-other ".mlir") (Pointer.get cmd-null 0))
+        (cmd-arg path)
+        (while (< i argc)
+          (do (cmd-arg (Pointer.get argv i)) (set! i (+ i 1))))
+        (Pointer.set! cmd-argv cmd-argc (Pointer.get cmd-null 0))
+        (sys-execv cache-path cmd-argv)
+        (cmd-reset))))
 
 (def cache-busy (static Byte 5000))
+(def cache-lock -1) ; holds slarp-KEY.busy, for as long as a process has it open
+
+; Has this program run before, and is nobody compiling it? Notes that it ran.
+; If so, this process holds cache-lock, and whoever gets it from here has to
+; make the program.
+(sig runs-again (Fn [] Bool))
+(defn runs-again []
+  (if (= (from-c-int (sys-access (cache-other ".failed") 0)) 0)
+    false
+    (do (sys-rename (cache-other ".seen") cache-busy)
+        (let [fd (file-open cache-busy)]
+          (if (>= fd 0)
+            (if (= (from-c-int (sys-flock fd 6)) 0) ; alone, and without waiting for that
+              (do (set! cache-lock fd) true)
+              (do (sys-close fd) false))
+            (let [seen (file-create (cache-other ".seen"))]
+              (do (when (< seen 0)
+                    (do (make-cache-directory) (set! seen (file-create (cache-other ".seen")))))
+                  (when (>= seen 0) (do (sys-close seen) ()))
+                  false)))))))
+
+; Keep the MLIR as slarp-KEY.mlir, for is-cached. False if that cannot be written.
+(sig keep-mlir (Fn [Int] Bool))
+(defn keep-mlir [mlir]
+  (let [fd (file-create (cache-part ".mlir")) whole (>= fd 0) n 1]
+    (do (while (and whole (> n 0))
+          (do (set! n (sys-read mlir key-buffer 65536))
+              (when (> n 0) (set! whole (= (sys-write fd key-buffer n) n)))))
+        (sys-lseek mlir 0 0)
+        (when (>= fd 0) (do (sys-close fd) ()))
+        (if (and whole (= (from-c-int (sys-rename part-path (cache-other ".mlir"))) 0))
+          true
+          (do (sys-unlink part-path) false)))))
+
+; Add to the command what find needs to look for slarp-KEY with this after it.
+(sig cmd-key-pattern (Fn [(Ptr Byte)] Unit))
+(defn cmd-key-pattern [suffix]
+  (let [i 0]
+    (do (cmd "-name")
+        (cmd-arg "slarp-")
+        (while (< i 32) (do (cmd-more "[0-9a-f]") (set! i (+ i 1))))
+        (cmd-more suffix))))
 
 ; Compile the LLVM IR on this file descriptor to the program in the cache, in a
-; process that nobody waits for and that has nothing to do with the terminal.
-; Then delete what was not used for 30 days.
+; process that nobody waits for and that has nothing to do with the terminal. It
+; keeps cache-lock until it is done. Then delete what was not used for 30 days:
+; only files in the cache itself that are named as this file names them.
 (sig compile-later (Fn [Int] Unit))
 (defn compile-later [ir]
   (let [pid (from-c-int (os-fork))]
     (do (when (= pid 0)
           (do (when (= (from-c-int (os-fork)) 0)
-                (let [null (file-create "/dev/null") i 3
-                      part (copy-text other-path 0 cache-path cache-key-end)]
+                (let [null (file-create "/dev/null") i 3]
                   (do (sys-setsid)
                       (os-dup2 ir 0)
                       (os-dup2 null 1)
                       (os-dup2 null 2)
-                      (while (< i 64) (do (os-close i) (set! i (+ i 1))))
-                      (copy-digits other-path (copy-text other-path part "." 1) (from-c-int (sys-getpid)))
+                      (while (< i 256)
+                        (do (when (/= i cache-lock) (do (os-close i) ())) (set! i (+ i 1))))
+                      (cache-part "")
                       (cmd-reset)
                       (llvm "clang")
                       (cmd "-O2 -Wno-override-module -x ir - -o")
-                      (cmd-arg other-path)
-                      (if (= (cmd-wait (cmd-start 0 1 2)) 0)
-                        (do (sys-rename other-path cache-path)
-                            (sys-unlink cache-busy)
-                            (Pointer.set! cache-path cache-directory-len (Int.to-byte 0))
-                            (cmd "find")
-                            (cmd-arg cache-path)
-                            (cmd "-maxdepth 1 -type f -mtime +30 -name")
-                            (cmd-arg "slarp-")
-                            (set! i 0) ; only what has a name as this file gives it
-                            (while (< i 32) (do (cmd-more "[0-9a-f]") (set! i (+ i 1))))
-                            (cmd-more "*")
-                            (cmd "-delete")
-                            (cmd-wait (cmd-start 0 1 2))
-                            ())
-                        (do (sys-unlink other-path) ()))
+                      (cmd-arg part-path)
+                      (let [code (cmd-wait (cmd-start 0 1 2))]
+                        (cond (= code 0)
+                              (do (sys-rename part-path cache-path)
+                                  (sys-unlink cache-busy)
+                                  (Pointer.set! cache-path cache-directory-len (Int.to-byte 0))
+                                  (cmd "find")
+                                  (cmd-arg cache-path)
+                                  (cmd-more "/") ; into it, if the cache is a link to a directory
+                                  (cmd "-maxdepth 1 -type f -mtime +30 (")
+                                  (cmd-key-pattern "")
+                                  (cmd "-o")
+                                  (cmd-key-pattern ".*")
+                                  (cmd ") -delete")
+                                  (cmd-wait (cmd-start 0 1 2))
+                                  ())
+                              (< code 128) ; clang says no, and would again
+                              (do (sys-unlink part-path)
+                                  (sys-rename cache-busy (cache-other ".failed"))
+                                  ())
+                              (do (sys-unlink part-path) ()))) ; it was stopped: the next run takes over
                       (os-exit 0))))
               (os-exit 0)))
         (cmd-wait pid)
@@ -388,14 +478,16 @@ SLARP_CACHE=/directory is where programs that run again are kept, off for nowher
 ; the user. Argument 0 is the script from the cache, and what lli reads otherwise.
 (sig run-program (Fn [(Ptr Byte) Int (Ptr (Ptr Byte)) Int] Unit))
 (defn run-program [path argc argv first]
-  (let [mlir (to-mlir path) cached (cache-entry mlir) again false i first]
-    (do (when cached
-          (do (run-cached path argc argv first)
-              (copy-text cache-busy 0 (cache-other ".busy") (+ cache-key-end 5))
-              (set! again (runs-again))))
+  (let [mlir (to-mlir path) again false i first]
+    (do (when (cache-entry mlir)
+          (if (is-program cache-path)
+            (when (is-cached mlir) (run-cached path argc argv first)) ; or it is of another program
+            (do (copy-text cache-busy 0 (cache-other ".busy") (+ cache-key-end 5))
+                (set! again (and (runs-again) (keep-mlir mlir))))))
         (let [ir (to-llvm mlir again)]
           (do (when (and again (>= ir-again 0)) (compile-later ir-again))
               (when (>= ir-again 0) (do (sys-close ir-again) ()))
+              (when (>= cache-lock 0) (do (sys-close cache-lock) ()))
               (llvm "lli")
               (cmd-arg "/dev/fd/")
               (cmd-digits ir)))

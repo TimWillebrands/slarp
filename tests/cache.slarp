@@ -18,48 +18,85 @@
 
 ; What is in the cache: every name without its key, which is not the same for
 ; every compiler.
-(defn listing [cache]
-  (let [names (String.split (Capture.text &(Command.capture (sh ls @cache))) \newline)]
-    (do (print "[")
-        (foreach [name &names]
+(defn names [cache]
+  (let [all (String.split (Capture.text &(Command.capture (sh ls @cache))) \newline) text (str "")]
+    (do (foreach [name &all]
           (when (> (Array.length name) 0)
-            (do (print (if (and (String.at name 0 &(str "slarp-")) (>= (Array.length name) 38)) "KEY" "?"))
-                (String.print &(String.slice name 38 (Array.length name)))
-                (print " "))))
-        (println "]"))))
+            (do (set! text (join &text (if (and (String.at name 0 &(str "slarp-")) (>= (Array.length name) 38)) "KEY" "?")))
+                (set! text (String.append text &(String.slice name 38 (Array.length name))))
+                (set! text (join &text " ")))))
+        text)))
+
+(defn listing [cache] (do (print "[") (String.print &(names cache)) (println "]")))
 
 (defn only-name [cache]
   (let [text @(Capture.text &(Command.capture (sh ls @cache)))]
     (String.slice &text 0 (- (Array.length &text) 1))))
 
+; Wait until the program is in the cache and nobody is making it any more.
+(defn wait-for-program [cache]
+  (let [tries 0]
+    (while (and (< tries 1500) (not (String.= &(names cache) &(str "KEY KEY.mlir "))))
+      (do (run sleep "0.02") (set! tries (+ tries 1))))))
+
+(defn write-script [path result]
+  (assert (write-file (Array.unsafe-raw &(terminated path))
+                      &(join &(join &(str "(include \"std.slarp\")
+(sig main (Fn [Int (Ptr (Ptr Byte))] Int))
+(defn main [argc argv] (do (print \"ran with \") (println (Pointer.get argv 1)) ") result) "))\n"))
+          "cannot write the script"))
+
 (defn main []
   (let [id (Int.to-string (cast Int (c-getpid)))
         cache (String.append (str "build/cache-") &id)
         path (join &cache ".slarp")
-        tries 0]
-    (do (run rm -rf @&cache)
-        (assert (write-file (Array.unsafe-raw &(terminated &path))
-                            &(str "(include \"std.slarp\")
-(sig main (Fn [Int (Ptr (Ptr Byte))] Int))
-(defn main [argc argv] (do (print \"ran with \") (println (Pointer.get argv 1)) 3))\n"))
-                "cannot write the script")
+        other (join &cache "-other.slarp")
+        pipe-path (join &cache ".mlir")]
+    (do (run rm -rf @&cache @&pipe-path)
+        (write-script &path "3")
         (script &cache &path)                    ; as a script, and noted
         (listing &cache)
         (script &cache &path)                    ; as a script again, and compiled meanwhile
-        (while (and (< tries 1500) (/= (Array.length &(only-name &cache)) 38))
-          (do (run sleep "0.02") (set! tries (+ tries 1))))
+        (wait-for-program &cache)
         (listing &cache)
         (script &cache &path)                    ; the executable
         ; That it is the file in the cache that runs: put another program there.
-        (let [program (String.append (join &cache "/") &(only-name &cache))]
+        (let [program (String.slice &(only-name &cache) 0 38)
+              program (String.append (join &cache "/") &program)
+              kept (join &program ".mlir")]
           (do (assert (write-file (Array.unsafe-raw &(terminated &program))
                                   &(str "#!/bin/sh\necho from the cache: $1\nexit 4\n"))
                       "cannot write to the cache")
               (c-chmod (Array.unsafe-raw &(terminated &program)) 493i32)
               (script &cache &path)
               (script &(str "off") &path)        ; without a cache: the script itself
+              ; It only runs for the MLIR it was made of: the key alone is not enough.
+              (assert (write-file (Array.unsafe-raw &(terminated &kept)) &(str "another program\n"))
+                      "cannot write to the cache")
+              (script &cache &path)
               (listing &cache)
               ; A cache that cannot be made is no cache.
               (script &(join &path "/nope") &path)))
-        (run rm -rf @&cache @&path)
+        ; A compiler that was stopped left .busy, which nobody holds: the next run makes the program.
+        (run rm -rf @&cache)
+        (write-script &other "5")
+        (script &cache &other)
+        (let [seen (String.append (join &cache "/") &(only-name &cache))
+              busy (join &(String.slice &seen 0 (- (Array.length &seen) 5)) ".busy")]
+          (run mv @&seen @&busy))
+        (listing &cache)
+        (script &cache &other)
+        (wait-for-program &cache)
+        (listing &cache)
+        (script &cache &other)
+        ; Without stdin the files that slarp opens get its number, and the program still has none.
+        (String.print (Capture.text &(Command.capture
+          (sh sh -c (String.append (join &(str "SLARP_CACHE=off ./slarp ") (Array.unsafe-raw &(terminated &other)))
+                                   &(str " closed <&-; echo $?"))))))
+        ; MLIR from a pipe can be read once, so it runs without the cache.
+        (String.print (Capture.text &(Command.capture
+          (sh sh -c "mkfifo $1.mlir; ./slarp mlir $1-other.slarp > $1.mlir & SLARP_CACHE=$1 ./slarp $1.mlir piped; echo $?"
+              sh @&cache))))
+        (listing &cache)
+        (run rm -rf @&cache @&path @&other @&pipe-path)
         0)))
