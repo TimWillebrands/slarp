@@ -1,0 +1,222 @@
+; Drop functions: code of the program that runs when a value of a type is dropped.
+(defmodule Gen.Drops
+  (use Tables Output Diagnostics Nodes Types Infer.Terms Expand.State Expand.Names Instructions
+       Layout Ownership Instances)
+  (private type-drop is-at-home drop-function drop-term check-drop drop-type a-function held
+           owned-walk owned-seen is-wanted walk-owned copy-line copy-inst max-held held-count held-by
+           held-type held-line fn-holds fn-holds-line spread-held)
+
+  ; (implement drop Type function) makes `function` run when a Type is dropped, before
+  ; its fields are. That has to know whether there is a value: what was moved out is
+  ; zero, and so may be the fields of a value. So a value of such a type is never all
+  ; zero. A struct gets one more byte, after its fields, that is 1. A sum counts its
+  ; variants from 1, see tag-of.
+
+  (def drop-count 0)
+  (def type-drop (static Int 10000)) ; definition: its implement form, or 0
+
+  (sig has-drop (Fn [Int] Bool))
+  (defn has-drop [t]
+    (and (and (/= drop-count 0) (is-data t)) (/= (Pointer.get type-drop (def-of t)) 0)))
+
+  ; Is implement form f where deftype form d is: in the same module, or one inside
+  ; it, or for a type outside any module in the same file?
+  (sig is-at-home (Fn [Int Int] Bool))
+  (defn is-at-home [f d]
+    (let [c (Pointer.get node-ctx f) home (Pointer.get node-ctx d)]
+      (if (> (Pointer.get ctx-len home) 0)
+        (ns-inside c (Pointer.get ctx-off home) (Pointer.get ctx-len home))
+        (do (while (and (/= c 0) (/= c home)) (set! c (Pointer.get ctx-parent c)))
+            (= c home)))))
+
+  ; f = (implement drop Type function). What it says about the type: that has to be
+  ; known before types are settled. The function is for check-drops.
+  (sig declare-drop (Fn [Int] Unit))
+  (defn declare-drop [f]
+    (let [what (next (value f)) s (value (next what)) d (Pointer.get sym-typedef s)]
+      (do (when (not (node-is what "drop")) (die-sym (line-of f) "cannot implement" (value what)))
+          (when (= d 0) (die-sym (line-of f) "only a deftype can have a drop function" s))
+          (when (not (is-at-home f (Pointer.get ns-typeform s)))
+            (die-sym (line-of f) "drop function outside the module or file of its type" s))
+          (when (/= (Pointer.get type-drop d) 0)
+            (die-sym (line-of f) "already has a drop function" s))
+          (Pointer.set! type-drop d f)
+          (set! drop-count (+ drop-count 1)))))
+
+  ; The function that implement form f names.
+  (sig drop-function (Fn [Int] Int))
+  (defn drop-function [f] (value (next (next (next (value f))))))
+
+  ; (Fn [(Ref d)] Unit), for definition d with its own type parameters.
+  (sig drop-term (Fn [Int] Int))
+  (defn drop-term [d]
+    (let [base ts-count]
+      (do (ts-push (tm-make ty-ref d)) (tm-make-fn base t-unit))))
+
+  ; The function has to fit every instance of the type.
+  (sig check-drop (Fn [Int Int] Unit))
+  (defn check-drop [f d]
+    (let [s (drop-function f) i (Pointer.get sym-fn s) got (Pointer.get sym-type s) want 0]
+      (do (when (/= (Pointer.get sym-kind s) g-fn) (die-sym (line-of f) "unknown function" s))
+          (set! work 0)
+          (set! inf-line (line-of f))
+          (set! want (drop-term d))
+          (when (Pointer.get fn-generic i)
+            (do (set! mp-start 0)
+                (set! mp-count 0)
+                (set! got (copy-term (Pointer.get fn-scheme i) 0))))
+          (when (not (unify got want))
+            (do (error-begin (line-of f))
+                (emit "expected ") (emit-term want)
+                (emit ", got ")
+                (emit-term (if (Pointer.get fn-generic i) (Pointer.get fn-scheme i) got))
+                (error-end))))))
+
+  ; Once the type of every function is known.
+  (sig check-drops (Fn [] Unit))
+  (defn check-drops []
+    (when (/= drop-count 0)
+      (let [d first-derived]
+        (while (< d type-count)
+          (do (when (/= (Pointer.get type-drop d) 0) (check-drop (Pointer.get type-drop d) d))
+              (set! d (+ d 1)))))))
+
+  ; (Fn [(Ref t)] Unit)
+  (sig drop-type (Fn [Int] Int))
+  (defn drop-type [t]
+    (let [r (make-type ty-ref t) base param-count]
+      (do (push-param r) (make-applied ty-fn base t-unit))))
+
+  ; Ask for the instances of generic drop functions, one for each type there is.
+  ; Those can make more types, so this is asked again until there is nothing new.
+  (sig ask-drops (Fn [] Unit))
+  (defn ask-drops []
+    (when (/= drop-count 0)
+      (let [t first-derived]
+        (while (< t type-count)
+          (do (when (and (has-drop t) (not (is-generic t)))
+                (let [f (Pointer.get type-drop (def-of t)) i (Pointer.get sym-fn (drop-function f))]
+                  (when (Pointer.get fn-generic i) (do (instance i (drop-type t) (line-of f)) ()))))
+              (set! t (+ t 1)))))))
+
+  ; The body of .drop<t>: nothing if the value at p was moved out.
+  (sig emit-run-drop (Fn [Int Int] Unit))
+  (defn emit-run-drop [p t]
+    (let [f (Pointer.get type-drop (def-of t))
+          mark (if (= (ty-kind t) ty-sum)
+                 (emit-load p (tag-type t))
+                 (emit-load (emit-member p t (Pointer.get type-fields t) (type-of p)) t-byte))]
+      (do (emit-if (emit-binary t-bool "arith.cmpi " "ne," mark (emit-const (type-of mark) 0)))
+          (emit "  func.call ") (emit-fn-link (drop-function f) (drop-type t) (line-of f))
+          (emit "(") (emit-val p) (emit ") : (!llvm.ptr) -> ()\n")
+          (emit-drop-data p t)
+          (emit "  }\n"))))
+
+  ; ---- What a value owns, at whatever depth, but not through a reference.
+
+  (def a-drop 1)     ; a type with a drop function
+  (def a-function 2) ; a function type: that may have captured anything
+  (def a-look 3)     ; what can look at something it borrows when it is dropped
+  (def held 4)       ; a-drop, or a function type that is known to have captured one
+  (def owned-walk 0)
+  (def owned-seen (static Int 10000))
+
+  (sig is-wanted (Fn [Int Int] Bool))
+  (defn is-wanted [t what]
+    (if (= (ty-kind t) ty-fn)
+      (or (or (= what a-function) (= what a-look))
+          (and (= what held) (/= (Pointer.get fn-holds t) 0)))
+      (and (has-drop t) (or (or (= what a-drop) (= what held)) (and (= what a-look) (borrows t))))))
+
+  (sig walk-owned (Fn [Int Int] Int))
+  (defn walk-owned [t what]
+    (cond (= (Pointer.get owned-seen t) owned-walk) 0
+          (is-wanted t what) t
+          (= (ty-kind t) ty-array)
+          (do (Pointer.set! owned-seen t owned-walk) (walk-owned (ty-arg t) what))
+          (is-data t)
+          (let [f (Pointer.get type-field t) end (+ f (Pointer.get type-fields t)) found 0]
+            (do (Pointer.set! owned-seen t owned-walk)
+                (while (and (< f end) (= found 0))
+                  (do (set! found (walk-owned (Pointer.get field-type f) what)) (set! f (+ f 1))))
+                found))
+          0))
+
+  ; The first type of that kind that a value of type t can own, or 0.
+  (sig find-owned (Fn [Int Int] Int))
+  (defn find-owned [t what]
+    (if (= drop-count 0)
+      0
+      (do (set! owned-walk (+ owned-walk 1)) (walk-owned t what))))
+
+  ; ---- Copies. A copy would be dropped too, so there can be none.
+  ;
+  ; The type of a closure does not say what it captured, and where it is copied
+  ; nobody knows where it was made. So both are noted by function type, and compared
+  ; when the whole program has been seen.
+
+  (def copy-line (static Int 10000)) ; type with functions in it: where it is first copied, or 0
+  (def copy-inst (static Int 10000)) ; and in which instance
+  (def max-held 50000)
+  (def held-count 0)                 ; captures that may own something with a drop function
+  (def held-by (static Int 50000))   ; type of the closure
+  (def held-type (static Int 50000))
+  (def held-line (static Int 50000))
+  (def fn-holds (static Int 10000))  ; function type: the type with a drop function that one captured, or 0
+  (def fn-holds-line (static Int 10000))
+
+  ; A value of type t is copied.
+  (sig note-copy (Fn [Int Int] Unit))
+  (defn note-copy [t line]
+    (let [d (find-owned t a-drop)]
+      (do (when (/= d 0)
+            (do (error-begin line)
+                (emit "cannot copy ") (emit-term t)
+                (emit ", as ") (emit-term d) (emit " has a drop function")
+                (error-end)))
+          (when (and (= (Pointer.get copy-line t) 0) (/= (find-owned t a-function) 0))
+            (do (Pointer.set! copy-line t line)
+                (Pointer.set! copy-inst t cur-inst))))))
+
+  ; A closure of type t captures a value of type x.
+  (sig note-capture (Fn [Int Int Int] Unit))
+  (defn note-capture [t x line]
+    (when (or (/= (find-owned x a-drop) 0) (/= (find-owned x a-function) 0))
+      (do (check-room held-count max-held)
+          (Pointer.set! held-by held-count t)
+          (Pointer.set! held-type held-count x)
+          (Pointer.set! held-line held-count line)
+          (set! held-count (+ held-count 1)))))
+
+  ; What a closure captured is held by its type, and so by the type of a closure
+  ; that captured that one. Returns whether there was anything new.
+  (sig spread-held (Fn [] Bool))
+  (defn spread-held []
+    (let [i 0 new false]
+      (do (while (< i held-count)
+            (let [t (Pointer.get held-by i)]
+              (do (when (= (Pointer.get fn-holds t) 0)
+                    (let [d (find-owned (Pointer.get held-type i) held)]
+                      (when (/= d 0)
+                        (do (Pointer.set! fn-holds t (if (is-data d) d (Pointer.get fn-holds d)))
+                            (Pointer.set! fn-holds-line t (Pointer.get held-line i))
+                            (set! new true)))))
+                  (set! i (+ i 1)))))
+          new)))
+
+  (sig check-copies (Fn [] Unit))
+  (defn check-copies []
+    (let [t first-derived]
+      (do (while (spread-held) ())
+          (while (< t type-count)
+            (do (when (/= (Pointer.get copy-line t) 0)
+                  (let [f (find-owned t held)]
+                    (when (/= f 0)
+                      (do (set! cur-inst (Pointer.get copy-inst t))
+                          (error-begin (Pointer.get copy-line t))
+                          (emit "cannot copy ") (emit-term t) (emit ", as ")
+                          (emit-line (Pointer.get fn-holds-line f))
+                          (emit " makes a ") (emit-term f) (emit " that holds ")
+                          (emit-term (Pointer.get fn-holds f)) (emit ", which has a drop function")
+                          (error-end)))))
+                (set! t (+ t 1))))))))

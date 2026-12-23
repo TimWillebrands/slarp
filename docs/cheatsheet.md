@@ -88,6 +88,13 @@ Clojure and thinks like Carp, but it is neither: habits from both will mislead y
 | `@r` | Copy what `r` points to. A deep copy, if it owns memory |
 | `@&x` | Copy `x` and keep it |
 
+## Drop functions
+
+`(implement drop File File.close)` calls `File.close`, a `(Fn [(Ref File)] Unit)`, once for every `File`
+that is dropped: at the end of its scope, when it is replaced, with what it is in. Not when it
+was moved, and not after `exit` or `panic`. It stands next to the `deftype`. A `File`, and what
+holds one, cannot be copied with `@`. [More](ownership.md#run-code-when-a-value-is-dropped).
+
 ## Numbers
 
 `42` is an `Int`, `1.5` a `Float64`, `0xFF` an `Int` in hexadecimal. Pick the width with a

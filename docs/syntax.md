@@ -15,6 +15,7 @@ come before the types that contain them.
 | `(def name (static T n))` | Room for `n` values of `T`, zeroed. `name` is a `(Ptr T)` |
 | `(deftype Name ...)` | [Struct or sum type](data-types.md) |
 | `(deftype (Name a b) ...)` | [Generic](data-types.md#generic-types) struct or sum type |
+| `(implement drop Name function)` | Calls the function when a value of that type [is dropped](ownership.md#run-code-when-a-value-is-dropped) |
 | `(register name (Fn [Int] Int) "c_name")` | [C function](c.md). Without a string it has the same name, [without the module](modules.md#c-functions) |
 | `(include "file.slarp")` | Reads that file here |
 | `(defmodule Name ...)` | [Module](modules.md): puts `Name.` in front of what is defined inside |

@@ -825,6 +825,204 @@ Whether an instance is managed depends on its type arguments.
 x.slarp:4: error: used after move: m, in twice (Fn [(Maybe (Array Int))] Int) from x.slarp:5
 ```
 
+## Drop functions
+
+`(implement drop Type function)`. The function takes a reference to a value that is about to go, and the type is a `deftype` from the same module, or from the same file if it is in no module.
+
+```clojure
+(include "std/std.slarp") (deftype T [n Int]) (deftype (B a) No (Yes [a])) (defn free [x] ()) (def g 1)
+(defmodule M (deftype T [n Int]) (defmodule In (deftype U [n Int]))) (defmacro ends [t] `(implement drop %t free))
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(implement drop T free)` | accepted |
+| `(implement drop B free)` | accepted |
+| `(implement)` | `wrong number of arguments: implement` |
+| `(implement drop T)` | `wrong number of arguments: implement` |
+| `(implement drop T free free)` | `wrong number of arguments: implement` |
+| `(implement 1 T free)` | `expected a name` |
+| `(implement drop (Array T) free)` | `expected a name` |
+| `(implement drop T (fn [x] ()))` | `expected a name` |
+| `(implement nope T free)` | `cannot implement: nope` |
+| `(implement drop Int free)` | `only a deftype can have a drop function: Int` |
+| `(implement drop Nope free)` | `only a deftype can have a drop function: Nope` |
+| `(implement drop T free) (implement drop B free)` | accepted |
+| `(implement drop T free) (implement drop T free)` | `already has a drop function: T` |
+| `(implement drop T nope)` | `unknown function: nope` |
+| `(implement drop T g)` | `unknown function: g` |
+| `(implement drop T end) (defn end [t] @(T.n t))` | `expected (Fn [(Ref T)] Unit), got (Fn [(Ref T)] Int)` |
+| `(implement drop T end) (sig end (Fn [T] Unit)) (defn end [t] ())` | `expected (Fn [(Ref T)] Unit), got (Fn [T] Unit)` |
+| `(implement drop T end) (sig end (Fn [(Ref T)] Unit)) (defn end [t] @(T.n t))` | accepted |
+| `(implement drop B end) (sig end (Fn [(Ref (B b))] Unit)) (defn end [t] ())` | accepted |
+| `(implement drop B end) (sig end (Fn [(Ref (B Int))] Unit)) (defn end [t] ())` | `expected (Fn [(Ref (B a))] Unit), got (Fn [(Ref (B Int))] Unit)` |
+| `(implement drop B end) (sig end (Fn [(Ref (B a))] Unit)) (defn end [t] (let [u (the (B (B a)) (B.No))] ())) (defn main [] (let [b (B.Yes 1)] 0))` | `endless instances, polymorphic recursion: end` |
+| `(implement drop Maybe free)` | `drop function outside the module or file of its type: Maybe` |
+| `(implement drop M.T free)` | `drop function outside the module or file of its type: M.T` |
+| `(defmodule N (implement drop M.T free))` | `drop function outside the module or file of its type: M.T` |
+| `(defmodule M (implement drop In.U free))` | `drop function outside the module or file of its type: M.In.U` |
+| `(defmodule M (implement drop T free))` | accepted |
+| `(defmodule M (defmodule In (implement drop T free)))` | accepted |
+| `(defmodule N (implement drop T free))` | accepted |
+| `(defmacro implement [x] x)` | `already defined: implement` |
+| `(ends T) (defn main [] (let [t (T.init 1) u @&t] 0))` | `cannot copy T, as T has a drop function` |
+
+A copy would be dropped too, so there is none of a value that has such a type anywhere inside, unless behind a reference.
+
+```clojure
+(include "std/std.slarp") (deftype T [n Int]) (defn end [x] ()) (implement drop T end)
+(deftype P [a Int t T]) (deftype S None (Some [Int P])) (deftype R [t (Ref T)]) (deftype L [t T more (Array L)])
+(defn main [] (let [t (T.init 1)]
+___))
+```
+
+| Program | Error |
+| --- | --- |
+| `@&t` | `cannot copy T, as T has a drop function` |
+| `(let [xs [t] c @&xs] 0)` | `cannot copy (Array T), as T has a drop function` |
+| `(let [xs [t] c @(Array.nth &xs 0)] 0)` | `cannot copy T, as T has a drop function` |
+| `(let [p (P.init 1 t) c @&p] 0)` | `cannot copy P, as T has a drop function` |
+| `(let [p (P.init 1 t)] (+ @(P.a &p) @(T.n (P.t &p))))` | accepted |
+| `(let [s (S.Some 1 (P.init 1 t)) c @&s] 0)` | `cannot copy S, as T has a drop function` |
+| `(let [s (S.None) c @&s] 0)` | `cannot copy S, as T has a drop function` |
+| `(let [l (L.init t []) c @(L.more &l)] 0)` | `cannot copy (Array L), as T has a drop function` |
+| `(let [m (Maybe.Just [t]) c @&m] 0)` | `cannot copy (Maybe (Array T)), as T has a drop function` |
+| `(let [m (Maybe.Just 1) c @&m] 0)` | accepted |
+| `(let [r (R.init &t) rs [r r] c @&rs] 0)` | accepted |
+| `(let [u t v (T.n &t)] 0)` | `used after move: t` |
+| `(do (T.set-n! &t 2) (set! t (T.set-n t 3)) @(T.n &t))` | accepted |
+| `(do (Array.aset! &[t] 0 (T.init 2)) 0)` | `needs an owner, cannot be used here: T` |
+| `(do (Pointer.get (Array.unsafe-raw &[t]) 0) 0)` | `needs an owner, cannot be used here: T` |
+
+In a generic function that is so for each type it is used with.
+
+```clojure
+(include "std/std.slarp") (deftype T [n Int]) (defn end [x] ()) (implement drop T end)
+(defn dup [x] @x)
+(defn main [] (let [t (T.init 1)]
+___))
+```
+
+| Program | Error |
+| --- | --- |
+| `(dup &1)` | accepted |
+
+```clojure
+(include "std/std.slarp") (deftype T [n Int]) (defn end [x] ()) (implement drop T end)
+(defn dup [x] @x)
+(defn main [] (let [t (dup &(T.init 1))] 0))
+```
+
+```text
+x.slarp:2: error: cannot copy T, as T has a drop function, in dup (Fn [(Ref T)] T) from x.slarp:3
+```
+
+The type of a closure does not tell what it captured. So no closure of a type is copied if one of that type, wherever it is, holds something with a drop function.
+
+```clojure
+(include "std/std.slarp") (deftype T [n Int]) (defn end [x] ()) (implement drop T end)
+(deftype H [f (Fn [] Int)])
+(sig call (Fn [(Fn [] Int)] Int)) (defn call [f] (f))
+(defn copy [f] (let [g @(the (Ref (Fn [] Int)) f)] (g)))
+(defn main [] (let [t (T.init 1) r &t] ___))
+```
+
+| Program | Error |
+| --- | --- |
+| `(+ (copy &(fn [] 1)) (call (fn [] @(T.n r))))` | accepted |
+| `(+ (copy &(fn [] 1)) ((fn [x] (+ x @(T.n &(T.init 1)))) 1))` | accepted |
+
+```clojure
+(include "std/std.slarp") (deftype T [n Int]) (defn end [x] ()) (implement drop T end)
+(defn copy [f] (let [g @(the (Ref (Fn [] Int)) f)] (g)))
+(defn main [] (let [t (T.init 1) h
+  (fn [] @(T.n &t))] (+ (copy &(fn [] 1)) (h))))
+```
+
+```text
+x.slarp:2: error: cannot copy (Fn [] Int), as x.slarp:4 makes a (Fn [] Int) that holds T, which has a drop function
+```
+
+```clojure
+(include "std/std.slarp") (deftype T [n Int]) (defn end [x] ()) (implement drop T end)
+(deftype H [f (Fn [] Int)])
+(defn main [] (let [t (T.init 1) h
+  (fn [x] (+ x @(T.n &t))) k
+  (fn [] (h 1)) hs [(H.init k)]]
+  (Array.length &@&hs)))
+```
+
+```text
+x.slarp:6: error: cannot copy (Array H), as x.slarp:5 makes a (Fn [] Int) that holds T, which has a drop function
+```
+
+```clojure
+(include "std/std.slarp") (deftype T [n Int]) (defn end [x] ()) (implement drop T end)
+(defn main [] (let [t (T.init 1) h (fn [x] (+ x @(T.n &t))) k (fn [] 1) c @&k] (+ (c) (h 1))))
+```
+
+Nor can a pattern take out a part that is moved: the drop function would find a hole. What is plain is copied, and what holds the value can be taken apart.
+
+```clojure
+(include "std/std.slarp") (deftype S None (Some [Int (Array Int)])) (defn end [x] ()) (implement drop S end)
+(deftype O (Has [Int S]))
+(defn main [] (let [s (S.Some 1 [2])] ___))
+```
+
+| Program | Error |
+| --- | --- |
+| `(match s (S.Some _ xs) 1 _ 0)` | `cannot take apart what has a drop function: S` |
+| `(match s (S.Some n _) n _ 0)` | accepted |
+| `(match-ref &s (S.Some _ xs) (Array.length xs) _ 0)` | accepted |
+| `(match (O.Has 1 s) (O.Has n t) n)` | accepted |
+
+C gets no such value, and gives none.
+
+```clojure
+(include "std/std.slarp") (deftype T [n Int]) (defn end [x] ()) (implement drop T end)
+(register f ___)
+```
+
+| Program | Error |
+| --- | --- |
+| `(Fn [Int T] Unit)` | `C cannot take or return what has a drop function: T` |
+| `(Fn [] T)` | `C cannot take or return what has a drop function: T` |
+| `(Fn [(Maybe T)] Unit)` | `C cannot take or return what has a drop function: (Maybe T)` |
+| `(Fn [(Ref T) (Ptr T)] Unit)` | accepted |
+
+A drop function may look at what the value borrows. So that has to stay until the value is dropped, also if that is in one branch only, or in a later round of a loop. `T` has a drop function and `P` has not.
+
+```clojure
+(include "std/std.slarp") (deftype T [r (Ref (Array Int))]) (defn end [t] (do (Array.length @(T.r t)) ())) (implement drop T end)
+(deftype P [xs (Array Int) r (Ref (Array Int))]) (defn done [x] ()) (defn eat [xs] (Array.length &xs))
+(sig f (Fn [Bool (Array Int)] Int)) (defn f [c b] (let [a [1] t (T.init &a) p (P.init [] &b) h (fn [] (Array.length @(P.r &p)))]
+___))
+```
+
+| Program | Error |
+| --- | --- |
+| `(eat a)` | `still borrowed: a` |
+| `(do (done t) (eat a))` | accepted |
+| `(do (when c (done t)) (eat a))` | `still borrowed: a` |
+| `(do (if c (done t) ()) (eat a))` | `still borrowed: a` |
+| `(do (if c () (done t)) (eat a))` | `still borrowed: a` |
+| `(do (if c (done t) (done t)) (eat a))` | accepted |
+| `(do (and c (do (done t) c)) (set! a [2]) 0)` | `still borrowed: a` |
+| `(do (when c (when c (done t))) (eat a))` | `still borrowed: a` |
+| `(do (if c (when c (done t)) (done t)) (eat a))` | `still borrowed: a` |
+| `(do (if c (done t) (when c (done t))) (eat a))` | `still borrowed: a` |
+| `(do (when c (do (done t) (set! t (T.init &a)))) (done t) (eat a))` | accepted |
+| `(do (done t) (when c (set! t (T.init &a))) (eat a))` | `still borrowed: a` |
+| `(do (when c (done t)) (set! t (T.init &a)) (done t) (eat a))` | accepted |
+| `(do (when c (done t)) (if c (set! t (T.init &a)) (set! a [2])) 0)` | `still borrowed: a` |
+| `(do (when c (match (Maybe.Just t) (Maybe.Just u) (done u) _ ())) (eat a))` | `still borrowed: a` |
+| `(let [g (fn [] (Array.length @(T.r &t)))] (do (when c (done g)) (eat a)))` | `still borrowed: a` |
+| `(let [g (fn [] (Array.length @(T.r &t)))] (do (done g) (eat a)))` | accepted |
+| `(do (done t) (while c (do (set! a [2]) (set! t (T.init &a)))) 0)` | `still borrowed: a` |
+| `(do (done t) (while c (do (set! a [2]) (set! t (T.init &a)) (done t))) (eat a))` | accepted |
+| `(let [x [1] q (P.init [] &x)] (do (when c (done q)) (eat x)))` | accepted |
+
 ## Inference
 
 Without a `sig` there is no code generation to report first, so inference does.

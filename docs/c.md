@@ -34,7 +34,8 @@ hello from C
 
 Integers narrower than 32 bits and `Bool` arrive as C expects them, also through a function
 value. Structs and sums do not: C has its own rules for passing those by value, which Slarp
-does not follow, so give C a `(Ptr T)` instead.
+does not follow, so give C a `(Ptr T)` instead. One with a
+[drop function](ownership.md#run-code-when-a-value-is-dropped) is refused: C would not drop it.
 
 Pass an array as `(Array.unsafe-raw &xs)` and `(Array.length &xs)`. The pointer is valid
 until `xs` is changed or freed. It does not end in a 0 byte, so it is not a C string.

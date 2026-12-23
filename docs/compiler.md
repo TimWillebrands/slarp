@@ -83,6 +83,7 @@ Each part is a [module](modules.md) with a file of its own in `src/compiler/`.
 | `Gen.Instructions` | [`gen/instructions.slarp`](../src/compiler/gen/instructions.slarp) | The MLIR instructions that the rest of gen is made of |
 | `Gen.Scope` | [`gen/scope.slarp`](../src/compiler/gen/scope.slarp) | The locals that are in scope |
 | `Gen.Ownership` | [`gen/ownership.slarp`](../src/compiler/gen/ownership.slarp) | Moves and borrows: who owns a value, and what a reference may outlive |
+| `Gen.Drops` | [`gen/drops.slarp`](../src/compiler/gen/drops.slarp) | Drop functions: which type has one, what may not be copied, and the call |
 | `Gen.Expressions` | [`gen/expressions.slarp`](../src/compiler/gen/expressions.slarp) | Code for expressions: checks types and ownership, and writes MLIR |
 | `Gen.Arrays` | [`gen/arrays.slarp`](../src/compiler/gen/arrays.slarp) | Code for arrays |
 | `Gen.Layout` | [`gen/layout.slarp`](../src/compiler/gen/layout.slarp) | How a sum type lies in memory |
@@ -121,6 +122,18 @@ is all there is: no lifetimes in types, no analysis afterwards.
 
 Moving a value out of a slot leaves zeroes, and dropping zeroes does nothing. So each
 scope can simply drop all its locals. It does not need to know what was moved at runtime.
+
+A type with a [drop function](ownership.md#run-code-when-a-value-is-dropped) is managed, and a value of
+it is never all zero: a struct ends in a byte that is 1, and the tags of a sum start at 1
+(`tag-of`). `.drop` looks at that, calls the function and then drops the fields. Two more things
+follow from it, in `Gen.Drops`:
+
+- **Copies.** `find-owned` says whether a type has a drop function somewhere inside. Function types do
+  not show what they captured. So `note-copy` and `note-capture` write down which are copied
+  and which hold what, and `check-copies` compares them when all code has been generated.
+- **Looking back.** Dropping memory never follows a reference, but a drop function may. So a
+  local that was moved in one branch only (`env-kept`) still counts as borrowing. A loop that fills
+  a moved local again is generated once more, as its second round starts with a value.
 
 ## Modules and macros, inside
 

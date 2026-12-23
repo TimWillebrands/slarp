@@ -187,6 +187,11 @@ x.slarp:4: error: match does not cover: Orange
   only a `Byte` in it is 2, and `(Maybe Int)` is 16.
 - An array is 24 bytes: a pointer, a length and a capacity. The elements are together,
   somewhere else. A function value is 16 bytes, a reference 8.
+- A type with a [drop function](ownership.md#run-code-when-a-value-is-dropped) also has to say that
+  there is a value, because what was moved out is all zero and a file 0 is not. A struct gets one
+  more byte for that, after its last field, which is 1. So `(deftype File [fd Int])` goes from 8
+  bytes to 16 with a drop function, and one without fields from 0 to 1. A sum counts its variants
+  from 1 instead of 0, which costs nothing up to 255 variants.
 
 Zeroed memory, as in a `static`, holds the first variant with zeroes in its fields. Put
-the variant that means "nothing" first.
+the variant that means "nothing" first. A type with a drop function cannot be in a `static`.

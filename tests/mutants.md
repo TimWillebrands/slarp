@@ -28,7 +28,7 @@ shows without that. So the entries that say "Also without inference." get this c
 ## borrow check: moved locals
 
 ```diff
--(when (and (not (Pointer.get env-moved i))
+-(when (and (or (not (Pointer.get env-moved i)) (Pointer.get env-kept i))
 +(when (and true
 ```
 
@@ -76,8 +76,8 @@ shows without that. So the entries that say "Also without inference." get this c
 ## branch merge
 
 ```diff
--(do (when (Pointer.get snap (+ snap-top i)) (Pointer.set! env-moved i true))
-+(do (when false (Pointer.set! env-moved i true))
+-(when (Pointer.get snap (+ snap-top i)) (Pointer.set! env-moved i true))
++(when false (Pointer.set! env-moved i true))
 ```
 
 ## move: borrow check
@@ -370,8 +370,7 @@ Also without inference.
 ## match: zero moved field
 
 ```diff
--(do (when (managed ft) (emit-store (emit-zero ft) fp))
-+(do
+-(when (managed ft) (emit-store (emit-zero ft) fp))
 ```
 
 ## aset!: managed
@@ -1533,8 +1532,8 @@ Also without inference.
 ## macro: static keeps its name
 
 ```diff
--(or (or (sym-is s "defmacro") (sym-is s "defndynamic")) (sym-is s "static"))
-+(or (or (sym-is s "defmacro") (sym-is s "defndynamic")) false)
+-(or (sym-is s "static") (sym-is s "implement"))
++(or false (sym-is s "implement"))
 ```
 
 ## names: numeric types are built in
@@ -1964,4 +1963,271 @@ Also without inference.
 -                (when (not (and (= (Pointer.get node-type v) t-f64)
 -                                (dy-is-decimal (value v) (Pointer.get node-len v))))
 +                (when true
+```
+
+## drop function: only drop
+
+```diff
+-      (do (when (not (node-is what "drop")) (die-sym (line-of f) "cannot implement" (value what)))
++      (do
+```
+
+## drop function: of a deftype
+
+```diff
+-          (when (= d 0) (die-sym (line-of f) "only a deftype can have a drop function" s))
+```
+
+## drop function: in the module of its type
+
+```diff
+-        (ns-inside c (Pointer.get ctx-off home) (Pointer.get ctx-len home))
++        true
+```
+
+## drop function: in the file of its type
+
+```diff
+-            (= c home)))))
++            true))))
+```
+
+## drop function: a module in the file of its type
+
+```diff
+-        (do (while (and (/= c 0) (/= c home)) (set! c (Pointer.get ctx-parent c)))
++        (do
+```
+
+## drop function: one for a type
+
+```diff
+-          (when (/= (Pointer.get type-drop d) 0)
++          (when false
+```
+
+## drop function: exists
+
+```diff
+-      (do (when (/= (Pointer.get sym-kind s) g-fn) (die-sym (line-of f) "unknown function" s))
++      (do
+```
+
+## drop function: its type
+
+```diff
+-          (when (not (unify got want))
++          (when (not (do (unify got want) true))
+```
+
+## drop function: name is taken
+
+```diff
+-                    (or (sym-is s "static") (sym-is s "implement")))))))
++                    (sym-is s "static"))))))
+```
+
+## drop function: makes a type managed
+
+```diff
+-            (when (has-drop t) (Pointer.set! type-managed t true))
+```
+
+## drop function: not for what was moved out
+
+```diff
+-      (do (emit-if (emit-binary t-bool "arith.cmpi " "ne," mark (emit-const (type-of mark) 0)))
++      (do (emit-if (emit-const t-bool 1))
+```
+
+## drop function: before the fields
+
+```diff
+-      (do (emit-if (emit-binary t-bool "arith.cmpi " "ne," mark (emit-const (type-of mark) 0)))
+-          (emit "  func.call ")
++      (do (emit-if (emit-binary t-bool "arith.cmpi " "ne," mark (emit-const (type-of mark) 0)))
++          (emit-drop-data p t)
++          (emit "  func.call ")
+```
+
+```diff
+-          (emit "(") (emit-val p) (emit ") : (!llvm.ptr) -> ()\n")
+-          (emit-drop-data p t)
++          (emit "(") (emit-val p) (emit ") : (!llvm.ptr) -> ()\n")
+```
+
+## drop function: the fields as well
+
+```diff
+-          (emit "(") (emit-val p) (emit ") : (!llvm.ptr) -> ()\n")
+-          (emit-drop-data p t)
++          (emit "(") (emit-val p) (emit ") : (!llvm.ptr) -> ()\n")
+```
+
+## drop function: mark of a struct
+
+```diff
+-              (when (has-drop t) (set! v (emit-insert v (emit-const t-byte 1) len)))
+```
+
+## drop function: room for the mark of a struct
+
+```diff
+-          (when (and (= start 0) (has-drop t)) (set! size (+ size 1))) ; its mark
+```
+
+## drop function: tags from 1
+
+```diff
+-    (+ (- variant (Pointer.get type-variant t)) (if (has-drop t) 1 0)))
++    (- variant (Pointer.get type-variant t)))
+```
+
+## drop function: room for the tag
+
+```diff
+-    (if (> (+ (Pointer.get type-variants t) (if (has-drop t) 1 0)) 256) t-int t-byte))
++    (if (> (Pointer.get type-variants t) 256) t-int t-byte))
+```
+
+## drop function: instances
+
+```diff
+-                  (when (Pointer.get fn-generic i) (do (instance i (drop-type t) (line-of f)) ()))
++                  ()
+```
+
+## drop function: instances that instances need
+
+```diff
+-    (do (while (do (when (= cur-inst (- inst-count 1)) (ask-drops))
++    (do (while (do (when (= inst-count 1) (ask-drops))
+```
+
+## drop function: no copy
+
+```diff
+-      (do (when (/= d 0)
+-            (do (error-begin line)
++      (do (when false
++            (do (error-begin line)
+```
+
+## drop function: in the elements
+
+```diff
+-          (do (Pointer.set! owned-seen t owned-walk) (walk-owned (ty-arg t) what))
++          0
+```
+
+## drop function: in the fields
+
+```diff
+-                  (do (set! found (walk-owned (Pointer.get field-type f) what)) (set! f (+ f 1))))
++                  (set! f (+ f 1)))
+```
+
+## drop function: no copy of a closure
+
+```diff
+-                    (when (/= f 0)
+-                      (do (set! cur-inst
++                    (when false
++                      (do (set! cur-inst
+```
+
+## drop function: no copy of a closure in something
+
+```diff
+-          (when (and (= (Pointer.get copy-line t) 0) (/= (find-owned t a-function) 0))
++          (when (and (= (Pointer.get copy-line t) 0) (= (ty-kind t) ty-fn))
+```
+
+## drop function: a closure that captured a closure
+
+```diff
+-          (and (= what held) (/= (Pointer.get fn-holds t) 0)))
++          false)
+```
+
+## drop function: match does not take apart
+
+```diff
+-                        (when (and (managed ft) (has-drop t))
++                        (when false
+```
+
+## drop function: match may copy what is plain
+
+```diff
+-                        (when (and (managed ft) (has-drop t))
++                        (when (has-drop t)
+```
+
+## drop function: not to C
+
+```diff
+-        (check-c-drops f ft)
+```
+
+## drop function: not from C
+
+```diff
+-    (let [i -1]
+-      (while (< i (params-of ft))
++    (let [i 0]
++      (while (< i (params-of ft))
+```
+
+## kept: moved in one branch
+
+```diff
+-(when (and (or (not (Pointer.get env-moved i)) (Pointer.get env-kept i))
++(when (and (not (Pointer.get env-moved i))
+```
+
+## kept: only what can look
+
+```diff
+-                               (/= (find-owned (Pointer.get env-type i) a-look) 0)))
++                               true))
+```
+
+## kept: closures can look
+
+```diff
+-      (or (or (= what a-function) (= what a-look))
++      (or (= what a-function)
+```
+
+## kept: before the branches
+
+```diff
+-            (do (when (or (Pointer.get snap-kept (+ snap-top i))
++            (do (when (or false
+```
+
+## kept: the first branch
+
+```diff
+-              (Pointer.set! snap-kept (+ base i) (Pointer.get env-kept i))
+```
+
+## kept: the second branch starts again
+
+```diff
+-              (Pointer.set! env-kept i kept)
+```
+
+## kept: not after set!
+
+```diff
+-                    (Pointer.set! env-kept e false)
+```
+
+## kept: the next round of a loop
+
+```diff
+-            (do (when (Pointer.get env-kept i) (set! sum (+ sum 1)))
++            (do
 ```

@@ -32,6 +32,9 @@ macro made, or one that had the name of something a macro meant.
 | `holds a reference, cannot be used here` | `!` setter, `static` or raw pointer with something that borrows | Use the version without `!` |
 | `cannot be replaced in place` | `!` setter with a sum that has fields | Use the version without `!` |
 | `cannot store in an array` | `()` as element | |
+| `cannot copy` | `@` on a value that has a [drop function](ownership.md#run-code-when-a-value-is-dropped), or has something in it that does. For a function type: a closure of that type captured such a value, at the line it names | Lend it with `&`, or move it |
+| `cannot take apart what has a drop function` | `match` moves a managed field out of a value that its drop function wants whole | `match-ref`, or `_` for that field |
+| `C cannot take or return what has a drop function` | A `register` with such a value, not a reference to it | `(Ref T)` or `(Ptr T)` |
 
 ## Types
 
@@ -57,6 +60,18 @@ macro made, or one that had the name of something a macro meant.
 | `endless instances, polymorphic recursion` | A generic function calls itself, or a generic type contains itself, with ever new types | |
 | `calls nest too deeply to infer, add a sig` | Thousands of functions without a `sig` call each other in a chain | |
 | `type too large` | A type that doubles over and over | Add a data type in between |
+
+## Drop functions
+
+What [`implement`](ownership.md#run-code-when-a-value-is-dropped) does not take. A function of the
+wrong type gives `expected (Fn [(Ref T)] Unit), got`.
+
+| Message | Cause | Fix |
+| --- | --- | --- |
+| `cannot implement` | Only `drop` can be implemented | |
+| `only a deftype can have a drop function` | A built-in type, or no type at all | Put it in a struct of your own |
+| `already has a drop function` | There is one for each type | |
+| `drop function outside the module or file of its type` | Who defines a type decides how it ends | Put your own struct around it |
 
 ## Names and forms
 
