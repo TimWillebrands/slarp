@@ -2293,6 +2293,137 @@ tests/safe/raw.slarp:2: error: not allowed in safe code: Pointer.get
 tests/safe/raw.slarp:2: error: not allowed in safe code: Pointer.get
 ```
 
+## The outside world
+
+Safe code has no authority of its own. What reaches C, the machine itself, or makes what only a sealed module can make, is
+refused there, however far down it is and whoever wrote the name. Trusted code can offer a function that does.
+
+```clojure
+(include "std/std.slarp") (include "std/system.slarp") (register c-unlink (Fn [(Ptr Byte)] Int32) "unlink")
+(defn again [path] (erase path)) (defn erase [path] (do (c-unlink path) ())) (defmacro clean [path] `(erase %path))
+(defmacro slurp [path] `(read-file %path)) (defmacro direct [path] `(c-unlink %path))
+(defn log [path] (erase path)) (offer log) (defn log-twice [path] (do (log path) (log path))) (defmacro log-it [path] `(log %path))
+(register c-abs (Fn [Int32] Int32) "abs") (offer c-abs) (defn distance [n] (c-abs n)) (defn clock [] (asm "mrs $0, cntvct_el0" "=r")) (defn poke [] (Pointer.get-volatile (Pointer.at Int 8) 0))
+(deftype Lock [n Int]) (defn Lock.release [l] (erase "lock")) (implement drop Lock Lock.release) (defn lock [n] (do (Lock.init n) ()))
+(deftype Note [n Int]) (defn Note.done [n] ()) (implement drop Note Note.done) (defn note [n] (do (Note.init n) ()))
+(defmodule Till (sealed) (private Till Coin) (deftype Till [n Int]) (deftype Coin Penny (Pound [Int]))
+  (defn open [] (Till.init 1)) (defn penny [] (Coin.Penny)) (defn lend [] (Till.init 2)) (offer lend) (defn count [t] @(Till.n t)))
+(defmodule Loose (private Till) (deftype Till [n Int]) (defn open [] (Till.init 1)))
+(defn mixed [run] (let [read-file 1] (+ read-file run))) (defn buffer [] (alloc 8)) (defn even [n] (or (= n 0) (odd (- n 1)))) (defn odd [n] (and (/= n 0) (even (- n 1))))
+(include-safe "plugin.slarp")
+(defn main [] (do (run true) 0))
+; plugin.slarp
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn f [] (read-file "/etc/passwd"))` | `not allowed in safe code: read-file` |
+| `(defn f [] (write-file "/tmp/x" &[]))` | `not allowed in safe code: write-file` |
+| `(defn f [] (read-fd 3))` | `not allowed in safe code: read-fd` |
+| `(defn f [] (read-stdin))` | `not allowed in safe code: read-stdin` |
+| `(defn f [] (file-open "/etc/passwd"))` | `not allowed in safe code: file-open` |
+| `(defn f [] (env-get "HOME"))` | `not allowed in safe code: env-get` |
+| `(defn f [] (run ls))` | `not allowed in safe code: Command.run` |
+| `(defn f [] (Command.output (sh ls)))` | `not allowed in safe code: Command.output` |
+| `(defn f [] (Command.exec (sh ls)))` | `not allowed in safe code: Command.exec` |
+| `(defn f [] (do (cmd "ls") (cmd-run)))` | `not allowed in safe code: cmd` |
+| `(defn f [] (cmd-reset))` | `not allowed in safe code: cmd-reset` |
+| `(defn f [] (exit 0))` | `not allowed in safe code: exit` |
+| `(defn g [] (f)) (defn f [] (read-file "x"))` | `not allowed in safe code: read-file` |
+| `(defn f [] (sh ls))` | accepted |
+| `(defn f [] (Result.Err (System.Problem.Failed 1)))` | accepted |
+| `(defn f [] (do (print "a") (println "b") (eprint "c") (print-int 1) (print-uint 1u64) (print-float 1.5) (println-show 1)))` | accepted |
+| `(defn f [] (do (String.print &[\a]) (assert true "no") (panic "no")))` | accepted |
+| `(defn f [] (let [g read-file] (g "x")))` | `not allowed in safe code: read-file` |
+| `(defn f [] (Array.map &["x"] (fn [p] (read-file @p))))` | `not allowed in safe code: read-file` |
+| `(defmodule Mine (deftype T [n Int]) (implement drop T erase))` | `not allowed in safe code: erase` |
+| `(defn f [] (erase "x"))` | `not allowed in safe code: erase` |
+| `(defn f [] (again "x"))` | `not allowed in safe code: again` |
+| `(defn f [] (clean "x"))` | `not allowed in safe code: erase` |
+| `(defn f [] (slurp "x"))` | `not allowed in safe code: read-file` |
+| `(defn f [] (direct "x"))` | `not allowed in safe code: c-unlink` |
+| `(defmacro m [name] (list (Symbol.concat 'read- name) "x")) (defn f [] (m file))` | `not allowed in safe code: read-file` |
+| `(defn f [] (distance -1i32))` | accepted |
+| `(defn f [] (c-abs -1i32))` | `not allowed in safe code: c-abs` |
+| `(defn f [] (clock))` | `not allowed in safe code: clock` |
+| `(defn f [] (poke))` | `not allowed in safe code: poke` |
+| `(defn f [] (lock 1))` | `not allowed in safe code: lock` |
+| `(defn f [] (Lock.init 1))` | `not allowed in safe code: Lock.init` |
+| `(defn f [] (note 1))` | accepted |
+| `(defn f [] (log "x"))` | accepted |
+| `(defn f [] (log-twice "x"))` | accepted |
+| `(defn f [] (log-it "x"))` | accepted |
+| `(defn f [] (mixed 1))` | accepted |
+| `(defn f [] (even 4))` | accepted |
+| `(defn f [] (do (buffer) ()))` | accepted |
+| `(defn f [] (Till.open))` | `not allowed in safe code: Till.open` |
+| `(defn f [] (do (Till.penny) ()))` | `not allowed in safe code: Till.penny` |
+| `(defn f [] (Till.count &(Till.lend)))` | accepted |
+| `(defn f [t] (Till.count t))` | accepted |
+| `(defn f [] (do (Loose.open) ()))` | accepted |
+| `(offer erase) (defn f [] (erase "x"))` | `not allowed in safe code: offer` |
+| `(defmodule Mine (defn g [] 1) (offer g))` | `not allowed in safe code: offer` |
+| `(defmacro m [] '(offer erase)) (m)` | `not allowed in safe code: offer` |
+| `(defn f [] (Files.open "/"))` | `not allowed in safe code: Files.open-path` |
+| `(defn f [] (Files.open-path &[\/]))` | `private: Files.open-path` |
+| `(defn f [] (Files.Files.init 3i32 true))` | `private: Files.Files` |
+| `(defn f [files] (Files.Files.set-writable files true))` | `private: Files.Files` |
+| `(defn f [files] @(Files.Files.directory files))` | `private: Files.Files` |
+| `(defn f [files] (Files.enter files &[] 0 &[]))` | `private: Files.enter` |
+| `(defmodule Files (defn mine [] (Files.init 3i32 true)))` | `sealed: Files` |
+| `(defn f [] (Programs.any))` | `not allowed in safe code: Programs.any` |
+| `(defn f [] (Programs.Programs.init []))` | `private: Programs.Programs` |
+| `(defn f [files] (Files.read files "a"))` | accepted |
+| `(defn f [files path] (try [d (Files.under files path) r (Files.read-only &d)] (Files.write &r "a" &[])))` | accepted |
+| `(defn f [programs] (try [some (Programs.only programs (sh ls -l))] (Programs.output &some (sh ls -l x))))` | accepted |
+
+An allocator that calls no C is still for trusted code only.
+
+```clojure
+(def heap (static Byte 64)) (sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] heap) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(include-safe "plugin.slarp")
+(defn main [] 0)
+; plugin.slarp
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn f [] (do (alloc 8) ()))` | `not allowed in safe code: alloc` |
+| `(defn f [] (Array.length &[1 2]))` | accepted |
+
+A capability that owns a handle cannot be copied. One that is only words can.
+
+```clojure
+(include "std/std.slarp") (include "std/system.slarp") (include-safe "plugin.slarp")
+(defn main [] (do (try [work (Files.open "work")] (do (Mine.f &work) (Result.Ok 0))) (Mine.g &(Programs.any)) 0))
+; plugin.slarp
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule Mine (defn f [files] (do @files ())) (defn g [programs] ()))` | `cannot copy Files.Files, as Files.Files has a drop function, in Mine.f (Fn [(Ref Files.Files)] Unit) from x.slarp:2` |
+| `(defmodule Mine (defn f [files] ()) (defn g [programs] (do @programs ())))` | accepted |
+
+```clojure
+(defn f [] 1) (defmodule M (defn g [] 1)) (defmacro make [name] `(offer %name))
+___
+(defn main [] 0)
+```
+
+| Program | Error |
+| --- | --- |
+| `(offer f M.g)` | accepted |
+| `(defmodule N (defn h [] 1) (offer h))` | accepted |
+| `(make f)` | accepted |
+| `(offer nope)` | `unbound symbol: nope` |
+| `(offer)` | `bad top-level form` |
+| `(offer 1)` | `expected a name` |
+| `(defmacro offer [x] x)` | `already defined: offer` |
+| `(defn offer [x] x)` | accepted |
+
 ## Macros
 
 ```clojure

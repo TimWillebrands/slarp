@@ -304,8 +304,9 @@ needs is in [Without an operating system](freestanding.md).
 ## Safe code
 
 `(include-safe "plugin.slarp")` reads a file that you do not trust, together with everything that
-file includes. Such code cannot use anything on this page. All it can do is compute, and call
-what your code offers:
+file includes. Such code cannot use anything on this page, and has no authority of its own over the
+world outside the program: no files, no programs, no environment. It can compute, say something on stdout and stderr, and
+do what the values allow that you give it:
 
 ```clojure
 (include "std.slarp")
@@ -348,6 +349,9 @@ What is not in this table is allowed, and what is new in the language belongs in
 | `register`, and calling a C function | The compiler takes your word for the type, and C can do anything |
 | Naming a `static` of trusted code | The same, from the other side |
 | `alloc`, `dealloc`, `write-bytes`, `Pointer.null`, `cmd-get`, `cmd-more`, `pipe-fd` | Functions of the library that believe what they are told about memory |
+| `read-file`, `run`, `env-get`, and [everything else that reaches the outside world](#what-it-can-call) | Safe code gets what it may use as a value |
+| `cmd-reset` | It throws away the command that your code is putting together |
+| `offer` | Only trusted code decides what safe code can call |
 | Defining `main`, `alloc` or `dealloc` | They are the program's. An allocator that hands out the same memory twice breaks all of it |
 | Defining `show` at the top level | It would take the place of the built-in [`show`](data-types.md#show) in your code too. In a module of its own it is fine |
 | `include` | It would be trusted. `include-safe` is fine |
@@ -370,24 +374,106 @@ What is not in this table is allowed, and what is new in the language belongs in
 Macros do not get around this. Every name counts as written by who wrote it:
 
 - A macro of trusted code works in safe code, and brings along what it needs, a `Pointer.get`
-  too. It is up to that macro to check what it was given.
+  too. It is up to that macro to check what it was given. Only what reaches the outside world is refused there as well: put
+  that in a function, and [offer](#what-it-can-call) it.
 - What safe code writes stays safe code, also as an argument of such a macro, or as a piece of a name
   in `Symbol.concat`. What a `defndynamic` of trusted code returns to a macro of safe code is safe code as well.
 - Trusted code cannot call a macro of safe code: that would write in trusted code. Nor can a trusted macro
   call one that it was given. Offer it a function.
+
+### Give it something to work with
+
+The library has two values that stand for a part of the outside world: a `Files`, for one directory, and a `Programs`, for
+starting programs. They come with `(include "system.slarp")`. Your code makes them, and safe code gets them as arguments.
+This is a whole plugin, as somebody else might write it. In a file of its own it does not need the two includes:
+
+```clojure
+(include "std.slarp") (include "system.slarp")
+
+(defmodule Summary
+  (defn save [files]
+    (try [text (Files.read files "today.txt")
+          _    (Files.write files "summary.txt" &(String.slice &text 0 4))]
+      (Result.Ok (Array.length &text)))))
+```
+
+And this is a program that runs one, [`examples/summary-plugin.slarp`](../examples/summary-plugin.slarp):
+
+```clojure
+(include "std.slarp")
+(include "system.slarp")
+(include-safe "examples/summary-plugin.slarp")
+
+(defn main []
+  (match (try [notes (Files.open "examples/notes")     ; only this directory
+               looking (Files.read-only &notes)]       ; and only to read
+           (do (println-show &(Plugin.look &looking))  ; (Result.Ok "Carp is on the menu today.")
+               (Plugin.summarise &looking)))           ; reads that too, and then wants to write
+    (Result.Ok n) n
+    (Result.Err why) (do (println-show &why) 0)))      ; (System.Problem.ReadOnly "summary.txt")
+```
+
+[`examples/summary.slarp`](../examples/summary.slarp) is about the same.
+
+Both types are private in a [sealed](modules.md#sealed) module, so safe code cannot make one, and `Files.open` and
+`Programs.any`, that make one from nothing, are refused there. From one that it has, safe code can make another that allows less, never
+one that allows more. [Library](library.md#files-and-programs-for-safe-code) has all that they do, and exactly where they
+end.
+
+There is no such type for the clock, the environment and stdin. Those are only something to know: read it yourself, and give
+the text or the number. If the plugin should decide when, give it a function. A closure is a permission too:
+`(Plugin.play (fn [] (roll-dice)))`.
+
+### What it can call
+
+These are refused in safe code, however far down they are, and also if a macro of yours writes the name:
+
+- C functions, except `alloc` and `dealloc` behind an array.
+- `asm`, `Pointer.get-volatile` and `Pointer.set-volatile!`.
+- Making a value of a type that is private in a [sealed](modules.md#sealed) module.
+- Whatever calls one of these, and whatever calls that. A type counts as calling its
+  [drop function](ownership.md#run-code-when-a-value-is-dropped).
+
+So nobody has to keep a list of what is dangerous. A function of yours that opens a file is refused before you think
+of it, and so is a new one in the library:
+
+```clojure
+(include-safe "tests/safe/reader.slarp")
+(include "std.slarp")
+(defn settings [] (read-file "settings.txt"))
+(defn main [] 0)
+```
+
+```text
+tests/safe/reader.slarp:2: error: not allowed in safe code: settings
+```
+
+To let safe code call it, say so: `(offer settings)`, next to the function, in its module or at the top level. An offer
+ends the search: a function that only calls `settings` is then fine too. Safe code itself cannot offer anything. Look at an
+offered function as if a stranger calls it, with any argument. A C function stays refused by its own name, offered or not: call it in a
+function that checks what it gets.
+
+Printing is the exception. Safe code can do that without being given anything: `print`, `eprint`,
+`print-int`, `print-uint`, `print-float` and `String.print`, and what only calls those, such as `println`. So can it stop the program, with `panic` or
+`assert`. A program of yours that defines its own function with one of these names offers that.
 
 Where the `include-safe` stands does not matter. All trusted code is read first, and a name in it means what
 trusted code defined, if there is such a thing.
 
 What stays up to you:
 
-- Safe code can call every function you include. With `std.slarp` that is `read-file` and `write-file`, and with
-  `process.slarp` it is `run`. The library has no switch for that yet: include `core.slarp` alone, with an
-  [allocator](#your-own-allocator), when a plugin should not have those.
+- Safe code can call every function of yours that does not reach the outside world, with any argument. If it changes something in
+  your program that a plugin should not touch, make it `private` in a module.
+- What you give is what it can do, all of it. A `Files` for `/` or a `Programs` for any program is as good as no safe code at
+  all. So is a directory with something in it that you will run later.
 - A function of yours that takes a pointer and a length, or that divides by what it gets, has to check that itself.
   Or make it `private` in a module.
 - [Sealed](modules.md#sealed) modules are what keeps a value from being forged. A type at the top level can be made by anyone.
 - A value that safe code holds can be copied with `@`, and then there are two. Give the type a
   [drop function](ownership.md#run-code-when-a-value-is-dropped) if there may only be one: such a type cannot be copied.
-- Safe code can run forever, use all memory and all of the stack, or call `panic`.
-- It can read any file as Slarp, with `include-safe`, while it compiles.
+- You cannot take back what you gave: there is no way to revoke a `Files`. It ends when the last value does. Lend it with `&`, and
+  safe code can only keep what it makes of it.
+- Safe code can run forever, use all memory and all of the stack, call `panic`, print what looks like your output, and fill the disk in a directory
+  where it can write.
+- It can read any file as Slarp, with `include-safe`, while it compiles. If that is a file with Slarp in it, what
+  it defines is then known to the plugin.

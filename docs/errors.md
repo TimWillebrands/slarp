@@ -105,7 +105,7 @@ wrong type gives `expected (Fn [(Ref T)] Unit), got`.
 | `sealed` | A `defmodule`, a definition or a type puts something in a [sealed module](modules.md#sealed), from outside its brackets | Put it in the module, or choose another name |
 | `sealed outside a module` | `(sealed)` at the top level | Put it in the `defmodule` |
 | `macro would get names of a sealed module` | A macro of a sealed module calls what you give it with names of its own, and you gave it a macro | [Give it a function](modules.md#sealed) |
-| `not allowed in safe code` | A file that was read by `include-safe` uses something that [safe code](c.md#safe-code) cannot | Let trusted code offer a function for it, or trust the file: `include` |
+| `not allowed in safe code` | A file that was read by `include-safe` uses something that [safe code](c.md#safe-code) cannot. Or a function that [reaches the outside world](c.md#what-it-can-call), somewhere down the line | Give it a [`Files` or `Programs`](library.md#files-and-programs-for-safe-code), `offer` a function for it, or trust the file: `include` |
 | `module of trusted code` | Safe code puts something in a module that trusted code, or the language, has a part in | Give it a module of its own |
 | `safe code cannot set! what is of trusted code` | Only trusted code changes its globals | Let trusted code offer a function |
 | `trusted code cannot call a macro of safe code` | It would write code in trusted code. Also when a trusted macro calls the macro it was given | [Use a function](c.md#safe-code) |
@@ -121,7 +121,7 @@ A message of your own, from [`macro-error`](macros.md#deciding), has no fixed te
 
 | Message | Cause | Fix |
 | --- | --- | --- |
-| `bad top-level form`, `unknown top-level form` | Only [these](syntax.md#top-level) can be there. Or a `defmodule`, `use`, `private` or `defmacro` without a name, or `sealed` with one | Put code in a function |
+| `bad top-level form`, `unknown top-level form` | Only [these](syntax.md#top-level) can be there. Or a `defmodule`, `use`, `private`, `offer` or `defmacro` without a name, or `sealed` with one | Put code in a function |
 | `sig without defn` | Or a typo in one of the two | |
 | `expected (Fn [args] ret)` | A `sig` or `register` needs a function type | |
 | `def needs a literal or (static T n)` | A global cannot be computed | Set it in `main` |

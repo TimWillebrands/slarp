@@ -49,6 +49,8 @@ The tests are programs in `tests/`, and what they check is mostly data.
 - Something a rule must not reject: the same, with `accepted` instead of the message.
 - Something about safe code: end the program with the line `; plugin.slarp`. What comes after it is in that file, for an `(include-safe "plugin.slarp")` above it.
 - A program that runs: `tests/NAME.slarp` and `tests/NAME.out`, which ends in its exit code or `trapped`. Add it to `programs` in `tests/run.slarp`. It runs as a script and as an executable.
+- A function in `std/` that calls C: nothing, if it is not for safe code. `tests/authority.slarp` finds it, and fails if safe code can use it. If it should be, `(offer ...)` it and add it to `exceptions` in that file, with a reason and all C functions it ends up in.
+- What safe code can do with a `Files` or `Programs`: `tests/safe/agent.slarp`, which `tests/capabilities.slarp` runs.
 - Something about the `slarp` command: `special-checks` in `tests/run.slarp`.
 
 A new checker rule also needs an entry in `tests/mutants.md` that removes the rule. If the model covers that part of the language, change `check` in `formal/Slarp/Model.lean` and repair the proof.
@@ -73,13 +75,16 @@ A new checker rule also needs an entry in `tests/mutants.md` that removes the ru
 
 The model has `Int`, `Bool`, `(Array Int)`, references to them, locals, temporaries, `let`, `do`, `if`, `while`, `set!`, `@`, `&`, `Array.length`, `Array.nth` and `Array.push-back`.
 
-Only `./nob.slarp test` covers numeric types other than `Int`, numeric literals, `cast`, the `bit-` operators, `Pointer.address` and `Pointer.at`, `process.slarp`, the cache of scripts, `deftype`, generic data types, `match`, nested arrays, `Array.aset`, setters, parameters, `cond`, `when`, `and`, `or`, raw pointers, inference, generic functions, closures, references inside data types, arrays and closures, drop functions (`implement drop`), `include`, `include-safe`, modules, sealed modules, macros, `show`, volatile access, `asm`, `export` and `std/`.
+Only `./nob.slarp test` covers numeric types other than `Int`, numeric literals, `cast`, the `bit-` operators, `Pointer.address` and `Pointer.at`, `process.slarp`, the cache of scripts, `deftype`, generic data types, `match`, nested arrays, `Array.aset`, setters, parameters, `cond`, `when`, `and`, `or`, raw pointers, inference, generic functions, closures, references inside data types, arrays and closures, drop functions (`implement drop`), `include`, `include-safe`, `offer`, what safe code can reach, modules, sealed modules, macros, `show`, volatile access, `asm`, `export` and `std/`.
 
 `tests/outside.slarp` runs LLVM and nm itself: it checks what `-O2` leaves of volatile accesses, that C can call an exported function, and which symbols a file for a bare machine wants. That list is also in `docs/freestanding.md`.
+
+`tests/authority.slarp` reads `std/` as text: a name that a macro puts together with `Symbol.concat` is not seen there. The compiler sees that one.
 
 Nothing covers these.
 
 - the trap when `alloc` returns null
+- a full disk, or a system without room for a process, for `Files.write` and `Programs.output`
 - the compiler's table limits in `check-room`
 - integer division by zero in trusted code. In safe code it stops the program, and `tests/safe.slarp` covers that
 - a program that runs on a machine without an operating system. It is only compiled for one

@@ -186,6 +186,28 @@ all memory. For code that you do not trust, use [`include-safe`](c.md#safe-code)
 `<Door.Key>`, to the module itself as well. Without `(sealed)`, private is about names only, and
 `show` shows what is in a value of a private type to whoever holds it.
 
+## Offer
+
+`(offer name ...)` is for [safe code](c.md#what-it-can-call), the code of an `include-safe`. That is refused every function that reaches the outside
+world, or that makes a value of a type that is private in a sealed module. With an offer it can call these anyway. It stands in
+the module of the function, or at the top level, where the name is written in full. For all other code it means nothing.
+
+```clojure
+(include "std.slarp")
+(include-safe "examples/plugin.slarp")
+
+(defmodule Till
+  (sealed)
+  (private Till)
+  (deftype Till [prefix (Array Byte)])
+  (offer again)
+  (defn open [name] (Till.init (String.from-cstr name)))   ; not for the plugin
+  (defn again [till] (Till.init @(Till.prefix till)))      ; but this is: it needs a Till to begin with
+  (defn note [till text] (do (String.print (Till.prefix till)) (println text))))
+
+(defn main [] (let [till (Till.open "> ")] (Plugin.price &(Till.again &till) 10)))
+```
+
 ## C functions
 
 `(register puts (Fn [(Ptr Byte)] Int))` in a module `C` defines `C.puts`, and still

@@ -80,9 +80,22 @@ Clojure and thinks like Carp, but it is neither: habits from both will mislead y
 
 [Modules](modules.md) and [Macros](macros.md) have the rules.
 
-`(include-safe "plugin.slarp")` includes a file you do not trust. It can call what you offer, but has no C, no raw
-pointers and no way into your modules. With a sealed module that is enough to hand out
-[permissions as values](c.md#safe-code).
+`(include-safe "plugin.slarp")` includes a file you do not trust. It has no C, no raw pointers, no way into your modules,
+and [nothing of the outside world](c.md#safe-code) but printing. What it may use, it gets as a value:
+
+```clojure
+(include "std.slarp")
+(include "system.slarp")                   ; Files and Programs
+(include-safe "examples/summary-plugin.slarp")
+
+(defn main []                              ; in the plugin: (Files.read files "today.txt")
+  (match (try [notes (Files.open "examples/notes")] (Plugin.look &notes))
+    (Result.Ok line) (do (String.print &line) (println "") 0)
+    (Result.Err why) (do (println-show &why) 1))) ; such as (System.Problem.Missing "today.txt")
+```
+
+In safe code, `read-file`, `run`, `env-get`, `Files.open` and all else that reaches out are errors, also through a function of yours.
+`(offer f)` in trusted code allows `f`.
 
 ## Four characters that matter
 
@@ -151,6 +164,7 @@ Use `(+ (cast Float64 n) 0.5)` to add half to an integer.
 | `(show xs)` | `(show &xs)` | It would use up an array. Only what owns nothing can go without the `&`, as in `(show 5)` |
 | `(system "ls -l")` | `(run ls -l)`, with `process.slarp` | [A command is a value](library.md#running-programs), and no shell reads it |
 | `(run ls dir)` for the String `dir` | `(run ls @&dir)` | A name in a command is that word. Slarp starts at `@`, `&` or `(` |
+| `(read-file "a.txt")` in safe code | `(Files.read files "a.txt")` | Safe code only has [what it is given](library.md#files-and-programs-for-safe-code) |
 | `(= p q)` with pointers | `(Pointer.eq p q)`, `(Pointer.null? p)` | `=` is for numbers and `Bool` |
 | `(- x)` | `(- 0 x)` for `Int`, `(- 0.0 x)` for `Float64` | `-` takes two arguments of the same type |
 | `(+ 2u16 1)` | `(+ 2u16 1u16)` | A plain `1` is an `Int` |

@@ -1145,7 +1145,7 @@ Also without inference.
 ## names: a form is a form
 
 ```diff
--                (/= form f-call) (ns-walk-all a)
+-                (/= form f-call) (do (note-used head) (ns-walk-all a))
 ```
 
 ## names: true is true
@@ -1586,8 +1586,8 @@ Also without inference.
 ## macro: static keeps its name
 
 ```diff
--(or (sym-is s "static") (sym-is s "implement"))
-+(or false (sym-is s "implement"))
+-(or (or (sym-is s "static") (sym-is s "offer")) (sym-is s "implement"))
++(or (sym-is s "offer") (sym-is s "implement"))
 ```
 
 ## names: numeric types are built in
@@ -1798,9 +1798,9 @@ Also without inference.
 
 ```diff
 -              (do (expect-name name (line-of f))
--                  (check-room private-count max-uses)
+-                  (when (> (Pointer.get ctx-len c)
 +              (do
-+                  (check-room private-count max-uses)
++                  (when (> (Pointer.get ctx-len c)
 ```
 
 ## use: needs a name
@@ -2399,8 +2399,8 @@ Also without inference.
 ## drop function: name is taken
 
 ```diff
--                    (or (sym-is s "static") (sym-is s "implement")))))))
-+                    (sym-is s "static"))))))
+-                    (or (or (sym-is s "static") (sym-is s "offer")) (sym-is s "implement")))))))
++                    (or (sym-is s "static") (sym-is s "offer")))))))
 ```
 
 ## drop function: makes a type managed
@@ -2832,8 +2832,8 @@ Also without inference.
 ## safe: call pipe-fd
 
 ```diff
--(or (or (sym-is s "cmd-get") (sym-is s "cmd-more")) (sym-is s "pipe-fd"))
-+(or (sym-is s "cmd-get") (sym-is s "cmd-more"))
+-(or (sym-is s "pipe-fd") (sym-is s "cmd-reset"))
++(sym-is s "cmd-reset")
 ```
 
 ## safe: C functions and raw memory
@@ -3349,4 +3349,201 @@ Also without inference.
 -            (while (and (not found)
 +      (do (when true
 +            (while (and (not found)
+```
+
+## outside: may print
+
+```diff
+-(or (sym-is s "print") (sym-is s "eprint"))
++(sym-is s "eprint")
+```
+
+## outside: may eprint
+
+```diff
+-(or (sym-is s "print") (sym-is s "eprint"))
++(sym-is s "print")
+```
+
+## outside: may print-int
+
+```diff
+-(or (sym-is s "print-int") (sym-is s "print-uint"))
++(sym-is s "print-uint")
+```
+
+## outside: may print-uint
+
+```diff
+-(or (sym-is s "print-int") (sym-is s "print-uint"))
++(sym-is s "print-int")
+```
+
+## outside: may print-float
+
+```diff
+-(or (sym-is s "print-float") (sym-is s "String.print"))
++(sym-is s "String.print")
+```
+
+## outside: may String.print
+
+```diff
+-(or (sym-is s "print-float") (sym-is s "String.print"))
++(sym-is s "print-float")
+```
+
+## outside: may panic
+
+```diff
+-(or (or (sym-is s "print-float") (sym-is s "String.print")) (sym-is s "panic"))
++(or (sym-is s "print-float") (sym-is s "String.print"))
+```
+
+## outside: call cmd-reset
+
+```diff
+-(or (sym-is s "pipe-fd") (sym-is s "cmd-reset"))
++(sym-is s "pipe-fd")
+```
+
+## outside: C functions
+
+```diff
+-(when (and (node-is (value f) "register") (not (or (sym-is q "alloc") (sym-is q "dealloc"))))
++(when false
+```
+
+## outside: memory is in the program
+
+```diff
+-(and (node-is (value f) "register") (not (or (sym-is q "alloc") (sym-is q "dealloc"))))
++(node-is (value f) "register")
+```
+
+## outside: instructions and devices
+
+```diff
+-(or (Pointer.get ns-outside r) (unsafe-machine r)) true
++(Pointer.get ns-outside r) true
+```
+
+## outside: instructions and devices, seen
+
+```diff
+-(do (note-used head) (ns-walk-all a))
++(ns-walk-all a)
+```
+
+## outside: names
+
+```diff
+-                          (Pointer.set! node-val n r)
+-                          (note-used n)))))
++                          (Pointer.set! node-val n r)))))
+```
+
+## outside: what is offered
+
+```diff
+-(or (Pointer.get ns-offered r) (speaks r)) false
++(speaks r) false
+```
+
+## outside: a drop function
+
+```diff
+-(or (Pointer.get ns-outside t) (is-maker r t))
++(is-maker r t)
+```
+
+## outside: the type of a drop function
+
+```diff
+-(node-is (value f) "implement") (value (next (next (value f))))
++(node-is (value f) "implement") -1
+```
+
+## outside: what only a sealed module can make
+
+```diff
+-(or (Pointer.get ns-outside t) (is-maker r t))
++(Pointer.get ns-outside t)
+```
+
+## outside: what anybody can make
+
+```diff
+-(and (> (Pointer.get ns-private t) 0)
+-              (/= (sealed-from
++(and true
++              (/= (sealed-from
+```
+
+## outside: what is only private
+
+```diff
+-(/= (sealed-from (Pointer.get sym-off t) (Pointer.get sym-len t) false 0) 0))
+-         (or
++true)
++         (or
+```
+
+## outside: to look is not to make
+
+```diff
+-(or (/= (kind (next (next (value (Pointer.get ns-typeform t))))) k-arr)
+-             (sym-is (ns-word r) "init"))
++true
+```
+
+## outside: the variants of a sum
+
+```diff
+-(or (/= (kind (next (next (value (Pointer.get ns-typeform t))))) k-arr)
+-             (sym-is (ns-word r) "init"))
++(sym-is (ns-word r) "init")
+```
+
+## outside: however far down
+
+```diff
+-(do (Pointer.set! ns-outside q true) (set! more true))
++(Pointer.set! ns-outside q true)
+```
+
+## outside: safe code answers for itself
+
+```diff
+-(cond (Pointer.get ctx-safe (Pointer.get node-ctx f)) -1
+-          (node-is
++(cond (node-is
+```
+
+## outside: trusted code is free
+
+```diff
+-(when (and (Pointer.get ctx-safe (Pointer.get node-ctx (Pointer.get used-in i)))
+-                             (reaches-outside (value n)))
++(when (reaches-outside (value n))
+```
+
+## outside: safe code offers nothing
+
+```diff
+-          (when (Pointer.get ctx-safe c) (not-safe (line-of f) (value (value f))))
+```
+
+## outside: an offer of nothing
+
+```diff
+-(do (Pointer.set! ns-offered q true) (ns-name-exists f q))
++(Pointer.set! ns-offered q true)
+```
+
+## outside: offer is a word of the top level
+
+```diff
+-(or (sym-is s "static") (sym-is s "offer"))
++(sym-is s "static")
 ```
