@@ -1,7 +1,8 @@
 # Library
 
 `(include "std.slarp")` gives you everything on this page, except for
-[running programs](#running-programs), which is `process.slarp`. It is ordinary Slarp in [`std/`](../std), thin over C. What you do not use does not end up in your program.
+[running programs](#running-programs), which is `process.slarp`, and
+[files and programs for safe code](#files-and-programs-for-safe-code), which is `system.slarp`. It is ordinary Slarp in [`std/`](../std), thin over C. What you do not use does not end up in your program.
 
 `std.slarp` is `malloc.slarp`, the allocator, and `core.slarp`, the rest. With
 [your own allocator](c.md#your-own-allocator), include only `core.slarp`.
@@ -189,7 +190,8 @@ For what C hands you. [C and raw memory](c.md#raw-memory) has the built-in forms
 | `read-fd` | `(Fn [Int] (Array Byte))` | From an open file descriptor |
 | `write-file` | `(Fn [(Ptr Byte) (Ref (Array Byte))] Bool)` | Creates or replaces it. False if that fails |
 
-A read error halfway looks like the end of the file.
+A read error halfway looks like the end of the file. [Safe code](c.md#safe-code) cannot use these: see
+[Files and programs for safe code](#files-and-programs-for-safe-code).
 
 ## Stopping
 
@@ -385,3 +387,114 @@ is a larger example.
 
 The rest of the file supports these: `cmd-put`, `cmd-streams`, `cmd-stream`, `cmd-above`,
 `cmd-raise`, `cmd-int` and `pipe-fd`.
+
+## Files and programs for safe code
+
+`(include "system.slarp")`, after `std.slarp`, has the outside world as values. [Safe code](c.md#give-it-something-to-work-with) can do nothing with
+files and programs by itself, only what a `Files` or a `Programs` that your code gave it allows. Every operation
+gives a [`Result`](#result), for `try`. Your own code can use all of it too, and it includes `process.slarp`.
+
+### Files
+
+A `Files` is one directory and all that is in it.
+
+| Call | Gives | |
+| --- | --- | --- |
+| `Files.open` | `(Result Files System.Problem)` | `(Files.open "work")`: that directory, by any path your program can use. Not in safe code |
+| `Files.under` | `(Result Files System.Problem)` | `(Files.under &files "a/b")`: only that directory in it |
+| `Files.read-only` | `(Result Files System.Problem)` | `(Files.read-only &files)`: the same directory, without writing |
+| `Files.read` | `(Result (Array Byte) System.Problem)` | `(Files.read &files "a.txt")`: all of that file |
+| `Files.write` | `(Result Int System.Problem)` | `(Files.write &files "a.txt" &s)`: creates or replaces it, and says how many bytes |
+
+A path is a literal, or a `(Ref (Array Byte))` if you put it together. These are macros, except `Files.read-only`, so to pass one on you
+wrap it: `(fn [name] (Files.read files name))`.
+
+```clojure
+(include "std.slarp")
+(include "system.slarp")
+
+(defn main []
+  (match (Files.open "examples")
+    (Result.Ok all)
+    (do (println-show &(try [notes (Files.under &all "notes")] (Files.read &notes "today.txt")))
+        (println-show &(Files.read &all "notes/tomorrow.txt"))
+        (println-show &(Files.read &all "../README.md"))
+        (println-show &(try [looking (Files.read-only &all)] (Files.write &looking "x" &(String.from-cstr "y"))))
+        0)
+    (Result.Err why) (do (println-show &why) 1)))
+```
+
+```text
+(Result.Ok "Carp is on the menu today.\nThe eel got away.\n")
+(Result.Err (System.Problem.Missing "notes/tomorrow.txt"))
+(Result.Err (System.Problem.Outside "../README.md"))
+(Result.Err (System.Problem.ReadOnly "x"))
+```
+
+Where a `Files` ends:
+
+- A path is names with a `/` in between. One that is empty, begins or ends with `/`, or has `.` or `..` in it is `Outside`, also when it would
+  come out right.
+- No symlink is followed, wherever it leads, whoever made it and whenever: the program holds the directory open, and goes from
+  there one name at a time, asking the system each time not to follow a link. There is no moment between looking and opening.
+  Only the path that you give to `Files.open` can have links in it.
+- It is the directory that was opened, not its path. If somebody moves that elsewhere, a `Files` goes along.
+- A hard link is no symlink but another name for the same file. If somebody puts one to a file outside in the directory, that
+  file is in there, to read and to write. The same goes for what is mounted in there, and for a device or a pipe with a name. Safe code cannot make
+  any of these with a `Files`.
+- `Files.write` empties the file first. If the disk is full halfway, it says `Denied` and part of it is gone.
+- Listing, deleting, renaming, and making directories are not there yet.
+
+A `Files` cannot be copied with `@`: it owns the open directory, and closes that when it [is dropped](ownership.md#run-code-when-a-value-is-dropped). Lend it with
+`&`. `(show &files)` is only `<Files.Files>`, and a `sig` outside the library cannot name the type, so leave that out.
+
+It works on arm64 macOS and arm64 Linux, where the numbers it needs are known. On another system `Files.open` is `Denied`.
+
+### Programs
+
+A `Programs` has the words that every command has to begin with.
+
+| Function | Gives | |
+| --- | --- | --- |
+| `Programs.any` | `Programs` | Any command. Not in safe code |
+| `Programs.only` | `(Result Programs System.Problem)` | `(Programs.only &programs (sh git log))`: only commands that begin like that |
+| `Programs.output` | `(Result (Array Byte) System.Problem)` | `(Programs.output &programs (sh git log -3))`: runs it, and gives what it wrote to stdout |
+
+```clojure
+(include "std.slarp")
+(include "system.slarp")
+
+(defn main []
+  (let [any (Programs.any)]
+    (do (println-show &(try [echo (Programs.only &any (sh echo))] (Programs.output &echo (sh echo hello "to you"))))
+        (println-show &(try [echo (Programs.only &any (sh echo))] (Programs.output &echo (pipe (sh echo hello) (sh sh)))))
+        (println-show &(Programs.output &any (sh sh -c "exit 3")))
+        0)))
+```
+
+```text
+(Result.Ok "hello to you\n")
+(Result.Err (System.Problem.NotAllowed "sh"))
+(Result.Err (System.Problem.Failed 3))
+```
+
+- In a [pipe](#running-programs) every program has to be allowed. The first word is compared as it is: `/bin/echo` is not `echo`.
+- A program that you allow can do all that you can, with any arguments that come after your words. It does not know of a
+  `Files`. Many programs can start others or write files: `find -exec`, `git log --output=x`, and any shell. So choose one that cannot.
+- It gets nothing on stdin, and your environment, current directory and stderr. `cmd-timeout` stops it.
+- If the system has no room for another process or pipe, your program stops, as with `run`.
+- A `Programs` is only words, so it can be copied with `@`. That gives nobody more than there was.
+
+### Why not
+
+A `System.Problem` says why something was not done. Match on it, or pass it on.
+
+| Reason | |
+| --- | --- |
+| `(System.Problem.Outside path)` | Not a path that stays inside |
+| `(System.Problem.Link path)` | There is a symlink in it |
+| `(System.Problem.Missing path)` | Nothing there |
+| `(System.Problem.ReadOnly path)` | This `Files` cannot write |
+| `(System.Problem.Denied path)` | The system does not do it: no permission, a directory instead of a file or the other way around, a full disk |
+| `(System.Problem.NotAllowed program)` | This `Programs` is not for that |
+| `(System.Problem.Failed code)` | The program ran, and ended with this exit code. 127 if it could not be started |

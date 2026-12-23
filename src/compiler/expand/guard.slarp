@@ -2,15 +2,15 @@
 (defmodule Expand.Guard
   (use Tables Output Diagnostics Nodes Source State Names Values Survey
        Macros Walk Gen.Closures)
-  (private unsafe-machine unsafe-form unsafe-top unsafe-function ctx-within in-sealed sealed-from keep-sealed keep-made older
+  (private unsafe-machine unsafe-form unsafe-top unsafe-function speaks ctx-within in-sealed sealed-from keep-sealed keep-made older
            gets-sealed is-literal has-trusted check-value definer is-trusted-module
-           check-owner note-raw check-nodes)
+           check-owner note-raw check-nodes is-maker reaches-outside used-by)
 
   ; ---------------------------------------------------------- what is not safe
   ;
   ; Safe code is a file read by include-safe. It cannot reach memory that it was not
   ; given. A new form that makes or follows a raw pointer, calls C or skips a check
-  ; goes in one of these three lists. docs/c.md says for every form why it is in here
+  ; goes in one of the first three lists. docs/c.md says for every form why it is in here
   ; or not.
 
   ; Built-in forms that reach the machine itself: a device, or any instruction.
@@ -32,13 +32,24 @@
     (or (sym-is s "export") (or (sym-is s "register") (sym-is s "static"))))
 
   ; Functions of trusted code that believe what their caller says about memory. The
-  ; library has these, and an allocator. C functions and raw memory need no place
-  ; here, see ns-raw. Any other trusted code makes such a function private.
+  ; library has these, and an allocator. And cmd-reset, which throws away a command that
+  ; trusted code is putting together. C functions and raw memory need no place
+  ; here, see ns-raw, nor does what reaches the outside world, see check-outside. Any
+  ; other trusted code makes such a function private.
   (sig unsafe-function (Fn [Int] Bool))
   (defn unsafe-function [s]
     (or (or (sym-is s "alloc") (sym-is s "dealloc"))
         (or (or (sym-is s "write-bytes") (sym-is s "Pointer.null"))
-            (or (or (sym-is s "cmd-get") (sym-is s "cmd-more")) (sym-is s "pipe-fd")))))
+            (or (or (sym-is s "cmd-get") (sym-is s "cmd-more")) (or (sym-is s "pipe-fd") (sym-is s "cmd-reset"))))))
+
+  ; What safe code may do outside the program without being given anything: say something
+  ; on stdout and stderr, and stop with a message. These are functions of the library. They
+  ; are here and not in an (offer ...) there, as that would give other numbers to the
+  ; symbols of every program. All else that calls C is refused, see check-outside.
+  (sig speaks (Fn [Int] Bool))
+  (defn speaks [s]
+    (or (or (or (sym-is s "print") (sym-is s "eprint")) (or (sym-is s "print-int") (sym-is s "print-uint")))
+        (or (or (sym-is s "print-float") (sym-is s "String.print")) (sym-is s "panic"))))
 
   ; ---------------------------------------------------------- sealed modules
 
@@ -293,7 +304,10 @@
           (when (and (node-is (value f) "def") (/= v 0)) (mx-expand v in-code))
           (when (or (node-is (value f) "register")
                     (and (node-is (value f) "def") (and (= (kind v) k-list) (node-is (value v) "static"))))
-            (Pointer.set! ns-raw q true)))))
+            (Pointer.set! ns-raw q true))
+          ; what is behind Array is memory, and nothing else
+          (when (and (node-is (value f) "register") (not (or (sym-is q "alloc") (sym-is q "dealloc"))))
+            (Pointer.set! ns-outside q true)))))
 
   ; What safe code defines is new, and in modules of its own.
   (sig check-owners (Fn [] Unit))
@@ -353,4 +367,73 @@
                 (when (and (= (kind word) k-sym) (and (Pointer.get node-safe word) (unsafe-top (value word))))
                   (not-safe (line-of f) (value word)))
                 (check-nodes f)
-                (set! f (next f)))))))))
+                (set! f (next f))))))))
+
+  ; ---------------------------------------------------------- the outside world
+  ;
+  ; Safe code has no authority of its own: what it can do outside the program, it
+  ; does with a value that trusted code gave it. So three things are for trusted
+  ; code only: C, the machine itself, and making a value that only a sealed module
+  ; can make. What does one of these, or calls something that does, cannot be in
+  ; safe code either, however far down it is. It is not a list of names: what is
+  ; new in the library starts out as refused.
+  ;
+  ; (offer name) is where that ends: trusted code says that this function may be
+  ; called by code that it does not trust.
+
+  ; Node n is a name in the form at hand that is no local.
+  (sig note-used (Fn [Int] Unit))
+  (defn note-used [n]
+    (when safe-code
+      (do (check-room used-count max-used)
+          (Pointer.set! used-node used-count n)
+          (Pointer.set! used-in used-count cur-form)
+          (set! used-count (+ used-count 1)))))
+
+  ; Does r make a value of type t, which is private in a sealed module? A sum is made
+  ; by its variants, a struct by init.
+  (sig is-maker (Fn [Int Int] Bool))
+  (defn is-maker [r t]
+    (and (and (> (Pointer.get ns-private t) 0)
+              (/= (sealed-from (Pointer.get sym-off t) (Pointer.get sym-len t) false 0) 0))
+         (or (/= (kind (next (next (value (Pointer.get ns-typeform t))))) k-arr)
+             (sym-is (ns-word r) "init"))))
+
+  ; Is r one of the three, or known to call one? What a type with a drop function
+  ; provides counts as calling that.
+  (sig reaches-outside (Fn [Int] Bool))
+  (defn reaches-outside [r]
+    (cond (or (Pointer.get ns-offered r) (speaks r)) false
+          (or (Pointer.get ns-outside r) (unsafe-machine r)) true
+          (let [t (ns-member-of r)]
+            (and (>= t 0) (or (Pointer.get ns-outside t) (is-maker r t))))))
+
+  ; What form f of trusted code defines, or the type that it gives a drop function. -1 if
+  ; that is nothing, or if it is safe code, which has to answer for itself.
+  (sig used-by (Fn [Int] Int))
+  (defn used-by [f]
+    (cond (Pointer.get ctx-safe (Pointer.get node-ctx f)) -1
+          (node-is (value f) "implement") (value (next (next (value f))))
+          (/= (ns-defined-name f) 0) (value (ns-defined-name f))
+          -1))
+
+  ; Whoever wrote a name in safe code, a macro of trusted code too, it cannot reach outside.
+  (sig check-outside (Fn [] Unit))
+  (defn check-outside []
+    (let [i 0 more safe-code]
+      (do (while more
+            (do (set! more false)
+                (set! i 0)
+                (while (< i used-count)
+                  (let [q (used-by (Pointer.get used-in i))]
+                    (do (when (and (and (>= q 0) (not (Pointer.get ns-outside q)))
+                                   (reaches-outside (value (Pointer.get used-node i))))
+                          (do (Pointer.set! ns-outside q true) (set! more true)))
+                        (set! i (+ i 1)))))))
+          (set! i 0)
+          (while (< i used-count)
+            (let [n (Pointer.get used-node i)]
+              (do (when (and (Pointer.get ctx-safe (Pointer.get node-ctx (Pointer.get used-in i)))
+                             (reaches-outside (value n)))
+                    (not-safe (line-of n) (value n)))
+                  (set! i (+ i 1)))))))))

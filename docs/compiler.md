@@ -33,7 +33,7 @@ that is the compiler and then the executable. `run-program` in
 1. **Read.** Text becomes a table of nodes. `include` reads the other file on the spot. A line
    number also says which file it is in.
 2. **Expand.** `expand-program` runs every macro and writes every name in full. What it
-   leaves has no `defmodule`, `use`, `private`, `sealed` or `defmacro` in it, and the steps below
+   leaves has no `defmodule`, `use`, `private`, `sealed`, `offer` or `defmacro` in it, and the steps below
    know nothing of them. See [Modules and macros, inside](#modules-and-macros-inside).
 3. **Declare.** First all types, then all globals and signatures. That is why order is free.
    The fields of a generic type are kept as terms with variables in them. Each type it is
@@ -192,6 +192,17 @@ order. `Expand.Guard` then looks at three moments: `check-owners` at what safe c
 `check-set` at what its names mean, during it, and `check-forms` at the program that comes out. After that nothing is
 left of it, except that `gen-arith` has a safe division stop.
 
+What safe code can do outside the program is not a list of names. During the walk, `note-used` writes down every name that is no
+local, with the top-level form it ends up in. Then `check-outside` marks what reaches C, the machine, or a value that only a sealed
+module can make, then what uses that, and so on until nothing is added. It stops at what is offered (`ns-offered`) and at the
+functions that print (`speaks`). A name in a form of safe code that is marked is an error, also if a macro of trusted code wrote it. As it looks
+at the program after the macros, there is no other way to write a name. That does cost something: a local cannot be mistaken for a
+function, but a function that is only mentioned counts as called.
+
+`tests/authority.slarp` checks the same for `std/` without the compiler: it reads the library as text, works out which C functions each
+definition can end up in, and tries to use it from safe code. What may be used has to be in the list in that file, with its reason and
+the C functions it calls.
+
 Why not in MLIR? MLIR has nested modules, and can rewrite itself with patterns. But
 names and macros have to be settled before types are, and types before there is any MLIR
 to write. And a nested `module @Geo` does not get far: `func.call` cannot name a function
@@ -230,7 +241,9 @@ that it needs.
    in `ns-is-type-word` in `Expand.Names`.
    Does it make or follow a raw pointer, call C, or skip a check? Then add it to `unsafe-form`, `unsafe-top` or
    `unsafe-function`, at the top of `Expand.Guard`, and to the table in [Safe code](c.md#safe-code). The same goes for
-   a function in `std/` that believes what it is told about memory.
+   a function in `std/` that believes what it is told about memory. One that reaches the outside world is refused by
+   itself. If safe code should have it after all, `offer` it, and give the reason in
+   [`tests/authority.slarp`](../tests/authority.slarp).
 3. For a new rule, add to [`tests/errors.md`](../tests/errors.md) a program that is rejected and a
    similar one that is accepted. Add to [`tests/mutants.md`](../tests/mutants.md) a change that
    takes the rule out of the compiler.

@@ -1,0 +1,265 @@
+; The outside world as values, for code that you do not trust: (include "system.slarp"),
+; after std.slarp. Safe code can do nothing with files and programs by itself. It can
+; do what a Files or a Programs that trusted code gave it allows:
+;
+;   (match (Files.open "work")                          ; trusted code only
+;     (Result.Ok work) (Plugin.summarise &work)         ; this directory, nothing else
+;     (Result.Err why) ...)
+;
+; Both are private in a sealed module, so nobody else makes one. From one comes a
+; narrower one, never a wider one. What an (offer ...) here does not name is not for
+; safe code: docs/c.md#safe-code. Every operation gives a Result, for `try`.
+(include "process.slarp")
+
+(defmodule System
+  (sealed)
+
+  ; Why something was not done. The text is the path or the program that was asked for.
+  (deftype Problem
+    (Outside [(Array Byte)])     ; not a path that stays inside: absolute, empty, or with . or ..
+    (Link [(Array Byte)])        ; there is a symlink in it, and those are not followed
+    (Missing [(Array Byte)])     ; nothing there
+    (ReadOnly [(Array Byte)])    ; this Files cannot write
+    (Denied [(Array Byte)])      ; the system does not do it
+    (NotAllowed [(Array Byte)])  ; this Programs is not for that program
+    (Failed [Int])))             ; the program ran, and ended with this
+
+(defmodule Files
+  (sealed)
+  (private Files c-openat c-readlinkat c-faccessat c-uname names says system flag here-flag
+           directory-flags write-flags open-in is-link is-there terminated is-step steps
+           reason close enter read-all text open-path under-path read-path write-path)
+  (offer under-path read-only read-path write-path)
+
+  ; An open directory. All that is done with it goes through that handle and not
+  ; through a path, one name at a time, and no name is a link or `..`. So there is no
+  ; moment between looking and opening, and it does not matter what the directory
+  ; is called now.
+  (deftype Files [directory Int32 writable Bool])
+
+  ; It owns the handle. So it cannot be copied with @: lend it, or make another one.
+  (sig close (Fn [(Ref Files)] Unit))
+  (defn close [files] (do (c-close (cast Int @(Files.directory files))) ()))
+  (implement drop Files close)
+
+  ; ------------------------------------------------------------ the system
+
+  ; In C this takes three arguments, and the mode after a `...` if it makes a file. A C
+  ; function finds what is in there after the others on arm64 Linux, as here the
+  ; fourth, and on the stack on arm64 macOS, as here the ninth. So it is given twice.
+  (register c-openat (Fn [Int32 (Ptr Byte) Int32 Int Int Int Int Int Int] Int32) "openat")
+  (register c-readlinkat (Fn [Int32 (Ptr Byte) (Ptr Byte) Int] Int) "readlinkat")
+  (register c-faccessat (Fn [Int32 (Ptr Byte) Int32 Int32] Int32) "faccessat")
+  (register c-uname (Fn [(Ptr Byte)] Int32) "uname")
+
+  (def names (static Byte 4096)) ; what uname says, five or six texts of the same size
+
+  ; Is this text at that place in names?
+  (sig says (Fn [Int (Ptr Byte)] Bool))
+  (defn says [at text] (cstr= (Pointer.add names at) text))
+
+  ; The numbers of the flags differ. 1 for arm64 macOS, 2 for arm64 Linux, and 0 for a
+  ; system that nobody looked up the numbers of. There nothing opens at all: with a
+  ; wrong number for `follow no links` it would follow them.
+  (sig system (Fn [] Int))
+  (defn system []
+    (do (c-uname names)
+        (cond (and (says 0 "Darwin") (says 1024 "arm64")) 1
+              (and (says 0 "Linux") (says 260 "aarch64")) 2
+              0)))
+
+  (sig flag (Fn [Int Int] Int32))
+  (defn flag [macos linux] (cast Int32 (if (= (system) 1) macos linux)))
+
+  (defn here-flag [] (flag -2 -100))                       ; AT_FDCWD
+  (defn directory-flags [] (flag 0x1100100 0x8C000))       ; O_DIRECTORY, O_NOFOLLOW, O_CLOEXEC
+  (defn write-flags [] (flag 0x1000701 0x88241))           ; O_WRONLY, O_CREAT, O_TRUNC, the same two
+
+  ; One name in an open directory. Below 0 if that fails.
+  (sig open-in (Fn [Int32 (Ref (Array Byte)) Int32] Int32))
+  (defn open-in [directory name flags]
+    (c-openat directory (Array.unsafe-raw &(terminated name)) flags 420 0 0 0 0 420)) ; rw-r--r--
+
+  (sig is-link (Fn [Int32 (Ref (Array Byte))] Bool))
+  (defn is-link [directory name]
+    (>= (c-readlinkat directory (Array.unsafe-raw &(terminated name)) names 1) 0))
+
+  (sig is-there (Fn [Int32 (Ref (Array Byte))] Bool))
+  (defn is-there [directory name]
+    (= (c-faccessat directory (Array.unsafe-raw &(terminated name)) 0i32 0i32) 0i32))
+
+  ; ------------------------------------------------------------ paths
+
+  (sig terminated (Fn [(Ref (Array Byte))] (Array Byte)))
+  (defn terminated [s] (Array.push-back @s 0u8))
+
+  ; A name that means something in this directory, and nothing else. A 0 byte would
+  ; end it early in C.
+  (sig is-step (Fn [(Ref (Array Byte))] Bool))
+  (defn is-step [name]
+    (not (or (or (= (Array.length name) 0) (>= (String.find name &[0u8] 0) 0))
+             (or (String.= name &[\.]) (String.= name &[\. \.])))))
+
+  ; The names in a path that stays inside.
+  (sig steps (Fn [(Ref (Array Byte))] (Result (Array (Array Byte)) System.Problem)))
+  (defn steps [path]
+    (let [names (String.split path \/)]
+      (if (= (Array.length &(Array.filter &names is-step)) (Array.length &names))
+        (Result.Ok names)
+        (Result.Err (System.Problem.Outside @path)))))
+
+  ; Why this name on the way did not open.
+  (sig reason (Fn [Int32 (Ref (Array Byte)) (Ref (Array Byte))] System.Problem))
+  (defn reason [directory name path]
+    (cond (is-link directory name) (System.Problem.Link @path)
+          (is-there directory name) (System.Problem.Denied @path)
+          (System.Problem.Missing @path)))
+
+  ; The directory that the first n names lead to.
+  (sig enter (Fn [(Ref Files) (Ref (Array (Array Byte))) Int (Ref (Array Byte))] (Result Files System.Problem)))
+  (defn enter [files names n path]
+    (let [writable @(Files.writable files)
+          here (Files.init (open-in @(Files.directory files) &[\.] (directory-flags)) writable)
+          ok (>= @(Files.directory &here) 0i32)
+          i 0]
+      (if (not ok)
+        (Result.Err (System.Problem.Denied @path))
+        (do (while (and ok (< i n))
+              (let [fd (open-in @(Files.directory &here) (Array.nth names i) (directory-flags))]
+                (if (< fd 0i32)
+                  (set! ok false)
+                  (do (set! here (Files.init fd writable)) (set! i (+ i 1)))))) ; closes the one before
+            (if ok
+              (Result.Ok here)
+              (Result.Err (reason @(Files.directory &here) (Array.nth names i) path)))))))
+
+  ; All of an open file, or nothing if that goes wrong, as for a directory.
+  (sig read-all (Fn [Int] (Maybe (Array Byte))))
+  (defn read-all [fd]
+    (let [s (the (Array Byte) []) n 1]
+      (do (while (> n 0)
+            (do (set! n (c-read fd IO.buffer 65536))
+                (for [i 0 n] (set! s (Array.push-back s (Pointer.get IO.buffer i))))))
+          (if (< n 0) (Maybe.Nothing) (Maybe.Just s)))))
+
+  ; ------------------------------------------------------------ what they are for
+
+  (sig open-path (Fn [(Ref (Array Byte))] (Result Files System.Problem)))
+  (defn open-path [path]
+    (if (= (system) 0)
+      (Result.Err (System.Problem.Denied @path))
+      (let [fd (c-openat (here-flag) (Array.unsafe-raw &(terminated path)) (flag 0x1100000 0x84000) 0 0 0 0 0 0)]
+        (cond (>= fd 0i32) (Result.Ok (Files.init fd true))
+              (is-there (here-flag) path) (Result.Err (System.Problem.Denied @path))
+              (Result.Err (System.Problem.Missing @path))))))
+
+  (sig under-path (Fn [(Ref Files) (Ref (Array Byte))] (Result Files System.Problem)))
+  (defn under-path [files path]
+    (try [names (steps path)] (enter files &names (Array.length &names) path)))
+
+  ; The same directory, without the right to write.
+  (sig read-only (Fn [(Ref Files)] (Result Files System.Problem)))
+  (defn read-only [files]
+    (try [same (enter files &[] 0 &[\.])] (Result.Ok (Files.set-writable same false))))
+
+  (sig read-path (Fn [(Ref Files) (Ref (Array Byte))] (Result (Array Byte) System.Problem)))
+  (defn read-path [files path]
+    (try [names (steps path)
+          last (Result.Ok (- (Array.length &names) 1))
+          in (enter files &names last path)]
+      (let [name (Array.nth &names last)
+            fd (open-in @(Files.directory &in) name (flag 0x1000100 0x88000))] ; O_NOFOLLOW, O_CLOEXEC
+        (if (< fd 0i32)
+          (Result.Err (reason @(Files.directory &in) name path))
+          (let [text (read-all (cast Int fd))]
+            (do (c-close (cast Int fd))
+                (Maybe.ok-or text (System.Problem.Denied @path))))))))
+
+  (sig write-path (Fn [(Ref Files) (Ref (Array Byte)) (Ref (Array Byte))] (Result Int System.Problem)))
+  (defn write-path [files path s]
+    (if (not @(Files.writable files))
+      (Result.Err (System.Problem.ReadOnly @path))
+      (try [names (steps path)
+            last (Result.Ok (- (Array.length &names) 1))
+            in (enter files &names last path)]
+        (let [name (Array.nth &names last) fd (open-in @(Files.directory &in) name (write-flags))]
+          (if (< fd 0i32)
+            (Result.Err (if (is-link @(Files.directory &in) name) (System.Problem.Link @path) (System.Problem.Denied @path)))
+            (let [ok (write-bytes (cast Int fd) (Array.unsafe-raw s) (Array.length s))
+                  closed (= (Int.from-c-int (c-close (cast Int fd))) 0)]
+              (if (and ok closed)
+                (Result.Ok (Array.length s))
+                (Result.Err (System.Problem.Denied @path)))))))))
+
+  ; A path is a "literal" or a reference to a String. A function would take one of the
+  ; two, and safe code cannot turn a String into the other.
+  (defndynamic text [path] (if (string? path) `&(String.from-cstr %path) path))
+
+  ; (Files.open "work"): that directory and all in it, by any path the program itself
+  ; could use. This is where authority over files comes from, so it is not offered.
+  (defmacro open [path] `(open-path %(text path)))
+  ; (Files.under files "a/b"): only that directory in it. Writable if files is.
+  (defmacro under [files path] `(under-path %files %(text path)))
+  ; (Files.read files "a.txt"): all that is in the file.
+  (defmacro read [files path] `(read-path %files %(text path)))
+  ; (Files.write files "a.txt" &s): create or replace it. The number of bytes.
+  (defmacro write [files path s] `(write-path %files %(text path) %s)))
+
+(defmodule Programs
+  (sealed)
+  (private Programs is-allowed refused)
+  (offer only output)
+
+  ; What every command has to begin with: no words for any command, [git log] for
+  ; that program with that as its first argument.
+  (deftype Programs [words (Array (Array Byte))])
+
+  ; This is where authority over programs comes from, so it is not offered.
+  (sig any (Fn [] Programs))
+  (defn any [] (Programs.init []))
+
+  (sig is-allowed (Fn [(Ref Programs) (Ref (Array (Array Byte)))] Bool))
+  (defn is-allowed [programs command]
+    (let [words (Programs.words programs) i 0]
+      (do (while (and (< i (Array.length words))
+                      (and (< i (Array.length command)) (String.= (Array.nth words i) (Array.nth command i))))
+            (set! i (+ i 1)))
+          (= i (Array.length words)))))
+
+  ; The first program of a command that this is not for.
+  (sig refused (Fn [(Ref Programs) (Ref Command)] (Maybe System.Problem)))
+  (defn refused [programs command]
+    (let [found (the (Maybe System.Problem) (Maybe.Nothing))]
+      (do (foreach [words (Command.stages command)]
+            (unless (is-allowed programs words)
+              (set! found (Maybe.Just (System.Problem.NotAllowed
+                (if (= (Array.length words) 0) [] @(Array.nth words 0)))))))
+          found)))
+
+  ; Only commands that begin with this one: (Programs.only programs (sh git log)).
+  (sig only (Fn [(Ref Programs) Command] (Result Programs System.Problem)))
+  (defn only [programs command]
+    (match (refused programs &command)
+      (Maybe.Just why) (Result.Err why)
+      (Maybe.Nothing)
+      (if (= (Array.length (Command.stages &command)) 1)
+        (Result.Ok (Programs.init @(Array.nth (Command.stages &command) 0)))
+        (Result.Err (System.Problem.NotAllowed (String.from-cstr "a pipeline"))))))
+
+  ; Run it, with nothing to read on stdin. What it wrote to stdout, if it ended with 0.
+  (sig output (Fn [(Ref Programs) Command] (Result (Array Byte) System.Problem)))
+  (defn output [programs command]
+    (match (refused programs &command)
+      (Maybe.Just why) (Result.Err why)
+      (Maybe.Nothing)
+      (let [in (file-open "/dev/null")]
+        (if (< in 0) ; it would get the stdin of this program
+          (Result.Err (System.Problem.Denied (String.from-cstr "/dev/null")))
+          (do (pipe-open)
+              (let [read pipe-out write pipe-in pids (Command.start &command in write read)]
+                (do (os-close in)
+                    (os-close write)
+                    (let [text (read-fd read)]
+                      (do (os-close read)
+                          (let [code (Command.wait &pids)]
+                            (if (= code 0) (Result.Ok text) (Result.Err (System.Problem.Failed code))))))))))))))
