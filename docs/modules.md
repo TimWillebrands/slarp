@@ -123,7 +123,8 @@ inside the module can use them. So can what a macro of the module
 [brings along](macros.md#where-a-name-comes-from), wherever that macro is called.
 
 This guards against accidents, not against intent: whoever opens `(defmodule Bank ...)`
-again is inside.
+again is inside. It is about names: [`show`](data-types.md#show) also shows what is in a value of a
+private type.
 
 ## C functions
 

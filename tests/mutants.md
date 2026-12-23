@@ -947,6 +947,57 @@ Also without inference.
 +                (or (node-is head "the") (node-is head "cast"))
 ```
 
+## show: does not use up what it shows
+
+```diff
+-(when (managed t) (die-type (line-of n) "show needs a reference, got " t))
++(when false (die-type (line-of n) "show needs a reference, got " t))
+```
+
+## show: an error about its text is on its own line
+
+```diff
+-        (do (infer a) (set! inf-line line) (tm-make ty-array t-byte))
++        (do (infer a) (tm-make ty-array t-byte))
+```
+
+## show: a function of the program comes first
+
+```diff
+-(and (sym-is s "show") (= (Pointer.get sym-kind s) g-none)) f-show
++(sym-is s "show") f-show
+```
+
+## show: so does one in a module
+
+```diff
+-(if (sym-is s "show") f-call (classify s))
++(classify s)
+```
+
+## show: so does a local
+
+```diff
+-(if (and (= (form-of s) f-show) (>= (ienv-lookup s) 0)) f-call (form-of s))
++(form-of s)
+```
+
+## show: also when its code is made
+
+```diff
+-          (>= (lookup h) 0) (gen-call-value n (value n)) ; a local shadows a function
+-          (= (form-of h) f-show) (do (arity n 1) (gen-show n a))
++          (= (form-of h) f-show) (do (arity n 1) (gen-show n a))
++          (>= (lookup h) 0) (gen-call-value n (value n)) ; a local shadows a function
+```
+
+## show: a closure captures that local
+
+```diff
+-(and (/= (form-of s) f-member) (/= (form-of s) f-show))
++(/= (form-of s) f-member)
+```
+
 ## inference: recursion
 
 ```diff

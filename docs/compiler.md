@@ -46,7 +46,8 @@ that is the compiler and then the executable. `run-program` in
    wait until their function is finished.
 6. **Instances.** Every generic function that was used, for every type it was used with,
    goes through steps 4 and 5 again. That can ask for more instances.
-7. **Helpers.** A drop and a copy function for each managed type, and the string literals.
+7. **Helpers.** A drop and a copy function for each managed type, a show function for each type
+   that is shown, and the string literals.
 
 Types are checked twice. Inference finds out what is what, `gen` has the last word. If
 both see an error, the one from `gen` is shown.
@@ -91,6 +92,7 @@ Each part is a [module](modules.md) with a file of its own in `src/compiler/`.
 | `Gen.Closures` | [`gen/closures.slarp`](../src/compiler/gen/closures.slarp) | Code for lambdas and function values |
 | `Gen.Instances` | [`gen/instances.slarp`](../src/compiler/gen/instances.slarp) | A generic function, once for each type it is used with |
 | `Gen.Helpers` | [`gen/helpers.slarp`](../src/compiler/gen/helpers.slarp) | The functions that the compiler writes itself: drop, copy, and the strings |
+| `Gen.Show` | [`gen/show.slarp`](../src/compiler/gen/show.slarp) | The same for `show`: what a value of each type looks like |
 | `Declare` | [`declare.slarp`](../src/compiler/declare.slarp) | The top-level forms: types, globals and signatures |
 | `Settle` | [`settle.slarp`](../src/compiler/settle.slarp) | Give every type that is used its fields and layout, and generate each function |
 | `Linker` | [`linker.slarp`](../src/compiler/linker.slarp) | The names that the linker sees |
@@ -121,6 +123,19 @@ is all there is: no lifetimes in types, no analysis afterwards.
 
 Moving a value out of a slot leaves zeroes, and dropping zeroes does nothing. So each
 scope can simply drop all its locals. It does not need to know what was moved at runtime.
+
+## Show, inside
+
+`(show x)` calls `.show<t>`, which adds the text of a value of type `t` to an array. The first use
+of a type asks for its function (`ask-show`), and writing that asks for those of the types inside it,
+until there are no new ones. A program without `show` has none of this in its MLIR.
+
+- `emit-show-fn` has the one choice of how a value of a type looks, also when it is inside
+  another. That is the place for a type that brings its own.
+- `show` is not taken, unlike the other built-in forms. `classify` only sees it in a program that
+  defines no `show`, `ns-classify` treats it as any other name, and a local comes first.
+- The digits of a float are worked out exactly, in integers of 1152 bits. So there is no table of
+  powers and no C function in it. They are only there if a float is shown.
 
 ## Modules and macros, inside
 

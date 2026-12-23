@@ -119,7 +119,8 @@ Use `(+ (cast Float64 n) 0.5)` to add half to an integer.
 | `(return (Result.Err e))`, or an exception | `(try [x (f)] body)` | Nothing returns early. `try` writes the `match` that passes an `Err` on |
 | `(println s)` with a `String` | `(String.print &s)` | A literal is a C string, a `String` is an `(Array Byte)` |
 | `(set! a 1)` with `a` a parameter | `(let [b a] ...)`, then `set!` `b` | Parameters do not change |
-| `"%d"` or `(str n)` | `print-int`, `Int.to-string` | There is no formatting |
+| `"%d"` or `(str n)` | `(show n)`, `(println-show &x)` | There is no formatting. [`show`](data-types.md#show) gives a `String` that says what a value of any type is |
+| `(show xs)` | `(show &xs)` | It would use up an array. Only what owns nothing can go without the `&`, as in `(show 5)` |
 | `(system "ls -l")` | `(run ls -l)`, with `process.slarp` | [A command is a value](library.md#running-programs), and no shell reads it |
 | `(run ls dir)` for the String `dir` | `(run ls @&dir)` | A name in a command is that word. Slarp starts at `@`, `&` or `(` |
 | `(= p q)` with pointers | `(Pointer.eq p q)`, `(Pointer.null? p)` | `=` is for numbers and `Bool` |

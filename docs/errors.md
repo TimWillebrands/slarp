@@ -45,6 +45,7 @@ macro made, or one that had the name of something a macro meant.
 | `mod needs integers` | Floating-point remainder | Use integer operands |
 | `bit operations need integers` | A [`bit-` operator](syntax.md#operators) on a float | `cast` to an integer type first |
 | `expected a reference, got` | `@`, or a function that wants `&` | |
+| `show needs a reference, got` | `show` with a value that owns memory, which it would use up | `(show &x)` |
 | `expected an array, got` | | |
 | `expected a pointer, got` | `Pointer.` functions work on a `(Ptr T)`. A reference is not one | |
 | `expected a function, got`, `cannot call this` | The head of a list is not a function | |

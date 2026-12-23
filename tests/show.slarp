@@ -1,0 +1,138 @@
+; show: every kind of value as text. The allocator counts, and spoils what it
+; gets back: leaks, double frees and reads of freed memory show up in the output.
+(include "core.slarp")
+(register c-malloc (Fn [Int] (Ptr Byte)) "malloc")
+
+(def live 0)
+
+(defn alloc [size]
+  (let [block (c-malloc (+ size 16))]
+    (do (set! live (+ live 1))
+        (Pointer.set! (Pointer.at Int (Pointer.address block)) 0 size)
+        (Pointer.add block 16))))
+
+; Never given back to C, so that a second free finds the mark of the first.
+(sig dealloc (Fn [(Ptr Byte)] Unit))
+(defn dealloc [p]
+  (let [size (Pointer.at Int (- (Pointer.address p) 16)) n (Pointer.get size 0) i 0]
+    (do (when (< n 0) (println "BAD FREE"))
+        (while (< i n) (do (Pointer.set! p i \?) (set! i (+ i 1))))
+        (Pointer.set! size 0 -1)
+        (set! live (- live 1)))))
+
+(deftype Empty [])
+(deftype Point [x Int y Int])
+(deftype Shape Dot (Circle [Point Int]) (Label [(Array Byte)]))
+(deftype (Pair a b) [first a second b])
+(deftype (Tree a) Leaf (Node [a (Array (Tree a))]))   ; contains itself, through an array
+(deftype Scope Top (Inner [Int (Ref Scope)]))         ; and through a reference
+(deftype Device [name (Array Byte) base (Ptr Byte) handler (Fn [Int] Int) on Bool])
+
+; A type of a module has the name of the module in front. What is private has a
+; name that others cannot write, but show looks at values and not at names.
+(defmodule Bank
+  (private Secret)
+  (deftype Secret [pin UInt16])
+  (deftype Account [owner (Array Byte) secret Secret])
+  (defn open [owner] (Account.init (String.from-cstr owner) (Secret.init 1234u16))))
+
+; A program that has its own show keeps it: in a module, as a parameter, as a local.
+(defmodule Own
+  (defn show [x] (+ x 100))
+  (defn call [] (show 1)))
+(defmodule Other
+  (defn call [] (show 1)))
+(defn parameter [show] (show 3))
+(defn local []
+  (let [n 40 show (fn [a b] (+ n (+ a b))) f (fn [] (show 1 1))] (f)))
+
+(defn describe [x] (show &x))   ; an instance for every type
+(defn plain [x] (show x))       ; what x is, or what it refers to
+
+(defn numbers []
+  (do (println-show 0)
+      (println-show &[127i8 -128i8])
+      (println-show &[32767i16 -32768i16])
+      (println-show &[2147483647i32 -2147483648i32])
+      (println-show &[9223372036854775807i64 -9223372036854775808i64])
+      (println-show \a)
+      (println-show &[65535u16])
+      (println-show &[4294967295u32])
+      (println-show &[18446744073709551615u64 0u64 10u64])))
+
+(defn floats []
+  (do (println-show 1.5)
+      (println-show &[0.0 -0.0 1.0 -2.5 0.1 0.3 100.0 123.456])
+      (println-show &[(+ 0.1 0.2) (/ 1.0 3.0) (/ 2.0 3.0)])
+      ; where the exponent starts
+      (println-show &[0.0001 0.00012 0.00001 1e15 9999999999999998.0 1e16 1.25e16 1e21 1e22 1e23])
+      ; the largest, the smallest, the smallest with all its bits, and next to a power of two
+      (println-show &[1.7976931348623157e308 5e-324 2.2250738585072014e-308 2.225073858507201e-308
+                      9007199254740992.0 9007199254740991.0 4503599627370497.5 9.5367431640625e-7])
+      ; halfway between two digits: the even one
+      (println-show &[2023347301156851.25 1459357635661013.25])
+      (println-show &[(/ 1.0 0.0) (/ -1.0 0.0) (/ 0.0 0.0)])
+      ; as few digits as a Float32 needs, not a Float64
+      (println-show &[0.1f32 0.3f32 16777216f32 3.4028235e38f32 1e-45f32 1.1754944e-38f32 -0f32])
+      (println-show (/ 1f32 0f32))))
+
+(defn text []
+  (let [s (String.from-cstr "tab\t, line\n, quote\", slash\\, é") bytes (the (Array Byte) [])]
+    (do (println-show &s)
+        (println-show &[(show &s)])                  ; quotes in quotes
+        (println-show &(the (Array Byte) []))
+        ; 0, 127 and 255 have no escape: they are there as they are
+        (set! bytes (Array.push-back (Array.push-back (Array.push-back bytes 0u8) 127u8) 255u8))
+        (println-show &(Array.map &(show &bytes) (fn [c] (cast Int @c)))))))
+
+(defn data []
+  (let [top (Scope.Top) f (Scope.Inner 1 &top) body (Scope.Inner 2 &f)]
+    (do (println-show (Empty.init))
+        (println-show &[(Empty.init) (Empty.init)])
+        (println-show (Point.init 1 -2))
+        (println-show &[(Shape.Dot) (Shape.Circle (Point.init 1 2) 3) (Shape.Label (String.from-cstr "a b"))])
+        (println-show (the (Maybe Int) (Maybe.Nothing)))
+        (println-show &(Maybe.Just [(Maybe.Just 1.5) (Maybe.Nothing)]))
+        (println-show &(Pair.init 1u8 (Pair.init true (String.from-cstr "x"))))
+        (println-show &(Tree.Node 1 [(Tree.Leaf) (Tree.Node 2 [(Tree.Node 3 [])])]))
+        (println-show body)
+        (println-show &(Bank.open "Ada")))))
+
+(defn others []
+  (let [k 2 xs [[1 2] [] [3]] refs (Array.map &xs (fn [x] x))]
+    (do (println-show true) (println-show false) (println-show ())
+        (println-show &(the (Array Int) []))
+        (println-show &xs)
+        (println-show &refs)
+        (println-show (Array.nth &refs 0))                  ; a reference to a reference
+        (println-show &[(fn [x] (+ x k)) Int.abs])
+        (println-show (the (Ptr Int) (Pointer.null)))
+        (println-show (Pointer.at Point -1))
+        (println-show &(Device.init (String.from-cstr "uart") (Pointer.at Byte 0x09000000) (fn [x] (+ x k)) true)))))
+
+(defn generic []
+  (do (String.print &(describe 1)) (print " ")
+      (String.print &(describe [true])) (print " ")
+      (String.print &(describe (Maybe.Just [2u16]))) (print " ")
+      (String.print &(plain 1)) (print " ")
+      (String.print &(plain &[1 2])) (println "")
+      (println-show &(Array.map &[1 2 3] (fn [x] (show x))))))
+
+(defn names []
+  (do (println-show &[(Own.call) (Own.show 2) (parameter (fn [x] (* x 2))) (local)])
+      (println-show &(Other.call))))
+
+; It leaves alone what it shows.
+(defn keeps []
+  (let [xs [1 2] all [] i 0]
+    (do (while (< i 3)
+          (do (set! all (Array.push-back all (show &xs)))
+              (set! xs (Array.push-back xs i))
+              (set! i (+ i 1))))
+        (println-show &all)
+        (println-show &xs))))
+
+(defn main []
+  (do (numbers) (floats) (text) (data) (others) (generic) (names) (keeps)
+      (print-int live) (println " blocks left")
+      0))
