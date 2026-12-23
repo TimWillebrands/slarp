@@ -24,7 +24,7 @@ macro made, or one that had the name of something a macro meant.
 | `used after move` | The value was given away, maybe in one branch only | Lend it with `&`, or give away a copy: `@&x` |
 | `moved in a loop` | The second round would have nothing left | Same, or `set!` it again in the loop |
 | `still borrowed` | Moved or replaced while a reference into it is in scope | End the `let` of the reference, or copy with `@` |
-| `reference outlives the value it borrows` | A reference to a local or temporary, or what holds one, leaves its scope. Or a closure returns one to what it owns. Or `set!` to something that borrows from a newer local | Return the value itself. Capture a reference. Declare what you borrow from first |
+| `reference outlives the value it borrows` | A reference to a local or temporary, or what holds one, leaves its scope. Or a closure returns one to what it owns. Or `set!` to something that borrows from a newer local, or from the variable itself, as in `(set! hooks (Array.filter &hooks keep))` for an array of closures | Return the value itself. Capture a reference. Declare what you borrow from first. [Copy closures in a loop](ownership.md#filter-an-array-of-closures) |
 | `cannot move out of a closure` | A closure keeps what it captured | `@&x` or `&x` |
 | `cannot borrow a reference` | `&` on something that is a reference | Leave out the `&` |
 | `cannot borrow Unit` | `&` on something without a value | |
@@ -86,6 +86,7 @@ macro made, or one that had the name of something a macro meant.
 | `unknown module` | `use` of a module that no `defmodule` or type makes | A typo, or a missing `include` |
 | `ambiguous, in more than one used module` | Two modules [in use](modules.md#use) have this name | Write the prefix |
 | `bad argument in macro` | The code of a macro got a form it cannot work with, such as `car` of a number, or made a number of more than 18 digits. It says which function | Test first, with `list?` or `empty?` |
+| `macro runs too long` | Macros evaluated more than 10,000,000 forms, all together. Often a `defndynamic` that calls itself twice, and each of those twice again | Bind a result with `let`, and use that twice |
 | `macro expands without end` | A macro makes a call of itself, a thousand times over | Stop when nothing is left |
 
 A message of your own, from [`macro-error`](macros.md#deciding), has no fixed text.
@@ -104,6 +105,7 @@ A message of your own, from [`macro-error`](macros.md#deciding), has no fixed te
 | `Array needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)`<br>`capturing needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)` | No allocator | `(include "std.slarp")`, or [write one](c.md#your-own-allocator) |
 | `bad register` | The linker name is not a string, or empty | |
 | `registered with another type than` | One C function, two types | |
+| `result of a C function cannot point into` | It returns a reference, or something that holds one, and takes a reference to a type that has no such thing in it. Slarp could not tell what the result borrows | Use a `(Ptr T)` for one of the two, see [C](c.md#call-a-c-function) |
 | `linker name is reserved` | `main`, or a name that starts with `.` or `slarp.` | |
 | `bad include` | Needs one file name in quotes | |
 | `include not found`, `cannot read` | Looked next to the file, then in `std/` | |
@@ -119,7 +121,7 @@ A message of your own, from [`macro-error`](macros.md#deciding), has no fixed te
 | `integer literal out of range for` | The integer does not fit its suffix, or an unsigned literal has a minus sign |
 | `unknown character name` | Only `\space`, `\newline`, `\tab`, `\return` and single characters |
 | `unknown string escape` | Only `\n`, `\t`, `\"` and `\\` |
-| `nested too deeply` | More than 1000 brackets inside each other, also in what a macro builds. Or a `defndynamic` that calls itself more than 2000 deep |
+| `nested too deeply` | More than 1000 brackets inside each other, also in what a macro builds. Or a macro that evaluates more than 2000 forms inside each other. A `defndynamic` that calls itself in an `if` gets about 1000 deep, and about 660 if the call is also in another form, as in `(+ 1 (f x))` |
 
 ## Without a line
 
@@ -133,11 +135,14 @@ A message of your own, from [`macro-error`](macros.md#deciding), has no fixed te
 | `cannot fork` | The system is out of processes or memory |
 | `use -o, this is not a .slarp or .mlir file` | Without a known extension to take off, the executable would replace the source |
 | `this crashed` with a program | A bug in Slarp or LLVM: please keep the program |
+| `cmd: cannot run` with a program | Not there, or not executable. If it is one of LLVM, `LLVM` is not the prefix of an [LLVM with MLIR](compiler.md) |
+| `cmd: command too long`, `cmd: too many arguments` | More than 1 MB of arguments, or 10,000 of them |
+| `cmd: cannot fork`, `cmd: cannot make a pipe` | The system is out of processes, memory or open files |
 
-These start with `slarp:`. An error that has neither that nor a file and a line comes from LLVM or
-the linker. From the linker, or from `lli` if you run a script, it is usually a missing `main` or
-a registered function that does not exist. From `mlir-opt` it is a bug in Slarp: please keep the
-program.
+These start with `slarp:`, or with `cmd:` if starting another program went wrong. An error that has
+neither of those nor a file and a line comes from LLVM or the linker. From the linker, or from
+`lli` if you run a script, it is usually a missing `main` or a registered function that does not
+exist. From `mlir-opt` it is a bug in Slarp: please keep the program.
 
 ## When it runs
 

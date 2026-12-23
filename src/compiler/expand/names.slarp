@@ -1,0 +1,408 @@
+; What a name means where it is written: modules, use and private.
+(defmodule Expand.Names
+  (use Tables Output Diagnostics Nodes Reader Numbers Source State Infer.Expressions Gen.Data)
+  (private intern-cstr find-sym ctx-at ns-has-member ns-member-of ns-defined ns-opened-by
+           ns-defined-by ns-fits ns-find ns-in-modules ns-in-uses ns-uses ns-seek ns-is-taken
+           ns-lookup ns-inside ns-hidden ns-check-hidden ns-resolve-in ns-own)
+
+  (sig text-sym (Fn [Int] Unit))
+  (defn text-sym [s] (text-source (Pointer.get sym-off s) (Pointer.get sym-len s)))
+
+  (sig text-int (Fn [Int] Unit))
+  (defn text-int [n]
+    (cond (< n 0) (do (text-put \-) (text-int (- 0 n)))
+          (< n 10) (text-put (Int.to-byte (+ n 48)))
+          (do (text-int (/ n 10)) (text-int (mod n 10)))))
+
+  ; The symbol spelled by the text from off to the end of src. The text stays
+  ; only if the symbol is new.
+  (sig intern-text (Fn [Int] Int))
+  (defn intern-text [off]
+    (let [before sym-count]
+      (do (text-end)
+          (let [s (intern off (- src-len off))]
+            (do (when (< s before) (text-drop off)) s)))))
+
+  (sig intern-cstr (Fn [(Ptr Byte)] Int))
+  (defn intern-cstr [s]
+    (let [off (text-begin)] (do (text-cstr s) (intern-text off))))
+
+  (sig intern-keywords (Fn [] Unit))
+  (defn intern-keywords []
+    (when (not keywords-known)
+      (do (set! keywords-known true)
+          (set! s-quote (intern-cstr "quote"))
+          (set! s-quasiquote (intern-cstr "quasiquote"))
+          (set! s-unquote (intern-cstr "unquote"))
+          (set! s-splice (intern-cstr "unquote-splicing"))
+          (set! s-true (intern-cstr "true"))
+          (set! s-false (intern-cstr "false"))
+          (set! s-rest (intern-cstr ":rest")))))
+
+  ; Symbol with this text, or -1.
+  (sig find-sym (Fn [Int Int] Int))
+  (defn find-sym [off len] (find-in (bucket-of off len) off len))
+
+  (sig new-ctx (Fn [Int Int Int] Int))
+  (defn new-ctx [off len parent]
+    (let [c ctx-count]
+      (do (check-room c max-ctx)
+          (set! ctx-count (+ c 1))
+          (Pointer.set! ctx-off c off)
+          (Pointer.set! ctx-len c len)
+          (Pointer.set! ctx-parent c parent)
+          c)))
+
+  (sig ctx-of-file (Fn [Int] Int))
+  (defn ctx-of-file [file]
+    (do (when (= (Pointer.get file-ctx file) 0) (Pointer.set! file-ctx file (new-ctx 0 0 0)))
+        (Pointer.get file-ctx file)))
+
+  ; Context that symbol node n was written in.
+  (sig ctx-at (Fn [Int] Int))
+  (defn ctx-at [n]
+    (if (= (Pointer.get node-ctx n) 0) cur-ctx (Pointer.get node-ctx n)))
+
+  ; The full name of what a form in context c defines as s.
+  (sig ns-qualify (Fn [Int Int] Int))
+  (defn ns-qualify [c s]
+    (if (= (Pointer.get ctx-len c) 0)
+      s
+      (let [off (text-begin)]
+        (do (text-source (Pointer.get ctx-off c) (Pointer.get ctx-len c))
+            (text-put \.)
+            (text-sym s)
+            (intern-text off)))))
+
+  ; Does deftype `form` provide a function with this name: init or a variant, a
+  ; field, or one of its setters?
+  (sig ns-has-member (Fn [Int Int Int] Bool))
+  (defn ns-has-member [form off len]
+    (let [n (next (next (value form))) found false]
+      (do (if (= (kind n) k-arr)
+            (let [f (value n)
+                  setter (and (> len 4) (same-bytes (Pointer.add src off) "set-" 4))
+                  bang (and setter (= (Pointer.get src (+ off (- len 1))) \!))]
+              (do (set! found (source-is off len "init"))
+                  (while (and (not found) (/= f 0))
+                    (do (when (= (kind f) k-sym)
+                          (set! found
+                                (or (source-is-sym off len (value f))
+                                    (or (and setter (source-is-sym (+ off 4) (- len 4) (value f)))
+                                        (and bang (source-is-sym (+ off 4) (- len 5) (value f)))))))
+                        (set! f (if (= (next f) 0) 0 (next (next f))))))))
+            (while (and (not found) (/= n 0))
+              (let [v (if (= (kind n) k-list) (value n) n)]
+                (do (when (= (kind v) k-sym) (set! found (source-is-sym off len (value v))))
+                    (set! n (next n))))))
+          found)))
+
+  ; For a symbol like Type.member: the symbol of the type, or -1.
+  (sig ns-member-of (Fn [Int] Int))
+  (defn ns-member-of [q]
+    (let [dot (last-dot q)
+          off (Pointer.get sym-off q)
+          t (if (> dot 0) (find-sym off dot) -1)]
+      (if (and (>= t 0) (/= (Pointer.get ns-typeform t) 0))
+        (if (ns-has-member (Pointer.get ns-typeform t) (+ off (+ dot 1))
+                           (- (Pointer.get sym-len q) (+ dot 1)))
+          t
+          -1)
+        -1)))
+
+  ; Which built-in form a name is, looked up once. The expander runs before any type
+  ; is declared, so what classify says does not change under it.
+  (sig ns-classify (Fn [Int] Int))
+  (defn ns-classify [s]
+    (do (when (= (Pointer.get ns-form s) 0) (Pointer.set! ns-form s (classify s)))
+        (Pointer.get ns-form s)))
+
+  ; Is there anything in a module called u? An empty defmodule counts, and so
+  ; does a type.
+  (sig ns-module-exists (Fn [Int] Bool))
+  (defn ns-module-exists [u]
+    (or (or (/= (Pointer.get ns-typeform u) 0) (Pointer.get ns-module u))
+        (or (or (sym-is u "Array") (sym-is u "Pointer"))
+            (or (sym-is u "Int") (sym-is u "Byte")))))
+
+  ; Is q the name of something? A type counts where a value is asked for too.
+  (sig ns-defined (Fn [Int Int] Bool))
+  (defn ns-defined [q want]
+    (cond (/= (Pointer.get ns-typeform q) 0) true
+          (= want as-type) false
+          (= want as-module) (ns-module-exists q)
+          (or (or (Pointer.get ns-value q) (/= (Pointer.get ns-macro q) 0))
+              (or (/= (ns-classify q) f-call) (>= (ns-member-of q) 0)))))
+
+  ; Did the expansion with this mark write the name of module q where it is
+  ; opened?
+  (sig ns-opened-by (Fn [Int Int] Bool))
+  (defn ns-opened-by [q mark]
+    (let [at (Pointer.get ns-openers q)]
+      (do (while (and (/= at 0) (/= (Pointer.get opened-mark (- at 1)) mark))
+            (set! at (Pointer.get opened-next (- at 1))))
+          (/= at 0))))
+
+  ; Did the expansion with this mark define q, or the type that provides it?
+  (sig ns-defined-by (Fn [Int Int Int] Bool))
+  (defn ns-defined-by [q want mark]
+    (cond (not (ns-defined q want)) false
+          (and (= want as-module) (ns-opened-by q mark)) true
+          (and (= want as-module) (= (Pointer.get ns-typeform q) 0)) false
+          (= (Pointer.get ns-def-mark q) mark) true
+          (/= want as-value) false
+          (let [t (ns-member-of q)] (and (>= t 0) (= (Pointer.get ns-def-mark t) mark)))))
+
+  ; Is q what is looked for: anything by that name if mark is 0, and else what
+  ; that expansion defined?
+  (sig ns-fits (Fn [Int Int Int] Bool))
+  (defn ns-fits [q want mark]
+    (if (= mark 0) (ns-defined q want) (ns-defined-by q want mark)))
+
+  ; The name s in the module with this name, or -1 if it has none that fits. A
+  ; symbol that was only made to ask is taken back.
+  (sig ns-find (Fn [Int Int Int Int Int] Int))
+  (defn ns-find [poff plen s want mark]
+    (let [off (text-begin) before sym-count q 0]
+      (do (text-source poff plen)
+          (text-put \.)
+          (text-sym s)
+          (text-end)
+          (set! q (intern off (- src-len off)))
+          (if (ns-fits q want mark)
+            (do (when (< q before) (text-drop off)) q)
+            (do (when (> sym-count before) (unintern)) (text-drop off) -1)))))
+
+  ; "A.B" without its last part: the length of "A", or 0.
+  (sig ns-outer (Fn [Int Int] Int))
+  (defn ns-outer [off len]
+    (let [i (- len 1)]
+      (do (while (and (> i 0) (/= (Pointer.get src (+ off i)) \.)) (set! i (- i 1)))
+          i)))
+
+  ; s in the module that context c is, or in one around that: the nearest that
+  ; fits.
+  (sig ns-in-modules (Fn [Int Int Int Int] Int))
+  (defn ns-in-modules [s c want mark]
+    (let [off (Pointer.get ctx-off c) len (Pointer.get ctx-len c) found -1]
+      (do (while (and (> len 0) (< found 0))
+            (do (set! found (ns-find off len s want mark))
+                (set! len (ns-outer off len))))
+          found)))
+
+  ; There is something in the module with this name, and so in those around it.
+  (sig ns-note-module (Fn [Int Int] Unit))
+  (defn ns-note-module [off len]
+    (let [n len]
+      (while (> n 0)
+        (let [m (intern off n)]
+          (do (set! n (if (Pointer.get ns-module m) 0 (ns-outer off n)))
+              (Pointer.set! ns-module m true))))))
+
+  ; The name that was written in context c with this mark opens the module with
+  ; the first len characters of q as its name, and those around it as far as they
+  ; are part of what was written.
+  (sig ns-note-opened (Fn [Int Int Int Int] Unit))
+  (defn ns-note-opened [q len c mark]
+    (when (> mark 1)
+      (let [n len]
+        (while (> n (Pointer.get ctx-len c))
+          (let [m (intern (Pointer.get sym-off q) n)]
+            (do (when (not (ns-opened-by m mark))
+                  (do (check-room opened-count max-opened)
+                      (Pointer.set! opened-mark opened-count mark)
+                      (Pointer.set! opened-next opened-count (Pointer.get ns-openers m))
+                      (set! opened-count (+ opened-count 1))
+                      (Pointer.set! ns-openers m opened-count)
+                      (Pointer.set! ns-made-by (mod mark 4096) true)))
+                (set! n (ns-outer (Pointer.get sym-off q) n))))))))
+
+  ; Symbol node `name` in context c defines q.
+  (sig ns-note-defined (Fn [Int Int Int] Unit))
+  (defn ns-note-defined [q c name]
+    (let [off (Pointer.get sym-off q) len (ns-outer off (Pointer.get sym-len q))
+          mark (Pointer.get node-mark name)]
+      (do (ns-note-module off len)
+          (ns-note-opened q len c mark)
+          (when (> mark 1)
+            (do (Pointer.set! ns-def-mark q mark)
+                (Pointer.set! ns-made-by (mod mark 4096) true))))))
+
+  ; The module that use i means. Its name is looked up like any other: what its
+  ; writer made comes first, then from where it was written, in the modules
+  ; around that and at the top level. If that finds nothing, from where the use
+  ; stands.
+  (sig ns-used-module (Fn [Int] Int))
+  (defn ns-used-module [i]
+    (if (/= (Pointer.get use-module i) 0)
+      (- (Pointer.get use-module i) 1)
+      (let [u (Pointer.get use-sym i) c (Pointer.get use-ctx i)
+            found (ns-own u (Pointer.get use-mark i) as-module c (Pointer.get use-line i))]
+        (do (when (< found 0) (set! found (ns-in-modules u (Pointer.get use-from i) as-module 0)))
+            (when (and (< found 0) (not (ns-module-exists u)))
+              (set! found (ns-in-modules u c as-module 0)))
+            (when (< found 0) (set! found u))
+            (when ns-final (Pointer.set! use-module i (+ found 1)))
+            found))))
+
+  ; s in a module that is in use in context c, or in one around it. The nearest
+  ; context that has it decides, and there it must be in one module only. One
+  ; that is private and not for c does not count, unless there is no other.
+  (sig ns-in-uses (Fn [Int Int Int Int Int] Int))
+  (defn ns-in-uses [s c want line mark]
+    (let [level c found -1 kept -1]
+      (do (while (and (/= level 0) (< found 0))
+            (let [at (Pointer.get ctx-uses level)]
+              (do (while (/= at 0)
+                    (do (let [u (ns-used-module (- at 1))
+                              q (ns-find (Pointer.get sym-off u) (Pointer.get sym-len u) s want mark)]
+                          (cond (< q 0) ()
+                                (>= (ns-hidden q c) 0) (when (< kept 0) (set! kept q))
+                                (do (when (and (>= found 0) (/= q found))
+                                      (if ns-quiet
+                                        (set! ns-hushed true)
+                                        (die-sym line "ambiguous, in more than one used module" s)))
+                                    (when (or (< found 0) (/= (Pointer.get ns-macro q) 0))
+                                      (set! found q)))))
+                        (set! at (Pointer.get use-next (- at 1)))))
+                  (set! level (Pointer.get ctx-parent level)))))
+          (if (< found 0) kept found))))
+
+  ; Does context c, or one around it, use a module?
+  (sig ns-uses (Fn [Int] Bool))
+  (defn ns-uses [c]
+    (let [level c found false]
+      (do (while (and (/= level 0) (not found))
+            (do (set! found (> (Pointer.get ctx-uses level) 0))
+                (set! level (Pointer.get ctx-parent level))))
+          found)))
+
+  ; The types that are built in, as is-builtin-type has them. No module has
+  ; another one by these names.
+  (sig ns-is-type-word (Fn [Int] Bool))
+  (defn ns-is-type-word [s]
+    (let [t t-byte]
+      (do (while (and (< t first-derived) (not (sym-is s (Pointer.get num-name t))))
+            (set! t (+ t 1)))
+          (or (or (< t first-derived) (or (sym-is s "Int64") (sym-is s "UInt8")))
+              (or (or (or (sym-is s "Bool") (sym-is s "Unit")) (or (sym-is s "Array") (sym-is s "Ref")))
+                  (or (or (sym-is s "Fn") (sym-is s "Ptr")) (sym-is s "Pointer")))))))
+
+  ; What s means in context c, if it fits: the name in its own module or one
+  ; around that, a name of the top level, or a name in a module in use. -1 if
+  ; there is none. A module is not looked up in those in use.
+  (sig ns-seek (Fn [Int Int Int Int Int] Int))
+  (defn ns-seek [s c want line mark]
+    (let [found (ns-in-modules s c want mark)]
+      (cond (>= found 0) found
+            (ns-fits s want mark) s
+            (= want as-module) -1
+            (ns-in-uses s c want line mark))))
+
+  ; Built-in forms and built-in types are taken.
+  (sig ns-is-taken (Fn [Int Int] Bool))
+  (defn ns-is-taken [s want]
+    (cond (= want as-value) (/= (ns-classify s) f-call)
+          (= want as-type) (ns-is-type-word s)
+          false))
+
+  ; What s means in context c, or s itself if that is nothing.
+  (sig ns-lookup (Fn [Int Int Int Int] Int))
+  (defn ns-lookup [s c want line]
+    (cond (and (= (Pointer.get ctx-len c) 0) (not (ns-uses c))) s
+          (ns-is-taken s want) s
+          (let [found (ns-seek s c want line 0)] (if (>= found 0) found s))))
+
+  ; Is context c inside the module with this name?
+  (sig ns-inside (Fn [Int Int Int] Bool))
+  (defn ns-inside [c off len]
+    (let [coff (Pointer.get ctx-off c) clen (Pointer.get ctx-len c)]
+      (and (>= clen len)
+           (and (same-bytes (Pointer.add src coff) (Pointer.add src off) len)
+                (or (= clen len) (= (Pointer.get src (+ coff len)) \.))))))
+
+  ; A private name, and what a private type provides, is for the module that
+  ; says so. The private name that keeps r from context c, or -1.
+  (sig ns-hidden (Fn [Int Int] Int))
+  (defn ns-hidden [r c]
+    (if (= private-count 0)
+      -1
+      (let [t (if (> (Pointer.get ns-private r) 0) r (ns-member-of r))]
+        (if (and (>= t 0)
+                 (and (> (Pointer.get ns-private t) 0)
+                      (not (ns-inside c (Pointer.get sym-off t) (Pointer.get ns-private t)))))
+          t
+          -1))))
+
+  ; Name r is used in context c. That is wrong if it is private to others.
+  (sig ns-check-hidden (Fn [Int Int Int] Unit))
+  (defn ns-check-hidden [r c line]
+    (let [hidden (ns-hidden r c)]
+      (when (>= hidden 0)
+        (if ns-quiet (set! ns-hushed true) (die-sym line "private" hidden)))))
+
+  ; What s means in context c, kept in answer `slot`.
+  (sig ns-resolve-in (Fn [Int Int Int Int Int] Int))
+  (defn ns-resolve-in [s c want line slot]
+    (let [key (+ (* c 2) (+ want 1)) at (+ s (* slot max-syms))]
+      (if (and ns-final (= (Pointer.get ns-key at) key))
+        (Pointer.get ns-hit at)
+        (let [r (ns-lookup s c want line)]
+          (do (ns-check-hidden r c line)
+              (when (and ns-final (not ns-hushed))
+                (do (Pointer.set! ns-key at key) (Pointer.set! ns-hit at r)))
+              r)))))
+
+  ; What the expansion with this mark defined as s, as seen from context c where
+  ; the name ended up. -1 if there is none. A definition is first of all for the
+  ; names that were written with it, as a local is, whatever else has the name.
+  ;
+  ; A macro that a macro made was itself written along with something. So next is
+  ; what its maker defined, as seen from where the new macro is. That is also for
+  ; a name in the body that is running, which has mark 1.
+  (sig ns-own (Fn [Int Int Int Int Int] Int))
+  (defn ns-own [s mark want c line]
+    (let [found -1 by mark at c
+          form (if (= mark 1) dy-form-now 0)]
+      (do (when (and (>= mark 1) (ns-is-taken s want)) (do (set! by 0) (set! form 0)))
+          (while (and (< found 0) (or (> by 1) (/= form 0)))
+            (if (/= form 0)
+              (do (set! by (Pointer.get node-mark (value form)))
+                  (set! at (Pointer.get node-ctx form))
+                  (set! form 0))
+              (do (when (Pointer.get ns-made-by (mod by 4096))
+                    (set! found (ns-seek s at want line by)))
+                  (set! form (Pointer.get mx-form by)))))
+          (when (and (>= found 0) (/= want as-module)) (ns-check-hidden found at line))
+          found)))
+
+  ; What symbol node n means. What its writer defined comes first. A name that a
+  ; macro wrote, and that means nothing where the macro is, is looked up where
+  ; it ended up: a macro can define something in the module of its caller, and
+  ; use it.
+  (sig ns-resolve (Fn [Int Int Int] Int))
+  (defn ns-resolve [n want line]
+    (let [s (value n) c (ctx-at n) mark (Pointer.get node-mark n)
+          own (ns-own s mark want cur-ctx line)]
+      (if (>= own 0)
+        own
+        (let [r (ns-resolve-in s c want line 0)]
+          (if (and (and (= r s) (/= c cur-ctx))
+                   (and (> mark 0) (not (ns-defined s want))))
+            (ns-resolve-in s cur-ctx want line 1)
+            r)))))
+
+  ; The macro that a list with head h is a call of, or -1. Nothing else about the
+  ; head is wrong here: it may be a type, or a pattern.
+  (sig ns-head (Fn [Int Int] Int))
+  (defn ns-head [h line]
+    (do (set! ns-quiet true)
+        (set! ns-hushed false)
+        (let [r (ns-resolve h as-value line)
+              macro (and (/= (Pointer.get ns-macro r) 0) (not (Pointer.get ns-dynamic r)))
+              hushed ns-hushed]
+          (do (set! ns-quiet false)
+              (set! ns-hushed false)
+              (cond (not macro) -1
+                    hushed (ns-resolve h as-value line)
+                    r))))))

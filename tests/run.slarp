@@ -1,5 +1,6 @@
-; Usage: run [errors|scripts|programs|mutant], from the root of the repository.
+; Usage: run [errors|scripts|programs] [WORD ...], from the root of the repository.
 ; The tests: what must be rejected, and what must run, as a script and compiled.
+; With words, only the checks that have one of them in their name.
 (include "lib.slarp")
 
 ; ------------------------------------------------------------ errors
@@ -96,6 +97,19 @@
                     (str "(defn inc [x] (+ x 1)) (defn app [f] (f 1)) (defn main [] (app inc))")
                     (String.append-cstr (mlir-of "(defn inc [x] (+ x 1)) (defn app [f] (f 1)) (defn main [] (app inc))") "exit 0\n")
                     only-stdout)
+        ; C counts on small integers that the caller extended, on macOS. Linux
+        ; does that itself, so there no program shows when this is lost.
+        (Check.init (str "small integers to C are extended") (str "./slarp mlir")
+                    (str "(register f (Fn [Int8 UInt8 Bool Int16 UInt16 Int32] Int8) \"f\")\n(defn main [] 0)")
+                    (str "func.func private @\"f\"(i8 {llvm.signext}, i8 {llvm.zeroext}, i1 {llvm.zeroext}, i16 {llvm.signext}, i16 {llvm.zeroext}, i32) -> i8
+func.func @\"main\"() -> i64 {
+  %one = arith.constant 1 : i64
+  %v1 = arith.constant 0 : i64
+  func.return %v1 : i64
+}
+exit 0
+")
+                    only-stdout)
         ; What tells the compiler where a program on stdin is, and the library.
         (check "SLARP_FILE" "env SLARP_FILE=tests/x.slarp ./slarp mlir"
                (str "(include \"include/bad.slarp\")")
@@ -125,8 +139,12 @@
       checks
       (fn [all check] (Array.push-back all @check)))))
 
-(defn run-errors []
-  (let [checks (special-checks (markdown-checks [] &(str "tests/errors.md")))]
+(defn error-checks [words]
+  (Array.filter &(special-checks (markdown-checks [] &(str "tests/errors.md")))
+    (fn [check] (wanted-check check words))))
+
+(defn run-errors [words]
+  (let [checks (error-checks words)]
     (do (set! count (+ count (Array.length &checks)))
         (run-checks &checks &(str "build/run-errors")))))
 
@@ -174,20 +192,35 @@
               (read-text &(join &[@(Program.path program) (str ".out")]))
               both))
 
-(defn run-scripts []
-  (let [checks (Array.push-back
-                 (Array.map &(programs) (fn [p] (program-check-of p "./slarp ")))
-                 (check "a script by its own name" "tests/script.slarp a -o" (str "input\n")
-                        "a\n-o\ninput\nexit 7\n"))]
-    (do
-        (set! count (+ count (Array.length &checks)))
+(defn script-checks [words]
+  (Array.filter
+    &(Array.push-back
+       (Array.map &(programs) (fn [p] (program-check-of p "./slarp ")))
+       (check "a script by its own name" "tests/script.slarp a -o" (str "input\n")
+              "a\n-o\ninput\nexit 7\n"))
+    (fn [check] (wanted (Check.name check) words))))
+
+(defn run-scripts [words]
+  (let [checks (script-checks words)]
+    (do (set! count (+ count (Array.length &checks)))
         (run-checks &checks &(str "build/run-scripts")))))
 
+(defn all-programs []
+  (Array.reduce &(trapping-programs) (programs) (fn [all p] (Array.push-back all @p))))
+
 ; Compile all of them, then run what came out.
-(defn run-programs []
-  (let [all (Array.reduce &(trapping-programs) (programs) (fn [all p] (Array.push-back all @p)))
+;
+; An executable is kept, with next to it the MLIR it was made from and the command
+; that made it. As long as those are the same it is not made again: that takes
+; longer than anything else here, and macOS inspects every new executable.
+(defn chosen-programs [words]
+  (Array.filter &(all-programs) (fn [p] (wanted (Program.path p) words))))
+
+(defn run-programs [words]
+  (let [all (chosen-programs words)
         directory "build/run-programs/"
-        mine @&all]
+        mine @&all
+        command (read-text &(str "src/slarp.slarp"))]
     (do (cmd "mkdir -p build/run-programs/tests build/run-programs/examples")
         (cmd-wait (cmd-start 0 1 2))
         (set! count (+ count (Array.length &all)))
@@ -195,79 +228,153 @@
                 &(fork-map (Array.length &all) (job-count)
                     (fn [i]
                       (let [path (Program.path (Array.nth &mine i))
-                            out (join &[(str directory) @path])]
-                        (do (remove &out) ; or a failed compile would run the previous one
-                            (cmd "./slarp com") (arg path) (cmd-more ".slarp") (cmd "-o") (arg &out)
-                            (if (= (cmd-wait (cmd-start 0 1 2)) 0)
-                              0
-                              (fail path &(str "compiles") &(str "does not"))))))))]
+                            out (join &[(str directory) @path])
+                            from (String.append-cstr @&out ".from")]
+                        (do (cmd "./slarp mlir") (arg path) (cmd-more ".slarp")
+                            (let [made (capture &(str "/dev/null") &(String.append-cstr @&out ".mlir") only-stdout)
+                                  now (String.append @(Output.text &made) &command)]
+                              (if (and (= @(Output.code &made) 0)
+                                       (and (exists &out) (and (exists &from) (String.= &(read-text &from) &now))))
+                                0
+                                (do (remove &out) ; or a failed compile would run the previous one
+                                    (remove &from)
+                                    (cmd "./slarp com") (arg path) (cmd-more ".slarp") (cmd "-o") (arg &out)
+                                    (if (= (cmd-wait (cmd-start 0 1 2)) 0)
+                                      (do (write-text &from &now) 0)
+                                      (fail path &(str "compiles") &(str "does not")))))))))))]
           (+ failed
              (run-checks &(Array.map &all (fn [p] (program-check-of p "build/run-programs/")))
                          &(str "build/run-output")))))))
 
 ; ------------------------------------------------------------ a broken compiler
 
-; Compile the errors and the programs with batch.slarp, in this directory, and
-; look at the results. What is about the command, not the compiler, is left out.
-; So are the deep calls: without optimisation they need more stack than there is.
-(defn run-mutant []
-  (let [checks (Array.filter &(special-checks (markdown-checks [] &(str "tests/errors.md")))
-                 (fn [check] (and (is (Check.words check) "./slarp mlir")
-                                  (not (is (Check.name check) "deep calls")))))
-        all (Array.reduce &(trapping-programs) (programs) (fn [all p] (Array.push-back all @p)))
-        mine @&checks ours @&all base (str "build/") i 0 failed 0]
-    (do (while (< i (Array.length &checks))
-          (do (write-text &(join &[@&base (Int.to-string i) (str ".slarp")])
-                          (Check.input (Array.nth &checks i)))
-              (set! i (+ i 1))))
+; Keep in the file `memory`, if there is one, what noticed the broken compiler.
+(defn remember [memory kind what]
+  (when (not (is memory "")) (write-text memory &(String.append (str kind) what))))
+
+; Compile these checks and programs with batch.slarp, in this directory, and look
+; at the results. Returns how many failed, and remembers the first: a check as its
+; input, a program as its path. Programs only run if no check failed.
+;
+; batch.slarp stops at the first check that fails, so the ones after it have no
+; results. It can tell from the .want file, which says what all its output has to be.
+(defn try-broken [checks all memory]
+  (let [base (str "build/batch/") i 0 failed 0 stopped false]
+    (do (fresh-directory "build/batch") ; or it would find the results of the last time
+        (cmd "mkdir build/batch/tests build/batch/examples") (cmd-wait (cmd-start 0 1 2))
+        (while (< i (Array.length checks))
+          (let [check (Array.nth checks i)]
+            (do (write-text &(join &[@&base (Int.to-string i) (str ".slarp")]) (Check.input check))
+                (when (/= @(Check.keep check) only-stderr)
+                  (write-text &(join &[@&base (Int.to-string i) (str ".want")]) (Check.expected check)))
+                (set! i (+ i 1)))))
         (set! i 0)
         ; An include, so that the results come here and what the program includes is found there.
-        (while (< i (Array.length &all))
-          (let [path (Program.path (Array.nth &all i))]
+        (while (< i (Array.length all))
+          (let [path (Program.path (Array.nth all i))]
             (do (write-text &(join &[@&base @path (str ".slarp")])
                             &(join &[(str "(include \"") @path (str ".slarp\")")]))
                 (set! i (+ i 1)))))
         (cmd "./slarp batch.slarp")
         (set! i 0)
-        (while (< i (Array.length &checks))
+        (while (< i (Array.length checks))
           (do (arg &base) (more &(Int.to-string i)) (set! i (+ i 1))))
         (set! i 0)
-        (while (< i (Array.length &all))
-          (do (arg &base) (more (Program.path (Array.nth &all i))) (set! i (+ i 1))))
+        (while (< i (Array.length all))
+          (do (arg &base) (more (Program.path (Array.nth all i))) (set! i (+ i 1))))
         (assert (= (cmd-wait (cmd-start 0 1 2)) 0) "cannot compile the broken compiler")
-        (set! count (+ (Array.length &checks) (Array.length &all)))
+        (set! count (+ (Array.length checks) (Array.length all)))
         (set! i 0)
-        (while (< i (Array.length &checks))
-          (let [check (Array.nth &mine i) err (read-text &(join &[@&base (Int.to-string i) (str ".err")]))
-                actual (if (= @(Check.keep check) only-stderr) err
-                         (String.append (read-text &(join &[@&base (Int.to-string i) (str ".mlir")])) &err))]
-            (do (when (not (String.= &actual (Check.expected check)))
-                  (set! failed (+ failed (fail (Check.name check) (Check.expected check) &actual))))
-                (set! i (+ i 1)))))
+        (while (and (not stopped) (< i (Array.length checks)))
+          (if (not (exists &(join &[@&base (Int.to-string i) (str ".err")])))
+            (set! stopped true)
+            (let [check (Array.nth checks i) err (read-text &(join &[@&base (Int.to-string i) (str ".err")]))
+                  actual (if (= @(Check.keep check) only-stderr) err
+                           (String.append (read-text &(join &[@&base (Int.to-string i) (str ".mlir")])) &err))]
+              (do (when (not (String.= &actual (Check.expected check)))
+                    (do (when (= failed 0) (remember memory "check\n" (Check.input check)))
+                        (set! failed (+ failed (fail (Check.name check) (Check.expected check) &actual)))))
+                  (set! i (+ i 1))))))
+        (assert (or (not stopped) (/= failed 0)) "batch.slarp stopped, but no check failed")
         (if (/= failed 0)
           failed
-          (run-checks
-            &(Array.map &ours
-               (fn [p]
-                 (Check.init @(Program.path p)
-                   (join &[(str "./slarp build/") @(Program.path p) (str ".mlir") @(Program.arguments p)])
-                   @(Program.input p)
-                   (read-text &(join &[@(Program.path p) (str ".out")]))
-                   (if (String.at (Program.path p) 0 &(str "tests/bounds")) only-stdout both))))
-            &(str "build/run-output"))))))
+          (let [codes (check-codes
+                        &(Array.map all
+                           (fn [p]
+                             (Check.init @(Program.path p)
+                               (join &[(str "./slarp build/batch/") @(Program.path p) (str ".mlir") @(Program.arguments p)])
+                               @(Program.input p)
+                               (read-text &(join &[@(Program.path p) (str ".out")]))
+                               (if (String.at (Program.path p) 0 &(str "tests/bounds")) only-stdout both))))
+                        &(str "build/run-output"))
+                first 0]
+            (do (while (and (< first (Array.length &codes)) (= @(Array.nth &codes first) 0))
+                  (set! first (+ first 1)))
+                (when (< first (Array.length &codes))
+                  (remember memory "program\n" (Program.path (Array.nth all first))))
+                (count-failures &codes)))))))
+
+; `run mutant [MEMORY]`: the tests for a broken compiler. What is about the
+; command, not the compiler, is left out. So are the deep calls: without
+; optimisation they need more stack than there is.
+;
+; One failure is enough to know that the tests notice. So what failed the last
+; time, as remembered in the file MEMORY, goes first, and the rest only runs if
+; that passes now.
+(defn run-mutant [memory]
+  (let [checks (Array.filter &(special-checks (markdown-checks [] &(str "tests/errors.md")))
+                 (fn [check] (and (is (Check.words check) "./slarp mlir")
+                                  (not (is (Check.name check) "deep calls")))))
+        all (all-programs)
+        known (if (and (not (is memory "")) (exists memory)) (read-text memory) (str ""))
+        what (String.slice &known (+ 1 (String.find &known &(str "\n") 0)) (Array.length &known))
+        same @&what
+        first (if (starts &known "check\n")
+                (Array.filter &checks (fn [check] (String.= (Check.input check) &what)))
+                [])
+        programs-first (if (starts &known "program\n")
+                         (Array.filter &all (fn [p] (String.= (Program.path p) &same)))
+                         [])
+        failed (if (> (+ (Array.length &first) (Array.length &programs-first)) 0)
+                 (try-broken &first &programs-first memory)
+                 0)]
+    (if (/= failed 0) failed (try-broken &checks &all memory))))
 
 ; ------------------------------------------------------------
 
 (def count 0)
 
+(defn is-part [part name] (or (cstr= part "all") (cstr= part name)))
+
+; How many checks of this part a word picks.
+(defn picks [part word]
+  (let [words [@word]]
+    (+ (+ (if (is-part part "errors") (Array.length &(error-checks &words)) 0)
+          (if (is-part part "scripts") (Array.length &(script-checks &words)) 0))
+       (if (is-part part "programs") (Array.length &(chosen-programs &words)) 0))))
+
 (sig main (Fn [Int (Ptr (Ptr Byte))] Int))
 (defn main [argc argv]
-  (let [part (if (> (cmd-int argc) 1) (Pointer.get argv 1) "all") failed 0]
+  (let [n (cmd-int argc) first (if (> n 1) (Pointer.get argv 1) "all")
+        ; `mutant` is for tests/mutants.slarp, which runs this next to a broken compiler.
+        mutant (and (cstr= first "mutant") (exists &(str "batch.slarp")))
+        named (or (or (cstr= first "errors") (cstr= first "scripts"))
+                  (or (cstr= first "programs") (or mutant (cstr= first "all"))))
+        part (if named first "all")
+        words (the (Array (Array Byte)) []) i (if named 2 1) failed 0]
     (do (main-setup)
-        (when (or (cstr= part "all") (cstr= part "errors")) (set! failed (+ failed (run-errors))))
-        (when (or (cstr= part "all") (cstr= part "scripts")) (set! failed (+ failed (run-scripts))))
-        (when (or (cstr= part "all") (cstr= part "programs")) (set! failed (+ failed (run-programs))))
-        (when (cstr= part "mutant") (set! failed (+ failed (run-mutant))))
+        (while (< i n) (do (set! words (Array.push-back words (str (Pointer.get argv i)))) (set! i (+ i 1))))
+        (if mutant
+          (set! failed (run-mutant &(if (> n 2) (str (Pointer.get argv 2)) (str ""))))
+          (do ; A word that picks nothing is a mistake, also next to one that does:
+              ; or a typo would look like a pass.
+              (Array.each &words
+                (fn [word]
+                  (when (= (picks part word) 0)
+                    (do (say (join &[(str "no check is called that: ") @word])) (exit 1)))))
+              (when (is-part part "errors") (set! failed (+ failed (run-errors &words))))
+              (when (is-part part "scripts") (set! failed (+ failed (run-scripts &words))))
+              (when (is-part part "programs") (set! failed (+ failed (run-programs &words))))))
         (say (join &[(str (if (= failed 0) "ok: " "FAILED: ")) (Int.to-string count) (str " checks, ")
                      (Int.to-string failed) (str " failed")]))
         (if (= failed 0) 0 1))))

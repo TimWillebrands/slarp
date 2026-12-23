@@ -1,0 +1,230 @@
+; Code for structs, sums and match.
+(defmodule Gen.Data
+  (use Tables Diagnostics Nodes Types Infer.Terms Infer.Errors Instructions Scope Ownership
+       Expressions Arrays Layout)
+  (private field-index gen-construct gen-field gen-set-field gen-set-field-ref shape-of
+           pattern-variant bind-pattern gen-case gen-cases)
+
+  ; Position of the last dot of a symbol, or -1.
+  (sig last-dot (Fn [Int] Int))
+  (defn last-dot [s]
+    (let [i (- (Pointer.get sym-len s) 1)]
+      (do (while (and (>= i 0) (/= (Pointer.get src (+ (Pointer.get sym-off s) i)) \.))
+            (set! i (- i 1)))
+          i)))
+
+  ; For a symbol like Type.member: the definition of the type, or 0. Definitions
+  ; come before all other types, so the first with this name is it.
+  (sig member-type (Fn [Int] Int))
+  (defn member-type [s]
+    (let [dot (last-dot s) t first-derived found 0]
+      (do (while (and (= found 0) (< t type-count))
+            (do (when (and (is-data t)
+                           (and (= dot (Pointer.get sym-len (ty-arg t)))
+                                (same-bytes (Pointer.add src (Pointer.get sym-off s))
+                                            (Pointer.add src (Pointer.get sym-off (ty-arg t)))
+                                            dot)))
+                  (set! found t))
+                (set! t (+ t 1))))
+          found)))
+
+  ; Is this piece of source the name of symbol s?
+  (sig source-is-sym (Fn [Int Int Int] Bool))
+  (defn source-is-sym [off len s]
+    (and (= len (Pointer.get sym-len s))
+         (same-bytes (Pointer.add src off) (Pointer.add src (Pointer.get sym-off s)) len)))
+
+  ; Variant constructed by Type.<name>, or -1.
+  (sig find-variant (Fn [Int Int Int] Int))
+  (defn find-variant [t off len]
+    (let [i (Pointer.get type-variant t) end (+ i (Pointer.get type-variants t))]
+      (if (= (ty-kind t) ty-struct)
+        (if (source-is off len "init") i -1)
+        (do (while (and (< i end) (not (source-is-sym off len (Pointer.get variant-sym i))))
+              (set! i (+ i 1)))
+            (if (< i end) i -1)))))
+
+  (sig find-field (Fn [Int Int Int] Int))
+  (defn find-field [t off len]
+    (let [i (Pointer.get type-field t) end (+ i (Pointer.get type-fields t))]
+      (if (= (ty-kind t) ty-sum)
+        -1
+        (do (while (and (< i end) (not (source-is-sym off len (Pointer.get field-sym i))))
+              (set! i (+ i 1)))
+            (if (< i end) i -1)))))
+
+  ; Index of a field in the LLVM struct.
+  (sig field-index (Fn [Int Int] Int))
+  (defn field-index [t f] (- f (Pointer.get type-field t)))
+
+  (sig gen-construct (Fn [Int Int Int Int] Int))
+  (defn gen-construct [n t variant first]
+    (let [base arg-count a first f (Pointer.get variant-field variant) i 0
+          len (Pointer.get variant-fields variant)]
+      (do
+        (arity n len)
+        (while (/= a 0)
+          (do (push-arg (gen-as a (Pointer.get field-type (+ f (- arg-count base))) (line-of n)))
+              (set! a (next a))))
+        (if (= (ty-kind t) ty-sum)
+          (absorb-args (emit-sum t variant base) base)
+          (let [v (emit-zero t)]
+            (do
+              (while (< i len)
+                (do (set! v (emit-insert v (Pointer.get arg-val (+ base i)) (field-index t (+ f i))))
+                    (set! i (+ i 1))))
+              (absorb-args v base)))))))
+
+  (sig gen-field (Fn [Int Int Int Int] Int))
+  (defn gen-field [n t f a]
+    (do (arity n 1)
+        (let [r (gen-as a (make-type ty-ref t) (line-of n))
+              v (emit-member r t (field-index t f) (make-type ty-ref (Pointer.get field-type f)))]
+          (do (borrow-from v r) v))))
+
+  ; Type.set-field: owned value in, owned value out.
+  (sig gen-set-field (Fn [Int Int Int Int] Int))
+  (defn gen-set-field [n t f a]
+    (do (arity n 2)
+        (let [ft (Pointer.get field-type f)
+              base arg-count
+              v (push-arg (gen-as a t (line-of n)))
+              x (push-arg (gen-as (next a) ft (line-of n)))
+              slot (spill v)
+              p (emit-member slot t (field-index t f) (make-type ty-ref ft))]
+          (do (emit-drop p ft) (emit-store x p) (absorb-args (emit-load slot t) base)))))
+
+  ; Type.set-field!: in place.
+  (sig gen-set-field-ref (Fn [Int Int Int Int] Int))
+  (defn gen-set-field-ref [n t f a]
+    (do (arity n 2)
+        (check-in-place n (Pointer.get field-type f))
+        (let [base arg-count
+              r (push-arg (gen-as a (make-type ty-ref t) (line-of n)))
+              x (gen-as (next a) (Pointer.get field-type f) (line-of n))]
+          (do (emit-store x (emit-member r t (field-index t f) (type-of r)))
+              (set! arg-count base)
+              0))))
+
+  ; Call of a function that deftype provides, for definition d. Inference found
+  ; which instance of a generic one.
+  (sig gen-member (Fn [Int Int Int Int] Int))
+  (defn gen-member [n s d a]
+    (let [t (if (is-generic d) (node-type-of n) d)
+          skip (+ (last-dot s) 1)
+          off (+ (Pointer.get sym-off s) skip)
+          len (- (Pointer.get sym-len s) skip)
+          variant (find-variant t off len)
+          field (find-field t off len)
+          setter (and (> len 4) (same-bytes (Pointer.add src off) "set-" 4))
+          set (if setter (find-field t (+ off 4) (- len 4)) -1)
+          set-ref (if (and setter (= (Pointer.get src (+ off (- len 1))) \!))
+                    (find-field t (+ off 4) (- len 5))
+                    -1)]
+      (cond (>= variant 0) (gen-construct n t variant a)
+            (>= field 0) (gen-field n t field a)
+            (>= set 0) (gen-set-field n t set a)
+            (>= set-ref 0) (gen-set-field-ref n t set-ref a)
+            (do (die-sym (line-of n) "unknown function" s) 0))))
+
+  ; The type that has the variants of t: t itself, or while it is an open term its
+  ; definition.
+  (sig shape-of (Fn [Int] Int))
+  (defn shape-of [t] (if (< (tm-find t) max-types) (tm-find t) (def-of t)))
+
+  ; Variant that pattern (Type.Variant names...) of sum type t names, or -1.
+  (sig find-pattern (Fn [Int Int] Int))
+  (defn find-pattern [p t]
+    (if (and (= (kind p) k-list) (= (kind (value p)) k-sym))
+      (let [s (value (value p)) skip (+ (last-dot s) 1)]
+        (if (= (member-type s) (def-of t))
+          (find-variant (shape-of t) (+ (Pointer.get sym-off s) skip)
+                        (- (Pointer.get sym-len s) skip))
+          -1))
+      -1))
+
+  (sig pattern-variant (Fn [Int Int] Int))
+  (defn pattern-variant [p t]
+    (let [variant (find-pattern p t)]
+      (do
+        (when (< variant 0) (die-type (line-of p) "not a pattern for " t))
+        (arity p (Pointer.get variant-fields variant))
+        variant)))
+
+  (sig check-exhaustive (Fn [Int Int Int] Unit))
+  (defn check-exhaustive [n cases t]
+    (let [i (Pointer.get type-variant (shape-of t))
+          end (+ i (Pointer.get type-variants (shape-of t)))]
+      (do
+        (when (or (= cases 0) (/= (mod (chain-len cases) 2) 0)) (die (line-of n) "bad match"))
+        (while (< i end)
+          (let [c cases covered false]
+            (do
+              (while (/= c 0)
+                (do (when (or (node-is c "_") (= i (if (node-is c "_") -1 (pattern-variant c t))))
+                      (set! covered true))
+                    (set! c (next (next c)))))
+              (when (not covered)
+                (die-sym (line-of n) "match does not cover" (Pointer.get variant-sym i)))
+              (set! i (+ i 1))))))))
+
+  ; Bind the fields of the value of type t at p. By reference if r is a reference
+  ; (then p = r), else by moving them out of p.
+  (sig bind-pattern (Fn [Int Int Int Int] Unit))
+  (defn bind-pattern [pattern t p r]
+    (when (not (node-is pattern "_"))
+      (let [name (next (value pattern))
+            variant (pattern-variant pattern t)
+            f (Pointer.get variant-field variant)]
+        (while (/= name 0)
+          (do
+            (expect-name name (line-of pattern))
+            (when (not (node-is name "_"))
+              (let [ft (Pointer.get field-type f)
+                    fp (emit-field p t variant f)]
+                (if (is-ref (type-of r))
+                  (do (borrow-from fp r) (bind-value (value name) fp))
+                  (let [v (emit-load fp ft)]
+                    (do (when (managed ft) (emit-store (emit-zero ft) fp))
+                        (absorb-value v r)
+                        (bind-value (value name) v))))))
+            (set! name (next name))
+            (set! f (+ f 1)))))))
+
+  (sig gen-case (Fn [Int Int Int Int] Int))
+  (defn gen-case [c t p r]
+    (do (bind-pattern c t p r) (gen (next c))))
+
+  (sig gen-cases (Fn [Int Int Int Int Int Int] Int))
+  (defn gen-cases [n c t p r tag]
+    (let [depth env-count rest (next (next c))]
+      (if (or (= rest 0) (node-is c "_"))
+        ; Exhaustive, so the last case needs no test.
+        (let [v (gen-case c t p r)] (do (scope-end depth v (line-of n)) v))
+        (let [index (emit-const (tag-type t) (- (pattern-variant c t) (Pointer.get type-variant t)))]
+          (do
+            (emit-if (emit-binary t-bool "arith.cmpi " "eq," tag index))
+            (moves-push)
+            (let [x (gen-case c t p r)
+                  s (branch-else depth x (line-of n))
+                  y (gen-cases n rest t p r tag)]
+              (branch-end depth x y s (line-of n))))))))
+
+  (sig gen-match (Fn [Int Int Bool] Int))
+  (defn gen-match [n a by-ref]
+    (let [r (gen a) t (type-of r)]
+      (do
+        (when (/= by-ref (is-ref t))
+          (die-type (line-of n) (if by-ref "match-ref needs a reference, got "
+                                           "match needs a value, use match-ref for ") t))
+        (when by-ref (set! t (ty-arg t)))
+        (when (/= (ty-kind t) ty-sum) (die-type (line-of n) "cannot match " t))
+        (check-exhaustive n (next a) t)
+        (let [depth env-count p r]
+          (do
+            ; Whatever the patterns do not take out is dropped with this temporary.
+            (when (not by-ref)
+              (do (bind-value -1 r) (set! p (Pointer.get env-val depth))))
+            (let [tag (emit-load p (tag-type t))
+                  v (gen-cases n (next a) t p r tag)]
+              (do (scope-end depth v (line-of n)) v))))))))

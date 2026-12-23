@@ -1,0 +1,350 @@
+; Code for expressions: checks types and ownership, and writes MLIR.
+(defmodule Gen.Expressions
+  (use Tables Output Diagnostics Nodes Numbers Types Infer.Errors Infer.Expressions Instructions
+       Scope Ownership Arrays Forms Closures Instances)
+  (private gen-string gen-symbol gen-copy gen-discard gen-loop)
+
+  ; gen returns a value id. Arguments `a` are the first argument node.
+
+  (sig gen (Fn [Int] Int))
+  (defn gen [n]
+    (let [k (kind n)]
+      (cond (= k k-int) (emit-const t-int (value n))
+            (= k k-byte) (emit-const t-byte (value n))
+            (= k k-number)
+            (let [t (node-type-of n) v (fresh t)]
+              (do (emit "arith.constant ") (emit-number n) (emit " : ") (emit-type t)
+                  (put \newline) v))
+            (= k k-str) (gen-string n)
+            (= k k-sym) (gen-symbol n (value n))
+            (= k k-list) (if (= (value n) 0) 0 (gen-list n))
+            (= k k-arr) (if (= (value n) 0) (gen-empty-array n) (gen-array n (value n)))
+            (= k k-ref) (gen-ref n (value n))
+            (gen-copy n (value n)))))
+
+  ; Generate n and require type t.
+  (sig gen-as (Fn [Int Int Int] Int))
+  (defn gen-as [n t line]
+    (let [v (gen n)] (do (expect v t line) v)))
+
+  (sig gen-string (Fn [Int] Int))
+  (defn gen-string [n]
+    (let [id str-count]
+      (do (check-room id max-strs)
+          (Pointer.set! str-node id n)
+          (set! str-count (+ id 1))
+          (let [v (fresh (make-type ty-ptr t-byte))]
+            (do (emit "llvm.mlir.addressof @\".str") (emit-int id) (emit "\" : !llvm.ptr\n")
+                v)))))
+
+  (sig gen-symbol (Fn [Int Int] Int))
+  (defn gen-symbol [n s]
+    (let [e (lookup s) k (Pointer.get sym-kind s) t (Pointer.get sym-type s)]
+      (cond (sym-is s "true") (emit-const t-bool 1)
+            (sym-is s "false") (emit-const t-bool 0)
+            (>= e 0) (if (Pointer.get env-slot e) (gen-local n e) (Pointer.get env-val e))
+            (= k g-var) (emit-load (emit-address s t) t)
+            (= k g-static) (emit-address s t)
+            (= k g-fn) (gen-fn-value n s)
+            (do (die-sym (line-of n) "unbound symbol" s) 0))))
+
+  ; Reading a managed local moves it out and leaves zero behind.
+  (sig gen-local (Fn [Int Int] Int))
+  (defn gen-local [n e]
+    (let [slot (Pointer.get env-val e) t (Pointer.get env-type e)]
+      (do (check-unmoved e (line-of n))
+          (when (managed t) (check-not-captured e (line-of n)))
+          (when (managed t) (check-unborrowed e (line-of n)))
+          (let [v (emit-load slot t)]
+            (do (when (managed t)
+                  (do (emit-store (emit-zero t) slot)
+                      (Pointer.set! env-moved e true)))
+                (widen-borrow v (Pointer.get env-lo e) (Pointer.get env-hi e))
+                (when (is-ref t)
+                  (widen-inner v (Pointer.get env-in-lo e) (Pointer.get env-in-hi e)))
+                v)))))
+
+  ; &x: borrow a variable, or a temporary that lives until the end of the scope.
+  (sig gen-ref (Fn [Int Int] Int))
+  (defn gen-ref [n x]
+    (let [e (if (= (kind x) k-sym) (lookup (value x)) -1)]
+      (cond (and (= (kind x) k-sym)
+                 (and (< e 0) (= (Pointer.get sym-kind (value x)) g-var)))
+            (emit-address (value x) (make-type ty-ref (Pointer.get sym-type (value x))))
+            (and (>= e 0) (Pointer.get env-slot e))
+            (do (check-unmoved e (line-of n))
+                (emit-ref n (Pointer.get env-val e) (Pointer.get env-type e) e))
+            (let [v (gen x)]
+              (do (when (= (type-of v) t-unit) (die (line-of n) "cannot borrow Unit"))
+                  (bind-value -1 v)
+                  (emit-ref n (Pointer.get env-val (- env-count 1)) (type-of v)
+                            (- env-count 1)))))))
+
+  ; Reference to local e of type t, stored at p.
+  (sig emit-ref (Fn [Int Int Int Int] Int))
+  (defn emit-ref [n p t e]
+    (do (when (is-ref t) (die (line-of n) "cannot borrow a reference"))
+        (let [v (emit-retype p (make-type ty-ref t))]
+          (do (widen-borrow v e e)
+              (widen-inner v (Pointer.get env-lo e) (Pointer.get env-hi e))
+              v))))
+
+  (sig gen-copy (Fn [Int Int] Int))
+  (defn gen-copy [n x]
+    (let [r (gen x)]
+      (do (when (not (is-ref (type-of r)))
+            (die-type (line-of n) "expected a reference, got " (type-of r)))
+          (let [v (emit-copy r (ty-arg (type-of r)))] (do (absorb-inner v r) v)))))
+
+  (sig gen-the (Fn [Int Int] Int))
+  (defn gen-the [n a]
+    (let [t (parse-type a) x (next a)]
+      (if (and (= (ty-kind t) ty-array) (and (= (kind x) k-arr) (= (value x) 0)))
+        (emit-zero t)
+        (gen-as x t (line-of n)))))
+
+  ; Every step but the last is a scope, so its temporaries do not pile up.
+  (sig gen-do (Fn [Int] Int))
+  (defn gen-do [a]
+    (let [n a]
+      (if (= a 0)
+        0
+        (do (while (/= (next n) 0) (do (gen-discard n) (set! n (next n))))
+            (gen n)))))
+
+  (sig gen-let (Fn [Int Int] Int))
+  (defn gen-let [n bindings]
+    (let [depth env-count b (value bindings)]
+      (do (when (or (/= (kind bindings) k-arr) (/= (mod (chain-len b) 2) 0))
+            (die (line-of n) "bad let bindings"))
+          (while (/= b 0)
+            (do (expect-name b (line-of n))
+                (let [v (gen (next b))]
+                  (do (when (= (type-of v) t-unit) (die (line-of n) "cannot bind Unit"))
+                      (bind-value (value b) v)))
+                (set! b (next (next b)))))
+          (let [v (gen (next bindings))]
+            (do (scope-end depth v (line-of n)) v)))))
+
+  ; Generate a body whose result is not used, in its own scope.
+  (sig gen-discard (Fn [Int] Unit))
+  (defn gen-discard [n]
+    (let [depth env-count v (gen n)]
+      (do (drop-value v) (scope-end depth 0 (line-of n)))))
+
+  ; End the first branch, with result x. Returns the slot for the result, or 0.
+  (sig branch-else (Fn [Int Int Int] Int))
+  (defn branch-else [depth x line]
+    (do (scope-end depth x line)
+        (let [s (if (= (type-of x) t-unit) 0 (spill x))]
+          (do (emit "  } else {\n")
+              (moves-swap)
+              s))))
+
+  ; End the second branch, with result y, and produce the combined result.
+  (sig branch-end (Fn [Int Int Int Int Int] Int))
+  (defn branch-end [depth x y s line]
+    (do (scope-end depth y line)
+        (expect y (type-of x) line)
+        (when (/= s 0) (emit-store y s))
+        (emit "  }\n")
+        (moves-merge)
+        (if (= s 0)
+          0
+          (let [v (emit-load s (type-of x))]
+            (do (borrow-from v x) (borrow-from v y) v)))))
+
+  ; a = test, value, test, value, ..., default. `if` is the 3-element case.
+  (sig gen-cond (Fn [Int Int] Int))
+  (defn gen-cond [n a]
+    (do
+      (when (or (= a 0) (= (chain-len a) 2)) (die (line-of n) "cond needs a default"))
+      (if (= (next a) 0)
+        (gen a)
+        (do
+          (emit-if (gen-as a t-bool (line-of n)))
+          (moves-push)
+          (let [depth env-count
+                x (gen (next a))
+                s (branch-else depth x (line-of n))
+                y (gen-cond n (next (next a)))]
+            (branch-end depth x y s (line-of n)))))))
+
+  (sig gen-when (Fn [Int Int] Int))
+  (defn gen-when [n a]
+    (do (emit-if (gen-as a t-bool (line-of n)))
+        (moves-push)
+        (gen-discard (next a))
+        (moves-merge)
+        (emit "  }\n")
+        0))
+
+  ; The start of a loop also follows its end. If a local came to borrow more on the
+  ; way, that was not known when the first part was checked: again, from the start,
+  ; until nothing changes.
+  (sig gen-while (Fn [Int Int] Int))
+  (defn gen-while [n a]
+    (let [borrowed (borrow-sum) body-mark body-len out-mark out-len vals val-count
+          strs str-count lambdas lambda-count names lambda-names caps cap-count]
+      (do (gen-loop n a)
+          (when (/= (borrow-sum) borrowed)
+            (do (set! body-len body-mark)
+                (set! out-len out-mark)
+                (set! val-count vals)
+                (set! str-count strs)
+                (set! lambda-count lambdas)
+                (set! lambda-names names)
+                (set! cap-count caps)
+                (gen-while n a)
+                ()))
+          0)))
+
+  (sig gen-loop (Fn [Int Int] Int))
+  (defn gen-loop [n a]
+    (do (emit "  scf.while : () -> () {\n")
+        (moves-push)
+        (let [depth env-count c (gen-as a t-bool (line-of n))]
+          (do (scope-end depth c (line-of n))
+              (check-loop-moves (line-of n))
+              (emit "  scf.condition(") (emit-val c) (emit ")\n  } do {\n")))
+        (gen-discard (next a))
+        (check-loop-moves (line-of n))
+        (moves-merge)
+        (emit "  scf.yield\n  }\n")
+        0))
+
+  (sig gen-and-or (Fn [Int Int Bool] Int))
+  (defn gen-and-or [n a is-and]
+    (let [x (gen-as a t-bool (line-of n)) s (new-slot t-bool)]
+      (do (emit-store x s)
+          (emit-if (if is-and x (emit-not x)))
+          (moves-push)
+          (let [depth env-count y (gen-as (next a) t-bool (line-of n))]
+            (do (emit-store y s) (scope-end depth y (line-of n))))
+          (moves-merge)
+          (emit "  }\n")
+          (emit-load s t-bool))))
+
+  (sig gen-set (Fn [Int Int] Int))
+  (defn gen-set [n name]
+    (do
+      (expect-name name (line-of n))
+      (let [v (gen (next name)) s (value name) e (lookup s) t (Pointer.get sym-type s)]
+        (do
+          (cond (and (>= e 0) (Pointer.get env-mut e))
+                (do (expect v (Pointer.get env-type e) (line-of n))
+                    ; Of other plain data, a reference just sees the new value.
+                    (when (or (managed (type-of v)) (or (overlaps (type-of v)) (borrows (type-of v))))
+                      (check-unborrowed e (line-of n)))
+                    ; Locals go in reverse order, so what v borrows from has to be older.
+                    (when (>= (Pointer.get val-hi v) e)
+                      (die (line-of n) "reference outlives the value it borrows"))
+                    (widen-local e v)
+                    (emit-drop (Pointer.get env-val e) (type-of v))
+                    (emit-store v (Pointer.get env-val e))
+                    (Pointer.set! env-moved e false))
+                (and (< e 0) (= (Pointer.get sym-kind s) g-var))
+                (do (expect v t (line-of n))
+                    (emit-store v (emit-address s t)))
+                (die-sym (line-of n) "cannot set!" s))
+          0))))
+
+  ; Either operand can determine the type. With two open terms, unify them
+  ; and check each instance. For a non-number with no numeric neighbour,
+  ; report the default integer type as before.
+  (sig arithmetic-type (Fn [Int Int] Int))
+  (defn arithmetic-type [x y]
+    (cond (numeric x) x
+          (numeric y) y
+          (or (known-term x) (known-term y)) t-int
+          x))
+
+  (sig gen-arith (Fn [Int Int Int] Int))
+  (defn gen-arith [n a h]
+    (do (arity n 2)
+        (let [x (gen a) y (gen (next a)) t (arithmetic-type (type-of x) (type-of y))]
+          (do (expect x t (line-of n))
+              (expect y t (line-of n))
+              (when (and (sym-is h "mod") (floating t)) (die (line-of n) "mod needs integers"))
+              (emit-binary t
+                (cond (sym-is h "+") "arith.add"
+                      (sym-is h "-") "arith.sub"
+                      (sym-is h "*") "arith.mul"
+                      (sym-is h "/") "arith.div"
+                      "arith.rem")
+                (cond (floating t) "f"
+                      (or (sym-is h "/") (sym-is h "mod")) (if (signed-int t) "si" "ui")
+                      "i")
+                x y)))))
+
+  ; IEEE comparisons are ordered except for /=, which is true for NaN.
+  (sig gen-compare (Fn [Int Int (Ptr Byte) Bool] Int))
+  (defn gen-compare [n a op ordered]
+    (do (arity n 2)
+        (let [x (gen a) y (gen (next a)) t (type-of x)]
+          (do (when (not (or (= t t-bool) (numeric t))) (die-type (line-of n) "cannot compare " t))
+              (expect y t (line-of n))
+              (emit-binary t-bool
+                           (cond (floating t)
+                                 (if (sym-is (value (value n)) "/=") "arith.cmpf u" "arith.cmpf o")
+                                 (not ordered) "arith.cmpi "
+                                 (signed-int t) "arith.cmpi s"
+                                 "arith.cmpi u")
+                           op x y)))))
+
+  ; Float-to-integer uses the saturating intrinsic. Ordinary fptosi/fptoui
+  ; produce poison outside the representable range and on NaN.
+  (sig convert (Fn [Int Int] Int))
+  (defn convert [x to]
+    (let [from (type-of x) a (Pointer.get num-bits from) b (Pointer.get num-bits to)]
+      (if (= from to)
+        x
+        (let [v (fresh to)]
+          (do (if (and (floating from) (not (floating to)))
+                (do (emit "llvm.call_intrinsic \"llvm.")
+                    (emit (if (signed-int to) "fptosi" "fptoui"))
+                    (emit ".sat.") (emit-type to) (put \.) (emit-type from)
+                    (emit "\"(") (emit-val x) (emit ") : (") (emit-type from) (emit ") -> "))
+                (do (emit (cond (floating from) (if (< a b) "arith.extf " "arith.truncf ")
+                                (floating to) (if (signed-int from) "arith.sitofp " "arith.uitofp ")
+                                (= a b) "arith.bitcast "
+                                (> a b) "arith.trunci "
+                                (signed-int from) "arith.extsi "
+                                "arith.extui "))
+                    (emit-val x) (emit " : ") (emit-type from) (emit " to ")))
+              (emit-type to) (put \newline)
+              v)))))
+
+  (sig gen-cast (Fn [Int Int] Int))
+  (defn gen-cast [n a]
+    (let [to (parse-type a) x (gen (next a))]
+      (do (when (not (numeric to)) (die-type (line-of n) "expected a number, got " to))
+          (when (not (numeric (type-of x))) (die-type (line-of n) "expected a number, got " (type-of x)))
+          (convert x to))))
+
+  ; a = pointer, index
+  (sig gen-offset (Fn [Int Int] Int))
+  (defn gen-offset [n a]
+    (let [p (gen a) i (gen (next a)) t (type-of p)]
+      (do (when (/= (ty-kind t) ty-ptr) (die-type (line-of n) "expected a pointer, got " t))
+          (expect i t-int (line-of n))
+          (emit-element p i (ty-arg t) t))))
+
+  ; Raw memory has no owner, so managed values cannot go through it. Nor can what
+  ; borrows, as nobody would know from where.
+  (sig check-raw (Fn [Int Int] Unit))
+  (defn check-raw [n t]
+    (do (when (managed t) (die-type (line-of n) "needs an owner, cannot be used here: " t))
+        (when (borrows t) (die-type (line-of n) "holds a reference, cannot be used here: " t))))
+
+  (sig gen-pointer-get (Fn [Int Int] Int))
+  (defn gen-pointer-get [n a]
+    (let [p (gen-offset n a) t (ty-arg (type-of p))]
+      (do (check-raw n t) (emit-load p t))))
+
+  (sig gen-pointer-set (Fn [Int Int] Int))
+  (defn gen-pointer-set [n a]
+    (let [p (gen-offset n a) t (ty-arg (type-of p))]
+      (do (check-raw n t)
+          (emit-store (gen-as (next (next a)) t (line-of n)) p)
+          0))))

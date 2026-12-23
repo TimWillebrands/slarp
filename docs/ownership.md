@@ -164,6 +164,55 @@ The rules that follow from this:
   borrows from what you passed.
 - What borrows from two locals also counts as borrowing from those declared in between.
 
+### Filter an array of closures
+
+The rule on functions that return closures also holds for an array of them. What
+`Array.filter` returns only has copies in it, but its type has closures, so it counts as
+borrowing from the array that went in. That array cannot be replaced by it:
+
+```clojure
+(include "std.slarp")
+
+(sig keep (Fn [(Ref (Fn [Int] Int))] Bool))
+(defn keep [hook] (> (hook 1) 1))
+
+(defn main []
+  (let [hooks [(fn [x] (+ x 1)) (fn [x] (* x 1))]]
+    (do (set! hooks (Array.filter &hooks keep))
+        (Array.length &hooks))))
+```
+
+```text
+x.slarp:8: error: reference outlives the value it borrows
+```
+
+If the old array can stay as it is, give the result a name of its own:
+`(let [kept (Array.filter &hooks keep)] ...)`. To replace it, copy the closures yourself. A copy with `@` borrows what the
+closure captured, not the array it was in:
+
+```clojure
+(include "std.slarp")
+
+(sig keep (Fn [(Ref (Fn [Int] Int))] Bool))
+(defn keep [hook] (> (hook 1) 1))
+
+(defn main []
+  (let [hooks [(fn [x] (+ x 1)) (fn [x] (* x 1))]
+        kept (the (Array (Fn [Int] Int)) [])
+        i 0]
+    (do (while (< i (Array.length &hooks))
+          (do (when (keep (Array.nth &hooks i))
+                (set! kept (Array.push-back kept @(Array.nth &hooks i))))
+              (set! i (+ i 1))))
+        (set! hooks kept)
+        (print-int (Array.length &hooks)) (println "")
+        0)))
+```
+
+```text
+1
+```
+
 ## Copy
 
 `@&xs` makes a deep copy: of an array with all its elements, of a closure with all it
@@ -199,6 +248,7 @@ A reference to other plain data just sees the new value.
 | `still borrowed` | Is the reference still needed? | End its `let` first, or copy what you need: `@(Array.nth &xs 0)` |
 | `reference outlives the value it borrows` | Who should own the result? | Return the value, not a reference |
 | | Was it a `set!`? | Declare what you borrow from before the variable |
+| | Of an array of closures, by a function that got it? | [Copy them in a loop](#filter-an-array-of-closures) |
 | `cannot move out of a closure` | Can it be called again? | `@&x`, so the closure keeps its own |
 | `cannot be replaced in place` | | Use the version without `!` on the owner |
 

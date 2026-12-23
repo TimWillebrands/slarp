@@ -1,0 +1,177 @@
+; Give every type that is used its fields and layout, and generate each function.
+(defmodule Settle
+  (use Tables Output Diagnostics Nodes Types Infer.Terms Infer.Errors Infer.Functions
+       Gen.Instructions Gen.Scope Gen.Ownership Gen.Expressions Gen.Layout Gen.Closures
+       Gen.Instances Gen.Helpers)
+  (private settled settle copy-variants settle-fields define check-main)
+
+  ; A deftype only says what the fields are. Settling a type also finds out whether
+  ; it is managed, and its layout. An instance of a generic type first gets variants
+  ; and fields of its own, with its type arguments filled in.
+  ;
+  ; Types cannot be settled before all definitions are read, and from then on are
+  ; as soon as they are made. Settling one can make others, which wait their turn,
+  ; unless a field holds them directly.
+
+  (def types-defined false)
+  (def settled 0)  ; all types below this are
+  (def settling 0) ; type being settled, or 0
+
+  (sig settle-types (Fn [] Unit))
+  (defn settle-types []
+    (when (and types-defined (= settling 0))
+      (while (< settled type-count) (do (settle settled) (set! settled (+ settled 1))))))
+
+  (sig settle (Fn [Int] Unit))
+  (defn settle [t]
+    (when (and (is-data t) (not (or (is-generic t) (Pointer.get type-done t))))
+      (let [outer settling outer-line inf-line]
+        (do (set! settling t)
+            (set! inf-line (Pointer.get type-line t))
+            (when (/= (def-of t) t) (copy-variants (def-of t) t))
+            (settle-fields t)
+            (layout-type t)
+            (Pointer.set! type-done t true)
+            (set! settling outer)
+            (set! inf-line outer-line)))))
+
+  ; Give instance t the variants and fields of definition d.
+  (sig copy-variants (Fn [Int Int] Unit))
+  (defn copy-variants [d t]
+    (let [from (Pointer.get type-variant d) to variant-count variants (Pointer.get type-variants d)
+          from-field (Pointer.get type-field d) to-field field-count fields (Pointer.get type-fields d)
+          i 0]
+      (do (check-room (+ to variants) max-variants)
+          (check-room (+ to-field fields) max-fields)
+          (set! variant-count (+ to variants))
+          (set! field-count (+ to-field fields))
+          (Pointer.set! type-variant t to)
+          (Pointer.set! type-variants t variants)
+          (Pointer.set! type-field t to-field)
+          (Pointer.set! type-fields t fields)
+          (while (< i variants)
+            (do (Pointer.set! variant-sym (+ to i) (Pointer.get variant-sym (+ from i)))
+                (Pointer.set! variant-fields (+ to i) (Pointer.get variant-fields (+ from i)))
+                (Pointer.set! variant-field (+ to i)
+                              (+ to-field (- (Pointer.get variant-field (+ from i)) from-field)))
+                (set! i (+ i 1))))
+          (set! i 0)
+          (while (< i fields)
+            (do (Pointer.set! field-sym (+ to-field i) (Pointer.get field-sym (+ from-field i)))
+                (Pointer.set! field-type (+ to-field i) (field-term t (+ from-field i)))
+                (set! i (+ i 1)))))))
+
+  (sig settle-fields (Fn [Int] Unit))
+  (defn settle-fields [t]
+    (let [f (Pointer.get type-field t) end (+ f (Pointer.get type-fields t))]
+      (while (< f end)
+        (let [ft (Pointer.get field-type f)]
+          (do (settle ft)
+              (when (or (= (ty-kind t) ty-sum) (overlaps ft)) (Pointer.set! type-overlaps t true))
+              (when (managed ft) (Pointer.set! type-managed t true))
+              (set! f (+ f 1)))))))
+
+  ; As check-depth: fields that need ever new instances of their own type.
+  (sig check-type-depth (Fn [Int] Unit))
+  (defn check-type-depth [t]
+    (let [k (Pointer.get type-parent t) same 0]
+      (do (while (/= k 0)
+            (do (when (= (ty-arg k) (ty-arg t)) (set! same (+ same 1)))
+                (set! k (Pointer.get type-parent k))))
+          (when (>= same max-depth)
+            (die-sym inf-line "endless instances, polymorphic recursion" (ty-arg t))))))
+
+  ; Generate defn f, as the function or the instance that define-top or
+  ; define-instances has just inferred.
+  (sig define (Fn [Int] Unit))
+  (defn define [f]
+    (let [name (next (value f)) s (value name) params (next name)
+          ft (defining-type s) ret (ty-arg ft)]
+      (do
+        (set! env-count 0)
+        (set! arg-count 0)
+        (set! val-count 1)
+        (set! body-len 0)
+        (emit (if (sym-is s "main") "func.func " "func.func private "))
+        (emit-defining-link s) (put \()
+        (let [p (value params) i 0]
+          (while (/= p 0)
+            (do (expect-name p (line-of f))
+                (let [v (new-val (param-of ft i))]
+                  (do (emit-val v) (emit ": ") (emit-type (type-of v))))
+                (set! p (next p))
+                (set! i (+ i 1))
+                (when (/= p 0) (emit ", ")))))
+        (emit ") -> ") (emit-type ret)
+        (if (sym-is s "main") (emit " {\n") (emit-internal))
+        (emit "  %one = arith.constant 1 : i64\n")
+        (set! to-body true)
+        (let [p (value params) v 1]
+          (while (/= p 0)
+            (let [t (type-of v)]
+              (do (if (or (managed t) (is-data t))
+                    (do (bind-value (value p) v)
+                        (Pointer.set! env-mut (- env-count 1) false))
+                    (push-env (value p) v t false false))
+                  (set! p (next p))
+                  (set! v (+ v 1))))))
+        (let [v (gen (next params))]
+          (if (= ret t-unit)
+            (do (drop-value v)
+                (scope-end 0 0 (line-of f))
+                (emit "  func.return\n}\n"))
+            (do (expect v ret (line-of f))
+                (scope-end 0 v (line-of f))
+                (emit "  func.return ") (emit-val v) (emit " : ") (emit-type ret)
+                (emit "\n}\n"))))
+        (set! to-body false)
+        (emit-body)
+        (emit-lambdas))))
+
+  ; A defn in its turn: infer what is not known yet, then generate it, unless it
+  ; is generic. That waits for its instances.
+  (sig define-top (Fn [Int] Unit))
+  (defn define-top [f]
+    (let [name (next (value f)) s (value name) i (Pointer.get sym-fn s)]
+      (do
+        (when (or (= i 0) (/= (Pointer.get fn-node i) f)) (die-sym (line-of f) "already defined" s))
+        (check-params f i (next name))
+        (when (= (Pointer.get fn-state i) 0) (infer-scheme i))
+        (if (Pointer.get fn-generic i)
+          (do (when (sym-is s "main") (die (line-of f) "cannot infer type, use the"))
+              (when (Pointer.get fn-sigged i) (infer-check i)))
+          (do (infer-instance i (Pointer.get sym-type s))
+              (define f)
+              (report-deferred))))))
+
+  ; Generating an instance can ask for more of them.
+  (sig define-instances (Fn [] Unit))
+  (defn define-instances []
+    (do (while (< cur-inst (- inst-count 1))
+          (do (set! cur-inst (+ cur-inst 1))
+              (infer-instance (Pointer.get inst-fn cur-inst) (Pointer.get inst-type cur-inst))
+              (define (Pointer.get fn-node (Pointer.get inst-fn cur-inst)))
+              (report-deferred)))
+        (set! cur-inst 0)))
+
+  (sig check-defined (Fn [] Unit))
+  (defn check-defined []
+    (let [i 0]
+      (while (< i global-count)
+        (let [s (Pointer.get global-sym i)]
+          (do (when (not (Pointer.get sym-defined s))
+                (die-sym (Pointer.get sym-line s) "sig without defn" s))
+              (when (and (= (Pointer.get sym-kind s) g-fn) (sym-is s "main")) (check-main s))
+              (set! i (+ i 1)))))))
+
+  ; The system calls main, so its type, given or inferred, has to be what C allows:
+  ; no parameters, or the number of arguments and maybe the arguments.
+  (sig check-main (Fn [Int] Unit))
+  (defn check-main [s]
+    (let [t (Pointer.get sym-type s) n (params-of t)]
+      (when (or (or (/= (ty-arg t) t-int) (> n 2))
+                (or (and (> n 0) (/= (param-of t 0) t-int))
+                    (and (> n 1) (/= (param-of t 1)
+                                     (make-type ty-ptr (make-type ty-ptr t-byte))))))
+        (die-type (Pointer.get sym-line s)
+                  "main must be (Fn [] Int) or (Fn [Int (Ptr (Ptr Byte))] Int), got " t)))))

@@ -1,0 +1,232 @@
+; Numeric types and literals.
+(defmodule Numbers
+  (use Tables Output Diagnostics Nodes Reader Types Infer.Terms Infer.Errors Gen.Instructions)
+  (private num-max num-min add-number read-digits exceeds plain-int read-suffix single giga two-23
+           two-30 read-exponent ten-to load-single single-bits emit-bits)
+
+  ; The suffix selects the arithmetic family (i, u, f). Keep the limits in
+  ; decimal: neither the bootstrap nor an Int can hold the largest UInt64.
+  (def num-name (static (Ptr Byte) 12))
+  (def num-suffix (static (Ptr Byte) 12))
+  (def num-bits (static Int 12))
+  (def num-max (static (Ptr Byte) 12))
+  (def num-min (static (Ptr Byte) 12)) ; magnitude
+
+  (sig add-number (Fn [(Ptr Byte) (Ptr Byte) Int (Ptr Byte) (Ptr Byte)] Int))
+  (defn add-number [name suffix bits high low]
+    (let [t type-count]
+      (do (check-room t 12)
+          (Pointer.set! num-name t name)
+          (Pointer.set! num-suffix t suffix)
+          (Pointer.set! num-bits t bits)
+          (Pointer.set! num-max t high)
+          (Pointer.set! num-min t low)
+          (set! type-count (+ t 1))
+          t)))
+
+  (sig init-numbers (Fn [] Unit))
+  (defn init-numbers []
+    (do (set! t-byte (add-number "Byte"    "u8"  8  "255" ""))
+        (set! t-int (add-number "Int"     "i64" 64 "9223372036854775807" "9223372036854775808"))
+        (set! t-f64 (add-number "Float64" "f64" 64 "" ""))
+        (add-number "Float32" "f32" 32 "" "")
+        (add-number "Int8"    "i8"  8  "127" "128")
+        (add-number "Int16"   "i16" 16 "32767" "32768")
+        (add-number "Int32"   "i32" 32 "2147483647" "2147483648")
+        (add-number "UInt16"  "u16" 16 "65535" "")
+        (add-number "UInt32"  "u32" 32 "4294967295" "")
+        (add-number "UInt64"  "u64" 64 "18446744073709551615" "")
+        (set! first-derived type-count)))
+
+  (sig numeric (Fn [Int] Bool))
+  (defn numeric [t] (and (>= t t-byte) (< t first-derived)))
+
+  (sig floating (Fn [Int] Bool))
+  (defn floating [t] (and (numeric t) (= (Pointer.get (Pointer.get num-suffix t) 0) \f)))
+
+  (sig signed-int (Fn [Int] Bool))
+  (defn signed-int [t] (and (numeric t) (= (Pointer.get (Pointer.get num-suffix t) 0) \i)))
+
+  (sig number-type (Fn [Int] Int))
+  (defn number-type [n]
+    (cond (/= (kind n) k-sym) 0
+          (node-is n "Int64") t-int
+          (node-is n "UInt8") t-byte
+          (let [t t-byte]
+            (do (while (and (< t first-derived) (not (node-is n (Pointer.get num-name t))))
+                  (set! t (+ t 1)))
+                (if (< t first-derived) t 0)))))
+
+  (sig read-digits (Fn [] Unit))
+  (defn read-digits []
+    (do (when (not (is-digit (peek))) (die line "bad number"))
+        (while (is-digit (peek)) (advance))))
+
+  ; Compare significant digits without accumulating a machine integer.
+  (sig exceeds (Fn [Int Int (Ptr Byte)] Bool))
+  (defn exceeds [start end limit]
+    (let [i start j 0 len (str-len limit)]
+      (do (while (and (< i end) (= (Pointer.get src i) \0)) (set! i (+ i 1)))
+          (if (/= (- end i) len)
+            (> (- end i) len)
+            (do (while (and (< j len) (= (Pointer.get src (+ i j)) (Pointer.get limit j)))
+                  (set! j (+ j 1)))
+                (and (< j len) (> (Pointer.get src (+ i j)) (Pointer.get limit j))))))))
+
+  ; Plain Int literals also supply the length of a static.
+  (sig plain-int (Fn [Int Bool] Int))
+  (defn plain-int [start neg]
+    (let [i start x 0]
+      (do (when (> (- pos start) 18) (die line "integer literal too large"))
+          (while (< i pos)
+            (do (set! x (+ (* x 10) (- (Byte.to-int (Pointer.get src i)) 48)))
+                (set! i (+ i 1))))
+          (new-node k-int (if neg (- 0 x) x) line))))
+
+  (sig read-suffix (Fn [] Int))
+  (defn read-suffix []
+    (if (is-delimiter (peek))
+      t-f64
+      (let [off pos t t-byte]
+        (do (while (not (is-delimiter (peek))) (advance))
+            (while (and (< t first-derived)
+                        (not (source-is off (- pos off) (Pointer.get num-suffix t))))
+              (set! t (+ t 1)))
+            (when (= t first-derived) (die line "bad number"))
+            t))))
+
+  (sig read-number (Fn [] Int))
+  (defn read-number []
+    (let [start pos neg (= (peek) \-) digits (if neg (+ start 1) start) decimal false]
+      (do (when neg (advance))
+          (read-digits)
+          (when (= (peek) \.)
+            (do (set! decimal true) (advance) (read-digits)))
+          (when (or (= (peek) \e) (= (peek) \E))
+            (do (set! decimal true) (advance)
+                (when (or (= (peek) \+) (= (peek) \-)) (advance))
+                (read-digits)))
+          (if (and (not decimal) (is-delimiter (peek)))
+            (plain-int digits neg)
+            (let [end pos t (read-suffix) n (new-node k-number start line)]
+              (do (when (not (floating t))
+                    (do (when decimal (die line "bad number"))
+                        (when (or (and neg (not (signed-int t)))
+                                  (exceeds digits end (if neg (Pointer.get num-min t)
+                                                              (Pointer.get num-max t))))
+                          (die-type line "integer literal out of range for " t))))
+                  (Pointer.set! node-type n t)
+                  (Pointer.set! node-len n (- end start))
+                  n))))))
+
+  ; mlir-opt reads every float as a double, and rounding that again can end up on the
+  ; wrong side. So a Float32 gets its bits here, exactly: nine decimal digits per
+  ; cell, the point after cell 9. The numbers halfway between two floats are
+  ; multiples of 2^-150, so they have at most 150 decimals, and cells 10 to 26 hold
+  ; 153. Whatever comes after those only matters for not being zero, which is what
+  ; the last cell says.
+  (def single (static Int 28))
+  (def giga 1000000000) ; one more than fits in a cell
+  (def two-23 8388608)
+  (def two-30 1073741824)
+
+  ; The exponent, sign and digits, from start on. It stops growing far beyond the longest source.
+  (sig read-exponent (Fn [Int Int] Int))
+  (defn read-exponent [start end]
+    (let [neg (= (Pointer.get src start) \-) i start x 0]
+      (do (when (not (is-digit (Pointer.get src i))) (set! i (+ i 1)))
+          (while (< i end)
+            (do (when (< x 100000000) (set! x (+ (* x 10) (- (Byte.to-int (Pointer.get src i)) 48))))
+                (set! i (+ i 1))))
+          (if neg (- 0 x) x))))
+
+  (sig ten-to (Fn [Int] Int))
+  (defn ten-to [n] (if (= n 0) 1 (* 10 (ten-to (- n 1)))))
+
+  ; Put the digits from start on in their cells. False if it is 10^39 or more.
+  ; at is the place of a digit: 9 * its cell, plus how far it is into the cell.
+  (sig load-single (Fn [Int Int] Bool))
+  (defn load-single [start end]
+    (let [i 0 at 90 stop start fits true]
+      (do (while (< i 28) (do (Pointer.set! single i 0) (set! i (+ i 1))))
+          (set! i start)
+          (while (and (< i end) (is-digit (Pointer.get src i))) (do (set! at (- at 1)) (set! i (+ i 1))))
+          (while (and (< stop end) (and (/= (Pointer.get src stop) \e) (/= (Pointer.get src stop) \E)))
+            (set! stop (+ stop 1)))
+          (when (< stop end) (set! at (- at (read-exponent (+ stop 1) end))))
+          (set! i start)
+          (while (< i stop)
+            (do (when (/= (Pointer.get src i) \.)
+                  (do (when (/= (Pointer.get src i) \0)
+                        (cond (< at 51) (set! fits false)
+                              (> at 242) (Pointer.set! single 27 1)
+                              (let [cell (/ at 9) digit (- (Byte.to-int (Pointer.get src i)) 48)]
+                                (Pointer.set! single cell (+ (Pointer.get single cell)
+                                                             (* digit (ten-to (- 8 (mod at 9)))))))))
+                      (set! at (+ at 1))))
+                (set! i (+ i 1))))
+          fits)))
+
+  ; The bits of the positive Float32 nearest to a literal, the even one of two.
+  ; Count in units of 2^-150, then halve until 24 bits are left. The first halving
+  ; gives subnormals, and each one after that adds 1 to the exponent.
+  ;
+  ; This goes 30 bits at a time while the number is in cells. What is carried from cell
+  ; to cell stays below 2^30 then, so x stays below 2^30 * 10^9, which is less than 2^60.
+  ; Below 10^39 * 2^150 < 10^85 the ten cells before the point have room for it all.
+  ; A number that is not in cells 8 and 9 alone is at least 10^18. So after 30
+  ; halvings more than 2^29 is left, and the last bit to go is still in q.
+  (sig single-bits (Fn [Int Int] Int))
+  (defn single-bits [start end]
+    (if (not (load-single start end))
+      (* 255 two-23)
+      (let [n 0 top 0 last 27 q 0 bits (- 0 two-23) half false more false]
+        (do (while (and (> last 9) (= (Pointer.get single last) 0)) (set! last (- last 1)))
+            (while (< n 5) ; times 2^150. Zeroes at the end stay zeroes
+              (let [i last carry 0]
+                (do (while (>= i 0)
+                      (let [x (+ (* two-30 (Pointer.get single i)) carry)]
+                        (do (Pointer.set! single i (mod x giga)) (set! carry (/ x giga)) (set! i (- i 1)))))
+                    (set! n (+ n 1)))))
+            (while (> last 9)
+              (do (when (/= (Pointer.get single last) 0) (set! more true)) (set! last (- last 1))))
+            (while (< top 8)
+              (if (= (Pointer.get single top) 0)
+                (set! top (+ top 1))
+                (let [i top rest 0]
+                  (do (while (< i 10)
+                        (let [x (+ (* giga rest) (Pointer.get single i))]
+                          (do (Pointer.set! single i (/ x two-30)) (set! rest (mod x two-30)) (set! i (+ i 1)))))
+                      (when (/= rest 0) (set! more true))
+                      (set! bits (+ bits (* 30 two-23)))))))
+            (set! q (+ (* giga (Pointer.get single 8)) (Pointer.get single 9)))
+            (while (or (< bits 0) (>= q (* 2 two-23)))
+              (do (when half (set! more true))
+                  (set! half (= (mod q 2) 1))
+                  (set! q (/ q 2))
+                  (set! bits (+ bits two-23))))
+            (set! bits (+ bits q))
+            (when (and half (or more (= (mod q 2) 1))) (set! bits (+ bits 1)))
+            (if (> bits (* 255 two-23)) (* 255 two-23) bits)))))
+
+  (sig emit-bits (Fn [Int Int] Unit))
+  (defn emit-bits [x digits]
+    (when (> digits 0)
+      (do (emit-bits (/ x 16) (- digits 1)) (emit-hex (mod x 16)))))
+
+  ; MLIR requires a decimal point even for 1e3, and refuses -0 as an integer.
+  (sig emit-number (Fn [Int] Unit))
+  (defn emit-number [n]
+    (let [start (value n) len (Pointer.get node-len n) end (+ start len) i start
+          t (node-type-of n) neg (= (Pointer.get src start) \-) digits (if neg (+ start 1) start)]
+      (cond
+        (not (floating t))
+        (if (exceeds digits end "") (emit-source start len) (put \0))
+        (= (Pointer.get num-bits t) 32)
+        (do (emit "0x")
+            (emit-bits (+ (single-bits digits end) (if neg (* 256 two-23) 0)) 8))
+        (do (while (and (< i end) (or (= (Pointer.get src i) \-) (is-digit (Pointer.get src i))))
+              (set! i (+ i 1)))
+            (emit-source start (- i start))
+            (when (or (= i end) (/= (Pointer.get src i) \.)) (emit ".0"))
+            (emit-source i (- end i)))))))

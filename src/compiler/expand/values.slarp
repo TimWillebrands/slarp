@@ -1,0 +1,299 @@
+; The values that macros work with: the nodes of the reader.
+(defmodule Expand.Values
+  (use Tables Output Diagnostics Nodes Reader Numbers Source State Names Eval Infer.Terms)
+  (private mx-down dy-print-char dy-print-text dy-is-decimal dy-print emit-text)
+
+  ; A copy of node n alone, with nothing after it.
+  (sig mx-cell (Fn [Int] Int))
+  (defn mx-cell [n]
+    (let [c (new-node (kind n) (value n) (line-of n))]
+      (do (Pointer.set! node-len c (Pointer.get node-len n))
+          (Pointer.set! node-type c (Pointer.get node-type n)) ; of a number
+          (Pointer.set! node-ctx c (Pointer.get node-ctx n))
+          (Pointer.set! node-mark c (Pointer.get node-mark n))
+          c)))
+
+  ; A value can be deeper than any source: a macro builds it in a loop. Going
+  ; into one stops where reading stops.
+  (sig mx-down (Fn [Int] Unit))
+  (defn mx-down [n]
+    (do (set! mx-depth (+ mx-depth 1))
+        (when (> mx-depth max-nesting) (die (line-of n) "nested too deeply"))))
+
+  ; A copy of n and all that is in it, as part of what the expansion at hand
+  ; makes. On this line, unless that is negative. A name of the macro is from
+  ; now on a name of this expansion. A name of the caller was written where the
+  ; call is, wherever it ends up.
+  (sig mx-copy (Fn [Int Int] Int))
+  (defn mx-copy [n line]
+    (let [c (mx-cell n) k (kind n)]
+      (do (mx-down n)
+          (when (>= line 0) (Pointer.set! node-line c line))
+          (when (= (Pointer.get node-mark c) 1)
+            (do (Pointer.set! node-mark c (+ mx-serial 1))
+                (Pointer.set! node-line c mx-line)))
+          (cond (= k k-sym)
+                (when (= (Pointer.get node-ctx c) 0) (Pointer.set! node-ctx c cur-ctx))
+                (or (= k k-ref) (= k k-copy)) (Pointer.set! node-val c (mx-copy (value n) line))
+                (or (= k k-list) (= k k-arr))
+                (let [child (value n) last 0]
+                  (do (Pointer.set! node-val c 0)
+                      (while (/= child 0)
+                        (do (set! last (dy-link c last (mx-copy child line)))
+                            (set! child (next child))))))
+                ())
+          (set! mx-depth (- mx-depth 1))
+          c)))
+
+  ; n is part of a macro in context c: its parameters, or its body. `own` says
+  ; who wrote the defmacro. What that writer wrote in n is the macro's, and its
+  ; symbols that have no context yet were written in c. A macro that makes a
+  ; macro can put a form of its caller in it. That stays the caller's, but it is
+  ; not where the caller wrote it any more: it gets the mark `other`.
+  (sig mx-stamp (Fn [Int Int Int Int] Unit))
+  (defn mx-stamp [n c own other]
+    (let [k (kind n) mark (Pointer.get node-mark n)]
+      (do (cond (= mark own)
+                (do (Pointer.set! node-mark n 1)
+                    (when (and (= k k-sym) (= (Pointer.get node-ctx n) 0)) (Pointer.set! node-ctx n c)))
+                (= mark 0) (Pointer.set! node-mark n other)
+                ())
+          (cond (or (= k k-ref) (= k k-copy)) (mx-stamp (value n) c own other)
+                (or (= k k-list) (= k k-arr))
+                (let [child (value n)]
+                  (while (/= child 0) (do (mx-stamp child c own other) (set! child (next child)))))
+                ()))))
+
+  ; Put cell c at the end of list n, whose last cell is `last` or 0. Returns c.
+  (sig dy-link (Fn [Int Int Int] Int))
+  (defn dy-link [n last c]
+    (do (if (= last 0) (Pointer.set! node-val n c) (Pointer.set! node-next last c))
+        c))
+
+  (sig dy-bool (Fn [Bool] Int))
+  (defn dy-bool [b] (new-node k-sym (if b s-true s-false) mx-line))
+
+  (sig dy-number (Fn [Int] Int))
+  (defn dy-number [v] (new-node k-int v mx-line))
+
+  ; Call n got something it cannot work with.
+  (sig dy-bad (Fn [Int] Unit))
+  (defn dy-bad [n] (die-sym (line-of n) "bad argument in macro" (value (value n))))
+
+  (sig dy-seq (Fn [Int Int] Int))
+  (defn dy-seq [n v]
+    (do (when (and (/= (kind v) k-list) (/= (kind v) k-arr)) (dy-bad n)) v))
+
+  (sig dy-int (Fn [Int Int] Int))
+  (defn dy-int [n v]
+    (do (when (/= (kind v) k-int) (dy-bad n)) (value v)))
+
+  (sig dy-truth (Fn [Int Int] Bool))
+  (defn dy-truth [n v]
+    (do (when (or (/= (kind v) k-sym) (and (/= (value v) s-true) (/= (value v) s-false)))
+          (dy-bad n))
+        (= (value v) s-true)))
+
+  (sig dy-push (Fn [Int] Unit))
+  (defn dy-push [v]
+    (do (check-room dy-top max-dy)
+        (Pointer.set! dy-stack dy-top v)
+        (set! dy-top (+ dy-top 1))))
+
+  ; Evaluate the arguments from a on. Returns how many there are.
+  (sig dy-push-args (Fn [Int] Int))
+  (defn dy-push-args [a]
+    (let [n a count 0]
+      (do (while (/= n 0)
+            (do (dy-push (dy-eval n)) (set! count (+ count 1)) (set! n (next n))))
+          count)))
+
+  ; Symbol node n is from now on the name of v. As a local of a program, it is
+  ; that for the names its writer wrote.
+  (sig dy-define (Fn [Int Int] Unit))
+  (defn dy-define [n v]
+    (do (check-room dy-count max-dy)
+        (Pointer.set! dy-sym dy-count (value n))
+        (Pointer.set! dy-mark dy-count (Pointer.get node-mark n))
+        (Pointer.set! dy-val dy-count v)
+        (set! dy-count (+ dy-count 1))))
+
+  (sig dy-lookup (Fn [Int] Int))
+  (defn dy-lookup [n]
+    (let [i (- dy-count 1) s (value n) mark (Pointer.get node-mark n)]
+      (do (while (and (>= i dy-base)
+                      (not (and (= (Pointer.get dy-sym i) s) (= (Pointer.get dy-mark i) mark))))
+            (set! i (- i 1)))
+          (if (>= i dy-base) i -1))))
+
+  ; A list or array of `count` values on the stack, from base on.
+  (sig dy-build (Fn [Int Int Int] Int))
+  (defn dy-build [k base count]
+    (let [n (new-node k 0 mx-line) last 0 i 0]
+      (do (while (< i count)
+            (do (set! last (dy-link n last (mx-cell (Pointer.get dy-stack (+ base i)))))
+                (set! i (+ i 1))))
+          n)))
+
+  (sig dy-append (Fn [Int Int] Int))
+  (defn dy-append [xs ys]
+    (let [n (new-node (kind xs) (value ys) mx-line) x (value xs) last 0]
+      (do (while (/= x 0)
+            (do (set! last (dy-link n last (mx-cell x))) (set! x (next x))))
+          (when (/= last 0) (Pointer.set! node-next last (value ys)))
+          n)))
+
+  (sig dy-nth (Fn [Int Int Int] Int))
+  (defn dy-nth [n xs i]
+    (let [x (value xs) k i]
+      (do (while (and (/= x 0) (> k 0)) (do (set! x (next x)) (set! k (- k 1))))
+          (when (or (= x 0) (< i 0)) (dy-bad n))
+          x)))
+
+  (sig dy-equal (Fn [Int Int] Bool))
+  (defn dy-equal [a b]
+    (let [k (kind a) same true]
+      (do (mx-down a)
+          (set! dy-steps (+ dy-steps 1))
+          (check-room dy-steps max-dy-steps)
+          (set! same
+                (cond (/= k (kind b)) false
+                      (or (= k k-str) (= k k-number))
+                      (and (and (= (Pointer.get node-len a) (Pointer.get node-len b))
+                                (or (= k k-str) (= (Pointer.get node-type a) (Pointer.get node-type b))))
+                           (same-bytes (Pointer.add src (value a)) (Pointer.add src (value b))
+                                       (Pointer.get node-len a)))
+                      ; one and the same list, as (list x x) has twice
+                      (= (value a) (value b)) true
+                      (or (= k k-ref) (= k k-copy)) (dy-equal (value a) (value b))
+                      (or (= k k-list) (= k k-arr))
+                      (let [x (value a) y (value b)]
+                        (do (while (and same (and (/= x 0) (/= y 0)))
+                              (do (set! same (dy-equal x y)) (set! x (next x)) (set! y (next y))))
+                            (and same (and (= x 0) (= y 0)))))
+                      false))
+          (set! mx-depth (- mx-depth 1))
+          same)))
+
+  ; One character of a name or a string, as it is written inside a string.
+  (sig dy-print-char (Fn [Byte] Unit))
+  (defn dy-print-char [c]
+    (do (when (or (= c \\) (= c \")) (text-put \\))
+        (text-put c)))
+
+  (sig dy-print-text (Fn [Int Int] Unit))
+  (defn dy-print-text [off len]
+    (let [i 0]
+      (while (< i len)
+        (do (dy-print-char (Pointer.get src (+ off i))) (set! i (+ i 1))))))
+
+  ; Does a number with these digits have a type of its own without a suffix?
+  (sig dy-is-decimal (Fn [Int Int] Bool))
+  (defn dy-is-decimal [off len]
+    (let [i 0 found false]
+      (do (while (and (< i len) (not found))
+            (let [c (Pointer.get src (+ off i))]
+              (do (set! found (or (= c \.) (or (= c \e) (= c \E)))) (set! i (+ i 1)))))
+          found)))
+
+  ; Write v as it is written in a program.
+  (sig dy-print (Fn [Int] Unit))
+  (defn dy-print [v]
+    (let [k (kind v)]
+      (do (mx-down v)
+      (cond (= k k-sym) (dy-print-text (Pointer.get sym-off (value v)) (Pointer.get sym-len (value v)))
+            (= k k-int) (text-int (value v))
+            (= k k-number)
+            (do (text-source (value v) (Pointer.get node-len v))
+                (when (not (and (= (Pointer.get node-type v) t-f64)
+                                (dy-is-decimal (value v) (Pointer.get node-len v))))
+                  (text-cstr (Pointer.get num-suffix (Pointer.get node-type v)))))
+            (= k k-byte)
+            (do (dy-print-char \\)
+                (cond (= (value v) 32) (text-cstr "space")
+                      (= (value v) 10) (text-cstr "newline")
+                      (= (value v) 9) (text-cstr "tab")
+                      (= (value v) 13) (text-cstr "return")
+                      (dy-print-char (Int.to-byte (value v)))))
+            (= k k-str)
+            (do (dy-print-char \")
+                (dy-print-text (value v) (Pointer.get node-len v))
+                (dy-print-char \"))
+            (= k k-ref) (do (text-put \&) (dy-print (value v)))
+            (= k k-copy) (do (text-put \@) (dy-print (value v)))
+            (or (= k k-list) (= k k-arr))
+            (let [child (value v)]
+              (do (text-put (if (= k k-list) \( \[))
+                  (while (/= child 0)
+                    (do (dy-print child)
+                        (set! child (next child))
+                        (when (/= child 0) (text-put \space))))
+                  (text-put (if (= k k-list) \) \]))))
+            (text-put \?))
+      (set! mx-depth (- mx-depth 1)))))
+
+  ; (str x): a string that reads as x.
+  (sig dy-str (Fn [Int] Int))
+  (defn dy-str [x]
+    (let [off (text-begin)]
+      (do (dy-print x)
+          (text-end)
+          (let [s (new-node k-str off mx-line)]
+            (do (Pointer.set! node-len s (- src-len off)) s)))))
+
+  ; (Symbol.concat a b ...): one symbol from the names, numbers and strings.
+  (sig dy-concat (Fn [Int Int Int] Int))
+  (defn dy-concat [n base argc]
+    (let [off (text-begin) i 0 first (Pointer.get dy-stack base)]
+      (do (while (< i argc)
+            (let [v (Pointer.get dy-stack (+ base i)) k (kind v)]
+              (do (cond (= k k-sym) (text-sym (value v))
+                        (= k k-int) (text-int (value v))
+                        (= k k-str) (text-source (value v) (Pointer.get node-len v))
+                        (dy-bad n))
+                  (set! i (+ i 1)))))
+          (when (= src-len off) (dy-bad n))
+          (let [s (new-node k-sym (intern-text off) mx-line)]
+            (do (Pointer.set! node-mark s 1)
+                (when (= (kind first) k-sym)
+                  (do (Pointer.set! node-ctx s (Pointer.get node-ctx first))
+                      (Pointer.set! node-mark s (Pointer.get node-mark first))))
+                s)))))
+
+  ; (gensym): a name that nothing else has. No x# becomes this.
+  (sig dy-gensym (Fn [] Int))
+  (defn dy-gensym []
+    (let [found -1]
+      (do (while (< found 0)
+            (let [before sym-count off (text-begin)]
+              (do (set! gensym-count (+ gensym-count 1))
+                  (text-cstr "#g")
+                  (text-int gensym-count)
+                  (let [q (intern-text off)]
+                    (when (>= q before) (set! found q))))))
+          (Pointer.set! sym-serial found mx-serial)
+          (let [s (new-node k-sym found mx-line)]
+            (do (Pointer.set! node-mark s 1) s)))))
+
+  ; The text of a string, without its escapes and in one line.
+  (sig emit-text (Fn [Int Int] Unit))
+  (defn emit-text [off len]
+    (let [i 0]
+      (while (< i len)
+        (let [c (Pointer.get src (+ off i))]
+          (do (if (and (= c \\) (< (+ i 1) len))
+                (let [e (Pointer.get src (+ off (+ i 1)))]
+                  (do (put (if (or (= e \n) (= e \t)) \space e))
+                      (set! i (+ i 1))))
+                (put c))
+              (set! i (+ i 1)))))))
+
+  ; (macro-error "text"): the macro call is wrong, and this is why.
+  (sig dy-macro-error (Fn [Int Int] Int))
+  (defn dy-macro-error [n x]
+    (do (when (/= (kind x) k-str) (dy-bad n))
+        (error-begin mx-line)
+        (emit-text (value x) (Pointer.get node-len x))
+        (set! mx-name -1)
+        (error-end)
+        n)))

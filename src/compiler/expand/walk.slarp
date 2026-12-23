@@ -1,0 +1,239 @@
+; Third round: write every name in a body in full.
+(defmodule Expand.Walk
+  (use Tables Nodes Reader Source State Names Macros Flatten Infer.Expressions Gen.Closures)
+  (private ns-walk-all ns-bound-mark ns-bound-as ns-bound-node ns-bound-uses ns-use-next ns-in-scope
+           rename-count ns-new-name ns-keep-made ns-bind ns-rename ns-use ns-is-literal ns-keep-free
+           ns-bind-all ns-walk-type ns-walk-let ns-walk-cases ns-walk-list ns-walk ns-walk-fields
+           ns-walk-deftype)
+
+  ; The walk that expands the macro calls inside a top-level form and gives
+  ; every name in it its full name. It knows which forms bind names, as scan does.
+  ; Add a form that binds names to both.
+
+  (sig ns-walk-all (Fn [Int] Unit))
+  (defn ns-walk-all [first]
+    (let [n first]
+      (while (/= n 0) (do (ns-walk n) (set! n (next n))))))
+
+  ; A local binds the names that were written with it: those of the program, or
+  ; those of one expansion of a macro. The rest of the compiler goes by the name
+  ; alone. So a local that a macro made gets a name of its own, and so does a
+  ; local that has the name of something a macro means.
+  (def ns-bound-mark (static Int 10000))  ; beside bound-sym, which has the name as written
+  (def ns-bound-as (static Int 10000))    ; its name in the program
+  (def ns-bound-node (static Int 10000))  ; where it is bound
+  (def ns-bound-uses (static Int 10000))  ; its uses so far, each with the one before in ns-use-next
+  (def ns-use-next (static Int 500000))
+
+  ; Is name s that of a local in scope?
+  (sig ns-in-scope (Fn [Int] Bool))
+  (defn ns-in-scope [s]
+    (let [i 0]
+      (do (while (and (< i bound-count) (/= (Pointer.get ns-bound-as i) s)) (set! i (+ i 1)))
+          (< i bound-count))))
+
+  ; Another name for a local called s: s~1, or the first after it that no local
+  ; in scope has. With `unused`, one that nothing had before: such a local is
+  ; renamed after some of its scope has been walked, and that may hold any name
+  ; that was made so far.
+  (def rename-count 0)
+
+  (sig ns-new-name (Fn [Int Bool] Int))
+  (defn ns-new-name [s unused]
+    (let [number (if unused rename-count 0) found -1]
+      (do (while (< found 0)
+            (let [before sym-count off (text-begin)]
+              (do (set! number (+ number 1))
+                  (text-sym s)
+                  (text-put \~)
+                  (text-int number)
+                  (let [q (intern-text off)]
+                    (when (or (>= q before) (and (not unused) (not (ns-in-scope q))))
+                      (set! found q))))))
+          (when unused (set! rename-count number))
+          found)))
+
+  ; A local is going to be called s, as it was written. A local in scope that was
+  ; given that name gets another.
+  (sig ns-keep-made (Fn [Int] Unit))
+  (defn ns-keep-made [s]
+    (let [i 0]
+      (while (< i (- bound-count 1))
+        (do (when (and (= (Pointer.get ns-bound-as i) s) (/= (Pointer.get bound-sym i) s))
+              (ns-rename i (ns-new-name (Pointer.get bound-sym i) true)))
+            (set! i (+ i 1))))))
+
+  (sig ns-bind (Fn [Int] Unit))
+  (defn ns-bind [n]
+    (when (= (kind n) k-sym)
+      (let [i bound-count mark (Pointer.get node-mark n)]
+        (do (bind-name n)
+            (Pointer.set! ns-bound-mark i mark)
+            (Pointer.set! ns-bound-node i n)
+            (Pointer.set! ns-bound-uses i 0)
+            (Pointer.set! ns-bound-as i -1)
+            (if (/= mark 0)
+              (Pointer.set! node-val n (ns-new-name (value n) false))
+              (ns-keep-made (value n)))
+            (Pointer.set! ns-bound-as i (value n))))))
+
+  ; The local that symbol node n is a use of, or -1.
+  (sig ns-bound-at (Fn [Int] Int))
+  (defn ns-bound-at [n]
+    (let [i (- bound-count 1) s (value n) mark (Pointer.get node-mark n)]
+      (do (while (and (>= i 0)
+                      (not (and (= (Pointer.get bound-sym i) s)
+                                (= (Pointer.get ns-bound-mark i) mark))))
+            (set! i (- i 1)))
+          i)))
+
+  ; Local i is called `fresh` from now on, where it is bound and where it was used.
+  (sig ns-rename (Fn [Int Int] Unit))
+  (defn ns-rename [i fresh]
+    (let [u (Pointer.get ns-bound-uses i)]
+      (do (Pointer.set! ns-bound-as i fresh)
+          (Pointer.set! node-val (Pointer.get ns-bound-node i) fresh)
+          (while (/= u 0)
+            (do (Pointer.set! node-val u fresh) (set! u (Pointer.get ns-use-next u)))))))
+
+  ; Symbol node n is a use of local i.
+  (sig ns-use (Fn [Int Int] Unit))
+  (defn ns-use [n i]
+    (do (Pointer.set! node-val n (Pointer.get ns-bound-as i))
+        (Pointer.set! ns-use-next n (Pointer.get ns-bound-uses i))
+        (Pointer.set! ns-bound-uses i n)))
+
+  ; true and false are that also where a local has the name. Only a program with
+  ; macros has to know: without, a local keeps the name it has.
+  (sig ns-is-literal (Fn [Int] Bool))
+  (defn ns-is-literal [s]
+    (and keywords-known (or (= s s-true) (= s s-false))))
+
+  ; Name r is meant, and no local. The locals that have that name get another.
+  (sig ns-keep-free (Fn [Int] Unit))
+  (defn ns-keep-free [r]
+    (let [i 0]
+      (while (< i bound-count)
+        (do (when (= (Pointer.get ns-bound-as i) r) (ns-rename i (ns-new-name r true)))
+            (set! i (+ i 1))))))
+
+  (sig ns-bind-all (Fn [Int] Unit))
+  (defn ns-bind-all [first]
+    (let [n first]
+      (while (/= n 0) (do (ns-bind n) (set! n (next n))))))
+
+  ; A type: only the name of a type means something here.
+  (sig ns-walk-type (Fn [Int] Unit))
+  (defn ns-walk-type [n]
+    (do (ns-enter n)
+        (mx-expand n in-type)
+        (let [k (kind n)]
+          (cond (= k k-sym)
+                (Pointer.set! node-val n (ns-resolve n as-type (line-of n)))
+                (or (= k k-list) (= k k-arr))
+                (let [child (value n)]
+                  (while (/= child 0) (do (ns-walk-type child) (set! child (next child)))))
+                ()))
+        (set! ns-depth (- ns-depth 1))))
+
+  (sig ns-walk-let (Fn [Int] Unit))
+  (defn ns-walk-let [bindings]
+    (let [b (if (= (kind bindings) k-arr) (value bindings) 0)]
+      (do (while (/= b 0)
+            (do (when (/= (next b) 0) (ns-walk (next b)))
+                (ns-bind b)
+                (set! b (if (= (next b) 0) 0 (next (next b))))))
+          (ns-walk-all (next bindings)))))
+
+  ; c = pattern, value, pattern, value, ...
+  (sig ns-walk-cases (Fn [Int] Unit))
+  (defn ns-walk-cases [first]
+    (let [c first depth bound-count]
+      (while (/= c 0)
+        (do (mx-expand c in-code)
+            (when (and (= (kind c) k-list) (= (kind (value c)) k-sym))
+              (let [h (value c) name (next h)]
+                (do (Pointer.set! node-val h (ns-resolve h as-value (line-of c)))
+                    (while (/= name 0)
+                      (do (when (not (node-is name "_")) (ns-bind name))
+                          (set! name (next name)))))))
+            (when (/= (next c) 0) (ns-walk (next c)))
+            (set! bound-count depth)
+            (set! c (if (= (next c) 0) 0 (next (next c))))))))
+
+  (sig ns-walk-list (Fn [Int] Unit))
+  (defn ns-walk-list [head]
+    (let [a (next head) depth bound-count
+          form (if (= (kind head) k-sym) (ns-classify (value head)) f-call)]
+      (do (cond (= form f-let) (ns-walk-let a)
+                (= form f-fn)
+                (do (when (= (kind a) k-arr) (ns-bind-all (value a)))
+                    (ns-walk-all (next a)))
+                (or (= form f-match) (= form f-match-ref))
+                (when (/= a 0) (do (ns-walk a) (ns-walk-cases (next a))))
+                (or (= form f-the) (= form f-cast))
+                (when (/= a 0) (do (ns-walk-type a) (ns-walk-all (next a))))
+                ; a built-in form is that also where a local has its name
+                (/= form f-call) (ns-walk-all a)
+                (ns-walk-all head))
+          (set! bound-count depth))))
+
+  (sig ns-walk (Fn [Int] Unit))
+  (defn ns-walk [n]
+    (do (ns-enter n)
+        (mx-expand n in-code)
+        (let [k (kind n)]
+          (cond (and (= k k-sym) (ns-is-literal (value n))) ()
+                (= k k-sym)
+                (let [local (ns-bound-at n)]
+                  (if (>= local 0)
+                    (ns-use n local)
+                    (let [r (ns-resolve n as-value (line-of n))]
+                      (do (ns-keep-free r)
+                          (Pointer.set! node-val n r)))))
+                (or (= k k-ref) (= k k-copy)) (ns-walk (value n))
+                (= k k-arr) (ns-walk-all (value n))
+                (and (= k k-list) (/= (value n) 0)) (ns-walk-list (value n))
+                ()))
+        (set! ns-depth (- ns-depth 1))))
+
+  ; The fields of a struct: name, type, name, type, ...
+  (sig ns-walk-fields (Fn [Int] Unit))
+  (defn ns-walk-fields [first]
+    (let [n first]
+      (while (/= n 0)
+        (do (when (/= (next n) 0) (ns-walk-type (next n)))
+            (set! n (if (= (next n) 0) 0 (next (next n))))))))
+
+  ; What follows the name of a deftype: the fields, or variants like (Name [types]).
+  (sig ns-walk-deftype (Fn [Int] Unit))
+  (defn ns-walk-deftype [first]
+    (let [n first]
+      (while (/= n 0)
+        (do (cond (= (kind n) k-arr) (ns-walk-fields (value n))
+                  (and (= (kind n) k-list) (/= (value n) 0))
+                  (let [t (next (value n))]
+                    (while (/= t 0) (do (ns-walk-type t) (set! t (next t)))))
+                  ())
+            (set! n (next n))))))
+
+  (sig ns-walk-top (Fn [Int] Unit))
+  (defn ns-walk-top [f]
+    (let [head (if (= (kind f) k-list) (value f) 0) name (next head) rest (next name)]
+      (do (set! cur-ctx (Pointer.get node-ctx f))
+          (set! bound-count 0)
+          (cond (= rest 0) ()
+                (node-is head "defn")
+                (do (when (= (kind rest) k-arr) (ns-bind-all (value rest)))
+                    (ns-walk-all (next rest)))
+                (or (node-is head "sig") (node-is head "register")) (ns-walk-type rest)
+                (node-is head "def")
+                (do (mx-expand rest in-code)
+                    (when (and (= (kind rest) k-list) (/= (next (value rest)) 0))
+                      (let [t (next (value rest))]
+                        (do (ns-walk-type t)
+                            (when (/= (next t) 0) (mx-expand (next t) in-code))))))
+                ; its parameters too: none can have the name of a type
+                (node-is head "deftype") (ns-walk-deftype (if (= (kind name) k-list) name rest))
+                ())
+          (set! bound-count 0)))))

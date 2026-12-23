@@ -1,0 +1,156 @@
+; First round over the program: what is defined, and where.
+(defmodule Expand.Survey
+  (use Tables Output Diagnostics Nodes Reader Types State Names Values Eval Infer.Expressions
+       Gen.Scope Gen.Data Linker)
+  (private ns-word ns-is-definition ns-name-node ns-keep-link ns-survey-module ns-survey-use
+           ns-survey-private ns-survey-macro ns-define)
+
+  ; The last part of name q: what it is called inside its module.
+  (sig ns-word (Fn [Int] Int))
+  (defn ns-word [q]
+    (let [dot (last-dot q) off (Pointer.get sym-off q)]
+      (if (and (> dot 0) (< (+ dot 1) (Pointer.get sym-len q)))
+        (intern (+ off (+ dot 1)) (- (Pointer.get sym-len q) (+ dot 1)))
+        q)))
+
+  ; Names that begin a top-level form, and static. No macro can have one, in
+  ; any module.
+  (sig ns-is-top (Fn [Int] Bool))
+  (defn ns-is-top [s]
+    (or (or (or (sym-is s "defn") (sym-is s "def")) (or (sym-is s "sig") (sym-is s "register")))
+        (or (or (or (sym-is s "deftype") (sym-is s "include"))
+                (or (sym-is s "defmodule") (sym-is s "use")))
+            (or (or (sym-is s "private") (sym-is s "do"))
+                (or (or (sym-is s "defmacro") (sym-is s "defndynamic")) (sym-is s "static"))))))
+
+  (sig ns-is-definition (Fn [Int] Bool))
+  (defn ns-is-definition [head]
+    (or (or (node-is head "defn") (node-is head "def"))
+        (or (or (node-is head "sig") (node-is head "register")) (node-is head "deftype"))))
+
+  ; The node with the name that top-level form f defines, or 0. A type with
+  ; parameters has its name in front of them.
+  (sig ns-name-node (Fn [Int] Int))
+  (defn ns-name-node [f]
+    (let [name (next (value f))]
+      (cond (= (kind name) k-sym) name
+            (and (= (kind name) k-list) (= (kind (value name)) k-sym)) (value name)
+            0)))
+
+  ; (register name type) without a linker name: the C function is called `name`,
+  ; without the module, whether that is around it or in front.
+  (sig ns-keep-link (Fn [Int Int] Unit))
+  (defn ns-keep-link [f name]
+    (let [t (next name)]
+      (when (and (/= t 0) (= (next t) 0))
+        (Pointer.set! node-next t (name-node (ns-word (value name)) (line-of f))))))
+
+  ; (defmodule Name forms...)
+  (sig ns-survey-module (Fn [Int Int] Unit))
+  (defn ns-survey-module [f c]
+    (let [name (next (value f))]
+      (do (when (/= (kind name) k-sym) (die (line-of f) "bad top-level form"))
+          (let [q (ns-qualify c (value name))
+                m (new-ctx (Pointer.get sym-off q) (Pointer.get sym-len q) c)
+                child (next name)]
+            (do (Pointer.set! node-ctx f m)
+                (ns-note-module (Pointer.get sym-off q) (Pointer.get sym-len q))
+                (ns-note-opened q (Pointer.get sym-len q) c (Pointer.get node-mark name))
+                (while (/= child 0) (do (ns-survey child m) (set! child (next child)))))))))
+
+  ; (use Module...)
+  (sig ns-survey-use (Fn [Int Int] Unit))
+  (defn ns-survey-use [f c]
+    (let [name (next (value f))]
+      (do (when (= name 0) (die (line-of f) "bad top-level form"))
+          (while (/= name 0)
+            (do (expect-name name (line-of f))
+                (check-room use-count max-uses)
+                (Pointer.set! use-ctx use-count c)
+                (Pointer.set! use-from use-count
+                              (if (= (Pointer.get node-ctx name) 0) c (Pointer.get node-ctx name)))
+                (Pointer.set! use-mark use-count (Pointer.get node-mark name))
+                (Pointer.set! use-sym use-count (value name))
+                (Pointer.set! use-line use-count (line-of f))
+                (set! use-count (+ use-count 1))
+                (if (= (Pointer.get ctx-uses c) 0)
+                  (Pointer.set! ctx-uses c use-count)
+                  (Pointer.set! use-next (- (Pointer.get ctx-last-use c) 1) use-count))
+                (Pointer.set! ctx-last-use c use-count)
+                (set! name (next name)))))))
+
+  ; (private name...)
+  (sig ns-survey-private (Fn [Int Int] Unit))
+  (defn ns-survey-private [f c]
+    (let [name (next (value f))]
+      (do (when (= name 0) (die (line-of f) "bad top-level form"))
+          (when (= (Pointer.get ctx-len c) 0) (die (line-of f) "private outside a module"))
+          (while (/= name 0)
+            (let [q (if (= (kind name) k-sym) (ns-qualify c (value name)) 0)]
+              (do (expect-name name (line-of f))
+                  (check-room private-count max-uses)
+                  (when (> (Pointer.get ctx-len c) (Pointer.get ns-private q))
+                    (Pointer.set! ns-private q (Pointer.get ctx-len c)))
+                  (Pointer.set! private-sym private-count q)
+                  (Pointer.set! private-line private-count (line-of f))
+                  (set! private-count (+ private-count 1))
+                  (set! name (next name))))))))
+
+  ; (defmacro name [params] body), (defndynamic name [params] body)
+  (sig ns-survey-macro (Fn [Int Int] Unit))
+  (defn ns-survey-macro [f c]
+    (let [name (next (value f)) params (next name) p (value params)]
+      (do (intern-keywords)
+          (when (/= (chain-len (value f)) 4) (arity f 3))
+          (expect-name name (line-of f))
+          (when (/= (kind params) k-arr) (die (line-of f) "bad parameters"))
+          (while (/= p 0)
+            (do (when (or (/= (kind p) k-sym)
+                          (and (= (value p) s-rest)
+                               (or (/= (kind (next p)) k-sym)
+                                   (or (= (value (next p)) s-rest) (/= (next (next p)) 0)))))
+                  (die (line-of f) "bad parameters"))
+                (set! p (next p))))
+          (let [q (ns-qualify c (value name)) word (ns-word q)]
+            (do (when (or (or (/= (ns-classify q) f-call) (ns-is-top word))
+                          (or (/= (Pointer.get ns-macro q) 0) (Pointer.get ns-value q)))
+                  (die-sym (line-of f) "already defined" q))
+                ; the functions of the compiler keep their names in a macro
+                (when (and (node-is (value f) "defndynamic") (/= (dy-classify word) d-call))
+                  (die-sym (line-of f) "already defined" q))
+                (Pointer.set! ns-macro q f)
+                (Pointer.set! node-ctx f c)
+                (ns-note-defined q c name)
+                (Pointer.set! ns-dynamic q (node-is (value f) "defndynamic"))
+                (let [own (Pointer.get node-mark (value f)) other 0]
+                  (do (when (/= own 0)
+                        (do (set! mx-serial (+ mx-serial 1)) (set! other (- -1 mx-serial))))
+                      (mx-stamp params c own other)
+                      (mx-stamp (next params) c own other))))))))
+
+  ; Top-level form f in context c defines the name in node `name`.
+  (sig ns-define (Fn [Int Int Int] Unit))
+  (defn ns-define [f c name]
+    (let [q (ns-qualify c (value name))]
+      (do (when (/= (Pointer.get ns-macro q) 0) (die-sym (line-of f) "already defined" q))
+          (when (and (node-is (value f) "register") (/= q (ns-word (value name)))) (ns-keep-link f name))
+          (if (node-is (value f) "deftype")
+            (Pointer.set! ns-typeform q f)
+            (Pointer.set! ns-value q true))
+          (ns-note-defined q c name)
+          (Pointer.set! node-val name q))))
+
+  ; Note what top-level form f in context c defines, and give that its full name.
+  (sig ns-survey (Fn [Int Int] Unit))
+  (defn ns-survey [f c]
+    (when (and (= (kind f) k-list) (= (kind (value f)) k-sym))
+      (let [head (value f)]
+        (cond (node-is head "defmodule") (ns-survey-module f c)
+              (node-is head "do")
+              (let [child (next head)]
+                (while (/= child 0) (do (ns-survey child c) (set! child (next child)))))
+              (node-is head "use") (ns-survey-use f c)
+              (node-is head "private") (ns-survey-private f c)
+              (or (node-is head "defmacro") (node-is head "defndynamic")) (ns-survey-macro f c)
+              (and (ns-is-definition head) (/= (ns-name-node f) 0)) (ns-define f c (ns-name-node f))
+              ())))))

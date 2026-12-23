@@ -1,0 +1,230 @@
+; The files of a program: the one on stdin, and what it includes.
+(defmodule Source
+  (use Tables Output Diagnostics Nodes Reader Linker)
+  (private sys-open sys-getenv max-files file-count file-path file-path-len text-read dir-len
+           is-absolute parent-len path-beside path-in-std find-file include-file include-path
+           include read-top)
+
+  (sig read-source (Fn [] Unit))
+  (defn read-source []
+    (let [n 1]
+      (while (> n 0)
+        (do (set! n (sys-read 0 (Pointer.add src src-len) (- (+ max-src 1) src-len)))
+            (when (< n 0) (fatal "slarp: cannot read input\n"))
+            (set! src-len (+ src-len n))
+            (check-room src-len (+ max-src 1))))))
+
+  ; (include "file") reads another source file in its place, each file once. The
+  ; text and the path of every file are appended to src. A line number also says
+  ; which file it is in: file * line-base + line. File 0 is the program on stdin.
+
+  (register sys-open (Fn [(Ptr Byte) Int] Int) "open")
+  (register sys-close (Fn [Int] Int) "close")
+  (register sys-getenv (Fn [(Ptr Byte)] (Ptr Byte)) "getenv")
+  (register sys-setenv (Fn [(Ptr Byte) (Ptr Byte) Int] Int) "setenv")
+
+  (def line-base 10000000) ; more than the lines that fit in src
+  (def max-files 1000)
+  (def file-count 1)
+  (def file-path (static Int 1000)) ; offset in src
+  (def file-path-len (static Int 1000))
+  (def src-end 0) ; end of the file being read
+  ; Top-level forms of all files, in the order of textual inclusion.
+  (def top-first 0)
+  (def top-last 0)
+
+  ; The path of a file, as it was given or put together.
+  (sig emit-file (Fn [Int] Unit))
+  (defn emit-file [file]
+    (if (= (Pointer.get file-path-len file) 0)
+      (emit "<stdin>")
+      (emit-source (Pointer.get file-path file) (Pointer.get file-path-len file))))
+
+  (sig die-source (Fn [Int (Ptr Byte) Int Int] Unit))
+  (defn die-source [line msg off len]
+    (do (error-begin line) (emit msg) (emit ": ") (emit-source off len) (error-end)))
+
+  ; A C int result only defines the low half of the register.
+  (sig from-c-int (Fn [Int] Int))
+  (defn from-c-int [n]
+    (let [low (mod (+ (mod n 4294967296) 4294967296) 4294967296)]
+      (if (< low 2147483648) low (- low 4294967296))))
+
+  ; Texts in src are separated by a 0 byte, which ends the last symbol of a file
+  ; and makes a path a C string. text-begin returns the offset of a new one.
+  (sig text-begin (Fn [] Int))
+  (defn text-begin []
+    (do (set! src-len (+ src-len 1)) src-len))
+
+  (sig text-put (Fn [Byte] Unit))
+  (defn text-put [c]
+    (do (check-room src-len max-src)
+        (Pointer.set! src src-len c)
+        (set! src-len (+ src-len 1))))
+
+  (sig text-end (Fn [] Unit))
+  (defn text-end []
+    (do (check-room src-len (+ max-src 1))
+        (Pointer.set! src src-len (Int.to-byte 0))))
+
+  ; Take back the unfinished text that starts at off.
+  (sig text-drop (Fn [Int] Unit))
+  (defn text-drop [off] (set! src-len (- off 1)))
+
+  (sig text-source (Fn [Int Int] Unit))
+  (defn text-source [off len]
+    (let [i 0]
+      (while (< i len)
+        (do (text-put (Pointer.get src (+ off i))) (set! i (+ i 1))))))
+
+  (sig text-cstr (Fn [(Ptr Byte)] Unit))
+  (defn text-cstr [s]
+    (let [i 0]
+      (while (/= (Pointer.get s i) (Int.to-byte 0))
+        (do (text-put (Pointer.get s i)) (set! i (+ i 1))))))
+
+  ; Append all of a file. False when it cannot be read, as for a directory.
+  (sig text-read (Fn [Int] Bool))
+  (defn text-read [fd]
+    (let [n 1]
+      (do (while (> n 0)
+            (do (check-room src-len max-src)
+                (set! n (sys-read fd (Pointer.add src src-len) (- max-src src-len)))
+                (when (> n 0) (set! src-len (+ src-len n)))))
+          (= n 0))))
+
+  ; Length of the directory of a file's path, up to and including the last slash.
+  (sig dir-len (Fn [Int] Int))
+  (defn dir-len [file]
+    (let [i (Pointer.get file-path-len file)]
+      (do (while (and (> i 0) (/= (Pointer.get src (+ (Pointer.get file-path file) (- i 1))) \/))
+            (set! i (- i 1)))
+          i)))
+
+  (sig is-absolute (Fn [Int] Bool))
+  (defn is-absolute [name] (= (Pointer.get src (value name)) \/))
+
+  ; The directory "a/b/" of length len without its last part: the length of "a/".
+  ; -1 if there is no part to take off, as in "", "/", "./" and "../".
+  (sig parent-len (Fn [Int Int] Int))
+  (defn parent-len [off len]
+    (let [i (- len 1)]
+      (do (while (and (> i 0) (/= (Pointer.get src (+ off (- i 1))) \/)) (set! i (- i 1)))
+          (if (or (or (< i 0) (source-is (+ off i) (- len i) "/"))
+                  (or (source-is (+ off i) (- len i) "./") (source-is (+ off i) (- len i) "../")))
+            -1
+            i))))
+
+  ; The two places to look for an included file: next to the file that includes
+  ; it, then in the standard library. "./" and "../" at the start of the name are
+  ; worked into the directory, so that a file does not get a second path that way.
+  (sig path-beside (Fn [Int Int] Int))
+  (defn path-beside [file name]
+    (let [off (text-begin) dir (Pointer.get file-path file) dlen (dir-len file)
+          n (value name) nlen (Pointer.get node-len name) going (not (is-absolute name))]
+      (do (when (is-absolute name) (set! dlen 0))
+          (while going
+            (cond (source-starts n nlen "./")
+                  (do (set! n (+ n 2)) (set! nlen (- nlen 2)))
+                  (and (source-starts n nlen "../") (>= (parent-len dir dlen) 0))
+                  (do (set! dlen (parent-len dir dlen)) (set! n (+ n 3)) (set! nlen (- nlen 3)))
+                  (set! going false)))
+          (text-source dir dlen)
+          (text-source n nlen)
+          off)))
+
+  (sig path-in-std (Fn [Int] Int))
+  (defn path-in-std [name]
+    (let [off (text-begin)]
+      (do (when (not (is-absolute name)) (do (text-cstr (sys-getenv "SLARP_STD")) (text-put \/)))
+          (text-source (value name) (Pointer.get node-len name))
+          off)))
+
+  ; File with this path, or -1. Paths are compared as written, not resolved.
+  (sig find-file (Fn [Int Int] Int))
+  (defn find-file [off len]
+    (let [i 0]
+      (do (while (and (< i file-count)
+                      (not (and (= len (Pointer.get file-path-len i))
+                                (same-bytes (Pointer.add src off)
+                                            (Pointer.add src (Pointer.get file-path i))
+                                            len))))
+            (set! i (+ i 1)))
+          (if (< i file-count) i -1))))
+
+  ; Read the open file with this path, and its forms, with the reader's position
+  ; in the including file put aside.
+  (sig include-file (Fn [Int Int Int Int] Unit))
+  (defn include-file [form fd path len]
+    (let [file file-count start (text-begin) ok (text-read fd)
+          saved-pos pos saved-line line saved-end src-end]
+      (do (sys-close fd)
+          (when (not ok) (die-source (line-of form) "cannot read" path len))
+          (text-end)
+          (check-room file max-files)
+          (Pointer.set! file-path file path)
+          (Pointer.set! file-path-len file len)
+          (set! file-count (+ file 1))
+          (set! pos start)
+          (set! line (+ (* file line-base) 1))
+          (set! src-end src-len)
+          (read-top)
+          (set! pos saved-pos)
+          (set! line saved-line)
+          (set! src-end saved-end))))
+
+  ; Include the file whose path was just written at off. False if there is none.
+  ; A file that was included before is not read again, so cycles end.
+  (sig include-path (Fn [Int Int] Bool))
+  (defn include-path [form off]
+    (let [len (- src-len off)]
+      (do (text-end)
+          (if (>= (find-file off len) 0)
+            (do (text-drop off) true)
+            (let [fd (from-c-int (sys-open (Pointer.add src off) 0))]
+              (if (< fd 0)
+                (do (text-drop off) false)
+                (do (include-file form fd off len) true)))))))
+
+  (sig include (Fn [Int] Unit))
+  (defn include [form]
+    (let [name (next (value form)) file (/ (line-of form) line-base)]
+      (do (when (or (/= (chain-len (value form)) 2)
+                    (or (/= (kind name) k-str) (= (Pointer.get node-len name) 0)))
+            (die (line-of form) "bad include"))
+          (when (not (include-path form (path-beside file name)))
+            (when (not (include-path form (path-in-std name)))
+              (die-source (line-of form) "include not found"
+                          (value name) (Pointer.get node-len name)))))))
+
+  ; Read the forms of the current file. Its first line may be for the system, as
+  ; in "#!/usr/bin/env slarp".
+  (sig read-top (Fn [] Unit))
+  (defn read-top []
+    (do (when (source-starts pos (- src-end pos) "#!")
+          (while (and (not (at-end)) (/= (peek) \newline)) (advance)))
+        (skip-blank)
+        (while (not (at-end))
+          (let [form (read-form)]
+            (do (if (and (= (kind form) k-list) (node-is (value form) "include"))
+                  (include form)
+                  (do (if (= top-last 0)
+                        (set! top-first form)
+                        (Pointer.set! node-next top-last form))
+                      (set! top-last form)))
+                (skip-blank))))))
+
+  ; Read the forms of the program, which is in src. The driver says where it came
+  ; from and where the standard library is; without, both are the current directory.
+  (sig read-program (Fn [] Unit))
+  (defn read-program []
+    (do (set! src-end src-len)
+        ; getenv gives null for a missing variable, and nothing here can test a
+        ; pointer for that. So give both a value first, unless they have one.
+        (sys-setenv "SLARP_FILE" "" 0)
+        (sys-setenv "SLARP_STD" "." 0)
+        (Pointer.set! file-path 0 (text-begin))
+        (text-cstr (sys-getenv "SLARP_FILE"))
+        (Pointer.set! file-path-len 0 (- src-len (Pointer.get file-path 0)))
+        (text-end)
+        (read-top))))

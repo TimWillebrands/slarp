@@ -118,7 +118,7 @@ any function. `printed` above is one.
 | `(list? x)` `(array? x)` `(symbol? x)` `(int? x)` `(string? x)` | What kind of form `x` is |
 | `(= a b)` `(/= a b)` | Whether two forms are written the same |
 | `(+ a b)` `-` `*` `/` `mod` `<` `<=` `>` `>=` | On numbers, in the compiler. A result has at most 18 digits, as a number you write |
-| `(str x)` | A string with `x` as you would write it |
+| `(str x)` | A string with `x` as you would write it, on one line and without comments. `'y` comes out as `(quote y)`, `1.5f64` as `1.5` |
 | `(Symbol.concat a b ...)` | One name out of names, numbers and strings |
 | `(gensym)` | A name that the program does not have |
 | `(macro-error "text")` | Rejects the program, with this text and the line of the call |
@@ -224,10 +224,16 @@ A macro in a [module](modules.md) is called from other places, and brings its mo
 So a macro can use the [private](modules.md#private) names of its module, and its caller
 still cannot.
 
-Two things are looked up where the call is. What a macro defines there is first of all
-for the names it wrote along with it, whatever else has that name: that is how
-`defcounter` above finds the `count#` it has just defined in `Stats`. And a name of the
-template that means nothing where the macro is.
+Two things are looked up where the call is:
+
+- What a macro defines there is first of all for the names it wrote along with it, whatever
+  else has that name. That is how `defcounter` above finds the `count#` it has just defined
+  in `Stats`. If it defines the name more than once, the nearest is meant, from the inside
+  out. A module it makes is what its own `use` means, and a macro it makes finds what was
+  defined along with it wherever that macro is called.
+- A name of the template that means nothing where the macro is.
+
+`private` holds for what a macro makes as if you had written it there by hand.
 
 ## When it goes wrong
 
@@ -264,5 +270,7 @@ can pass on, compare with `=` and write with `str`. It cannot calculate with it,
 `int?` is false for it.
 
 Limits: a template inside a template is not a template of its own. A macro that keeps
-making a call of itself stops with `macro expands without end`. What a macro builds can
-nest as deep as a program can, and no deeper.
+making a call of itself stops with `macro expands without end`, and one that goes on and on in
+its body with `macro runs too long`. A `defndynamic` can call itself about 1000 deep, less if the
+call is inside other forms. What a macro builds can nest as deep as a program can, and no deeper.
+The numbers are in [Limits](compiler.md#limits).

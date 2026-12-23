@@ -43,6 +43,8 @@ for a C `int`, `Float32` for `float` and `Float64` for `double`.
 
 - An unsuffixed integer has at most 18 digits. With a suffix you can write
   `-9223372036854775808i64`, `9223372036854775807i64` or `18446744073709551615u64`.
+- A `Float32` or `Float64` literal is the nearest value of its type, however many digits
+  you write. Halfway between two it is the one whose last bit is 0, as in C.
 - An integer literal must fit its type. Unsigned literals cannot have a minus sign.
 - Write a digit on each side of the decimal point and at least one after the
   exponent's optional sign. Both `2f32` and `2.0e+0f32` give the same value.

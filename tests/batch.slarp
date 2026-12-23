@@ -1,35 +1,94 @@
-; Usage: batch PATH ..., with slarpc.slarp next to it.
+; Usage: batch PATH ..., with the compiler in src/ next to it.
 ; Compiles PATH.slarp to PATH.mlir for every path, with the errors and the exit
 ; code in PATH.err. One process that forks, so that tests/mutants.slarp can run a
 ; broken compiler with lli: making an executable of each is slower, and macOS
 ; takes seconds to inspect a new one.
-(include "slarpc.slarp")
+;
+; If there is a PATH.want, that is what PATH.mlir and PATH.err together have to
+; be. At the first that is something else, no more are started: one failure is
+; enough to know that the tests notice a mutant. The paths after it get no
+; PATH.err.
+(include "src/slarpc.slarp")
 (include "../../../std/cmd.slarp") ; from build/run-mutants/N/
 
+(use Output)
+
 (def jobs 2)
+(def job-pid (static Int 2))          ; 0 for a job that is free
+(def job-err (static Int 2))          ; its PATH.err, open
+(def job-path (static (Ptr Byte) 2))
 
 (sig with-extension (Fn [(Ptr Byte) (Ptr Byte)] (Ptr Byte)))
 (defn with-extension [path extension]
   (do (cmd-reset) (cmd-arg path) (cmd-more extension) (cmd-get 0)))
 
-(sig start (Fn [(Ptr Byte)] Unit))
-(defn start [path]
-  (when (= (cmd-int (os-fork)) 0)
-    (let [in (file-open (with-extension path ".slarp")) out (file-create (with-extension path ".mlir"))
-          err (file-create (with-extension path ".err")) pid (cmd-int (os-fork))]
-      (do (when (= pid 0)
-            (do (cmd-streams in out err) (os-alarm 20) (compile) (sys-exit 0)))
-          (let [code (cmd-wait pid)]
-            (do (cond (= code 0) (os-write err "exit 0\n" 7)
-                      (= code 1) (os-write err "exit 1\n" 7)
-                      (os-write err "trapped\n" 8))
-                (os-exit 0)))))))
+(sig start (Fn [Int (Ptr Byte)] Unit))
+(defn start [job path]
+  (let [err (file-create (with-extension path ".err")) pid (cmd-int (os-fork))]
+    (do (when (= pid 0)
+          (do (cmd-streams (file-open (with-extension path ".slarp"))
+                           (file-create (with-extension path ".mlir"))
+                           err)
+              (os-alarm 20)
+              (compile)
+              (sys-exit 0)))
+        (Pointer.set! job-pid job pid)
+        (Pointer.set! job-err job err)
+        (Pointer.set! job-path job path))))
+
+(def text-limit 65536)
+(def want (static Byte 65536))
+(def got (static Byte 65536))
+
+; Read a file into a buffer, from `at` on. Returns where it ends, or -1 if there
+; is no such file.
+(sig load (Fn [(Ptr Byte) (Ptr Byte) Int] Int))
+(defn load [path buffer at]
+  (let [fd (file-open path) n at more 1]
+    (if (< fd 0)
+      -1
+      (do (while (and (> more 0) (< n text-limit))
+            (do (set! more (sys-read fd (Pointer.add buffer n) (- text-limit n)))
+                (when (> more 0) (set! n (+ n more)))))
+          (os-close fd)
+          n))))
+
+; Whether the results are what PATH.want says. Yes without one, and for a text
+; too long to hold: tests/run.slarp looks at all of them again.
+(sig as-wanted (Fn [(Ptr Byte)] Bool))
+(defn as-wanted [path]
+  (let [wanted (load (with-extension path ".want") want 0)]
+    (if (or (< wanted 0) (>= wanted text-limit))
+      true
+      ; One at a time: with-extension has one place for its result.
+      (let [output (load (with-extension path ".mlir") got 0)
+            n (load (with-extension path ".err") got output) i 0]
+        (if (/= n wanted)
+          false
+          (do (while (and (< i n) (= (Pointer.get got i) (Pointer.get want i))) (set! i (+ i 1)))
+              (= i n)))))))
+
+; A compiler that has stopped. Returns whether to go on.
+(sig finish (Fn [Int Int] Bool))
+(defn finish [pid code]
+  (let [job (if (= (Pointer.get job-pid 0) pid) 0 1) err (Pointer.get job-err job)]
+    (do (cond (= code 0) (os-write err "exit 0\n" 7)
+              (= code 1) (os-write err "exit 1\n" 7)
+              (= code 142) (os-write err "timed out\n" 10) ; the alarm
+              (os-write err "trapped\n" 8))
+        (os-close err)
+        (Pointer.set! job-pid job 0)
+        (as-wanted (Pointer.get job-path job)))))
 
 (sig main (Fn [Int (Ptr (Ptr Byte))] Int))
 (defn main [argc argv]
-  (let [i 1 running 0]
-    (do (while (or (< i (cmd-int argc)) (> running 0))
-          (if (and (< i (cmd-int argc)) (< running jobs))
-            (do (start (Pointer.get argv i)) (set! i (+ i 1)) (set! running (+ running 1)))
-            (do (cmd-wait-pid -1) (set! running (- running 1)))))
+  (let [i 1 running 0 go true]
+    (do (while (or (and go (< i (cmd-int argc))) (> running 0))
+          (if (and go (and (< i (cmd-int argc)) (< running jobs)))
+            (do (start (if (= (Pointer.get job-pid 0) 0) 0 1) (Pointer.get argv i))
+                (set! i (+ i 1))
+                (set! running (+ running 1)))
+            (let [pid (cmd-wait-pid -1)]
+              (do (when (not (finish pid cmd-code)) (set! go false))
+                  (set! running (- running 1))))))
         0)))

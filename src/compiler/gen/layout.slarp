@@ -1,0 +1,158 @@
+; How a sum type lies in memory.
+(defmodule Gen.Layout
+  (use Tables Output Numbers Types Instructions)
+  (private type-size type-align layout-variant emit-view-type fill-sum emit-if-variant
+           variant-managed emit-drop-or-copy-variant emit-drop-or-copy-data)
+
+  ; A sum is a tag followed by the fields of one variant. Each variant has a view,
+  ; the struct {tag, fields...}, and all views start at the same address, so small
+  ; fields also fill the padding after the tag. As a value a sum is an array of
+  ; integers the size of its largest view: no padding of its own, and every byte
+  ; is copied. Storage starts out zero and fields are written through a view.
+  ; Sizes are needed before LLVM knows them, so they are computed here for a
+  ; 64-bit target. A struct is laid out as the view of its only variant, untagged.
+
+  (def type-size (static Int 10000))  ; struct and sum
+  (def type-align (static Int 10000))
+
+  (sig size-of (Fn [Int] Int))
+  (defn size-of [t]
+    (cond (is-data t) (Pointer.get type-size t)
+          (= (ty-kind t) ty-array) 24
+          (= (ty-kind t) ty-fn) 16
+          (align-of t)))
+
+  (sig align-of (Fn [Int] Int))
+  (defn align-of [t]
+    (cond (= t t-bool) 1
+          (numeric t) (/ (Pointer.get num-bits t) 8)
+          (is-data t) (Pointer.get type-align t)
+          8))
+
+  (sig round-up (Fn [Int Int] Int))
+  (defn round-up [n align] (* (/ (+ n (- align 1)) align) align))
+
+  ; One byte, unless there are more variants than that can tell apart.
+  (sig tag-type (Fn [Int] Int))
+  (defn tag-type [t] (if (> (Pointer.get type-variants t) 256) t-int t-byte))
+
+  ; Where the fields of `variant` end when they start at `offset`. Widens the
+  ; alignment of t to that of the fields.
+  (sig layout-variant (Fn [Int Int Int] Int))
+  (defn layout-variant [t variant offset]
+    (let [f (Pointer.get variant-field variant) end (+ f (Pointer.get variant-fields variant))
+          at offset]
+      (do (while (< f end)
+            (let [ft (Pointer.get field-type f)]
+              (do (when (> (align-of ft) (Pointer.get type-align t))
+                    (Pointer.set! type-align t (align-of ft)))
+                  (set! at (+ (round-up at (align-of ft)) (size-of ft)))
+                  (set! f (+ f 1)))))
+          at)))
+
+  ; Size and alignment of a struct or sum whose fields are known.
+  (sig layout-type (Fn [Int] Unit))
+  (defn layout-type [t]
+    (let [v (Pointer.get type-variant t) end (+ v (Pointer.get type-variants t))
+          start (if (= (ty-kind t) ty-sum) (size-of (tag-type t)) 0) size start]
+      (do (Pointer.set! type-align t (if (= start 0) 1 start))
+          (while (< v end)
+            (let [at (layout-variant t v start)]
+              (do (when (> at size) (set! size at))
+                  (set! v (+ v 1)))))
+          (Pointer.set! type-size t (round-up size (Pointer.get type-align t))))))
+
+  (sig emit-sum-type (Fn [Int] Unit))
+  (defn emit-sum-type [t]
+    (let [align (Pointer.get type-align t)]
+      (do (emit "!llvm.array<") (emit-int (/ (Pointer.get type-size t) align))
+          (emit " x i") (emit-int (* align 8)) (emit ">"))))
+
+  (sig emit-view-type (Fn [Int Int] Unit))
+  (defn emit-view-type [t variant]
+    (let [f (Pointer.get variant-field variant) end (+ f (Pointer.get variant-fields variant))]
+      (if (= (ty-kind t) ty-struct)
+        (emit-data-type t)
+        (do (emit "!llvm.struct<(") (emit-type (tag-type t))
+            (while (< f end)
+              (do (emit ", ") (emit-type (Pointer.get field-type f)) (set! f (+ f 1))))
+            (emit ")>")))))
+
+  ; Reference to field f of `variant`, for the struct or sum of type t at p.
+  (sig emit-field (Fn [Int Int Int Int] Int))
+  (defn emit-field [p t variant f]
+    (let [v (fresh (make-type ty-ref (Pointer.get field-type f)))
+          index (+ (- f (Pointer.get variant-field variant)) (if (= (ty-kind t) ty-sum) 1 0))]
+      (do (emit "llvm.getelementptr ") (emit-val p) (emit "[0, ") (emit-int index)
+          (emit "] : (!llvm.ptr) -> !llvm.ptr, ") (emit-view-type t variant) (put \newline)
+          v)))
+
+  ; Build a sum in the slot from the field values in arg-val, from `base` on.
+  ; Zero first: that defines the padding and what a smaller variant leaves unused.
+  (sig fill-sum (Fn [Int Int Int Int] Unit))
+  (defn fill-sum [slot t variant base]
+    (let [f (Pointer.get variant-field variant) i 0]
+      (do (emit-store (emit-zero t) slot)
+          (emit-store (emit-const (tag-type t) (- variant (Pointer.get type-variant t))) slot)
+          (while (< i (Pointer.get variant-fields variant))
+            (do (emit-store (Pointer.get arg-val (+ base i)) (emit-field slot t variant (+ f i)))
+                (set! i (+ i 1)))))))
+
+  (sig emit-sum (Fn [Int Int Int] Int))
+  (defn emit-sum [t variant base]
+    (let [slot (new-slot t)]
+      (do (fill-sum slot t variant base) (emit-load slot t))))
+
+  ; Open the code that only runs when the tag is that of `variant`.
+  (sig emit-if-variant (Fn [Int Int Int] Unit))
+  (defn emit-if-variant [tag t variant]
+    (emit-if (emit-binary t-bool "arith.cmpi " "eq," tag
+                          (emit-const (tag-type t) (- variant (Pointer.get type-variant t))))))
+
+  (sig variant-managed (Fn [Int] Bool))
+  (defn variant-managed [variant]
+    (let [f (Pointer.get variant-field variant) end (+ f (Pointer.get variant-fields variant))]
+      (do (while (and (< f end) (not (managed (Pointer.get field-type f)))) (set! f (+ f 1)))
+          (< f end))))
+
+  ; Drop the managed fields of `variant` at p, or with `to` /= 0 store deep copies
+  ; of them at `to` instead.
+  (sig emit-drop-or-copy-variant (Fn [Int Int Int Int] Unit))
+  (defn emit-drop-or-copy-variant [p t variant to]
+    (let [f (Pointer.get variant-field variant) end (+ f (Pointer.get variant-fields variant))]
+      (while (< f end)
+        (let [ft (Pointer.get field-type f)]
+          (do (when (managed ft)
+                (if (= to 0)
+                  (emit-drop (emit-field p t variant f) ft)
+                  (emit-store (emit-copy (emit-field p t variant f) ft)
+                              (emit-field to t variant f))))
+              (set! f (+ f 1)))))))
+
+  ; The same for the variant that the struct or sum at p holds. Zero is variant 0
+  ; with zero fields, so dropping it still does nothing.
+  (sig emit-drop-or-copy-data (Fn [Int Int Int] Unit))
+  (defn emit-drop-or-copy-data [p t to]
+    (let [v (Pointer.get type-variant t) end (+ v (Pointer.get type-variants t))]
+      (if (= (ty-kind t) ty-struct)
+        (emit-drop-or-copy-variant p t v to)
+        (let [tag (emit-load p (tag-type t))]
+          (while (< v end)
+            (do (when (variant-managed v)
+                  (do (emit-if-variant tag t v)
+                      (emit-drop-or-copy-variant p t v to)
+                      (emit "  }\n")))
+                (set! v (+ v 1))))))))
+
+  (sig emit-drop-data (Fn [Int Int] Unit))
+  (defn emit-drop-data [p t] (emit-drop-or-copy-data p t 0))
+
+  ; Copy all bytes, then replace what is managed by deep copies.
+  (sig emit-copy-data (Fn [Int Int] Int))
+  (defn emit-copy-data [p t]
+    (let [one (emit-const t-int 1) to (fresh (type-of p))]
+      (do (emit "llvm.alloca ") (emit-val one) (emit " x ") (emit-type t)
+          (emit " : (i64) -> !llvm.ptr\n")
+          (emit-store (emit-load p t) to)
+          (emit-drop-or-copy-data p t to)
+          (emit-load to t)))))

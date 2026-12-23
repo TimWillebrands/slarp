@@ -33,8 +33,10 @@ Every [top-level form](syntax.md#top-level) can stand in a module, except `inclu
 A module is nothing more than its prefix:
 
 - You can open it again, in the same file or another: a second `(defmodule Geo ...)` adds to it.
-- `(defn Geo.area [p] ...)` at the top level is in `Geo` too. That is how the
-  [library](library.md) defines `Array.map` and `String.append`.
+- `(defn Geo.area [p] ...)` at the top level defines a name in `Geo` too: `Geo` can call it
+  `area`. But its body is not inside `Geo`: it has to write `Geo.scale` in full, and cannot name what
+  is [private](#private) to `Geo`. That is how the [library](library.md) defines
+  `Array.map` and `String.append`.
 - It has no file of its own. A file can hold many modules, and a module can be spread
   over files. `include` still decides what is part of the program.
 - It costs nothing. The program is compiled as if you had written every name in full.
@@ -94,7 +96,8 @@ warm!
   `Pointer`, `Int` and `Byte`, with their built-in functions.
 - Your own names come first. With `(use Array)` and your own `length`, `length` is yours.
 - A name that two modules in use both have is rejected: `ambiguous, in more than one used
-  module`. Write the prefix for that one.
+  module`. Write the prefix for that one. A [private](#private) name that you cannot use
+  does not count.
 
 ## Private
 
@@ -125,4 +128,6 @@ again is inside.
 ## C functions
 
 `(register puts (Fn [(Ptr Byte)] Int))` in a module `C` defines `C.puts`, and still
-[calls](c.md#call-a-c-function) the C function `puts`.
+[calls](c.md#call-a-c-function) the C function `puts`. So does `(register C.puts ...)` at the top
+level: without a linker name of its own, it is what comes after the last dot. For a C function
+with a dot in its name, write that name as a string.

@@ -1,0 +1,62 @@
+; Second round: open every defmodule, until only definitions are left.
+(defmodule Expand.Flatten
+  (use Tables Diagnostics Nodes Reader Source State Names Macros Survey)
+  (private ns-keep ns-flatten-form)
+
+  (sig ns-enter (Fn [Int] Unit))
+  (defn ns-enter [n]
+    (do (set! ns-depth (+ ns-depth 1))
+        (when (> ns-depth max-nesting) (die (line-of n) "nested too deeply"))))
+
+  ; Top-level form f is part of the program as the rest of the compiler sees it.
+  (sig ns-keep (Fn [Int Int] Unit))
+  (defn ns-keep [f c]
+    (do (Pointer.set! node-ctx f c)
+        (Pointer.set! node-next f 0)
+        (if (= top-last 0) (set! top-first f) (Pointer.set! node-next top-last f))
+        (set! top-last f)))
+
+  ; The forms from `first` on, in context c, or each at the top level of its file
+  ; if that is 0. A form that is not `fresh` has been surveyed.
+  (sig ns-flatten (Fn [Int Int Bool] Unit))
+  (defn ns-flatten [first c fresh]
+    (let [f first]
+      (while (/= f 0)
+        (let [after (next f)]
+          (do (ns-flatten-form f (if (= c 0) (ctx-of-file (/ (line-of f) line-base)) c) fresh)
+              (set! f after))))))
+
+  ; Top-level form f: expand it if it is a macro call, open it if it is a module
+  ; or a do, keep it if it defines something. A macro can make any of these.
+  (sig ns-flatten-form (Fn [Int Int Bool] Unit))
+  (defn ns-flatten-form [f c fresh]
+    (do (ns-enter f)
+        (set! cur-ctx c)
+        (let [new (or (mx-expand f in-top) fresh) head (if (= (kind f) k-list) (value f) 0)]
+          (cond (node-is head "defmodule")
+                (do (when new (ns-survey f c))
+                    (ns-flatten (next (next head)) (Pointer.get node-ctx f) false))
+                (node-is head "do") (ns-flatten (next head) c new)
+                (or (or (node-is head "use") (node-is head "private"))
+                    (or (node-is head "defmacro") (node-is head "defndynamic")))
+                (when new (ns-survey f c))
+                (do (when new (ns-survey f c)) (ns-keep f c))))
+        (set! ns-depth (- ns-depth 1))))
+
+  (sig ns-check-uses (Fn [] Unit))
+  (defn ns-check-uses []
+    (let [i 0]
+      (while (< i use-count)
+        (do (when (not (ns-module-exists (ns-used-module i)))
+              (die-sym (Pointer.get use-line i) "unknown module" (Pointer.get use-sym i)))
+            (set! i (+ i 1))))))
+
+  (sig ns-check-privates (Fn [] Unit))
+  (defn ns-check-privates []
+    (let [i 0]
+      (while (< i private-count)
+        (let [q (Pointer.get private-sym i)]
+          (do (when (not (or (or (Pointer.get ns-value q) (/= (Pointer.get ns-typeform q) 0))
+                             (/= (Pointer.get ns-macro q) 0)))
+                (die-sym (Pointer.get private-line i) "unbound symbol" q))
+              (set! i (+ i 1))))))))
