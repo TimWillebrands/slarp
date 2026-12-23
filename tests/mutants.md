@@ -914,8 +914,13 @@ Also without inference.
 ## use: for its own context
 
 ```diff
--(do (when (= (Pointer.get use-ctx i) level)
-+(do (when true
+-          (let [at (Pointer.get ctx-uses level)]
++          (let [at (if (= use-count 0) 0 1)]
+```
+
+```diff
+-                      (set! at (Pointer.get use-next (- at 1)))))
++                      (set! at (if (< at use-count) (+ at 1) 0))))
 ```
 
 ## use: top level first
@@ -968,7 +973,7 @@ Also without inference.
 ## names: a form is a form
 
 ```diff
--              (and (= (kind head) k-sym) (/= (classify (value head)) f-call)) (ns-walk-all a)
+-              (/= form f-call) (ns-walk-all a)
 ```
 
 ## names: true is true
@@ -1154,8 +1159,7 @@ Also without inference.
 ## use: an empty module
 
 ```diff
--        (while (and (not found) (< i ctx-count))
-+        (while false
+-              (ns-note-module (Pointer.get sym-off q) (Pointer.get sym-len q))
 ```
 
 ## names: local ends with its form
@@ -1250,15 +1254,15 @@ Also without inference.
 ## macro: name is free
 
 ```diff
--          (do (when (or (or (/= (classify q) f-call) (ns-is-top word))
+-          (do (when (or (or (/= (ns-classify q) f-call) (ns-is-top word))
 +          (do (when (or (or false false)
 ```
 
 ## macro: no top-level word in a module
 
 ```diff
--          (do (when (or (or (/= (classify q) f-call) (ns-is-top word))
-+          (do (when (or (or (/= (classify q) f-call) (ns-is-top q))
+-          (do (when (or (or (/= (ns-classify q) f-call) (ns-is-top word))
++          (do (when (or (or (/= (ns-classify q) f-call) (ns-is-top q))
 ```
 
 ## macro: not also a function
@@ -1416,10 +1420,8 @@ Also without inference.
 ## names: cast takes a type
 
 ```diff
--              (or (node-is head "the") (node-is head "cast"))
--              (when (/= a 0) (do (ns-walk-type a) (ns-walk-all (next a))))
-+              (node-is head "the")
-+              (when (/= a 0) (do (ns-walk-type a) (ns-walk-all (next a))))
+-              (or (= form f-the) (= form f-cast))
++              (= form f-the)
 ```
 
 ## macro: a number keeps its type

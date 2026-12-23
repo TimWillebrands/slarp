@@ -175,11 +175,30 @@
         (Pointer.set! out out-len c)
         (set! out-len (+ out-len 1)))))
 
+; Copy text s to `to` from `at` on. Returns where it ends.
+(sig copy-out (Fn [(Ptr Byte) Int (Ptr Byte)] Int))
+(defn copy-out [to at s]
+  (let [i 0]
+    (do (while (/= (Pointer.get s i) (Int.to-byte 0))
+          (do (check-room (+ at i) max-out)
+              (Pointer.set! to (+ at i) (Pointer.get s i))
+              (set! i (+ i 1))))
+        (+ at i))))
+
 (sig emit (Fn [(Ptr Byte)] Unit))
 (defn emit [s]
-  (let [i 0]
-    (while (/= (Pointer.get s i) (Int.to-byte 0))
-      (do (put (Pointer.get s i)) (set! i (+ i 1))))))
+  (if to-body
+    (set! body-len (copy-out body body-len s))
+    (set! out-len (copy-out out out-len s))))
+
+; Add the body of a finished function to the output.
+(sig emit-body (Fn [] Unit))
+(defn emit-body []
+  (let [i 0 at out-len]
+    (do (check-room (+ out-len body-len) max-out)
+        (while (< i body-len)
+          (do (Pointer.set! out (+ at i) (Pointer.get body i)) (set! i (+ i 1))))
+        (set! out-len (+ at body-len)))))
 
 (sig emit-int (Fn [Int] Unit))
 (defn emit-int [n]
@@ -262,25 +281,63 @@
           (set! i (+ i 1)))
         (= i len))))
 
+; Symbols by the hash of their text: the last one in each bucket, and the one
+; before it. Both hold the symbol plus one, 0 is none.
+(def max-buckets 16381)
+(def ns-form (static Int 20000)) ; classify, kept while the expander runs
+(def sym-bucket (static Int 16381))
+(def sym-before (static Int 20000))
+
+(sig bucket-of (Fn [Int Int] Int))
+(defn bucket-of [off len]
+  (let [i 0 h len]
+    (do (while (< i len)
+          (do (set! h (mod (+ (* h 31) (Byte.to-int (Pointer.get src (+ off i)))) 1000000007))
+              (set! i (+ i 1))))
+        (mod h max-buckets))))
+
+; Symbol with this text in bucket b, or -1.
+(sig find-in (Fn [Int Int Int] Int))
+(defn find-in [b off len]
+  (let [i (Pointer.get sym-bucket b)]
+    (do (while (and (/= i 0)
+                    (not (and (= len (Pointer.get sym-len (- i 1)))
+                              (same-bytes (Pointer.add src off)
+                                          (Pointer.add src (Pointer.get sym-off (- i 1)))
+                                          len))))
+          (set! i (Pointer.get sym-before (- i 1))))
+        (- i 1))))
+
 (sig intern (Fn [Int Int] Int))
 (defn intern [off len]
-  (let [i 0]
-    (do (while (and (< i sym-count)
-                    (not (and (= len (Pointer.get sym-len i))
-                              (same-bytes (Pointer.add src off)
-                                          (Pointer.add src (Pointer.get sym-off i))
-                                          len))))
-          (set! i (+ i 1)))
-        (when (= i sym-count)
-          (do (check-room i max-syms)
-              (set! sym-count (+ i 1))
-              (Pointer.set! sym-off i off)
-              (Pointer.set! sym-len i len)))
-        i)))
+  (let [b (bucket-of off len) i (find-in b off len)]
+    (if (>= i 0)
+      i
+      (let [s sym-count]
+        (do (check-room s max-syms)
+            (set! sym-count (+ s 1))
+            (Pointer.set! sym-off s off)
+            (Pointer.set! sym-len s len)
+            (Pointer.set! ns-form s 0)
+            (Pointer.set! sym-before s (Pointer.get sym-bucket b))
+            (Pointer.set! sym-bucket b (+ s 1))
+            s)))))
+
+; Take back the newest symbol.
+(sig unintern (Fn [] Unit))
+(defn unintern []
+  (let [s (- sym-count 1) b (bucket-of (Pointer.get sym-off s) (Pointer.get sym-len s))]
+    (do (Pointer.set! sym-bucket b (Pointer.get sym-before s))
+        (set! sym-count s))))
 
 (sig source-is (Fn [Int Int (Ptr Byte)] Bool))
 (defn source-is [off len text]
-  (and (= len (str-len text)) (same-bytes (Pointer.add src off) text len)))
+  (let [i 0]
+    (do (while (and (< i len)
+                    (and (/= (Pointer.get text i) (Int.to-byte 0))
+                         (= (Pointer.get text i) (Pointer.get src (+ off i)))))
+          (set! i (+ i 1)))
+        (and (= i len) (= (Pointer.get text len) (Int.to-byte 0))))))
 
 (sig sym-is (Fn [Int (Ptr Byte)] Bool))
 (defn sym-is [s text]
@@ -2586,9 +2643,7 @@
               (emit "\n}\n"))))
       (set! to-body false)
       (set! capture-count 0)
-      (let [i 0]
-        (while (< i body-len)
-          (do (put (Pointer.get body i)) (set! i (+ i 1)))))
+      (emit-body)
       (when (> (Pointer.get lambda-caps q) 0)
         (do (emit-env-drop q) (emit-env-copy q))))))
 
@@ -4395,9 +4450,7 @@
               (emit "  func.return ") (emit-val v) (emit " : ") (emit-type ret)
               (emit "\n}\n"))))
       (set! to-body false)
-      (let [i 0]
-        (while (< i body-len)
-          (do (put (Pointer.get body i)) (set! i (+ i 1)))))
+      (emit-body)
       (emit-lambdas))))
 
 ; A defn in its turn: infer what is not known yet, then generate it, unless it
@@ -4913,7 +4966,9 @@
 (def ctx-off (static Int 10000))     ; "A.B" in src
 (def ctx-len (static Int 10000))     ; 0: the top level of a file
 (def ctx-parent (static Int 10000))  ; the context around it, 0 for a file
-(def ctx-uses (static Int 10000))    ; number of modules in use
+(def ctx-uses (static Int 10000))    ; the first use in it plus one, or 0
+(def ctx-last-use (static Int 10000))
+(def use-next (static Int 10000))    ; the next one in the same context plus one, or 0
 (def file-ctx (static Int 1000))
 (def node-ctx (static Int 500000))   ; symbol: where it was written. Top-level form: where it is
 ; Who wrote a symbol. A local binds the names of its writer only.
@@ -4930,6 +4985,7 @@
 (def ns-typeform (static Int 20000))  ; its deftype, or 0
 (def ns-macro (static Int 20000))     ; its defmacro or defndynamic, or 0
 (def ns-dynamic (static Bool 20000))  ; that is a defndynamic
+(def ns-module (static Bool 20000))   ; there is something in the module with this name
 (def ns-private (static Int 20000))   ; for the module with a name this long, 0: for all
 (def ns-def-mark (static Int 20000))  ; who wrote the name in its definition
 (def ns-made-by (static Bool 4096))   ; did the expansion with this mark, mod 4096, define anything
@@ -5014,10 +5070,7 @@
 
 ; Symbol with this text, or -1.
 (sig find-sym (Fn [Int Int] Int))
-(defn find-sym [off len]
-  (let [i 0]
-    (do (while (and (< i sym-count) (not (source-is-sym off len i))) (set! i (+ i 1)))
-        (if (< i sym-count) i -1))))
+(defn find-sym [off len] (find-in (bucket-of off len) off len))
 
 (sig new-ctx (Fn [Int Int Int] Int))
 (defn new-ctx [off len parent]
@@ -5086,13 +5139,20 @@
         -1)
       -1)))
 
+; Which built-in form a name is, looked up once. The expander runs before any type
+; is declared, so what classify says does not change under it.
+(sig ns-classify (Fn [Int] Int))
+(defn ns-classify [s]
+  (do (when (= (Pointer.get ns-form s) 0) (Pointer.set! ns-form s (classify s)))
+      (Pointer.get ns-form s)))
+
 ; Is q the name of something? A type counts where a value is asked for too.
 (sig ns-defined (Fn [Int Bool] Bool))
 (defn ns-defined [q types]
   (or (/= (Pointer.get ns-typeform q) 0)
       (and (not types)
            (or (or (Pointer.get ns-value q) (/= (Pointer.get ns-macro q) 0))
-               (or (/= (classify q) f-call) (>= (ns-member-of q) 0))))))
+               (or (/= (ns-classify q) f-call) (>= (ns-member-of q) 0))))))
 
 ; The name s in the module with this name, or -1 if it has none. A symbol that
 ; was only made to ask is taken back.
@@ -5106,7 +5166,7 @@
         (set! q (intern off (- src-len off)))
         (if (ns-defined q types)
           (do (when (< q before) (text-drop off)) q)
-          (do (set! sym-count before) (text-drop off) -1)))))
+          (do (when (> sym-count before) (unintern)) (text-drop off) -1)))))
 
 ; "A.B" without its last part: the length of "A", or 0.
 (sig ns-outer (Fn [Int Int] Int))
@@ -5127,26 +5187,22 @@
 ; Is there anything in a module called u? An empty defmodule counts.
 (sig ns-module-exists (Fn [Int] Bool))
 (defn ns-module-exists [u]
-  (let [i 0 off (Pointer.get sym-off u) len (Pointer.get sym-len u)
-        found (or (/= (Pointer.get ns-typeform u) 0)
-                  (or (or (sym-is u "Array") (sym-is u "Pointer"))
-                      (or (sym-is u "Int") (sym-is u "Byte"))))]
-    (do (while (and (not found) (< i sym-count))
-          (do (set! found
-                    (and (and (> (Pointer.get sym-len i) len)
-                              (= (Pointer.get src (+ (Pointer.get sym-off i) len)) \.))
-                         (and (same-bytes (Pointer.add src (Pointer.get sym-off i))
-                                          (Pointer.add src off) len)
-                              (or (or (Pointer.get ns-value i) (/= (Pointer.get ns-typeform i) 0))
-                                  (/= (Pointer.get ns-macro i) 0)))))
-              (set! i (+ i 1))))
-        (set! i 1)
-        (while (and (not found) (< i ctx-count))
-          (do (set! found (and (= (Pointer.get ctx-len i) len)
-                               (same-bytes (Pointer.add src (Pointer.get ctx-off i))
-                                           (Pointer.add src off) len)))
-              (set! i (+ i 1))))
-        found)))
+  (or (or (/= (Pointer.get ns-typeform u) 0) (Pointer.get ns-module u))
+      (or (or (sym-is u "Array") (sym-is u "Pointer"))
+          (or (sym-is u "Int") (sym-is u "Byte")))))
+
+; There is something in the module with this name, and so in those around it.
+(sig ns-note-module (Fn [Int Int] Unit))
+(defn ns-note-module [off len]
+  (let [n len]
+    (while (> n 0)
+      (let [m (intern off n)]
+        (do (set! n (if (Pointer.get ns-module m) 0 (ns-outer off n)))
+            (Pointer.set! ns-module m true))))))
+
+(sig ns-note-in (Fn [Int] Unit))
+(defn ns-note-in [q]
+  (ns-note-module (Pointer.get sym-off q) (ns-outer (Pointer.get sym-off q) (Pointer.get sym-len q))))
 
 ; The module called u, as seen from context c: in the module that c is, or
 ; in one around that. -1 if there is none.
@@ -5162,7 +5218,7 @@
                 (let [q (intern text (- src-len text))]
                   (if (ns-module-exists q)
                     (do (when (< q before) (text-drop text)) (set! found q))
-                    (do (set! sym-count before) (text-drop text))))
+                    (do (when (> sym-count before) (unintern)) (text-drop text))))
                 (set! len (ns-outer off len)))))
         found)))
 
@@ -5187,9 +5243,9 @@
 (defn ns-in-uses [s c types line]
   (let [level c found -1]
     (do (while (and (/= level 0) (< found 0))
-          (let [i 0]
-            (do (while (< i use-count)
-                  (do (when (= (Pointer.get use-ctx i) level)
+          (let [at (Pointer.get ctx-uses level)]
+            (do (while (/= at 0)
+                  (do (let [i (- at 1)]
                         (let [u (ns-used-module i)
                               q (ns-find (Pointer.get sym-off u) (Pointer.get sym-len u) s types)]
                           (do (when (and (>= q 0) (and (>= found 0) (/= q found)))
@@ -5199,7 +5255,7 @@
                               (when (and (>= q 0)
                                          (or (< found 0) (/= (Pointer.get ns-macro q) 0)))
                                 (set! found q)))))
-                      (set! i (+ i 1))))
+                      (set! at (Pointer.get use-next (- at 1)))))
                 (set! level (Pointer.get ctx-parent level)))))
         found)))
 
@@ -5229,7 +5285,7 @@
 (sig ns-lookup (Fn [Int Int Bool Int] Int))
 (defn ns-lookup [s c types line]
   (cond (and (= (Pointer.get ctx-len c) 0) (not (ns-uses c))) s
-        (and (not types) (/= (classify s) f-call)) s
+        (and (not types) (/= (ns-classify s) f-call)) s
         (and types (ns-is-type-word s)) s
         (let [found (ns-in-modules s c types)]
           (cond (>= found 0) found
@@ -5278,7 +5334,7 @@
 (sig ns-own (Fn [Int Int Bool] Int))
 (defn ns-own [s mark types]
   (if (and (and (> mark 1) (Pointer.get ns-made-by (mod mark 4096)))
-           (not (if types (ns-is-type-word s) (/= (classify s) f-call))))
+           (not (if types (ns-is-type-word s) (/= (ns-classify s) f-call))))
     (let [q (if (= (Pointer.get ctx-len cur-ctx) 0) s (ns-in-modules s cur-ctx types))
           by (cond (or (< q 0) (not (ns-defined q types))) -1
                    (= (Pointer.get ns-def-mark q) mark) q
@@ -6017,6 +6073,7 @@
               m (new-ctx (Pointer.get sym-off q) (Pointer.get sym-len q) c)
               child (next name)]
           (do (Pointer.set! node-ctx f m)
+              (ns-note-module (Pointer.get sym-off q) (Pointer.get sym-len q))
               (while (/= child 0) (do (ns-survey child m) (set! child (next child)))))))))
 
 ; (use Module...)
@@ -6033,7 +6090,10 @@
               (Pointer.set! use-sym use-count (value name))
               (Pointer.set! use-line use-count (line-of f))
               (set! use-count (+ use-count 1))
-              (Pointer.set! ctx-uses c (+ (Pointer.get ctx-uses c) 1))
+              (if (= (Pointer.get ctx-uses c) 0)
+                (Pointer.set! ctx-uses c use-count)
+                (Pointer.set! use-next (- (Pointer.get ctx-last-use c) 1) use-count))
+              (Pointer.set! ctx-last-use c use-count)
               (set! name (next name)))))))
 
 ; (private name...)
@@ -6069,13 +6129,14 @@
                 (die (line-of f) "bad parameters"))
               (set! p (next p))))
         (let [q (ns-qualify c (value name)) word (ns-word q)]
-          (do (when (or (or (/= (classify q) f-call) (ns-is-top word))
+          (do (when (or (or (/= (ns-classify q) f-call) (ns-is-top word))
                         (or (/= (Pointer.get ns-macro q) 0) (Pointer.get ns-value q)))
                 (die-sym (line-of f) "already defined" q))
               ; the functions of the compiler keep their names in a macro
               (when (and (node-is (value f) "defndynamic") (/= (dy-classify word) d-call))
                 (die-sym (line-of f) "already defined" q))
               (Pointer.set! ns-macro q f)
+              (ns-note-in q)
               (Pointer.set! ns-dynamic q (node-is (value f) "defndynamic"))
               (let [own (Pointer.get node-mark (value f)) other 0]
                 (do (when (/= own 0)
@@ -6092,6 +6153,7 @@
         (if (node-is (value f) "deftype")
           (Pointer.set! ns-typeform q f)
           (Pointer.set! ns-value q true))
+        (ns-note-in q)
         (when (> (Pointer.get node-mark name) 1)
           (do (Pointer.set! ns-def-mark q (Pointer.get node-mark name))
               (Pointer.set! ns-made-by (mod (Pointer.get node-mark name) 4096) true)))
@@ -6330,17 +6392,18 @@
 
 (sig ns-walk-list (Fn [Int] Unit))
 (defn ns-walk-list [head]
-  (let [a (next head) depth bound-count]
-    (do (cond (node-is head "let") (ns-walk-let a)
-              (node-is head "fn")
+  (let [a (next head) depth bound-count
+        form (if (= (kind head) k-sym) (ns-classify (value head)) f-call)]
+    (do (cond (= form f-let) (ns-walk-let a)
+              (= form f-fn)
               (do (when (= (kind a) k-arr) (ns-bind-all (value a)))
                   (ns-walk-all (next a)))
-              (or (node-is head "match") (node-is head "match-ref"))
+              (or (= form f-match) (= form f-match-ref))
               (when (/= a 0) (do (ns-walk a) (ns-walk-cases (next a))))
-              (or (node-is head "the") (node-is head "cast"))
+              (or (= form f-the) (= form f-cast))
               (when (/= a 0) (do (ns-walk-type a) (ns-walk-all (next a))))
               ; a built-in form is that also where a local has its name
-              (and (= (kind head) k-sym) (/= (classify (value head)) f-call)) (ns-walk-all a)
+              (/= form f-call) (ns-walk-all a)
               (ns-walk-all head))
         (set! bound-count depth))))
 
@@ -6413,9 +6476,9 @@
         (while (/= f 0)
           (do (ns-survey f (ctx-of-file (/ (line-of f) line-base))) (set! f (next f))))
         (ns-flatten first 0 false)
+        (set! ns-final true)
         (ns-check-uses)
         (ns-check-privates)
-        (set! ns-final true)
         (set! f top-first)
         (while (/= f 0) (do (ns-walk-top f) (set! f (next f)))))))
 
