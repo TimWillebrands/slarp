@@ -86,6 +86,7 @@ macro made, or one that had the name of something a macro meant.
 | `unknown module` | `use` of a module that no `defmodule` or type makes | A typo, or a missing `include` |
 | `ambiguous, in more than one used module` | Two modules [in use](modules.md#use) have this name | Write the prefix |
 | `bad argument in macro` | The code of a macro got a form it cannot work with, such as `car` of a number, or made a number of more than 18 digits. It says which function | Test first, with `list?` or `empty?` |
+| `macro runs too long` | Macros evaluated more than 10,000,000 forms, all together. Often a `defndynamic` that calls itself twice, and each of those twice again | Bind a result with `let`, and use that twice |
 | `macro expands without end` | A macro makes a call of itself, a thousand times over | Stop when nothing is left |
 
 A message of your own, from [`macro-error`](macros.md#deciding), has no fixed text.
@@ -120,7 +121,7 @@ A message of your own, from [`macro-error`](macros.md#deciding), has no fixed te
 | `integer literal out of range for` | The integer does not fit its suffix, or an unsigned literal has a minus sign |
 | `unknown character name` | Only `\space`, `\newline`, `\tab`, `\return` and single characters |
 | `unknown string escape` | Only `\n`, `\t`, `\"` and `\\` |
-| `nested too deeply` | More than 1000 brackets inside each other, also in what a macro builds. Or a `defndynamic` that calls itself more than 2000 deep |
+| `nested too deeply` | More than 1000 brackets inside each other, also in what a macro builds. Or a macro that evaluates more than 2000 forms inside each other. A `defndynamic` that calls itself in an `if` gets about 1000 deep, and about 660 if the call is also in another form, as in `(+ 1 (f x))` |
 
 ## Without a line
 

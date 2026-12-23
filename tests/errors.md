@@ -1058,7 +1058,12 @@ ___
 | `(register a (Fn [] Int) "f") (register b (Fn [Int] Int) "f")` | `registered with another type than: a` |
 | `(register f (Fn [] Int) "main")` | `linker name is reserved: main` |
 | `(register f (Fn [] Int) ".alloc")` | `linker name is reserved: .alloc` |
-| `(register slarp.f (Fn [] Int))` | `linker name is reserved: slarp.f` |
+| `(register f (Fn [] Int) "slarp.f")` | `linker name is reserved: slarp.f` |
+| `(register slarp.f (Fn [] Int))` | accepted |
+| `(register C.main (Fn [] Int))` | `linker name is reserved: main` |
+| `(register f (Fn [] Int)) (register C.f (Fn [Int] Int))` | `registered with another type than: f` |
+| `(register f (Fn [] Int)) (register C.f (Fn [Int] Int) "C.f")` | accepted |
+| `(register f (Fn [] Int)) (defmodule M (register C.f (Fn [Int] Int)))` | `registered with another type than: f` |
 
 ```clojure
 (register a (Fn [] Int) "f")
@@ -1385,6 +1390,30 @@ ___
 | `(use A B) (defn main [] (if (f) 1 2))` | `ambiguous, in more than one used module: f` |
 | `(use A) (defn main [] (if (f) 1 2))` | `expected Bool, got Int` |
 
+A name that is private in one module in use does not get in the way of another. It is what the name means only if there is no other.
+
+```clojure
+(defmodule A (private f) (defn f [] true)) (defmodule B (defn f [] 2))
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(use A B) (defn main [] (f))` | accepted |
+| `(use B A) (defn main [] (f))` | accepted |
+| `(use B) (defmodule C (use A) (defn h [] (+ 1 (f))))` | accepted |
+| `(use A) (defn main [] (f))` | `private: A.f` |
+
+```clojure
+(defmodule B (def a 2))
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule M (private In.a) (defmodule In (def a 1)) (use In B) (defn f [] a))` | `ambiguous, in more than one used module: a` |
+| `(defmodule M (defmodule In (private a) (def a 1)) (use In B) (defn f [] a))` | accepted |
+
 ```clojure
 (use Nope)
 (defn main [] 0)
@@ -1658,6 +1687,8 @@ ___
 | Program | Error |
 | --- | --- |
 | `(defmacro m [x] (Symbol.concat x [])) (defn main [] (m a))` | `bad argument in macro: Symbol.concat, in macro m from x.slarp:1` |
+| `(defmacro m [] (Symbol.concat "")) (defn main [] (m))` | `bad argument in macro: Symbol.concat, in macro m from x.slarp:1` |
+| `(defmacro m [x] (Symbol.concat x "")) (defn f [a] (m a))` | accepted |
 | `(defmacro m [x] (macro-error x)) (defn main [] (m a))` | `bad argument in macro: macro-error, in macro m from x.slarp:1` |
 | `(defmacro m [x] (car x 1)) (defn main [] (m a))` | `wrong number of arguments: car, in macro m from x.slarp:1` |
 | `(defmacro m [x] (cons x)) (defn main [] (m a))` | `wrong number of arguments: cons, in macro m from x.slarp:1` |
@@ -1817,6 +1848,96 @@ x.slarp:3: error: nested too deeply, in macro m from x.slarp:3
 (defndynamic f [n x] (if (= n 0) (= x x) (f (- n 1) (list x x))))
 (defmacro m [] (if (f 64 0) 7 9))
 (defn main [] (m))
+```
+
+A macro can go on for long, but not without end: a thousand times into itself, about as deep in a defndynamic, and ten million forms.
+
+```clojure
+(defmacro m [n] (if (= n 0) 7 `(m %(- n 1))))
+(defn main [] (m 999))
+```
+
+```clojure
+(defmacro m [n] (if (= n 0) 7 `(m %(- n 1))))
+(defn main [] (m 1001))
+```
+
+```text
+x.slarp:2: error: macro expands without end
+```
+
+```clojure
+(defmacro m [n] (if (= n 0) 7 `(+ 1 (m %(- n 1)))))
+(defn main [] (m 990))
+```
+
+```clojure
+(defmacro m [n] (if (= n 0) 7 `(+ 1 (m %(- n 1)))))
+(defn main [] (m 1100))
+```
+
+```text
+x.slarp:2: error: nested too deeply
+```
+
+```clojure
+(defndynamic f [n] (if (= n 0) 7 (f (- n 1))))
+(defmacro m [n] (f n))
+(defn main [] (m 990))
+```
+
+```clojure
+(defndynamic f [n] (if (= n 0) 7 (f (- n 1))))
+(defmacro m [n] (f n))
+(defn main [] (m 1100))
+```
+
+```text
+x.slarp:1: error: nested too deeply, in macro m from x.slarp:3
+```
+
+```clojure
+(defndynamic f [n] (if (= n 0) `[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]] (f (- n 1))))
+(defmacro m [n] (length [(f n)]))
+(defn main [] (m 980))
+```
+
+```clojure
+(defndynamic f [n] (if (= n 0) `[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]] (f (- n 1))))
+(defmacro m [n] (length [(f n)]))
+(defn main [] (m 980))
+```
+
+```text
+x.slarp:1: error: nested too deeply, in macro m from x.slarp:3
+```
+
+```clojure
+(defndynamic a [] (let [x (b) x (b) x (b) x (b) x (b) x (b) x (b) x (b) x (b)] (b)))
+(defndynamic b [] (let [x (c) x (c) x (c) x (c) x (c) x (c) x (c) x (c) x (c)] (c)))
+(defndynamic c [] (let [x (d) x (d) x (d) x (d) x (d) x (d) x (d) x (d) x (d)] (d)))
+(defndynamic d [] (let [x (e) x (e) x (e) x (e) x (e) x (e) x (e) x (e) x (e)] (e)))
+(defndynamic e [] (let [x (f) x (f) x (f) x (f) x (f) x (f) x (f) x (f) x (f)] (f)))
+(defndynamic f [] (let [x (g) x (g) x (g) x (g) x (g) x (g) x (g) x (g) x (g)] (g)))
+(defndynamic g [] 1)
+(defmacro m [] (let [x (a) x (a) x (a)] (a)))
+(defn main [] (m))
+```
+
+```clojure
+(defndynamic a [] (let [x (b) x (b) x (b) x (b) x (b) x (b) x (b) x (b) x (b)] (b)))
+(defndynamic b [] (let [x (c) x (c) x (c) x (c) x (c) x (c) x (c) x (c) x (c)] (c)))
+(defndynamic c [] (let [x (d) x (d) x (d) x (d) x (d) x (d) x (d) x (d) x (d)] (d)))
+(defndynamic d [] (let [x (e) x (e) x (e) x (e) x (e) x (e) x (e) x (e) x (e)] (e)))
+(defndynamic e [] (let [x (f) x (f) x (f) x (f) x (f) x (f) x (f) x (f) x (f)] (f)))
+(defndynamic f [] (let [x (g) x (g) x (g) x (g) x (g) x (g) x (g) x (g) x (g)] (g)))
+(defndynamic g [] 1)
+(defmacro m [] (let [x (a) x (a) x (a) x (a)] (a)))
+(defn main [] (m))
+```
+
+```text
+x.slarp:7: error: macro runs too long, in macro m from x.slarp:9
 ```
 
 and, or and cond are as strict as they are in a program.
@@ -2020,6 +2141,8 @@ ___
 | Program | Error |
 | --- | --- |
 | `(defmacro m x 1)` | `bad parameters` |
+| `(defmacro m (a) 1)` | `bad parameters` |
+| `(defmacro m [a] 1)` | accepted |
 | `(defmacro m [1] 1)` | `bad parameters` |
 | `(defmacro m [:rest] 1)` | `bad parameters` |
 | `(defmacro m [:rest a b] 1)` | `bad parameters` |
@@ -2445,6 +2568,111 @@ ___
 | `(defn main [] (g))` | accepted |
 | `(defn main [] s)` | `private: Q.s` |
 
+The nearest that the macro defined is meant, however far out that is and whatever else is nearer.
+
+```clojure
+(defmodule Lib (def n true) (defmacro mk [] '(do (def n 0) (defmodule Set (defn go [] (+ n 1))))))
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(Lib.mk)` | accepted |
+| `(defmodule M (Lib.mk))` | accepted |
+| `(defmodule M (defmodule Set (def n true)) (Lib.mk))` | accepted |
+| `(Lib.mk) (defn main [] Lib.n)` | `main must be (Fn [] Int) or (Fn [Int (Ptr (Ptr Byte))] Int), got (Fn [] Bool)` |
+
+Whatever it is: a type, a macro, or a C function.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule Lib (deftype T [y Bool]) (defmacro mk [] '(do (deftype T [x Int]) (defmodule Sub (sig g (Fn [T] Int)) (defn g [t] @(T.x &t)))))) (Lib.mk) (defn main [] (Sub.g (T.init 7)))` | accepted |
+| `(defmodule Lib (defmacro v [] true) (defmacro mk [] '(do (defmacro v [] 1) (defn g [] (+ 1 (v)))))) (Lib.mk)` | accepted |
+| `(defmodule Lib (defn labs [x] true) (defmacro mk [] '(do (register labs (Fn [Int] Int)) (defmodule Sub (defn g [] (+ 1 (labs -4))))))) (Lib.mk)` | accepted |
+
+A built-in type is still that.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmacro mk [] '(do (deftype Int [x Bool]) (sig f (Fn [] Int)) (defn f [] 0))) (defmodule M (mk))` | accepted |
+
+A macro that a macro made was written along with something too. That is first of all for its template and for its body, wherever it is called.
+
+```clojure
+(defmodule Lib (def n true) (defndynamic h [] true) (defmacro mk [] '(do (def n 0) (defndynamic h [] 1) (defmacro get [] 'n) (defmacro run [] (h)))))
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(Lib.mk) (defn main [] (+ (get) (run)))` | accepted |
+| `(defmodule A (Lib.mk)) (defn main [] (+ (A.get) (A.run)))` | accepted |
+| `(def n true) (defmodule A (Lib.mk)) (defn main [] (+ n (A.get)))` | `expected Int, got Bool` |
+
+A function that such a macro calls has nothing to do with that.
+
+```clojure
+(defndynamic k [] 1) (defndynamic h [] (k))
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmacro mk [] '(do (defndynamic k [] true) (defmacro get [] (h)))) (defmodule A (mk)) (defn main [] (+ 0 (A.get)))` | accepted |
+| `(defmacro mk [] '(do (defndynamic k [] true) (defmacro get [] (let [x (h)] (k))))) (defmodule A (mk)) (defn main [] (if (A.get) 1 0))` | accepted |
+
+Private holds for what a macro defines as if it had been written by hand.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmacro mk [] '(do (defmodule Bank (private bal) (def bal 1) (defn get [] bal)) (defn f [] (Bank.get)))) (mk)` | accepted |
+| `(defmacro mk [] '(do (defmodule Bank (private bal) (def bal 1) (defmacro peek [] 'bal)) (defn f [] (Bank.peek)))) (mk)` | accepted |
+| `(defmacro mk [] '(do (defmodule Bank (private bal) (def bal 1)) (defn f [] Bank.bal))) (mk)` | `private: Bank.bal` |
+| `(defmacro mk [] '(do (defmodule Bank (private T) (deftype T [x Int])) (defn f [] (Bank.T.init 1)))) (mk)` | `private: Bank.T` |
+| `(defmacro mk [] '(do (defmodule Bank (private m) (defmacro m [] 1)) (defn f [] (Bank.m)))) (mk)` | `private: Bank.m` |
+
+A use that a macro wrote means the module that the macro makes, and what it defined is found through that.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule B (defn f [] true)) (defmacro mk [] '(defmodule A (defmodule B (defn f [] 2)) (use B) (defn g [] (+ 1 (f))))) (mk)` | accepted |
+| `(defmodule A (defmodule B (defn f [] true))) (defmacro mk [] '(do (defmodule B (defn f [] 2)) (defmodule A (use B) (defn g [] (+ 1 (f)))))) (mk)` | accepted |
+| `(defmodule L (defn f [] true) (defmacro mk [] '(do (defmodule Q (defn f [] 2)) (defmodule A (use Q) (defn g [] (+ 1 (f))))))) (L.mk)` | accepted |
+| `(defmodule L (defn B.f [] true) (defmacro mk [] '(do (defn B.f [] 2) (defmodule A (use B) (defn g [] (+ 1 (f))))))) (L.mk)` | accepted |
+
+Also if another expansion opens that module. A module that the caller wrote is not the macro's.
+
+```clojure
+(defmodule L (defmodule H (defn fa [] true))
+  (defmacro mk [n m] `(do (defmodule H (defn %(Symbol.concat 'f n) [] 2))
+    (defmodule %m (use H) (defn g [] (+ 1 (%(Symbol.concat 'f n))))))))
+(L.mk a P) (L.mk b Q)
+```
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule L (defmodule A (defn f [] 2)) (defmacro mk [] '(do (def z 1) (defmodule U (use A) (defn g [] (+ 1 (f))))))) (defmodule A (L.mk))` | accepted |
+
 What another macro defined there is not that: its own place comes first.
 
 ```clojure
@@ -2543,3 +2771,27 @@ ___
 | `(defmacro m [x] (if (= (str x) "2u8") 1 true)) (defn main [] (m 2u16))` | `main must be (Fn [] Int) or (Fn [Int (Ptr (Ptr Byte))] Int), got (Fn [] Bool)` |
 | `(defmacro m [x] (if (int? x) true 1)) (defn main [] (m 2u8))` | accepted |
 | `(defmacro m [x] (+ x 1)) (defn main [] (m 1.5))` | `bad argument in macro: +, in macro m from x.slarp:1` |
+
+And it can be all that a macro makes.
+
+```clojure
+(include "std/std.slarp") (defmacro half [] 1.5) (defmacro small [x] (if (= x 0) 2u8 -7i16)) (defmacro long [] 3i64)
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(def x (half)) (defn main [] (cast Int (+ x (half))))` | accepted |
+| `(defn main [] (+ (long) (+ (cast Int (small 0)) (cast Int (-> (small 1))))))` | accepted |
+| `(defn main [] (small 0))` | `main must be (Fn [] Int) or (Fn [Int (Ptr (Ptr Byte))] Int), got (Fn [] Byte)` |
+
+A decimal is a Float64 without its suffix, so it is written without.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmacro m [x y] (if (= (str x) y) 1 true)) (defn main [] (+ (m 1.5 "1.5") (+ (m 1e3f64 "1e3") (+ (m 2f64 "2f64") (m 1.5f32 "1.5f32")))))` | accepted |
+| `(defmacro m [x y] (if (= (str x) y) 1 true)) (defn main [] (m 1.5 "1.5f64"))` | `main must be (Fn [] Int) or (Fn [Int (Ptr (Ptr Byte))] Int), got (Fn [] Bool)` |

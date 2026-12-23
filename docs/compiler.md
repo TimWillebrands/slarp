@@ -77,13 +77,15 @@ so a form is a value as it is. The program that comes out is the same, byte for 
 if it had been written out by hand: `tests/run.slarp` compares the two.
 
 Every name knows where it was written (`node-ctx`) and by whom (`node-mark`): the program,
-or one expansion of a macro. A name is looked up where it was written, so a template
-keeps its meaning where the macro is called, private names included. A local binds only
-the names of its own writer, and so does a definition, before anything else is looked up
-(`ns-own`). A form that a macro puts in a macro it makes is still its caller's, but no
-longer where the caller wrote it: it gets a mark of its own, below zero. The steps after
-this one go by the name alone, so the walk gives a local another name, such as `total~7`,
-when it is a macro's, or when it has the name of something a macro means.
+or one expansion of a macro. A name is looked up where it was written, so a template keeps
+its meaning where the macro is called, private names included. A local binds only the
+names of its own writer, and so does a definition, before anything else is looked up
+(`ns-own`): the nearest that the same expansion defined, or else, for a macro that a macro
+made, the nearest that its maker defined. A form that a macro puts in a macro it makes is
+still its caller's, but no longer where the caller wrote it: it gets a mark of its own,
+below zero. The steps after this one go by the name alone, so the walk gives a local
+another name, such as `total~7`, when it is a macro's, or when it has the name of
+something a macro means.
 
 Why not in MLIR? MLIR has nested modules, and can rewrite itself with patterns. But
 names and macros have to be settled before types are, and types before there is any MLIR
@@ -148,7 +150,13 @@ The compiler allocates nothing. All its tables have a fixed size, and
 | Output | 16 MB |
 | Different names | 20,000 |
 | Included files | 1,000 |
+| Nodes: names, numbers, strings and lists, in the source and made by macros | 500,000 |
 | Brackets inside each other | 1,000 |
 | Modules, counting each file and each `defmodule` | 10,000 |
 | Times a macro call makes another macro call | 1,000 |
+| Forms that a macro evaluates inside each other. A call in an `if` is two | 2,000 |
+| Forms that macros evaluate, all together | 10,000,000 |
 | Forms that `=` compares in macros, all together | 10,000,000 |
+
+A program with macros reaches the nodes and the depth of evaluation first. What a macro
+works out on the way counts as nodes too: a number, a `Bool` or the rest of a list is a new one.

@@ -895,8 +895,8 @@ Also without inference.
 ## private: not asked of the head of a list
 
 ```diff
--              (if ns-quiet (set! ns-hushed true) (die-sym line "private" hidden)))
-+              (die-sym line "private" hidden))
+-      (if ns-quiet (set! ns-hushed true) (die-sym line "private" hidden)))))
++      (die-sym line "private" hidden))))
 ```
 
 ## private: only its own module
@@ -915,8 +915,8 @@ Also without inference.
 ## use: one module has the name
 
 ```diff
--(do (when (and (>= q 0) (and (>= found 0) (/= q found)))
-+(do (when false
+-                              (do (when (and (>= found 0) (/= q found))
++                              (do (when false
 ```
 
 ## use: module exists
@@ -940,7 +940,8 @@ Also without inference.
 ## use: top level first
 
 ```diff
--                (ns-defined s types) s
+-          (ns-fits s want mark) s
++          (and (/= mark 0) (ns-fits s want mark)) s
 ```
 
 ## names: local wins
@@ -1085,7 +1086,7 @@ Also without inference.
 ## names: a macro's can be where it ends up
 
 ```diff
--          (ns-resolve-in s cur-ctx types line 1)
+-          (ns-resolve-in s cur-ctx want line 1)
 -          r)))))
 +          r
 +          r)))))
@@ -1094,15 +1095,15 @@ Also without inference.
 ## names: the caller's cannot
 
 ```diff
--                 (and (> mark 0) (not (ns-defined s types))))
-+                 (and true (not (ns-defined s types))))
+-                 (and (> mark 0) (not (ns-defined s want))))
++                 (and true (not (ns-defined s want))))
 ```
 
 ## names: nor what a macro's maker was given
 
 ```diff
--                 (and (> mark 0) (not (ns-defined s types))))
-+                 (and (/= mark 0) (not (ns-defined s types))))
+-                 (and (> mark 0) (not (ns-defined s want))))
++                 (and (/= mark 0) (not (ns-defined s want))))
 ```
 
 ## names: what a macro defined is its own first
@@ -1117,29 +1118,30 @@ Also without inference.
 ## names: what another defined is not
 
 ```diff
--      (if (and (>= by 0) (= (Pointer.get ns-def-mark by) mark)) q -1))
-+      (if (>= by 0) q -1))
+-        (= (Pointer.get ns-def-mark q) mark) true
++        true true
 ```
 
 ## names: nor what the program defined
 
 ```diff
--  (if (and (and (> mark 1) (Pointer.get ns-made-by (mod mark 4096)))
-+  (if (and (and true true)
+-  (if (= mark 0) (ns-defined q want) (ns-defined-by q want mark)))
++  (ns-defined q want))
 ```
 
 ## names: a type a macro defined provides its own
 
 ```diff
--                   types -1
--                   (ns-member-of q))]
-+                   -1)]
+-        (let [t (ns-member-of q)] (and (>= t 0) (= (Pointer.get ns-def-mark t) mark)))))
++        false))
 ```
 
 ## names: built-in types
 
 ```diff
--        (and types (ns-is-type-word s)) s
+-        (= want as-type) (ns-is-type-word s)
+-        false))
++        false))
 ```
 
 ## names: symbols without macros
@@ -1155,19 +1157,23 @@ Also without inference.
 ## use: not asked of a type
 
 ```diff
--                                (if ns-quiet
--                                  (set! ns-hushed true)
--                                  (die-sym line "ambiguous, in more than one used module" s)))
-+                                (die-sym line "ambiguous, in more than one used module" s))
+-                                    (if ns-quiet
+-                                      (set! ns-hushed true)
+-                                      (die-sym line "ambiguous, in more than one used module" s)))
++                                    (die-sym line "ambiguous, in more than one used module" s))
 ```
 
 ## use: module from the inside out
 
 ```diff
--    (do (while (and (> len 0) (< found 0))
--          (let [before sym-count text (text-begin)]
-+    (do (while false
-+          (let [before sym-count text (text-begin)]
+-      (do (when (< found 0) (set! found (ns-in-modules u (Pointer.get use-from i) as-module 0)))
++      (do
+```
+
+```diff
+-          (when (and (< found 0) (not (ns-module-exists u)))
+-            (set! found (ns-in-modules u c as-module 0)))
++          ()
 ```
 
 ## use: an empty module
@@ -1187,10 +1193,7 @@ Also without inference.
 ## names: a type where a type goes
 
 ```diff
--      (and (not types)
--           (or (or (Pointer.get ns-value q)
-+      (and true
-+           (or (or (Pointer.get ns-value q)
+-        (= want as-type) false
 ```
 
 ## names: what a type has
@@ -1206,7 +1209,7 @@ Also without inference.
 ## names: register keeps the C name
 
 ```diff
--        (when (and (node-is (value f) "register") (/= q (value name))) (ns-keep-link f name))
+-        (when (and (node-is (value f) "register") (/= q (ns-word (value name)))) (ns-keep-link f name))
 ```
 
 ## macro: names of its module
@@ -1301,10 +1304,7 @@ Also without inference.
 ## macro: template depth
 
 ```diff
--    (do (set! dy-depth (+ dy-depth 1))
 -        (when (> dy-depth max-dy-depth) (die (line-of t) "nested too deeply"))
-+    (do (set! dy-depth (+ dy-depth 0))
-+        (when (> dy-depth max-dy-depth) (die (line-of t) "nested too deeply"))
 ```
 
 ## macro: depth of what it builds
@@ -1312,6 +1312,12 @@ Also without inference.
 ```diff
 -      (when (> mx-depth max-nesting) (die (line-of n) "nested too deeply"))
 +      ()
+```
+
+## macro: forms compared
+
+```diff
+-        (check-room dy-steps max-dy-steps)
 ```
 
 ## macro: one list is equal to itself
@@ -1461,8 +1467,8 @@ Also without inference.
 ## macro: a number is written with its type
 
 ```diff
--              (text-cstr (Pointer.get num-suffix (Pointer.get node-type v))))
-+              ())
+-                (text-cstr (Pointer.get num-suffix (Pointer.get node-type v)))))
++                ()))
 ```
 
 ## names: a parameter of a type is no type
@@ -1472,3 +1478,376 @@ Also without inference.
 +(ns-walk-deftype rest)
 ```
 
+## private: a macro's own
+
+```diff
+-        (when (and (>= found 0) (/= want as-module)) (ns-check-hidden found at line))
+```
+
+## use: a private name does not count
+
+```diff
+-                              (>= (ns-hidden q c) 0) (when (< kept 0) (set! kept q))
+```
+
+## use: a private name is still what is meant
+
+```diff
+-        (if (< found 0) kept found))))
++        found)))
+```
+
+## names: a macro's own at the top level
+
+```diff
+-          (ns-fits s want mark) s
++          (and (= mark 0) (ns-fits s want mark)) s
+```
+
+## names: a macro's own through a use
+
+```diff
+-          (ns-in-uses s c want line mark))))
++          (/= mark 0) -1
++          (ns-in-uses s c want line mark))))
+```
+
+## names: a macro that a macro made is its own
+
+```diff
+-              (Pointer.set! node-ctx f c)
+-              (ns-note-defined q c name)
++              (Pointer.set! node-ctx f c)
++              (ns-note-module (Pointer.get sym-off q) (ns-outer (Pointer.get sym-off q) (Pointer.get sym-len q)))
+```
+
+## names: a template goes with what its maker defined
+
+```diff
+-                (set! form (Pointer.get mx-form by)))))
++                (set! by 0))))
+```
+
+## names: so does the body of a macro
+
+```diff
+-        form (if (= mark 1) dy-form-now 0)]
++        form 0]
+```
+
+## names: where the maker defined it
+
+```diff
+-                (set! at (Pointer.get node-ctx form))
+```
+
+## names: a function that is called has its own maker
+
+```diff
+-            (set! dy-form-now form)
+```
+
+## names: and its caller has its own again
+
+```diff
+-              (do (set! dy-form-now saved-form)
++              (do
+```
+
+## names: built-in names are no macro's own
+
+```diff
+-    (do (when (and (>= mark 1) (ns-is-taken s want)) (do (set! by 0) (set! form 0)))
++    (do
+```
+
+## use: the module that the macro makes
+
+```diff
+-          found (ns-own u (Pointer.get use-mark i) as-module c (Pointer.get use-line i))]
++          found -1]
+```
+
+## use: not one that another made
+
+```diff
+-    (do (while (and (/= at 0) (/= (Pointer.get opened-mark (- at 1)) mark))
+-          (set! at (Pointer.get opened-next (- at 1))))
+-        (/= at 0))))
++    true))
+```
+
+## use: also when another opens it
+
+```diff
+-                    (Pointer.set! opened-next opened-count (Pointer.get ns-openers m))
+```
+
+## use: a module that only a name makes
+
+```diff
+-        (ns-note-opened q len c mark)
+```
+
+## use: a module of the caller is not the macro's
+
+```diff
+-      (while (> n (Pointer.get ctx-len c))
++      (while (> n 0)
+```
+
+## names: register in front of a dot
+
+```diff
+-(/= q (ns-word (value name)))) (ns-keep-link f name))
++(/= q (value name))) (ns-keep-link f name))
+```
+
+## names: register leaves the module out
+
+```diff
+-(name-node (ns-word (value name)) (line-of f))
++(name-node (value name) (line-of f))
+```
+
+## private: in a module
+
+```diff
+-        (when (= (Pointer.get ctx-len c) 0) (die (line-of f) "private outside a module"))
+```
+
+## private: needs a name
+
+```diff
+-  (let [name (next (value f))]
+-    (do (when (= name 0) (die (line-of f) "bad top-level form"))
+-        (when (= (Pointer.get ctx-len c) 0)
++  (let [name (next (value f))]
++    (do
++        (when (= (Pointer.get ctx-len c) 0)
+```
+
+## private: only names
+
+```diff
+-            (do (expect-name name (line-of f))
+-                (check-room private-count max-uses)
++            (do
++                (check-room private-count max-uses)
+```
+
+## use: needs a name
+
+```diff
+-    (do (when (= name 0) (die (line-of f) "bad top-level form"))
+-        (while (/= name 0)
+-          (do (expect-name name (line-of f))
+-              (check-room use-count
++    (do
++        (while (/= name 0)
++          (do (expect-name name (line-of f))
++              (check-room use-count
+```
+
+## use: only names
+
+```diff
+-          (do (expect-name name (line-of f))
+-              (check-room use-count max-uses)
++          (do
++              (check-room use-count max-uses)
+```
+
+## defmodule: has a name
+
+```diff
+-    (do (when (/= (kind name) k-sym) (die (line-of f) "bad top-level form"))
+-        (let [q (ns-qualify c
++    (do
++        (let [q (ns-qualify c
+```
+
+## macro: has a name
+
+```diff
+-        (expect-name name (line-of f))
+-        (when (/= (kind params) k-arr)
++        (when (/= (kind params) k-arr)
+```
+
+## macro: parameters in square brackets
+
+```diff
+-        (when (/= (kind params) k-arr) (die (line-of f) "bad parameters"))
+```
+
+## macro: parameters are names
+
+```diff
+-                (die (line-of f) "bad parameters"))
+-              (set! p (next p))))
++                ())
++              (set! p (next p))))
+```
+
+## macro: too few arguments
+
+```diff
+-            (do (when (>= i argc) (die-sym line "wrong number of arguments" who))
++            (do
+```
+
+## macro: wants a list
+
+```diff
+-  (do (when (and (/= (kind v) k-list) (/= (kind v) k-arr)) (dy-bad n)) v))
++  v)
+```
+
+## macro: wants a number
+
+```diff
+-  (do (when (/= (kind v) k-int) (dy-bad n)) (value v)))
++  (value v))
+```
+
+## macro: wants a Bool
+
+```diff
+-  (do (when (or (/= (kind v) k-sym) (and (/= (value v) s-true) (/= (value v) s-false)))
+-        (dy-bad n))
+-      (= (value v) s-true)))
++  (= (value v) s-true))
+```
+
+## macro: car of something
+
+```diff
+-  (cond (= code d-car) (do (when (= (value (dy-seq n x)) 0) (dy-bad n)) (value x))
++  (cond (= code d-car) (value (dy-seq n x))
+```
+
+## macro: cdr of something
+
+```diff
+-        (do (when (= (value (dy-seq n x)) 0) (dy-bad n))
+-            (new-node (kind x)
++        (do (dy-seq n x)
++            (new-node (kind x)
+```
+
+## macro: nth that is there
+
+```diff
+-        (when (or (= x 0) (< i 0)) (dy-bad n))
++        (when (< i 0) (dy-bad n))
+```
+
+## macro: nth from the start
+
+```diff
+-        (when (or (= x 0) (< i 0)) (dy-bad n))
++        (when (= x 0) (dy-bad n))
+```
+
+## macro: a name out of names, numbers and strings
+
+```diff
+-                      (dy-bad n))
+-                (set! i (+ i 1)))))
++                      ())
++                (set! i (+ i 1)))))
+```
+
+## macro: a name has a character
+
+```diff
+-        (when (= src-len off) (dy-bad n))
+```
+
+## macro: macro-error wants a string
+
+```diff
+-  (do (when (/= (kind x) k-str) (dy-bad n))
+-      (error-begin mx-line)
++  (do (error-begin mx-line)
+```
+
+## macro: no such name
+
+```diff
+-          (do (die-sym (line-of n) "unbound symbol" s) n))))
++          n)))
+```
+
+## macro: no such function
+
+```diff
+-      (do (die-sym (line-of n) "unknown function" (value h)) n)
++      n
+```
+
+## macro: calls a name
+
+```diff
+-    (cond (= code 0) (do (die (line-of n) "cannot call this") n)
++    (cond (= code 0) n
+```
+
+## macro: let takes pairs
+
+```diff
+-  (let [depth dy-count b (value bindings)]
+-    (do (when (or (/= (kind bindings) k-arr) (/= (mod (chain-len b) 2) 0))
+-          (die (line-of n) "bad let bindings"))
++  (let [depth dy-count b (value bindings)]
++    (do
+```
+
+## macro: let binds names
+
+```diff
+-          (do (expect-name b (line-of n))
+-              (dy-define b
++          (do
++              (dy-define b
+```
+
+## macro: rounds
+
+```diff
+-                  (when (> rounds max-rounds) (die (line-of n) "macro expands without end"))
+```
+
+## macro: depth of expansions
+
+```diff
+-      (when (> ns-depth max-nesting) (die (line-of n) "nested too deeply"))))
++      ()))
+```
+
+## macro: depth of evaluation
+
+```diff
+-      (when (> dy-depth max-dy-depth) (die (line-of n) "nested too deeply"))
+```
+
+## macro: forms evaluated
+
+```diff
+-      (when (> dy-evals max-dy-evals) (die (line-of n) "macro runs too long"))
+```
+
+## macro: all of what it makes can be a number
+
+```diff
+-              (Pointer.set! node-type n (Pointer.get node-type v)) ; of a number
+```
+
+## macro: a decimal without its suffix
+
+```diff
+-              (when (not (and (= (Pointer.get node-type v) t-f64)
+-                              (dy-is-decimal (value v) (Pointer.get node-len v))))
++              (when true
+```
