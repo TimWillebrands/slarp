@@ -151,5 +151,6 @@ Other names can be shadowed by a local. The exception is [`show`](data-types.md#
 define it, or a local has that name, it is yours.
 
 A name cannot start with `'`, `` ` `` or `%`: in front of a form these are
-[for macros](macros.md#templates). What a name with or without a dot refers to is in
+[for macros](macros.md#templates). Nor with a dot, unless it is a word of a command, as in `(sh ls .git)`:
+`slarp eval` and `slarp test` have such names for what they add to a program. What a name with or without a dot refers to is in
 [Modules](modules.md#what-a-name-means).

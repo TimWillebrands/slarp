@@ -179,8 +179,9 @@ x.slarp:3: error: sealed: Door
   the value of `secret`. A macro would get the name, and is rejected. So are `set!` and `export`,
   which take the name as well.
 - A `defndynamic` of the module gives code to the macro that calls it, which can take that code apart.
-  So called from outside, it cannot give back a private name of the module. Make it a macro if
-  the code needs one: what a macro makes goes to the compiler, and to nobody else.
+  So outside the module, a name in that code means what it meant, except what is private:
+  that is `private: Door.secret` where it is used, also as a piece of a `Symbol.concat`. Make
+  it a macro if the code needs a private name: what a macro makes goes to the compiler, and to nobody else.
 - A macro that the module itself calls writes code in the module, as if you had written it
   there. So call only macros you trust in there.
 
@@ -194,7 +195,7 @@ all memory. For code that you do not trust, use [`include-safe`](c.md#safe-code)
 ## Offer
 
 `(offer name ...)` is for [safe code](c.md#what-it-can-call), the code of an `include-safe`. That is refused every function that reaches the outside
-world, or that makes a value of a type that is private in a sealed module. With an offer it can call these anyway. It stands in
+world, or that makes a value of a type that is private in a sealed module, with `init`, a variant or a setter such as `set-level`. With an offer it can call these anyway. It stands in
 the module of the function, or at the top level, where the name is written in full. For all other code it means nothing.
 
 ```clojure

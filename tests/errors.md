@@ -38,6 +38,10 @@ ___
 | `(sig f (Fn [] (Ptr Unit)))` | `bad type` |
 | `(sig f (Fn [] Int))` | `sig without defn: f` |
 | `(def f 1) (defn f [] 1)` | `already defined: f` |
+| `(defn .f [] 1) (defn main [] 0)` | `a name cannot start with a dot: .f` |
+| `(defn main [] (.f))` | `a name cannot start with a dot: .f` |
+| `(def x 1) (defn main [] .x)` | `a name cannot start with a dot: .x` |
+| `(defn f. [] 0) (defn main [] (f.))` | accepted |
 | `(defn f [x] x) (defn f [y] y)` | `already defined: f` |
 | `(defn bit-not [x] 99) (defn main [] (bit-not 6))` | `already defined: bit-not` |
 | `(defn mod [a b] 1) (defn main [] (mod 5 6))` | `already defined: mod` |
@@ -2020,13 +2024,33 @@ ___
 | `(defn main [] A.count#1)` | `private: A.count#1` |
 | `(defn main [] (+ (A.hits) B.count#2))` | accepted |
 
+That holds whatever comes first, and for a name that a macro of the module made.
+
+```clojure
+(defmacro steal [] `(defn stolen [] %(nth (Door.code) 1)))
+___
+(defmacro make [name n] `(def %name %n))
+(defmodule Door (sealed) (private secret) (make secret 7) (defndynamic code [] `(+ secret 1))
+  (defmacro mk [] `(do (def count# 5) (defndynamic counted [] 'count#) (defn hits [] count#))) (mk))
+(defn main [] (stolen))
+```
+
+| Program | Error |
+| --- | --- |
+| `(steal)` | `private: Door.secret` |
+| `(defmacro take [] (Door.counted)) (defn stolen [] (take))` | `private: Door.count#2` |
+| `(defn stolen [] (Door.hits))` | accepted |
+
 A macro of the module that calls what it is given would hand its names to a macro. A function only gets the value. A macro that
 the module calls itself does get its names.
 
 A built-in form that takes a name, and not a value, is no function either: `set!` and `export`.
 
-A function of the compiler gives code back to whoever called it, who can take it apart. Outside the module that code cannot
-have a private name of the module in it. A macro of the module can use such a function.
+A function of the compiler gives code back to whoever called it, who can take it apart. Outside the module a name in that
+code still means what it meant, but not what is private: also not in a longer name that is made of it. A macro of the
+module can use such a function.
+
+A macro can make the name after `set!`. It cannot make `set!` in the place of a function: nothing would look at that as a form.
 
 ```clojure
 (defmacro set-it [x] `(do (set! %x 55) %x)) (defmacro wrap [] `(Bank.with set-it)) (defn inc [x] (+ x 1))
@@ -2039,7 +2063,8 @@ have a private name of the module in it. A macro of the module can use such a fu
   (defmacro put [f v] `(%f balance %v)) (defmacro own-put [v] `(set! balance %v))
   (defmacro out [f] `(%f bump "bank_bump")) (defmacro own-out [] `(export bump "bank_bump"))
   (defndynamic code [] '(+ balance 1)) (defndynamic open-code [x] `(+ (get) %x)) (defmacro peek [] (code))
-  (defmodule In (private z) (def z 3) (defndynamic z-code [] 'z)) (defmacro inner [] (In.z-code)))
+  (defmodule In (private z) (def z 3) (defndynamic z-code [] 'z)) (defmacro inner [] (In.z-code))
+  (defndynamic piece [] 'bal) (defndynamic square [x] `(let [balance %x] (* balance balance))) (defmacro value [] 'balance))
 ___
 ```
 
@@ -2049,7 +2074,7 @@ ___
 | `(defn main [] (wrap))` | `macro would get names of a sealed module: set-it` |
 | `(defn main [] (Bank.local set-it))` | `macro would get names of a sealed module: set-it` |
 | `(defn main [] (Bank.arrow set-it))` | `macro would get names of a sealed module: set-it` |
-| `(defndynamic f [x] x) (Bank.make m f) (defn main [] (m))` | `macro would get names of a sealed module: f, in macro m from x.slarp:12` |
+| `(defndynamic f [x] x) (Bank.make m f) (defn main [] (m))` | `macro would get names of a sealed module: f, in macro m from x.slarp:13` |
 | `(defn main [] (+ (Bank.with inc) (Bank.arrow inc)))` | accepted |
 | `(defn main [] (+ (Bank.twice) (Bank.own)))` | accepted |
 | `(defmacro id [x] x) (defn main [] (Bank.none id))` | accepted |
@@ -2059,13 +2084,19 @@ ___
 | `(defn main [] (Bank.put + 5))` | accepted |
 | `(defn main [] (do (Bank.own-put 5) 0))` | accepted |
 | `(Bank.own-out) (defn main [] 0)` | accepted |
-| `(defmacro m [] (Bank.code)) (defn main [] (m))` | `function of the compiler would give away names of a sealed module: Bank.code, in macro m from x.slarp:12` |
-| `(defmacro m [] (list 'set! (nth (Bank.code) 1) 5)) (defn main [] (m))` | `function of the compiler would give away names of a sealed module: Bank.code, in macro m from x.slarp:12` |
-| `(defndynamic f [] (Bank.code)) (defmacro m [] (f)) (defn main [] (m))` | `function of the compiler would give away names of a sealed module: Bank.code, in macro m from x.slarp:12` |
+| `(defmacro m [] (Bank.code)) (defn main [] (m))` | `private: Bank.balance` |
+| `(defmacro m [] (nth (Bank.code) 1)) (defn main [] (m))` | `private: Bank.balance` |
+| `(defmacro m [] (Symbol.concat (Bank.piece) "ance")) (defn main [] (m))` | `private: Bank.balance` |
+| `(defmacro m [x] (Bank.square x)) (defn main [] (m 5))` | accepted |
+| `(defn main [] (do (set! (Bank.value) 9) 0))` | `form would get names of a sealed module: set!` |
+| `(defmacro s [] 'set!) (defn main [] (do (Bank.put (s) 5) 0))` | `unbound symbol: set!` |
+| `(defmacro s [] 'inc) (defn main [] ((s) (Bank.value)))` | accepted |
+| `(defmacro m [] (list 'set! (nth (Bank.code) 1) 5)) (defn main [] (m))` | `form would get names of a sealed module: set!` |
+| `(defndynamic f [] (Bank.code)) (defmacro m [] (f)) (defn main [] (m))` | `private: Bank.balance` |
 | `(defmacro m [] (Bank.open-code 2)) (defn main [] (m))` | accepted |
 | `(defn main [] (Bank.peek))` | accepted |
 | `(defn main [] (Bank.inner))` | accepted |
-| `(defmacro m [] (Bank.In.z-code)) (defn main [] (m))` | `function of the compiler would give away names of a sealed module: Bank.In.z-code, in macro m from x.slarp:12` |
+| `(defmacro m [] (Bank.In.z-code)) (defn main [] (m))` | `private: Bank.In.z` |
 
 ## Safe code
 
@@ -2228,6 +2259,10 @@ ___
 | `(defn f [] (Files.bump level))` | `safe code cannot set! what is of trusted code: level` |
 | `(defn f [] (Files.given set!))` | `safe code cannot set! what is of trusted code: Files.secret` |
 | `(defn f [] (Files.given +))` | accepted |
+| `(defmacro name [] 'level) (defn f [] (set! (name) 9))` | `safe code cannot set! what is of trusted code: level` |
+| `(defmacro form [] 'set!) (defn f [] ((form) level 9))` | `unbound symbol: set!` |
+| `(def mine 1) (defmacro name [] 'mine) (defn f [] (set! (name) 9))` | accepted |
+| `(defn inc [x] (+ x 1)) (defmacro op [] 'inc) (defn f [] ((op) 1))` | accepted |
 | `(defn f [] (ptr))` | `not allowed in safe code: Pointer.get` |
 | `(defmacro m [] (Files.give)) (defn f [] (m))` | `not allowed in safe code: Pointer.get` |
 | `(defmacro m [] (cons (car (Files.give)) '("abc" 8))) (defn f [] (m))` | `not allowed in safe code: Pointer.get` |
@@ -2319,6 +2354,22 @@ tests/safe/raw.slarp:2: error: not allowed in safe code: Pointer.get
 tests/safe/raw.slarp:2: error: not allowed in safe code: Pointer.get
 ```
 
+Safe code cannot define `alloc` and `dealloc`, so these are never its own: also not where nobody has defined them.
+
+```clojure
+(include-safe "plugin.slarp")
+(defn main [] 0)
+; plugin.slarp
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn f [] (alloc 8))` | `not allowed in safe code: alloc` |
+| `(defn f [x] (dealloc x))` | `not allowed in safe code: dealloc` |
+| `(defn f [] (let [alloc 8] alloc))` | accepted |
+| `(defn f [] (write-bytes 8))` | `unknown function: write-bytes` |
+
 ## The outside world
 
 Safe code has no authority of its own. What reaches C, the machine itself, or makes what only a sealed module can make, is
@@ -2333,7 +2384,8 @@ refused there, however far down it is and whoever wrote the name. Trusted code c
 (deftype Lock [n Int]) (defn Lock.release [l] (erase "lock")) (implement drop Lock Lock.release) (defn lock [n] (do (Lock.init n) ()))
 (deftype Note [n Int]) (defn Note.done [n] ()) (implement drop Note Note.done) (defn note [n] (do (Note.init n) ()))
 (defmodule Till (sealed) (private Till Coin) (deftype Till [n Int]) (deftype Coin Penny (Pound [Int]))
-  (defn open [] (Till.init 1)) (defn penny [] (Coin.Penny)) (defn lend [] (Till.init 2)) (offer lend) (defn count [t] @(Till.n t)))
+  (defn open [] (Till.init 1)) (defn penny [] (Coin.Penny)) (defn lend [] (Till.init 2)) (offer lend) (defn count [t] @(Till.n t))
+  (defn more [t] (Till.set-n t 9)))
 (defmodule Loose (private Till) (deftype Till [n Int]) (defn open [] (Till.init 1)))
 (defn mixed [run] (let [read-file 1] (+ read-file run))) (defn buffer [] (alloc 8)) (defn even [n] (or (= n 0) (odd (- n 1)))) (defn odd [n] (and (/= n 0) (even (- n 1))))
 (include-safe "plugin.slarp")
@@ -2387,6 +2439,7 @@ ___
 | `(defn f [] (do (Till.penny) ()))` | `not allowed in safe code: Till.penny` |
 | `(defn f [] (Till.count &(Till.lend)))` | accepted |
 | `(defn f [t] (Till.count t))` | accepted |
+| `(defn f [t] (Till.more t))` | `not allowed in safe code: Till.more` |
 | `(defn f [] (do (Loose.open) ()))` | accepted |
 | `(offer erase) (defn f [] (erase "x"))` | `not allowed in safe code: offer` |
 | `(defmodule Mine (defn g [] 1) (offer g))` | `not allowed in safe code: offer` |

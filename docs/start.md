@@ -167,8 +167,11 @@ gives a `Bool`. It may be in a module, and private. Then it says how many failed
 also if there are no tests.
 
 - Tests of an included file do not run. So `shop-test.slarp` can include `shop.slarp`, `main` and all, and test it.
-- Each is a process of its own. A test that panics, traps or exits has failed, and stderr says how it ended. The others
-  still run, and none sees a global that another one changed.
+- Each is a process of its own. A test that panics, traps or exits has failed, whatever the exit code, and stderr says
+  how it ended. The others still run, and none sees a global that another one changed.
+- `eval` and `test` add functions to the program, with names like `.main`, and the C functions `writev`, `fork`,
+  `wait4`, `socketpair` and `readv`. For a program without `alloc`, `eval` adds `malloc` and `free` too. A program that
+  registers one of these with another type, or has an `alloc` that gives no memory, cannot be asked.
 - If a function has the name and no parameters but gives something else, stderr says that it is not run.
 
 ## The tour

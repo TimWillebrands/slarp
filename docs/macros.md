@@ -260,6 +260,7 @@ Say what your macro wants with `macro-error`. That message gets the line of the 
 | `` `(deftype %name %fields) `` | A `:rest` parameter is a list, `deftype` wants `[...]` | `[%@fields]` |
 | `(helper x)` in the body, `helper` a macro | The body can only call a `defndynamic` | Make `helper` one, or put the call in the template |
 | `(defmacro when ...)` | Built-in forms and top-level forms keep their names | Another name |
+| `((op) x 1)`, and `op` makes `set!` or `if` | A call in the place of a function gives a function. A form is `unbound symbol` there | Make the whole form: `(op x 1)` |
 | `(defndynamic list ...)` | So do the functions of the table above, inside a macro | Another name |
 | `` `(let %bindings ...) `` | A call cannot stand for the `[...]` of a `let`, a `defn` or a `deftype` | Make the `[...]` in the template: `[%@bindings]` |
 

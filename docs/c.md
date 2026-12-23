@@ -378,8 +378,8 @@ Macros do not get around this. Every name counts as written by who wrote it:
   that in a function, and [offer](#what-it-can-call) it.
 - What safe code writes stays safe code, also as an argument of such a macro, or as a piece of a name
   in `Symbol.concat`. What a `defndynamic` of trusted code returns to a macro of safe code is safe code as well.
-  A `set!` that safe code wrote does not change a global of trusted code, also not where a macro of trusted
-  code puts the name after it.
+  A `set!` that safe code wrote does not change a global of trusted code, also not where a macro puts the
+  name after it, its own macro or one of trusted code.
 - Trusted code cannot call a macro of safe code: that would write in trusted code. Nor can a trusted macro
   call one that it was given. Offer it a function.
 
@@ -432,7 +432,8 @@ These are refused in safe code, however far down they are, and also if a macro o
 
 - C functions, except `alloc` and `dealloc` behind an array.
 - `asm`, `Pointer.get-volatile` and `Pointer.set-volatile!`.
-- Making a value of a type that is private in a [sealed](modules.md#sealed) module.
+- Making a value of a type that is private in a [sealed](modules.md#sealed) module: with `init`, a variant, or a
+  setter such as `set-level`, which makes one out of another.
 - Whatever calls one of these, and whatever calls that. A type counts as calling its
   [drop function](ownership.md#run-code-when-a-value-is-dropped).
 

@@ -82,6 +82,7 @@ wrong type gives `expected (Fn [(Ref T)] Unit), got`.
 | --- | --- | --- |
 | `unbound symbol` | No variable with this name. In the code of a macro: not a parameter or a local of the macro. In what a macro made: a template and its caller [do not see each other's locals](macros.md#where-a-name-comes-from). In `private`: the module has no such name | In a template, `%x` |
 | `unknown function` | No function with this name. Also for a field or variant that does not exist. `quote` or `unquote`: a `'` or `%` outside a macro | See [Library](library.md) |
+| `a name cannot start with a dot` | `.name` is defined or used. Such names are for what `slarp eval` and `slarp test` [add to a program](start.md#the-loop) | Another name. As a word of a [command](library.md) it is fine: `(sh ls .git)` |
 | `already defined` | Two things with one name. A macro and a function count. Or the name of a form of the language, such as `mod`, `not` or `Pointer.at`: a call would never reach your definition. Or a macro with a name that is [taken](macros.md#when-it-goes-wrong) | Included files share your names. A [module](modules.md) keeps them apart |
 | `cannot set!` | A parameter, reference, captured value, function or `static` | Bind a new local with `let` |
 | `wrong number of arguments` | Often a body with two expressions, or `(+ 1 2 3)`. Also for a macro | `do`, or nest |
@@ -102,13 +103,12 @@ wrong type gives `expected (Fn [(Ref T)] Unit), got`.
 
 | Message | Cause | Fix |
 | --- | --- | --- |
-| `private` | Named outside the [module](modules.md#private) that keeps it to itself | Use what the module offers |
+| `private` | Named outside the [module](modules.md#private) that keeps it to itself. Also a name in code that a `defndynamic` of a [sealed module](modules.md#sealed) gave to a macro outside it | Use what the module offers. For that code: make the `defndynamic` a macro |
 | `private outside a module` | `(private ...)` at the top level | Put it in the `defmodule` |
 | `sealed` | A `defmodule`, a definition or a type puts something in a [sealed module](modules.md#sealed), from outside its brackets | Put it in the module, or choose another name |
 | `sealed outside a module` | `(sealed)` at the top level | Put it in the `defmodule` |
 | `macro would get names of a sealed module` | A macro of a sealed module calls what you give it with names of its own, and you gave it a macro | [Give it a function](modules.md#sealed) |
 | `form would get names of a sealed module` | The same, and you gave it `set!` or `export`, which take a name and not a value | Give it a function. Only the module changes what is private in it |
-| `function of the compiler would give away names of a sealed module` | A `defndynamic` of a [sealed module](modules.md#sealed) gives code with a private name in it to a macro outside the module, which could take it apart | Make it a macro, or leave the private name out |
 | `not allowed in safe code` | A file that was read by `include-safe` uses something that [safe code](c.md#safe-code) cannot. Or a function that [reaches the outside world](c.md#what-it-can-call), somewhere down the line | Give it a [`Files` or `Programs`](library.md#files-and-programs-for-safe-code), `offer` a function for it, or trust the file: `include` |
 | `module of trusted code` | Safe code puts something in a module that trusted code, or the language, has a part in | Give it a module of its own |
 | `safe code cannot set! what is of trusted code` | Only trusted code changes its globals. Also when safe code gives the `set!` to a macro of trusted code | Let trusted code offer a function |

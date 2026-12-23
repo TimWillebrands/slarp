@@ -2719,28 +2719,74 @@ Also without inference.
 ## sealed: its names from a function of the compiler
 
 ```diff
--                    (check-returned v h q (line-of n))
+-                    (check-returned v h q)
 ```
 
-## sealed: a function of the compiler gives what is not private
+## sealed: a name that left the module is private
 
 ```diff
--                (set! found (and (ctx-within (Pointer.get node-ctx n) m) (ns-kept-from n c)))
-+                (set! found (ctx-within (Pointer.get node-ctx n) m))
+-          (do (when (and (> (Pointer.get node-lent n) 0) (/= want as-module))
++          (do (when false
 ```
 
-## sealed: a function of the compiler gives to its own module
+## sealed: a copy of a lent name
 
 ```diff
--          (do (when (and (not (ctx-within c m)) (lends-private v m c))
-+          (do (when (lends-private v m c)
+-          (Pointer.set! node-lent c (Pointer.get node-lent n))
 ```
 
-## sealed: only what the caller cannot name
+## sealed: a lent name that is all a macro makes
 
 ```diff
--                found (and (ns-defined r as-value) (>= (ns-hidden r c) 0))]
-+                found (ns-defined r as-value)]
+-                (Pointer.set! node-lent n (Pointer.get node-lent v))
+```
+
+## sealed: a piece of a lent name
+
+```diff
+-                (Pointer.set! node-lent s lent) ; a piece of a lent name does not make a name that is not
+```
+
+## sealed: the name after set! that a macro makes
+
+```diff
+-    (when (and (/= a 0) (do (mx-expand a in-code) (= (kind a) k-sym))) ; a macro can make the name
++    (when (and (/= a 0) (= (kind a) k-sym))
+```
+
+## names: a form in the place of a function
+
+```diff
+-      (do (when (= (kind head) k-list) (check-made head))
++      (do
+```
+
+## names: no dot in front, where it is used
+
+```diff
+-    (do (when (and (ns-is-own (value n)) (or (= own-ctx 0) (/= (Pointer.get node-ctx n) own-ctx)))
++    (do (when false
+```
+
+## names: no dot in front, where it is defined
+
+```diff
+-          (when (ns-is-own (value name)) (die-sym (line-of f) "a name cannot start with a dot" (value name)))
+```
+
+## safe: alloc that nobody defined
+
+```diff
+-              (and (not (Pointer.get ns-of-trusted r)) (or (sym-is r "alloc") (sym-is r "dealloc"))))
++              false)
+```
+
+## outside: a setter makes one too
+
+```diff
+-             (and (> (Pointer.get sym-len (ns-word r)) 4)
+-                  (source-is (Pointer.get sym-off (ns-word r)) 4 "set-")))))
++             false)))
 ```
 
 ## sealed: a macro it calls itself

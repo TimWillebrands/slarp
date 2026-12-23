@@ -165,7 +165,9 @@ always was.
   `./nob.slarp docs-test` checks that it finds every message there.
 - `sigs` writes `emit-sigs` instead of the MLIR, when everything has been checked.
 - `eval` and `test` add a function `.main` to the program, in `add-asked`: after the expander, so that the forms are
-  known and flat. `is-main` says that this one is what the system calls, and then the `main` of the program is a function
+  known and flat. No program can mean a name with a dot in front: `ns-meaning` only takes one from a node in
+  `own-ctx`, which `Ask` gives to the names it writes. So safe code cannot call `.fork`. A test says how it went on a
+  socket that the tests share, as its exit code is its own. `is-main` says that this one is what the system calls, and then the `main` of the program is a function
   like any other. What `.main` needs comes with it, written in Slarp in `Ask`, as the program may not include the library.
 - Two forms only mean something in there. `(.show x)` is `show` that takes `x`, whatever its type. `(.test ...)`
   becomes its argument if inference finds that the test gives a `Bool`, and nothing otherwise: see `settle-test`.
@@ -203,6 +205,9 @@ A sealed module is a `defmodule` form, not a name. So `check-sealed` in `Expand.
 everything is flat, at where each module, definition and macro stands (`ctx-within`). One thing cannot wait
 that long: a macro of the module that gives its names to a macro it got from its caller. `check-given`
 looks at that for each call: the name of the macro was there before (`older`), and the names were not.
+`check-named` does the same for `set!` and `export`, which take a name too. And a `defndynamic` hands code to
+whoever calls it: `check-returned` marks the names in it that the module wrote as lent (`node-lent`) when the caller is
+outside, and `ns-meaning` then keeps what is private from them, whenever they are looked up.
 
 Safe code is what `include-safe` read. Every node knows whether safe code wrote it (`node-safe`, from `now-safe` when
 the node is made), as every name knows where it was written. While the evaluator is in code of safe code, everything it
