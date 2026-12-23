@@ -238,6 +238,20 @@ Also without inference.
 +                (when (borrows ret) ())
 ```
 
+## C call: small integers are extended
+
+```diff
+-            (when (or (= p t-bool) (and (numeric p) (< (Pointer.get num-bits p) 32)))
++            (when false
+```
+
+## C call: extended by their sign
+
+```diff
+-              (emit (if (signed-int p) " {llvm.signext}" " {llvm.zeroext}")))
++              (emit " {llvm.signext}"))
+```
+
 ## register: result fits the arguments
 
 ```diff
