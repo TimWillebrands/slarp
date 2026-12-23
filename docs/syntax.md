@@ -20,6 +20,7 @@ come before the types that contain them.
 | `(defmodule Name ...)` | [Module](modules.md): puts `Name.` in front of what is defined inside |
 | `(use Name)` | Lets you leave that prefix out, in this file or this module |
 | `(private name)` | In a module: only the module can name it |
+| `(sealed)` | In a module: [nothing outside its brackets adds to it](modules.md#sealed) |
 | `(defmacro name [a b] body)` | [Macro](macros.md): a function that runs in the compiler, on code |
 | `(defndynamic name [a b] body)` | A function that macros can call |
 | `(do ...)` | The top-level forms inside it. [For macros](macros.md#at-the-top-level) |

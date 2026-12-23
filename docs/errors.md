@@ -84,6 +84,9 @@ macro made, or one that had the name of something a macro meant.
 | --- | --- | --- |
 | `private` | Named outside the [module](modules.md#private) that keeps it to itself | Use what the module offers |
 | `private outside a module` | `(private ...)` at the top level | Put it in the `defmodule` |
+| `sealed` | A `defmodule`, a definition or a type puts something in a [sealed module](modules.md#sealed), from outside its brackets | Put it in the module, or choose another name |
+| `sealed outside a module` | `(sealed)` at the top level | Put it in the `defmodule` |
+| `macro would get names of a sealed module` | A macro of a sealed module calls what you give it with names of its own, and you gave it a macro | [Give it a function](modules.md#sealed) |
 | `unknown module` | `use` of a module that no `defmodule` or type makes | A typo, or a missing `include` |
 | `ambiguous, in more than one used module` | Two modules [in use](modules.md#use) have this name | Write the prefix |
 | `bad argument in macro` | The code of a macro got a form it cannot work with, such as `car` of a number, or made a number of more than 18 digits. It says which function | Test first, with `list?` or `empty?` |
@@ -96,7 +99,7 @@ A message of your own, from [`macro-error`](macros.md#deciding), has no fixed te
 
 | Message | Cause | Fix |
 | --- | --- | --- |
-| `bad top-level form`, `unknown top-level form` | Only [these](syntax.md#top-level) can be there. Or a `defmodule`, `use`, `private` or `defmacro` without a name | Put code in a function |
+| `bad top-level form`, `unknown top-level form` | Only [these](syntax.md#top-level) can be there. Or a `defmodule`, `use`, `private` or `defmacro` without a name, or `sealed` with one | Put code in a function |
 | `sig without defn` | Or a typo in one of the two | |
 | `expected (Fn [args] ret)` | A `sig` or `register` needs a function type | |
 | `def needs a literal or (static T n)` | A global cannot be computed | Set it in `main` |

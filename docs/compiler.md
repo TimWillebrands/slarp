@@ -33,7 +33,7 @@ that is the compiler and then the executable. `run-program` in
 1. **Read.** Text becomes a table of nodes. `include` reads the other file on the spot. A line
    number also says which file it is in.
 2. **Expand.** `expand-program` runs every macro and writes every name in full. What it
-   leaves has no `defmodule`, `use`, `private` or `defmacro` in it, and the steps below
+   leaves has no `defmodule`, `use`, `private`, `sealed` or `defmacro` in it, and the steps below
    know nothing of them. See [Modules and macros, inside](#modules-and-macros-inside).
 3. **Declare.** First all types, then all globals and signatures. That is why order is free.
    The fields of a generic type are kept as terms with variables in them. Each type it is
@@ -72,6 +72,7 @@ Each part is a [module](modules.md) with a file of its own in `src/compiler/`.
 | `Expand.Eval` | [`expand/eval.slarp`](../src/compiler/expand/eval.slarp) | The evaluator that runs macros at compile time |
 | `Expand.Macros` | [`expand/macros.slarp`](../src/compiler/expand/macros.slarp) | A macro call becomes what the macro returns |
 | `Expand.Survey` | [`expand/survey.slarp`](../src/compiler/expand/survey.slarp) | First round over the program: what is defined, and where |
+| `Expand.Guard` | [`expand/guard.slarp`](../src/compiler/expand/guard.slarp) | What a sealed module keeps out |
 | `Expand.Flatten` | [`expand/flatten.slarp`](../src/compiler/expand/flatten.slarp) | Second round: open every defmodule, until only definitions are left |
 | `Expand.Walk` | [`expand/walk.slarp`](../src/compiler/expand/walk.slarp) | Third round: write every name in a body in full |
 | `Expand` | [`expand.slarp`](../src/compiler/expand.slarp) | Modules and macros: from here on the program is flat, with every name in full |
@@ -149,6 +150,11 @@ still its caller's, but no longer where the caller wrote it: it gets a mark of i
 below zero. The steps after this one go by the name alone, so the walk gives a local
 another name, such as `total~7`, when it is a macro's, or when it has the name of
 something a macro means.
+
+A sealed module is a `defmodule` form, not a name. So `check-sealed` in `Expand.Guard` looks once, after
+everything is flat, at where each module, definition and macro stands (`ctx-within`). One thing cannot wait
+that long: a macro of the module that gives its names to a macro it got from its caller. `check-given`
+looks at that for each call: the name of the macro was there before (`older`), and the names were not.
 
 Why not in MLIR? MLIR has nested modules, and can rewrite itself with patterns. But
 names and macros have to be settled before types are, and types before there is any MLIR

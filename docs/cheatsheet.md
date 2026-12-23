@@ -56,6 +56,7 @@ Clojure and thinks like Carp, but it is neither: habits from both will mislead y
 (include "std.slarp")
 
 (defmodule Tank                            ; its names are Tank.fill, Tank.amount, ...
+  (sealed)                                 ; nobody can open or extend it elsewhere
   (private level)                          ; only Tank can name this one
   (def level 0)
   (defn fill [n] (set! level (+ level n))) ; inside, leave the prefix out

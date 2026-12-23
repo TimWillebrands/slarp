@@ -1,0 +1,127 @@
+; What a sealed module keeps out.
+(defmodule Expand.Guard
+  (use Tables Output Diagnostics Nodes Source State Names Values Survey)
+  (private ctx-within in-sealed in-module sealed-from keep-sealed keep-made older gets-sealed check-value)
+
+  ; Is context c the one of defmodule m, or inside it?
+  (sig ctx-within (Fn [Int Int] Bool))
+  (defn ctx-within [c m]
+    (let [at c]
+      (do (while (and (/= at 0) (/= at m)) (set! at (Pointer.get ctx-parent at)))
+          (= at m))))
+
+  (sig in-sealed (Fn [Int] Bool))
+  (defn in-sealed [c]
+    (let [i 0 found false]
+      (do (while (and (not found) (< i sealed-count))
+            (do (set! found (ctx-within c (Pointer.get sealed-ctx i))) (set! i (+ i 1))))
+          found)))
+
+  ; Is the name from off, of len characters, in the module of context m? `own`
+  ; says whether the name of the module itself counts.
+  (sig in-module (Fn [Int Int Bool Int] Bool))
+  (defn in-module [off len own m]
+    (let [mlen (Pointer.get ctx-len m)]
+      (and (>= len mlen)
+           (and (same-bytes (Pointer.add src off) (Pointer.add src (Pointer.get ctx-off m)) mlen)
+                (if (= len mlen) own (= (Pointer.get src (+ off mlen)) \.))))))
+
+  ; The sealed defmodule that this name belongs in while context c is outside of
+  ; it, or 0. Where a defmodule stands decides, not its name: another one with
+  ; the same name is outside.
+  (sig sealed-from (Fn [Int Int Bool Int] Int))
+  (defn sealed-from [off len own c]
+    (let [i 0 found 0]
+      (do (while (and (= found 0) (< i sealed-count))
+            (let [m (Pointer.get sealed-ctx i)]
+              (do (when (and (in-module off len own m) (not (ctx-within c m))) (set! found m))
+                  (set! i (+ i 1)))))
+          found)))
+
+  (sig keep-sealed (Fn [Int Int Bool Int Int] Unit))
+  (defn keep-sealed [off len own c line]
+    (let [m (sealed-from off len own c)]
+      (when (/= m 0)
+        (die-source line "sealed" (Pointer.get ctx-off m) (Pointer.get ctx-len m)))))
+
+  ; Definition q is in the module of context c. Only the macro that made a name like
+  ; count#1 can mean it, so in a sealed module it is private without saying so.
+  (sig keep-made (Fn [Int Int] Unit))
+  (defn keep-made [q c]
+    (when (/= (Pointer.get sym-serial (ns-word q)) 0)
+      (Pointer.set! ns-private q (Pointer.get ctx-len c))))
+
+  ; A sealed module is what stands between the brackets of its defmodule. This
+  ; looks at all that the program defines, once that is known, so it does not
+  ; matter what comes first. A type is a module too: it brings its functions.
+  (sig check-sealed (Fn [] Unit))
+  (defn check-sealed []
+    (when (> sealed-count 0)
+      (let [c 1 f top-first s 0]
+        (do (while (< c ctx-count)
+              (do (keep-sealed (Pointer.get ctx-off c) (Pointer.get ctx-len c) true c (Pointer.get ctx-line c))
+                  (set! c (+ c 1))))
+            (while (/= f 0)
+              (let [name (ns-defined-name f) q (value name)]
+                (do (when (/= name 0)
+                      (do (keep-sealed (Pointer.get sym-off q) (Pointer.get sym-len q)
+                                       (node-is (value f) "deftype") (Pointer.get node-ctx f) (line-of f))
+                          (when (in-sealed (Pointer.get node-ctx f)) (keep-made q (Pointer.get node-ctx f)))))
+                    (set! f (next f)))))
+            (while (< s sym-count)
+              (let [m (Pointer.get ns-macro s)]
+                (do (when (/= m 0)
+                      (keep-sealed (Pointer.get sym-off s) (Pointer.get sym-len s)
+                                   false (Pointer.get node-ctx m) (line-of m)))
+                    (set! s (+ s 1)))))))))
+
+  ; Was the name h there before the macro that wrote the name x ran? Then it was
+  ; given to that macro, or to one it calls.
+  (sig older (Fn [Int Int] Bool))
+  (defn older [h x]
+    (let [hm (Pointer.get node-mark h) xm (Pointer.get node-mark x)]
+      (not (or (= hm 1) (and (> hm 1) (and (> xm 1) (> hm xm)))))))
+
+  ; Is there a name in n that a macro of sealed module m wrote, while h was given to it?
+  (sig gets-sealed (Fn [Int Int Int] Bool))
+  (defn gets-sealed [n m h]
+    (let [k (kind n) found false]
+      (do (mx-down n)
+          (dy-step)
+          (cond (= k k-sym)
+                (set! found (and (/= (Pointer.get node-mark n) 0)
+                                 (and (ctx-within (Pointer.get node-ctx n) m) (older h n))))
+                (or (= k k-ref) (= k k-copy)) (set! found (gets-sealed (value n) m h))
+                (or (= k k-list) (= k k-arr))
+                (let [child (value n)]
+                  (while (and (/= child 0) (not found))
+                    (do (set! found (gets-sealed child m h)) (set! child (next child)))))
+                ())
+          (set! mx-depth (- mx-depth 1))
+          found)))
+
+  ; Value n goes to macro q, which is called by the name in node h.
+  ;
+  ; A macro of a sealed module can call what its caller gives it, as `(%f secret)
+  ; does. If that is a macro, it would get the name `secret` itself, and could do
+  ; anything with it that the module can. A function only gets the value.
+  (sig check-value (Fn [Int Int Int Int] Unit))
+  (defn check-value [n h q line]
+    (let [i 0]
+      (while (< i sealed-count)
+        (let [m (Pointer.get sealed-ctx i)]
+          (do (when (and (not (ctx-within (ctx-at h) m)) (gets-sealed n m h))
+                (die-sym line "macro would get names of a sealed module" q))
+              (set! i (+ i 1)))))))
+
+  ; Call h of macro q, with the forms from `first` on.
+  (sig check-given (Fn [Int Int Int Int] Unit))
+  (defn check-given [h first q line]
+    (let [n first]
+      (while (/= n 0) (do (check-value n h q line) (set! n (next n))))))
+
+  ; Call h of a function of the compiler, with the values on the stack from base on.
+  (sig check-given-values (Fn [Int Int Int Int] Unit))
+  (defn check-given-values [h base q line]
+    (let [i base]
+      (while (< i dy-top) (do (check-value (Pointer.get dy-stack i) h q line) (set! i (+ i 1)))))))

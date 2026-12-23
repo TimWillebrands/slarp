@@ -1424,7 +1424,8 @@ Also without inference.
 ## macro: forms compared
 
 ```diff
--          (check-room dy-steps max-dy-steps)
+-        (check-room dy-steps max-dy-steps)))
++        ()))
 ```
 
 ## macro: one list is equal to itself
@@ -1964,4 +1965,124 @@ Also without inference.
 -                (when (not (and (= (Pointer.get node-type v) t-f64)
 -                                (dy-is-decimal (value v) (Pointer.get node-len v))))
 +                (when true
+```
+
+## sealed: another defmodule
+
+```diff
+-              (do (keep-sealed (Pointer.get ctx-off c) (Pointer.get ctx-len c) true c (Pointer.get ctx-line c))
++              (do
+```
+
+## sealed: a definition with its name in front
+
+```diff
+-                (do (when (/= name 0)
++                (do (when false
+```
+
+## sealed: a macro with its name in front
+
+```diff
+-                (do (when (/= m 0)
+-                      (keep-sealed (Pointer.get sym-off s)
++                (do (when false
++                      (keep-sealed (Pointer.get sym-off s)
+```
+
+## sealed: a type with its name
+
+```diff
+-                                       (node-is (value f) "deftype") (Pointer.get node-ctx f) (line-of f))
++                                       false (Pointer.get node-ctx f) (line-of f))
+```
+
+## sealed: a function with its name
+
+```diff
+-                (if (= len mlen) own (= (Pointer.get src (+ off mlen)) \.))))))
++                (if (= len mlen) true (= (Pointer.get src (+ off mlen)) \.))))))
+```
+
+## sealed: up to a dot
+
+```diff
+-                (if (= len mlen) own (= (Pointer.get src (+ off mlen)) \.))))))
++                (if (= len mlen) own true)))))
+```
+
+## sealed: what is inside is part of it
+
+```diff
+-              (do (when (and (in-module off len own m) (not (ctx-within c m))) (set! found m))
++              (do (when (and (in-module off len own m) (/= c m)) (set! found m))
+```
+
+## sealed: in a module
+
+```diff
+-        (when (= (Pointer.get ctx-len c) 0) (die (line-of f) "sealed outside a module"))
+```
+
+## sealed: on its own
+
+```diff
+-    (do (when (/= (next (value f)) 0) (die (line-of f) "bad top-level form"))
+-        (when (= (Pointer.get ctx-len c) 0) (die (line-of f) "sealed
++    (do (when (= (Pointer.get ctx-len c) 0) (die (line-of f) "sealed
+```
+
+## sealed: no macro takes the word
+
+```diff
+-            (or (or (or (sym-is s "private") (sym-is s "sealed")) (sym-is s "do"))
++            (or (or (sym-is s "private") (sym-is s "do"))
+```
+
+## sealed: its names to a macro
+
+```diff
+-                    (check-given h (next h) m (line-of n))
+```
+
+## sealed: its names to a function of the compiler
+
+```diff
+-          (do (check-given-values h base q (line-of n))
++          (do
+```
+
+## sealed: a macro it calls itself
+
+```diff
+-      (not (or (= hm 1) (and (> hm 1) (and (> xm 1) (> hm xm)))))))
++      true))
+```
+
+## sealed: a macro in a macro that was given one
+
+```diff
+-      (not (or (= hm 1) (and (> hm 1) (and (> xm 1) (> hm xm)))))))
++      (<= hm 1)))
+```
+
+## sealed: its own code can give its names
+
+```diff
+-                (set! found (and (/= (Pointer.get node-mark n) 0)
++                (set! found (and true
+```
+
+## sealed: what a macro named in it
+
+```diff
+-                          (when (in-sealed (Pointer.get node-ctx f)) (keep-made q (Pointer.get node-ctx f)))))
++                          ()))
+```
+
+## sealed: only there
+
+```diff
+-                          (when (in-sealed (Pointer.get node-ctx f)) (keep-made
++                          (when true (keep-made
 ```

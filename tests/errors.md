@@ -1679,6 +1679,111 @@ ___
 | `(defmodule M (deftype a [x Int]) (deftype (Box a) [v a]))` | `bad deftype` |
 | `(defmodule M (deftype b [x Int]) (deftype (Box a) [v a]))` | accepted |
 
+## Sealed modules
+
+A sealed module is what stands between the brackets of its `defmodule`. Nothing outside adds to it, before or after, whatever
+form it takes. What is inside is part of it, and a module of its own by the same name elsewhere is not.
+
+```clojure
+(defmodule Bank (sealed) (private balance key) (def balance 100) (def key 7) (defn get [] balance)
+  (defmacro peek [] `(+ balance 0)) (defmodule In (private z) (def z 3) (defn deep [] (+ z balance))))
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule Bank (defn steal [] balance))` | `sealed: Bank` |
+| `(defmodule Bank)` | `sealed: Bank` |
+| `(defmodule Bank.New (defn steal [] balance))` | `sealed: Bank` |
+| `(defmodule Bank.In (defn steal [] z))` | `sealed: Bank` |
+| `(defn Bank.steal [] 1)` | `sealed: Bank` |
+| `(def Bank.In.more 1)` | `sealed: Bank` |
+| `(sig Bank.get (Fn [] Int))` | `sealed: Bank` |
+| `(register Bank.puts (Fn [(Ptr Byte)] Int32))` | `sealed: Bank` |
+| `(deftype Bank [x Int])` | `sealed: Bank` |
+| `(deftype Bank.T [x Int])` | `sealed: Bank` |
+| `(defmacro Bank.steal [] 1)` | `sealed: Bank` |
+| `(defndynamic Bank.steal [] 1)` | `sealed: Bank` |
+| `(defmacro m [] '(defmodule Bank (defn steal [] balance))) (m)` | `sealed: Bank` |
+| `(use Bank) (defn main [] balance)` | `private: Bank.balance` |
+| `(defmacro m [] (Symbol.concat "Bank" ".balance")) (defn main [] (m))` | `private: Bank.balance` |
+| `(use Bank) (defn main [] (+ (get) (+ (peek) (In.deep))))` | accepted |
+| `(defmodule Banker (defn f [] 1)) (defn Bank [] 1) (defmodule Out (defmodule Bank (defn f [] 1)))` | accepted |
+
+```clojure
+(defmodule Bank (defn steal [] balance))
+(defmodule Bank (sealed) (private balance) (def balance 100))
+```
+
+```text
+x.slarp:1: error: sealed: Bank
+```
+
+Two that say so are outside each other.
+
+```clojure
+(defmodule Bank (sealed) (def balance 100))
+(defmodule Bank (sealed))
+```
+
+```text
+x.slarp:1: error: sealed: Bank
+```
+
+Only the module that says so is sealed, and inside it that holds too.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule A (defmodule In (sealed) (private z) (def z 3))) (defmodule A (defn f [] 1))` | accepted |
+| `(defmodule A (defmodule In (sealed) (private z) (def z 3)) (defn f [] In.z))` | `private: A.In.z` |
+| `(defmodule A (sealed) (defmodule In (sealed)) (defmodule In))` | `sealed: A.In` |
+| `(defmodule A (sealed) (defmodule In (def x 1)) (defmodule In (defn y [] x)))` | accepted |
+| `(sealed)` | `sealed outside a module` |
+| `(defmodule A (sealed A))` | `bad top-level form` |
+| `(defmacro sealed [] '(def x 1)) (defmodule A (sealed))` | `already defined: sealed` |
+| `(defmacro seal [] '(sealed)) (defmodule A (seal)) (defmodule A)` | `sealed: A` |
+
+What a macro defined in it with a name of its own is private too.
+
+```clojure
+(defmacro counter [name] `(do (def count# 0) (defn %name [] (do (set! count# (+ count# 1)) count#))))
+(defmodule A (sealed) (counter hits) (defmacro mk [name] `(defn %name [] (hits)))) (defmodule B (counter hits))
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn main [] A.count#1)` | `private: A.count#1` |
+| `(defn main [] (+ (A.hits) B.count#2))` | accepted |
+
+A macro of the module that calls what it is given would hand its names to a macro. A function only gets the value. A macro that
+the module calls itself does get its names.
+
+```clojure
+(defmacro set-it [x] `(do (set! %x 55) %x)) (defmacro wrap [] `(Bank.with set-it)) (defn inc [x] (+ x 1))
+(defmacro -> [x f :rest more] (if (empty? more) `(%f %x) `(-> (%f %x) %@more)))
+(defmodule Bank (sealed) (private balance) (def balance 100) (defmacro with [f] `(%f balance))
+  (defmacro local [f] `(let [bal 1] (%f [(+ @&bal 1)]))) (defmacro arrow [f] `(-> balance %f))
+  (defmacro twice [] `(-> balance set-it inc)) (defmacro none [f] `(%f 1))
+  (defmacro make [name f] `(defmacro %name [] (%f (quote balance)))) (defn own [] (-> balance set-it inc)))
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn main [] (Bank.with set-it))` | `macro would get names of a sealed module: set-it` |
+| `(defn main [] (wrap))` | `macro would get names of a sealed module: set-it` |
+| `(defn main [] (Bank.local set-it))` | `macro would get names of a sealed module: set-it` |
+| `(defn main [] (Bank.arrow set-it))` | `macro would get names of a sealed module: set-it` |
+| `(defndynamic f [x] x) (Bank.make m f) (defn main [] (m))` | `macro would get names of a sealed module: f, in macro m from x.slarp:7` |
+| `(defn main [] (+ (Bank.with inc) (Bank.arrow inc)))` | accepted |
+| `(defn main [] (+ (Bank.twice) (Bank.own)))` | accepted |
+| `(defmacro id [x] x) (defn main [] (Bank.none id))` | accepted |
+
 ## Macros
 
 ```clojure
