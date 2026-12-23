@@ -107,29 +107,50 @@
 
 (register os-chdir (Fn [(Ptr Byte)] Int) "chdir")
 
+; The control changes nothing in the compiler: that has to pass, or every mutant
+; would count as noticed. It passes or fails by the compiler, the library and the
+; tests. So when it has passed, those are kept, and it only runs again when one
+; of them is different.
+(defn control-passed []
+  (do (cmd "sh -c")
+      (arg &(str "find src std tests examples -type f ! -name mutants.md | LC_ALL=C sort | xargs cat"))
+      (let [out (capture &(str "/dev/null") &(str "build/mutant-memory/control.new") only-stdout)]
+        (do (assert (= @(Output.code &out) 0) "cannot read the tests")
+            (cmd "cmp -s build/mutant-memory/control.new build/mutant-memory/control")
+            (= (cmd-wait (cmd-start 0 1 2)) 0)))))
+
 (sig main (Fn [Int (Ptr (Ptr Byte))] Int))
 (defn main [argc argv]
   (let [part (str (if (> (cmd-int argc) 1) (Pointer.get argv 1) ""))
-        ; The first one changes nothing: that has to pass.
-        mutants (Array.reduce &(read-mutants &part) [(Mutant.init (str "control") [])]
-                  (fn [all mutant] (Array.push-back all @mutant)))
-        count (- (Array.length &mutants) 1) mine @&mutants
+        named (read-mutants &part)
+        count (Array.length &named)
         jobs (job-count)]
     (do (assert (> count 0) "no mutant is called that")
         (fresh-directory "build/run-mutants")
         (cmd "mkdir -p build/mutant-memory") (cmd-wait (cmd-start 0 1 2))
         (set! cmd-timeout 120)
         (os-setenv "JOBS" "2" 1) ; for the tests of each mutant
-        (let [codes (fork-map (Array.length &mutants) jobs
+        (let [known (control-passed)
+              mutants (if known
+                        named
+                        (Array.reduce &named [(Mutant.init (str "control") [])]
+                          (fn [all mutant] (Array.push-back all @mutant))))
+              mine @&mutants
+              codes (fork-map (Array.length &mutants) jobs
                       (fn [i]
                         (let [mutant (Array.nth &mine i) result (try-mutant mutant i)]
-                          (cond (= i 0) (if (= result passed) 0
-                                          (do (say (str "control failed: the unmodified compiler does not pass the tests"))
-                                              not-killed))
+                          (cond (and (not known) (= i 0))
+                                (if (= result passed) 0
+                                  (do (say (str "control failed: the unmodified compiler does not pass the tests"))
+                                      not-killed))
                                 (= result passed) (report "SURVIVED" (Mutant.name mutant) &(str ""))
                                 result))))
               failed (count-failures &codes)
-              alive (- failed (if (= @(Array.nth &codes 0) 0) 0 1))]
-          (do (say (join &[(str (if (= failed 0) "ok: " "FAILED: ")) (Int.to-string (- count alive))
+              alive (- failed (if (or known (= @(Array.nth &codes 0) 0)) 0 1))]
+          (do (when (and (not known) (= @(Array.nth &codes 0) 0))
+                (do (cmd "mv build/mutant-memory/control.new build/mutant-memory/control")
+                    (cmd-wait (cmd-start 0 1 2))
+                    ()))
+              (say (join &[(str (if (= failed 0) "ok: " "FAILED: ")) (Int.to-string (- count alive))
                            (str " of ") (Int.to-string count) (str " mutants killed")]))
               (if (= failed 0) 0 1))))))

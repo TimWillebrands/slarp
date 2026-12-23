@@ -133,7 +133,9 @@ that it needs.
 | `./nob.slarp docs-test` | Whether the examples in these pages work |
 | `./nob.slarp check-bootstrap` | Whether the bootstrap is honest |
 
-How to judge a failure is in [the verify skill](../.agents/skills/verify-slarp/SKILL.md).
+`./nob.slarp test Modules` runs only the checks with that word in their name, and
+`./nob.slarp mutants borrow` only those mutants. How to run a part, and how to judge a
+failure, is in [the verify skill](../.agents/skills/verify-slarp/SKILL.md).
 
 ## Limits
 

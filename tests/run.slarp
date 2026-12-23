@@ -126,9 +126,12 @@
       checks
       (fn [all check] (Array.push-back all @check)))))
 
+(defn error-checks [words]
+  (Array.filter &(special-checks (markdown-checks [] &(str "tests/errors.md")))
+    (fn [check] (wanted-check check words))))
+
 (defn run-errors [words]
-  (let [checks (Array.filter &(special-checks (markdown-checks [] &(str "tests/errors.md")))
-                 (fn [check] (wanted (Check.name check) words)))]
+  (let [checks (error-checks words)]
     (do (set! count (+ count (Array.length &checks)))
         (run-checks &checks &(str "build/run-errors")))))
 
@@ -176,15 +179,17 @@
               (read-text &(join &[@(Program.path program) (str ".out")]))
               both))
 
+(defn script-checks [words]
+  (Array.filter
+    &(Array.push-back
+       (Array.map &(programs) (fn [p] (program-check-of p "./slarp ")))
+       (check "a script by its own name" "tests/script.slarp a -o" (str "input\n")
+              "a\n-o\ninput\nexit 7\n"))
+    (fn [check] (wanted (Check.name check) words))))
+
 (defn run-scripts [words]
-  (let [checks (Array.filter
-                 &(Array.push-back
-                    (Array.map &(programs) (fn [p] (program-check-of p "./slarp ")))
-                    (check "a script by its own name" "tests/script.slarp a -o" (str "input\n")
-                           "a\n-o\ninput\nexit 7\n"))
-                 (fn [check] (wanted (Check.name check) words)))]
-    (do
-        (set! count (+ count (Array.length &checks)))
+  (let [checks (script-checks words)]
+    (do (set! count (+ count (Array.length &checks)))
         (run-checks &checks &(str "build/run-scripts")))))
 
 (defn all-programs []
@@ -195,8 +200,11 @@
 ; An executable is kept, with next to it the MLIR it was made from and the command
 ; that made it. As long as those are the same it is not made again: that takes
 ; longer than anything else here, and macOS inspects every new executable.
+(defn chosen-programs [words]
+  (Array.filter &(all-programs) (fn [p] (wanted (Program.path p) words))))
+
 (defn run-programs [words]
-  (let [all (Array.filter &(all-programs) (fn [p] (wanted (Program.path p) words)))
+  (let [all (chosen-programs words)
         directory "build/run-programs/"
         mine @&all
         command (read-text &(str "src/slarp.slarp"))]
@@ -323,21 +331,37 @@
 
 (def count 0)
 
+(defn is-part [part name] (or (cstr= part "all") (cstr= part name)))
+
+; How many checks of this part a word picks.
+(defn picks [part word]
+  (let [words [@word]]
+    (+ (+ (if (is-part part "errors") (Array.length &(error-checks &words)) 0)
+          (if (is-part part "scripts") (Array.length &(script-checks &words)) 0))
+       (if (is-part part "programs") (Array.length &(chosen-programs &words)) 0))))
+
 (sig main (Fn [Int (Ptr (Ptr Byte))] Int))
 (defn main [argc argv]
   (let [n (cmd-int argc) first (if (> n 1) (Pointer.get argv 1) "all")
+        ; `mutant` is for tests/mutants.slarp, which runs this next to a broken compiler.
+        mutant (and (cstr= first "mutant") (exists &(str "batch.slarp")))
         named (or (or (cstr= first "errors") (cstr= first "scripts"))
-                  (or (cstr= first "programs") (or (cstr= first "mutant") (cstr= first "all"))))
+                  (or (cstr= first "programs") (or mutant (cstr= first "all"))))
         part (if named first "all")
         words (the (Array (Array Byte)) []) i (if named 2 1) failed 0]
     (do (main-setup)
         (while (< i n) (do (set! words (Array.push-back words (str (Pointer.get argv i)))) (set! i (+ i 1))))
-        (if (cstr= part "mutant")
+        (if mutant
           (set! failed (run-mutant &(if (> n 2) (str (Pointer.get argv 2)) (str ""))))
-          (do (when (or (cstr= part "all") (cstr= part "errors")) (set! failed (+ failed (run-errors &words))))
-              (when (or (cstr= part "all") (cstr= part "scripts")) (set! failed (+ failed (run-scripts &words))))
-              (when (or (cstr= part "all") (cstr= part "programs")) (set! failed (+ failed (run-programs &words))))
-              (when (= count 0) (do (say (str "no check is called that")) (exit 1)))))
+          (do ; A word that picks nothing is a mistake, also next to one that does:
+              ; or a typo would look like a pass.
+              (Array.each &words
+                (fn [word]
+                  (when (= (picks part word) 0)
+                    (do (say (join &[(str "no check is called that: ") @word])) (exit 1)))))
+              (when (is-part part "errors") (set! failed (+ failed (run-errors &words))))
+              (when (is-part part "scripts") (set! failed (+ failed (run-scripts &words))))
+              (when (is-part part "programs") (set! failed (+ failed (run-programs &words))))))
         (say (join &[(str (if (= failed 0) "ok: " "FAILED: ")) (Int.to-string count) (str " checks, ")
                      (Int.to-string failed) (str " failed")]))
         (if (= failed 0) 0 1))))

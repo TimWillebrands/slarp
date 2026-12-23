@@ -27,16 +27,19 @@ While you work on one thing, run only what is about it. Run all six steps before
 | Run | Runs only |
 | --- | --- |
 | `./nob.slarp test errors` | The cases of `tests/errors.md`. Also `scripts` and `programs`. |
-| `./nob.slarp test Modules` | The checks with that word in their name. A case of `tests/errors.md` is called `tests/errors.md:LINE Its heading`, a program `tests/NAME`. More words: any of them. |
-| `./nob.slarp test errors Modules Macros` | Both together. |
+| `./nob.slarp test Modules` | The checks with that word in their name or in the error they expect. A case of `tests/errors.md` is called `tests/errors.md:LINE Its heading`, a program `tests/NAME`. More words: any of them. A word that fits no check is an error. |
+| `./nob.slarp test errors "private outside"` | The cases that expect that error. |
 | `./nob.slarp mutants borrow` | The mutants with that in their name. |
+| `./nob.slarp docs-test modules` | The programs of the pages with that in their path. |
 
 Nothing is made twice, so a second run is quicker than the first.
 
 - `./nob.slarp` keeps `build/stage0` until the bootstrap changes. It skips the last stage when your change leaves the code that the compiler generates as it was.
 - `./nob.slarp test` keeps the executable of a test program while its MLIR stays the same.
-- `./nob.slarp mutants` remembers in `build/mutant-memory/` which case noticed each mutant, and tries that one first. All cases only run for a mutant that it no longer notices.
+- `./nob.slarp mutants` remembers in `build/mutant-memory/` which case noticed each mutant, and tries that one first. All cases only run for a mutant that it no longer notices. The control, which runs all cases on the unchanged compiler, only runs again after the compiler, the library or a test changed.
 - `./nob.slarp clean` forgets all of this. Do that after you install another LLVM.
+
+`JOBS=3` sets how many programs run at once. Without it that is half the processors.
 
 ## Add a case
 
@@ -57,7 +60,7 @@ A new checker rule also needs an entry in `tests/mutants.md` that removes the ru
 - `broken` mutant. The change does not compile, or the tests crashed. It says why.
 - A mutant that is not killed leaves its files in `build/run-mutants/N/`.
 - A difference in `./nob.slarp lean`. Decide from `docs/ownership.md` which side is wrong. Do not bend the model to agree. Reproduce with the same seed: `./nob.slarp lean SEED`.
-- `timed out after 60 s`. The program hangs. That never counts as `trapped`, and neither does `killed by signal N`. `TIMEOUT=5 ./nob.slarp test` sets another limit in seconds. A computer that goes to sleep halfway also causes it.
+- `timed out after 60 s`, or `timed out` for a compiler under `mutants`. The program hangs. That never counts as `trapped`, and neither does `killed by signal N`. `TIMEOUT=5 ./nob.slarp test` sets another limit in seconds. A computer that goes to sleep halfway also causes it.
 - `FAILED: N mistakes in tests/errors.md`, or in a page of `docs/`, before any test runs. The lines above it look like a case but do not have the exact form, so they would not be tested. Write them as the top of `tests/errors.md` says.
 - A failure in `./nob.slarp docs-test`. The page and the compiler disagree. Find out which one is right before you change the page.
 - `no LLVM with MLIR found`, or `cannot run` with a program of LLVM. LLVM is missing or has no MLIR. This is not a compiler bug.
