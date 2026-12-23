@@ -46,57 +46,76 @@
 (defn main [argc argv] (do (print \"ran with \") (println (Pointer.get argv 1)) ") result) "))\n"))
           "cannot write the script"))
 
+; From the first run to the executable, and that it is that file which runs.
+(defn made [cache path]
+  (do (write-script path "3")
+      (script cache path)                    ; as a script, and noted
+      (listing cache)
+      (script cache path)                    ; as a script again, and compiled meanwhile
+      (wait-for-program cache)
+      (listing cache)
+      (script cache path)                    ; the executable
+      ; That it is the file in the cache that runs: put another program there.
+      (let [program (String.slice &(only-name cache) 0 38)
+            program (String.append (join cache "/") &program)
+            kept (join &program ".mlir")]
+        (do (assert (write-file (Array.unsafe-raw &(terminated &program))
+                                &(str "#!/bin/sh\necho from the cache: $1\nexit 4\n"))
+                    "cannot write to the cache")
+            (c-chmod (Array.unsafe-raw &(terminated &program)) 493i32)
+            (script cache path)
+            (script &(str "off") path)        ; without a cache: the script itself
+            ; It only runs for the MLIR it was made of: the key alone is not enough.
+            (assert (write-file (Array.unsafe-raw &(terminated &kept)) &(str "another program\n"))
+                    "cannot write to the cache")
+            (script cache path)
+            (listing cache)
+            ; A cache that cannot be made is no cache.
+            (script &(join path "/nope") path)))))
+
+; What can go wrong around it.
+(defn hindered [cache path]
+  (do ; A compiler that was stopped left .busy, which nobody holds: the next run makes the program.
+      (write-script path "5")
+      (script cache path)
+      (let [seen (String.append (join cache "/") &(only-name cache))
+            busy (join &(String.slice &seen 0 (- (Array.length &seen) 5)) ".busy")]
+        (run mv @&seen @&busy))
+      (listing cache)
+      (script cache path)
+      (wait-for-program cache)
+      (listing cache)
+      (script cache path)
+      ; Without stdin the files that slarp opens get its number, and the program still has none.
+      (String.print (Capture.text &(Command.capture
+        (sh sh -c (String.append (join &(str "SLARP_CACHE=off ./slarp ") (Array.unsafe-raw &(terminated path)))
+                                 &(str " closed <&-; echo $?"))))))
+      ; MLIR from a pipe can be read once, so it runs without the cache.
+      (String.print (Capture.text &(Command.capture
+        (sh sh -c "mkfifo $1.mlir; ./slarp mlir $2 > $1.mlir & SLARP_CACHE=$1 ./slarp $1.mlir piped; echo $?"
+            sh @cache @path))))
+      (listing cache)))
+
+; Both wait for a compiler, so the second runs meanwhile, in a process of its own
+; that writes to a file.
 (defn main []
   (let [id (Int.to-string (cast Int (c-getpid)))
         cache (String.append (str "build/cache-") &id)
         path (join &cache ".slarp")
-        other (join &cache "-other.slarp")
-        pipe-path (join &cache ".mlir")]
-    (do (run rm -rf @&cache @&pipe-path)
-        (write-script &path "3")
-        (script &cache &path)                    ; as a script, and noted
-        (listing &cache)
-        (script &cache &path)                    ; as a script again, and compiled meanwhile
-        (wait-for-program &cache)
-        (listing &cache)
-        (script &cache &path)                    ; the executable
-        ; That it is the file in the cache that runs: put another program there.
-        (let [program (String.slice &(only-name &cache) 0 38)
-              program (String.append (join &cache "/") &program)
-              kept (join &program ".mlir")]
-          (do (assert (write-file (Array.unsafe-raw &(terminated &program))
-                                  &(str "#!/bin/sh\necho from the cache: $1\nexit 4\n"))
-                      "cannot write to the cache")
-              (c-chmod (Array.unsafe-raw &(terminated &program)) 493i32)
-              (script &cache &path)
-              (script &(str "off") &path)        ; without a cache: the script itself
-              ; It only runs for the MLIR it was made of: the key alone is not enough.
-              (assert (write-file (Array.unsafe-raw &(terminated &kept)) &(str "another program\n"))
-                      "cannot write to the cache")
-              (script &cache &path)
-              (listing &cache)
-              ; A cache that cannot be made is no cache.
-              (script &(join &path "/nope") &path)))
-        ; A compiler that was stopped left .busy, which nobody holds: the next run makes the program.
-        (run rm -rf @&cache)
-        (write-script &other "5")
-        (script &cache &other)
-        (let [seen (String.append (join &cache "/") &(only-name &cache))
-              busy (join &(String.slice &seen 0 (- (Array.length &seen) 5)) ".busy")]
-          (run mv @&seen @&busy))
-        (listing &cache)
-        (script &cache &other)
-        (wait-for-program &cache)
-        (listing &cache)
-        (script &cache &other)
-        ; Without stdin the files that slarp opens get its number, and the program still has none.
-        (String.print (Capture.text &(Command.capture
-          (sh sh -c (String.append (join &(str "SLARP_CACHE=off ./slarp ") (Array.unsafe-raw &(terminated &other)))
-                                   &(str " closed <&-; echo $?"))))))
-        ; MLIR from a pipe can be read once, so it runs without the cache.
-        (String.print (Capture.text &(Command.capture
-          (sh sh -c "mkfifo $1.mlir; ./slarp mlir $1-other.slarp > $1.mlir & SLARP_CACHE=$1 ./slarp $1.mlir piped; echo $?"
-              sh @&cache))))
-        (listing &cache)
-        (run rm -rf @&cache @&path @&other @&pipe-path)
+        other (join &cache "-other")
+        other-path (join &other ".slarp")
+        said (join &other ".out")]
+    (do (run rm -rf @&cache @&other (join &other ".mlir"))
+        (let [pid (cmd-int (os-fork))]
+          (do (assert (>= pid 0) "cannot fork")
+              (when (= pid 0)
+                (do (os-dup2 (file-create (Array.unsafe-raw &(terminated &said))) 1)
+                    (hindered &other &other-path)
+                    (os-exit 0)))
+              (made &cache &path)
+              (assert (= (cmd-wait pid) 0) "the second part failed")
+              (match (read-file (Array.unsafe-raw &(terminated &said)))
+                (Maybe.Just text) (String.print &text)
+                (Maybe.Nothing) (assert false "the second part wrote nothing"))))
+        (run rm -rf @&cache @&path @&other @&other-path @&said (join &other ".mlir"))
         0)))
