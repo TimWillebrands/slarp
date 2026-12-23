@@ -70,6 +70,7 @@ Everything is an expression, and every body is one expression.
 | `(and a b)` `(or a b)` | `Bool`. `b` is only evaluated if needed |
 | `(match x ...)` `(match-ref r ...)` | [The case that fits](data-types.md#match) |
 | `(the T x)` | `x`, which must be a `T` |
+| `(show &x)` | [Text that says what `x` is](data-types.md#show), an `(Array Byte)` |
 | `(cast T x)` | The number `x` [converted to numeric type `T`](numbers.md#limits-and-conversions) |
 
 ```clojure
@@ -141,7 +142,8 @@ only `/=` is true when either operand is NaN.
 
 A name is anything without whitespace, brackets, quotes or `;`. The names of built-in
 forms and operators are taken: if you define `mod`, `(mod a b)` still means the built-in.
-Other names can be shadowed by a local.
+Other names can be shadowed by a local. The exception is [`show`](data-types.md#show): if you
+define it, or a local has that name, it is yours.
 
 A name cannot start with `'`, `` ` `` or `%`: in front of a form these are
 [for macros](macros.md#templates). What a name with or without a dot refers to is in

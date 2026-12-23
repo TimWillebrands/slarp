@@ -179,6 +179,59 @@ one by one, the places to update.
 x.slarp:4: error: match does not cover: Orange
 ```
 
+## Show
+
+`(show &x)` is text that says what `x` is: an `(Array Byte)`, for a value of any type. It
+leaves `x` as it was. `(println-show &x)` from the library prints that, and a newline.
+
+```clojure
+(include "std.slarp")
+
+(deftype Point [x Int y Int])
+(deftype Shape Dot (Circle [Point Float64]) (Label [(Array Byte)]))
+
+(defn describe [x] (String.append (show &x) &(String.from-cstr "!")))   ; for any type
+
+(defn main []
+  (let [shapes [(Shape.Dot) (Shape.Circle (Point.init 1 -2) 0.5) (Shape.Label (String.from-cstr "a \"b\""))]]
+    (do (println-show &shapes)
+        (println-show (Array.nth &shapes 1))
+        (println-show (+ 1 2))
+        (String.print &(describe (Maybe.Just [1 2]))) (println "")
+        0)))
+```
+
+```text
+[(Shape.Dot) (Shape.Circle (Point 1 -2) 0.5) (Shape.Label "a \"b\"")]
+(Shape.Circle (Point 1 -2) 0.5)
+3
+(Maybe.Just [1 2])!
+```
+
+| A value of | Shows as | |
+| --- | --- | --- |
+| An integer type | `42` `-7` | In decimal, without a suffix. So does a `Byte`: `\a` is `97` |
+| `Float64`, `Float32` | `0.1` `100.0` `1e-5` `1.5e300` | The shortest number that the compiler reads as the same value of that type, so nothing is lost. From `1e16` and below `0.0001` with an exponent. What has no literal is `inf`, `-inf` or `nan` |
+| `Bool`, `Unit` | `true` `false` `()` | |
+| `(Array Byte)` | `"a \"b\"\n"` | With the four [escapes](syntax.md#types) there are. All other bytes are there as they are, also 0 and those above 127 |
+| Another `(Array T)` | `[1 2 3]` `[]` | |
+| A struct | `(Point 1 2)` | The type, then the fields in order |
+| A sum | `(Maybe.Just 3)` `(Maybe.Nothing)` | Only the fields of this variant |
+| `(Ref T)` | | What it refers to |
+| `(Ptr T)` | `0x9000000` | The address. Not what is there: it may be nothing, and a `(Ptr Byte)` need not be a C string |
+| `(Fn [A] B)` | `<fn>` | |
+
+- A type of a [module](modules.md) has its full name, as in `(Geo.Point 1 2)`.
+- `show` takes a reference, or a value that owns nothing: `(show 5)`. An array has to be lent,
+  as `show` would otherwise use it up.
+- It shows what is [private](modules.md#private) too. Whoever has a value can see all of what is in it,
+  and all it refers to. Keep a secret out of what you hand out.
+- It needs an [allocator](c.md#your-own-allocator), as every array does, and nothing else.
+- `show` is not a function value. Write `(fn [x] (show x))`.
+- A program can have a `show` of its own: a function, a macro, one in a module or a local. That is
+  then what the name means there. One at the top level is that for the files it includes too, and
+  `println-show` uses it as well.
+
 ## Layout
 
 - A struct is laid out as in C, in the order you wrote.

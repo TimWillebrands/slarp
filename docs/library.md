@@ -153,6 +153,7 @@ The functions below work on `Int`. See [Output](#output) for printing other widt
 | `print-int` | `(Fn [Int] Unit)` | Signed decimal |
 | `print-uint` | `(Fn [UInt64] Unit)` | Unsigned decimal |
 | `print-float` | `(Fn [Float64] Unit)` | Up to 15 significant digits using C `gcvt` |
+| `println-show` | [Macro](macros.md) | `(println-show &x)` prints [what `x` is](data-types.md#show), of any type, and a newline |
 | `String.print` | `(Fn [(Ref (Array Byte))] Unit)` | |
 | `eprint` | `(Fn [(Ptr Byte)] Unit)` | C string to stderr |
 | `write-bytes` | `(Fn [Int (Ptr Byte) Int] Bool)` | File descriptor, bytes, how many. False if it fails |
@@ -161,6 +162,9 @@ For a smaller type, widen the value at the call site. Use `(print-int (cast Int 
 for a signed integer, `(print-uint (cast UInt64 x))` for an unsigned one and
 `(print-float (cast Float64 x))` for a `Float32`. All three leave the cursor on
 the same line. Add `(println "")` for a newline.
+
+The built-in `(show &x)` gives the same as an `(Array Byte)`, for a value of any type. It takes
+every width as it is, and all digits of a float that matter.
 
 Output is not buffered. Every call goes to the system, so build a String first if you
 print a lot.

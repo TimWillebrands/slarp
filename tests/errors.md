@@ -1076,6 +1076,59 @@ x.slarp:3: error: capturing needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(
 x.slarp:2: error: Array needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)
 ```
 
+## Show
+
+It takes a reference, or a value that owns nothing. Anything else it would use up.
+
+```clojure
+(include "std/std.slarp") (deftype P [x Int]) (deftype S [xs (Array Int)])
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn main [] (Array.length &(show [1])))` | `show needs a reference, got (Array Int)` |
+| `(defn main [] (Array.length &(show &[1])))` | accepted |
+| `(defn main [] (let [xs [1]] (do (show &xs) (Array.length &(show &xs)))))` | accepted |
+| `(defn main [] (Array.length &(show (S.init [1]))))` | `show needs a reference, got S` |
+| `(defn main [] (Array.length &(show (P.init 1))))` | accepted |
+| `(defn main [] (Array.length &(show (fn [x] (+ x 1)))))` | `show needs a reference, got (Fn [Int] Int)` |
+| `(defn f [x] (show x)) (defn main [] (Array.length &(f [1])))` | `show needs a reference, got (Array Int), in f (Fn [(Array Int)] (Array Byte)) from x.slarp:2` |
+| `(defn f [x] (show x)) (defn main [] (+ (Array.length &(f 1)) (Array.length &(f &[1]))))` | accepted |
+| `(defn main [] (Array.length (show 1)))` | `expected a reference, got (Array Byte)` |
+| `(defn main [] (Array.length &(show 1 2)))` | `wrong number of arguments: show` |
+| `(defn main [] (Array.length &(show [])))` | `cannot infer type, use the` |
+| `(defn main [] (Array.length &(Array.map &[1] show)))` | `unbound symbol: show` |
+
+The text is an array.
+
+```clojure
+(defn main [] (let [text
+  (show (+ 1
+    (* 2 3)))] 0))
+```
+
+```text
+x.slarp:2: error: Array needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)
+```
+
+A program can have a `show` of its own, with a type of its own, and then that is what it means.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn show [a b] (+ a b)) (defn main [] (show 1 2))` | accepted |
+| `(defn show [a b] (+ a b)) (defn main [] (show 1))` | `wrong number of arguments: show` |
+| `(defmacro show [a b] (list '+ a b)) (defn main [] (show 1 2))` | accepted |
+| `(defmodule M (defn show [a b] (+ a b)) (defn f [] (show 1 2))) (defn main [] (M.f))` | accepted |
+| `(defmodule M (defn show [a b] (+ a b))) (use M) (defn main [] (show 1 2))` | accepted |
+| `(defn main [] (let [show (fn [a b] (+ a b))] (show 1 2)))` | accepted |
+| `(defn main [] (let [show (fn [a b] (+ a b))] (show 1)))` | `wrong number of arguments: show` |
+| `(defn f [show] (show 1 2)) (defn main [] (f (fn [a b] (+ a b))))` | accepted |
+
 ## Functions in functions
 
 Typed in one place, generated in another.
