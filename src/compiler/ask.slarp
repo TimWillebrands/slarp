@@ -1,0 +1,271 @@
+; What the command asks for beside a program: the value of an expression, or a run
+; of the tests. Both are the program with another function that starts it.
+(defmodule Ask
+  (use Tables Output Diagnostics Nodes Reader Source Types Linker Expand.State Expand.Names
+       Expand.Survey Expand.Flatten Expand.Walk Infer.Terms Infer.Functions)
+  (private read-text add-text call add-main add-write add-expressions
+           is-test add-test add-tests fork-type test-count)
+
+  (def for-program 0)
+  (def for-sigs 1)   ; see Sigs
+  (def for-value 2)
+  (def for-tests 3)
+  (def asked 0)      ; one of these, set before compile is called
+  (def expression-count 0)
+  (def expressions (static (Ptr (Ptr Byte)) 1)) ; that many C strings
+
+  ; The function that the system calls. For the last two that is .main, made below, and
+  ; the `main` of the program is a function like any other. The names that are made
+  ; here start with a dot, which is what keeps them apart from those of the program.
+  (sig is-main (Fn [Int] Bool))
+  (defn is-main [s] (sym-is s (if (>= asked for-value) ".main" "main")))
+
+  ; Is s this form, which there only is in .main?
+  (sig is-asked (Fn [Int (Ptr Byte)] Bool))
+  (defn is-asked [s name] (and (>= asked for-value) (sym-is s name)))
+
+  ; ---------------------------------------------------------- text that is in no file
+
+  ; Go on reading in this text, as if it were a file called <name>, or <name number>
+  ; from the second on.
+  (sig read-text (Fn [(Ptr Byte) Int (Ptr Byte)] Unit))
+  (defn read-text [name number text]
+    (let [file file-count path (text-begin)]
+      (do (check-room file max-files)
+          (text-put \<)
+          (text-cstr name)
+          (when (> number 1) (do (text-put \space) (text-int number)))
+          (text-put \>)
+          (text-end)
+          (Pointer.set! file-path file path)
+          (Pointer.set! file-path-len file (- src-len path))
+          (set! file-count (+ file 1))
+          (set! pos (text-begin))
+          (text-cstr text)
+          (text-end)
+          (set! line (+ (* file line-base) 1))
+          (set! src-end src-len))))
+
+  ; Add these top-level forms to the program. The expander is done, so they have no
+  ; macros in them, and every name in full.
+  (sig add-text (Fn [(Ptr Byte)] Unit))
+  (defn add-text [text]
+    (do (read-text "slarp" 1 text)
+        (skip-blank)
+        (while (not (at-end)) (do (ns-keep (read-form) (ctx-of-file 0)) (skip-blank)))))
+
+  ; The form (name args...), with the nodes from args on.
+  (sig call (Fn [(Ptr Byte) Int Int] Int))
+  (defn call [name args line]
+    (let [head (new-node k-sym (intern-cstr name) line)]
+      (do (Pointer.set! node-next head args)
+          (new-node k-list head line))))
+
+  ; (defn .main [] (do steps... (.result))), with the nodes from `steps` on. Returns it.
+  (sig add-main (Fn [Int] Int))
+  (defn add-main [steps]
+    (let [end (call ".result" 0 1) s steps
+          name (new-node k-sym (intern-cstr ".main") 1) params (new-node k-arr 0 1)]
+      (do (while (and (/= s 0) (/= (next s) 0)) (set! s (next s)))
+          (when (/= s 0) (Pointer.set! node-next s end))
+          (Pointer.set! node-next name params)
+          (Pointer.set! node-next params (call "do" (if (= steps 0) end steps) 1))
+          (let [f (call "defn" name 1)] (do (ns-keep f (ctx-of-file 0)) f)))))
+
+  ; Nothing of the library can be used: the program may not include it. And not `write`,
+  ; as a program may register that with another type, and C functions have one.
+  (sig add-write (Fn [] Unit))
+  (defn add-write []
+    (add-text "
+(register .writev (Fn [Int (Ptr Int) Int] Int) \"writev\")
+(def .part (static Int 2)) ; a struct iovec
+(def .written true)
+(sig .write (Fn [Int (Ptr Byte) Int] Unit))
+(defn .write [fd text len]
+  (let [done 0]
+    (while (< done len)
+      (do (Pointer.set! .part 0 (Pointer.address (Pointer.add text done)))
+          (Pointer.set! .part 1 (- len done))
+          (let [n (.writev fd .part 1)]
+            (if (> n 0) (set! done (+ done n)) (do (set! done len) (set! .written false))))))))
+"))
+
+  ; ---------------------------------------------------------- the value of an expression
+
+  ; (.say (.show x)) for every expression x, in the order they were given. (.show x)
+  ; is (show x), except that it takes a value that owns memory, and drops it: see
+  ; gen-show. An expression has to be one form, or it could close a bracket of ours.
+  (sig add-expressions (Fn [] Unit))
+  (defn add-expressions []
+    (let [i (- expression-count 1) steps 0]
+      (do (when (not (Pointer.get ns-value (intern-cstr "alloc"))) ; show needs one
+            (add-text "
+(register alloc (Fn [Int] (Ptr Byte)) \"malloc\")
+(register dealloc (Fn [(Ptr Byte)] Unit) \"free\")
+"))
+          (add-write)
+          (add-text "
+(sig .say (Fn [(Array Byte)] Unit))
+(defn .say [text]
+  (let [line (Array.push-back text \\newline)]
+    (.write 1 (Array.unsafe-raw &line) (Array.length &line))))
+(sig .result (Fn [] Int))
+(defn .result [] (if .written 0 1))
+")
+          (while (>= i 0)
+            (do (read-text "expression" (+ i 1) (Pointer.get (Pointer.get expressions 0) i))
+                (let [x (read-form) step (call ".say" (call ".show" x (line-of x)) (line-of x))]
+                  (do (skip-blank)
+                      (when (not (at-end))
+                        (let [after line] (do (read-form) (die after "more than one expression"))))
+                      (Pointer.set! node-next step steps)
+                      (set! steps step)))
+                (set! i (- i 1))))
+          ; What the user wrote still has macros in it, and names that are not in full.
+          (ns-walk-top (add-main steps)))))
+
+  ; ---------------------------------------------------------- the tests
+
+  ; Is top-level form f in the file that was asked about, and not in one it includes?
+  ; What a macro made is where the macro was called.
+  (sig is-own (Fn [Int] Bool))
+  (defn is-own [f]
+    (let [c (Pointer.get node-ctx f)]
+      (do (while (/= (Pointer.get ctx-parent c) 0) (set! c (Pointer.get ctx-parent c)))
+          (= c (ctx-of-file 0)))))
+
+  ; Is form f a function without parameters with a name like test-..., in a module or not?
+  (sig is-test (Fn [Int] Bool))
+  (defn is-test [f]
+    (let [name (ns-defined-name f) params (next name)]
+      (and (and (/= name 0) (and (node-is (value f) "defn") (is-own f)))
+           (and (and (= (kind params) k-arr) (= (value params) 0))
+                (let [s (ns-word (value name))]
+                  (source-starts (Pointer.get sym-off s) (Pointer.get sym-len s) "test-"))))))
+
+  ; (.test (when (.begin "name") (.end (name)))). Every node has the line of the test.
+  (sig add-test (Fn [Int] Int))
+  (defn add-test [f]
+    (let [line (line-of f) s (value (ns-defined-name f)) begin (call ".begin" (name-node s line) line)]
+      (do (Pointer.set! node-next begin
+                        (call ".end" (new-node k-list (new-node k-sym s line) line) line))
+          (call ".test" (call "when" begin line) line))))
+
+  ; Whether that is a test, inference knows: a function that gives something else than
+  ; a Bool is not. n = (.test a). It becomes a, or ().
+  (def test-count 0)
+  (sig settle-test (Fn [Int Int] Unit))
+  (defn settle-test [n a]
+    (let [end (next (next (value a))) s (value (value (next (value end)))) i (Pointer.get sym-fn s)]
+      (do (when (= (Pointer.get fn-state i) 0) (infer-scheme i))
+          (let [result (tm-find (tm-arg (tm-find (Pointer.get fn-scheme i))))]
+            (if (= result t-bool)
+              (do (set! test-count (+ test-count 1)) (Pointer.set! node-val n (value a)))
+              (do (Pointer.set! node-val n 0)
+                  (set! to-body true)
+                  (set! body-len 0)
+                  (emit-line (line-of n)) (emit ": note: ") (emit-sym s) (emit " is not run, as it gives ")
+                  (emit-term result) (emit " and not Bool\n")
+                  (write-all 2 body body-len)
+                  (set! to-body false)))))))
+
+  ; A C function has one type. If the program registers fork too, use the type it says:
+  ; .begin takes any number. mine = (register .fork type "fork"), the newest form.
+  (sig fork-type (Fn [Int] Unit))
+  (defn fork-type [mine]
+    (let [f top-first]
+      (while (/= f mine)
+        (let [name (ns-defined-name f) t (next name) link (next t)]
+          (do (when (and (and (/= name 0) (/= t 0)) (node-is (value f) "register"))
+                (when (if (= link 0)
+                        (sym-is (ns-word (value name)) "fork")
+                        (and (= (kind link) k-str) (source-is (value link) (Pointer.get node-len link) "fork")))
+                  (let [own (next (value mine)) copy (new-node (kind t) (value t) (line-of t))]
+                    (do (Pointer.set! node-next copy (next (next own)))
+                        (Pointer.set! node-next own copy)))))
+              (set! f (next f)))))))
+
+  ; Each test is a process of its own. So one that panics or traps is only the end of
+  ; itself, and what it did to a global is gone. It says how it went with its exit code,
+  ; 100 or 101: with any other it stopped halfway, also with 0.
+  (sig add-tests (Fn [] Unit))
+  (defn add-tests []
+    (let [f top-first steps 0 last 0]
+      (do (while (/= f 0)
+            (do (when (is-test f)
+                  (let [step (add-test f)]
+                    (do (if (= last 0) (set! steps step) (Pointer.set! node-next last step))
+                        (set! last step))))
+                (set! f (next f))))
+          (add-write)
+          (add-text "(register .fork (Fn [] Int) \"fork\")")
+          (fork-type top-last)
+          (add-text "
+(register .wait (Fn [(Ptr Byte)] Int) \"wait\")
+(def .status (static Byte 8))
+(def .child 0) ; in the process of a test, its exit code
+(def .count 0)
+(def .failed 0)
+(sig .print (Fn [Int (Ptr Byte)] Unit))
+(defn .print [fd text]
+  (let [len 0]
+    (do (while (/= (Pointer.get text len) (Int.to-byte 0)) (set! len (+ len 1)))
+        (.write fd text len))))
+(def .digit (static Byte 1))
+(sig .number (Fn [Int Int] Unit))
+(defn .number [fd n]
+  (do (when (>= n 10) (.number fd (/ n 10)))
+      (Pointer.set! .digit 0 (Int.to-byte (+ 48 (mod n 10))))
+      (.write fd .digit 1)))
+(sig .judge (Fn [(Ptr Byte) Int] Unit))
+(defn .judge [name pid]
+  (let [done (if (< pid 0) pid (cast Int (cast Int32 (.wait .status))))]
+    (do (while (and (/= done pid) (>= done 0)) (set! done (cast Int (cast Int32 (.wait .status)))))
+        (let [signal (mod (Byte.to-int (Pointer.get .status 0)) 128)
+              code (Byte.to-int (Pointer.get .status 1))
+              ended (and (>= done 0) (= signal 0))]
+          (do (set! .count (+ .count 1))
+              (if (and ended (= code 100))
+                (.print 1 \"ok \")
+                (do (set! .failed (+ .failed 1))
+                    (when (not (and ended (= code 101)))
+                      (do (.print 2 name)
+                          (.print 2 (cond (< done 0) \": cannot start a process\"
+                                          ended \": stopped with exit code \"
+                                          \": killed by signal \"))
+                          (when (>= done 0) (.number 2 (if ended code signal)))
+                          (.print 2 \"\\n\")))
+                    (.print 1 \"FAILED \")))
+              (.print 1 name)
+              (.print 1 \"\\n\"))))))
+(sig .begin (Fn [(Ptr Byte)] Bool))
+(defn .begin [name]
+  (if (/= .child 0)
+    false
+    (let [pid (cast Int (cast Int32 (.fork)))]
+      (if (= pid 0) true (do (.judge name pid) false)))))
+(sig .end (Fn [Bool] Unit))
+(defn .end [ok] (set! .child (if ok 100 101)))
+(sig .result (Fn [] Int))
+(defn .result []
+  (if (/= .child 0)
+    .child
+    (do (.number 1 .failed) (.print 1 \" of \") (.number 1 .count) (.print 1 \" failed\\n\")
+        (if (and .written (= .failed 0)) 0 1))))
+")
+          (add-main steps)
+          ())))
+
+  ; ----------------------------------------------------------
+
+  ; Add what was asked for, once the names and the macros of the program are done.
+  (sig add-asked (Fn [] Unit))
+  (defn add-asked []
+    (cond (= asked for-value) (add-expressions)
+          (= asked for-tests) (add-tests)
+          ()))
+
+  ; Or a mistake in a name would look like tests that pass.
+  (sig check-asked (Fn [] Unit))
+  (defn check-asked []
+    (when (and (= asked for-tests) (= test-count 0)) (die 1 "no tests"))))

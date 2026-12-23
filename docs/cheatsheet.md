@@ -169,11 +169,14 @@ Use `(+ (cast Float64 n) 0.5)` to add half to an integer.
 
 ## For agents
 
-- Run early: `./slarp x.slarp; echo $?`. If you make an executable, keep the `&&` in
+- Work in [the loop](start.md#the-loop): `./slarp check x.slarp` for errors with their fix, `./slarp sigs x.slarp` for the types
+  that were inferred, `./slarp eval x.slarp '(f 1)'` to try a function without a `main`, `./slarp test x.slarp` for the
+  functions called `test-...`.
+- Then run it: `./slarp x.slarp; echo $?`. If you make an executable, keep the `&&` in
   `./slarp com x.slarp -o build/x && build/x`, or a failed compile runs the previous one.
 - The compiler stops at the first error. Its line is that of the enclosing form, so
   look inside that form.
 - Do not guess a library function. [Library](library.md) lists all of them.
 - Do not work around an ownership error with `@&` before you read
   [what it means](ownership.md#when-the-compiler-says-no). A copy is right only if you need two values.
-- `./slarp mlir x.slarp > /dev/null` only checks a file.
+- `./slarp check x.slarp` takes milliseconds. Do it after every change.

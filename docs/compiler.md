@@ -11,6 +11,7 @@ around it. That connects these with pipes:
 | Translate | `mlir-translate` | LLVM IR |
 | `slarp x.slarp` | `lli`, or [the cache](start.md#scripts-and-executables) | A running program |
 | `slarp com x.slarp` | `clang -O2` | An executable |
+| `slarp check x.slarp`, `slarp sigs x.slarp` | Only the first step | [The errors, or the types](#check-sigs-eval-and-test) |
 
 To see what happens in between, start with `slarp mlir x.slarp`. `slarp com x.mlir` takes it
 from there.
@@ -99,6 +100,8 @@ Each part is a [module](modules.md) with a file of its own in `src/compiler/`.
 | `Declare` | [`declare.slarp`](../src/compiler/declare.slarp) | The top-level forms: types, globals and signatures |
 | `Settle` | [`settle.slarp`](../src/compiler/settle.slarp) | Give every type that is used its fields and layout, and generate each function |
 | `Linker` | [`linker.slarp`](../src/compiler/linker.slarp) | The names that the linker sees: what is registered, and what is exported |
+| `Ask` | [`ask.slarp`](../src/compiler/ask.slarp) | The value of an expression, or a run of the tests: the same program with another `main` |
+| `Sigs` | [`sigs.slarp`](../src/compiler/sigs.slarp) | What a file defines, with the types |
 
 Every file starts the same way:
 
@@ -151,6 +154,22 @@ until there are no new ones. A program without `show` has none of this in its ML
   defines no `show`, `ns-classify` treats it as any other name, and a local comes first.
 - The digits of a float are worked out exactly, in integers of 1152 bits. So there is no table of
   powers and no C function in it. They are only there if a float is shown.
+
+## Check, sigs, eval and test
+
+`slarp` sets `Ask.asked` before it calls `compile`. If it does not, none of this is there and the MLIR is what it
+always was.
+
+- `check` is the compiler with its output thrown away. The cause and the fix come from
+  [`src/explain.slarp`](../src/explain.slarp), which looks the message up in the tables of `docs/errors.md`, next to `slarp`.
+  `./nob.slarp docs-test` checks that it finds every message there.
+- `sigs` writes `emit-sigs` instead of the MLIR, when everything has been checked.
+- `eval` and `test` add a function `.main` to the program, in `add-asked`: after the expander, so that the forms are
+  known and flat. `is-main` says that this one is what the system calls, and then the `main` of the program is a function
+  like any other. What `.main` needs comes with it, written in Slarp in `Ask`, as the program may not include the library.
+- Two forms only mean something in there. `(.show x)` is `show` that takes `x`, whatever its type. `(.test ...)`
+  becomes its argument if inference finds that the test gives a `Bool`, and nothing otherwise: see `settle-test`.
+- What comes out is a program, and runs as any script, with the cache.
 
 ## Modules and macros, inside
 

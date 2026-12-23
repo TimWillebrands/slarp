@@ -4,6 +4,8 @@ The compiler stops at the first error and prints one line to stderr, with exit c
 
 `x.slarp:12: error: used after move: xs`
 
+[`slarp check`](start.md#the-loop) prints the cause and the fix from this page below it.
+
 Editors know this format and jump to the place. The line is that of the enclosing form, which
 can start a bit above the culprit. If the error is in one copy of a
 [generic function](functions.md#generic-functions), it ends in which copy and who asked for it:
@@ -42,7 +44,7 @@ macro made, or one that had the name of something a macro meant.
 | --- | --- | --- |
 | `expected X, got Y` | Two types do not fit. With `expected (Ref T), got T` you forgot `&`, the other way round `@` | For numbers, [match the operands](numbers.md#match-the-operands) |
 | `cannot infer type, use the` | Nothing decides the type, or `main` came out generic | `(the (Array Int) [])`, `(the (Maybe Int) (Maybe.Nothing))`, or a `sig` |
-| `expected _, got (Array _)` | A type would contain itself, as in `(f [f])` | |
+| `expected _, got X`, `expected X, got _` | A type would contain itself, as in `(f [f])` | |
 | `cannot compare` | Only numbers and booleans compare | Compare fields, or `String.=` |
 | `expected a number, got` | A cast uses a non-numeric type | Use a [numeric type](numbers.md#choose-a-type) for both the input and result |
 | `mod needs integers` | Floating-point remainder | Use integer operands |
@@ -142,13 +144,15 @@ A message of your own, from [`macro-error`](macros.md#deciding), has no fixed te
 | `bad include` | `include` and `include-safe` need one file name in quotes | |
 | `already included as trusted code` | Trusted code has the same file in an `include` and in an `include-safe`. One of the two is a mistake | Choose one |
 | `include not found`, `cannot read` | Looked next to the file, then in `std/` | |
+| `no tests` | [`slarp test`](start.md#the-loop) found nothing to run. A test is in the file itself, has a name that starts with `test-`, no parameters, and gives a `Bool` | |
 
 ## Text
 
 | Message | Cause |
 | --- | --- |
 | `unclosed bracket`, `unclosed string` | The line is where it was opened |
-| `unexpected character`, `unexpected end of input` | A bracket too many, or `&` and `@` with nothing after it |
+| `unexpected character`, `unexpected end of input` | A bracket too many, or `&` and `@` with nothing after it. Or an expression for [`slarp eval`](start.md#the-loop) without anything in it |
+| `more than one expression` | Each argument of [`slarp eval`](start.md#the-loop) is one form. Give the next one in quotes of its own, or put both in a `do` |
 | `bad number` | A malformed decimal, exponent or suffix, such as `1.`, `1e+`, `12ab` or `1.0i8` |
 | `integer literal too large` | More than 18 digits without a suffix. Use `i64` or `u64` |
 | `integer literal out of range for` | The integer does not fit its suffix, or an unsigned literal has a minus sign |
@@ -161,12 +165,13 @@ A message of your own, from [`macro-error`](macros.md#deciding), has no fixed te
 | Message | Cause |
 | --- | --- |
 | `input too large, a compiler table is full` | See [limits](compiler.md#limits) |
-| `cannot read input` | The compiler could not read stdin |
+| `cannot read input` | The compiler could not read stdin, or it was given a directory |
 | `cannot read` with a file | It does not exist, or is not yours to read |
 | `cannot write to` with a directory | There has to be room for a temporary file in `TMPDIR` or `/tmp` |
 | `no LLVM with MLIR found. Install one, or set LLVM=/prefix` | See [`LLVM`](compiler.md) |
 | `cannot fork` | The system is out of processes or memory |
 | `use -o, this is not a .slarp or .mlir file` | Without a known extension to take off, the executable would replace the source |
+| `this is MLIR, only Slarp can be asked about` with a file | `slarp check`, `sigs`, `eval` and `test` read the source |
 | `this crashed` with a program | A bug in Slarp or LLVM: please keep the program |
 | `cmd: cannot run` with a program | Not there, or not executable. If it is one of LLVM, `LLVM` is not the prefix of an [LLVM with MLIR](compiler.md) |
 | `cmd: command too long`, `cmd: too many arguments` | More than 1 MB of arguments, or 10,000 of them |
@@ -184,3 +189,7 @@ A program that dies from a signal, exit code above 128, hit one of these: an ind
 outside an array, no memory left, a bad raw pointer, a stack that ran out by recursion, or a
 division by zero in [safe code](c.md#safe-code).
 There is no message, though a script shows a stack dump of `lli`. Use `assert` to find out where.
+
+[`slarp test`](start.md#the-loop) says how a test ended that did not get to its end: `test-x: stopped with exit code 1`, as
+after `panic`, or `test-x: killed by signal 5`, which is one of the above. With `cannot start a process` the system is
+out of processes or memory.

@@ -1,0 +1,123 @@
+; The cause of an error and the fix, from the tables of docs/errors.md. It works on
+; the text of that page, and tests/docs.slarp uses it to check that every message is there.
+;
+; A row is | `message`, `message` | Cause | Fix |, where some tables have no fix. An
+; error belongs to a row if it starts with a message of it. In `expected X, got Y`, X
+; and Y stand for anything. If more messages fit, the longest is the one that is meant.
+(defmodule Explain
+  (private is-word at-word fits-at row-end cell-end fits write-text write-cell write-link)
+
+  (sig is-word (Fn [Byte] Bool))
+  (defn is-word [c]
+    (or (or (and (>= c \a) (<= c \z)) (and (>= c \A) (<= c \Z)))
+        (or (and (>= c \0) (<= c \9)) (or (= c \-) (= c \_)))))
+
+  ; Is an X or Y at i in the message from `low` to `high`, on its own?
+  (sig at-word (Fn [(Ptr Byte) Int Int Int] Bool))
+  (defn at-word [page low i high]
+    (and (or (= (Pointer.get page i) \X) (= (Pointer.get page i) \Y))
+         (and (or (= i low) (not (is-word (Pointer.get page (- i 1)))))
+              (or (= (+ i 1) high) (not (is-word (Pointer.get page (+ i 1))))))))
+
+  ; How many characters of the error, from `at` up to `len`, are those of the message in
+  ; the page from i up to `high`. An X or Y does not count. -1 if it does not fit.
+  (sig fits-at (Fn [(Ptr Byte) Int Int Int (Ptr Byte) Int Int] Int))
+  (defn fits-at [page low i high error at len]
+    (cond (= i high)
+          (if (or (= at len) (not (is-word (Pointer.get error at)))) 0 -1)
+          (at-word page low i high)
+          (let [to at rest -1]
+            (do (while (and (< rest 0) (<= to len))
+                  (do (set! rest (fits-at page low (+ i 1) high error to len)) (set! to (+ to 1))))
+                rest))
+          (or (= at len) (/= (Pointer.get page i) (Pointer.get error at))) -1
+          (let [rest (fits-at page low (+ i 1) high error (+ at 1) len)]
+            (if (< rest 0) -1 (+ rest 1)))))
+
+  (sig row-end (Fn [(Ptr Byte) Int Int] Int))
+  (defn row-end [page i len]
+    (let [end i]
+      (do (while (and (< end len) (/= (Pointer.get page end) \newline)) (set! end (+ end 1))) end)))
+
+  ; Where the cell that i is in ends: at the next bar, or at `end`.
+  (sig cell-end (Fn [(Ptr Byte) Int Int] Int))
+  (defn cell-end [page i end]
+    (let [at i]
+      (do (while (and (< at end) (/= (Pointer.get page at) \|)) (set! at (+ at 1))) at)))
+
+  ; The best that a message in the cell from i up to `end` fits, or -1.
+  (sig fits (Fn [(Ptr Byte) Int Int (Ptr Byte) Int] Int))
+  (defn fits [page i end error len]
+    (let [best -1 at i]
+      (do (while (< at end)
+            (if (= (Pointer.get page at) \`)
+              (let [high (+ at 1)]
+                (do (while (and (< high end) (/= (Pointer.get page high) \`)) (set! high (+ high 1)))
+                    (let [n (fits-at page (+ at 1) (+ at 1) high error 0 len)] (when (> n best) (set! best n)))
+                    (set! at (+ high 1))))
+              (set! at (+ at 1))))
+          best)))
+
+  ; Where the row for this error starts in the page, or -1. The error is what comes
+  ; after "error: ", or after "slarp: " and then `without-line` is true: the last chapter
+  ; is about those, so there the last row wins if two fit as well.
+  (sig find-row (Fn [(Ptr Byte) Int (Ptr Byte) Int Bool] Int))
+  (defn find-row [page page-len error len without-line]
+    (let [i 0 row -1 best -1]
+      (do (while (< i page-len)
+            (let [end (row-end page i page-len)]
+              (do (when (= (Pointer.get page i) \|)
+                    (let [n (fits page i (cell-end page (+ i 1) end) error len)]
+                      (when (or (> n best) (and without-line (and (>= n 0) (= n best))))
+                        (do (set! best n) (set! row i)))))
+                  (set! i (+ end 1)))))
+          row)))
+
+  (sig write-text (Fn [Int (Ptr Byte) Int Int] Unit))
+  (defn write-text [fd page low high]
+    (when (< low high) (do (os-write fd (Pointer.add page low) (- high low)) ())))
+
+  ; Write where a link goes, which is the text from i to `high`, as a path from here.
+  (sig write-link (Fn [Int (Ptr Byte) Int Int] Unit))
+  (defn write-link [fd page i high]
+    (do (os-write fd " (docs/" 7)
+        (when (= (Pointer.get page i) \#) (do (os-write fd "errors.md" 9) ()))
+        (write-text fd page i high)
+        (os-write fd ")" 1)
+        ()))
+
+  ; Write a cell as plain text: [text](place) becomes text (docs/place).
+  (sig write-cell (Fn [Int (Ptr Byte) Int Int] Unit))
+  (defn write-cell [fd page low high]
+    (let [i low from low code false]
+      (do (while (< i high)
+            (let [c (Pointer.get page i)]
+              (cond (= c \`) (do (set! code (not code)) (set! i (+ i 1)))
+                    (and (not code) (= c \[))
+                    (do (write-text fd page from i) (set! i (+ i 1)) (set! from i))
+                    (and (not code) (and (= c \]) (= (Pointer.get page (+ i 1)) \()))
+                    (let [end (+ i 2)]
+                      (do (write-text fd page from i)
+                          (while (and (< end high) (/= (Pointer.get page end) \))) (set! end (+ end 1)))
+                          (write-link fd page (+ i 2) end)
+                          (set! i (+ end 1))
+                          (set! from i)))
+                    (set! i (+ i 1)))))
+          (write-text fd page from high))))
+
+  ; Write the cause and the fix of a row that find-row found, each on a line, if it
+  ; has them.
+  (sig write-row (Fn [Int (Ptr Byte) Int Int] Unit))
+  (defn write-row [fd page page-len row]
+    (let [end (row-end page row page-len) i (cell-end page (+ row 1) end) cell 0]
+      (while (and (< (+ i 1) end) (< cell 2))
+        (let [low (+ i 1) next (cell-end page low end) high next]
+          (do (while (and (< low high) (= (Pointer.get page low) \space)) (set! low (+ low 1)))
+              (while (and (< low high) (= (Pointer.get page (- high 1)) \space)) (set! high (- high 1)))
+              (when (< low high)
+                (do (if (= cell 0) (os-write fd "  cause: " 9) (os-write fd "  fix: " 7))
+                    (write-cell fd page low high)
+                    (os-write fd "\n" 1)
+                    ()))
+              (set! cell (+ cell 1))
+              (set! i next)))))))

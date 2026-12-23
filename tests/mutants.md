@@ -634,7 +634,7 @@ Also without inference.
 ## main: type
 
 ```diff
--(when (and (= (Pointer.get sym-kind s) g-fn) (sym-is s "main")) (check-main s))
+-(when (and (= (Pointer.get sym-kind s) g-fn) (is-main s)) (check-main s))
 +()
 ```
 
@@ -949,8 +949,8 @@ Also without inference.
 ## show: does not use up what it shows
 
 ```diff
--(when (managed t) (die-type (line-of n) "show needs a reference, got " t))
-+(when false (die-type (line-of n) "show needs a reference, got " t))
+-(when (and (managed t) (not (node-is (value n) ".show")))
++(when false
 ```
 
 ## show: an error about its text is on its own line
@@ -2330,8 +2330,8 @@ Also without inference.
 ## export: the linker sees it
 
 ```diff
--visible (or exported (sym-is s "main"))]
-+visible (sym-is s "main")]
+-visible (or exported (is-main s))]
++visible (is-main s)]
 ```
 
 ## export: a small result is extended
