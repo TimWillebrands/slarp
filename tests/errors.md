@@ -2023,13 +2023,23 @@ ___
 A macro of the module that calls what it is given would hand its names to a macro. A function only gets the value. A macro that
 the module calls itself does get its names.
 
+A built-in form that takes a name, and not a value, is no function either: `set!` and `export`.
+
+A function of the compiler gives code back to whoever called it, who can take it apart. Outside the module that code cannot
+have a private name of the module in it. A macro of the module can use such a function.
+
 ```clojure
 (defmacro set-it [x] `(do (set! %x 55) %x)) (defmacro wrap [] `(Bank.with set-it)) (defn inc [x] (+ x 1))
 (defmacro -> [x f :rest more] (if (empty? more) `(%f %x) `(-> (%f %x) %@more)))
 (defmodule Bank (sealed) (private balance) (def balance 100) (defmacro with [f] `(%f balance))
   (defmacro local [f] `(let [bal 1] (%f [(+ @&bal 1)]))) (defmacro arrow [f] `(-> balance %f))
   (defmacro twice [] `(-> balance set-it inc)) (defmacro none [f] `(%f 1))
-  (defmacro make [name f] `(defmacro %name [] (%f (quote balance)))) (defn own [] (-> balance set-it inc)))
+  (defmacro make [name f] `(defmacro %name [] (%f (quote balance)))) (defn own [] (-> balance set-it inc))
+  (private bump) (sig bump (Fn [] Int)) (defn bump [] 1) (defn get [] balance)
+  (defmacro put [f v] `(%f balance %v)) (defmacro own-put [v] `(set! balance %v))
+  (defmacro out [f] `(%f bump "bank_bump")) (defmacro own-out [] `(export bump "bank_bump"))
+  (defndynamic code [] '(+ balance 1)) (defndynamic open-code [x] `(+ (get) %x)) (defmacro peek [] (code))
+  (defmodule In (private z) (def z 3) (defndynamic z-code [] 'z)) (defmacro inner [] (In.z-code)))
 ___
 ```
 
@@ -2039,10 +2049,23 @@ ___
 | `(defn main [] (wrap))` | `macro would get names of a sealed module: set-it` |
 | `(defn main [] (Bank.local set-it))` | `macro would get names of a sealed module: set-it` |
 | `(defn main [] (Bank.arrow set-it))` | `macro would get names of a sealed module: set-it` |
-| `(defndynamic f [x] x) (Bank.make m f) (defn main [] (m))` | `macro would get names of a sealed module: f, in macro m from x.slarp:7` |
+| `(defndynamic f [x] x) (Bank.make m f) (defn main [] (m))` | `macro would get names of a sealed module: f, in macro m from x.slarp:12` |
 | `(defn main [] (+ (Bank.with inc) (Bank.arrow inc)))` | accepted |
 | `(defn main [] (+ (Bank.twice) (Bank.own)))` | accepted |
 | `(defmacro id [x] x) (defn main [] (Bank.none id))` | accepted |
+| `(defn main [] (do (Bank.put set! 5) 0))` | `form would get names of a sealed module: set!` |
+| `(defmacro w [] '(Bank.put set! 5)) (defn main [] (w))` | `form would get names of a sealed module: set!` |
+| `(Bank.out export) (defn main [] 0)` | `form would get names of a sealed module: export` |
+| `(defn main [] (Bank.put + 5))` | accepted |
+| `(defn main [] (do (Bank.own-put 5) 0))` | accepted |
+| `(Bank.own-out) (defn main [] 0)` | accepted |
+| `(defmacro m [] (Bank.code)) (defn main [] (m))` | `function of the compiler would give away names of a sealed module: Bank.code, in macro m from x.slarp:12` |
+| `(defmacro m [] (list 'set! (nth (Bank.code) 1) 5)) (defn main [] (m))` | `function of the compiler would give away names of a sealed module: Bank.code, in macro m from x.slarp:12` |
+| `(defndynamic f [] (Bank.code)) (defmacro m [] (f)) (defn main [] (m))` | `function of the compiler would give away names of a sealed module: Bank.code, in macro m from x.slarp:12` |
+| `(defmacro m [] (Bank.open-code 2)) (defn main [] (m))` | accepted |
+| `(defn main [] (Bank.peek))` | accepted |
+| `(defn main [] (Bank.inner))` | accepted |
+| `(defmacro m [] (Bank.In.z-code)) (defn main [] (m))` | `function of the compiler would give away names of a sealed module: Bank.In.z-code, in macro m from x.slarp:12` |
 
 ## Safe code
 
@@ -2180,6 +2203,7 @@ write, and safe code cannot take apart what trusted code makes.
   (defmacro bump [v] `(set! %v (+ %v 1))) (defmacro same [x] x)
   (defndynamic give [] '(Pointer.get "abc" 64)) (defndynamic name-it [] 'secret) (defndynamic build [f] (list f "abc" 64))
   (defmacro with [f] `(%f secret)) (defmacro nested [f] `(-> secret %f)) (defmacro plain [f] `(%f 1 true "abc"))
+  (defmacro given [f] `(%f secret 5))
   (defmacro borrow [f] `(%f &secret)) (defmacro where [] 'secret) (defmacro mine [] '(defmacro my-secret [] 'secret))
   (defmacro shell [name ps body] `(defmacro %name %ps %body))
   (defmacro maker [name f] `(defmacro %name [] (%f '(Pointer.get "abc" 64))))
@@ -2202,6 +2226,8 @@ ___
 | `(defn f [] (Files.ops get))` | `not allowed in safe code: Pointer.get` |
 | `(defn f [] (Files.same (Pointer.get "abc" 64)))` | `not allowed in safe code: Pointer.get` |
 | `(defn f [] (Files.bump level))` | `safe code cannot set! what is of trusted code: level` |
+| `(defn f [] (Files.given set!))` | `safe code cannot set! what is of trusted code: Files.secret` |
+| `(defn f [] (Files.given +))` | accepted |
 | `(defn f [] (ptr))` | `not allowed in safe code: Pointer.get` |
 | `(defmacro m [] (Files.give)) (defn f [] (m))` | `not allowed in safe code: Pointer.get` |
 | `(defmacro m [] (cons (car (Files.give)) '("abc" 8))) (defn f [] (m))` | `not allowed in safe code: Pointer.get` |

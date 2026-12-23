@@ -2695,6 +2695,54 @@ Also without inference.
 +          (do
 ```
 
+## sealed: its names to set!
+
+```diff
+-      (do (check-named h a (line-of a))
++      (do
+```
+
+## sealed: its names to export
+
+```diff
+-                  (do (check-named head name (line-of f))
++                  (do
+```
+
+## sealed: a form it wrote itself takes its names
+
+```diff
+-          (do (when (and (not (ctx-within (ctx-at h) m)) (gets-sealed a m h))
++          (do (when (gets-sealed a m h)
+```
+
+## sealed: its names from a function of the compiler
+
+```diff
+-                    (check-returned v h q (line-of n))
+```
+
+## sealed: a function of the compiler gives what is not private
+
+```diff
+-                (set! found (and (ctx-within (Pointer.get node-ctx n) m) (ns-kept-from n c)))
++                (set! found (ctx-within (Pointer.get node-ctx n) m))
+```
+
+## sealed: a function of the compiler gives to its own module
+
+```diff
+-          (do (when (and (not (ctx-within c m)) (lends-private v m c))
++          (do (when (lends-private v m c)
+```
+
+## sealed: only what the caller cannot name
+
+```diff
+-                found (and (ns-defined r as-value) (>= (ns-hidden r c) 0))]
++                found (ns-defined r as-value)]
+```
+
 ## sealed: a macro it calls itself
 
 ```diff
@@ -2904,31 +2952,38 @@ Also without inference.
 ## safe: set!
 
 ```diff
--(when (= form f-set) (check-set a))
+-(when (= form f-set) (check-set head a))
 +()
 ```
 
 ## safe: set! its own
 
 ```diff
--        (when (Pointer.get ns-of-trusted r)
--          (die-sym (line-of a)
-+        (when true
-+          (die-sym (line-of a)
+-              (when (Pointer.get ns-of-trusted r)
+-                (die-sym (line-of a)
++              (when true
++                (die-sym (line-of a)
+```
+
+## safe: set! given to a macro of trusted code
+
+```diff
+-(when (and (or (Pointer.get node-safe a) (Pointer.get node-safe h)) (< (ns-bound-at a) 0))
++(when (and (Pointer.get node-safe a) (< (ns-bound-at a) 0))
 ```
 
 ## safe: set! a local
 
 ```diff
--(and (Pointer.get node-safe a) (< (ns-bound-at a) 0))
-+(Pointer.get node-safe a)
+-(when (and (or (Pointer.get node-safe a) (Pointer.get node-safe h)) (< (ns-bound-at a) 0))
++(when (or (Pointer.get node-safe a) (Pointer.get node-safe h))
 ```
 
 ## safe: set! by a macro of trusted code
 
 ```diff
--(and (Pointer.get node-safe a) (< (ns-bound-at a) 0))
-+(< (ns-bound-at a) 0)
+-(when (and (or (Pointer.get node-safe a) (Pointer.get node-safe h)) (< (ns-bound-at a) 0))
++(when (< (ns-bound-at a) 0)
 ```
 
 ## safe: open a module

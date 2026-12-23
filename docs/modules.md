@@ -56,7 +56,8 @@ A name is looked up from the place where it is written. The first that exists wi
 [Built-in forms](syntax.md#names) such as `if` and `+` are not looked up: they always mean
 the built-in. So do built-in types such as `Int`. Where a type is expected, only the name
 of a type is found. So a module can have a function `a` and still write
-`(sig first (Fn [(Array a)] a))`.
+`(sig first (Fn [(Array a)] a))`. And a module that defines its own `not` or `asm` calls it by the
+full name, `Geo.not`, also inside the module.
 
 A name with a dot works from anywhere, and is looked up the same way: in `Geo`,
 `Show.point` finds `Geo.Show.point`.
@@ -175,7 +176,11 @@ x.slarp:3: error: sealed: Door
   is outside: it cannot name what is private in there.
 - A [macro](macros.md#where-a-name-comes-from) of the module still brings private names along. But if
   it calls what its caller gave it, as `` `(%f secret) `` does, `f` has to be a function: that gets
-  the value of `secret`. A macro would get the name, and is rejected.
+  the value of `secret`. A macro would get the name, and is rejected. So are `set!` and `export`,
+  which take the name as well.
+- A `defndynamic` of the module gives code to the macro that calls it, which can take that code apart.
+  So called from outside, it cannot give back a private name of the module. Make it a macro if
+  the code needs one: what a macro makes goes to the compiler, and to nobody else.
 - A macro that the module itself calls writes code in the module, as if you had written it
   there. So call only macros you trust in there.
 

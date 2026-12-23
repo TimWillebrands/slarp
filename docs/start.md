@@ -67,7 +67,8 @@ A script that runs a second time without a change is compiled in the background,
 milliseconds and is optimised. Change the script, what it includes or the compiler, and
 it starts over. The executables are in `~/.cache/slarp`, or in `$XDG_CACHE_HOME/slarp`,
 each next to the MLIR it was made of: it only runs for exactly that MLIR. They go when
-they were not used for 30 days. `SLARP_CACHE=/directory` picks another place,
+they were not used for 30 days. A program that clang could not make runs as a script. After a day that is
+forgotten, when the next program is made. `SLARP_CACHE=/directory` picks another place,
 which has to be yours alone: what is in it runs as you. `SLARP_CACHE=off` keeps
 everything in memory.
 

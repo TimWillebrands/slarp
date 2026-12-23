@@ -378,6 +378,8 @@ Macros do not get around this. Every name counts as written by who wrote it:
   that in a function, and [offer](#what-it-can-call) it.
 - What safe code writes stays safe code, also as an argument of such a macro, or as a piece of a name
   in `Symbol.concat`. What a `defndynamic` of trusted code returns to a macro of safe code is safe code as well.
+  A `set!` that safe code wrote does not change a global of trusted code, also not where a macro of trusted
+  code puts the name after it.
 - Trusted code cannot call a macro of safe code: that would write in trusted code. Nor can a trusted macro
   call one that it was given. Offer it a function.
 

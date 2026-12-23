@@ -3,7 +3,7 @@
   (use Tables Output Diagnostics Nodes Source State Names Values Survey
        Macros Walk Gen.Closures)
   (private unsafe-machine unsafe-form unsafe-top unsafe-function speaks ctx-within in-sealed sealed-from keep-sealed keep-made older
-           gets-sealed is-literal has-trusted check-value definer is-trusted-module
+           gets-sealed lends-private is-literal has-trusted check-value definer is-trusted-module
            check-owner note-raw check-nodes is-maker reaches-outside used-by)
 
   ; ---------------------------------------------------------- what is not safe
@@ -176,6 +176,49 @@
       (do (check-value h h q line)
           (while (/= n 0) (do (check-value n h q line) (set! n (next n)))))))
 
+  ; Built-in form h takes the name in node a, and not its value: set! and export. A macro of
+  ; a sealed module that puts its names after what it was given, as `(%f secret 1) does,
+  ; would hand that name to whoever wrote h.
+  (sig check-named (Fn [Int Int Int] Unit))
+  (defn check-named [h a line]
+    (let [i 0]
+      (while (and (/= a 0) (< i sealed-count))
+        (let [m (Pointer.get sealed-ctx i)]
+          (do (when (and (not (ctx-within (ctx-at h) m)) (gets-sealed a m h))
+                (die-sym line "form would get names of a sealed module" (value h)))
+              (set! i (+ i 1)))))))
+
+  ; Is there a name in n that was written in sealed module m, and that is private for context c?
+  (sig lends-private (Fn [Int Int Int] Bool))
+  (defn lends-private [n m c]
+    (let [k (kind n) found false]
+      (do (mx-down n)
+          (dy-step)
+          (cond (= k k-sym)
+                (set! found (and (ctx-within (Pointer.get node-ctx n) m) (ns-kept-from n c)))
+                (or (= k k-ref) (= k k-copy)) (set! found (lends-private (value n) m c))
+                (or (= k k-list) (= k k-arr))
+                (let [child (value n)]
+                  (while (and (/= child 0) (not found))
+                    (do (set! found (lends-private child m c)) (set! child (next child)))))
+                ())
+          (set! mx-depth (- mx-depth 1))
+          found)))
+
+  ; A function of the compiler gives v back to the code that called it by the name in node h.
+  ; That code can take v apart, and put a name from it where it likes. A name that a
+  ; sealed module wrote still means what it means in there. So outside the module, v
+  ; cannot have one that is private. A macro of the module can: what that makes goes to
+  ; the compiler, and to nobody else.
+  (sig check-returned (Fn [Int Int Int Int] Unit))
+  (defn check-returned [v h q line]
+    (let [i 0 c (ctx-at h)]
+      (while (< i sealed-count)
+        (let [m (Pointer.get sealed-ctx i)]
+          (do (when (and (not (ctx-within c m)) (lends-private v m c))
+                (die-sym line "function of the compiler would give away names of a sealed module" q))
+              (set! i (+ i 1)))))))
+
   ; Call h of a function of the compiler, with the values on the stack from base on.
   (sig check-given-values (Fn [Int Int Int Int] Unit))
   (defn check-given-values [h base q line]
@@ -270,13 +313,17 @@
     (when (or (Pointer.get ns-raw r) (and (Pointer.get ns-of-trusted r) (unsafe-function r)))
       (not-safe line r)))
 
-  ; (set! a ...): the globals of trusted code are for trusted code to change.
-  (sig check-set (Fn [Int] Unit))
-  (defn check-set [a]
-    (when (and (= (kind a) k-sym) (and (Pointer.get node-safe a) (< (ns-bound-at a) 0)))
-      (let [r (ns-resolve a as-value (line-of a))]
-        (when (Pointer.get ns-of-trusted r)
-          (die-sym (line-of a) "safe code cannot set! what is of trusted code" r)))))
+  ; (set! a ...), with head h: the globals of trusted code are for trusted code to change.
+  ; Safe code wrote the name, or it gave the set! to a macro of trusted code that wrote the
+  ; name after it.
+  (sig check-set (Fn [Int Int] Unit))
+  (defn check-set [h a]
+    (when (= (kind a) k-sym)
+      (do (check-named h a (line-of a))
+          (when (and (or (Pointer.get node-safe a) (Pointer.get node-safe h)) (< (ns-bound-at a) 0))
+            (let [r (ns-resolve a as-value (line-of a))]
+              (when (Pointer.get ns-of-trusted r)
+                (die-sym (line-of a) "safe code cannot set! what is of trusted code" r)))))))
 
   (sig is-trusted-module (Fn [Int] Bool))
   (defn is-trusted-module [m]
