@@ -132,3 +132,5 @@ private type.
 [calls](c.md#call-a-c-function) the C function `puts`. So does `(register C.puts ...)` at the top
 level: without a linker name of its own, it is what comes after the last dot. For a C function
 with a dot in its name, write that name as a string.
+
+`(export tick)` in a module `Timer` [lets C call](c.md#export-a-function) `Timer.tick`, as `tick`.

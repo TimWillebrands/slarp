@@ -1,0 +1,65 @@
+; Code for asm: instructions that the language has no word for.
+(defmodule Gen.Asm
+  (use Tables Output Diagnostics Nodes Types Instructions Ownership Expressions Helpers)
+  (private emit-asm)
+
+  ; (asm "text" "constraints" inputs...). The text and the constraints are LLVM's,
+  ; and LLVM is what checks them: here it only matters which values go in and out.
+
+  ; How many inputs the constraints of (asm a...) ask for, or -1 if they are not
+  ; text or not of the form: one output, then inputs, then clobbers, each of them
+  ; optional, with commas in between. An output starts with =, a clobber with ~.
+  ; Those with * or ! are for operands in memory and for jumps.
+  (sig asm-inputs (Fn [Int] Int))
+  (defn asm-inputs [a]
+    (let [c (next a) i 0 inputs 0 starts true clobbers false ok (= (kind c) k-str)]
+      (if (= c 0)
+        0
+        (do (while (and ok (< i (Pointer.get node-len c)))
+              (let [b (Pointer.get src (+ (value c) i))]
+                (do (when (or (= b \*) (= b \!)) (set! ok false))
+                    (when starts
+                      (cond (= b \,) (set! ok false)
+                            (= b \=) (when (> i 0) (set! ok false))
+                            (= b \~) (set! clobbers true)
+                            clobbers (set! ok false)
+                            (set! inputs (+ inputs 1))))
+                    (set! starts (= b \,))
+                    (set! i (+ i 1)))))
+            (if (and ok (not starts)) inputs -1)))))
+
+  ; The type of (asm a...): it gives an Int if it has an output.
+  (sig asm-result (Fn [Int] Int))
+  (defn asm-result [a]
+    (if (and (= (kind (next a)) k-str) (= (Pointer.get src (value (next a))) \=)) t-int t-unit))
+
+  (sig gen-asm (Fn [Int Int] Int))
+  (defn gen-asm [n a]
+    (let [need (asm-inputs a) arg (next (next a)) base arg-count]
+      (do (when (/= (kind a) k-str) (die (line-of n) "asm needs its text in quotes"))
+          (when (< need 0) (die (line-of n) "bad asm constraints"))
+          (when (/= (chain-len arg) need)
+            (die-sym (line-of n) "wrong number of arguments" (value (value n))))
+          (while (/= arg 0)
+            (do (push-arg (gen-as arg t-int (line-of n))) (set! arg (next arg))))
+          (let [r (emit-asm a base)] (do (set! arg-count base) r)))))
+
+  ; Its inputs wait from index `base` on. What it does to memory and to the flags
+  ; is unknown, so LLVM keeps nothing of those in a register across it.
+  (sig emit-asm (Fn [Int Int] Int))
+  (defn emit-asm [a base]
+    (let [t (asm-result a) r 0 i base]
+      (do (if (= t t-unit) (emit "  ") (set! r (fresh t)))
+          (emit "llvm.inline_asm has_side_effects \"") (emit-text a) (emit "\", \"")
+          (when (/= (next a) 0) (do (emit-text (next a)) (put \,)))
+          (emit "~{memory},~{cc}\"")
+          (while (< i arg-count)
+            (do (emit (if (> i base) ", " " "))
+                (emit-val (Pointer.get arg-val i))
+                (set! i (+ i 1))))
+          (emit " : (")
+          (set! i base)
+          (while (< i arg-count)
+            (do (emit (if (> i base) ", i64" "i64")) (set! i (+ i 1))))
+          (emit ") -> ") (emit-type t) (put \newline)
+          r))))

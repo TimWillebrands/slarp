@@ -16,6 +16,7 @@ come before the types that contain them.
 | `(deftype Name ...)` | [Struct or sum type](data-types.md) |
 | `(deftype (Name a b) ...)` | [Generic](data-types.md#generic-types) struct or sum type |
 | `(register name (Fn [Int] Int) "c_name")` | [C function](c.md). Without a string it has the same name, [without the module](modules.md#c-functions) |
+| `(export name "c_name")` | [Lets C call](c.md#export-a-function) the function. Without a string by the same name, without the module |
 | `(include "file.slarp")` | Reads that file here |
 | `(defmodule Name ...)` | [Module](modules.md): puts `Name.` in front of what is defined inside |
 | `(use Name)` | Lets you leave that prefix out, in this file or this module |

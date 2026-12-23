@@ -1,0 +1,134 @@
+; What a driver or a kernel is made of: registers of a device, functions that
+; something else than Slarp calls, and instructions without a word of their own.
+; Only the part of the library that needs no libc, with an allocator of its own.
+; The instructions are those of aarch64.
+(include "core.slarp")
+(register c-putchar (Fn [Int32] Int32) "putchar")
+
+(def heap (static Byte 65536))
+(def used 0)
+
+(defn alloc [size]
+  (let [block (Pointer.add heap used)]
+    (do (set! used (* 8 (/ (+ (+ used size) 7) 8)))
+        block)))
+
+(sig dealloc (Fn [(Ptr Byte)] Unit))
+(defn dealloc [p] ())
+
+; A device with one register. print calls the `write` of C, and that is this one.
+(defmodule Uart
+  (private data)
+  (def data (static Byte 1))
+  (def sent 0)
+
+  (sig send (Fn [Int (Ptr Byte) Int] Int))
+  (defn send [fd p len]
+    (let [i 0]
+      (do (while (< i len)
+            (do (Pointer.set-volatile! data 0 (Pointer.get p i))
+                (c-putchar (cast Int32 (Pointer.get-volatile data 0)))
+                (set! i (+ i 1))))
+          (set! sent (+ sent len))
+          len)))
+  (export send "write"))
+
+(defn show [n] (do (print-int n) (println "")))
+(defn truth [b] (show (if b 1 0)))
+
+; ------------------------------------------------------------ called from outside
+
+; What the linker calls tick is _tick in the assembler of macOS and tick in that of
+; Linux. So there are two of each here, and _slarp_test_tick is one of them on both.
+(def ticks 0)
+(defn tick [n] (do (set! ticks (+ ticks n)) ticks))
+(defn tick-linux [n] (tick n))
+(export tick "slarp_test_tick")
+(export tick-linux "_slarp_test_tick")
+
+; C counts on a small result that fills the register, on macOS.
+(sig small (Fn [Byte] Int8))
+(defn small [b] (cast Int8 b))
+(sig small-linux (Fn [Byte] Int8))
+(defn small-linux [b] (small b))
+(export small "slarp_test_small")
+(export small-linux "_slarp_test_small")
+
+; A call as the assembler makes it: every register that a function may change is lost.
+(defmacro call [branch x]
+  `(asm %branch
+        "={x0},{x0},~{x1},~{x2},~{x3},~{x4},~{x5},~{x6},~{x7},~{x8},~{x9},~{x10},~{x11},~{x12},~{x13},~{x14},~{x15},~{x16},~{x17},~{x30},~{v0},~{v1},~{v2},~{v3},~{v4},~{v5},~{v6},~{v7},~{v8},~{v9},~{v10},~{v11},~{v12},~{v13},~{v14},~{v15},~{v16},~{v17},~{v18},~{v19},~{v20},~{v21},~{v22},~{v23},~{v24},~{v25},~{v26},~{v27},~{v28},~{v29},~{v30},~{v31}"
+        %x))
+
+; A macro can define such a function too.
+(defmacro handler [name body] `(do (defn %name [] %body) (export %name)))
+(handler slarp_test_handler (tick 100))
+
+; One that is registered and exported is the same function.
+(register c-tick (Fn [Int] Int) "slarp_test_tick")
+
+; ------------------------------------------------------------ volatile
+
+(deftype Pair [low UInt32 high UInt32])
+(def words (static Int 4))
+(def halves (static UInt16 4))
+(def flags (static Bool 2))
+(def reals (static Float32 2))
+(def pairs (static Pair 2))
+(def places (static (Ptr Int) 1))
+
+; A generic one, for any register.
+(defn swap [p x]
+  (let [old (Pointer.get-volatile p 0)] (do (Pointer.set-volatile! p 0 x) old)))
+
+(defn volatile []
+  (do (Pointer.set-volatile! words 3 0x123456789ABCDEF0)
+      (truth (= (Pointer.get-volatile words 3) 0x123456789ABCDEF0))
+      (show (Pointer.get-volatile words 2))              ; 0: not the one before it
+      (Pointer.set-volatile! halves 1 65535u16)
+      (show (cast Int (Pointer.get-volatile halves 1)))
+      (show (cast Int (Pointer.get-volatile halves 2)))
+      (Pointer.set-volatile! flags 1 true)
+      (truth (Pointer.get-volatile flags 1))
+      (Pointer.set-volatile! reals 1 1.5f32)
+      (show (cast Int (* 2f32 (Pointer.get-volatile reals 1))))
+      (Pointer.set-volatile! pairs 1 (Pair.init 7u32 8u32))
+      (show (cast Int @(Pair.high &(Pointer.get-volatile pairs 1))))
+      (Pointer.set-volatile! places 0 (Pointer.add words 3))
+      (truth (Pointer.eq (Pointer.get-volatile places 0) (Pointer.add words 3)))
+      (show (swap (Pointer.at Int (Pointer.address words)) 11))
+      (show (swap words 12))
+      (show (cast Int (swap (Pointer.at UInt32 (Pointer.address words)) 13u32)))))
+
+; ------------------------------------------------------------ asm
+
+(defn fence [x] (do (asm "dmb ish") x))
+(defn now [] (asm "isb\n\tmrs $0, cntvct_el0" "=r"))
+
+(defn assembly []
+  (let [three 3 early (now) late (now)]
+    (do (asm "nop")
+        (asm "nop\n\tnop" "~{x9}")
+        (show (asm "add $0, $1, $2, lsl #1" "=r,r,r" 36 three)) ; 42
+        (show (asm "add ${0:w}, ${1:w}, #1" "=r,r" 0xFFFFFFFF)) ; 0: the lower half of a register
+        (show (asm "mov $0, #5\n\tadd $0, $0, $1" "=&r,r" three)) ; 8
+        (truth (<= early late))
+        ; What it does to memory is seen by what follows.
+        (Pointer.set! words 0 5)
+        (asm "str $1, [$0]" "r,r" (Pointer.address words) 6)
+        (show (Pointer.get words 0))
+        (show (fence 9))
+        (truth (fence true))
+        (show (Array.reduce &[1 2 3] 0 (fn [sum x] (+ sum (asm "mul $0, $1, $2" "=r,r,r" @x three)))))))) ; 18
+
+(defn main []
+  (do (volatile)
+      (truth (> Uart.sent 0)) ; print went there
+      (assembly)
+      (show (call "bl _slarp_test_tick" 5))
+      (show (call "bl _slarp_test_tick" 6))
+      (show (c-tick 1))
+      (show (Array.reduce &[1 2] 0 (fn [last x] (tick @x)))) ; and as any function
+      (show (slarp_test_handler))
+      (show (cast Int (cast Int32 (call "bl _slarp_test_small" 253)))) ; -3
+      0))

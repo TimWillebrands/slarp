@@ -72,12 +72,16 @@ A new checker rule also needs an entry in `tests/mutants.md` that removes the ru
 
 The model has `Int`, `Bool`, `(Array Int)`, references to them, locals, temporaries, `let`, `do`, `if`, `while`, `set!`, `@`, `&`, `Array.length`, `Array.nth` and `Array.push-back`.
 
-Only `./nob.slarp test` covers numeric types other than `Int`, numeric literals, `cast`, the `bit-` operators, `Pointer.address` and `Pointer.at`, `process.slarp`, the cache of scripts, `deftype`, generic data types, `match`, nested arrays, `Array.aset`, setters, parameters, `cond`, `when`, `and`, `or`, raw pointers, inference, generic functions, closures, references inside data types, arrays and closures, `include`, modules, macros, `show` and `std/`.
+Only `./nob.slarp test` covers numeric types other than `Int`, numeric literals, `cast`, the `bit-` operators, `Pointer.address` and `Pointer.at`, `process.slarp`, the cache of scripts, `deftype`, generic data types, `match`, nested arrays, `Array.aset`, setters, parameters, `cond`, `when`, `and`, `or`, raw pointers, inference, generic functions, closures, references inside data types, arrays and closures, `include`, modules, macros, `show`, volatile access, `asm`, `export` and `std/`.
+
+`tests/outside.slarp` runs LLVM and nm itself: it checks what `-O2` leaves of volatile accesses, that C can call an exported function, and which symbols a file for a bare machine wants. That list is also in `docs/freestanding.md`.
 
 Nothing covers these.
 
 - the trap when `alloc` returns null
 - the compiler's table limits in `check-room`
 - integer division by zero
+- a program that runs on a machine without an operating system. It is only compiled for one
+- `asm` for another processor than aarch64
 - 64-bit overflow
 - platforms other than arm64 macOS and arm64 Linux

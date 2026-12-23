@@ -15,7 +15,8 @@ Language
 - [Modules](modules.md): `defmodule`, `use`, `private`, and what a name means
 - [Macros](macros.md): code that writes code, in the compiler
 - [Library](library.md): every function in `std/`
-- [C and raw memory](c.md): calling C, pointers, your own allocator
+- [C and raw memory](c.md): calling C, being called by it, pointers, instructions, your own allocator
+- [Without an operating system](freestanding.md): what a kernel or a driver needs, and what is not there yet
 
 Look up
 

@@ -1,7 +1,7 @@
 ; The MLIR instructions that the rest of gen is made of.
 (defmodule Gen.Instructions
   (use Tables Output Nodes Numbers Types Layout Closures)
-  (private emit-load-sized)
+  (private emit-load-sized emit-aligned)
 
   (sig new-val (Fn [Int] Int))
   (defn new-val [t]
@@ -51,6 +51,29 @@
     (when (/= (size-of (type-of v)) 0)
       (do (emit "  llvm.store ") (emit-val v) (emit ", ") (emit-val p)
           (emit " : ") (emit-type (type-of v)) (emit ", !llvm.ptr\n"))))
+
+  ; An access that LLVM leaves as it is: not removed, not merged with another, and
+  ; in order with the others of these. The alignment is that of the type.
+  ; mlir-translate would take 4 for 8 bytes, see emit-size, and where that counts
+  ; LLVM makes two accesses of one.
+  (sig emit-aligned (Fn [Int] Unit))
+  (defn emit-aligned [t]
+    (do (emit " {alignment = ") (emit-int (align-of t)) (emit " : i64} : ")))
+
+  (sig emit-load-volatile (Fn [Int Int] Int))
+  (defn emit-load-volatile [p t]
+    (if (= (size-of t) 0)
+      (emit-zero t)
+      (let [v (fresh t)]
+        (do (emit "llvm.load volatile ") (emit-val p) (emit-aligned t)
+            (emit "!llvm.ptr -> ") (emit-type t) (put \newline)
+            v))))
+
+  (sig emit-store-volatile (Fn [Int Int] Unit))
+  (defn emit-store-volatile [v p]
+    (when (/= (size-of (type-of v)) 0)
+      (do (emit "  llvm.store volatile ") (emit-val v) (emit ", ") (emit-val p)
+          (emit-aligned (type-of v)) (emit-type (type-of v)) (emit ", !llvm.ptr\n"))))
 
   (sig emit-const (Fn [Int Int] Int))
   (defn emit-const [t n]
@@ -202,9 +225,18 @@
   (defn emit-c-params [t]
     (let [i 0]
       (while (< i (params-of t))
-        (let [p (param-of t i)]
-          (do (when (> i 0) (emit ", "))
-              (emit-type p)
-              (when (or (= p t-bool) (and (numeric p) (< (Pointer.get num-bits p) 32)))
-                (emit (if (signed-int p) " {llvm.signext}" " {llvm.zeroext}")))
-              (set! i (+ i 1))))))))
+        (do (when (> i 0) (emit ", "))
+            (emit-c-type (param-of t i))
+            (set! i (+ i 1))))))
+
+  (sig emit-c-type (Fn [Int] Unit))
+  (defn emit-c-type [p]
+    (do (emit-type p)
+        (when (or (= p t-bool) (and (numeric p) (< (Pointer.get num-bits p) 32)))
+          (emit (if (signed-int p) " {llvm.signext}" " {llvm.zeroext}")))))
+
+  ; The result of a function that C calls. On macOS C counts on a small one being
+  ; extended, and what Slarp makes it can promise. Elsewhere it does no harm.
+  (sig emit-c-result (Fn [Int] Unit))
+  (defn emit-c-result [t]
+    (do (put \() (when (/= t t-unit) (emit-c-type t)) (put \)))))

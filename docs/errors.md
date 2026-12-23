@@ -68,6 +68,8 @@ macro made, or one that had the name of something a macro meant.
 | `already defined` | Two things with one name. A macro and a function count. Or the name of a form of the language, such as `mod`, `not` or `Pointer.at`: a call would never reach your definition. Or a macro with a name that is [taken](macros.md#when-it-goes-wrong) | Included files share your names. A [module](modules.md) keeps them apart |
 | `cannot set!` | A parameter, reference, captured value, function or `static` | Bind a new local with `let` |
 | `wrong number of arguments` | Often a body with two expressions, or `(+ 1 2 3)`. Also for a macro | `do`, or nest |
+| `asm needs its text in quotes` | Not a string after `asm` | A macro can make the string |
+| `bad asm constraints` | The second string is empty, or not [one output, then inputs, then clobbers](c.md#instructions), with commas and no spaces. `*` and `!` cannot be in it | |
 | `cond needs a default` | An even number of parts | Add a last expression |
 | `bad let bindings` | Not `[name value ...]` | |
 | `expected a name` | Something else where a name belongs | |
@@ -107,8 +109,14 @@ A message of your own, from [`macro-error`](macros.md#deciding), has no fixed te
 | `Array needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)`<br>`capturing needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)` | No allocator | `(include "std.slarp")`, or [write one](c.md#your-own-allocator) |
 | `bad register` | The linker name is not a string, or empty | |
 | `registered with another type than` | One C function, two types | |
+| `bad export` | The linker name is not a string, or empty | |
+| `cannot export a generic function, give it a sig` | C needs one type, and nothing in the function decides it | `(sig f (Fn [Int] Int))` |
+| `cannot be passed to or from C` | An array, a struct, a sum or a closure in the type of an [exported](c.md#export-a-function) function | A `(Ptr T)` or a `(Ref T)` |
+| `already exported` | Two functions with one linker name | |
+| `already has a linker name` | A function that is exported twice, or that comes from C | Define another function that calls it |
+| `exported with another type than` | It takes the place of a C function that is registered with another type | Give both the same `sig` |
 | `result of a C function cannot point into` | It returns a reference, or something that holds one, and takes a reference to a type that has no such thing in it. Slarp could not tell what the result borrows | Use a `(Ptr T)` for one of the two, see [C](c.md#call-a-c-function) |
-| `linker name is reserved` | `main`, or a name that starts with `.` or `slarp.` | |
+| `linker name is reserved` | `main`, or a name that starts with `.` or `slarp.`. Or an `export` of `main`, which C can call as it is | |
 | `bad include` | Needs one file name in quotes | |
 | `include not found`, `cannot read` | Looked next to the file, then in `std/` | |
 
@@ -144,7 +152,8 @@ A message of your own, from [`macro-error`](macros.md#deciding), has no fixed te
 These start with `slarp:`, or with `cmd:` if starting another program went wrong. An error that has
 neither of those nor a file and a line comes from LLVM or the linker. From the linker, or from
 `lli` if you run a script, it is usually a missing `main` or a registered function that does not
-exist. From `mlir-opt` it is a bug in Slarp: please keep the program.
+exist. If it says `<inline asm>`, or something about a constraint, it is about the text of an
+[`asm`](c.md#instructions). From `mlir-opt` it is a bug in Slarp: please keep the program.
 
 ## When it runs
 

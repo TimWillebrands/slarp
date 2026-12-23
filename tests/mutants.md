@@ -241,15 +241,15 @@ Also without inference.
 ## C call: small integers are extended
 
 ```diff
--              (when (or (= p t-bool) (and (numeric p) (< (Pointer.get num-bits p) 32)))
-+              (when false
+-        (when (or (= p t-bool) (and (numeric p) (< (Pointer.get num-bits p) 32)))
++        (when false
 ```
 
 ## C call: extended by their sign
 
 ```diff
--                (emit (if (signed-int p) " {llvm.signext}" " {llvm.zeroext}")))
-+                (emit " {llvm.signext}"))
+-          (emit (if (signed-int p) " {llvm.signext}" " {llvm.zeroext}")))))
++          (emit " {llvm.signext}"))))
 ```
 
 ## register: result fits the arguments
@@ -421,16 +421,16 @@ Also without inference.
 ## Pointer.get managed
 
 ```diff
--      (do (check-raw n t) (emit-load p t))
-+      (emit-load p t)
+-      (do (check-raw n t) (if volatile
++      (do (if volatile
 ```
 
 ## Pointer.set! managed
 
 ```diff
 -      (do (check-raw n t)
--          (emit-store (gen-as
-+      (do (emit-store (gen-as
+-          (let [v (gen-as
++      (do (let [v (gen-as
 ```
 
 ## exhaustive
@@ -2022,4 +2022,319 @@ Also without inference.
 ```diff
 -          (when (and (not (node-is (value f) "deftype")) (/= (ns-classify q) f-call))
 +          (when (and (not (node-is (value f) "deftype")) false)
+```
+
+## volatile: gen passes it on, load
+
+```diff
+-(gen-pointer-get n a true)
++(gen-pointer-get n a false)
+```
+
+## volatile: gen passes it on, store
+
+```diff
+-(gen-pointer-set n a true)
++(gen-pointer-set n a false)
+```
+
+## volatile: a load that stays
+
+```diff
+-(emit "llvm.load volatile ")
++(emit "llvm.load ")
+```
+
+## volatile: a store that stays
+
+```diff
+-(emit "  llvm.store volatile ")
++(emit "  llvm.store ")
+```
+
+## volatile: one access
+
+```diff
+-(do (emit " {alignment = ") (emit-int (align-of t)) (emit " : i64} : "))
++(emit " : ")
+```
+
+## volatile: load is inferred
+
+```diff
+-(or (= f f-pointer-get) (= f f-get-volatile))
++(= f f-pointer-get)
+```
+
+## volatile: store is inferred
+
+```diff
+-(or (= f f-pointer-set) (= f f-set-volatile))
++(= f f-pointer-set)
+```
+
+## asm: it has effects
+
+```diff
+-(emit "llvm.inline_asm has_side_effects \"")
++(emit "llvm.inline_asm \"")
+```
+
+## asm: memory is not what it was
+
+```diff
+-          (emit "~{memory},~{cc}\"")
++          (emit "~{cc}\"")
+```
+
+## asm: nor are the flags
+
+```diff
+-          (emit "~{memory},~{cc}\"")
++          (emit "~{memory}\"")
+```
+
+## asm: text
+
+Also without inference.
+
+```diff
+-      (do (when (/= (kind a) k-str) (die (line-of n) "asm needs its text in quotes"))
++      (do
+```
+
+## asm: text, inference
+
+```diff
+-      (do (when (/= (kind a) k-str) (ifail (line-of n) "asm needs its text in quotes"))
++      (do
+```
+
+## asm: constraints
+
+Also without inference.
+
+```diff
+-          (when (< need 0) (die (line-of n) "bad asm constraints"))
+```
+
+## asm: constraints, inference
+
+```diff
+-          (when (< need 0) (ifail (line-of n) "bad asm constraints"))
+```
+
+## asm: constraints are text
+
+Also without inference.
+
+```diff
+-clobbers false ok (= (kind c) k-str)]
++clobbers false ok true]
+```
+
+## asm: no operands in memory
+
+```diff
+-(when (or (= b \*) (= b \!)) (set! ok false))
++(when (= b \!) (set! ok false))
+```
+
+## asm: no jumps
+
+```diff
+-(when (or (= b \*) (= b \!)) (set! ok false))
++(when (= b \*) (set! ok false))
+```
+
+## asm: a constraint between the commas
+
+```diff
+-                      (cond (= b \,) (set! ok false)
+-                            (= b \=)
++                      (cond (= b \=)
+```
+
+## asm: one output, and first
+
+```diff
+-(when (> i 0) (set! ok false))
++()
+```
+
+## asm: clobbers last
+
+```diff
+-                            clobbers (set! ok false)
+```
+
+## asm: no constraint is missing
+
+```diff
+-            (if (and ok (not starts)) inputs -1)))))
++            (if ok inputs -1)))))
+```
+
+## asm: as many inputs as constraints
+
+Also without inference.
+
+```diff
+-          (when (/= (chain-len arg) need)
+-            (die-sym (line-of n)
++          (when false
++            (die-sym (line-of n)
+```
+
+## asm: as many inputs as constraints, inference
+
+```diff
+-          (when (/= (chain-len arg) need)
+-            (ifail-sym (line-of n)
++          (when false
++            (ifail-sym (line-of n)
+```
+
+## asm: inputs are Int
+
+Also without inference.
+
+```diff
+-(push-arg (gen-as arg t-int (line-of n)))
++(push-arg (gen arg))
+```
+
+## asm: inputs are Int, inference
+
+```diff
+-(expect-term (infer arg) t-int (line-of n))
++(infer arg)
+```
+
+## asm: result
+
+```diff
+-(= (Pointer.get src (value (next a))) \=)) t-int t-unit))
++false) t-int t-unit))
+```
+
+## export: form
+
+```diff
+-          (when (or (/= (kind (next name)) k-str) (= (Pointer.get node-len (next name)) 0))
++          (when false
+```
+
+## export: number of arguments
+
+```diff
+-          (node-is head "export")
+-          (arity f 1)
++          (node-is head "export")
++          ()
+```
+
+## export: the name is looked up
+
+```diff
+-                  (Pointer.set! node-val name (ns-resolve name as-value (line-of f))))
++                  ())
+```
+
+## export: the word is taken
+
+```diff
+-(or (sym-is s "export") (sym-is s "defn"))
++(sym-is s "defn")
+```
+
+## export: the module is left out
+
+```diff
+-(name-node (ns-word s) (line-of f)) (next name))]
++(name-node s (line-of f)) (next name))]
+```
+
+## export: reserved names
+
+```diff
+-      (do (check-link f link)
+-          (when (sym-is s "main")
++      (do
++          (when (sym-is s "main")
+```
+
+## export: main
+
+```diff
+-          (when (sym-is s "main") (die-sym (line-of f) "linker name is reserved" s))
+```
+
+## export: once
+
+```diff
+-          (when (>= (find-export link) 0)
++          (when false
+```
+
+## export: only a function
+
+```diff
+-          (do (when (/= (Pointer.get sym-kind s) g-fn) (die-sym line "unknown function" s))
++          (do
+```
+
+## export: one name for a function
+
+```diff
+-              (when (/= (Pointer.get sym-link s) 0) (die-sym line "already has a linker name" s))
+```
+
+## export: not generic
+
+```diff
+-          (do (when (Pointer.get fn-generic (Pointer.get sym-fn s))
++          (do (when false
+```
+
+## export: parameters
+
+```diff
+-                (do (when (not (passes-c (param-of t p)))
++                (do (when false
+```
+
+## export: result
+
+```diff
+-              (when (not (or (= ret t-unit) (passes-c ret)))
++              (when false
+```
+
+## export: a type that was registered
+
+```diff
+-              (when (and (>= other 0) (/= (Pointer.get sym-type other) t))
++              (when false
+```
+
+## export: takes the place of a declaration
+
+```diff
+-          (and (< other 0) (< (find-export link) 0)))))
++          (< other 0))))
+```
+
+## export: the linker sees it
+
+```diff
+-visible (or exported (sym-is s "main"))]
++visible (sym-is s "main")]
+```
+
+## export: a small result is extended
+
+```diff
+-(if exported (emit-c-result ret) (emit-type ret))
++(emit-type ret)
 ```

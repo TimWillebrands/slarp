@@ -96,6 +96,22 @@ do `bit-and`, `bit-or`, `bit-xor`, `bit-shift-left` and `bit-shift-right`. `bit-
 Use `(+ (cast Float64 n) 0.5)` to add half to an integer.
 [All widths and conversions](numbers.md).
 
+## Hardware and C
+
+```clojure
+(def device (static UInt32 4))             ; or (Pointer.at UInt32 0x09000000)
+
+(defn tick [] (Pointer.get-volatile device 0)) ; happens each time
+(export tick "timer_tick")                 ; C can call this one
+
+(defn main []
+  (do (Pointer.set-volatile! device 1 1u32)
+      (asm "dsb sy")                       ; instructions of one processor
+      (asm "add $0, $1, #1" "=r,r" -1)))   ; an Int in, an Int out
+```
+
+[C and raw memory](c.md) has the rules, [Without an operating system](freestanding.md) the rest.
+
 ## What trips you up
 
 | You write | It should be | Because |
@@ -126,6 +142,8 @@ Use `(+ (cast Float64 n) 0.5)` to add half to an integer.
 | `(= p q)` with pointers | `(Pointer.eq p q)`, `(Pointer.null? p)` | `=` is for numbers and `Bool` |
 | `(- x)` | `(- 0 x)` for `Int`, `(- 0.0 x)` for `Float64` | `-` takes two arguments of the same type |
 | `(+ 2u16 1)` | `(+ 2u16 1u16)` | A plain `1` is an `Int` |
+| `(Pointer.get p 0)` in a loop that waits for a device | `(Pointer.get-volatile p 0)` | LLVM reads it once, and then knows the answer |
+| `(export f)` for `(defn f [x] x)` | A `sig` for `f` | C needs one type |
 | `(print-float 1.5f32)` | `(print-float (cast Float64 1.5f32))` | `print-float` takes a `Float64` |
 | `` `(+ x 1) `` in a macro | `` `(+ %x 1) `` | Without `%` it is the name `x`, not the parameter |
 | `` `(set! i (+ i 1)) `` in a macro, for the caller's `i` | `` `(set! %v (+ %v 1)) `` | A macro has its own names. Pass in what it should share |
