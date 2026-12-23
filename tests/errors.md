@@ -2872,3 +2872,213 @@ ___
 | --- | --- |
 | `(defmacro m [x y] (if (= (str x) y) 1 true)) (defn main [] (+ (m 1.5 "1.5") (+ (m 1e3f64 "1e3") (+ (m 2f64 "2f64") (m 1.5f32 "1.5f32")))))` | accepted |
 | `(defmacro m [x y] (if (= (str x) y) 1 true)) (defn main [] (m 1.5 "1.5f64"))` | `main must be (Fn [] Int) or (Fn [Int (Ptr (Ptr Byte))] Int), got (Fn [] Bool)` |
+
+## Volatile
+
+Takes what `Pointer.get` and `Pointer.set!` take.
+
+```clojure
+(def s (static Int 4))
+(def bytes (static Byte 4))
+(defn main [] ___)
+```
+
+| Program | Error |
+| --- | --- |
+| `(do (Pointer.set-volatile! s 1 5) (Pointer.get-volatile s 1))` | accepted |
+| `(cast Int (Pointer.get-volatile bytes 0))` | accepted |
+| `(Pointer.get-volatile bytes 0)` | `main must be (Fn [] Int) or (Fn [Int (Ptr (Ptr Byte))] Int), got (Fn [] Byte)` |
+| `(Pointer.get-volatile s)` | `wrong number of arguments: Pointer.get-volatile` |
+| `(do (Pointer.set-volatile! s 5) 0)` | `wrong number of arguments: Pointer.set-volatile!` |
+| `(Pointer.get-volatile 1 0)` | `expected a pointer, got Int` |
+| `(Pointer.get-volatile s true)` | `expected Int, got Bool` |
+| `(do (Pointer.set-volatile! bytes 0 1) 0)` | `expected Byte, got Int` |
+| `(+ 1 (Pointer.set-volatile! s 0 1))` | `expected Int, got Unit` |
+| `(do (Pointer.get-volatile (Pointer.at (Array Int) 0) 0) 0)` | `needs an owner, cannot be used here: (Array Int)` |
+| `(do (Pointer.set-volatile! (Pointer.at (Array Int) 0) 0 []) 0)` | `needs an owner, cannot be used here: (Array Int)` |
+
+A type that stays open is settled by the caller, as for the plain ones.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn bad [p x] (do (Pointer.get-volatile 1 0) x))` | `expected a pointer, got Int` |
+| `(defn bad [p x] (do (Pointer.set-volatile! p 1.5 x) x))` | `expected Int, got Float64` |
+| `(defn swap [p x] (let [old (Pointer.get-volatile p 0)] (do (Pointer.set-volatile! p 0 x) old))) (def s (static Int 1)) (defn main [] (swap s 1))` | accepted |
+
+## Asm
+
+The compiler counts the operands. Whether the instructions exist is for LLVM to say.
+
+```clojure
+(defn main [] ___)
+```
+
+| Program | Error |
+| --- | --- |
+| `(do (asm "nop") 0)` | accepted |
+| `(do (asm "") 0)` | accepted |
+| `(asm "nop")` | `main must be (Fn [] Int) or (Fn [Int (Ptr (Ptr Byte))] Int), got (Fn [] Unit)` |
+| `(do (asm) 0)` | `asm needs its text in quotes` |
+| `(do (asm nop) 0)` | `asm needs its text in quotes` |
+| `(do (asm "\q") 0)` | `unknown string escape` |
+| `(asm "mrs $0, x" "=r")` | accepted |
+| `(asm "add $0, $1, $2" "=&r,r,{x3},~{x4},~{x5}" 1 2)` | accepted |
+| `(do (asm "msr x, $0" "r" 1) 0)` | accepted |
+| `(do (asm "nop" "~{x1}") 0)` | accepted |
+| `(asm "msr x, $0" "r" 1)` | `main must be (Fn [] Int) or (Fn [Int (Ptr (Ptr Byte))] Int), got (Fn [] Unit)` |
+| `(asm "x" "=r" 1)` | `wrong number of arguments: asm` |
+| `(asm "x" "=r,r")` | `wrong number of arguments: asm` |
+| `(asm "x" "=r,r,~{x1}" 1 2)` | `wrong number of arguments: asm` |
+| `(asm "x" "=r,r" true)` | `expected Int, got Bool` |
+| `(asm "x" "=r,r" 1u8)` | `expected Int, got Byte` |
+| `(do (asm "x" 1) 0)` | `bad asm constraints` |
+| `(do (asm "x" 1.5) 0)` | `bad asm constraints` |
+| `(do (asm "x" "") 0)` | `bad asm constraints` |
+| `(asm "x" "=r,")` | `bad asm constraints` |
+| `(asm "x" "=r,,r" 1)` | `bad asm constraints` |
+| `(asm "x" "=r,=r")` | `bad asm constraints` |
+| `(do (asm "x" "r,=r" 1) 0)` | `bad asm constraints` |
+| `(do (asm "x" "~{x1},r" 1) 0)` | `bad asm constraints` |
+| `(do (asm "x" "*m" 1) 0)` | `bad asm constraints` |
+| `(do (asm "x" "!i" 1) 0)` | `bad asm constraints` |
+
+With a `sig`, making the code comes first.
+
+```clojure
+(sig main (Fn [] Int))
+(defn main [] ___)
+```
+
+| Program | Error |
+| --- | --- |
+| `(do (asm nop) 0)` | `asm needs its text in quotes` |
+| `(asm "x" "=r,=r")` | `bad asm constraints` |
+| `(asm "x" 1.5)` | `bad asm constraints` |
+| `(asm "x" "=r,r")` | `wrong number of arguments: asm` |
+| `(asm "x" "=r,r" 1u8)` | `expected Int, got Byte` |
+| `(asm "x" "~{x1}")` | `expected Int, got Unit` |
+
+Also where no code is made of it.
+
+```clojure
+(defn unused [x] (do ___ x))
+```
+
+| Program | Error |
+| --- | --- |
+| `(asm nop)` | `asm needs its text in quotes` |
+| `(asm "x" "=r,=r")` | `bad asm constraints` |
+| `(asm "x" "=r")` | accepted |
+| `(asm "x" "r")` | `wrong number of arguments: asm` |
+| `(asm "x" "r" 1.5)` | `expected Int, got Float64` |
+| `(+ 1.5 (asm "x" "=r"))` | `expected Float64, got Int` |
+
+## Export
+
+The other side of `register`: C calls the function.
+
+```clojure
+(include "std/std.slarp")
+(deftype Point [x Int y Int])
+(sig unit (Fn [] Unit)) (defn unit [] ()) (def global 1)
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(export unit)` | accepted |
+| `(export unit "timer_tick")` | accepted |
+| `(export f) (defn f [a b] (+ 1 (+ a b)))` | accepted |
+| `(export)` | `wrong number of arguments: export` |
+| `(export unit "a" "b")` | `wrong number of arguments: export` |
+| `(export unit a)` | `bad export` |
+| `(export unit "")` | `bad export` |
+| `(export "unit")` | `expected a name` |
+| `(export (fn [x] (+ x 1)) "f")` | `expected a name` |
+| `(export nope)` | `unknown function: nope` |
+| `(export global)` | `unknown function: global` |
+| `(export Point.x)` | `unknown function: Point.x` |
+| `(export f) (sig f (Fn [] Int))` | `sig without defn: f` |
+| `(export unit "main")` | `linker name is reserved: main` |
+| `(export unit ".alloc")` | `linker name is reserved: .alloc` |
+| `(export unit "slarp.unit")` | `linker name is reserved: slarp.unit` |
+| `(defn main [] 0) (export main "start")` | `linker name is reserved: main` |
+| `(defmacro export [x] x)` | `already defined: export` |
+| `(defn export [x] (+ x 1)) (defn main [] (export 1))` | accepted |
+
+One name is one function, and the other way round.
+
+```clojure
+(sig a (Fn [] Int)) (sig b (Fn [] Int)) (defn a [] 1) (defn b [] 2)
+(sig f (Fn [Int] Int)) (defn f [x] x)
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(export a) (export b)` | accepted |
+| `(export a "tick") (export b "tick")` | `already exported: tick` |
+| `(export a) (export b "a")` | `already exported: a` |
+| `(export a) (export a)` | `already exported: a` |
+| `(export a) (export a "tick")` | `already has a linker name: a` |
+| `(register c (Fn [] Int)) (export c "tick")` | `already has a linker name: c` |
+| `(export a "tick") (register c (Fn [] Int) "tick")` | accepted |
+| `(register c (Fn [] Int) "tick") (export a "tick") (defn main [] (c))` | accepted |
+| `(register c (Fn [] Int) "tick") (register d (Fn [] Int) "tick") (export a "tick")` | accepted |
+| `(register c (Fn [] Int) "tick") (export f "tick")` | `exported with another type than: c` |
+| `(export f "tick") (register c (Fn [] Int) "tick")` | `exported with another type than: c` |
+
+C has to be able to pass what goes in and out.
+
+```clojure
+(include "std/std.slarp") (deftype Point [x Int y Int]) (deftype Way Up Down)
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(sig f (Fn [Int8 UInt32 Float32 Float64 Bool (Ptr Point) (Ref (Array Int))] Bool)) (defn f [a b c d e g h] e) (export f)` | accepted |
+| `(sig f (Fn [(Ref Point)] (Ref Int))) (defn f [p] (Point.x p)) (export f)` | accepted |
+| `(sig f (Fn [(Array Int)] Int)) (defn f [xs] 1) (export f)` | `cannot be passed to or from C: (Array Int)` |
+| `(sig f (Fn [Int Point] Int)) (defn f [n p] n) (export f)` | `cannot be passed to or from C: Point` |
+| `(sig f (Fn [Way] Int)) (defn f [w] 1) (export f)` | `cannot be passed to or from C: Way` |
+| `(sig f (Fn [(Fn [Int] Int)] Int)) (defn f [g] (g 1)) (export f)` | `cannot be passed to or from C: (Fn [Int] Int)` |
+| `(defn f [] (Point.init 1 2)) (export f)` | `cannot be passed to or from C: Point` |
+| `(defn f [] [1 2]) (export f)` | `cannot be passed to or from C: (Array Int)` |
+| `(defn f [n] (fn [x] (+ x (+ n 1)))) (export f)` | `cannot be passed to or from C: (Fn [Int] Int)` |
+| `(defn f [x] x) (export f)` | `cannot export a generic function, give it a sig: f` |
+| `(sig f (Fn [a] a)) (defn f [x] x) (export f)` | `cannot export a generic function, give it a sig: f` |
+| `(sig f (Fn [Int] Int)) (defn f [x] x) (export f)` | accepted |
+
+In a module the name is looked up as any other, and the module is not a part of what C sees.
+
+```clojure
+(defmodule M (private hidden) (sig tick (Fn [] Int)) (defn tick [] 1) (defn hidden [] 2) (defn shown [] 3)) (sig other (Fn [Int] Int))
+(defn other [x] x) ___
+```
+
+| Program | Error |
+| --- | --- |
+| `(export M.tick) (register c (Fn [Int] Int) "tick")` | `exported with another type than: c` |
+| `(export M.tick) (register c (Fn [Int] Int) "M.tick")` | accepted |
+| `(use M) (export shown)` | accepted |
+| `(use M) (export hidden)` | `private: M.hidden` |
+| `(export M.hidden)` | `private: M.hidden` |
+| `(defmodule N (defn own [] 1) (export own)) (export other "own")` | `already exported: own` |
+
+A macro can define a function and export it.
+
+```clojure
+(defmacro handler [name body] `(do (defn %name [] %body) (export %name)))
+(handler tock 5)
+(defn other [] 1)
+(export other "tock")
+```
+
+```text
+x.slarp:4: error: already exported: tock
+```

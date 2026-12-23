@@ -1,0 +1,176 @@
+; Functions of Slarp seen from the outside: what LLVM makes of them, that C can
+; call them, and what they need of a system. From the root of the repository.
+(include "../std/std.slarp") ; tests/std.slarp is something else
+(include "../std/process.slarp")
+
+(register c-getpid (Fn [] Int32) "getpid")
+(register c-access (Fn [(Ptr Byte) Int32] Int32) "access")
+
+(defn str [c] (String.from-cstr c))
+(defn join [a b] (String.append-cstr @a b))
+(defn terminated [s] (Array.push-back @s (Int.to-byte 0)))
+(defn has [text part] (>= (String.find text &(str part) 0) 0))
+
+(defn write-text [path text]
+  (assert (write-file (Array.unsafe-raw &(terminated path)) text) "cannot write a file of the test"))
+
+(defn output-of [command]
+  (let [out (Command.capture command)]
+    (do (assert (= @(Capture.code &out) 0) "a command of the test failed")
+        @(Capture.text &out))))
+
+(defn must [code] (assert (= code 0) "a command of the test failed"))
+
+; Where LLVM is, as slarp finds it.
+(defn llvm []
+  (let [places [(str (env-get "LLVM")) (str "/opt/homebrew/opt/llvm") (str "/usr/local/opt/llvm")
+                (str "/usr/lib/llvm-23") (str "/usr")]]
+    (Array.reduce &places (str "")
+      (fn [found place]
+        (if (and (= (Array.length &found) 0)
+                 (and (> (Array.length place) 0)
+                      (= (c-access (Array.unsafe-raw &(terminated &(join place "/bin/mlir-opt"))) 1i32) 0i32)))
+          (join place "/bin/")
+          found)))))
+
+; The program as LLVM IR in BASE.ll.
+(defn translate [bin base program]
+  (do (write-text &(join base ".slarp") &(str program))
+      (write-text &(join base ".ll")
+        &(output-of
+           (pipe (sh ./slarp mlir (join base ".slarp"))
+                 (sh (join bin "mlir-opt") --convert-scf-to-cf --convert-cf-to-llvm --convert-arith-to-llvm
+                     --convert-func-to-llvm --reconcile-unrealized-casts)
+                 (sh (join bin "mlir-translate") --mlir-to-llvmir))))))
+
+; ------------------------------------------------------------ what LLVM makes of it
+
+; How many lines of function `name` have this in them. A function ends in a line
+; with only this.
+(defn count-in [text name end part]
+  (let [n 0 in false]
+    (do (foreach [line &(String.split text \newline)]
+          (do (when (has line name) (set! in true))
+              (when (String.= line &(str end)) (set! in false))
+              (when (and in (has line part)) (set! n (+ n 1)))))
+        n)))
+
+(defn report [name count what]
+  (do (print name) (print ": ") (print-int count) (print " ") (println what)))
+
+(defn optimised [bin base]
+  (do (translate bin base "
+(sig plain (Fn [(Ptr Int)] Int))
+(defn plain [p]
+  (let [a (Pointer.get p 0) b (Pointer.get p 0)]
+    (do (Pointer.set! p 1 1) (Pointer.set! p 1 2) (+ a b))))
+(sig volatile (Fn [(Ptr Int)] Int))
+(defn volatile [p]
+  (let [a (Pointer.get-volatile p 0) b (Pointer.get-volatile p 0)]
+    (do (Pointer.set-volatile! p 1 1) (Pointer.set-volatile! p 1 2) (+ a b))))
+(sig unused (Fn [(Ptr Int)] Unit))
+(defn unused [p] (do (Pointer.get p 0) (Pointer.get-volatile p 0) (asm \"isb\") (asm \"mrs $0, cntvct_el0\" \"=r\") ()))
+(export plain) (export volatile) (export unused)")
+      (let [ir (output-of (sh (join bin "clang") -O2 -Wno-override-module -S -emit-llvm -o - (join base ".ll")))
+            bare (output-of (sh (join bin "clang") --target=aarch64-none-elf -mstrict-align -O2 -Wno-override-module
+                                -S -o - (join base ".ll")))]
+        (do (report "plain" (count-in &ir "@plain(" "}" " load ") "reads")
+            (report "plain" (count-in &ir "@plain(" "}" "store ") "writes")
+            (report "volatile" (count-in &ir "@volatile(" "}" "load volatile ") "reads")
+            (report "volatile" (count-in &ir "@volatile(" "}" "store volatile ") "writes")
+            (report "unused" (count-in &ir "@unused(" "}" " load ") "reads")
+            (report "unused" (count-in &ir "@unused(" "}" " asm ") "instructions")
+            ; A machine that takes no unaligned address reads 8 bytes at once all the same.
+            (report "volatile" (count-in &bare "volatile:" "\tret" "\tldr\tx") "reads of 8 bytes")
+            (report "volatile" (count-in &bare "volatile:" "\tret" "\tldr\tw") "reads of 4 bytes")))))
+
+; ------------------------------------------------------------ C calls it
+
+(defn c-caller [] "
+int printf(const char *, ...);
+long timer_tick(long);
+signed char narrow(unsigned short);
+_Bool flip(_Bool);
+double halve(double);
+void put(long *, long);
+long sum_with(const long *);
+int main(void) {
+  long cell = 1;
+  timer_tick(2);
+  put(&cell, 40);
+  printf(\"%ld %d %d %d %g %ld\\n\", timer_tick(3), narrow(65533), flip(0), flip(1), halve(3), sum_with(&cell));
+  return 3;
+}
+")
+
+(defn called [bin base]
+  (let [caller (join base "-caller")]
+    (do (translate bin base "
+(def ticks 0)
+(defmodule Timer (defn tick [n] (do (set! ticks (+ ticks n)) ticks)) (export tick \"timer_tick\"))
+(sig narrow (Fn [UInt16] Int8)) (defn narrow [n] (cast Int8 n)) (export narrow)
+(defn flip [b] (not b)) (export flip)
+(sig half (Fn [Float64] Float64)) (defn half [x] (/ x 2.0)) (export half \"halve\")
+(sig put (Fn [(Ptr Int) Int] Unit)) (defn put [p n] (Pointer.set! p 0 n)) (export put)
+(sig sum-with (Fn [(Ref Int)] Int)) (defn sum-with [r] (+ @r ticks)) (export sum-with \"sum_with\")")
+        (write-text &(join &caller ".c") &(str (c-caller)))
+        ; Linked with it, and next to it in the lli that runs scripts.
+        (must (run @&(join bin "clang") -O2 -Wno-override-module -o @&caller (join &caller ".c") (join base ".ll")))
+        (print-int (Command.run (sh @&caller))) (println "")
+        (must (run @&(join bin "clang") -O1 -S -emit-llvm -o (join &caller ".ll") (join &caller ".c")))
+        (print-int (Command.run (sh (join bin "lli") (String.append (str "--extra-module=") &(join base ".ll"))
+                                    (join &caller ".ll"))))
+        (println ""))))
+
+; ------------------------------------------------------------ what it needs
+
+; What a file for a machine without a system still wants from outside, as
+; docs/freestanding.md lists it.
+(defn wants [bin base name code]
+  (let [object (join base ".o")
+        program (String.append (str "(include \"core.slarp\")
+(def heap (static Byte 65536)) (def used 0)
+(defn alloc [size] (let [block (Pointer.add heap used)] (do (set! used (+ used size)) block)))
+(sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(export start) ") &(str code))]
+    (do (translate bin base (Array.unsafe-raw &(terminated &program)))
+        (must (run @&(join bin "clang") --target=aarch64-none-elf -O2 -Wno-override-module -c -o @&object (join base ".ll")))
+        (print name) (print ":")
+        (foreach [line &(String.split &(output-of (sh nm -u @&object)) \newline)]
+          (let [at (String.find line &(str "U ") 0)]
+            (when (>= at 0)
+              (do (print " ") (String.print &(String.slice line (+ at 2) (Array.length line)))))))
+        (println ""))))
+
+(defn needs [bin base]
+  (do (wants bin base "arithmetic" "(defn start [n] (+ n 1))")
+      (wants bin base "devices" "(defn start [n] (do (asm \"dsb sy\") (Pointer.get-volatile (Pointer.at Int 0x1000) (+ n 1))))")
+      (wants bin base "main" "(defn start [n] (+ n 1)) (defn main [] 0)")
+      (wants bin base "bounds" "(defn start [n] @(Array.nth &[1 2 3] n))")
+      (wants bin base "arrays" "(defn start [n] (Array.length &(Array.range 0 n)))")
+      (wants bin base "closures" "(defn start [n] ((the (Fn [Int] Int) (if (> n 1) (fn [x] (+ x n)) (fn [x] x))) n))")
+      (wants bin base "assert" "(sig start (Fn [Int] Unit)) (defn start [n] (assert (> n 1) \"no\"))")
+      (wants bin base "print-int" "(sig start (Fn [Int] Unit)) (defn start [n] (print-int n))")
+      (wants bin base "print" "(sig start (Fn [(Ptr Byte)] Unit)) (defn start [s] (print s))")
+      (wants bin base "print-float" "(sig start (Fn [Float64] Unit)) (defn start [x] (print-float x))")
+      (wants bin base "files" "(defn start [n] (match (read-file \"x\") (Maybe.Just s) (+ n (Array.length &s)) (Maybe.Nothing) 0))")
+      (wants bin base "read-fd" "(defn start [n] (+ 1 (Array.length &(read-fd n))))")
+      (wants bin base "write-file" "(sig start (Fn [(Ref (Array Byte))] Bool)) (defn start [s] (write-file \"x\" s))")
+      (wants bin base "a loop that clears" "(sig start (Fn [(Ptr Byte) Int] Unit))
+(defn start [p n] (let [i 0] (while (< i n) (do (Pointer.set! p i 0u8) (set! i (+ i 1))))))")
+      (wants bin base "a loop that moves" "(sig start (Fn [(Ptr Byte) Int] Unit))
+(defn start [p n] (let [i 0] (while (< i n) (do (Pointer.set! p i (Pointer.get p (+ i 1))) (set! i (+ i 1))))))")
+      ; Its own, in Slarp: LLVM does not turn the loop of memset into a call of memset.
+      (wants bin base "its own" "(sig start (Fn [(Ptr Byte) Int32 Int] (Ptr Byte)))
+(defn start [p c n] (let [i 0] (do (while (< i n) (do (Pointer.set! p i (cast Byte c)) (set! i (+ i 1)))) p)))
+(sig clear (Fn [(Ptr Byte) Int32 Int] (Ptr Byte)))
+(defn clear [p c n] (let [i 0] (do (while (< i n) (do (Pointer.set! p i (cast Byte c)) (set! i (+ i 1)))) p)))
+(export clear \"memset\")")))
+
+(defn main []
+  (let [base (String.append (str "build/outside-") &(Int.to-string (cast Int (c-getpid)))) bin (llvm)]
+    (do (optimised &bin &base)
+        (called &bin &base)
+        (needs &bin &base)
+        (run sh -c (String.append (str "rm -f ") &(join &base "*")))
+        0)))
