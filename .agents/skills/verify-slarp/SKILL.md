@@ -12,13 +12,31 @@ A new worktree has no `./slarp` yet: make it with the command in `README.md`.
 | --- | --- | --- |
 | 1 | `./nob.slarp` | Exit 0. The compiler reproduces itself. |
 | 2 | `./nob.slarp test` | `ok: N checks` |
-| 3 | `./nob.slarp mutants` (1 min) | `ok: N of N mutants killed` |
+| 3 | `./nob.slarp mutants` (2 min, then 20 s) | `ok: N of N mutants killed` |
 | 4 | `./nob.slarp lean` (25 s, `elan`) | `ok: N programs, 0 differences` |
 | 5 | `./nob.slarp docs-test` | `ok: N programs in N pages` |
 | 6 | `./slarp x.slarp; echo $?` | The output and exit code you expect from a program that uses your change |
 
 CI runs `./nob.slarp` with `test`, `mutants`, `lean`, `docs-test` and `check-bootstrap` on arm64 Linux.
 Steps 3 and 4 are for changes to types, moves, borrows, scopes, drops, their tests or `formal/`.
+
+## Run a part
+
+While you work on one thing, run only what is about it. Run all six steps before you say it works.
+
+| Run | Runs only |
+| --- | --- |
+| `./nob.slarp test errors` | The cases of `tests/errors.md`. Also `scripts` and `programs`. |
+| `./nob.slarp test Modules` | The checks with that word in their name. A case of `tests/errors.md` is called `tests/errors.md:LINE Its heading`, a program `tests/NAME`. More words: any of them. |
+| `./nob.slarp test errors Modules Macros` | Both together. |
+| `./nob.slarp mutants borrow` | The mutants with that in their name. |
+
+Nothing is made twice, so a second run is quicker than the first.
+
+- `./nob.slarp` keeps `build/stage0` until the bootstrap changes. It skips the last stage when your change leaves the code that the compiler generates as it was.
+- `./nob.slarp test` keeps the executable of a test program while its MLIR stays the same.
+- `./nob.slarp mutants` remembers in `build/mutant-memory/` which case noticed each mutant, and tries that one first. All cases only run for a mutant that it no longer notices.
+- `./nob.slarp clean` forgets all of this. Do that after you install another LLVM.
 
 ## Add a case
 
@@ -39,6 +57,8 @@ A new checker rule also needs an entry in `tests/mutants.md` that removes the ru
 - `broken` mutant. The change does not compile, or the tests crashed. It says why.
 - A mutant that is not killed leaves its files in `build/run-mutants/N/`.
 - A difference in `./nob.slarp lean`. Decide from `docs/ownership.md` which side is wrong. Do not bend the model to agree. Reproduce with the same seed: `./nob.slarp lean SEED`.
+- `timed out after 60 s`. The program hangs. That never counts as `trapped`, and neither does `killed by signal N`. `TIMEOUT=5 ./nob.slarp test` sets another limit in seconds. A computer that goes to sleep halfway also causes it.
+- `FAILED: N mistakes in tests/errors.md`, or in a page of `docs/`, before any test runs. The lines above it look like a case but do not have the exact form, so they would not be tested. Write them as the top of `tests/errors.md` says.
 - A failure in `./nob.slarp docs-test`. The page and the compiler disagree. Find out which one is right before you change the page.
 - `no LLVM with MLIR found`, or `cannot run` with a program of LLVM. LLVM is missing or has no MLIR. This is not a compiler bug.
 - `./slarp` crashes or is missing. Make it again with the command in `README.md`.
@@ -49,7 +69,7 @@ A new checker rule also needs an entry in `tests/mutants.md` that removes the ru
 
 The model has `Int`, `Bool`, `(Array Int)`, references to them, locals, temporaries, `let`, `do`, `if`, `while`, `set!`, `@`, `&`, `Array.length`, `Array.nth` and `Array.push-back`.
 
-Only `./nob.slarp test` covers `deftype`, generic data types, `match`, nested arrays, `Array.aset`, setters, parameters, `cond`, `when`, `and`, `or`, raw pointers, inference, generic functions, closures, references inside data types, arrays and closures, `include`, modules, macros and `std/`.
+Only `./nob.slarp test` covers numeric types other than `Int`, numeric literals, `cast`, `deftype`, generic data types, `match`, nested arrays, `Array.aset`, setters, parameters, `cond`, `when`, `and`, `or`, raw pointers, inference, generic functions, closures, references inside data types, arrays and closures, `include`, modules, macros and `std/`.
 
 Nothing covers these.
 

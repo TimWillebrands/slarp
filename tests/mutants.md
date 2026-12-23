@@ -234,17 +234,24 @@ Also without inference.
 ## call: result borrows args
 
 ```diff
--                    (absorb-argument r (Pointer.get arg-val i))))
-+                    ()))
+-                (when (borrows ret) (absorb-argument r (Pointer.get arg-val i)))
++                (when (borrows ret) ())
 ```
 
-## call: C may return anything
+## register: result fits the arguments
 
 ```diff
--(if (= (Pointer.get sym-fn s) 0)
--                    (absorb
-+(if false
-+                    (absorb
+-(when (and (is-ref p) (not (points-into ret (ty-arg p))))
++(when false
+```
+
+## register: any result that borrows
+
+```diff
+-    (when (borrows ret)
+-      (while (< i (params-of ft))
++    (when (is-ref ret)
++      (while (< i (params-of ft))
 ```
 
 ## call: only what fits

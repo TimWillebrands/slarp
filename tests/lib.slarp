@@ -93,7 +93,10 @@
 
 ; What every test program does first.
 (defn main-setup []
-  (do (set! cmd-timeout 60) (os-setenv "SLARP_FILE" "x.slarp" 1) ()))
+  (let [limit (str (env-get "TIMEOUT"))]
+    (do (set! cmd-timeout (if (is &limit "") 60 (count-of &limit)))
+        (os-setenv "SLARP_FILE" "x.slarp" 1)
+        ())))
 
 ; How many programs to run at once: JOBS, or half the number of processors.
 (defn job-count []
@@ -138,8 +141,17 @@
    expected (Array Byte)   ; its output, then the exit code
    keep Int])              ; which output: both, only-stdout or only-stderr
 
+; What cmd-wait returns for a program that a check of Slarp stopped. That is a brk
+; instruction, so signal 5, on arm64 macOS and Linux both. A crash is something else.
+(def trap-code 133)
+(def timeout-code 142) ; signal 14, from the alarm that cmd-timeout sets
+
 (defn exit-line [code]
-  (if (> code 128) (str "trapped\n") (join &[(str "exit ") (Int.to-string code) (str "\n")])))
+  (cond (= code trap-code) (str "trapped\n")
+        (= code timeout-code)
+        (join &[(str "timed out after ") (Int.to-string cmd-timeout) (str " s\n")])
+        (> code 128) (join &[(str "killed by signal ") (Int.to-string (- code 128)) (str "\n")])
+        (join &[(str "exit ") (Int.to-string code) (str "\n")])))
 
 ; Check number i, with its files in a directory.
 (sig run-check (Fn [(Ref Check) Int (Ref (Array Byte))] Int))
@@ -155,13 +167,20 @@
             0
             (fail (Check.name check) (Check.expected check) &actual))))))
 
-; Run all of them. Returns how many failed.
-(defn run-checks [checks directory]
+; Run all of them. Returns what each exited with: 0 if it passed.
+(defn check-codes [checks directory]
   (do (fresh-directory (Array.unsafe-raw &(terminated directory)))
       (let [mine @checks where @directory]
-        (count-failures
-          &(fork-map (Array.length checks) (job-count)
-                     (fn [i] (run-check (Array.nth &mine i) i &where)))))))
+        (fork-map (Array.length checks) (job-count)
+                  (fn [i] (run-check (Array.nth &mine i) i &where))))))
+
+; Run all of them. Returns how many failed.
+(defn run-checks [checks directory] (count-failures &(check-codes checks directory)))
+
+; With words, only what has one of them in its name is run.
+(defn wanted [name words]
+  (or (= (Array.length words) 0)
+      (> (Array.length &(Array.filter words (fn [word] (>= (String.find name word 0) 0)))) 0)))
 
 ; ------------------------------------------------------------ checks in Markdown
 
@@ -169,8 +188,12 @@
 ; prints, or the error it is rejected with. Without one, it must compile.
 ;
 ; A ```clojure block with ___ in it is no program, but the frame for the rows of
-; the tables after it: | `what to put there` | `the error on that line` |. If the
+; the table after it: | `what to put there` | `the error on that line` |. If the
 ; second is the word accepted, it must compile.
+;
+; What looks like one of these but is not exactly that stops the tests, or it would
+; not be tested without anyone noticing: every line with ``` or, where a table can
+; only be one of rows, with |.
 ;
 ; The compiler is told that a program is called x.slarp, see main-setup.
 
@@ -188,65 +211,127 @@
         (Check.init name (str "./slarp mlir") source (String.append-cstr expected "exit 1\n") both)
         (Check.init name (str "./slarp %") source (String.append-cstr expected "exit 0\n") only-stdout)))
 
-(sig row-check (Fn [(Array Byte) (Ref (Array Byte)) (Ref (Array Byte))] Check))
-(defn row-check [name frame row]
-  (let [hole (str "___")
-        program (until row 3 "` | ")
-        rest (String.slice row (+ 7 (Array.length &program)) (Array.length row))
-        line (+ 1 (lines-before frame (String.find frame &hole 0)))]
-    (program-check name (String.replace frame &hole &program)
-      (if (starts &rest "accepted")
-        (str "")
-        (error-at line &(until &rest 1 "` |"))))))
+(def malformed 0) ; how many lines looked like a part of a check, but were none
 
-(sig markdown-checks (Fn [(Array Check) (Ref (Array Byte))] (Array Check)))
-(defn markdown-checks [before path]
-  (let [checks before
+(defn reject [at problem line]
+  (do (say (join &[(str "FAIL ") @at (str ": ") (str problem) (str "\n  ") @line]))
+      (set! malformed (+ malformed 1))))
+
+; A row is cut at its backticks: "| ", program, " | ", message, " |".
+(defn is-row [parts]
+  (let [n (Array.length parts)]
+    (and (and (or (= n 3) (= n 5)) (is (Array.nth parts 0) "| "))
+         (and (/= (Array.length (Array.nth parts 1)) 0)
+              (if (= n 3)
+                (is (Array.nth parts 2) " | accepted |")
+                (and (is (Array.nth parts 2) " | ") (is (Array.nth parts 4) " |")))))))
+
+(sig row-check (Fn [(Array Byte) (Ref (Array Byte)) (Ref (Array (Array Byte)))] Check))
+(defn row-check [name frame parts]
+  (let [hole (str "___") line (+ 1 (lines-before frame (String.find frame &hole 0)))]
+    (program-check name (String.replace frame &hole (Array.nth parts 1))
+      (if (= (Array.length parts) 3) (str "") (error-at line (Array.nth parts 3))))))
+
+(defn unindented [line]
+  (let [i 0 len (Array.length line)]
+    (do (while (and (< i len) (Byte.is-space @(Array.nth line i))) (set! i (+ i 1)))
+        (String.slice line i len))))
+
+; A file with nothing but checks and prose, such as errors.md.
+(defn markdown-checks [before path] (read-checks before path true))
+
+; A page of the documentation. It may also have ```sh blocks, tables of its own, and
+; no programs at all.
+(defn page-checks [before path] (read-checks before path false))
+
+(sig read-checks (Fn [(Array Check) (Ref (Array Byte)) Bool] (Array Check)))
+(defn read-checks [before path only-checks]
+  (let [had (Array.length &before)
+        checks before
         text (read-text path)
         lines (String.split &text \newline)
         i 0
-        in (str "") ; language of the block this line is in, if any
+        in (str "")      ; language of the block this line is in, if any
+        opened (str "")  ; where that starts
         block (str "")
-        frame (str "")
+        frame (str "")   ; for the table that comes, or that this line is in
+        framed (str "")  ; where that starts
+        rows 0           ; how many it has had
         name (str "")
         program (str "") ; waits for the text after it
-        waiting false]
+        waiting false
+        heading (str "")] ; the last one above this line
     (do (while (< i (Array.length &lines))
-          (let [line (Array.nth &lines i)]
-            (do (cond (/= (Array.length &in) 0)
-                      (if (starts line "```")
-                        (do (cond (and (is &in "clojure") (has &block "___"))
-                                  (set! frame @&block)
+          (let [line (Array.nth &lines i) bare (unindented line)
+                at (join &[@path (str ":") (Int.to-string (+ i 1))])
+                ; The name of a check: with its heading, so that the words after
+                ; `./nob.slarp test` can pick a chapter.
+                called (join &[@&at (str " ") @&heading])]
+            (do (when (and (= (Array.length &in) 0) (starts line "#"))
+                  (set! heading (unindented &(String.slice line (+ 1 (String.find line &(str " ") 0)) (Array.length line)))))
+                (when (and (= (Array.length &in) 0) (not (has line "|")))
+                  ; Not a row: this ends the table.
+                  (when (/= rows 0) (do (set! frame (str "")) (set! rows 0))))
+                (cond (/= (Array.length &in) 0)
+                      (if (starts &bare "```")
+                        (do (when (not (or (is line "```") (and (is &bare "```") (is &in "sh"))))
+                              (reject &at "this does not close a block, only ``` does" line))
+                            (cond (and (is &in "clojure") (has &block "___"))
+                                  (do (when (/= (Array.length &frame) 0)
+                                        (reject &framed "no rows for this frame" &(str "")))
+                                      (set! frame @&block)
+                                      (set! framed @&opened))
                                   (is &in "clojure")
                                   (do (set! program @&block) (set! waiting true))
                                   (and (is &in "text") waiting)
-                                  (do (set! checks (Array.push-back checks
+                                  (do (when (is &block "") (reject &opened "an empty block" line))
+                                      (set! checks (Array.push-back checks
                                         (program-check @&name @&program @&block)))
                                       (set! waiting false))
                                   ())
                             (set! in (str "")))
                         (set! block (Array.push-back (String.append block line) \newline)))
-                      (starts line "```")
-                      (do (set! in (String.slice line 3 (Array.length line)))
-                          (when (is &in "") (set! in (str "?")))
+                      (or (has line "```") (starts &bare "~~~"))
+                      (do (set! in (if (starts &bare "```") (String.slice &bare 3 (Array.length &bare)) (str "?")))
+                          (cond (and (is &in "sh") (not only-checks)) ()
+                                (not (and (starts line "```") (or (is &in "clojure") (is &in "text"))))
+                                (do (reject &at "not a block of clojure or text, exactly like that" line)
+                                    (set! in (str "?")))
+                                (and (is &in "text") (not waiting))
+                                (reject &at "no program right before this block" line)
+                                ())
                           (when (and waiting (not (is &in "text")))
                             (do (set! checks (Array.push-back checks
                                   (program-check @&name @&program (str ""))))
                                 (set! waiting false)))
-                          (when (not waiting)
-                            (set! name (join &[@path (str ":") (Int.to-string (+ i 1))])))
+                          (when (not waiting) (set! name @&called))
+                          (set! opened at)
                           (set! block (str "")))
-                      (/= (Array.length line) 0)
+                      (/= (Array.length &bare) 0)
                       (do (when waiting
                             (do (set! checks (Array.push-back checks
                                   (program-check @&name @&program (str ""))))
                                 (set! waiting false)))
-                          (when (and (/= (Array.length &frame) 0) (starts line "| `"))
-                            (set! checks (Array.push-back checks
-                              (row-check (join &[@path (str ":") (Int.to-string (+ i 1))]) &frame line)))))
+                          (when (and (has line "|") (or only-checks (/= (Array.length &frame) 0)))
+                            (let [parts (String.split line \`)]
+                              (cond (= (Array.length &frame) 0)
+                                    (reject &at "no frame for this table" line)
+                                    (or (is line "| Program | Error |") (is line "| --- | --- |")) ()
+                                    (is-row &parts)
+                                    (do (set! checks (Array.push-back checks (row-check called &frame &parts)))
+                                        (set! rows (+ rows 1)))
+                                    (do (reject &at "not | `program` | `error` | or | `program` | accepted |, exactly like that" line)
+                                        (set! rows (+ rows 1)))))))
                       ())
                 (set! i (+ i 1)))))
         (when waiting
           (set! checks (Array.push-back checks (program-check name program (str "")))))
-        (assert (= (Array.length &in) 0) "a ``` block is not closed")
+        (when (/= (Array.length &in) 0) (reject &opened "this block is not closed" &(str "")))
+        (when (and (/= (Array.length &frame) 0) (= rows 0))
+          (reject &framed "no rows for this frame" &(str "")))
+        (when (and only-checks (and (= malformed 0) (= (Array.length &checks) had)))
+          (reject path "no checks in this file" &(str "")))
+        (when (/= malformed 0)
+          (do (say (join &[(str "FAILED: ") (Int.to-string malformed) (str " mistakes in ") @path]))
+              (exit 1)))
         checks)))

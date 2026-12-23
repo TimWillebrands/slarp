@@ -32,8 +32,28 @@ hello from C
 | `(Ptr T)` | `T *` |
 | `Unit` as result | `void` |
 
+Integers narrower than 32 bits and `Bool` arrive as C expects them, also through a function
+value. Structs and sums do not: C has its own rules for passing those by value, which Slarp
+does not follow, so give C a `(Ptr T)` instead.
+
 Pass an array as `(Array.unsafe-raw &xs)` and `(Array.length &xs)`. The pointer is valid
 until `xs` is changed or freed. It does not end in a 0 byte, so it is not a C string.
+
+A C function can also take and return references. Slarp then assumes what it assumes of
+every call: the result [borrows](ownership.md#borrow) from each argument that has
+something of its type in it. C could return a pointer to any byte of an argument, and no
+call would know. So a result that cannot be found in an argument by type is refused:
+
+```clojure
+(register byte-in (Fn [(Ref Int) Int Int] (Ref Byte)) "memchr")
+```
+
+```text
+x.slarp:1: error: result of a C function cannot point into: (Ref Int)
+```
+
+Take or return a `(Ptr Byte)` instead. A raw pointer borrows nothing, so keeping the
+memory alive is then up to you.
 
 Only `main` and what you register is visible to the linker. You can call your own function
 `write` or `malloc` without upsetting C.
@@ -88,8 +108,9 @@ how the program was started: for a script it is not its name.
 | `(def buf (static Byte 64))` | 64 zeroed bytes that are always there |
 
 Nothing is checked: not the bounds, not whether the memory is still there. Managed
-values cannot go through a pointer, because it owns nothing. There is no null and no way
-to compare pointers, so let C do that where you need it.
+values cannot go through a pointer, because it owns nothing. Neither can values that
+[hold a reference](ownership.md#hold-a-reference), because nobody would know what they borrow.
+There is no null and no way to compare pointers, so let C do that where you need it.
 
 ## Your own allocator
 

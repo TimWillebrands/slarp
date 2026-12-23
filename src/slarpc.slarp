@@ -498,18 +498,99 @@
                 (Pointer.set! node-len n (- end start))
                 n))))))
 
-; MLIR requires a decimal point even for 1e3 and 1f32. Let it round
-; directly to the target precision, including subnormals and signed zero.
+; mlir-opt reads every float as a double, and rounding that again can end up on the
+; wrong side. So a Float32 gets its bits here, exactly: one decimal digit per
+; cell, the point after cell 84. The numbers halfway between two floats are
+; multiples of 2^-150, so they have at most 150 decimals. Whatever comes after
+; those only matters for not being zero, which is what the last cell says.
+(def single (static Int 236))
+(def two-23 8388608)
+
+; The exponent, sign and digits, from start on. It stops growing far beyond the longest source.
+(sig read-exponent (Fn [Int Int] Int))
+(defn read-exponent [start end]
+  (let [neg (= (Pointer.get src start) \-) i start x 0]
+    (do (when (not (is-digit (Pointer.get src i))) (set! i (+ i 1)))
+        (while (< i end)
+          (do (when (< x 100000000) (set! x (+ (* x 10) (- (Byte.to-int (Pointer.get src i)) 48))))
+              (set! i (+ i 1))))
+        (if neg (- 0 x) x))))
+
+; Put the digits from start on in their cells. False if it is 10^39 or more.
+(sig load-single (Fn [Int Int] Bool))
+(defn load-single [start end]
+  (let [i 0 at 85 stop start fits true]
+    (do (while (< i 236) (do (Pointer.set! single i 0) (set! i (+ i 1))))
+        (set! i start)
+        (while (and (< i end) (is-digit (Pointer.get src i))) (do (set! at (- at 1)) (set! i (+ i 1))))
+        (while (and (< stop end) (and (/= (Pointer.get src stop) \e) (/= (Pointer.get src stop) \E)))
+          (set! stop (+ stop 1)))
+        (when (< stop end) (set! at (- at (read-exponent (+ stop 1) end))))
+        (set! i start)
+        (while (< i stop)
+          (do (when (/= (Pointer.get src i) \.)
+                (do (when (/= (Pointer.get src i) \0)
+                      (cond (< at 46) (set! fits false)
+                            (> at 234) (Pointer.set! single 235 1)
+                            (Pointer.set! single at (- (Byte.to-int (Pointer.get src i)) 48))))
+                    (set! at (+ at 1))))
+              (set! i (+ i 1))))
+        fits)))
+
+; The bits of the positive Float32 nearest to a literal, the even one of two.
+; Count in units of 2^-150, then halve until 24 bits are left. The first halving
+; gives subnormals, and each one after that adds 1 to the exponent.
+(sig single-bits (Fn [Int Int] Int))
+(defn single-bits [start end]
+  (if (not (load-single start end))
+    (* 255 two-23)
+    (let [n 0 q (* 2 two-23) bits (- 0 two-23) half false more false]
+      (do (while (< n 150)
+            (let [i 235 carry 0]
+              (do (while (>= i 0)
+                    (let [x (+ (* 2 (Pointer.get single i)) carry)]
+                      (do (Pointer.set! single i (mod x 10)) (set! carry (/ x 10)) (set! i (- i 1)))))
+                  (set! n (+ n 1)))))
+          (set! n 85)
+          (while (< n 236)
+            (do (when (/= (Pointer.get single n) 0) (set! more true)) (set! n (+ n 1))))
+          (while (>= q (* 2 two-23))
+            (let [i 0 rest 0]
+              (do (set! q 0)
+                  (while (< i 85)
+                    (let [x (+ (* 10 rest) (Pointer.get single i))]
+                      (do (Pointer.set! single i (/ x 2))
+                          (set! rest (mod x 2))
+                          (when (< q (* 2 two-23)) (set! q (+ (* q 10) (/ x 2)))) ; or it is too large anyway
+                          (set! i (+ i 1)))))
+                  (when half (set! more true))
+                  (set! half (= rest 1))
+                  (set! bits (+ bits two-23)))))
+          (set! bits (+ bits q))
+          (when (and half (or more (= (mod q 2) 1))) (set! bits (+ bits 1)))
+          (if (> bits (* 255 two-23)) (* 255 two-23) bits)))))
+
+(sig emit-bits (Fn [Int Int] Unit))
+(defn emit-bits [x digits]
+  (when (> digits 0)
+    (do (emit-bits (/ x 16) (- digits 1)) (emit-hex (mod x 16)))))
+
+; MLIR requires a decimal point even for 1e3, and refuses -0 as an integer.
 (sig emit-number (Fn [Int] Unit))
 (defn emit-number [n]
-  (let [start (value n) len (Pointer.get node-len n) end (+ start len) i start]
-    (if (floating (node-type-of n))
+  (let [start (value n) len (Pointer.get node-len n) end (+ start len) i start
+        t (node-type-of n) neg (= (Pointer.get src start) \-) digits (if neg (+ start 1) start)]
+    (cond
+      (not (floating t))
+      (if (exceeds digits end "") (emit-source start len) (put \0))
+      (= (Pointer.get num-bits t) 32)
+      (do (emit "0x")
+          (emit-bits (+ (single-bits digits end) (if neg (* 256 two-23) 0)) 8))
       (do (while (and (< i end) (or (= (Pointer.get src i) \-) (is-digit (Pointer.get src i))))
             (set! i (+ i 1)))
           (emit-source start (- i start))
           (when (or (= i end) (/= (Pointer.get src i) \.)) (emit ".0"))
-          (emit-source i (- end i)))
-      (emit-source start len))))
+          (emit-source i (- end i))))))
 
 (sig read-symbol (Fn [] Int))
 (defn read-symbol []
@@ -963,6 +1044,20 @@
       (do (when (> i 0) (emit ", "))
           (emit-type (param-of t i))
           (set! i (+ i 1))))))
+
+; The same for a C function, which may count on a register that is extended from
+; a small integer: on macOS that is up to the caller. A small result gets no such
+; attribute. There it would be a promise by C, which only macOS makes.
+(sig emit-c-params (Fn [Int] Unit))
+(defn emit-c-params [t]
+  (let [i 0]
+    (while (< i (params-of t))
+      (let [p (param-of t i)]
+        (do (when (> i 0) (emit ", "))
+            (emit-type p)
+            (when (or (= p t-bool) (and (numeric p) (< (Pointer.get num-bits p) 32)))
+              (emit (if (signed-int p) " {llvm.signext}" " {llvm.zeroext}")))
+            (set! i (+ i 1)))))))
 
 ; ------------------------------------------------------------ environment
 
@@ -2070,12 +2165,9 @@
           (while (< i arg-count)
             (do (when (> i base) (emit ", "))
                 (emit-val (Pointer.get arg-val i))
-                ; What comes out may borrow from whatever went in. For a C function
-                ; types say nothing about that.
-                (when (borrows ret)
-                  (if (= (Pointer.get sym-fn s) 0)
-                    (absorb-value r (Pointer.get arg-val i))
-                    (absorb-argument r (Pointer.get arg-val i))))
+                ; What comes out may borrow from whatever went in. That holds for a
+                ; C function too, see check-registered.
+                (when (borrows ret) (absorb-argument r (Pointer.get arg-val i)))
                 (set! i (+ i 1)))))
         (set! arg-count base)
         (emit ") : (") (emit-params t)
@@ -3977,6 +4069,20 @@
                         (value (next (next (value init)))))
         (die (line-of f) "def needs a literal or (static T n)")))
 
+; Calls assume that a result only points into an argument that has something of
+; the right type in it, see absorb-argument. Slarp functions cannot do otherwise,
+; but C can return a pointer to any byte of what it was given. A wrapper or a
+; function value would hide that, so such a function cannot be registered at all.
+(sig check-registered (Fn [Int Int] Unit))
+(defn check-registered [f ft]
+  (let [i 0 ret (ty-arg ft)]
+    (when (borrows ret)
+      (while (< i (params-of ft))
+        (let [p (param-of ft i)]
+          (do (when (and (is-ref p) (not (points-into ret (ty-arg p))))
+                (die-type (line-of f) "result of a C function cannot point into: " p))
+              (set! i (+ i 1))))))))
+
 ; t = (Fn [args] ret)
 (sig declare-fn (Fn [Int Int Int] Unit))
 (defn declare-fn [f s t]
@@ -3987,10 +4093,11 @@
         (add-global s g-fn ft (line-of f))
         (if (node-is (value f) "sig")
           (Pointer.set! sym-defined s false)
-          (do (Pointer.set! sym-link s (if (= (next t) 0) (name-node s (line-of f)) (next t)))
+          (do (check-registered f ft)
+              (Pointer.set! sym-link s (if (= (next t) 0) (name-node s (line-of f)) (next t)))
               (when (declares-link f s)
                 (do (emit "func.func private ") (emit-link s) (put \()
-                    (emit-params ft) (emit ") -> ")
+                    (emit-c-params ft) (emit ") -> ")
                     (emit-type (ty-arg ft)) (put \newline)))))))))
 
 ; Check the shape of a top-level form.

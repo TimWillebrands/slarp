@@ -8,6 +8,11 @@ Every block of Slarp is a whole program, followed by its error. A block with `__
 frame: each row of the table after it is a program of its own, with `___` replaced by the
 first column. The error is on that line.
 
+A row is `program` and `error` in backticks, or `program` and the word accepted, with single
+spaces inside the bars and no other backticks. No other line may have a bar. Blocks are of
+`clojure` or `text`, and a `text` block comes right after its program. What does not have exactly
+this form stops the tests.
+
 ## Forms
 
 What the reader and the top level do not take. The first line may be for the system, no other.
@@ -142,6 +147,7 @@ Literals, operations and casts, in declared and in inferred functions.
 | `128i8` | `integer literal out of range for Int8` |
 | `-129i8` | `integer literal out of range for Int8` |
 | `-0u16` | `integer literal out of range for UInt16` |
+| `(do -0i8 -0i16 -00i32 -0i64 0u16 p)` | accepted |
 | `-1u16` | `integer literal out of range for UInt16` |
 | `256u8` | `integer literal out of range for Byte` |
 | `65536u16` | `integer literal out of range for UInt16` |
@@ -166,6 +172,7 @@ ___
 | Program | Error |
 | --- | --- |
 | `(defn decimals [] (do 1e+1 1.0E-2f32 1f64 0.1 3.14f32))` | accepted |
+| `(def z -0i32)` | accepted |
 | `(deftype Float32 T)` | `already defined: Float32` |
 | `(deftype UInt8 T)` | `already defined: UInt8` |
 | `(deftype Floats [x Float32 y Float64])` | accepted |
@@ -350,7 +357,7 @@ The borrow follows the reference into whatever holds it, and out again.
 (defn eat [x] 0) (defn len [h] (Array.length @(H.r &h))) (defn call [g] (g)) (defn reader [r] (fn [] (Array.length r)))
 (sig top (Fn [(Ref (Array H))] H)) (defn top [hs] @(Array.nth hs 0))
 (sig pick (Fn [(Ref H)] (Ref Int))) (defn pick [h] (Array.nth @(H.r h) 0))
-(sig look (Fn [(Ref (Array Int))] V)) (register raw-cast (Fn [(Ref (Array Int))] (Ref Bool)) "cast") (defn look [r] (V.init (Array.nth r 0)))
+(sig look (Fn [(Ref (Array Int))] V)) (register c-first (Fn [(Ref (Array Int))] (Ref Int)) "first") (defn look [r] (V.init (Array.nth r 0)))
 (sig f (Fn [Bool] Int))
 (defn f [c] (let [a [1] b [2] ___))
 ```
@@ -389,7 +396,7 @@ What was moved away does not hold anything here any more.
 (defn eat [x] 0) (defn len [h] (Array.length @(H.r &h))) (defn call [g] (g)) (defn reader [r] (fn [] (Array.length r)))
 (sig top (Fn [(Ref (Array H))] H)) (defn top [hs] @(Array.nth hs 0))
 (sig pick (Fn [(Ref H)] (Ref Int))) (defn pick [h] (Array.nth @(H.r h) 0))
-(sig look (Fn [(Ref (Array Int))] V)) (register raw-cast (Fn [(Ref (Array Int))] (Ref Bool)) "cast") (defn look [r] (V.init (Array.nth r 0)))
+(sig look (Fn [(Ref (Array Int))] V)) (register c-first (Fn [(Ref (Array Int))] (Ref Int)) "first") (defn look [r] (V.init (Array.nth r 0)))
 (sig f (Fn [Bool] Int))
 (defn f [c] (let [a [1] b [2] ___))
 ```
@@ -408,7 +415,7 @@ Values that wait for the rest of the expression borrow too.
 (defn eat [x] 0) (defn len [h] (Array.length @(H.r &h))) (defn call [g] (g)) (defn reader [r] (fn [] (Array.length r)))
 (sig top (Fn [(Ref (Array H))] H)) (defn top [hs] @(Array.nth hs 0))
 (sig pick (Fn [(Ref H)] (Ref Int))) (defn pick [h] (Array.nth @(H.r h) 0))
-(sig look (Fn [(Ref (Array Int))] V)) (register raw-cast (Fn [(Ref (Array Int))] (Ref Bool)) "cast") (defn look [r] (V.init (Array.nth r 0)))
+(sig look (Fn [(Ref (Array Int))] V)) (register c-first (Fn [(Ref (Array Int))] (Ref Int)) "first") (defn look [r] (V.init (Array.nth r 0)))
 (sig f (Fn [Bool] Int))
 (defn f [c] (let [a [1] b [2] ___))
 ```
@@ -430,7 +437,7 @@ A copy borrows what the original does, but not the original.
 (defn eat [x] 0) (defn len [h] (Array.length @(H.r &h))) (defn call [g] (g)) (defn reader [r] (fn [] (Array.length r)))
 (sig top (Fn [(Ref (Array H))] H)) (defn top [hs] @(Array.nth hs 0))
 (sig pick (Fn [(Ref H)] (Ref Int))) (defn pick [h] (Array.nth @(H.r h) 0))
-(sig look (Fn [(Ref (Array Int))] V)) (register raw-cast (Fn [(Ref (Array Int))] (Ref Bool)) "cast") (defn look [r] (V.init (Array.nth r 0)))
+(sig look (Fn [(Ref (Array Int))] V)) (register c-first (Fn [(Ref (Array Int))] (Ref Int)) "first") (defn look [r] (V.init (Array.nth r 0)))
 (sig f (Fn [Bool] Int))
 (defn f [c] (let [a [1] b [2] ___))
 ```
@@ -453,7 +460,7 @@ Also when the original is gone, so that only the copy still knows.
 (defn eat [x] 0) (defn len [h] (Array.length @(H.r &h))) (defn call [g] (g)) (defn reader [r] (fn [] (Array.length r)))
 (sig top (Fn [(Ref (Array H))] H)) (defn top [hs] @(Array.nth hs 0))
 (sig pick (Fn [(Ref H)] (Ref Int))) (defn pick [h] (Array.nth @(H.r h) 0))
-(sig look (Fn [(Ref (Array Int))] V)) (register raw-cast (Fn [(Ref (Array Int))] (Ref Bool)) "cast") (defn look [r] (V.init (Array.nth r 0)))
+(sig look (Fn [(Ref (Array Int))] V)) (register c-first (Fn [(Ref (Array Int))] (Ref Int)) "first") (defn look [r] (V.init (Array.nth r 0)))
 (sig f (Fn [Bool] Int))
 (defn f [c] (let [a [1] b [2] ___))
 ```
@@ -474,7 +481,7 @@ A call only lends what the type of its result has room for, except in C.
 (defn eat [x] 0) (defn len [h] (Array.length @(H.r &h))) (defn call [g] (g)) (defn reader [r] (fn [] (Array.length r)))
 (sig top (Fn [(Ref (Array H))] H)) (defn top [hs] @(Array.nth hs 0))
 (sig pick (Fn [(Ref H)] (Ref Int))) (defn pick [h] (Array.nth @(H.r h) 0))
-(sig look (Fn [(Ref (Array Int))] V)) (register raw-cast (Fn [(Ref (Array Int))] (Ref Bool)) "cast") (defn look [r] (V.init (Array.nth r 0)))
+(sig look (Fn [(Ref (Array Int))] V)) (register c-first (Fn [(Ref (Array Int))] (Ref Int)) "first") (defn look [r] (V.init (Array.nth r 0)))
 (sig f (Fn [Bool] Int))
 (defn f [c] (let [a [1] b [2] ___))
 ```
@@ -483,7 +490,10 @@ A call only lends what the type of its result has room for, except in C.
 | --- | --- |
 | `v (look &a)] (+ (eat a) @@(V.r &v))` | `still borrowed: a` |
 | `h (H.init &b 1) t true r ((the (Fn [(Ref Bool) (Ref (Array Int))] (Ref Bool)) (fn [x y] x)) &t &a)] (if @r (eat a) 0)` | accepted |
-| `r (raw-cast &a)] (if @r (eat a) 0)` | `still borrowed: a` |
+| `r (c-first &a)] (+ (eat a) @r)` | `still borrowed: a` |
+| `g c-first r (g &a)] (+ (eat a) @r)` | `still borrowed: a` |
+| `r ((fn [x] (c-first x)) &a)] (+ (eat a) @r)` | `still borrowed: a` |
+| `r (c-first &a)] (+ @r (eat b))` | accepted |
 
 set!: only what is older than the variable, and it does not forget.
 
@@ -494,7 +504,7 @@ set!: only what is older than the variable, and it does not forget.
 (defn eat [x] 0) (defn len [h] (Array.length @(H.r &h))) (defn call [g] (g)) (defn reader [r] (fn [] (Array.length r)))
 (sig top (Fn [(Ref (Array H))] H)) (defn top [hs] @(Array.nth hs 0))
 (sig pick (Fn [(Ref H)] (Ref Int))) (defn pick [h] (Array.nth @(H.r h) 0))
-(sig look (Fn [(Ref (Array Int))] V)) (register raw-cast (Fn [(Ref (Array Int))] (Ref Bool)) "cast") (defn look [r] (V.init (Array.nth r 0)))
+(sig look (Fn [(Ref (Array Int))] V)) (register c-first (Fn [(Ref (Array Int))] (Ref Int)) "first") (defn look [r] (V.init (Array.nth r 0)))
 (sig f (Fn [Bool] Int))
 (defn f [c] (let [a [1] b [2] ___))
 ```
@@ -519,7 +529,7 @@ In a loop, what comes later also comes before.
 (defn eat [x] 0) (defn len [h] (Array.length @(H.r &h))) (defn call [g] (g)) (defn reader [r] (fn [] (Array.length r)))
 (sig top (Fn [(Ref (Array H))] H)) (defn top [hs] @(Array.nth hs 0))
 (sig pick (Fn [(Ref H)] (Ref Int))) (defn pick [h] (Array.nth @(H.r h) 0))
-(sig look (Fn [(Ref (Array Int))] V)) (register raw-cast (Fn [(Ref (Array Int))] (Ref Bool)) "cast") (defn look [r] (V.init (Array.nth r 0)))
+(sig look (Fn [(Ref (Array Int))] V)) (register c-first (Fn [(Ref (Array Int))] (Ref Int)) "first") (defn look [r] (V.init (Array.nth r 0)))
 (sig f (Fn [Bool] Int))
 (defn f [c] (let [a [1] b [2] ___))
 ```
@@ -542,7 +552,7 @@ In place nobody would notice, and raw memory does not know.
 (defn eat [x] 0) (defn len [h] (Array.length @(H.r &h))) (defn call [g] (g)) (defn reader [r] (fn [] (Array.length r)))
 (sig top (Fn [(Ref (Array H))] H)) (defn top [hs] @(Array.nth hs 0))
 (sig pick (Fn [(Ref H)] (Ref Int))) (defn pick [h] (Array.nth @(H.r h) 0))
-(sig look (Fn [(Ref (Array Int))] V)) (register raw-cast (Fn [(Ref (Array Int))] (Ref Bool)) "cast") (defn look [r] (V.init (Array.nth r 0)))
+(sig look (Fn [(Ref (Array Int))] V)) (register c-first (Fn [(Ref (Array Int))] (Ref Int)) "first") (defn look [r] (V.init (Array.nth r 0)))
 (sig f (Fn [Bool] Int))
 (defn f [c] (let [a [1] b [2] ___))
 ```
@@ -562,7 +572,7 @@ Closures: the same, although the type does not show it.
 (defn eat [x] 0) (defn len [h] (Array.length @(H.r &h))) (defn call [g] (g)) (defn reader [r] (fn [] (Array.length r)))
 (sig top (Fn [(Ref (Array H))] H)) (defn top [hs] @(Array.nth hs 0))
 (sig pick (Fn [(Ref H)] (Ref Int))) (defn pick [h] (Array.nth @(H.r h) 0))
-(sig look (Fn [(Ref (Array Int))] V)) (register raw-cast (Fn [(Ref (Array Int))] (Ref Bool)) "cast") (defn look [r] (V.init (Array.nth r 0)))
+(sig look (Fn [(Ref (Array Int))] V)) (register c-first (Fn [(Ref (Array Int))] (Ref Int)) "first") (defn look [r] (V.init (Array.nth r 0)))
 (sig f (Fn [Bool] Int))
 (defn f [c] (let [a [1] b [2] ___))
 ```
@@ -613,6 +623,26 @@ So do instances of a generic type, if a type argument or a field does.
 | `] (len (let [d [3]] (some (H.init &d))))` | `reference outlives the value it borrows` |
 | `bs [(Box.init (H.init &a))]] (do (Array.aset! &bs 0 (Box.init (H.init &b))) 0)` | `holds a reference, cannot be used here: (Box H)` |
 | `bs [(Box.init 1)]] (do (Array.aset! &bs 0 (Box.init 2)) 0)` | accepted |
+
+C can return a pointer to any byte of what it gets. A call would not know, so the function
+cannot be registered.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(register byte-in (Fn [(Ref Int) Int Int] (Ref Byte)) "memchr")` | `result of a C function cannot point into: (Ref Int)` |
+| `(register raw-cast (Fn [(Ref (Array Int))] (Ref Bool)) "cast")` | `result of a C function cannot point into: (Ref (Array Int))` |
+| `(register pick (Fn [(Ref Bool) (Ref (Array Int))] (Ref Bool)) "pick")` | `result of a C function cannot point into: (Ref (Array Int))` |
+| `(deftype V [r (Ref Byte)]) (register view (Fn [(Ref Int)] V) "view")` | `result of a C function cannot point into: (Ref Int)` |
+| `(register byte-in (Fn [(Ref Byte) Int Int] (Ref Byte)) "memchr")` | accepted |
+| `(register byte-in (Fn [(Ptr Int) Int Int] (Ref Byte)) "memchr")` | accepted |
+| `(register byte-in (Fn [(Ref Int) Int Int] (Ptr Byte)) "memchr")` | accepted |
+| `(deftype P [x Int y Bool]) (register second (Fn [(Ref P)] (Ref Bool)) "second")` | accepted |
+| `(register length (Fn [(Ref Int)] Int) "length")` | accepted |
+| `(register hook (Fn [(Ref Int)] (Fn [] Int)) "hook")` | accepted |
 
 ## Data types
 

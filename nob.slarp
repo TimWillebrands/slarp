@@ -21,18 +21,27 @@
 (sig run (Fn [(Ptr Byte)] Unit))
 (defn run [words] (do (cmd words) (must-run)))
 
-; As run, with stdout to a file.
-(sig run-to (Fn [(Ptr Byte) (Ptr Byte)] Unit))
-(defn run-to [path words]
+; Run the command with stdout to a file. If the command fails there is no such
+; file: not half of one, and not the one from before.
+(sig run-into (Fn [(Ptr Byte)] Unit))
+(defn run-into [path]
   (let [fd (file-create path)]
-    (do (cmd words)
+    (do (when (< fd 0) (do (print "cannot write to ") (print path) (print "\n") (os-exit 1)))
         (cmd-log)
         (let [code (cmd-wait (cmd-start 0 fd 2))]
-          (do (os-close fd) (when (/= code 0) (os-exit code)))))))
+          (do (os-close fd)
+              (when (/= code 0)
+                (do (cmd "rm -f") (cmd-arg path) (cmd-run) (os-exit code))))))))
+
+(sig run-to (Fn [(Ptr Byte) (Ptr Byte)] Unit))
+(defn run-to [path words] (do (cmd words) (run-into path)))
+
+; Whether the command succeeds, without a word about it.
+(sig holds (Fn [] Bool))
+(defn holds [] (= (cmd-wait (cmd-start 0 1 2)) 0))
 
 (sig same-files (Fn [(Ptr Byte) (Ptr Byte)] Bool))
-(defn same-files [a b]
-  (do (cmd "cmp -s") (cmd-arg a) (cmd-arg b) (= (cmd-wait (cmd-start 0 1 2)) 0)))
+(defn same-files [a b] (do (cmd "cmp -s") (cmd-arg a) (cmd-arg b) (holds)))
 
 ; ------------------------------------------------------------ the compiler
 
@@ -40,23 +49,45 @@
 ; stage1 builds stage2, and stage2 must reproduce itself. Stage1 may differ from
 ; stage2 when code generation has changed.
 ;
-; What it was built from is kept, and compared by content: no timestamps.
+; What it was built from is kept in build/inputs, and compared by content: no
+; timestamps. That file is only there if all of build/ was made from it: a build
+; deletes it first and puts it back last. So after a build that failed or was
+; stopped halfway, the next one starts again.
+;
+; Nothing is made twice:
+; - stage0 only depends on the bootstrap, so it stays until that changes.
+; - If stage1 and stage2 are the same MLIR, they are the same compiler, and stage2
+;   reproduces itself because stage1 just did. That is so unless the change is to
+;   the code that the compiler generates.
+; A compiler that is not made again is a link to the one before. That is not to
+; save space: macOS inspects every new executable the first time it runs. So a
+; file that may have links is deleted before it is written, never written over.
 (sig build (Fn [] Unit))
 (defn build []
   (do (run "mkdir -p build")
       (run-to "build/inputs.new"
               "cat bootstrap/slarp.mlir src/slarpc.slarp src/slarp.slarp std/cmd.slarp")
       (when (not (and (same-files "build/inputs.new" "build/inputs")
-                      (same-files "build/stage2" "slarp")))
-        (do (run "./slarp com bootstrap/slarp.mlir -o build/stage0")
+                      (and (same-files "build/stage2" "slarp")
+                           (same-files "build/stage2.mlir" "build/stage3.mlir"))))
+        (do (run "rm -f build/inputs")
+            (when (not (and (same-files "bootstrap/slarp.mlir" "build/stage0.mlir")
+                            (do (cmd "test -x build/stage0") (holds))))
+              (do (run "rm -f build/stage0 build/stage0.mlir")
+                  (run "./slarp com bootstrap/slarp.mlir -o build/stage0")
+                  (run "cp bootstrap/slarp.mlir build/stage0.mlir")))
             (run-to "build/stage1.mlir" "build/stage0 mlir src/slarp.slarp")
+            (run "rm -f build/stage1 build/stage2")
             (run "build/stage0 com build/stage1.mlir -o build/stage1")
             (run-to "build/stage2.mlir" "build/stage1 mlir src/slarp.slarp")
-            (run "build/stage1 com build/stage2.mlir -o build/stage2")
-            (run-to "build/stage3.mlir" "build/stage2 mlir src/slarp.slarp")
-            (run "cmp build/stage2.mlir build/stage3.mlir")
+            (if (same-files "build/stage1.mlir" "build/stage2.mlir")
+              (do (run "ln build/stage1 build/stage2")
+                  (run "cp build/stage2.mlir build/stage3.mlir"))
+              (do (run "build/stage1 com build/stage2.mlir -o build/stage2")
+                  (run-to "build/stage3.mlir" "build/stage2 mlir src/slarp.slarp")
+                  (run "cmp build/stage2.mlir build/stage3.mlir")))
             ; Not over the old one: that may be running.
-            (run "cp build/stage2 build/slarp.new")
+            (run "ln -f build/stage2 build/slarp.new")
             (run "mv -f build/slarp.new slarp")
             (run "mv build/inputs.new build/inputs")))))
 
@@ -66,8 +97,11 @@
 (defn usage []
   (do (print "usage: ./nob.slarp [COMMAND]
   build            build ./slarp and check that it reproduces itself (default)
-  test             run the tests
-  mutants [NAME]   check that the tests notice broken checker rules (1 min)
+  test [PART] [WORD ...]
+                   run the tests. PART is errors, scripts or programs. With words,
+                   only the checks with one of them in their name
+  mutants [NAME]   check that the tests notice broken checker rules (1 min, less
+                   the next time). With a name, only the rules with that in theirs
   lean [SEED [N]]  check the proof, compare compiler and model (needs elan)
   docs-test        check the examples in the documentation
   bootstrap        make the current compiler, once it passes the tests, the new bootstrap
@@ -76,12 +110,18 @@
 ")
       (os-exit 1)))
 
-; Compile a program in tests/ to build/.
+; Compile a program in tests/ to build/. Not if its MLIR is what the executable
+; was made from: that is quick to find out, and making it again is not.
 (sig compile-test (Fn [(Ptr Byte)] Unit))
 (defn compile-test [name]
-  (do (cmd "./slarp com") (cmd-arg "tests/") (cmd-more name) (cmd-more ".slarp")
-      (cmd "-o") (cmd-arg "build/") (cmd-more name)
-      (must-run)))
+  (do (cmd "./slarp mlir") (cmd-arg "tests/") (cmd-more name) (cmd-more ".slarp")
+      (run-into "build/test.mlir")
+      (when (not (and (do (cmd "cmp -s build/test.mlir") (cmd-arg "build/") (cmd-more name) (cmd-more ".mlir")
+                          (holds))
+                      (do (cmd "test -x") (cmd-arg "build/") (cmd-more name) (holds))))
+        (do (cmd "rm -f") (cmd-arg "build/") (cmd-more name) (cmd-more ".mlir") (must-run)
+            (cmd "./slarp com build/test.mlir -o") (cmd-arg "build/") (cmd-more name) (must-run)
+            (cmd "mv build/test.mlir") (cmd-arg "build/") (cmd-more name) (cmd-more ".mlir") (must-run)))))
 
 ; Build the compiler and this test program, and run it with the arguments from
 ; argv[2] on.
@@ -109,6 +149,7 @@
                   (chdir "..")
                   (check "conformance" argc argv))
               (cstr= command "bootstrap")
+              ; Not made again from the source: that may have changed during the tests.
               (do (check "run" 0 argv) (run "cp build/stage2.mlir bootstrap/slarp.mlir"))
               (cstr= command "clean") (run "rm -rf build")
               (usage))
