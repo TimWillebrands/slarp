@@ -75,8 +75,8 @@ your `PATH`. A symlink will do.
 ```
 
 Inferred types, generic functions and data types, closures, references in data without
-lifetime annotations, compact sums, and a small standard library. No garbage collector, no
-runtime.
+lifetime annotations, compact sums, modules, macros, and a small standard library. No
+garbage collector, no runtime.
 
 ## Documentation
 
@@ -85,7 +85,7 @@ runtime.
 | Get started | [Start](docs/start.md) |
 | Write Slarp now, as a human or an agent | [Cheat sheet](docs/cheatsheet.md) |
 | Choose a numeric type or convert between types | [Numbers](docs/numbers.md) |
-| Know how something works | [Syntax](docs/syntax.md), [Ownership](docs/ownership.md), [Data types](docs/data-types.md), [Functions](docs/functions.md), [C and raw memory](docs/c.md) |
+| Know how something works | [Syntax](docs/syntax.md), [Ownership](docs/ownership.md), [Data types](docs/data-types.md), [Functions](docs/functions.md), [Modules](docs/modules.md), [Macros](docs/macros.md), [C and raw memory](docs/c.md) |
 | Look something up | [Library](docs/library.md), [Errors](docs/errors.md) |
 | Change the language | [Compiler](docs/compiler.md), with [bootstrapping](docs/compiler.md#bootstrapping) |
 

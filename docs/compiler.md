@@ -25,18 +25,21 @@ from there.
 
 1. **Read.** Text becomes a table of nodes. `include` reads the other file on the spot. A line
    number also says which file it is in.
-2. **Declare.** First all types, then all globals and signatures. That is why order is free.
+2. **Expand.** `expand-program` runs every macro and writes every name in full. What it
+   leaves has no `defmodule`, `use`, `private` or `defmacro` in it, and the steps below
+   know nothing of them. See [Modules and macros, inside](#modules-and-macros-inside).
+3. **Declare.** First all types, then all globals and signatures. That is why order is free.
    The fields of a generic type are kept as terms with variables in them. Each type it is
    used at gets fields and a layout of its own, in `settle`.
-3. **Infer.** Each function body is typed by unification. Functions that call each other are
+4. **Infer.** Each function body is typed by unification. Functions that call each other are
    done together. What stays open becomes a type variable. This leaves the types that are
    not obvious, such as that of `[]`, in `node-type`.
-4. **Generate.** `gen` walks the body once more. It checks types and ownership, and writes
+5. **Generate.** `gen` walks the body once more. It checks types and ownership, and writes
    MLIR as it goes. Every variable gets a stack slot, which LLVM removes again. Lambdas
    wait until their function is finished.
-5. **Instances.** Every generic function that was used, for every type it was used with,
-   goes through steps 3 and 4 again. That can ask for more instances.
-6. **Helpers.** A drop and a copy function for each managed type, and the string literals.
+6. **Instances.** Every generic function that was used, for every type it was used with,
+   goes through steps 4 and 5 again. That can ask for more instances.
+7. **Helpers.** A drop and a copy function for each managed type, and the string literals.
 
 Types are checked twice. Inference finds out what is what, `gen` has the last word. If
 both see an error, the one from `gen` is shown.
@@ -55,6 +58,38 @@ is all there is: no lifetimes in types, no analysis afterwards.
 
 Moving a value out of a slot leaves zeroes, and dropping zeroes does nothing. So each
 scope can simply drop all its locals. It does not need to know what was moved at runtime.
+
+## Modules and macros, inside
+
+A module is a prefix and nothing else. So the expander has three rounds over the top-level
+forms, and no step after it changes.
+
+1. **Survey** notes every name that is defined, with its module in front, and every `use`,
+   `private` and macro.
+2. **Flatten** opens each `defmodule` and top-level `do`, and runs macro calls at the top
+   level, until only definitions are left.
+3. **Walk** goes through each body. It replaces a macro call by what the macro returns, and
+   each name by its full name, [looked up](modules.md#what-a-name-means) from where it was
+   written.
+
+A macro is run by a small evaluator, `dy-eval`. Its values are the nodes of the reader,
+so a form is a value as it is. The program that comes out is the same, byte for byte, as
+if it had been written out by hand: `tests/run.slarp` compares the two.
+
+Every name knows where it was written (`node-ctx`) and by whom (`node-mark`): the program,
+or one expansion of a macro. A name is looked up where it was written, so a template
+keeps its meaning where the macro is called, private names included. A local binds only
+the names of its own writer, and so does a definition, before anything else is looked up
+(`ns-own`). A form that a macro puts in a macro it makes is still its caller's, but no
+longer where the caller wrote it: it gets a mark of its own, below zero. The steps after
+this one go by the name alone, so the walk gives a local another name, such as `total~7`,
+when it is a macro's, or when it has the name of something a macro means.
+
+Why not in MLIR? MLIR has nested modules, and can rewrite itself with patterns. But
+names and macros have to be settled before types are, and types before there is any MLIR
+to write. And a nested `module @Geo` does not get far: `func.call` cannot name a function
+in another module, and `mlir-translate` leaves what is in one out of the LLVM IR. So
+modules and macros are a matter of the front end, and MLIR gets a flat program.
 
 ## Bootstrapping
 
@@ -82,7 +117,9 @@ that it needs.
 
 1. Write a program that uses it, in `tests/`, with the output you expect.
 2. For a built-in form, change `classify` and `infer-form` for its type, and `gen-list` for
-   its code.
+   its code. If it binds names, as `let` does, or takes a type, as `the` does, teach that to
+   `scan-list` and to `ns-walk-list` as well. A new built-in type that is not a number goes
+   in `ns-is-type-word`.
 3. For a new rule, add to [`tests/errors.md`](../tests/errors.md) a program that is rejected and a
    similar one that is accepted. Add to [`tests/mutants.md`](../tests/mutants.md) a change that
    takes the rule out of the compiler.
@@ -110,3 +147,6 @@ The compiler allocates nothing. All its tables have a fixed size, and
 | Different names | 20,000 |
 | Included files | 1,000 |
 | Brackets inside each other | 1,000 |
+| Modules, counting each file and each `defmodule` | 10,000 |
+| Times a macro call makes another macro call | 1,000 |
+| Forms that `=` compares in macros, all together | 10,000,000 |

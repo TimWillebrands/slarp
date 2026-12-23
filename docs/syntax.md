@@ -17,13 +17,19 @@ come before the types that contain them.
 | `(deftype (Name a b) ...)` | [Generic](data-types.md#generic-types) struct or sum type |
 | `(register name (Fn [Int] Int) "c_name")` | [C function](c.md). Without a string it has the same name |
 | `(include "file.slarp")` | Reads that file here |
+| `(defmodule Name ...)` | [Module](modules.md): puts `Name.` in front of what is defined inside |
+| `(use Name)` | Lets you leave that prefix out, in this file or this module |
+| `(private name)` | In a module: only the module can name it |
+| `(defmacro name [a b] body)` | [Macro](macros.md): a function that runs in the compiler, on code |
+| `(defndynamic name [a b] body)` | A function that macros can call |
+| `(do ...)` | The top-level forms inside it. [For macros](macros.md#at-the-top-level) |
 
 `main` takes nothing and returns the exit code, an `Int`. It can also
 [take arguments](c.md#command-line-arguments).
 
 An included file is looked for next to the file that includes it, then in `std/`. Each
-file is read once, however often it is included. There are no namespaces: a dot in a
-name such as `String.append` is only a habit.
+file is read once, however often it is included. A dot in a name such as `String.append`
+says which [module](modules.md) it is in.
 
 ## Types
 
@@ -108,3 +114,7 @@ only `/=` is true when either operand is NaN.
 A name is anything without whitespace, brackets, quotes or `;`. The names of built-in
 forms and operators are taken: if you define `mod`, `(mod a b)` still means the built-in.
 Other names can be shadowed by a local.
+
+A name cannot start with `'`, `` ` `` or `%`: in front of a form these are
+[for macros](macros.md#templates). What a name with or without a dot refers to is in
+[Modules](modules.md#what-a-name-means).

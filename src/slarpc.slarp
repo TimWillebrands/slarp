@@ -217,7 +217,7 @@
 
 (sig error-end (Fn [] Unit))
 (defn error-end []
-  (do (emit-instance-note) (put \newline) (write-all 2 body body-len) (sys-exit 1)))
+  (do (emit-macro-note) (emit-instance-note) (put \newline) (write-all 2 body body-len) (sys-exit 1)))
 
 (sig die (Fn [Int (Ptr Byte)] Unit))
 (defn die [line msg]
@@ -523,6 +523,39 @@
   (let [n (new-node k 0 line)]
     (do (advance) (Pointer.set! node-val n (read-form)) n)))
 
+; For macros: 'x `x %x and %@x read as the lists (quote x), (quasiquote x),
+; (unquote x) and (unquote-splicing x). These names are interned when the
+; first one is needed: a program without macros has the symbols it always had.
+(def keywords-known false)
+(def s-quote 0)
+(def s-quasiquote 0)
+(def s-unquote 0)
+(def s-splice 0)
+(def s-true 0)
+(def s-false 0)
+(def s-rest 0)
+
+; which: 0 quote, 1 quasiquote, 2 unquote, 3 unquote-splicing
+(sig read-quoted (Fn [Int Int] Int))
+(defn read-quoted [which skip]
+  (let [n (new-node k-list 0 line) head (new-node k-sym 0 line)]
+    (do (intern-keywords)
+        (Pointer.set! node-val head
+                      (cond (= which 0) s-quote
+                            (= which 1) s-quasiquote
+                            (= which 2) s-unquote
+                            s-splice))
+        (set! pos (+ pos skip))
+        (Pointer.set! node-val n head)
+        (Pointer.set! node-next head (read-form))
+        n)))
+
+; Can a form start with c? If not, a quote character before it is just a name.
+(sig begins-form (Fn [Byte] Bool))
+(defn begins-form [c]
+  (not (or (or (is-space c) (= c \;))
+           (or (or (= c \)) (= c \])) (= c (Int.to-byte 0))))))
+
 ; Everything after the reader recurses as deep as the source nests.
 (def max-nesting 1000)
 (def nesting 0)
@@ -544,6 +577,10 @@
               (= c \&) (read-prefix k-ref)
               (= c \@) (read-prefix k-copy)
               (= c \\) (read-char)
+              (and (= c \%) (= (Pointer.get src (+ pos 1)) \@)) (read-quoted 3 2)
+              (and (= c \%) (begins-form (Pointer.get src (+ pos 1)))) (read-quoted 2 1)
+              (and (= c \') (begins-form (Pointer.get src (+ pos 1)))) (read-quoted 0 1)
+              (and (= c \`) (begins-form (Pointer.get src (+ pos 1)))) (read-quoted 1 1)
               (or (is-digit c)
                   (and (= c \-) (is-digit (Pointer.get src (+ pos 1))))) (read-number)
               (read-symbol)))))
@@ -4753,6 +4790,1528 @@
       (text-end)
       (read-top)))
 
+; ------------------------------------------------------------ modules & macros
+; One pass between reading and declaring, all of it on the node table. What
+; comes after sees a program without defmodule, use or defmacro, in which every
+; name is written in full.
+;
+; A module is a prefix: (defmodule M (defn f ...)) defines M.f, as (defn M.f ...)
+; does. A context is a place where code is written: a module, or the top level
+; of a file, with the modules in use there. Every symbol is looked up in the
+; context it was written in. For what the template of a macro brings along that
+; is the context of the macro, not that of its caller.
+
+(def max-ctx 10000)
+(def ctx-count 1)                    ; 0: not known, so that of the form it is in
+(def ctx-off (static Int 10000))     ; "A.B" in src
+(def ctx-len (static Int 10000))     ; 0: the top level of a file
+(def ctx-parent (static Int 10000))  ; the context around it, 0 for a file
+(def ctx-uses (static Int 10000))    ; number of modules in use
+(def file-ctx (static Int 1000))
+(def node-ctx (static Int 500000))   ; symbol: where it was written. Top-level form: where it is
+; Who wrote a symbol. A local binds the names of its writer only.
+;    0  the program, where it stands
+;    1  a macro, in its body
+;   >1  that macro, in the expansion with this number less one
+;   <0  the program, in a form that a macro put in the body of a macro it made:
+;       no local where that macro is called is meant
+(def node-mark (static Int 500000))
+(def cur-ctx 0)                      ; of the top-level form at hand
+
+; What the program defines, by full name.
+(def ns-value (static Bool 20000))    ; defn, def, sig or register
+(def ns-typeform (static Int 20000))  ; its deftype, or 0
+(def ns-macro (static Int 20000))     ; its defmacro or defndynamic, or 0
+(def ns-dynamic (static Bool 20000))  ; that is a defndynamic
+(def ns-private (static Int 20000))   ; for the module with a name this long, 0: for all
+(def ns-def-mark (static Int 20000))  ; who wrote the name in its definition
+(def ns-made-by (static Bool 4096))   ; did the expansion with this mark, mod 4096, define anything
+; Once all names are known, what a symbol means in a context is worked out once.
+; There is room for two answers: in the context it was written in, and in the
+; one that it ended up in.
+(def ns-final false)
+(def ns-key (static Int 40000))
+(def ns-hit (static Int 40000))
+(def ns-quiet false)                  ; asking whether a list is a macro call: no complaints
+(def ns-hushed false)                 ; there would have been one
+(def max-uses 10000)
+(def use-count 0)
+(def use-ctx (static Int 10000))
+(def use-sym (static Int 10000))
+(def use-line (static Int 10000))
+(def use-from (static Int 10000))     ; where its name was written, which a macro can make another place
+(def use-module (static Int 10000))   ; the module that is meant, plus one, once known
+(def private-count 0)
+(def private-sym (static Int 10000))
+(def private-line (static Int 10000))
+(def ns-depth 0)
+
+; Macros run in the compiler. A value is a node; what comes after it in its
+; list is not part of it, so a value is copied before it goes into a new list.
+(def max-dy 10000)
+(def dy-count 0)                    ; bindings: parameters and let
+(def dy-base 0)                     ; first binding of the function at hand
+(def dy-sym (static Int 10000))
+(def dy-mark (static Int 10000))    ; who wrote the name
+(def dy-val (static Int 10000))
+(def dy-top 0)                      ; arguments that have been evaluated
+(def dy-stack (static Int 10000))
+(def dy-depth 0)
+(def max-dy-depth 2000)
+(def dy-code (static Int 20000))    ; what a symbol is as the head of a list, cached
+(def mx-line 0)                     ; line of the macro call that is being expanded
+(def mx-name -1)                    ; its macro, -1 when none is
+(def mx-depth 0)                    ; how deep into a value
+(def dy-steps 0)                    ; forms compared by =
+(def max-dy-steps 10000000)
+(def sym-serial (static Int 20000)) ; the expansion that made this name out of one with a #
+(def mx-serial 0)                   ; number of the expansion, for the names x# makes
+(def max-rounds 1000)
+(def gensym-count 0)
+
+; ------------------------------------------------------------ names
+
+(sig text-sym (Fn [Int] Unit))
+(defn text-sym [s] (text-source (Pointer.get sym-off s) (Pointer.get sym-len s)))
+
+(sig text-int (Fn [Int] Unit))
+(defn text-int [n]
+  (cond (< n 0) (do (text-put \-) (text-int (- 0 n)))
+        (< n 10) (text-put (Int.to-byte (+ n 48)))
+        (do (text-int (/ n 10)) (text-int (mod n 10)))))
+
+; The symbol spelled by the text from off to the end of src. The text stays
+; only if the symbol is new.
+(sig intern-text (Fn [Int] Int))
+(defn intern-text [off]
+  (let [before sym-count]
+    (do (text-end)
+        (let [s (intern off (- src-len off))]
+          (do (when (< s before) (text-drop off)) s)))))
+
+(sig intern-cstr (Fn [(Ptr Byte)] Int))
+(defn intern-cstr [s]
+  (let [off (text-begin)] (do (text-cstr s) (intern-text off))))
+
+(sig intern-keywords (Fn [] Unit))
+(defn intern-keywords []
+  (when (not keywords-known)
+    (do (set! keywords-known true)
+        (set! s-quote (intern-cstr "quote"))
+        (set! s-quasiquote (intern-cstr "quasiquote"))
+        (set! s-unquote (intern-cstr "unquote"))
+        (set! s-splice (intern-cstr "unquote-splicing"))
+        (set! s-true (intern-cstr "true"))
+        (set! s-false (intern-cstr "false"))
+        (set! s-rest (intern-cstr ":rest")))))
+
+; Symbol with this text, or -1.
+(sig find-sym (Fn [Int Int] Int))
+(defn find-sym [off len]
+  (let [i 0]
+    (do (while (and (< i sym-count) (not (source-is-sym off len i))) (set! i (+ i 1)))
+        (if (< i sym-count) i -1))))
+
+(sig new-ctx (Fn [Int Int Int] Int))
+(defn new-ctx [off len parent]
+  (let [c ctx-count]
+    (do (check-room c max-ctx)
+        (set! ctx-count (+ c 1))
+        (Pointer.set! ctx-off c off)
+        (Pointer.set! ctx-len c len)
+        (Pointer.set! ctx-parent c parent)
+        c)))
+
+(sig ctx-of-file (Fn [Int] Int))
+(defn ctx-of-file [file]
+  (do (when (= (Pointer.get file-ctx file) 0) (Pointer.set! file-ctx file (new-ctx 0 0 0)))
+      (Pointer.get file-ctx file)))
+
+; Context that symbol node n was written in.
+(sig ctx-at (Fn [Int] Int))
+(defn ctx-at [n]
+  (if (= (Pointer.get node-ctx n) 0) cur-ctx (Pointer.get node-ctx n)))
+
+; The full name of what a form in context c defines as s.
+(sig ns-qualify (Fn [Int Int] Int))
+(defn ns-qualify [c s]
+  (if (= (Pointer.get ctx-len c) 0)
+    s
+    (let [off (text-begin)]
+      (do (text-source (Pointer.get ctx-off c) (Pointer.get ctx-len c))
+          (text-put \.)
+          (text-sym s)
+          (intern-text off)))))
+
+; Does deftype `form` provide a function with this name: init or a variant, a
+; field, or one of its setters?
+(sig ns-has-member (Fn [Int Int Int] Bool))
+(defn ns-has-member [form off len]
+  (let [n (next (next (value form))) found false]
+    (do (if (= (kind n) k-arr)
+          (let [f (value n)
+                setter (and (> len 4) (same-bytes (Pointer.add src off) "set-" 4))
+                bang (and setter (= (Pointer.get src (+ off (- len 1))) \!))]
+            (do (set! found (source-is off len "init"))
+                (while (and (not found) (/= f 0))
+                  (do (when (= (kind f) k-sym)
+                        (set! found
+                              (or (source-is-sym off len (value f))
+                                  (or (and setter (source-is-sym (+ off 4) (- len 4) (value f)))
+                                      (and bang (source-is-sym (+ off 4) (- len 5) (value f)))))))
+                      (set! f (if (= (next f) 0) 0 (next (next f))))))))
+          (while (and (not found) (/= n 0))
+            (let [v (if (= (kind n) k-list) (value n) n)]
+              (do (when (= (kind v) k-sym) (set! found (source-is-sym off len (value v))))
+                  (set! n (next n))))))
+        found)))
+
+; For a symbol like Type.member: the symbol of the type, or -1.
+(sig ns-member-of (Fn [Int] Int))
+(defn ns-member-of [q]
+  (let [dot (last-dot q)
+        off (Pointer.get sym-off q)
+        t (if (> dot 0) (find-sym off dot) -1)]
+    (if (and (>= t 0) (/= (Pointer.get ns-typeform t) 0))
+      (if (ns-has-member (Pointer.get ns-typeform t) (+ off (+ dot 1))
+                         (- (Pointer.get sym-len q) (+ dot 1)))
+        t
+        -1)
+      -1)))
+
+; Is q the name of something? A type counts where a value is asked for too.
+(sig ns-defined (Fn [Int Bool] Bool))
+(defn ns-defined [q types]
+  (or (/= (Pointer.get ns-typeform q) 0)
+      (and (not types)
+           (or (or (Pointer.get ns-value q) (/= (Pointer.get ns-macro q) 0))
+               (or (/= (classify q) f-call) (>= (ns-member-of q) 0))))))
+
+; The name s in the module with this name, or -1 if it has none. A symbol that
+; was only made to ask is taken back.
+(sig ns-find (Fn [Int Int Int Bool] Int))
+(defn ns-find [poff plen s types]
+  (let [off (text-begin) before sym-count q 0]
+    (do (text-source poff plen)
+        (text-put \.)
+        (text-sym s)
+        (text-end)
+        (set! q (intern off (- src-len off)))
+        (if (ns-defined q types)
+          (do (when (< q before) (text-drop off)) q)
+          (do (set! sym-count before) (text-drop off) -1)))))
+
+; "A.B" without its last part: the length of "A", or 0.
+(sig ns-outer (Fn [Int Int] Int))
+(defn ns-outer [off len]
+  (let [i (- len 1)]
+    (do (while (and (> i 0) (/= (Pointer.get src (+ off i)) \.)) (set! i (- i 1)))
+        i)))
+
+; s in the module that context c is, or in one around that.
+(sig ns-in-modules (Fn [Int Int Bool] Int))
+(defn ns-in-modules [s c types]
+  (let [off (Pointer.get ctx-off c) len (Pointer.get ctx-len c) found -1]
+    (do (while (and (> len 0) (< found 0))
+          (do (set! found (ns-find off len s types))
+              (set! len (ns-outer off len))))
+        found)))
+
+; Is there anything in a module called u? An empty defmodule counts.
+(sig ns-module-exists (Fn [Int] Bool))
+(defn ns-module-exists [u]
+  (let [i 0 off (Pointer.get sym-off u) len (Pointer.get sym-len u)
+        found (or (/= (Pointer.get ns-typeform u) 0)
+                  (or (or (sym-is u "Array") (sym-is u "Pointer"))
+                      (or (sym-is u "Int") (sym-is u "Byte"))))]
+    (do (while (and (not found) (< i sym-count))
+          (do (set! found
+                    (and (and (> (Pointer.get sym-len i) len)
+                              (= (Pointer.get src (+ (Pointer.get sym-off i) len)) \.))
+                         (and (same-bytes (Pointer.add src (Pointer.get sym-off i))
+                                          (Pointer.add src off) len)
+                              (or (or (Pointer.get ns-value i) (/= (Pointer.get ns-typeform i) 0))
+                                  (/= (Pointer.get ns-macro i) 0)))))
+              (set! i (+ i 1))))
+        (set! i 1)
+        (while (and (not found) (< i ctx-count))
+          (do (set! found (and (= (Pointer.get ctx-len i) len)
+                               (same-bytes (Pointer.add src (Pointer.get ctx-off i))
+                                           (Pointer.add src off) len)))
+              (set! i (+ i 1))))
+        found)))
+
+; The module called u, as seen from context c: in the module that c is, or
+; in one around that. -1 if there is none.
+(sig ns-module-from (Fn [Int Int] Int))
+(defn ns-module-from [u c]
+  (let [off (Pointer.get ctx-off c) len (Pointer.get ctx-len c) found -1]
+    (do (while (and (> len 0) (< found 0))
+          (let [before sym-count text (text-begin)]
+            (do (text-source off len)
+                (text-put \.)
+                (text-sym u)
+                (text-end)
+                (let [q (intern text (- src-len text))]
+                  (if (ns-module-exists q)
+                    (do (when (< q before) (text-drop text)) (set! found q))
+                    (do (set! sym-count before) (text-drop text))))
+                (set! len (ns-outer off len)))))
+        found)))
+
+; The module that use i means. Its name is looked up like any other: from
+; where it was written, in the modules around that and at the top level. If
+; that finds nothing, from where the use stands.
+(sig ns-used-module (Fn [Int] Int))
+(defn ns-used-module [i]
+  (if (/= (Pointer.get use-module i) 0)
+    (- (Pointer.get use-module i) 1)
+    (let [u (Pointer.get use-sym i)
+          found (ns-module-from u (Pointer.get use-from i))]
+      (do (when (and (< found 0) (not (ns-module-exists u)))
+            (set! found (ns-module-from u (Pointer.get use-ctx i))))
+          (when (< found 0) (set! found u))
+          (when ns-final (Pointer.set! use-module i (+ found 1)))
+          found))))
+
+; s in a module that is in use in context c, or in one around it. The nearest
+; context that has it decides, and there it must be in one module only.
+(sig ns-in-uses (Fn [Int Int Bool Int] Int))
+(defn ns-in-uses [s c types line]
+  (let [level c found -1]
+    (do (while (and (/= level 0) (< found 0))
+          (let [i 0]
+            (do (while (< i use-count)
+                  (do (when (= (Pointer.get use-ctx i) level)
+                        (let [u (ns-used-module i)
+                              q (ns-find (Pointer.get sym-off u) (Pointer.get sym-len u) s types)]
+                          (do (when (and (>= q 0) (and (>= found 0) (/= q found)))
+                                (if ns-quiet
+                                  (set! ns-hushed true)
+                                  (die-sym line "ambiguous, in more than one used module" s)))
+                              (when (and (>= q 0)
+                                         (or (< found 0) (/= (Pointer.get ns-macro q) 0)))
+                                (set! found q)))))
+                      (set! i (+ i 1))))
+                (set! level (Pointer.get ctx-parent level)))))
+        found)))
+
+; Does context c, or one around it, use a module?
+(sig ns-uses (Fn [Int] Bool))
+(defn ns-uses [c]
+  (let [level c found false]
+    (do (while (and (/= level 0) (not found))
+          (do (set! found (> (Pointer.get ctx-uses level) 0))
+              (set! level (Pointer.get ctx-parent level))))
+        found)))
+
+; The types that are built in, as is-builtin-type has them. No module has
+; another one by these names.
+(sig ns-is-type-word (Fn [Int] Bool))
+(defn ns-is-type-word [s]
+  (let [t t-byte]
+    (do (while (and (< t first-derived) (not (sym-is s (Pointer.get num-name t))))
+          (set! t (+ t 1)))
+        (or (or (< t first-derived) (or (sym-is s "Int64") (sym-is s "UInt8")))
+            (or (or (or (sym-is s "Bool") (sym-is s "Unit")) (or (sym-is s "Array") (sym-is s "Ref")))
+                (or (or (sym-is s "Fn") (sym-is s "Ptr")) (sym-is s "Pointer")))))))
+
+; What s means in context c: the name in its own module or one around that, a
+; name of the top level, or a name in a module in use. Built-in forms and
+; built-in types are taken.
+(sig ns-lookup (Fn [Int Int Bool Int] Int))
+(defn ns-lookup [s c types line]
+  (cond (and (= (Pointer.get ctx-len c) 0) (not (ns-uses c))) s
+        (and (not types) (/= (classify s) f-call)) s
+        (and types (ns-is-type-word s)) s
+        (let [found (ns-in-modules s c types)]
+          (cond (>= found 0) found
+                (ns-defined s types) s
+                (let [used (ns-in-uses s c types line)]
+                  (if (>= used 0) used s))))))
+
+; Is context c inside the module with this name?
+(sig ns-inside (Fn [Int Int Int] Bool))
+(defn ns-inside [c off len]
+  (let [coff (Pointer.get ctx-off c) clen (Pointer.get ctx-len c)]
+    (and (>= clen len)
+         (and (same-bytes (Pointer.add src coff) (Pointer.add src off) len)
+              (or (= clen len) (= (Pointer.get src (+ coff len)) \.))))))
+
+; A private name, and what a private type provides, is for the module that
+; says so. The private name that keeps r from context c, or -1.
+(sig ns-hidden (Fn [Int Int] Int))
+(defn ns-hidden [r c]
+  (if (= private-count 0)
+    -1
+    (let [t (if (> (Pointer.get ns-private r) 0) r (ns-member-of r))]
+      (if (and (>= t 0)
+               (and (> (Pointer.get ns-private t) 0)
+                    (not (ns-inside c (Pointer.get sym-off t) (Pointer.get ns-private t)))))
+        t
+        -1))))
+
+; What s means in context c, kept in answer `slot`.
+(sig ns-resolve-in (Fn [Int Int Bool Int Int] Int))
+(defn ns-resolve-in [s c types line slot]
+  (let [key (+ (* c 2) (if types 2 1)) at (+ s (* slot max-syms))]
+    (if (and ns-final (= (Pointer.get ns-key at) key))
+      (Pointer.get ns-hit at)
+      (let [r (ns-lookup s c types line) hidden (ns-hidden r c)]
+        (do (when (>= hidden 0)
+              (if ns-quiet (set! ns-hushed true) (die-sym line "private" hidden)))
+            (when (and ns-final (not ns-hushed))
+              (do (Pointer.set! ns-key at key) (Pointer.set! ns-hit at r)))
+            r)))))
+
+; What the expansion with this mark defined as s where it ended up, or the
+; type it defined that provides s. -1 if there is none. A definition is first
+; of all for the names that were written with it, as a local is. Built-in
+; forms and built-in types are taken here too.
+(sig ns-own (Fn [Int Int Bool] Int))
+(defn ns-own [s mark types]
+  (if (and (and (> mark 1) (Pointer.get ns-made-by (mod mark 4096)))
+           (not (if types (ns-is-type-word s) (/= (classify s) f-call))))
+    (let [q (if (= (Pointer.get ctx-len cur-ctx) 0) s (ns-in-modules s cur-ctx types))
+          by (cond (or (< q 0) (not (ns-defined q types))) -1
+                   (= (Pointer.get ns-def-mark q) mark) q
+                   types -1
+                   (ns-member-of q))]
+      (if (and (>= by 0) (= (Pointer.get ns-def-mark by) mark)) q -1))
+    -1))
+
+; What symbol node n means. What its writer defined comes first. A name that a
+; macro wrote, and that means nothing where the macro is, is looked up where
+; it ended up: a macro can define something in the module of its caller, and
+; use it.
+(sig ns-resolve (Fn [Int Bool Int] Int))
+(defn ns-resolve [n types line]
+  (let [s (value n) c (ctx-at n) mark (Pointer.get node-mark n) own (ns-own s mark types)]
+    (if (>= own 0)
+      own
+      (let [r (ns-resolve-in s c types line 0)]
+        (if (and (and (= r s) (/= c cur-ctx))
+                 (and (> mark 0) (not (ns-defined s types))))
+          (ns-resolve-in s cur-ctx types line 1)
+          r)))))
+
+; The macro that a list with head h is a call of, or -1. Nothing else about the
+; head is wrong here: it may be a type, or a pattern.
+(sig ns-head (Fn [Int Int] Int))
+(defn ns-head [h line]
+  (do (set! ns-quiet true)
+      (set! ns-hushed false)
+      (let [r (ns-resolve h false line)
+            macro (and (/= (Pointer.get ns-macro r) 0) (not (Pointer.get ns-dynamic r)))
+            hushed ns-hushed]
+        (do (set! ns-quiet false)
+            (set! ns-hushed false)
+            (cond (not macro) -1
+                  hushed (ns-resolve h false line)
+                  r)))))
+
+; ------------------------------------------------------------ macros: values
+
+; A copy of node n alone, with nothing after it.
+(sig mx-cell (Fn [Int] Int))
+(defn mx-cell [n]
+  (let [c (new-node (kind n) (value n) (line-of n))]
+    (do (Pointer.set! node-len c (Pointer.get node-len n))
+        (Pointer.set! node-type c (Pointer.get node-type n)) ; of a number
+        (Pointer.set! node-ctx c (Pointer.get node-ctx n))
+        (Pointer.set! node-mark c (Pointer.get node-mark n))
+        c)))
+
+; A value can be deeper than any source: a macro builds it in a loop. Going
+; into one stops where reading stops.
+(sig mx-down (Fn [Int] Unit))
+(defn mx-down [n]
+  (do (set! mx-depth (+ mx-depth 1))
+      (when (> mx-depth max-nesting) (die (line-of n) "nested too deeply"))))
+
+; A copy of n and all that is in it, as part of what the expansion at hand
+; makes. On this line, unless that is negative. A name of the macro is from
+; now on a name of this expansion. A name of the caller was written where the
+; call is, wherever it ends up.
+(sig mx-copy (Fn [Int Int] Int))
+(defn mx-copy [n line]
+  (let [c (mx-cell n) k (kind n)]
+    (do (mx-down n)
+        (when (>= line 0) (Pointer.set! node-line c line))
+        (when (= (Pointer.get node-mark c) 1)
+          (do (Pointer.set! node-mark c (+ mx-serial 1))
+              (Pointer.set! node-line c mx-line)))
+        (cond (= k k-sym)
+              (when (= (Pointer.get node-ctx c) 0) (Pointer.set! node-ctx c cur-ctx))
+              (or (= k k-ref) (= k k-copy)) (Pointer.set! node-val c (mx-copy (value n) line))
+              (or (= k k-list) (= k k-arr))
+              (let [child (value n) last 0]
+                (do (Pointer.set! node-val c 0)
+                    (while (/= child 0)
+                      (do (set! last (dy-link c last (mx-copy child line)))
+                          (set! child (next child))))))
+              ())
+        (set! mx-depth (- mx-depth 1))
+        c)))
+
+; n is part of a macro in context c: its parameters, or its body. `own` says
+; who wrote the defmacro. What that writer wrote in n is the macro's, and its
+; symbols that have no context yet were written in c. A macro that makes a
+; macro can put a form of its caller in it. That stays the caller's, but it is
+; not where the caller wrote it any more: it gets the mark `other`.
+(sig mx-stamp (Fn [Int Int Int Int] Unit))
+(defn mx-stamp [n c own other]
+  (let [k (kind n) mark (Pointer.get node-mark n)]
+    (do (cond (= mark own)
+              (do (Pointer.set! node-mark n 1)
+                  (when (and (= k k-sym) (= (Pointer.get node-ctx n) 0)) (Pointer.set! node-ctx n c)))
+              (= mark 0) (Pointer.set! node-mark n other)
+              ())
+        (cond (or (= k k-ref) (= k k-copy)) (mx-stamp (value n) c own other)
+              (or (= k k-list) (= k k-arr))
+              (let [child (value n)]
+                (while (/= child 0) (do (mx-stamp child c own other) (set! child (next child)))))
+              ()))))
+
+; Put cell c at the end of list n, whose last cell is `last` or 0. Returns c.
+(sig dy-link (Fn [Int Int Int] Int))
+(defn dy-link [n last c]
+  (do (if (= last 0) (Pointer.set! node-val n c) (Pointer.set! node-next last c))
+      c))
+
+(sig dy-bool (Fn [Bool] Int))
+(defn dy-bool [b] (new-node k-sym (if b s-true s-false) mx-line))
+
+(sig dy-number (Fn [Int] Int))
+(defn dy-number [v] (new-node k-int v mx-line))
+
+; Call n got something it cannot work with.
+(sig dy-bad (Fn [Int] Unit))
+(defn dy-bad [n] (die-sym (line-of n) "bad argument in macro" (value (value n))))
+
+(sig dy-seq (Fn [Int Int] Int))
+(defn dy-seq [n v]
+  (do (when (and (/= (kind v) k-list) (/= (kind v) k-arr)) (dy-bad n)) v))
+
+(sig dy-int (Fn [Int Int] Int))
+(defn dy-int [n v]
+  (do (when (/= (kind v) k-int) (dy-bad n)) (value v)))
+
+(sig dy-truth (Fn [Int Int] Bool))
+(defn dy-truth [n v]
+  (do (when (or (/= (kind v) k-sym) (and (/= (value v) s-true) (/= (value v) s-false)))
+        (dy-bad n))
+      (= (value v) s-true)))
+
+(sig dy-push (Fn [Int] Unit))
+(defn dy-push [v]
+  (do (check-room dy-top max-dy)
+      (Pointer.set! dy-stack dy-top v)
+      (set! dy-top (+ dy-top 1))))
+
+; Evaluate the arguments from a on. Returns how many there are.
+(sig dy-push-args (Fn [Int] Int))
+(defn dy-push-args [a]
+  (let [n a count 0]
+    (do (while (/= n 0)
+          (do (dy-push (dy-eval n)) (set! count (+ count 1)) (set! n (next n))))
+        count)))
+
+; Symbol node n is from now on the name of v. As a local of a program, it is
+; that for the names its writer wrote.
+(sig dy-define (Fn [Int Int] Unit))
+(defn dy-define [n v]
+  (do (check-room dy-count max-dy)
+      (Pointer.set! dy-sym dy-count (value n))
+      (Pointer.set! dy-mark dy-count (Pointer.get node-mark n))
+      (Pointer.set! dy-val dy-count v)
+      (set! dy-count (+ dy-count 1))))
+
+(sig dy-lookup (Fn [Int] Int))
+(defn dy-lookup [n]
+  (let [i (- dy-count 1) s (value n) mark (Pointer.get node-mark n)]
+    (do (while (and (>= i dy-base)
+                    (not (and (= (Pointer.get dy-sym i) s) (= (Pointer.get dy-mark i) mark))))
+          (set! i (- i 1)))
+        (if (>= i dy-base) i -1))))
+
+; A list or array of `count` values on the stack, from base on.
+(sig dy-build (Fn [Int Int Int] Int))
+(defn dy-build [k base count]
+  (let [n (new-node k 0 mx-line) last 0 i 0]
+    (do (while (< i count)
+          (do (set! last (dy-link n last (mx-cell (Pointer.get dy-stack (+ base i)))))
+              (set! i (+ i 1))))
+        n)))
+
+(sig dy-append (Fn [Int Int] Int))
+(defn dy-append [xs ys]
+  (let [n (new-node (kind xs) (value ys) mx-line) x (value xs) last 0]
+    (do (while (/= x 0)
+          (do (set! last (dy-link n last (mx-cell x))) (set! x (next x))))
+        (when (/= last 0) (Pointer.set! node-next last (value ys)))
+        n)))
+
+(sig dy-nth (Fn [Int Int Int] Int))
+(defn dy-nth [n xs i]
+  (let [x (value xs) k i]
+    (do (while (and (/= x 0) (> k 0)) (do (set! x (next x)) (set! k (- k 1))))
+        (when (or (= x 0) (< i 0)) (dy-bad n))
+        x)))
+
+(sig dy-equal (Fn [Int Int] Bool))
+(defn dy-equal [a b]
+  (let [k (kind a) same true]
+    (do (mx-down a)
+        (set! dy-steps (+ dy-steps 1))
+        (check-room dy-steps max-dy-steps)
+        (set! same
+              (cond (/= k (kind b)) false
+                    (or (= k k-str) (= k k-number))
+                    (and (and (= (Pointer.get node-len a) (Pointer.get node-len b))
+                              (or (= k k-str) (= (Pointer.get node-type a) (Pointer.get node-type b))))
+                         (same-bytes (Pointer.add src (value a)) (Pointer.add src (value b))
+                                     (Pointer.get node-len a)))
+                    ; one and the same list, as (list x x) has twice
+                    (= (value a) (value b)) true
+                    (or (= k k-ref) (= k k-copy)) (dy-equal (value a) (value b))
+                    (or (= k k-list) (= k k-arr))
+                    (let [x (value a) y (value b)]
+                      (do (while (and same (and (/= x 0) (/= y 0)))
+                            (do (set! same (dy-equal x y)) (set! x (next x)) (set! y (next y))))
+                          (and same (and (= x 0) (= y 0)))))
+                    false))
+        (set! mx-depth (- mx-depth 1))
+        same)))
+
+; One character of a name or a string, as it is written inside a string.
+(sig dy-print-char (Fn [Byte] Unit))
+(defn dy-print-char [c]
+  (do (when (or (= c \\) (= c \")) (text-put \\))
+      (text-put c)))
+
+(sig dy-print-text (Fn [Int Int] Unit))
+(defn dy-print-text [off len]
+  (let [i 0]
+    (while (< i len)
+      (do (dy-print-char (Pointer.get src (+ off i))) (set! i (+ i 1))))))
+
+; Write v as it is written in a program.
+(sig dy-print (Fn [Int] Unit))
+(defn dy-print [v]
+  (let [k (kind v)]
+    (do (mx-down v)
+    (cond (= k k-sym) (dy-print-text (Pointer.get sym-off (value v)) (Pointer.get sym-len (value v)))
+          (= k k-int) (text-int (value v))
+          (= k k-number)
+          (do (text-source (value v) (Pointer.get node-len v))
+              (text-cstr (Pointer.get num-suffix (Pointer.get node-type v))))
+          (= k k-byte)
+          (do (dy-print-char \\)
+              (cond (= (value v) 32) (text-cstr "space")
+                    (= (value v) 10) (text-cstr "newline")
+                    (= (value v) 9) (text-cstr "tab")
+                    (= (value v) 13) (text-cstr "return")
+                    (dy-print-char (Int.to-byte (value v)))))
+          (= k k-str)
+          (do (dy-print-char \")
+              (dy-print-text (value v) (Pointer.get node-len v))
+              (dy-print-char \"))
+          (= k k-ref) (do (text-put \&) (dy-print (value v)))
+          (= k k-copy) (do (text-put \@) (dy-print (value v)))
+          (or (= k k-list) (= k k-arr))
+          (let [child (value v)]
+            (do (text-put (if (= k k-list) \( \[))
+                (while (/= child 0)
+                  (do (dy-print child)
+                      (set! child (next child))
+                      (when (/= child 0) (text-put \space))))
+                (text-put (if (= k k-list) \) \]))))
+          (text-put \?))
+    (set! mx-depth (- mx-depth 1)))))
+
+; (str x): a string that reads as x.
+(sig dy-str (Fn [Int] Int))
+(defn dy-str [x]
+  (let [off (text-begin)]
+    (do (dy-print x)
+        (text-end)
+        (let [s (new-node k-str off mx-line)]
+          (do (Pointer.set! node-len s (- src-len off)) s)))))
+
+; (Symbol.concat a b ...): one symbol from the names, numbers and strings.
+(sig dy-concat (Fn [Int Int Int] Int))
+(defn dy-concat [n base argc]
+  (let [off (text-begin) i 0 first (Pointer.get dy-stack base)]
+    (do (while (< i argc)
+          (let [v (Pointer.get dy-stack (+ base i)) k (kind v)]
+            (do (cond (= k k-sym) (text-sym (value v))
+                      (= k k-int) (text-int (value v))
+                      (= k k-str) (text-source (value v) (Pointer.get node-len v))
+                      (dy-bad n))
+                (set! i (+ i 1)))))
+        (when (= src-len off) (dy-bad n))
+        (let [s (new-node k-sym (intern-text off) mx-line)]
+          (do (Pointer.set! node-mark s 1)
+              (when (= (kind first) k-sym)
+                (do (Pointer.set! node-ctx s (Pointer.get node-ctx first))
+                    (Pointer.set! node-mark s (Pointer.get node-mark first))))
+              s)))))
+
+; (gensym): a name that nothing else has. No x# becomes this.
+(sig dy-gensym (Fn [] Int))
+(defn dy-gensym []
+  (let [found -1]
+    (do (while (< found 0)
+          (let [before sym-count off (text-begin)]
+            (do (set! gensym-count (+ gensym-count 1))
+                (text-cstr "#g")
+                (text-int gensym-count)
+                (let [q (intern-text off)]
+                  (when (>= q before) (set! found q))))))
+        (Pointer.set! sym-serial found mx-serial)
+        (let [s (new-node k-sym found mx-line)]
+          (do (Pointer.set! node-mark s 1) s)))))
+
+; The text of a string, without its escapes and in one line.
+(sig emit-text (Fn [Int Int] Unit))
+(defn emit-text [off len]
+  (let [i 0]
+    (while (< i len)
+      (let [c (Pointer.get src (+ off i))]
+        (do (if (and (= c \\) (< (+ i 1) len))
+              (let [e (Pointer.get src (+ off (+ i 1)))]
+                (do (put (if (or (= e \n) (= e \t)) \space e))
+                    (set! i (+ i 1))))
+              (put c))
+            (set! i (+ i 1)))))))
+
+; (macro-error "text"): the macro call is wrong, and this is why.
+(sig dy-macro-error (Fn [Int Int] Int))
+(defn dy-macro-error [n x]
+  (do (when (/= (kind x) k-str) (dy-bad n))
+      (error-begin mx-line)
+      (emit-text (value x) (Pointer.get node-len x))
+      (set! mx-name -1)
+      (error-end)
+      n))
+
+; ------------------------------------------------------------ macros: evaluation
+
+(def d-call 1) ; a defndynamic
+(def d-quote 2)
+(def d-quasiquote 3)
+(def d-if 4)
+(def d-cond 5)
+(def d-let 6)
+(def d-and 7)
+(def d-or 8)
+(def d-list 10) ; from here on functions: any number of arguments
+(def d-array 11)
+(def d-concat 12)
+(def d-gensym 13)
+(def d-car 20) ; 1
+(def d-cdr 21)
+(def d-length 22)
+(def d-empty 23)
+(def d-is-list 24)
+(def d-is-array 25)
+(def d-is-symbol 26)
+(def d-is-int 27)
+(def d-is-string 28)
+(def d-not 29)
+(def d-str 30)
+(def d-macro-error 31)
+(def d-cons 40) ; 2
+(def d-nth 41)
+(def d-append 42)
+(def d-equal 43)
+(def d-unequal 44)
+(def d-less 50) ; 2, both Int
+(def d-less-equal 51)
+(def d-greater 52)
+(def d-greater-equal 53)
+(def d-add 54)
+(def d-sub 55)
+(def d-mul 56)
+(def d-div 57)
+(def d-mod 58)
+
+(sig dy-classify (Fn [Int] Int))
+(defn dy-classify [s]
+  (cond (= s s-quote) d-quote
+        (= s s-quasiquote) d-quasiquote
+        (sym-is s "if") d-if
+        (sym-is s "cond") d-cond
+        (sym-is s "let") d-let
+        (sym-is s "and") d-and
+        (sym-is s "or") d-or
+        (sym-is s "list") d-list
+        (sym-is s "array") d-array
+        (sym-is s "Symbol.concat") d-concat
+        (sym-is s "gensym") d-gensym
+        (sym-is s "car") d-car
+        (sym-is s "cdr") d-cdr
+        (sym-is s "length") d-length
+        (sym-is s "empty?") d-empty
+        (sym-is s "list?") d-is-list
+        (sym-is s "array?") d-is-array
+        (sym-is s "symbol?") d-is-symbol
+        (sym-is s "int?") d-is-int
+        (sym-is s "string?") d-is-string
+        (sym-is s "not") d-not
+        (sym-is s "str") d-str
+        (sym-is s "macro-error") d-macro-error
+        (sym-is s "cons") d-cons
+        (sym-is s "nth") d-nth
+        (sym-is s "append") d-append
+        (sym-is s "=") d-equal
+        (sym-is s "/=") d-unequal
+        (sym-is s "<") d-less
+        (sym-is s "<=") d-less-equal
+        (sym-is s ">") d-greater
+        (sym-is s ">=") d-greater-equal
+        (sym-is s "+") d-add
+        (sym-is s "-") d-sub
+        (sym-is s "*") d-mul
+        (sym-is s "/") d-div
+        (sym-is s "mod") d-mod
+        d-call))
+
+(sig dy-form (Fn [Int] Int))
+(defn dy-form [s]
+  (do (when (= (Pointer.get dy-code s) 0) (Pointer.set! dy-code s (dy-classify s)))
+      (Pointer.get dy-code s)))
+
+; A number is one that can be written: at most 18 digits. So two of them can
+; be added without overflow, and then checked.
+(sig dy-result (Fn [Int Int] Int))
+(defn dy-result [n v]
+  (do (when (or (> v 999999999999999999) (< v -999999999999999999)) (dy-bad n))
+      (dy-number v)))
+
+(sig dy-arith (Fn [Int Int Int Int] Int))
+(defn dy-arith [n code a b]
+  (cond (= code d-less) (dy-bool (< a b))
+        (= code d-less-equal) (dy-bool (<= a b))
+        (= code d-greater) (dy-bool (> a b))
+        (= code d-greater-equal) (dy-bool (>= a b))
+        (= code d-add) (dy-result n (+ a b))
+        (= code d-sub) (dy-result n (- a b))
+        (= code d-mul)
+        (do (when (and (/= a 0) (/= (/ (* a b) a) b)) (dy-bad n))
+            (dy-result n (* a b)))
+        (= b 0) (do (dy-bad n) n)
+        (= code d-div) (dy-number (/ a b))
+        (dy-number (mod a b))))
+
+(sig dy-apply-1 (Fn [Int Int Int] Int))
+(defn dy-apply-1 [n code x]
+  (cond (= code d-car) (do (when (= (value (dy-seq n x)) 0) (dy-bad n)) (value x))
+        (= code d-cdr)
+        (do (when (= (value (dy-seq n x)) 0) (dy-bad n))
+            (new-node (kind x) (next (value x)) mx-line))
+        (= code d-length) (dy-number (chain-len (value (dy-seq n x))))
+        (= code d-empty) (dy-bool (= (value (dy-seq n x)) 0))
+        (= code d-is-list) (dy-bool (= (kind x) k-list))
+        (= code d-is-array) (dy-bool (= (kind x) k-arr))
+        (= code d-is-symbol) (dy-bool (= (kind x) k-sym))
+        (= code d-is-int) (dy-bool (= (kind x) k-int))
+        (= code d-is-string) (dy-bool (= (kind x) k-str))
+        (= code d-not) (dy-bool (not (dy-truth n x)))
+        (= code d-str) (dy-str x)
+        (dy-macro-error n x)))
+
+(sig dy-apply-2 (Fn [Int Int Int Int] Int))
+(defn dy-apply-2 [n code x y]
+  (cond (= code d-cons)
+        (let [c (mx-cell x)]
+          (do (Pointer.set! node-next c (value (dy-seq n y)))
+              (new-node (kind y) c mx-line)))
+        (= code d-nth) (dy-nth n (dy-seq n x) (dy-int n y))
+        (= code d-append) (dy-append (dy-seq n x) (dy-seq n y))
+        (= code d-equal) (dy-bool (dy-equal x y))
+        (= code d-unequal) (dy-bool (not (dy-equal x y)))
+        (dy-arith n code (dy-int n x) (dy-int n y))))
+
+; Call n of a function of the compiler, with argc arguments on the stack.
+(sig dy-apply (Fn [Int Int Int Int] Int))
+(defn dy-apply [n code base argc]
+  (cond (= code d-list) (dy-build k-list base argc)
+        (= code d-array) (dy-build k-arr base argc)
+        (= code d-concat) (do (when (= argc 0) (arity n 1)) (dy-concat n base argc))
+        (= code d-gensym) (do (arity n 0) (dy-gensym))
+        (< code d-cons) (do (arity n 1) (dy-apply-1 n code (Pointer.get dy-stack base)))
+        (do (arity n 2)
+            (dy-apply-2 n code (Pointer.get dy-stack base) (Pointer.get dy-stack (+ base 1))))))
+
+; Bind the parameters to the argc values on the stack from base on. `who` is
+; called on `line`.
+(sig dy-bind (Fn [Int Int Int Int Int] Unit))
+(defn dy-bind [params base argc who line]
+  (let [p (value params) i 0]
+    (do (while (/= p 0)
+          (if (= (value p) s-rest)
+            (do (dy-define (next p) (dy-build k-list (+ base i) (- argc i)))
+                (set! i argc)
+                (set! p 0))
+            (do (when (>= i argc) (die-sym line "wrong number of arguments" who))
+                (dy-define p (Pointer.get dy-stack (+ base i)))
+                (set! i (+ i 1))
+                (set! p (next p)))))
+        (when (< i argc) (die-sym line "wrong number of arguments" who)))))
+
+; Is t the list (s x)?
+(sig dy-tagged (Fn [Int Int] Bool))
+(defn dy-tagged [t s]
+  (and (= (kind t) k-list)
+       (and (/= (value t) 0)
+            (and (= (kind (value t)) k-sym)
+                 (and (= (value (value t)) s) (= (chain-len (value t)) 2))))))
+
+; The name that x# is in the expansion at hand: x#7, the same each time it is
+; asked. If the program has that name already, x#7~1 or the first after it.
+(sig dy-own-name (Fn [Int] Int))
+(defn dy-own-name [s]
+  (let [try 0 found -1]
+    (do (while (< found 0)
+          (let [before sym-count off (text-begin)]
+            (do (text-sym s)
+                (text-int mx-serial)
+                (when (> try 0) (do (text-put \~) (text-int try)))
+                (let [q (intern-text off)]
+                  (do (when (>= q before) (Pointer.set! sym-serial q mx-serial))
+                      (if (= (Pointer.get sym-serial q) mx-serial)
+                        (set! found q)
+                        (set! try (+ try 1))))))))
+        found)))
+
+; A name of the template. One that ends in # becomes a name of this expansion
+; alone, so that it cannot be one of the caller's.
+(sig dy-template-sym (Fn [Int] Int))
+(defn dy-template-sym [t]
+  (let [s (value t) len (Pointer.get sym-len s) c (mx-cell t)]
+    (do (Pointer.set! node-line c mx-line)
+        (when (and (> len 1) (= (Pointer.get src (+ (Pointer.get sym-off s) (- len 1))) \#))
+          (Pointer.set! node-val c (dy-own-name s)))
+        c)))
+
+; `t: t itself, apart from what is unquoted in it. The result is new, except
+; when all of t is unquoted.
+(sig dy-quasi (Fn [Int] Int))
+(defn dy-quasi [t]
+  (let [k (kind t) v 0]
+    (do (set! dy-depth (+ dy-depth 1))
+        (when (> dy-depth max-dy-depth) (die (line-of t) "nested too deeply"))
+        (set! v
+    (cond (dy-tagged t s-unquote) (dy-eval (next (value t)))
+          (dy-tagged t s-splice) (do (dy-bad t) t)
+          (= k k-sym) (dy-template-sym t)
+          (or (= k k-ref) (= k k-copy)) (new-node k (dy-quasi-cell (value t)) mx-line)
+          (or (= k k-list) (= k k-arr))
+          (let [n (new-node k 0 mx-line) child (value t) last 0]
+            (do (while (/= child 0)
+                  (do (if (dy-tagged child s-splice)
+                        (let [x (value (dy-seq child (dy-eval (next (value child)))))]
+                          (while (/= x 0)
+                            (do (set! last (dy-link n last (mx-cell x))) (set! x (next x)))))
+                        (set! last (dy-link n last (dy-quasi-cell child))))
+                      (set! child (next child))))
+                n))
+          (mx-copy t mx-line)))
+        (set! dy-depth (- dy-depth 1))
+        v)))
+
+; The same, as a cell to put in a list.
+(sig dy-quasi-cell (Fn [Int] Int))
+(defn dy-quasi-cell [t]
+  (if (dy-tagged t s-unquote) (mx-cell (dy-quasi t)) (dy-quasi t)))
+
+(sig dy-symbol (Fn [Int] Int))
+(defn dy-symbol [n]
+  (let [s (value n) i (dy-lookup n)]
+    (cond (or (= s s-true) (= s s-false)) n
+          (>= i 0) (Pointer.get dy-val i)
+          (do (die-sym (line-of n) "unbound symbol" s) n))))
+
+; a = test, value, test, value, ..., default
+(sig dy-cond (Fn [Int Int] Int))
+(defn dy-cond [n a]
+  (let [c a found 0]
+    (do (when (= (mod (chain-len a) 2) 0) (die (line-of n) "cond needs a default"))
+        (while (and (= found 0) (/= (next c) 0))
+          (if (dy-truth n (dy-eval c)) (set! found (next c)) (set! c (next (next c)))))
+        (dy-eval (if (= found 0) c found)))))
+
+(sig dy-let (Fn [Int Int] Int))
+(defn dy-let [n bindings]
+  (let [depth dy-count b (value bindings)]
+    (do (when (or (/= (kind bindings) k-arr) (/= (mod (chain-len b) 2) 0))
+          (die (line-of n) "bad let bindings"))
+        (while (/= b 0)
+          (do (expect-name b (line-of n))
+              (dy-define b (dy-eval (next b)))
+              (set! b (next (next b)))))
+        (let [v (dy-eval (next bindings))]
+          (do (set! dy-count depth) v)))))
+
+; Call n of a defndynamic, which sees its own parameters only.
+(sig dy-call (Fn [Int Int Int] Int))
+(defn dy-call [n h a]
+  (let [q (ns-resolve h false (line-of n)) form (Pointer.get ns-macro q)]
+    (if (or (= form 0) (not (Pointer.get ns-dynamic q)))
+      (do (die-sym (line-of n) "unknown function" (value h)) n)
+      (let [params (next (next (value form))) base dy-top argc (dy-push-args a)
+            saved-base dy-base saved-count dy-count]
+        (do (dy-bind params base argc q (line-of n))
+            (set! dy-base saved-count)
+            (let [v (dy-eval (next params))]
+              (do (set! dy-base saved-base)
+                  (set! dy-count saved-count)
+                  (set! dy-top base)
+                  v)))))))
+
+(sig dy-list (Fn [Int] Int))
+(defn dy-list [n]
+  (let [h (value n) a (next h) code (if (= (kind h) k-sym) (dy-form (value h)) 0)]
+    (cond (= code 0) (do (die (line-of n) "cannot call this") n)
+          (= code d-call) (dy-call n h a)
+          (= code d-quote) (do (arity n 1) (mx-copy a mx-line))
+          (= code d-quasiquote) (do (arity n 1) (dy-quasi a))
+          (= code d-if)
+          (do (arity n 3)
+              (dy-eval (if (dy-truth n (dy-eval a)) (next a) (next (next a)))))
+          (= code d-cond) (dy-cond n a)
+          (= code d-let) (do (arity n 2) (dy-let n a))
+          (= code d-and)
+          (do (arity n 2)
+              (dy-bool (if (dy-truth n (dy-eval a)) (dy-truth n (dy-eval (next a))) false)))
+          (= code d-or)
+          (do (arity n 2)
+              (dy-bool (if (dy-truth n (dy-eval a)) true (dy-truth n (dy-eval (next a))))))
+          (let [base dy-top argc (dy-push-args a) v (dy-apply n code base argc)]
+            (do (set! dy-top base) v)))))
+
+; The value of n, a piece of a macro or a defndynamic.
+(sig dy-eval (Fn [Int] Int))
+(defn dy-eval [n]
+  (do (set! dy-depth (+ dy-depth 1))
+      (when (> dy-depth max-dy-depth) (die (line-of n) "nested too deeply"))
+      (let [k (kind n)
+            v (cond (= k k-sym) (dy-symbol n)
+                    (or (= k k-ref) (= k k-copy))
+                    (new-node k (mx-cell (dy-eval (value n))) mx-line)
+                    (= k k-arr)
+                    (let [base dy-top argc (dy-push-args (value n)) array (dy-build k-arr base argc)]
+                      (do (set! dy-top base) array))
+                    (and (= k k-list) (/= (value n) 0)) (dy-list n)
+                    n)]
+        (do (set! dy-depth (- dy-depth 1)) v))))
+
+; ------------------------------------------------------------ macros: expansion
+
+(sig emit-macro-note (Fn [] Unit))
+(defn emit-macro-note []
+  (when (>= mx-name 0)
+    (do (emit ", in macro ") (emit-sym mx-name) (emit " from ") (emit-line mx-line))))
+
+; Replace n, a call of macro m, by what the macro makes of its arguments.
+(sig mx-run (Fn [Int Int] Unit))
+(defn mx-run [n m]
+  (let [params (next (next (value (Pointer.get ns-macro m)))) base dy-top argc 0
+        a (next (value n))]
+    (do (set! mx-line (line-of n))
+        (set! mx-serial (+ mx-serial 1))
+        (while (/= a 0) (do (dy-push a) (set! argc (+ argc 1)) (set! a (next a))))
+        (set! dy-count 0)
+        (set! dy-base 0)
+        (dy-bind params base argc m mx-line)
+        (set! mx-name m)
+        (let [v (mx-copy (dy-eval (next params)) -1)]
+          (do (Pointer.set! node-kind n (kind v))
+              (Pointer.set! node-val n (value v))
+              (Pointer.set! node-len n (Pointer.get node-len v))
+              (Pointer.set! node-ctx n (Pointer.get node-ctx v))
+              (Pointer.set! node-mark n (Pointer.get node-mark v))))
+        (set! mx-name -1)
+        (set! dy-count 0)
+        (set! dy-top base))))
+
+(def in-code 0)  ; where a list stands: a local hides a macro there, as it hides a function
+(def in-top 1)   ; the word that begins a top-level form is not looked up at all
+(def in-type 2)  ; nor is a built-in type, and a local means nothing
+
+; As long as n is a call of a macro, expand it. Was it one?
+(sig mx-expand (Fn [Int Int] Bool))
+(defn mx-expand [n where]
+  (let [rounds 0 going true]
+    (do (while going
+          (let [h (if (= (kind n) k-list) (value n) 0)
+                m (if (and (= (kind h) k-sym)
+                           (cond (= where in-top) (not (ns-is-top (value h)))
+                                 (= where in-type) (not (ns-is-type-word (value h)))
+                                 (< (ns-bound-at h) 0)))
+                    (ns-head h (line-of n))
+                    -1)]
+            (if (>= m 0)
+              (do (set! rounds (+ rounds 1))
+                  (when (> rounds max-rounds) (die (line-of n) "macro expands without end"))
+                  (mx-run n m))
+              (set! going false))))
+        (> rounds 0))))
+
+; ------------------------------------------------------------ modules: survey
+
+; The last part of name q: what it is called inside its module.
+(sig ns-word (Fn [Int] Int))
+(defn ns-word [q]
+  (let [dot (last-dot q) off (Pointer.get sym-off q)]
+    (if (and (> dot 0) (< (+ dot 1) (Pointer.get sym-len q)))
+      (intern (+ off (+ dot 1)) (- (Pointer.get sym-len q) (+ dot 1)))
+      q)))
+
+; Names that begin a top-level form, and static. No macro can have one, in
+; any module.
+(sig ns-is-top (Fn [Int] Bool))
+(defn ns-is-top [s]
+  (or (or (or (sym-is s "defn") (sym-is s "def")) (or (sym-is s "sig") (sym-is s "register")))
+      (or (or (or (sym-is s "deftype") (sym-is s "include"))
+              (or (sym-is s "defmodule") (sym-is s "use")))
+          (or (or (sym-is s "private") (sym-is s "do"))
+              (or (or (sym-is s "defmacro") (sym-is s "defndynamic")) (sym-is s "static"))))))
+
+(sig ns-is-definition (Fn [Int] Bool))
+(defn ns-is-definition [head]
+  (or (or (node-is head "defn") (node-is head "def"))
+      (or (or (node-is head "sig") (node-is head "register")) (node-is head "deftype"))))
+
+; The node with the name that top-level form f defines, or 0. A type with
+; parameters has its name in front of them.
+(sig ns-name-node (Fn [Int] Int))
+(defn ns-name-node [f]
+  (let [name (next (value f))]
+    (cond (= (kind name) k-sym) name
+          (and (= (kind name) k-list) (= (kind (value name)) k-sym)) (value name)
+          0)))
+
+; (register name type) in a module: the C function is still called `name`.
+(sig ns-keep-link (Fn [Int Int] Unit))
+(defn ns-keep-link [f name]
+  (let [t (next name)]
+    (when (and (/= t 0) (= (next t) 0))
+      (Pointer.set! node-next t (name-node (value name) (line-of f))))))
+
+; (defmodule Name forms...)
+(sig ns-survey-module (Fn [Int Int] Unit))
+(defn ns-survey-module [f c]
+  (let [name (next (value f))]
+    (do (when (/= (kind name) k-sym) (die (line-of f) "bad top-level form"))
+        (let [q (ns-qualify c (value name))
+              m (new-ctx (Pointer.get sym-off q) (Pointer.get sym-len q) c)
+              child (next name)]
+          (do (Pointer.set! node-ctx f m)
+              (while (/= child 0) (do (ns-survey child m) (set! child (next child)))))))))
+
+; (use Module...)
+(sig ns-survey-use (Fn [Int Int] Unit))
+(defn ns-survey-use [f c]
+  (let [name (next (value f))]
+    (do (when (= name 0) (die (line-of f) "bad top-level form"))
+        (while (/= name 0)
+          (do (expect-name name (line-of f))
+              (check-room use-count max-uses)
+              (Pointer.set! use-ctx use-count c)
+              (Pointer.set! use-from use-count
+                            (if (= (Pointer.get node-ctx name) 0) c (Pointer.get node-ctx name)))
+              (Pointer.set! use-sym use-count (value name))
+              (Pointer.set! use-line use-count (line-of f))
+              (set! use-count (+ use-count 1))
+              (Pointer.set! ctx-uses c (+ (Pointer.get ctx-uses c) 1))
+              (set! name (next name)))))))
+
+; (private name...)
+(sig ns-survey-private (Fn [Int Int] Unit))
+(defn ns-survey-private [f c]
+  (let [name (next (value f))]
+    (do (when (= name 0) (die (line-of f) "bad top-level form"))
+        (when (= (Pointer.get ctx-len c) 0) (die (line-of f) "private outside a module"))
+        (while (/= name 0)
+          (let [q (if (= (kind name) k-sym) (ns-qualify c (value name)) 0)]
+            (do (expect-name name (line-of f))
+                (check-room private-count max-uses)
+                (when (> (Pointer.get ctx-len c) (Pointer.get ns-private q))
+                  (Pointer.set! ns-private q (Pointer.get ctx-len c)))
+                (Pointer.set! private-sym private-count q)
+                (Pointer.set! private-line private-count (line-of f))
+                (set! private-count (+ private-count 1))
+                (set! name (next name))))))))
+
+; (defmacro name [params] body), (defndynamic name [params] body)
+(sig ns-survey-macro (Fn [Int Int] Unit))
+(defn ns-survey-macro [f c]
+  (let [name (next (value f)) params (next name) p (value params)]
+    (do (intern-keywords)
+        (when (/= (chain-len (value f)) 4) (arity f 3))
+        (expect-name name (line-of f))
+        (when (/= (kind params) k-arr) (die (line-of f) "bad parameters"))
+        (while (/= p 0)
+          (do (when (or (/= (kind p) k-sym)
+                        (and (= (value p) s-rest)
+                             (or (/= (kind (next p)) k-sym)
+                                 (or (= (value (next p)) s-rest) (/= (next (next p)) 0)))))
+                (die (line-of f) "bad parameters"))
+              (set! p (next p))))
+        (let [q (ns-qualify c (value name)) word (ns-word q)]
+          (do (when (or (or (/= (classify q) f-call) (ns-is-top word))
+                        (or (/= (Pointer.get ns-macro q) 0) (Pointer.get ns-value q)))
+                (die-sym (line-of f) "already defined" q))
+              ; the functions of the compiler keep their names in a macro
+              (when (and (node-is (value f) "defndynamic") (/= (dy-classify word) d-call))
+                (die-sym (line-of f) "already defined" q))
+              (Pointer.set! ns-macro q f)
+              (Pointer.set! ns-dynamic q (node-is (value f) "defndynamic"))
+              (let [own (Pointer.get node-mark (value f)) other 0]
+                (do (when (/= own 0)
+                      (do (set! mx-serial (+ mx-serial 1)) (set! other (- -1 mx-serial))))
+                    (mx-stamp params c own other)
+                    (mx-stamp (next params) c own other))))))))
+
+; Top-level form f in context c defines the name in node `name`.
+(sig ns-define (Fn [Int Int Int] Unit))
+(defn ns-define [f c name]
+  (let [q (ns-qualify c (value name))]
+    (do (when (/= (Pointer.get ns-macro q) 0) (die-sym (line-of f) "already defined" q))
+        (when (and (node-is (value f) "register") (/= q (value name))) (ns-keep-link f name))
+        (if (node-is (value f) "deftype")
+          (Pointer.set! ns-typeform q f)
+          (Pointer.set! ns-value q true))
+        (when (> (Pointer.get node-mark name) 1)
+          (do (Pointer.set! ns-def-mark q (Pointer.get node-mark name))
+              (Pointer.set! ns-made-by (mod (Pointer.get node-mark name) 4096) true)))
+        (Pointer.set! node-val name q))))
+
+; Note what top-level form f in context c defines, and give that its full name.
+(sig ns-survey (Fn [Int Int] Unit))
+(defn ns-survey [f c]
+  (when (and (= (kind f) k-list) (= (kind (value f)) k-sym))
+    (let [head (value f)]
+      (cond (node-is head "defmodule") (ns-survey-module f c)
+            (node-is head "do")
+            (let [child (next head)]
+              (while (/= child 0) (do (ns-survey child c) (set! child (next child)))))
+            (node-is head "use") (ns-survey-use f c)
+            (node-is head "private") (ns-survey-private f c)
+            (or (node-is head "defmacro") (node-is head "defndynamic")) (ns-survey-macro f c)
+            (and (ns-is-definition head) (/= (ns-name-node f) 0)) (ns-define f c (ns-name-node f))
+            ()))))
+
+; ------------------------------------------------------------ modules: flatten
+
+(sig ns-enter (Fn [Int] Unit))
+(defn ns-enter [n]
+  (do (set! ns-depth (+ ns-depth 1))
+      (when (> ns-depth max-nesting) (die (line-of n) "nested too deeply"))))
+
+; Top-level form f is part of the program as the rest of the compiler sees it.
+(sig ns-keep (Fn [Int Int] Unit))
+(defn ns-keep [f c]
+  (do (Pointer.set! node-ctx f c)
+      (Pointer.set! node-next f 0)
+      (if (= top-last 0) (set! top-first f) (Pointer.set! node-next top-last f))
+      (set! top-last f)))
+
+; The forms from `first` on, in context c, or each at the top level of its file
+; if that is 0. A form that is not `fresh` has been surveyed.
+(sig ns-flatten (Fn [Int Int Bool] Unit))
+(defn ns-flatten [first c fresh]
+  (let [f first]
+    (while (/= f 0)
+      (let [after (next f)]
+        (do (ns-flatten-form f (if (= c 0) (ctx-of-file (/ (line-of f) line-base)) c) fresh)
+            (set! f after))))))
+
+; Top-level form f: expand it if it is a macro call, open it if it is a module
+; or a do, keep it if it defines something. A macro can make any of these.
+(sig ns-flatten-form (Fn [Int Int Bool] Unit))
+(defn ns-flatten-form [f c fresh]
+  (do (ns-enter f)
+      (set! cur-ctx c)
+      (let [new (or (mx-expand f in-top) fresh) head (if (= (kind f) k-list) (value f) 0)]
+        (cond (node-is head "defmodule")
+              (do (when new (ns-survey f c))
+                  (ns-flatten (next (next head)) (Pointer.get node-ctx f) false))
+              (node-is head "do") (ns-flatten (next head) c new)
+              (or (or (node-is head "use") (node-is head "private"))
+                  (or (node-is head "defmacro") (node-is head "defndynamic")))
+              (when new (ns-survey f c))
+              (do (when new (ns-survey f c)) (ns-keep f c))))
+      (set! ns-depth (- ns-depth 1))))
+
+(sig ns-check-uses (Fn [] Unit))
+(defn ns-check-uses []
+  (let [i 0]
+    (while (< i use-count)
+      (do (when (not (ns-module-exists (ns-used-module i)))
+            (die-sym (Pointer.get use-line i) "unknown module" (Pointer.get use-sym i)))
+          (set! i (+ i 1))))))
+
+(sig ns-check-privates (Fn [] Unit))
+(defn ns-check-privates []
+  (let [i 0]
+    (while (< i private-count)
+      (let [q (Pointer.get private-sym i)]
+        (do (when (not (or (or (Pointer.get ns-value q) (/= (Pointer.get ns-typeform q) 0))
+                           (/= (Pointer.get ns-macro q) 0)))
+              (die-sym (Pointer.get private-line i) "unbound symbol" q))
+            (set! i (+ i 1)))))))
+
+; ------------------------------------------------------------ modules: names
+; The walk that expands the macro calls inside a top-level form and gives
+; every name in it its full name. It knows which forms bind names, as scan does.
+; Add a form that binds names to both.
+
+(sig ns-walk-all (Fn [Int] Unit))
+(defn ns-walk-all [first]
+  (let [n first]
+    (while (/= n 0) (do (ns-walk n) (set! n (next n))))))
+
+; A local binds the names that were written with it: those of the program, or
+; those of one expansion of a macro. The rest of the compiler goes by the name
+; alone. So a local that a macro made gets a name of its own, and so does a
+; local that has the name of something a macro means.
+(def ns-bound-mark (static Int 10000))  ; beside bound-sym, which has the name as written
+(def ns-bound-as (static Int 10000))    ; its name in the program
+(def ns-bound-node (static Int 10000))  ; where it is bound
+(def ns-bound-uses (static Int 10000))  ; its uses so far, each with the one before in ns-use-next
+(def ns-use-next (static Int 500000))
+
+; Is name s that of a local in scope?
+(sig ns-in-scope (Fn [Int] Bool))
+(defn ns-in-scope [s]
+  (let [i 0]
+    (do (while (and (< i bound-count) (/= (Pointer.get ns-bound-as i) s)) (set! i (+ i 1)))
+        (< i bound-count))))
+
+; Another name for a local called s: s~1, or the first after it that no local
+; in scope has. With `unused`, one that nothing had before: such a local is
+; renamed after some of its scope has been walked, and that may hold any name
+; that was made so far.
+(def rename-count 0)
+
+(sig ns-new-name (Fn [Int Bool] Int))
+(defn ns-new-name [s unused]
+  (let [number (if unused rename-count 0) found -1]
+    (do (while (< found 0)
+          (let [before sym-count off (text-begin)]
+            (do (set! number (+ number 1))
+                (text-sym s)
+                (text-put \~)
+                (text-int number)
+                (let [q (intern-text off)]
+                  (when (or (>= q before) (and (not unused) (not (ns-in-scope q))))
+                    (set! found q))))))
+        (when unused (set! rename-count number))
+        found)))
+
+; A local is going to be called s, as it was written. A local in scope that was
+; given that name gets another.
+(sig ns-keep-made (Fn [Int] Unit))
+(defn ns-keep-made [s]
+  (let [i 0]
+    (while (< i (- bound-count 1))
+      (do (when (and (= (Pointer.get ns-bound-as i) s) (/= (Pointer.get bound-sym i) s))
+            (ns-rename i (ns-new-name (Pointer.get bound-sym i) true)))
+          (set! i (+ i 1))))))
+
+(sig ns-bind (Fn [Int] Unit))
+(defn ns-bind [n]
+  (when (= (kind n) k-sym)
+    (let [i bound-count mark (Pointer.get node-mark n)]
+      (do (bind-name n)
+          (Pointer.set! ns-bound-mark i mark)
+          (Pointer.set! ns-bound-node i n)
+          (Pointer.set! ns-bound-uses i 0)
+          (Pointer.set! ns-bound-as i -1)
+          (if (/= mark 0)
+            (Pointer.set! node-val n (ns-new-name (value n) false))
+            (ns-keep-made (value n)))
+          (Pointer.set! ns-bound-as i (value n))))))
+
+; The local that symbol node n is a use of, or -1.
+(sig ns-bound-at (Fn [Int] Int))
+(defn ns-bound-at [n]
+  (let [i (- bound-count 1) s (value n) mark (Pointer.get node-mark n)]
+    (do (while (and (>= i 0)
+                    (not (and (= (Pointer.get bound-sym i) s)
+                              (= (Pointer.get ns-bound-mark i) mark))))
+          (set! i (- i 1)))
+        i)))
+
+; Local i is called `fresh` from now on, where it is bound and where it was used.
+(sig ns-rename (Fn [Int Int] Unit))
+(defn ns-rename [i fresh]
+  (let [u (Pointer.get ns-bound-uses i)]
+    (do (Pointer.set! ns-bound-as i fresh)
+        (Pointer.set! node-val (Pointer.get ns-bound-node i) fresh)
+        (while (/= u 0)
+          (do (Pointer.set! node-val u fresh) (set! u (Pointer.get ns-use-next u)))))))
+
+; Symbol node n is a use of local i.
+(sig ns-use (Fn [Int Int] Unit))
+(defn ns-use [n i]
+  (do (Pointer.set! node-val n (Pointer.get ns-bound-as i))
+      (Pointer.set! ns-use-next n (Pointer.get ns-bound-uses i))
+      (Pointer.set! ns-bound-uses i n)))
+
+; true and false are that also where a local has the name. Only a program with
+; macros has to know: without, a local keeps the name it has.
+(sig ns-is-literal (Fn [Int] Bool))
+(defn ns-is-literal [s]
+  (and keywords-known (or (= s s-true) (= s s-false))))
+
+; Name r is meant, and no local. The locals that have that name get another.
+(sig ns-keep-free (Fn [Int] Unit))
+(defn ns-keep-free [r]
+  (let [i 0]
+    (while (< i bound-count)
+      (do (when (= (Pointer.get ns-bound-as i) r) (ns-rename i (ns-new-name r true)))
+          (set! i (+ i 1))))))
+
+(sig ns-bind-all (Fn [Int] Unit))
+(defn ns-bind-all [first]
+  (let [n first]
+    (while (/= n 0) (do (ns-bind n) (set! n (next n))))))
+
+; A type: only the name of a type means something here.
+(sig ns-walk-type (Fn [Int] Unit))
+(defn ns-walk-type [n]
+  (do (ns-enter n)
+      (mx-expand n in-type)
+      (let [k (kind n)]
+        (cond (= k k-sym)
+              (Pointer.set! node-val n (ns-resolve n true (line-of n)))
+              (or (= k k-list) (= k k-arr))
+              (let [child (value n)]
+                (while (/= child 0) (do (ns-walk-type child) (set! child (next child)))))
+              ()))
+      (set! ns-depth (- ns-depth 1))))
+
+(sig ns-walk-let (Fn [Int] Unit))
+(defn ns-walk-let [bindings]
+  (let [b (if (= (kind bindings) k-arr) (value bindings) 0)]
+    (do (while (/= b 0)
+          (do (when (/= (next b) 0) (ns-walk (next b)))
+              (ns-bind b)
+              (set! b (if (= (next b) 0) 0 (next (next b))))))
+        (ns-walk-all (next bindings)))))
+
+; c = pattern, value, pattern, value, ...
+(sig ns-walk-cases (Fn [Int] Unit))
+(defn ns-walk-cases [first]
+  (let [c first depth bound-count]
+    (while (/= c 0)
+      (do (mx-expand c in-code)
+          (when (and (= (kind c) k-list) (= (kind (value c)) k-sym))
+            (let [h (value c) name (next h)]
+              (do (Pointer.set! node-val h (ns-resolve h false (line-of c)))
+                  (while (/= name 0)
+                    (do (when (not (node-is name "_")) (ns-bind name))
+                        (set! name (next name)))))))
+          (when (/= (next c) 0) (ns-walk (next c)))
+          (set! bound-count depth)
+          (set! c (if (= (next c) 0) 0 (next (next c))))))))
+
+(sig ns-walk-list (Fn [Int] Unit))
+(defn ns-walk-list [head]
+  (let [a (next head) depth bound-count]
+    (do (cond (node-is head "let") (ns-walk-let a)
+              (node-is head "fn")
+              (do (when (= (kind a) k-arr) (ns-bind-all (value a)))
+                  (ns-walk-all (next a)))
+              (or (node-is head "match") (node-is head "match-ref"))
+              (when (/= a 0) (do (ns-walk a) (ns-walk-cases (next a))))
+              (or (node-is head "the") (node-is head "cast"))
+              (when (/= a 0) (do (ns-walk-type a) (ns-walk-all (next a))))
+              ; a built-in form is that also where a local has its name
+              (and (= (kind head) k-sym) (/= (classify (value head)) f-call)) (ns-walk-all a)
+              (ns-walk-all head))
+        (set! bound-count depth))))
+
+(sig ns-walk (Fn [Int] Unit))
+(defn ns-walk [n]
+  (do (ns-enter n)
+      (mx-expand n in-code)
+      (let [k (kind n)]
+        (cond (and (= k k-sym) (ns-is-literal (value n))) ()
+              (= k k-sym)
+              (let [local (ns-bound-at n)]
+                (if (>= local 0)
+                  (ns-use n local)
+                  (let [r (ns-resolve n false (line-of n))]
+                    (do (ns-keep-free r)
+                        (Pointer.set! node-val n r)))))
+              (or (= k k-ref) (= k k-copy)) (ns-walk (value n))
+              (= k k-arr) (ns-walk-all (value n))
+              (and (= k k-list) (/= (value n) 0)) (ns-walk-list (value n))
+              ()))
+      (set! ns-depth (- ns-depth 1))))
+
+; The fields of a struct: name, type, name, type, ...
+(sig ns-walk-fields (Fn [Int] Unit))
+(defn ns-walk-fields [first]
+  (let [n first]
+    (while (/= n 0)
+      (do (when (/= (next n) 0) (ns-walk-type (next n)))
+          (set! n (if (= (next n) 0) 0 (next (next n))))))))
+
+; What follows the name of a deftype: the fields, or variants like (Name [types]).
+(sig ns-walk-deftype (Fn [Int] Unit))
+(defn ns-walk-deftype [first]
+  (let [n first]
+    (while (/= n 0)
+      (do (cond (= (kind n) k-arr) (ns-walk-fields (value n))
+                (and (= (kind n) k-list) (/= (value n) 0))
+                (let [t (next (value n))]
+                  (while (/= t 0) (do (ns-walk-type t) (set! t (next t)))))
+                ())
+          (set! n (next n))))))
+
+(sig ns-walk-top (Fn [Int] Unit))
+(defn ns-walk-top [f]
+  (let [head (if (= (kind f) k-list) (value f) 0) name (next head) rest (next name)]
+    (do (set! cur-ctx (Pointer.get node-ctx f))
+        (set! bound-count 0)
+        (cond (= rest 0) ()
+              (node-is head "defn")
+              (do (when (= (kind rest) k-arr) (ns-bind-all (value rest)))
+                  (ns-walk-all (next rest)))
+              (or (node-is head "sig") (node-is head "register")) (ns-walk-type rest)
+              (node-is head "def")
+              (do (mx-expand rest in-code)
+                  (when (and (= (kind rest) k-list) (/= (next (value rest)) 0))
+                    (let [t (next (value rest))]
+                      (do (ns-walk-type t)
+                          (when (/= (next t) 0) (mx-expand (next t) in-code))))))
+              ; its parameters too: none can have the name of a type
+              (node-is head "deftype") (ns-walk-deftype (if (= (kind name) k-list) name rest))
+              ())
+        (set! bound-count 0))))
+
+; Modules and macros, from the forms that were read to the forms of the program.
+(sig expand-program (Fn [] Unit))
+(defn expand-program []
+  (let [first top-first f first]
+    (do (set! top-first 0)
+        (set! top-last 0)
+        (while (/= f 0)
+          (do (ns-survey f (ctx-of-file (/ (line-of f) line-base))) (set! f (next f))))
+        (ns-flatten first 0 false)
+        (ns-check-uses)
+        (ns-check-privates)
+        (set! ns-final true)
+        (set! f top-first)
+        (while (/= f 0) (do (ns-walk-top f) (set! f (next f)))))))
+
 (sig compile (Fn [] Unit))
 (defn compile []
   (do
@@ -4763,6 +6322,7 @@
     (init-numbers)
     (read-source)
     (read-program)
+    (expand-program)
     (when (/= top-first 0)
       (let [first top-first f first]
         (do

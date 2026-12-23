@@ -50,6 +50,35 @@ Clojure and thinks like Carp, but it is neither: habits from both will mislead y
 12
 ```
 
+## Modules and macros
+
+```clojure
+(include "std.slarp")
+
+(defmodule Tank                            ; its names are Tank.fill, Tank.amount, ...
+  (private level)                          ; only Tank can name this one
+  (def level 0)
+  (defn fill [n] (set! level (+ level n))) ; inside, leave the prefix out
+  (defn amount [] level)
+  (defmacro twice [form]                   ; runs in the compiler, on code
+    `(do %form %form)))                    ; ` is a template, % fills it in
+
+(use Tank)                                 ; in this file, fill is Tank.fill
+
+(defn main []
+  (do (twice (fill 20))                    ; (do (fill 20) (fill 20))
+      (for [i 0 3] (fill i))               ; library macros: for foreach unless ->
+      (print-int (Tank.amount))
+      (println "")
+      0))
+```
+
+```text
+43
+```
+
+[Modules](modules.md) and [Macros](macros.md) have the rules.
+
 ## Four characters that matter
 
 | Write | Means |
@@ -92,10 +121,12 @@ Use `(+ (cast Float64 n) 0.5)` to add half to an integer.
 | `(- x)` | `(- 0 x)` for `Int`, `(- 0.0 x)` for `Float64` | `-` takes two arguments of the same type |
 | `(+ 2u16 1)` | `(+ 2u16 1u16)` | A plain `1` is an `Int` |
 | `(print-float 1.5f32)` | `(print-float (cast Float64 1.5f32))` | `print-float` takes a `Float64` |
+| `` `(+ x 1) `` in a macro | `` `(+ %x 1) `` | Without `%` it is the name `x`, not the parameter |
+| `` `(set! i (+ i 1)) `` in a macro, for the caller's `i` | `` `(set! %v (+ %v 1)) `` | A macro has its own names. Pass in what it should share |
+| `(use M)` for a file you include | `(use M)` in that file | `use` is for one file, or one `defmodule` |
 
 ## Not there yet
 
-- Macros, modules, namespaces
 - 32-bit targets. It is tested on arm64 macOS and arm64 Linux
 - Calling a method on a type you did not name: `Point.x` and `Point.init` are not values,
   wrap them as `(fn [p] ...)`

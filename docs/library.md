@@ -187,6 +187,34 @@ A read error halfway looks like the end of the file.
 The compiler does not know that `panic` never returns. Where a value is needed, add one:
 `(do (panic "no way") 0)`.
 
+## Macros
+
+These are [macros](macros.md), so their body is part of the function they stand in: it
+can `set!` the locals around it, which a `fn` cannot.
+
+| Macro | Does |
+| --- | --- |
+| `(for [i 0 n] body)` | `body` with `i` from 0 up to, not including, `n`. Both are worked out once, before there is an `i` |
+| `(foreach [x &xs] body)` | `body` for every element of an array, with `x` a reference to it |
+| `(unless test body)` | `body` if `test` is false |
+| `(-> x (f a) g)` | `(g (f x a))`: every step gets what came before it as its first argument |
+
+```clojure
+(include "std.slarp")
+
+(defn main []
+  (let [total 0 squares []]
+    (do (for [i 1 5] (set! squares (Array.push-back squares (* i i))))
+        (foreach [s &squares] (unless (= @s 4) (set! total (+ total @s))))
+        (print-int (-> total (+ 1) Int.abs (* 2)))
+        (println "")
+        0)))
+```
+
+```text
+54
+```
+
 ## Running programs
 
 `(include "cmd.slarp")` is for scripts, after [nob.h](https://github.com/tsoding/nob.h). It does

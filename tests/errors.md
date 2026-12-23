@@ -1160,3 +1160,1356 @@ tests/include/lonely.slarp:2: error: sig without defn: lonely
 ```text
 tests/include/lonely.slarp:2: error: Array needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)
 ```
+## Modules
+
+A name means what it does where it was written: in its own module, in one around that, at the top level, or in a module in use.
+
+```clojure
+(defmodule M (private a T) (def a 1) (deftype T [x Int]) (defn make [] (T.init a))
+  (defn first [t] @(T.x t)) (defmodule In (defn get [] a)) (defmacro peek [] `a))
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn main [] (+ (M.In.get) (+ (M.peek) (M.first &(M.make)))))` | accepted |
+| `(defn main [] M.a)` | `private: M.a` |
+| `(use M) (defn main [] a)` | `private: M.a` |
+| `(defn main [] (set! M.a 2))` | `private: M.a` |
+| `(defn main [] @(M.T.x &(M.make)))` | `private: M.T` |
+| `(defn main [] (M.first &(M.T.init 1)))` | `private: M.T` |
+| `(sig f (Fn [M.T] Int))` | `private: M.T` |
+| `(defmodule Mx (defn get [] M.a))` | `private: M.a` |
+| `(defmodule M (defn again [] a))` | accepted |
+| `(defmodule M.Deep (defn get [] M.a))` | accepted |
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(private x) (def x 1)` | `private outside a module` |
+
+A local is not the private name that a module in use has. Nor is a type, or the word that begins a top-level form.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule M (private f) (defn f [x] x)) (use M) (defn app [f] (f 4))` | accepted |
+
+```clojure
+(defmodule M (private f) (defn f [x] x)) (use M)
+(defn app [] (f 4))
+```
+
+```text
+x.slarp:2: error: private: M.f
+```
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule M (private Fn) (defn Fn [] 1)) (use M) (sig f (Fn [] Int)) (defn f [] 0)` | accepted |
+
+```clojure
+(defmodule M (private Fn) (defn Fn [] 1)) (use M)
+(defn f [] (Fn))
+```
+
+```text
+x.slarp:2: error: private: M.Fn
+```
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule M (private use) (defn use [] 1)) (use M) (defn main [] 0)` | accepted |
+
+```clojure
+(defmodule M (private frob) (defn frob [] 1)) (use M)
+(frob)
+```
+
+```text
+x.slarp:2: error: unknown top-level form: frob
+```
+
+```clojure
+(defmodule A (defn frob [] 1)) (defmodule B (defn frob [] 1)) (use A B)
+(frob)
+```
+
+```text
+x.slarp:2: error: unknown top-level form: frob
+```
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule A (defn def [] 1)) (defmodule B (defn def [] 1)) (use A B) (def x 1)` | accepted |
+
+```clojure
+(defmodule M (private m) (defmacro m [] 1)) (use M)
+(defn f [] (m))
+```
+
+```text
+x.slarp:2: error: private: M.m
+```
+
+Private is for the module that says so, whatever is in the name.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule M (private In.a) (defmodule In (def a 1)) (defn f [] In.a))` | accepted |
+
+```clojure
+(defmodule M (private In.a) (defmodule In (def a 1)) (defn f [] In.a))
+(defn main [] M.In.a)
+```
+
+```text
+x.slarp:2: error: private: M.In.a
+```
+
+And it counts from the start, also inside a do.
+
+```clojure
+(M.m)
+(defmodule M (do (private m)) (defmacro m [] `(def x 1)))
+```
+
+```text
+x.slarp:1: error: private: M.m
+```
+
+```clojure
+(defmodule M (do (private m)) (defmacro m [] `(def x 1)) (m))
+```
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule M (private nope) (def x 1))` | `unbound symbol: M.nope` |
+| `(defmodule M (private x) (def x 1))` | accepted |
+| `(defmodule M (private))` | `bad top-level form` |
+| `(defmodule M (private 1))` | `expected a name` |
+
+```clojure
+(defmodule A (defn f [] 1) (defn g [] 1)) (defmodule B (defn f [] 2))
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(use A B) (defn main [] (f))` | `ambiguous, in more than one used module: f` |
+| `(use A B) (defn main [] (+ (A.f) (+ (B.f) (g))))` | accepted |
+| `(use A) (defmodule C (use B) (defn h [] (f)))` | accepted |
+| `(use A B) (defn f [] true) (defn main [] (if (f) 1 2))` | accepted |
+| `(use A B) (defn h [f] (f))` | accepted |
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule A (defn Ref [] 1)) (defmodule B (defn Ref [] 1)) (use A B) (sig f (Fn [(Ref Int)] Int)) (defn f [x] @x)` | accepted |
+
+```clojure
+(defmodule A (defmacro m [] 1)) (defmodule B (defn m [] 2)) (use A B)
+(defn f [] (m))
+```
+
+```text
+x.slarp:2: error: ambiguous, in more than one used module: m
+```
+
+```clojure
+(defmodule A (defn f [] 1) (defn g [] 1)) (defmodule B (defn f [] 2))
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(use A B) (defn main [] (if (f) 1 2))` | `ambiguous, in more than one used module: f` |
+| `(use A) (defn main [] (if (f) 1 2))` | `expected Bool, got Int` |
+
+```clojure
+(use Nope)
+(defn main [] 0)
+```
+
+```text
+x.slarp:1: error: unknown module: Nope
+```
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule A (use A.B) (def x 1))` | `unknown module: A.B` |
+| `(defmodule M) (use M) (defn main [] 0)` | accepted |
+
+The name of a module is looked up as any name: from the inside out.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule A (defmodule B (defn f [] 3)) (use B) (defn g [] (f)))` | accepted |
+| `(defmodule B (defn f [] true)) (defmodule A (defmodule B (defn f [] 3)) (use B) (defn g [] (+ 1 (f))))` | accepted |
+
+```clojure
+(defmodule B (defn f [] true)) (defmodule A (defmodule B (defn f [] 3))) (use B)
+(defn g [] (+ 1 (f)))
+```
+
+```text
+x.slarp:2: error: expected Int, got Bool
+```
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(deftype P [x Int]) (use P Array Pointer Int Byte) (defn f [] @(x &(init 1)))` | accepted |
+| `(use)` | `bad top-level form` |
+| `(use "A")` | `expected a name` |
+| `(defmodule)` | `bad top-level form` |
+| `(defmodule "M" (def x 1))` | `bad top-level form` |
+
+A use is for the module or the file it is in.
+
+```clojure
+(defmodule A (defn f [] 1) (defn g [] 1)) (defmodule B (defn f [] 2))
+(defmodule C (use A) (defn h [] (g)))
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn main [] (g))` | `unknown function: g` |
+| `(defn main [] (C.h))` | accepted |
+
+```clojure
+(include "std/std.slarp") (include "tests/modules/shapes.slarp")
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(def x (static Shape 1))` | `bad type` |
+| `(def x (static Shapes.Shape 1))` | accepted |
+
+Inside its module a name needs no prefix, and a local still wins.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule M (def x true) (defn f [] (let [y x] (+ y 1))))` | `expected Int, got Bool` |
+| `(defmodule M (def x true) (defn f [x] (let [y x] (+ y 1))))` | accepted |
+| `(defmodule M (def x true) (defn f [] (let [x 1] (+ x 1))))` | accepted |
+| `(defmodule M (def x true) (defn f [] ((fn [x] (+ x 1)) 1)))` | accepted |
+
+A type variable is not a name of the module, and only what a type has is in it.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule M (def a 1) (sig id (Fn [a] a)) (defn id [x] x) (defn f [] (id true)))` | accepted |
+| `(deftype P [x Int]) (defn top [] 1) (defmodule P (defn f [p] (+ (top) @(x p))))` | accepted |
+| `(defmodule M (def x true) (defn f [] (+ (let [x 1] x) x)))` | `expected Int, got Bool` |
+| `(defmodule M (deftype T [x Int]) (defn f [] (T.y 1)))` | `unknown function: T.y` |
+| `(defmodule M (def x 1)) (defn main [] x)` | `unbound symbol: x` |
+| `(defmodule M (def x 1) (def x 2))` | `already defined: M.x` |
+| `(defmodule M (def x 1)) (def M.x 2)` | `already defined: M.x` |
+| `(defmodule M (include "tests/include/one.slarp"))` | `unknown top-level form: include` |
+
+```clojure
+(defmodule M (defn f [] 1))
+(defn main [] (M.g))
+```
+
+```text
+x.slarp:2: error: unknown function: M.g
+```
+
+A use that a macro wrote means the module that the macro sees.
+
+```clojure
+(defmodule Lib (defmodule Helper (defn f [] 1))
+  (defmacro mk [n] `(defmodule %n (use Helper) (defn g [] (+ 1 (f))))))
+(defmodule Helper (defn f [] true))
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(Lib.mk N)` | accepted |
+| `(defmodule N (use Helper) (defn g [] (+ 1 (f))))` | `expected Int, got Bool` |
+
+A built-in type keeps its name, as a built-in form does.
+
+```clojure
+(defmodule M (defmacro Ptr [x] 'Int)) (use M)
+(register malloc (Fn [Int] (Ptr Byte)))
+(defn main [] (+ (malloc 8) 0))
+```
+
+```text
+x.slarp:3: error: expected Int, got (Ptr Byte)
+```
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule M (private Ref) (defmacro Ref [x] 1)) (use M) (sig f (Fn [(Ref Int)] Int)) (defn f [x] @x)` | accepted |
+| `(defmacro Num [] 'Int) (defn f [Num] (the (Num) Num))` | accepted |
+| `(defmodule M (deftype Int [x Bool]) (sig f (Fn [] Int)) (defn f [] 0)) (use M) (sig g (Fn [] Int)) (defn g [] 0)` | accepted |
+| `(defmodule M (deftype Int [x Bool]) (sig f (Fn [] M.Int)) (defn f [] 0))` | `expected M.Int, got Int` |
+
+A local with a dot in its name is still a local, and not what x means.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule M (def x true) (defn f [M.x] (if x M.x 0)) (defn g [] (f 1)))` | accepted |
+| `(defmodule M (def x true) (defn f [M.x] (+ x M.x)))` | `expected Int, got Bool` |
+
+Only main itself is main.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule M (defn main [] true))` | accepted |
+| `(defmodule M (register f (Fn [] Int) "main"))` | `linker name is reserved: main` |
+
+Every numeric type is built in, and the type that `cast` takes is a type. A type with parameters is a name like any other.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule M (deftype Int32 [x Int])) (use M) (sig f (Fn [Int32] Int32)) (defn f [x] x) (defn main [] (cast Int (f 1i32)))` | accepted |
+| `(defmodule M (deftype Int32 [x Int])) (use M) (sig f (Fn [M.Int32] Int32)) (defn f [x] 1i32) (defn main [] (cast Int (f 1i32)))` | `expected M.Int32, got Int32` |
+| `(defmodule M (def Int32 5) (defn f [] (cast Int32 1)))` | accepted |
+| `(defmodule M (def Int32 5) (defn f [] (cast Int33 1)))` | `bad type` |
+| `(defmodule M (deftype (Pair a b) [first a second b]) (defn swap [p] (Pair.init @(Pair.second p) @(Pair.first p)))) (use M) (defn main [] @(Pair.first &(swap &(M.Pair.init true 40))))` | accepted |
+| `(defmodule M (private Pair) (deftype (Pair a b) [first a second b])) (sig f (Fn [(M.Pair Int Int)] Int)) (defn f [p] 1)` | `private: M.Pair` |
+| `(defmodule M (deftype a [x Int]) (deftype (Box a) [v a]))` | `bad deftype` |
+| `(defmodule M (deftype b [x Int]) (deftype (Box a) [v a]))` | accepted |
+
+## Macros
+
+```clojure
+(defmacro m [a b] a)
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn main [] (m 1))` | `wrong number of arguments: m` |
+| `(defn main [] (m 1 2 3))` | `wrong number of arguments: m` |
+
+```clojure
+(defmacro m [a :rest more] a)
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn main [] (m))` | `wrong number of arguments: m` |
+| `(defn main [] (+ (m 1) (m 1 2 3)))` | accepted |
+
+```clojure
+(defndynamic f [a] a) (defmacro m [] (f 1 2))
+(defn main [] (m))
+```
+
+```text
+x.slarp:1: error: wrong number of arguments: f, in macro m from x.slarp:2
+```
+
+```clojure
+(defmacro m [x] (car x))
+(defn main []
+  (m 1))
+```
+
+```text
+x.slarp:1: error: bad argument in macro: car, in macro m from x.slarp:3
+```
+
+```clojure
+(defmacro m [x] (car x))
+(defn main [] (m (1)))
+```
+
+```clojure
+(defmacro m [x] (car x))
+(defn main [] (m ()))
+```
+
+```text
+x.slarp:1: error: bad argument in macro: car, in macro m from x.slarp:2
+```
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmacro m [x] (cdr x)) (defn main [] (m []))` | `bad argument in macro: cdr, in macro m from x.slarp:1` |
+| `(defmacro m [x] (nth x 2)) (defn main [] (m [1 2]))` | `bad argument in macro: nth, in macro m from x.slarp:1` |
+| `(defmacro m [x] (nth x -1)) (defn main [] (m [1 2]))` | `bad argument in macro: nth, in macro m from x.slarp:1` |
+| `(defmacro m [x] (+ x 1)) (defn main [] (m y))` | `bad argument in macro: +, in macro m from x.slarp:1` |
+| `(defmacro m [x] (/ 1 x)) (defn main [] (m 0))` | `bad argument in macro: /, in macro m from x.slarp:1` |
+| `(defmacro m [x] (mod 1 x)) (defn main [] (m 0))` | `bad argument in macro: mod, in macro m from x.slarp:1` |
+| `(defmacro m [x] (if x 1 2)) (defn main [] (m 0))` | `bad argument in macro: if, in macro m from x.slarp:1` |
+| `(defmacro m [x] (not x)) (defn main [] (m 0))` | `bad argument in macro: not, in macro m from x.slarp:1` |
+
+```clojure
+(defmacro m [x] `(+ %@x)) (defn main [] (m 0))
+```
+
+```text
+x.slarp:1: error: bad argument in macro: unquote-splicing, in macro m from x.slarp:1
+```
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmacro m [x] (Symbol.concat x [])) (defn main [] (m a))` | `bad argument in macro: Symbol.concat, in macro m from x.slarp:1` |
+| `(defmacro m [x] (macro-error x)) (defn main [] (m a))` | `bad argument in macro: macro-error, in macro m from x.slarp:1` |
+| `(defmacro m [x] (car x 1)) (defn main [] (m a))` | `wrong number of arguments: car, in macro m from x.slarp:1` |
+| `(defmacro m [x] (cons x)) (defn main [] (m a))` | `wrong number of arguments: cons, in macro m from x.slarp:1` |
+| `(defmacro m [x] (gensym x)) (defn main [] (m a))` | `wrong number of arguments: gensym, in macro m from x.slarp:1` |
+| `(defmacro m [x] (Symbol.concat)) (defn main [] (m a))` | `wrong number of arguments: Symbol.concat, in macro m from x.slarp:1` |
+| `(defmacro m [x] (if x 1)) (defn main [] (m a))` | `wrong number of arguments: if, in macro m from x.slarp:1` |
+| `(defmacro m [x] (cond false 1 false 2)) (defn main [] (m a))` | `cond needs a default, in macro m from x.slarp:1` |
+| `(defmacro m [x] (let [y] y)) (defn main [] (m a))` | `bad let bindings, in macro m from x.slarp:1` |
+| `(defmacro m [x] (let [1 2] 3)) (defn main [] (m a))` | `expected a name, in macro m from x.slarp:1` |
+| `(defmacro m [x] (1 2)) (defn main [] (m a))` | `cannot call this, in macro m from x.slarp:1` |
+
+```clojure
+(defmacro m [] nope)
+(defn main [] (m))
+```
+
+```text
+x.slarp:1: error: unbound symbol: nope, in macro m from x.slarp:2
+```
+
+```clojure
+(defmacro m [] (nope 1))
+(defn main [] (m))
+```
+
+```text
+x.slarp:1: error: unknown function: nope, in macro m from x.slarp:2
+```
+
+A macro body can make a call of a macro, not call one.
+
+```clojure
+(defmacro one [] 1) (defmacro m [] (one))
+(defn main [] (m))
+```
+
+```text
+x.slarp:1: error: unknown function: one, in macro m from x.slarp:2
+```
+
+```clojure
+(defmacro one [] 1) (defmacro m [] `(one))
+(defn main [] (m))
+```
+
+A defndynamic sees its own parameters, not those of its caller.
+
+```clojure
+(defndynamic f [] x) (defmacro m [x] (f))
+(defn main [] (m 1))
+```
+
+```text
+x.slarp:1: error: unbound symbol: x, in macro m from x.slarp:2
+```
+
+```clojure
+(defndynamic f [] 1)
+(defn main [] (f))
+```
+
+```text
+x.slarp:2: error: unknown function: f
+```
+
+```clojure
+(defmacro m [x] (if (int? x) x (macro-error "m wants a number")))
+(defn main [] (+ (m 1)
+  (m y)))
+```
+
+```text
+x.slarp:3: error: m wants a number
+```
+
+```clojure
+(defmacro m [] `(m))
+(defn main [] (m))
+```
+
+```text
+x.slarp:2: error: macro expands without end
+```
+
+```clojure
+(defmacro m [] `(+ 1 (m)))
+(defn main [] (m))
+```
+
+```text
+x.slarp:2: error: nested too deeply
+```
+
+```clojure
+(defmacro m [] `(do (m)))
+(m)
+```
+
+```text
+x.slarp:2: error: nested too deeply
+```
+
+```clojure
+(defndynamic f [x] (f x)) (defmacro m [] (f 1))
+(defn main [] (m))
+```
+
+```text
+x.slarp:1: error: nested too deeply, in macro m from x.slarp:2
+```
+
+A macro cannot go deeper than a program can be written, in its templates or in what it builds, and it does not compare without end.
+
+```clojure
+(defndynamic f [n] (if (= n 0) 1 `&&&&%(f (- n 1))))
+(defmacro m [] (length [(f 9)]))
+(defn main [] (m))
+```
+
+```clojure
+(defndynamic f [n x] (if (= n 0) [[[[[[[[[[[[[[[[[[[[[[[[x]]]]]]]]]]]]]]]]]]]]]]]] (f (- n 1) (f (- n 1) x))))
+(defmacro m [] (f 12 0))
+(defn main [] (m))
+```
+
+```text
+x.slarp:3: error: nested too deeply, in macro m from x.slarp:3
+```
+
+```clojure
+(defndynamic f [n x] (if (= n 0) [[[[[[[[[[[[[[[[[[[[[[[[x]]]]]]]]]]]]]]]]]]]]]]]] (f (- n 1) (f (- n 1) x))))
+(defmacro m [] (length [(str (f 12 0))]))
+(defn main [] (m))
+```
+
+```text
+x.slarp:3: error: nested too deeply, in macro m from x.slarp:3
+```
+
+```clojure
+(defndynamic f [n x] (if (= n 0) [[[[[[[[[[[[[[[[[[[[[[[[x]]]]]]]]]]]]]]]]]]]]]]]] (f (- n 1) (f (- n 1) x))))
+(defmacro m [] (if (= (f 12 0) (f 12 0)) 1 0))
+(defn main [] (m))
+```
+
+```text
+x.slarp:3: error: nested too deeply, in macro m from x.slarp:3
+```
+
+```clojure
+(defndynamic f [n x] (if (= n 0) [[[[[[[[[[[[[[[[[[[[[[[[x]]]]]]]]]]]]]]]]]]]]]]]] (f (- n 1) (f (- n 1) x))))
+(defmacro m [] (if (= (f 3 0) (f 3 0)) (length [(str (f 3 0))]) (f 3 0)))
+(defn main [] (m))
+```
+
+```clojure
+(defndynamic f [n x] (if (= n 0) (= x x) (f (- n 1) (list x x))))
+(defmacro m [] (if (f 64 0) 7 9))
+(defn main [] (m))
+```
+
+and, or and cond are as strict as they are in a program.
+
+```clojure
+(defmacro m [] (and true 42))
+(defn main [] (m))
+```
+
+```text
+x.slarp:1: error: bad argument in macro: and, in macro m from x.slarp:2
+```
+
+```clojure
+(defmacro m [] (or false 42))
+(defn main [] (m))
+```
+
+```text
+x.slarp:1: error: bad argument in macro: or, in macro m from x.slarp:2
+```
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmacro m [] (if (and true (or false true)) 1 2)) (defn main [] (m))` | accepted |
+
+```clojure
+(defmacro m [] (cond true 42 false 0))
+(defn main [] (m))
+```
+
+```text
+x.slarp:1: error: cond needs a default, in macro m from x.slarp:2
+```
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmacro m [] (cond false 42 true 5 0)) (defn main [] (m))` | accepted |
+
+A number is one that can be written.
+
+```clojure
+(defmacro m [] (+ 999999999999999999 1))
+(defn main [] (m))
+```
+
+```text
+x.slarp:1: error: bad argument in macro: +, in macro m from x.slarp:2
+```
+
+```clojure
+(defmacro m [] (- -999999999999999999 1))
+(defn main [] (m))
+```
+
+```text
+x.slarp:1: error: bad argument in macro: -, in macro m from x.slarp:2
+```
+
+```clojure
+(defmacro m [] (* 4294967296 4294967296))
+(defn main [] (m))
+```
+
+```text
+x.slarp:1: error: bad argument in macro: *, in macro m from x.slarp:2
+```
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmacro m [] (+ (* 999999999 1000000000) (- 0 999999999999999999))) (defn main [] (m))` | accepted |
+
+%@ is for inside a list.
+
+```clojure
+(defmacro m [x] `%@x)
+(defn main [] (m (1)))
+```
+
+```text
+x.slarp:1: error: bad argument in macro: unquote-splicing, in macro m from x.slarp:2
+```
+
+```clojure
+(defmacro m [x] `(+ %@x)) (defn main [] (m (1 2)))
+```
+
+The note names the macro, whatever its name. macro-error says its text as it reads.
+
+```clojure
+(m)
+(defmacro m [] (car 1))
+```
+
+```text
+x.slarp:2: error: bad argument in macro: car, in macro m from x.slarp:1
+```
+
+```clojure
+(defmacro m [] (macro-error "say \"hi\""))
+(defn main [] (m))
+```
+
+```text
+x.slarp:2: error: say "hi"
+```
+
+gensym and x# make names that the program does not have.
+
+```clojure
+(defmacro m [] `(def %(gensym) 42))
+(def #g1 3)
+(m)
+```
+
+```clojure
+(defmacro m [] `(do (def counter# 42) (defn get [] counter#))) (def counter#1 true)
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(m) (defn main [] (+ 0 (get)))` | accepted |
+| `(m) (defn main [] (+ 0 counter#1))` | `expected Int, got Bool` |
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmacro when [] 1)` | `already defined: when` |
+| `(defmacro static [a b] 1)` | `already defined: static` |
+| `(defndynamic append [a b] 9)` | `already defined: append` |
+| `(defmodule M (defndynamic car [a] 9))` | `already defined: M.car` |
+| `(defmacro append [a b] 9) (defn main [] (append 1 2))` | accepted |
+| `(defmacro defn [] 1)` | `already defined: defn` |
+| `(defmacro Array.length [] 1)` | `already defined: Array.length` |
+| `(defmodule M (defmacro when [] 1)) (defn main [] (M.when))` | accepted |
+| `(defmodule M (defmacro defn [a b c] 1))` | `already defined: M.defn` |
+| `(defmacro M.use [] 1)` | `already defined: M.use` |
+
+A local hides a macro, as it hides a function.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmacro m [] true) (defn f [m] (+ (m) 1))` | accepted |
+
+```clojure
+(defmacro m [] true)
+(defn f [] (+ (m) 1))
+```
+
+```text
+x.slarp:2: error: expected Int, got Bool
+```
+
+```clojure
+(defmacro one [] 1) (defmacro m [] `(one)) (defn f [one] (if one (m) 0))
+```
+
+```clojure
+(defmacro m [] 1)
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defndynamic m [] 1)` | `already defined: m` |
+| `(defn m [] 1)` | `already defined: m` |
+
+```clojure
+(defn m [] 1)
+(defmacro m [] 1)
+```
+
+```text
+x.slarp:2: error: already defined: m
+```
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmacro m x 1)` | `bad parameters` |
+| `(defmacro m [1] 1)` | `bad parameters` |
+| `(defmacro m [:rest] 1)` | `bad parameters` |
+| `(defmacro m [:rest a b] 1)` | `bad parameters` |
+| `(defmacro m [:rest :rest] 1)` | `bad parameters` |
+| `(defmacro m [])` | `wrong number of arguments: defmacro` |
+| `(defndynamic f [] 1 2)` | `wrong number of arguments: defndynamic` |
+| `(defmacro 1 [] 1)` | `expected a name` |
+
+Quoting is for macros. Without a form after it, a quote character is a name.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn main [] 'x)` | `unknown function: quote` |
+| `(defn main [] %x)` | `unknown function: unquote` |
+| `(defn main [] (+ ' 1))` | `unbound symbol: '` |
+
+What a macro makes is checked like what is written, on the line of the call.
+
+```clojure
+(defmacro m [x] `(+ %x true))
+(defn main []
+  (m 1))
+```
+
+```text
+x.slarp:3: error: expected Int, got Bool
+```
+
+```clojure
+(defmacro m [] (quote (nope)))
+(defn main [] (m))
+```
+
+```text
+x.slarp:2: error: unknown function: nope
+```
+
+```clojure
+(defmacro m [] (list (quote do) "\q" 0))
+(defn main [] (m))
+```
+
+```text
+x.slarp:2: error: unknown string escape
+```
+
+Also as the value of a global, or the size of its room.
+
+```clojure
+(defmacro m [] 42) (def x (m)) (def y (static Int (m))) (defmacro room [n] `(static Byte %n))
+(def z (room 8)) (defn main [] x)
+```
+
+```clojure
+(defmacro m [] (quote y))
+(def x (m))
+```
+
+```text
+x.slarp:2: error: def needs a literal or (static T n)
+```
+
+```clojure
+(defmacro m [] 5)
+(m)
+```
+
+```text
+x.slarp:2: error: bad top-level form
+```
+
+```clojure
+(defmacro m [] `(frob 1))
+(m)
+```
+
+```text
+x.slarp:2: error: unknown top-level form: frob
+```
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(do (def x 1) (def x 2))` | `already defined: x` |
+| `(do) (do (def x 1) (do (def y 2))) (defn main [] (+ x y))` | accepted |
+| `(do (defmacro a [] 1)) (defn main [] (a))` | accepted |
+
+Each expansion has its own x#, and a macro's names are those of its module.
+
+```clojure
+(defmacro m [x] `(let [v# %x] v))
+(defn main [] (m 1))
+```
+
+```text
+x.slarp:2: error: unbound symbol: v
+```
+
+```clojure
+(defmacro m [x] `(let [v# 1] %x))
+(defn f [] (+ 1 (let [v# true] (m v#))))
+```
+
+```text
+x.slarp:2: error: expected Int, got Bool
+```
+
+```clojure
+(defmodule M (def k 1) (defmacro m [] `k)) (def k true) (defn main [] (M.m))
+```
+
+```clojure
+(defmodule M (def k 1) (defmacro m [x] `(+ k %x))) (def k true)
+(defn main [] (M.m k))
+```
+
+```text
+x.slarp:2: error: expected Int, got Bool
+```
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule M (defmacro m [x] (quote k))) (defmodule M (def k 1)) (def k true) (defn main [] (M.m 1))` | accepted |
+
+A local binds the names that were written with it. A local of the caller is not what a macro means by that name, wherever the macro is.
+
+```clojure
+(defmodule M (def k 1) (defmacro m [] `k))
+(defn main [] (let [k true] (if k (M.m) 0)))
+```
+
+```clojure
+(def k 7) (defmacro m [] `k) (defn f [k] (if k (m) 0))
+```
+
+```clojure
+(def k 7) (defmacro m [] `k) (defn f [k] (+ (m) (if k 1 0)))
+```
+
+```clojure
+(def k true) (defmacro m [] `k)
+(defn f [k] (+ k (m)))
+```
+
+```text
+x.slarp:2: error: expected Int, got Bool
+```
+
+A local of a macro is not what the caller means by that name.
+
+```clojure
+(defmacro m [x] `(let [k true] (if k %x 0))) (defn f [] (let [k 2] (m k)))
+```
+
+```clojure
+(defmodule M (defmacro m [x] `(let [k 1] (+ k %x))))
+(defmodule N (def k true) (defn f [] (M.m k)))
+```
+
+```text
+x.slarp:2: error: expected Int, got Bool
+```
+
+```clojure
+(defmacro with-it [x body] `(let [it %x] %body))
+(defn main [] (with-it 1 (+ it 1)))
+```
+
+```text
+x.slarp:2: error: unbound symbol: it
+```
+
+```clojure
+(defmacro with [name x body] `(let [%name %x] %body))
+(defn main [] (with it 1 (+ it 1)))
+```
+
+```clojure
+(defmacro inc! [] `(set! i (+ i 1)))
+(defn main [] (let [i 0] (do (inc!) i)))
+```
+
+```text
+x.slarp:2: error: unbound symbol: i
+```
+
+```clojure
+(defmacro inc! [v] `(set! %v (+ %v 1)))
+(defn main [] (let [i 0] (do (inc! i) i)))
+```
+
+The name a local of a macro gets is not one the program wrote, nor one that is in scope, nor, for a local that makes way, one that was used before.
+
+```clojure
+(defmacro m [x] `(let [k true] (if k %x 0))) (defn f [] (let [k~1 2] (m k~1)))
+```
+
+```clojure
+(def k~1 2) (defmacro m [x] `(let [k true] (if k %x 0))) (defn f [] (m k~1))
+```
+
+```clojure
+(defmacro m [x y] `(let [k true] (if k %x %y))) (defmacro n [x] `(let [k 1] (+ k %x)))
+(defn f [] (m (n 1) 2))
+```
+
+```clojure
+(defmacro w [x] `(let [k true] (if k %x 0))) (def k true) (defmacro g [] `k)
+(defn f [] (let [k 5] (+ (w k) (if (g) k 0))))
+```
+
+```clojure
+(defmacro m [x] `(let [a#b true] (if a#b %x 0))) (defn f [] (let [a#b 5] (m a#b)))
+```
+
+A local that the program names like that comes later: the macro's makes way.
+
+```clojure
+(defmacro m [name] `(let [x 5] (let [%name true] (if %name x 0))))
+(defn main [] (m x~1))
+```
+
+```clojure
+(defmacro m [name] `(let [x 5] (let [%(Symbol.concat name 1) true] (if %(Symbol.concat name 1) x 0))))
+(defn main [] (m x~))
+```
+
+```clojure
+(defmacro m [name e] `(let [%name true] %e))
+(defn main [] (let [x~1 5] (m x~1 (+ x~1 1))))
+```
+
+```text
+x.slarp:2: error: expected Int, got Bool
+```
+
+A local with the name of a built-in form makes way for the form a macro means.
+
+```clojure
+(defmacro m [] `+)
+(defn main [] (let [+ 5] (m)))
+```
+
+```text
+x.slarp:2: error: unbound symbol: +
+```
+
+```clojure
+(defmacro m [x] `(+ %x 1))
+(defn main [] (let [+ 5] (m +)))
+```
+
+A built-in form is that also where a local of a macro has its name, and so are true and false.
+
+```clojure
+(defmacro rem [a b] `(let [mod %b] (mod %a mod))) (defn main [] (rem 7 3))
+```
+
+```clojure
+(defmacro m [] `(let [true 1] (if true 1 0))) (defn main [] (m))
+```
+
+Nor what another macro means by it.
+
+```clojure
+(defmacro inner [x] `(let [t 1] (+ t %x))) (defmacro outer [] `(let [t true] (inner (if t 1 0))))
+(defn f [] (outer))
+```
+
+```clojure
+(defmacro deff [name] `(defn %name [x] (+ x 1))) (deff f) (defn main [] (f 1))
+```
+
+Also when the macro is made by a macro: what its maker was given stays the caller's.
+
+```clojure
+(def t true) (defmacro gen [n e] `(defmacro %n [] '(let [t 1] (if %e t 0))))
+(gen m t) (defn main [] (m))
+```
+
+```clojure
+(defmacro gen [n e] `(defmacro %n [] '%e))
+(gen peek secret)
+(defmodule M (private secret) (def secret 9) (defn f [] (peek)))
+```
+
+```text
+x.slarp:3: error: unbound symbol: secret
+```
+
+Nor does it mean a local where the new macro is called, and the locals of the new macro are not its own.
+
+```clojure
+(def rate 3) (defmacro mk [name form] `(defmacro %name [] '%form)) (mk getrate rate)
+(defn main [] (let [rate true] (if rate (getrate) 0)))
+```
+
+```clojure
+(defmacro mk [name form] `(defmacro %name [] '%form)) (mk getrate rate)
+(defn main [] (let [rate 100] (getrate)))
+```
+
+```text
+x.slarp:2: error: unbound symbol: rate
+```
+
+```clojure
+(defmacro mk [name form] `(defmacro %name [] '%form)) (mk one (let [y 1] y))
+(defn main [] (let [y true] (if y (one) 0)))
+```
+
+```clojure
+(defmacro mk [name params body] `(defmacro %name %params (let [tmp true] %body))) (mk foo [tmp] tmp)
+(defn main [] (foo 7))
+```
+
+```clojure
+(defmacro mk [name params body] `(defmacro %name %params (let [tmp true] tmp))) (mk foo [tmp] tmp)
+(defn main [] (foo 7))
+```
+
+```text
+x.slarp:2: error: main must be (Fn [] Int) or (Fn [Int (Ptr (Ptr Byte))] Int), got (Fn [] Bool)
+```
+
+```clojure
+(defmacro mk [name params body] `(defmacro %name %params (let [tmp true] %body))) (mk foo [arg] tmp)
+(defn main [] (foo 7))
+```
+
+```text
+x.slarp:1: error: unbound symbol: tmp, in macro foo from x.slarp:2
+```
+
+A name with # is new in every expansion of the new macro too.
+
+```clojure
+(defmacro mk [name] `(defmacro %name [n a]
+  (cond (= n 0) a
+        (= n 2) (list 'let (array 't# 5) (list '%name 1 't#))
+        (list 'let (array 't# true) (list 'if 't# a 0)))))
+(mk w) (defn main [] (w 2 0))
+```
+
+```clojure
+(defmacro mk [name] `(defmacro %name [] (list 'let (array 't# true) (list '+ 't# 1))))
+(mk w) (defn main [] (w))
+```
+
+```text
+x.slarp:2: error: expected Int, got Bool
+```
+
+What the caller wrote means what it means there, wherever a macro puts it.
+
+```clojure
+(def k 1) (defmodule M (def k true)) (defmacro wrap [x] `(defmodule M (defn get [] %x)))
+(wrap k) (defn main [] (+ 0 (M.get)))
+```
+
+```clojure
+(defmodule M (private s) (def s 9)) (defmacro wrap [x] `(defmodule M (defn get [] %x)))
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(wrap M.s)` | `private: M.s` |
+| `(wrap s)` | `unbound symbol: s` |
+
+What a macro wrote, and what means nothing where the macro is, is looked up where it ended up. So a macro can define something and use it, in any module.
+
+```clojure
+(defmacro counter [] `(do (def n 0) (defn bump [] (set! n (+ n 1)))))
+(defmodule A (counter)) (defn main [] (do (A.bump) A.n))
+```
+
+```clojure
+(defmacro counter [] `(do (def n# 0) (defn bump [] (set! n# (+ n# 1)))))
+(defmodule A (counter)) (defn main [] (do (A.bump) 0))
+```
+
+What a macro defines is first of all for what it wrote with it, whatever else has that name: at the top level, or in a module in use.
+
+```clojure
+(def n true) (defmacro counter [] `(do (def n 0) (defn bump [] (set! n (+ n 1)))))
+(defmodule A (counter))
+```
+
+```clojure
+(defmacro mkm [n v] `(defmodule %n (def s %v) (defn g [] (set! s %v)))) (mkm Q true) (mkm R 2)
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(use Q) (defn main [] (do (R.g) 0))` | accepted |
+| `(use Q R) (defn main [] (do (R.g) 0))` | accepted |
+
+```clojure
+(defmacro mkt [n] `(defmodule %n (deftype T [v Int]) (defn make [] (T.init 1)))) (mkt Q) (mkt R) (use Q)
+(sig keep (Fn [R.T] R.T)) (defn keep [t] t) (defn main [] (let [t (keep (R.make))] 0))
+```
+
+```clojure
+(defmacro mkm [n] `(defmodule %n (private s) (def s 1) (defn g [] s))) (mkm Q) (use Q)
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn main [] (g))` | accepted |
+| `(defn main [] s)` | `private: Q.s` |
+
+What another macro defined there is not that: its own place comes first.
+
+```clojure
+(def n true) (defmacro a [] `(def n 0)) (defmacro b [] `(do (def other 0) (defn f [] (+ n 1))))
+(defmodule A (a) (b))
+```
+
+```text
+x.slarp:2: error: expected Int, got Bool
+```
+
+```clojure
+(defmacro a [] `(def n 0)) (defmacro b [] `(do (def other 0) (defn f [] (+ n 1))))
+(defmodule A (a) (b))
+```
+
+```clojure
+(defmodule M (defmacro m [] `secret) (private secret) (def secret 1) (defmacro leak [x] x))
+(defn main [] (+ (M.m) (M.leak M.secret)))
+```
+
+```text
+x.slarp:2: error: private: M.secret
+```
+
+A type that another macro defined there does not provide it either.
+
+```clojure
+(deftype T [v Bool]) (defmacro a [] `(deftype T [v Int])) (defmacro b [] `(do (def other 0) (defn f [] (T.init 1))))
+(defmodule A (a) (b))
+```
+
+```text
+x.slarp:2: error: expected Bool, got Int
+```
+
+```clojure
+(defmacro a [] `(deftype T [v Int])) (defmacro b [] `(do (def other 0) (defn f [] (T.init 1))))
+(defmodule A (a) (b))
+```
+
+A name with `#` is another one in every expansion, so a macro can define something twice.
+
+```clojure
+(defmacro counter [name] `(do (def n# 0) (defn %name [] (do (set! n# (+ n# 1)) n#))))
+(counter a) (counter b) (defn main [] (+ (a) (b)))
+```
+
+```clojure
+(defmacro counter [name] `(do (def n 0) (defn %name [] (do (set! n (+ n 1)) n))))
+(counter a) (counter b) (defn main [] (+ (a) (b)))
+```
+
+```text
+x.slarp:2: error: already defined: n
+```
+
+The macros of the library say what they need.
+
+```clojure
+(include "std/std.slarp")
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn main [] (do (for [i 0] ()) 0))` | `for needs [name from to]` |
+| `(defn main [] (do (foreach x ()) 0))` | `foreach needs [name &array]` |
+| `(defn unless [] 1)` | `already defined: unless` |
+| `(defn main [] (-> 1 ()))` | `-> needs a function in every step` |
+
+A number that is not a plain `Int` is a form like any other: a macro passes it on with its type, compares it and writes it, but does not calculate with it.
+
+```clojure
+(defmacro twice [x] `(+ %x %x)) (defn main [] (cast Int (twice 2u8)))
+```
+
+```clojure
+(defmacro twice [x] `(+ %x %x)) (defn main [] (twice 2u8))
+```
+
+```text
+x.slarp:1: error: main must be (Fn [] Int) or (Fn [Int (Ptr (Ptr Byte))] Int), got (Fn [] Byte)
+```
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmacro same [a b] (if (= a b) 1 true)) (defn main [] (+ (same 2u8 2u8) (same 1.5 1.5)))` | accepted |
+| `(defmacro same [a b] (if (= a b) 1 true)) (defn main [] (same 2u8 2u16))` | `main must be (Fn [] Int) or (Fn [Int (Ptr (Ptr Byte))] Int), got (Fn [] Bool)` |
+| `(defmacro same [a b] (if (= a b) 1 true)) (defn main [] (same 2u8 3u8))` | `main must be (Fn [] Int) or (Fn [Int (Ptr (Ptr Byte))] Int), got (Fn [] Bool)` |
+| `(defmacro m [x] (if (= (str x) "2u8") 1 true)) (defn main [] (m 2u8))` | accepted |
+| `(defmacro m [x] (if (= (str x) "2u8") 1 true)) (defn main [] (m 2u16))` | `main must be (Fn [] Int) or (Fn [Int (Ptr (Ptr Byte))] Int), got (Fn [] Bool)` |
+| `(defmacro m [x] (if (int? x) true 1)) (defn main [] (m 2u8))` | accepted |
+| `(defmacro m [x] (+ x 1)) (defn main [] (m 1.5))` | `bad argument in macro: +, in macro m from x.slarp:1` |
