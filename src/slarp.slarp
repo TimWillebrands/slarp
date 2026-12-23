@@ -9,6 +9,7 @@
 ; the commands are put together.
 (include "slarpc.slarp")
 (include "../std/cmd.slarp")
+(include "explain.slarp")
 
 (use Tables Output Source)
 
@@ -30,7 +31,11 @@
   (fatal "usage: slarp FILE [ARGUMENT ...]    run a program
        slarp com FILE [-o OUT]     compile it to an executable
        slarp mlir [FILE]           print the MLIR it compiles to, FILE or stdin
-FILE is Slarp, or MLIR if it ends in .mlir.
+       slarp check FILE            only look for errors, with the cause and the fix
+       slarp sigs FILE             print what it defines, with the types
+       slarp eval FILE EXPR ...    print what each expression is, with all that FILE defines
+       slarp test FILE             run its test- functions
+FILE is Slarp. To run or compile it can be MLIR, if it ends in .mlir.
 LLVM=/prefix picks an LLVM, SLARP_STD=/directory a standard library.
 SLARP_CACHE=/directory is where programs that run again are kept, off for nowhere.
 "))
@@ -90,18 +95,23 @@ SLARP_CACHE=/directory is where programs that run again are kept, off for nowher
             (set! going (and (not (is-program self-path)) (= (Pointer.get dirs end) \:)))
             (set! i (+ end 1)))))))
 
+; Put the path of what is next to this program in std-path. False if it cannot be found.
+(sig path-beside-self (Fn [(Ptr Byte) (Ptr Byte)] Bool))
+(defn path-beside-self [self name]
+  (do (if (< (last-index self \/) 0)
+        (search-path self)
+        (do (copy-text self-path 0 self (str-len self)) ()))
+      (if (is-program self-path)
+        (do (sys-realpath self-path std-path) ; through symlinks
+            (copy-text std-path (+ (last-index std-path \/) 1) name (str-len name))
+            true)
+        false)))
+
 ; Tell the compiler where std/ is, next to this program, unless the user did.
 (sig find-std (Fn [(Ptr Byte)] Unit))
 (defn find-std [self]
-  (when (is-empty (env-get "SLARP_STD"))
-    (do (if (< (last-index self \/) 0)
-          (search-path self)
-          (do (copy-text self-path 0 self (str-len self)) ()))
-        (when (is-program self-path)
-          (do (sys-realpath self-path std-path) ; through symlinks
-              (copy-text std-path (+ (last-index std-path \/) 1) "std" 3)
-              (sys-setenv "SLARP_STD" std-path 1)
-              ())))))
+  (when (and (is-empty (env-get "SLARP_STD")) (path-beside-self self "std"))
+    (do (sys-setenv "SLARP_STD" std-path 1) ())))
 
 (sig has-mlir (Fn [(Ptr Byte)] Bool))
 (defn has-mlir [prefix]
@@ -127,24 +137,30 @@ SLARP_CACHE=/directory is where programs that run again are kept, off for nowher
 
 ; ------------------------------------------------------------ from Slarp to LLVM IR
 
-; Compile the source on file descriptor `in` in another process, so that it can
-; give up at any time and so that its tables are gone afterwards.
-(sig start-compile (Fn [Int Int (Ptr Byte)] Int))
-(defn start-compile [in out path]
-  (let [pid (from-c-int (os-fork))]
-    (do (when (< pid 0) (fatal "slarp: cannot fork\n"))
-        (when (= pid 0)
-          (do (cmd-streams in out 2)
-              (sys-setenv "SLARP_FILE" path 1)
-              (compile)
-              (sys-exit 0)))
-        pid)))
-
 (sig open-source (Fn [(Ptr Byte)] Int))
 (defn open-source [path]
   (let [fd (file-open path)]
     (do (when (< fd 0) (fatal-name "slarp: cannot read " path))
         fd)))
+
+; Compile the source on file descriptor `in`, or if that is -1 the file `path`, in
+; another process, so that it can give up at any time and so that its tables are gone
+; afterwards. All it has to say goes to `err`.
+(sig start-compile (Fn [Int Int Int (Ptr Byte)] Int))
+(defn start-compile [in out err path]
+  (let [pid (from-c-int (os-fork))]
+    (do (when (< pid 0) (fatal "slarp: cannot fork\n"))
+        (when (= pid 0)
+          (do (cmd-streams in out err)
+              (when (< in 0)
+                (do (when (ends-in path ".mlir")
+                      (fatal-name "slarp: this is MLIR, only Slarp can be asked about: " path))
+                    (os-dup2 (open-source path) 0)
+                    ()))
+              (sys-setenv "SLARP_FILE" path 1)
+              (compile)
+              (sys-exit 0)))
+        pid)))
 
 ; A new file, open and still with its name, which is in temp-path.
 (sig make-temp (Fn [] Int))
@@ -174,7 +190,7 @@ SLARP_CACHE=/directory is where programs that run again are kept, off for nowher
     (if (ends-in path ".mlir")
       source
       (let [mlir (open-temp)]
-        (do (check-step (cmd-wait (start-compile source mlir path)) "the compiler")
+        (do (check-step (cmd-wait (start-compile source mlir 2 path)) "the compiler")
             (sys-close source)
             (sys-lseek mlir 0 0)
             mlir)))))
@@ -473,12 +489,13 @@ SLARP_CACHE=/directory is where programs that run again are kept, off for nowher
 
 ; ------------------------------------------------------------ commands
 
-; Become the program: the one in the cache if it is there, or else lli compiles
-; it in memory. It gets the arguments from `first` on, and stdin is still that of
-; the user. Argument 0 is the script from the cache, and what lli reads otherwise.
-(sig run-program (Fn [(Ptr Byte) Int (Ptr (Ptr Byte)) Int] Unit))
-(defn run-program [path argc argv first]
-  (let [mlir (to-mlir path) again false i first]
+; Become the program that this MLIR of `path` is: the one in the cache if it is
+; there, or else lli compiles it in memory. It gets the arguments from `first` on, and
+; stdin is still that of the user. Argument 0 is the script from the cache, and what
+; lli reads otherwise.
+(sig run-mlir (Fn [Int (Ptr Byte) Int (Ptr (Ptr Byte)) Int] Unit))
+(defn run-mlir [mlir path argc argv first]
+  (let [again false i first]
     (do (when (cache-entry mlir)
           (if (is-program cache-path)
             (when (is-cached mlir) (run-cached path argc argv first)) ; or it is of another program
@@ -511,6 +528,71 @@ SLARP_CACHE=/directory is where programs that run again are kept, off for nowher
         (cmd-arg out)
         (check-step (cmd-wait (cmd-start ir 1 2)) "clang"))))
 
+; ---- The commands that ask something about a program: see Ask and Sigs. What the
+; compiler says goes through here, to put the cause and the fix below it.
+
+(def page (static Byte 1000000)) ; docs/errors.md
+(def said (static Byte 65536))   ; the start of what the compiler said
+(def said-len 0)
+
+; Read all there is from fd, and give it to the user. What fits is kept in `said`.
+(sig pass-on (Fn [Int] Unit))
+(defn pass-on [fd]
+  (let [n 1]
+    (while (> n 0)
+      (let [to (if (< said-len 65536) (Pointer.add said said-len) key-buffer)
+            room (if (< said-len 65536) (- 65536 said-len) 65536)]
+        (do (set! n (sys-read fd to room))
+            (when (> n 0)
+              (do (sys-write 2 to n)
+                  (when (< said-len 65536) (set! said-len (+ said-len n))))))))))
+
+; Where `text` is in what the compiler said, or -1.
+(sig said-at (Fn [(Ptr Byte)] Int))
+(defn said-at [text]
+  (let [i 0 len (str-len text) found -1]
+    (do (while (and (< found 0) (<= (+ i len) said-len))
+          (do (when (Nodes.same-bytes (Pointer.add said i) text len) (set! found i))
+              (set! i (+ i 1))))
+        found)))
+
+; Put the cause and the fix below the error, if there is a docs/errors.md next to this
+; program and the message is in it.
+(sig explain (Fn [(Ptr Byte)] Unit))
+(defn explain [self]
+  (let [mark (said-at ": error: ") start (if (< mark 0) 7 (+ mark 9)) end start]
+    (when (and (or (>= mark 0) (= (said-at "slarp: ") 0)) (path-beside-self self "docs/errors.md"))
+      (let [fd (file-open std-path) len 0 n 1]
+        (when (>= fd 0)
+          (do (while (and (> n 0) (< len 1000000))
+                (do (set! n (sys-read fd (Pointer.add page len) (- 1000000 len)))
+                    (when (> n 0) (set! len (+ len n)))))
+              (sys-close fd)
+              (while (and (< end said-len) (/= (Pointer.get said end) \newline)) (set! end (+ end 1)))
+              (let [row (Explain.find-row page len (Pointer.add said start) (- end start) (< mark 0))]
+                (when (>= row 0) (Explain.write-row 2 page len row)))))))))
+
+; Compile a file to `out`, with what was asked about it. Only returns if that went well.
+(sig ask (Fn [(Ptr Byte) Int (Ptr Byte) Int] Unit))
+(defn ask [self what path out]
+  (do (set! Ask.asked what)
+      (pipe-open)
+      (let [pid (start-compile -1 out pipe-in path)]
+        (do (sys-close pipe-in)
+            (pass-on pipe-out)
+            (sys-close pipe-out)
+            (let [code (cmd-wait pid)]
+              (do (when (= code 1) (explain self))
+                  (check-step code "the compiler")))))))
+
+; Compile a program that was made for this, and become it. It has no arguments.
+(sig ask-and-run (Fn [(Ptr Byte) Int (Ptr Byte)] Unit))
+(defn ask-and-run [self what path]
+  (let [mlir (open-temp)]
+    (do (ask self what path mlir)
+        (sys-lseek mlir 0 0)
+        (run-mlir mlir path 0 cmd-null 0))))
+
 ; The path without its extension. That has to be a known one, or the executable
 ; would replace the source.
 (sig default-out (Fn [(Ptr Byte)] (Ptr Byte)))
@@ -540,5 +622,19 @@ SLARP_CACHE=/directory is where programs that run again are kept, off for nowher
                         (sys-setenv "SLARP_FILE" (Pointer.get argv 2) 1)
                         ()))
                   (compile))
-              (run-program command argc argv 2))
+              (cstr= command "check")
+              (do (when (/= argc 3) (usage))
+                  (ask (Pointer.get argv 0) Ask.for-program (Pointer.get argv 2) (file-create "/dev/null")))
+              (cstr= command "sigs")
+              (do (when (/= argc 3) (usage))
+                  (ask (Pointer.get argv 0) Ask.for-sigs (Pointer.get argv 2) 1))
+              (cstr= command "eval")
+              (do (when (< argc 4) (usage))
+                  (set! Ask.expression-count (- argc 3))
+                  (Pointer.set! Ask.expressions 0 (Pointer.add argv 3))
+                  (ask-and-run (Pointer.get argv 0) Ask.for-value (Pointer.get argv 2)))
+              (cstr= command "test")
+              (do (when (/= argc 3) (usage))
+                  (ask-and-run (Pointer.get argv 0) Ask.for-tests (Pointer.get argv 2)))
+              (run-mlir (to-mlir command) command argc argv 2))
         0)))

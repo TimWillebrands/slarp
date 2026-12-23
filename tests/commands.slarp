@@ -1,0 +1,224 @@
+; The commands that ask something about a program: check, sigs, eval and test. This
+; runs each of them as a user would, in a directory with small programs, and shows
+; what came out. From the root of the repository.
+(include "../std/std.slarp") ; tests/std.slarp is something else
+(include "../std/process.slarp")
+
+(register c-getpid (Fn [] Int32) "getpid")
+
+(defn str [c] (String.from-cstr c))
+(defn join [a b] (String.append-cstr @a b))
+(defn terminated [s] (Array.push-back @s (Int.to-byte 0)))
+
+(defn file [directory name text]
+  (assert (write-file (Array.unsafe-raw &(terminated &(join &(join directory "/") name))) &(str text))
+          "cannot write a program"))
+
+(defn root []
+  (let [out (Command.capture (sh pwd)) text (Capture.text &out)]
+    (String.slice text 0 (- (Array.length text) 1))))
+
+; Run this in the directory, with what it says on stderr as well.
+(defn shell [directory script]
+  (Command.capture (sh sh -c (join &(str "cd \"$1\" && PATH=\"$2:$PATH\" && { ") (Array.unsafe-raw &(terminated &(join &(str script) "\n} 2>&1"))))
+                       sh @directory (root))))
+
+(defn show-run [directory script]
+  (let [out (shell directory script)]
+    (do (print "$ ") (println script)
+        (String.print (Capture.text &out))
+        (print "exit ") (print-int @(Capture.code &out)) (println ""))))
+
+(defn write-programs [in]
+  (do
+    (file in "shop.slarp" "(include \"std.slarp\")
+(include \"stock.slarp\")
+(use Shop)
+(deftype File [fd Int])
+(deftype (Pair a b) [first a second b])
+(deftype Shape Dot (Circle [Int Float64]) (Label [(Array Byte)]))
+(sig close-file (Fn [(Ref File)] Unit))
+(defn close-file [f] (println \"closed\"))
+(implement drop File close-file)
+(def calls 0)
+(def table (static UInt16 4))
+(def ready true)
+(register c-abs (Fn [Int] Int) \"labs\")
+(defmacro defanswer [name n] `(defn %name [] %n))
+(defanswer answer 42)
+(defmodule Shop
+  (private secret)
+  (deftype Item [name (Array Byte) price Int])
+  (deftype Basket Empty (Full [(Array Item)]))
+  (defn secret [] 7)
+  (defn total [xs] (Array.reduce xs 0 (fn [n x] (+ n @x))))
+  (defmodule Tax (defn add [n] (+ n (secret)))))
+(defn discount [price percent] (- price (/ (* price percent) 100)))
+(defn both [f g x] (g (f x)))
+(sig first-of (Fn [(Ref (Pair left right))] (Ref left)))
+(defn first-of [p] (Pair.first p))
+(sig main (Fn [Int (Ptr (Ptr Byte))] Int))
+(defn main [argc argv] (do (println \"main ran\") argc))
+")
+    ; What it includes is not what it defines, and neither are the tests in there.
+    (file in "stock.slarp" "(def stocked 3)\n(defn test-stock [] false)\n")
+    (file in "typo.slarp" "(defn f [x] (+ x 1))\n(defn g [] (f \"a\"))\n")
+    (file in "open.slarp" "(defn f [x]\n  (+ x 1)\n")
+    (file in "copy.slarp" "(deftype File [fd Int])\n(defn c [f] ())\n(implement drop File c)\n(sig f (Fn [(Ref File)] File))\n(defn f [x] @x)\n")
+    (file in "own.slarp" "(defmacro m [] (macro-error \"words of my own\"))\n(defn f [] (m))\n")
+    ; Without the library, and with names and C functions that the commands need too.
+    (file in "bare.slarp" "(defn show [x] (- 0 x))
+(defn print [s] 1)
+(register write (Fn [Int8] Int8))
+(register f (Fn [] Int32) \"fork\")
+(defmodule M (private hidden test-hidden) (defn hidden [] 7) (defn test-hidden [] (= (hidden) 7)))
+(defn half [x] (/ x 2))
+(defn test-half [] (= (half 4) 1))
+")
+    (file in "empty.slarp" "")
+    (file in "none.slarp" "(defn f [x] x)\n(defn test-with [x] true)\n(defn test-three [] 3)\n")
+    (file in "tests.slarp" "(include \"shop.slarp\")
+(defn test-total [] (= (Shop.total &[1 2 3]) 6))
+(defn test-discount [] (= (discount 100 10) 91))
+(defn test-panic [] (do (panic \"on purpose\") true))
+(defn test-bounds [] (= @(Array.nth &[1 2] 7) 1))
+(defn test-exit [] (do (exit 0) true))
+(defn test-data [] [1 2 3])
+(defn test-with [x] (do (panic \"not a test\") x))
+(defmodule Count
+  (defn test-first [] (do (set! calls (+ calls 1)) (= calls 1)))
+  (defn test-again [] (test-first)))
+(defmacro deftest [name body] `(defn %name [] %body))
+(deftest test-made (Array.reduce &[true] true (fn [all x] (and all @x))))
+")
+    (file in "good.slarp" "(defn test-one [] true)\n(sig test-two (Fn [] Bool))\n(defn test-two [] (test-one))\n")))
+
+(defn checks [in]
+  (do
+    (show-run in "slarp check shop.slarp")
+    (show-run in "slarp check empty.slarp")
+    (show-run in "slarp check typo.slarp")
+    (show-run in "slarp typo.slarp")
+    (show-run in "slarp check open.slarp")
+    (show-run in "slarp check copy.slarp")
+    (show-run in "slarp check own.slarp")
+    (show-run in "slarp check nope.slarp")
+    (show-run in "slarp check .")
+    (show-run in "slarp check x.mlir")
+    (show-run in "slarp check 2>&1 | head -1")
+    (show-run in "slarp check typo.slarp shop.slarp 2>&1 | head -1")
+    ; A file by the name of a command.
+    (show-run in "cp shop.slarp check; slarp check check && slarp ./check a b")
+    ; No LLVM, and no directory for temporary files.
+    (show-run in "LLVM=/nope TMPDIR=/nope slarp check shop.slarp")
+    ; Without the page there is only the error.
+    (show-run in "mkdir bin; cp \"$(command -v slarp)\" bin/slarp; bin/slarp check typo.slarp")
+    (show-run in "slarp check typo.slarp <&-")
+    (show-run in "slarp check typo.slarp >&-")
+    (show-run in "slarp check typo.slarp 2>&-")
+    (show-run in "slarp check shop.slarp <&- >&- 2>&-")))
+
+(defn sigs [in]
+  (do
+    (show-run in "slarp sigs shop.slarp")
+    (show-run in "slarp sigs stock.slarp")
+    (show-run in "slarp sigs empty.slarp")
+    (show-run in "slarp sigs typo.slarp")
+    (show-run in "slarp sigs nope.slarp")
+    (show-run in "slarp sigs stock.slarp <&- 2>&-")
+    (show-run in "slarp sigs stock.slarp >&-")
+    ; It can be pasted back: with a sig for every function the program is the same.
+    (show-run in "slarp sigs shop.slarp | grep '(Fn ' | grep -v '^close-file\\|^c-abs\\|^main\\|^first-of' | sed 's/.*/(sig &)/' > with.slarp
+cat shop.slarp >> with.slarp; slarp sigs shop.slarp > one; slarp sigs with.slarp | cmp - one")))
+
+(defn evals [in]
+  (do
+    (show-run in "slarp eval shop.slarp '(Shop.total &[1 2 3])'")
+    ; Every kind of type.
+    (show-run in "slarp eval shop.slarp -7i16 1.5 true '()' '\\a' ready calls '(answer)' '[1 2]' '&[1 2]' '[[1] []]'")
+    (show-run in "slarp eval shop.slarp '(Shape.Dot)' '(Shape.Circle 1 0.5)' '(Item.init (String.from-cstr \"pike\") 3)' '(Pair.init 1 true)'")
+    (show-run in "slarp eval shop.slarp '(Basket.Full [(Item.init (String.from-cstr \"a\\n\") 2)])' '(the (Maybe Int) (Maybe.Nothing))'")
+    (show-run in "slarp eval shop.slarp '(File.init 3)' '&(File.init 4)' '[(File.init 5)]'")
+    (show-run in "slarp eval shop.slarp '(fn [x] (+ x 1))' '(let [n 2] (fn [x] (+ x n)))' '(Pointer.at Int 16)' '(println \"said\")'")
+    ; More than one: in order, in one process.
+    (show-run in "slarp eval shop.slarp '(set! calls 5)' '(+ calls stocked)'")
+    ; The main of the program is a function, and does not run by itself.
+    (show-run in "slarp eval shop.slarp '(main 3 (Pointer.at (Ptr Byte) 0))'")
+    ; Quotes, lines, comments, macros.
+    (show-run in "slarp eval shop.slarp '(String.from-cstr \"two\nlines \\\"quoted\\\"\")' '1 ; one' '(for [i 0 3] (print-int i))'")
+    (show-run in "slarp eval bare.slarp '(half 9)' '(show 3)' '[1 2]' '(print 0)'")
+    (show-run in "slarp eval empty.slarp '(+ 1 2)'")
+    ; Mistakes in the expression.
+    (show-run in "slarp eval shop.slarp '(discount 1)'")
+    (show-run in "slarp eval shop.slarp 1 '(+ 1\n  (nope 2))'")
+    (show-run in "slarp eval shop.slarp '(Shop.secret)'")
+    (show-run in "slarp eval shop.slarp '[]'")
+    (show-run in "slarp eval shop.slarp '1 2'")
+    (show-run in "slarp eval shop.slarp '(do 1 2)'")
+    (show-run in "slarp eval shop.slarp '1) (exit 9'")
+    (show-run in "slarp eval shop.slarp '(+ 1'")
+    (show-run in "slarp eval shop.slarp ''")
+    ; And in the program, or while it runs.
+    (show-run in "slarp eval typo.slarp 1")
+    (show-run in "slarp eval nope.slarp 1")
+    (show-run in "slarp eval shop.slarp 2>&1 | head -1")
+    (show-run in "slarp eval shop.slarp 1 '(do (panic \"on purpose\") 2)' 3")
+    (show-run in "slarp eval shop.slarp '(exit 4)'")
+    (show-run in "sh -c 'slarp eval shop.slarp \"@(Array.nth &[1] 1)\"; echo $?' 2> /dev/null") ; the shell has a word to say too
+    (show-run in "slarp eval shop.slarp '(String.= &(read-stdin) &[])' <&-")
+    (show-run in "slarp eval shop.slarp 1 >&-")
+    (show-run in "slarp eval shop.slarp 1 2>&-")))
+
+(defn runs [in]
+  (do
+    (show-run in "slarp test good.slarp")
+    (show-run in "slarp test tests.slarp 2> err")
+    (show-run in "grep '^panic\\|^test\\|^Count' err") ; lli may have a stack dump to add
+    (show-run in "slarp test bare.slarp")
+    (show-run in "slarp test none.slarp")
+    (show-run in "slarp test shop.slarp")
+    (show-run in "slarp test typo.slarp")
+    (show-run in "slarp test 2>&1 | head -1")
+    (show-run in "slarp test good.slarp <&- 2>&-")
+    (show-run in "slarp test good.slarp >&-")))
+
+; The third time an expression is an executable: no LLVM is needed any more.
+(defn cached [in]
+  (show-run in "export SLARP_CACHE=\"$PWD/cache\"
+slarp eval good.slarp '(+ 20 1)' && slarp eval good.slarp '(+ 20 1)'
+i=0; while [ $i -lt 1500 ] && [ \"$(ls cache | grep -c -v mlir)\" != 1 -o \"$(ls cache/*.busy 2> /dev/null)\" ]; do sleep 0.02; i=$((i + 1)); done
+LLVM=/nope slarp eval good.slarp '(+ 20 1)'; LLVM=/nope slarp eval good.slarp '(+ 20 2)' 2>&1 | grep -c cannot"))
+
+; Each part writes to a file, so that they can run at once.
+(defn main []
+  (let [here (String.append (str "build/commands-") &(Int.to-string (cast Int (c-getpid))))
+        parts 5 i 0]
+    (do (run rm -rf @&here)
+        (os-setenv "SLARP_CACHE" "off" 1)
+        (os-unsetenv "SLARP_FILE")
+        (while (< i parts)
+          (let [in (String.append (join &here "/") &(Int.to-string i)) pid 0]
+            (do (run mkdir -p @&in)
+                (set! pid (cmd-int (os-fork)))
+                (assert (>= pid 0) "cannot fork")
+                (when (= pid 0)
+                  (do (os-dup2 (file-create (Array.unsafe-raw &(terminated &(join &in ".out")))) 1)
+                      (write-programs &in)
+                      (cond (= i 0) (checks &in)
+                            (= i 1) (sigs &in)
+                            (= i 2) (evals &in)
+                            (= i 3) (runs &in)
+                            (cached &in))
+                      (os-exit 0)))
+                (set! i (+ i 1)))))
+        (set! i 0)
+        (while (< i parts)
+          (do (cmd-wait-pid -1) (assert (= cmd-code 0) "a part failed") (set! i (+ i 1))))
+        (set! i 0)
+        (while (< i parts)
+          (do (match (read-file (Array.unsafe-raw &(terminated &(join &(String.append (join &here "/") &(Int.to-string i)) ".out"))))
+                (Maybe.Just text) (String.print &text)
+                (Maybe.Nothing) (assert false "a part wrote nothing"))
+              (set! i (+ i 1))))
+        (run rm -rf @&here)
+        0)))

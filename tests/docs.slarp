@@ -2,6 +2,7 @@
 ; The documentation: the examples in README.md and docs/ work, compiler messages
 ; and library functions are explained, pages are listed and links go somewhere.
 (include "lib.slarp")
+(include "../src/explain.slarp") ; what `slarp check` finds a message with
 
 (def failures 0)
 
@@ -44,6 +45,25 @@
         (when (and (> high low) (= @(Array.nth message (- high 1)) \:)) (set! high (- high 1)))
         (String.slice message low high))))
 
+; Whether `slarp check` can say more about this message.
+(defn is-explained [errors message without-line]
+  (>= (Explain.find-row (Array.unsafe-raw errors) (Array.length errors)
+                        (Array.unsafe-raw message) (Array.length message) without-line)
+      0))
+
+; Every error that a test expects. Some messages are put together from parts, so that
+; check-messages does not see them. What a macro says itself has no fixed text.
+(defn check-expected [errors]
+  (let [mine @errors macros (read-text &(str "std/macros.slarp"))]
+    (foreach [check &(markdown-checks [] &(str "tests/errors.md"))]
+      (when (is-error (Check.expected check))
+        (let [line (until (Check.expected check) 0 "\n") mark (str ": error: ")
+              message (String.slice &line (+ (String.find &line &mark 0) 9) (Array.length &line))
+              own (join &[(str "macro-error \"") (String.replace &message &(str "\"") &(str "\\\""))])]
+          (when (not (or (>= (String.find (Check.input check) &own 0) 0) (>= (String.find &macros &own 0) 0)))
+            (need (is-explained &mine &message false)
+                  &(str "docs/errors.md") " has no row that slarp check finds for: " &message)))))))
+
 ; Every message that the source gives to a function whose name starts like this.
 (defn check-messages [source errors function]
   (let [page (str "docs/errors.md") start (str function) i (String.find source &start 0)]
@@ -51,10 +71,12 @@
       (let [at (message-at source i)]
         (do (when (>= at 0)
               (let [message (trimmed &(until source at "\""))]
-                (when (not (starts &message "usage: "))
+                (when (not (or (starts &message "usage: ") (is &message "")))
                   ; In backticks, as the row for it starts: not just somewhere in a sentence.
-                  (need (>= (String.find errors &(String.append (str "`") &message) 0) 0)
-                        &page " does not explain: " &message))))
+                  (do (need (>= (String.find errors &(String.append (str "`") &message) 0) 0)
+                            &page " does not explain: " &message)
+                      (need (is-explained errors &message (starts &(until source at "\"") "slarp: "))
+                            &page " has no row that slarp check finds for: " &message)))))
             (set! i (String.find source &start (+ i 1))))))))
 
 ; ------------------------------------------------------------ library
@@ -141,6 +163,38 @@
       (do (check-link page &(until text (+ i 2) ")"))
           (set! i (String.find text &start (+ i 1)))))))
 
+; ------------------------------------------------------------ commands
+
+; A program that starts with a line like "; shop.slarp" is a file by that name for the
+; ```sh blocks that start with "$ slarp". Those are what a terminal shows: commands after
+; a "$ ", and what each of them says. They run in one shell, in a directory with the
+; files. Any other ```sh block is not looked at.
+(defn session-script [block]
+  (let [script (str "cd build/docs-files && PATH=\"$OLDPWD:$PATH\" && exec 2>&1\ns=0\n")]
+    (do (foreach [line &(String.split block \newline)]
+          (when (starts line "$ ")
+            (set! script (join &[@&script (str "cat <<'END OF LINE'\n") @line (str "\nEND OF LINE\n(exit $s); ")
+                                 (String.slice line 2 (Array.length line)) (str "; s=$?\n")]))))
+        (String.append-cstr script "exit 0\n"))))
+
+(defn session-checks [before path]
+  (let [checks before in (str "") block (str "") number 0 opened 0]
+    (do (foreach [line &(String.split &(read-text path) \newline)]
+          (do (set! number (+ number 1))
+              (cond (not (starts line "```")) (set! block (Array.push-back (String.append block line) \newline))
+                    (= (Array.length &in) 0)
+                    (do (set! in (String.slice line 3 (Array.length line))) (set! block (str "")) (set! opened number))
+                    (do (when (and (is &in "clojure") (starts &block "; "))
+                          (let [name (until &block 2 "\n")]
+                            (when (and (has &name ".slarp") (not (has &name " ")))
+                              (write-text &(join &[(str "build/docs-files/") @&name]) &block))))
+                        (when (and (is &in "sh") (starts &block "$ slarp "))
+                          (set! checks (Array.push-back checks
+                            (Check.init (join &[@path (str ":") (Int.to-string opened)]) (str "sh %")
+                                        (session-script &block) (String.append-cstr @&block "exit 0\n") both))))
+                        (set! in (str ""))))))
+        checks)))
+
 ; ------------------------------------------------------------
 
 (defn check-page [page listed]
@@ -165,7 +219,9 @@
             (do (when (= (Array.length &(Array.filter &pages (fn [page] (wanted page &word)))) 0)
                   (do (say (join &[(str "no page is called that: ") @(Array.nth &words i)])) (exit 1)))
                 (set! i (+ i 1)))))
-        (set! checks (Array.reduce &pages [] (fn [all page] (page-checks all page))))
+        (fresh-directory "build/docs-files")
+        (fresh-directory "build/plugins")
+        (set! checks (Array.reduce &pages [] (fn [all page] (session-checks (page-checks all page) page))))
         (set! checks (Array.filter &checks (fn [check] (wanted (Check.name check) &words))))
         (Array.each &(String.split &(output-of (sh find src -name *.slarp)) \newline)
           (fn [path]
@@ -175,6 +231,7 @@
                     (check-messages &source &errors "(ifail")
                     (check-messages &source &errors "(fatal"))))))
         (check-messages &(read-text &(str "std/cmd.slarp")) &(read-text &(str "docs/errors.md")) "(os-write 2 \"cmd: ")
+        (check-expected &(read-text &(str "docs/errors.md")))
         (check-library "std/core.slarp" "c-")
         (check-library "std/cmd.slarp" "os-")
         (check-library "std/process.slarp" "os-")
