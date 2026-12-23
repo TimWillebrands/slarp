@@ -33,7 +33,7 @@ that is the compiler and then the executable. `run-program` in
 1. **Read.** Text becomes a table of nodes. `include` reads the other file on the spot. A line
    number also says which file it is in.
 2. **Expand.** `expand-program` runs every macro and writes every name in full. What it
-   leaves has no `defmodule`, `use`, `private` or `defmacro` in it, and the steps below
+   leaves has no `defmodule`, `use`, `private`, `sealed` or `defmacro` in it, and the steps below
    know nothing of them. See [Modules and macros, inside](#modules-and-macros-inside).
 3. **Declare.** First all types, then all globals and signatures. That is why order is free.
    The fields of a generic type are kept as terms with variables in them. Each type it is
@@ -73,6 +73,7 @@ Each part is a [module](modules.md) with a file of its own in `src/compiler/`.
 | `Expand.Eval` | [`expand/eval.slarp`](../src/compiler/expand/eval.slarp) | The evaluator that runs macros at compile time |
 | `Expand.Macros` | [`expand/macros.slarp`](../src/compiler/expand/macros.slarp) | A macro call becomes what the macro returns |
 | `Expand.Survey` | [`expand/survey.slarp`](../src/compiler/expand/survey.slarp) | First round over the program: what is defined, and where |
+| `Expand.Guard` | [`expand/guard.slarp`](../src/compiler/expand/guard.slarp) | What a sealed module keeps out, and what safe code cannot do |
 | `Expand.Flatten` | [`expand/flatten.slarp`](../src/compiler/expand/flatten.slarp) | Second round: open every defmodule, until only definitions are left |
 | `Expand.Walk` | [`expand/walk.slarp`](../src/compiler/expand/walk.slarp) | Third round: write every name in a body in full |
 | `Expand` | [`expand.slarp`](../src/compiler/expand.slarp) | Modules and macros: from here on the program is flat, with every name in full |
@@ -179,6 +180,18 @@ below zero. The steps after this one go by the name alone, so the walk gives a l
 another name, such as `total~7`, when it is a macro's, or when it has the name of
 something a macro means.
 
+A sealed module is a `defmodule` form, not a name. So `check-sealed` in `Expand.Guard` looks once, after
+everything is flat, at where each module, definition and macro stands (`ctx-within`). One thing cannot wait
+that long: a macro of the module that gives its names to a macro it got from its caller. `check-given`
+looks at that for each call: the name of the macro was there before (`older`), and the names were not.
+
+Safe code is what `include-safe` read. Every node knows whether safe code wrote it (`node-safe`, from `now-safe` when
+the node is made), as every name knows where it was written. While the evaluator is in code of safe code, everything it
+makes is safe code. `Source` reads those files after all others, so that what is trusted does not depend on the
+order. `Expand.Guard` then looks at three moments: `check-owners` at what safe code defines, before the walk, `check-name` and
+`check-set` at what its names mean, during it, and `check-forms` at the program that comes out. After that nothing is
+left of it, except that `gen-arith` has a safe division stop.
+
 Why not in MLIR? MLIR has nested modules, and can rewrite itself with patterns. But
 names and macros have to be settled before types are, and types before there is any MLIR
 to write. And a nested `module @Geo` does not get far: `func.call` cannot name a function
@@ -215,6 +228,9 @@ that it needs.
    takes a type, as `the` does, teach that to `scan-list` in `Gen.Closures` and to
    `ns-walk-list` in `Expand.Walk` as well. A new built-in type that is not a number goes
    in `ns-is-type-word` in `Expand.Names`.
+   Does it make or follow a raw pointer, call C, or skip a check? Then add it to `unsafe-form`, `unsafe-top` or
+   `unsafe-function`, at the top of `Expand.Guard`, and to the table in [Safe code](c.md#safe-code). The same goes for
+   a function in `std/` that believes what it is told about memory.
 3. For a new rule, add to [`tests/errors.md`](../tests/errors.md) a program that is rejected and a
    similar one that is accepted. Add to [`tests/mutants.md`](../tests/mutants.md) a change that
    takes the rule out of the compiler.

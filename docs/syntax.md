@@ -19,9 +19,11 @@ come before the types that contain them.
 | `(register name (Fn [Int] Int) "c_name")` | [C function](c.md). Without a string it has the same name, [without the module](modules.md#c-functions) |
 | `(export name "c_name")` | [Lets C call](c.md#export-a-function) the function. Without a string by the same name, without the module |
 | `(include "file.slarp")` | Reads that file here |
+| `(include-safe "file.slarp")` | The same, for a file you do not trust: [it cannot reach memory](c.md#safe-code) |
 | `(defmodule Name ...)` | [Module](modules.md): puts `Name.` in front of what is defined inside |
 | `(use Name)` | Lets you leave that prefix out, in this file or this module |
 | `(private name)` | In a module: only the module can name it |
+| `(sealed)` | In a module: [nothing outside its brackets adds to it](modules.md#sealed) |
 | `(defmacro name [a b] body)` | [Macro](macros.md): a function that runs in the compiler, on code |
 | `(defndynamic name [a b] body)` | A function that macros can call |
 | `(do ...)` | The top-level forms inside it. [For macros](macros.md#at-the-top-level) |
@@ -108,7 +110,7 @@ All take two arguments, except `not` and `bit-not`.
 Arithmetic keeps the operand type. Integer addition, subtraction and multiplication
 wrap at its width. Integer division rounds towards zero, so `(/ -7 2)` is `-3` and
 `(mod -7 2)` is `-1`. Avoid a zero divisor and dividing the smallest signed integer
-by `-1`. The compiler does not check these cases.
+by `-1`. The compiler does not check these cases, except in [safe code](c.md#safe-code).
 
 The `bit-` operators work on the bits of an integer of any width, and keep its type.
 `bit-shift-right` copies the sign of a signed integer into the bits that come free, and

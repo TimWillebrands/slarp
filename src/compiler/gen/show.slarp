@@ -1,7 +1,7 @@
 ; Code for show: the text of a value, as the program would write it.
 (defmodule Gen.Show
-  (use Tables Output Nodes Numbers Types Instructions Layout Expressions Helpers)
-  (private max-shows show-count show-type show-asked ask-show emit-show emit-show-byte
+  (use Tables Output Nodes Numbers Types Instructions Layout Expressions Helpers Expand.State Expand.Guard)
+  (private max-shows show-count show-type show-asked ask-show emit-show emit-show-byte is-closed
            emit-show-text emit-show-number emit-show-float emit-show-array emit-show-variant
            emit-show-data emit-show-fn emit-show-names emit-show-support emit-float-support)
 
@@ -108,6 +108,18 @@
                 (set! f (+ f 1))))
           (emit-show-byte \)))))
 
+  ; Nobody outside a sealed module can look inside a type that is private there,
+  ; and show would be a way around that. Such a type shows as <Its.Name>.
+  (sig is-closed (Fn [Int] Bool))
+  (defn is-closed [t]
+    (let [s (ty-arg t) i 0 found false]
+      (do (when (> (Pointer.get ns-private s) 0)
+            (while (and (not found) (< i sealed-count))
+              (do (set! found (in-module (Pointer.get sym-off s) (Pointer.get sym-len s) false
+                                         (Pointer.get sealed-ctx i)))
+                  (set! i (+ i 1)))))
+          found)))
+
   (sig emit-show-data (Fn [Int Int] Unit))
   (defn emit-show-data [p t]
     (let [v (Pointer.get type-variant t) end (+ v (Pointer.get type-variants t))]
@@ -140,6 +152,10 @@
               (numeric t) (emit-show-number p t)
               (= (ty-kind t) ty-array) (emit-show-array p t)
               (= (ty-kind t) ty-fn) (emit-show-text ".show.fn" -1 4)
+              (and (is-data t) (is-closed t))
+              (do (emit-show-byte \<)
+                  (emit-show-text ".show.closed" t (Pointer.get sym-len (ty-arg t)))
+                  (emit-show-byte \>))
               (is-data t) (emit-show-data p t)
               (is-ref t) (emit-show (emit-load p t) (ty-arg t) 2)
               (let [x (emit-load p t)] ; a raw pointer, of which only the address is known
@@ -152,15 +168,21 @@
   (defn emit-show-names [t]
     (when (is-data t)
       (let [v (Pointer.get type-variant t) end (+ v (Pointer.get type-variants t))]
-        (while (< v end)
-          (do (emit "llvm.mlir.global internal constant @\".show.name") (emit-int v) (emit "\"(\"(")
-              (emit-escaped-source (Pointer.get sym-off (ty-arg t)) (Pointer.get sym-len (ty-arg t)))
-              (when (= (ty-kind t) ty-sum)
-                (let [s (Pointer.get variant-sym v)]
-                  (do (put \.)
-                      (emit-escaped-source (Pointer.get sym-off s) (Pointer.get sym-len s)))))
-              (emit "\")\n")
-              (set! v (+ v 1)))))))
+        (do
+          (when (is-closed t)
+            (do (emit "llvm.mlir.global internal constant @\".show.closed") (emit-int t) (emit "\"(\"")
+                (emit-escaped-source (Pointer.get sym-off (ty-arg t)) (Pointer.get sym-len (ty-arg t)))
+                (emit "\")\n")
+                (set! v end)))
+          (while (< v end)
+            (do (emit "llvm.mlir.global internal constant @\".show.name") (emit-int v) (emit "\"(\"(")
+                (emit-escaped-source (Pointer.get sym-off (ty-arg t)) (Pointer.get sym-len (ty-arg t)))
+                (when (= (ty-kind t) ty-sum)
+                  (let [s (Pointer.get variant-sym v)]
+                    (do (put \.)
+                        (emit-escaped-source (Pointer.get sym-off s) (Pointer.get sym-len s)))))
+                (emit "\")\n")
+                (set! v (+ v 1))))))))
 
   (sig emit-show-support (Fn [] Unit))
   (defn emit-show-support []

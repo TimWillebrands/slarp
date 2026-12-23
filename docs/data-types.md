@@ -225,7 +225,8 @@ leaves `x` as it was. `(println-show &x)` from the library prints that, and a ne
 - `show` takes a reference, or a value that owns nothing: `(show 5)`. An array has to be lent,
   as `show` would otherwise use it up.
 - It shows what is [private](modules.md#private) too. Whoever has a value can see all of what is in it,
-  and all it refers to. Keep a secret out of what you hand out.
+  and all it refers to. The exception is a type that is private in a [sealed](modules.md#sealed)
+  module: that shows as `<Door.Key>`, so keep a secret in one of those.
 - It needs an [allocator](c.md#your-own-allocator), as every array does, and nothing else.
 - `show` is not a function value. Write `(fn [x] (show x))`.
 - A program can have a `show` of its own: a function, a macro, one in a module or a local. That is
