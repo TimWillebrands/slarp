@@ -224,6 +224,10 @@ More programs are in [`examples/`](../examples). They run in the tests, so they 
 2. Add it to [the topic list](README.md) with a one-line description.
 3. Run `./nob.slarp docs-test`.
 
+A `sh` block that starts with `$ slarp` runs too, and has to show what a terminal would: commands after `$ `, with
+their output. It finds a program of the same page that starts with its name, as `; shop.slarp`. Other `sh` blocks
+are not run.
+
 Link to other topics by file name, like `[Start](start.md)`.
 
 A `clojure` block has to be a whole program: it is compiled by the tests. Put a
