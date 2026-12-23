@@ -52,9 +52,17 @@ The number that `main` returns is the exit code.
 
 | Command | Does |
 | --- | --- |
-| `slarp x.slarp a b` | Compiles in memory and runs, with arguments `a` and `b`. Leaves no files |
+| `slarp x.slarp a b` | Compiles in memory and runs, with arguments `a` and `b` |
 | `slarp com x.slarp -o x` | Makes an executable. That takes longer, but it is optimised |
 | `slarp mlir x.slarp` | Prints the MLIR. Reads stdin without a file |
+
+A script that runs a second time without a change is compiled in the background, as
+`slarp com` would. From the third time on that executable runs: it starts in a few
+milliseconds and is optimised. Change the script, what it includes or the compiler, and
+it starts over. The executables are in `~/.cache/slarp`, or in `$XDG_CACHE_HOME/slarp`,
+and go when they were not used for 30 days. `SLARP_CACHE=/directory` picks another place,
+which has to be yours alone: what is in it runs as you. `SLARP_CACHE=off` keeps
+everything in memory.
 
 To run a program by its own name, put `slarp` in your `PATH`, as a symlink if you like, and
 start the file with a line for the system:

@@ -91,12 +91,14 @@ Everything is an expression, and every body is one expression.
 
 ## Operators
 
-All take two arguments, except `not`.
+All take two arguments, except `not` and `bit-not`.
 
 | Operators | On |
 | --- | --- |
 | `+` `-` `*` `/` | Two numbers of the same type |
 | `mod` | Two integers of the same type |
+| `bit-and` `bit-or` `bit-xor` `bit-shift-left` `bit-shift-right` | Two integers of the same type |
+| `bit-not` | One integer |
 | `=` `/=` `<` `<=` `>` `>=` | Two numbers of the same type or two `Bool` values |
 | `and` `or` `not` | `Bool` |
 
@@ -104,6 +106,32 @@ Arithmetic keeps the operand type. Integer addition, subtraction and multiplicat
 wrap at its width. Integer division rounds towards zero, so `(/ -7 2)` is `-3` and
 `(mod -7 2)` is `-1`. Avoid a zero divisor and dividing the smallest signed integer
 by `-1`. The compiler does not check these cases.
+
+The `bit-` operators work on the bits of an integer of any width, and keep its type.
+`bit-shift-right` copies the sign of a signed integer into the bits that come free, and
+puts zeroes there for an unsigned one. The number of places is counted modulo the width:
+shifting an `Int` by 64 shifts it by 0, by -1 by 63. Masks read best in
+[hexadecimal](numbers.md#choose-a-type).
+
+```clojure
+(include "std.slarp")
+
+(def readable 0x4)
+(def writable 0x2)
+
+(defn main []
+  (let [mode (bit-or readable writable) color 0xFF8800]
+    (do (print-int (bit-and mode writable)) (print " ")              ; is that bit set?
+        (print-int (bit-and mode (bit-not writable))) (print " ")    ; without it
+        (print-int (bit-and (bit-shift-right color 8) 0xFF)) (print " ") ; the middle byte
+        (print-int (bit-shift-left 1 10))
+        (println "")
+        0)))
+```
+
+```text
+2 4 136 1024
+```
 
 Floats use IEEE 754 single or double precision. `(/ 3.0 2.0)` gives `1.5`,
 `(/ 1.0 0.0)` gives infinity and `(/ 0.0 0.0)` gives NaN. Of the comparisons,

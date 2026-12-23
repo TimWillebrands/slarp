@@ -840,6 +840,113 @@ Also without inference.
 +(when false
 ```
 
+## bits: integers
+
+Also without inference.
+
+```diff
+-(when (and (bit-op h) (floating t))
++(when false
+```
+
+## bits: inferred integers
+
+```diff
+-(when (and (bit-op s) (floating t))
++(when false
+```
+
+## bits: integer bit-not
+
+Also without inference.
+
+```diff
+-(when (floating t) (die
++(when false (die
+```
+
+## bits: inferred integer bit-not
+
+```diff
+-(when (floating t) (ifail
++(when false (ifail
+```
+
+## bits: bit-not takes a number
+
+Also without inference.
+
+```diff
+-      (do (expect x t (line-of n))
+-          (when (floating t) (die
++      (do (when (floating t) (die
+```
+
+## bits: inferred bit-not takes a number
+
+```diff
+-      (do (expect-term x t (line-of n))
+-          (when (floating t) (ifail
++      (do (when (floating t) (ifail
+```
+
+## pointer: address of a pointer
+
+Also without inference.
+
+```diff
+-(when (/= (ty-kind (type-of p)) ty-ptr)
++(when false
+```
+
+## pointer: inferred address of a pointer
+
+```diff
+-(when (< (tm-open p ty-ptr) 0) (ifail-term (line-of n) "expected a pointer, got " p))
+-          t-int)))
++t-int)))
+```
+
+## pointer: an address is an Int
+
+Also without inference.
+
+```diff
+-(parse-pointee a)) i (gen-as (next a) t-int (line-of n))
++(parse-pointee a)) i (gen (next a))
+```
+
+## pointer: inferred address is an Int
+
+```diff
+-          (expect-term (infer (next a)) t-int (line-of n))
+-          (tm-make ty-ptr e))))
++          (tm-make ty-ptr e))))
+```
+
+## pointer: what is at an address
+
+Also without inference.
+
+```diff
+-(make-type ty-ptr (parse-pointee a))
++(make-type ty-ptr (parse-type a))
+```
+
+## pointer: inferred what is at an address
+
+```diff
+-(when (or (= e t-unit) (= (tm-kind-of e) ty-ref)) (ifail (line-of n) "bad type"))
++(when false (ifail (line-of n) "bad type"))
+```
+
+## pointer: a type is not captured
+
+```diff
+-                (or (or (node-is head "the") (node-is head "cast")) (node-is head "Pointer.at"))
++                (or (node-is head "the") (node-is head "cast"))
+```
+
 ## inference: recursion
 
 ```diff
@@ -1440,8 +1547,15 @@ Also without inference.
 ## names: cast takes a type
 
 ```diff
--                (or (= form f-the) (= form f-cast))
-+                (= form f-the)
+-                (or (or (= form f-the) (= form f-cast)) (= form f-pointer-at))
++                (or (= form f-the) (= form f-pointer-at))
+```
+
+## names: Pointer.at takes a type
+
+```diff
+-                (or (or (= form f-the) (= form f-cast)) (= form f-pointer-at))
++                (or (= form f-the) (= form f-cast))
 ```
 
 ## macro: a number keeps its type

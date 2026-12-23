@@ -1,7 +1,7 @@
 # Library
 
 `(include "std.slarp")` gives you everything on this page, except for
-[running programs](#running-programs). It is ordinary Slarp in [`std/`](../std), thin over C. What you do not use does not end up in your program.
+[running programs](#running-programs), which is `process.slarp`. It is ordinary Slarp in [`std/`](../std), thin over C. What you do not use does not end up in your program.
 
 `std.slarp` is `malloc.slarp`, the allocator, and `core.slarp`, the rest. With
 [your own allocator](c.md#your-own-allocator), include only `core.slarp`.
@@ -165,6 +165,16 @@ the same line. Add `(println "")` for a newline.
 Output is not buffered. Every call goes to the system, so build a String first if you
 print a lot.
 
+## Pointers
+
+For what C hands you. [C and raw memory](c.md#raw-memory) has the built-in forms.
+
+| Function | Type | |
+| --- | --- | --- |
+| `Pointer.null?` | `(Fn [(Ptr a)] Bool)` | Is it the null of C? |
+| `Pointer.null` | `(Fn [] (Ptr a))` | That null. What it points to follows from where it goes, or from `(the (Ptr Int) (Pointer.null))` |
+| `Pointer.eq` | `(Fn [(Ptr a) (Ptr a)] Bool)` | Do they point to the same place? |
+
 ## Input and files
 
 | Function | Type | |
@@ -217,9 +227,64 @@ can `set!` the locals around it, which a `fn` cannot.
 
 ## Running programs
 
-`(include "cmd.slarp")` is for scripts, after [nob.h](https://github.com/tsoding/nob.h). It does
-not come with `std.slarp` and does not need it: it allocates nothing. You collect the words
-of one command at a time, then run it.
+`(include "process.slarp")`, after `std.slarp`, runs other programs. Write a command as you
+would type it, and get a value: a `Command`. There is no shell in between. Every word is
+one argument exactly as it is, so a space or a `*` in a file name is just that.
+
+```clojure
+(include "std.slarp")
+(include "process.slarp")
+
+(defn main []
+  (let [name (String.from-cstr "two words") year 2026]
+    (do (run echo hello "to you" @&name (Int.to-string year))     ; its exit code
+        (print-int (run sh -c "exit 3")) (println "")
+        (let [sorted (Command.capture (pipe (sh printf "carp\neel\nbream\n") (sh sort) (sh head -2)))]
+          (do (String.print (Capture.text &sorted))
+              (print-int @(Capture.code &sorted)) (println "")))
+        0)))
+```
+
+```text
+hello to you two words 2026
+3
+bream
+carp
+0
+```
+
+| In `(sh ...)` and `(run ...)` | Is |
+| --- | --- |
+| A name or a whole number: `ls`, `-O2`, `src/x.c`, `7` | That text |
+| `"a string"` | That text, for what a name cannot be: with a space, `;`, quotes or brackets, a `.` in a number, or `&`, `@`, `%`, `'` or a backtick in front |
+| Anything else | Slarp that gives a String, which becomes one word: `(Int.to-string n)`, or `@&s` to keep `s` |
+
+| Form | Gives | |
+| --- | --- | --- |
+| `(sh ls -l src)` | `Command` | Nothing runs yet. It is a value: keep it, pass it, copy it with `@&` |
+| `(run ls -l src)` | `Int` | Runs it and waits. `(Command.run (sh ls -l src))` |
+| `(pipe a b c)` | `Command` | Of `Command`s: each reads what the one before it writes |
+
+| Function | Type | |
+| --- | --- | --- |
+| `Command.run` | `(Fn [Command] Int)` | Exit code, or 128 and the signal that stopped it. Of the last program in a pipe. 127 if it could not be started, which it also says on stderr |
+| `Command.capture` | `(Fn [Command] Capture)` | The same, and what it wrote to stdout: `Capture.code` and `Capture.text` |
+| `Command.exec` | `(Fn [Command] Unit)` | Becomes the command. Only returns if that fails |
+| `Command.of` | `(Fn [(Array (Array Byte))] Command)` | From words you already have. `sh` makes this |
+| `Command.pipe` | `(Fn [Command Command] Command)` | `pipe` makes this |
+
+The programs get the stdin and stderr of your program, and its stdout unless you capture
+that. `cmd-timeout` stops them after a number of seconds, as below.
+
+The rest of the file supports these: `Command.start`, `Command.wait`, `Command.exec-words`
+and `Command.close`.
+
+### Without allocating
+
+`(include "cmd.slarp")` is what `process.slarp` is built on, after
+[nob.h](https://github.com/tsoding/nob.h). It does not need `std.slarp`: it allocates
+nothing, so the compiler itself can use it. You collect the words of one command at a time
+in a buffer, then run it.
 
 ```clojure
 (include "cmd.slarp")

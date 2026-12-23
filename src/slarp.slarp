@@ -1,6 +1,9 @@
 ; slarp: run or compile a Slarp program.
 ;
-;   compile (a fork) | mlir-opt | mlir-translate > LLVM IR | lli, or clang
+;   compile (a fork) > MLIR | mlir-opt | mlir-translate > LLVM IR | lli, or clang
+;
+; A script that runs again unchanged skips all but the first step: see "programs
+; that run again".
 ;
 ; Slarp has no null, no library here and no formatting: see std/cmd.slarp for how
 ; the commands are put together.
@@ -14,6 +17,12 @@
 (register sys-lseek (Fn [Int Int Int] Int) "lseek")
 (register sys-access (Fn [(Ptr Byte) Int] Int) "access")
 (register sys-realpath (Fn [(Ptr Byte) (Ptr Byte)] (Ptr Byte)) "realpath")
+(register sys-rename (Fn [(Ptr Byte) (Ptr Byte)] Int) "rename")
+(register sys-mkdir (Fn [(Ptr Byte) Int] Int) "mkdir")
+(register sys-utimes (Fn [(Ptr Byte) (Ptr Byte)] Int) "utimes")
+(register sys-execv (Fn [(Ptr Byte) (Ptr (Ptr Byte))] Int) "execv")
+(register sys-setsid (Fn [] Int) "setsid")
+(register sys-getpid (Fn [] Int) "getpid")
 
 (sig usage (Fn [] Unit))
 (defn usage []
@@ -22,6 +31,7 @@
        slarp mlir [FILE]           print the MLIR it compiles to, FILE or stdin
 FILE is Slarp, or MLIR if it ends in .mlir.
 LLVM=/prefix picks an LLVM, SLARP_STD=/directory a standard library.
+SLARP_CACHE=/directory is where programs that run again are kept, off for nowhere.
 "))
 
 (sig fatal-name (Fn [(Ptr Byte) (Ptr Byte)] Unit))
@@ -50,6 +60,8 @@ LLVM=/prefix picks an LLVM, SLARP_STD=/directory a standard library.
 (def self-path (static Byte 5000))
 (def std-path (static Byte 5000))
 (def out-path (static Byte 5000))
+(def cache-path (static Byte 5000))
+(def other-path (static Byte 5000))
 
 ; Write the first len bytes of s at i, and a 0. Returns where that 0 is.
 (sig copy-text (Fn [(Ptr Byte) Int (Ptr Byte) Int] Int))
@@ -133,16 +145,19 @@ LLVM=/prefix picks an LLVM, SLARP_STD=/directory a standard library.
     (do (when (< fd 0) (fatal-name "slarp: cannot read " path))
         fd)))
 
-; A new file that is open but has no name any more, so it cannot be left behind.
-(sig open-temp (Fn [] Int))
-(defn open-temp []
+; A new file, open and still with its name, which is in temp-path.
+(sig make-temp (Fn [] Int))
+(defn make-temp []
   (let [set (env-get "TMPDIR") dir (if (is-empty set) "/tmp" set)
         n (copy-text temp-path 0 dir (str-len dir))]
     (do (copy-text temp-path n "/slarp-XXXXXX" 13)
         (let [fd (from-c-int (sys-mkstemp temp-path))]
           (do (when (< fd 0) (fatal-name "slarp: cannot write to " dir))
-              (sys-unlink temp-path)
               fd)))))
+
+; A new file that is open but has no name any more, so it cannot be left behind.
+(sig open-temp (Fn [] Int))
+(defn open-temp [] (let [fd (make-temp)] (do (sys-unlink temp-path) fd)))
 
 ; Stop if one of the steps failed. It has already said why, unless it crashed.
 (sig check-step (Fn [Int (Ptr Byte)] Unit))
@@ -150,44 +165,240 @@ LLVM=/prefix picks an LLVM, SLARP_STD=/directory a standard library.
   (do (when (> code 128) (fatal-name "slarp: this crashed: " name))
       (when (/= code 0) (sys-exit 1))))
 
-; Compile a file to LLVM IR. Returns the file descriptor to read that from.
-(sig to-llvm (Fn [(Ptr Byte)] Int))
-(defn to-llvm [path]
-  (let [source (open-source path) ir (open-temp) from source compiler 0]
-    (do (when (not (ends-in path ".mlir"))
-          (do (pipe-open)
-              (set! from pipe-out)
-              (set! compiler (start-compile source pipe-in path))
-              (sys-close pipe-in)
-              ()))
+; Compile a file to MLIR. Returns the file descriptor to read that from: the file
+; itself if it is MLIR already.
+(sig to-mlir (Fn [(Ptr Byte)] Int))
+(defn to-mlir [path]
+  (let [source (open-source path)]
+    (if (ends-in path ".mlir")
+      source
+      (let [mlir (open-temp)]
+        (do (check-step (cmd-wait (start-compile source mlir path)) "the compiler")
+            (sys-close source)
+            (sys-lseek mlir 0 0)
+            mlir)))))
+
+; The LLVM IR, once more: a file descriptor that reads it apart from the one
+; that to-llvm returns. -1 if nobody asked.
+(def ir-again -1)
+
+; From MLIR to LLVM IR. Returns the file descriptor to read that from. With
+; `twice`, ir-again is another.
+(sig to-llvm (Fn [Int Bool] Int))
+(defn to-llvm [mlir twice]
+  (let [ir (make-temp)]
+    (do (when twice (set! ir-again (file-open temp-path)))
+        (sys-unlink temp-path)
         (pipe-open)
         (llvm "mlir-opt")
         (cmd "--convert-scf-to-cf --convert-cf-to-llvm --convert-arith-to-llvm")
         (cmd "--convert-func-to-llvm --reconcile-unrealized-casts")
-        (let [opt (cmd-start from pipe-in 2) mlir pipe-out]
+        (let [opt (cmd-start mlir pipe-in 2) between pipe-out]
           (do (sys-close pipe-in)
               (llvm "mlir-translate")
               (cmd "--mlir-to-llvmir")
-              (let [translate (cmd-start mlir ir 2)]
-                (do (sys-close mlir)
-                    (sys-close source)
-                    (when (/= from source) (do (sys-close from) ()))
-                    (when (/= compiler 0) (check-step (cmd-wait compiler) "the compiler"))
+              (let [translate (cmd-start between ir 2)]
+                (do (sys-close between)
+                    (sys-close mlir)
                     (check-step (cmd-wait opt) "mlir-opt")
                     (check-step (cmd-wait translate) "mlir-translate")))))
         (sys-lseek ir 0 0)
         ir)))
 
+; ------------------------------------------------------------ programs that run again
+;
+; A script that runs for the second time without a change is compiled as
+; `slarp com` would, while it runs. From the third time on that executable runs
+; instead: no LLVM starts, and the code is optimised. What says that nothing
+; changed is the MLIR: the program, what it includes and the compiler, all in one.
+;
+; In the cache a program is slarp-KEY, with 32 hexadecimal digits. slarp-KEY.seen
+; says that it ran once, slarp-KEY.busy that it is being compiled or that this
+; failed, and slarp-KEY.PID is what the compiler is writing. A file is never written where it is used: it
+; gets its name when it is whole.
+
+(def key-buffer (static Byte 65536))
+(def key-low 0)
+(def key-high 0)
+
+; Read all of a file and make its key, then go back to its start. The key starts
+; at cache-version: give that another value when compile-later makes another
+; program of the same MLIR, so that what is in the cache is not taken for it.
+(def cache-version 1)
+
+(sig read-key (Fn [Int] Unit))
+(defn read-key [fd]
+  (let [n 1 total 0]
+    (do (set! key-low cache-version)
+        (set! key-high cache-version)
+        (while (> n 0)
+          (let [i 0]
+            (do (set! n (sys-read fd key-buffer 65536))
+                (while (< i n)
+                  (let [c (+ (Byte.to-int (Pointer.get key-buffer i)) 1)]
+                    (do (set! key-low (+ (* key-low 1099511628211) c))
+                        (set! key-high (+ (* key-high 998244359987710471) c))
+                        (set! i (+ i 1)))))
+                (when (> n 0) (set! total (+ total n))))))
+        (set! key-low (+ (* key-low 1099511628211) total))
+        (set! key-high (+ (* key-high 998244359987710471) total))
+        (sys-lseek fd 0 0)
+        ())))
+
+; Write the `count` lowest hexadecimal digits of n, which is not negative, at i.
+; Returns where they end.
+(sig copy-hex (Fn [(Ptr Byte) Int Int Int] Int))
+(defn copy-hex [to i n count]
+  (let [at (if (> count 1) (copy-hex to i (/ n 16) (- count 1)) i) d (mod n 16)]
+    (do (Pointer.set! to at (Int.to-byte (+ d (if (< d 10) 48 87))))
+        (Pointer.set! to (+ at 1) (Int.to-byte 0))
+        (+ at 1))))
+
+; Write n, which is not negative, in decimal at i. Returns where it ends.
+(sig copy-digits (Fn [(Ptr Byte) Int Int] Int))
+(defn copy-digits [to i n]
+  (let [at (if (>= n 10) (copy-digits to i (/ n 10)) i)]
+    (do (Pointer.set! to at (Int.to-byte (+ 48 (mod n 10))))
+        (Pointer.set! to (+ at 1) (Int.to-byte 0))
+        (+ at 1))))
+
+; All 16 digits of an Int, as two halves that are not negative.
+(sig copy-key (Fn [(Ptr Byte) Int Int] Int))
+(defn copy-key [to i n]
+  (let [low (mod (+ (mod n 4294967296) 4294967296) 4294967296)
+        high (mod (+ (/ (- n low) 4294967296) 4294967296) 4294967296)]
+    (copy-hex to (copy-hex to i high 8) low 8)))
+
+; Put the directory of the cache in cache-path. Returns how long it is, or -1 if
+; there is none.
+(sig cache-directory (Fn [] Int))
+(defn cache-directory []
+  (let [set (env-get "SLARP_CACHE") xdg (env-get "XDG_CACHE_HOME") home (env-get "HOME")]
+    (cond (cstr= set "off") -1
+          (not (is-empty set)) (copy-text cache-path 0 set (str-len set))
+          (not (is-empty xdg)) (copy-text cache-path (copy-text cache-path 0 xdg (str-len xdg)) "/slarp" 6)
+          (not (is-empty home))
+          (copy-text cache-path (copy-text cache-path 0 home (str-len home)) "/.cache/slarp" 13)
+          -1)))
+
+(def cache-directory-len 0)
+(def cache-key-end 0) ; where the key ends in cache-path
+
+; Make cache-path the place of the program with this MLIR. False if there is no cache.
+(sig cache-entry (Fn [Int] Bool))
+(defn cache-entry [mlir]
+  (let [n (cache-directory)]
+    (if (< n 0)
+      false
+      (do (read-key mlir)
+          (set! cache-directory-len n)
+          (set! cache-key-end
+                (copy-key cache-path (copy-key cache-path (copy-text cache-path n "/slarp-" 7) key-high) key-low))
+          true))))
+
+; The path of the program in the cache with this after it, in other-path.
+(sig cache-other (Fn [(Ptr Byte)] (Ptr Byte)))
+(defn cache-other [suffix]
+  (do (copy-text other-path (copy-text other-path 0 cache-path cache-key-end) suffix (str-len suffix))
+      other-path))
+
+; Make the directory of the cache, and those it is in, for the user only.
+(sig make-cache-directory (Fn [] Unit))
+(defn make-cache-directory []
+  (let [i 1]
+    (do (copy-text other-path 0 cache-path cache-directory-len)
+        (while (<= i cache-directory-len)
+          (do (when (or (= i cache-directory-len) (= (Pointer.get other-path i) \/))
+                (do (Pointer.set! other-path i (Int.to-byte 0))
+                    (sys-mkdir other-path 448) ; rwx------
+                    (when (< i cache-directory-len) (Pointer.set! other-path i \/))))
+              (set! i (+ i 1)))))))
+
+; Become the program in the cache, if it is there. It gets the arguments from
+; `first` on, and the path of the script as argument 0.
+(sig run-cached (Fn [(Ptr Byte) Int (Ptr (Ptr Byte)) Int] Unit))
+(defn run-cached [path argc argv first]
+  (when (is-program cache-path)
+    (let [i first]
+      (do (sys-utimes cache-path (Pointer.get cmd-null 0)) ; used now: stays for another 30 days
+          (cmd-arg path)
+          (while (< i argc)
+            (do (cmd-arg (Pointer.get argv i)) (set! i (+ i 1))))
+          (Pointer.set! cmd-argv cmd-argc (Pointer.get cmd-null 0))
+          (sys-execv cache-path cmd-argv)
+          (cmd-reset)))))
+
+; Has this program run before, and is nobody compiling it? Notes that it ran.
+(sig runs-again (Fn [] Bool))
+(defn runs-again []
+  (cond (= (from-c-int (sys-rename (cache-other ".seen") cache-busy)) 0) true
+        (= (from-c-int (sys-access cache-busy 0)) 0) false
+        (let [seen (cache-other ".seen") fd (file-create seen)]
+          (do (when (< fd 0)
+                (do (make-cache-directory) (set! fd (file-create (cache-other ".seen")))))
+              (when (>= fd 0) (do (sys-close fd) ()))
+              false))))
+
+(def cache-busy (static Byte 5000))
+
+; Compile the LLVM IR on this file descriptor to the program in the cache, in a
+; process that nobody waits for and that has nothing to do with the terminal.
+; Then delete what was not used for 30 days.
+(sig compile-later (Fn [Int] Unit))
+(defn compile-later [ir]
+  (let [pid (from-c-int (os-fork))]
+    (do (when (= pid 0)
+          (do (when (= (from-c-int (os-fork)) 0)
+                (let [null (file-create "/dev/null") i 3
+                      part (copy-text other-path 0 cache-path cache-key-end)]
+                  (do (sys-setsid)
+                      (os-dup2 ir 0)
+                      (os-dup2 null 1)
+                      (os-dup2 null 2)
+                      (while (< i 64) (do (os-close i) (set! i (+ i 1))))
+                      (copy-digits other-path (copy-text other-path part "." 1) (from-c-int (sys-getpid)))
+                      (cmd-reset)
+                      (llvm "clang")
+                      (cmd "-O2 -Wno-override-module -x ir - -o")
+                      (cmd-arg other-path)
+                      (if (= (cmd-wait (cmd-start 0 1 2)) 0)
+                        (do (sys-rename other-path cache-path)
+                            (sys-unlink cache-busy)
+                            (Pointer.set! cache-path cache-directory-len (Int.to-byte 0))
+                            (cmd "find")
+                            (cmd-arg cache-path)
+                            (cmd "-maxdepth 1 -type f -mtime +30 -name")
+                            (cmd-arg "slarp-")
+                            (set! i 0) ; only what has a name as this file gives it
+                            (while (< i 32) (do (cmd-more "[0-9a-f]") (set! i (+ i 1))))
+                            (cmd-more "*")
+                            (cmd "-delete")
+                            (cmd-wait (cmd-start 0 1 2))
+                            ())
+                        (do (sys-unlink other-path) ()))
+                      (os-exit 0))))
+              (os-exit 0)))
+        (cmd-wait pid)
+        ())))
+
 ; ------------------------------------------------------------ commands
 
-; Become the program: lli compiles it in memory. It gets the arguments from
-; `first` on, and stdin is still that of the user. Argument 0 is what lli reads.
+; Become the program: the one in the cache if it is there, or else lli compiles
+; it in memory. It gets the arguments from `first` on, and stdin is still that of
+; the user. Argument 0 is the script from the cache, and what lli reads otherwise.
 (sig run-program (Fn [(Ptr Byte) Int (Ptr (Ptr Byte)) Int] Unit))
 (defn run-program [path argc argv first]
-  (let [ir (to-llvm path) i first]
-    (do (llvm "lli")
-        (cmd-arg "/dev/fd/")
-        (cmd-digits ir)
+  (let [mlir (to-mlir path) cached (cache-entry mlir) again false i first]
+    (do (when cached
+          (do (run-cached path argc argv first)
+              (copy-text cache-busy 0 (cache-other ".busy") (+ cache-key-end 5))
+              (set! again (runs-again))))
+        (let [ir (to-llvm mlir again)]
+          (do (when (and again (>= ir-again 0)) (compile-later ir-again))
+              (when (>= ir-again 0) (do (sys-close ir-again) ()))
+              (llvm "lli")
+              (cmd-arg "/dev/fd/")
+              (cmd-digits ir)))
         (while (< i argc)
           (do (cmd-arg (Pointer.get argv i)) (set! i (+ i 1))))
         (cmd-exec)
@@ -202,7 +413,7 @@ LLVM=/prefix picks an LLVM, SLARP_STD=/directory a standard library.
 
 (sig compile-program (Fn [(Ptr Byte) (Ptr Byte)] Unit))
 (defn compile-program [path out]
-  (let [ir (to-llvm path)]
+  (let [ir (to-llvm (to-mlir path) false)]
     (do (llvm "clang")
         (cmd "-O2 -Wno-override-module -x ir - -o")
         (cmd-arg out)

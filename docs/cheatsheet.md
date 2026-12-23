@@ -90,8 +90,9 @@ Clojure and thinks like Carp, but it is neither: habits from both will mislead y
 
 ## Numbers
 
-`42` is an `Int`, `1.5` a `Float64`. Pick the width with a suffix, as in `-7i16`,
-`255u8`, `42u32` or `1.5f32`. Arithmetic takes two of the same type.
+`42` is an `Int`, `1.5` a `Float64`, `0xFF` an `Int` in hexadecimal. Pick the width with a
+suffix, as in `-7i16`, `255u8`, `42u32` or `1.5f32`. Arithmetic takes two of the same type, and so
+do `bit-and`, `bit-or`, `bit-xor`, `bit-shift-left` and `bit-shift-right`. `bit-not` takes one.
 Use `(+ (cast Float64 n) 0.5)` to add half to an integer.
 [All widths and conversions](numbers.md).
 
@@ -118,6 +119,9 @@ Use `(+ (cast Float64 n) 0.5)` to add half to an integer.
 | `(println s)` with a `String` | `(String.print &s)` | A literal is a C string, a `String` is an `(Array Byte)` |
 | `(set! a 1)` with `a` a parameter | `(let [b a] ...)`, then `set!` `b` | Parameters do not change |
 | `"%d"` or `(str n)` | `print-int`, `Int.to-string` | There is no formatting |
+| `(system "ls -l")` | `(run ls -l)`, with `process.slarp` | [A command is a value](library.md#running-programs), and no shell reads it |
+| `(run ls dir)` for the String `dir` | `(run ls @&dir)` | A name in a command is that word. Slarp starts at `@`, `&` or `(` |
+| `(= p q)` with pointers | `(Pointer.eq p q)`, `(Pointer.null? p)` | `=` is for numbers and `Bool` |
 | `(- x)` | `(- 0 x)` for `Int`, `(- 0.0 x)` for `Float64` | `-` takes two arguments of the same type |
 | `(+ 2u16 1)` | `(+ 2u16 1u16)` | A plain `1` is an `Int` |
 | `(print-float 1.5f32)` | `(print-float (cast Float64 1.5f32))` | `print-float` takes a `Float64` |

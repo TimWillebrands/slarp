@@ -1,0 +1,65 @@
+; A script that runs again unchanged is compiled while it runs the second time,
+; and that executable runs from the third time on. From the root of the repository.
+(include "../std/std.slarp") ; tests/std.slarp is something else
+(include "../std/process.slarp")
+
+(register c-getpid (Fn [] Int32) "getpid")
+(register c-chmod (Fn [(Ptr Byte) Int32] Int32) "chmod")
+
+(defn str [c] (String.from-cstr c))
+(defn join [a b] (String.append-cstr @a b))
+(defn terminated [s] (Array.push-back @s (Int.to-byte 0)))
+
+; Run the script with this cache, and show how that went.
+(defn script [cache path]
+  (let [out (Command.capture (sh env (String.append (str "SLARP_CACHE=") cache) ./slarp @path x))]
+    (do (print-int @(Capture.code &out)) (print " ")
+        (String.print (Capture.text &out)))))
+
+; What is in the cache: every name without its key, which is not the same for
+; every compiler.
+(defn listing [cache]
+  (let [names (String.split (Capture.text &(Command.capture (sh ls @cache))) \newline)]
+    (do (print "[")
+        (foreach [name &names]
+          (when (> (Array.length name) 0)
+            (do (print (if (and (String.at name 0 &(str "slarp-")) (>= (Array.length name) 38)) "KEY" "?"))
+                (String.print &(String.slice name 38 (Array.length name)))
+                (print " "))))
+        (println "]"))))
+
+(defn only-name [cache]
+  (let [text @(Capture.text &(Command.capture (sh ls @cache)))]
+    (String.slice &text 0 (- (Array.length &text) 1))))
+
+(defn main []
+  (let [id (Int.to-string (cast Int (c-getpid)))
+        cache (String.append (str "build/cache-") &id)
+        path (join &cache ".slarp")
+        tries 0]
+    (do (run rm -rf @&cache)
+        (assert (write-file (Array.unsafe-raw &(terminated &path))
+                            &(str "(include \"std.slarp\")
+(sig main (Fn [Int (Ptr (Ptr Byte))] Int))
+(defn main [argc argv] (do (print \"ran with \") (println (Pointer.get argv 1)) 3))\n"))
+                "cannot write the script")
+        (script &cache &path)                    ; as a script, and noted
+        (listing &cache)
+        (script &cache &path)                    ; as a script again, and compiled meanwhile
+        (while (and (< tries 1500) (/= (Array.length &(only-name &cache)) 38))
+          (do (run sleep "0.02") (set! tries (+ tries 1))))
+        (listing &cache)
+        (script &cache &path)                    ; the executable
+        ; That it is the file in the cache that runs: put another program there.
+        (let [program (String.append (join &cache "/") &(only-name &cache))]
+          (do (assert (write-file (Array.unsafe-raw &(terminated &program))
+                                  &(str "#!/bin/sh\necho from the cache: $1\nexit 4\n"))
+                      "cannot write to the cache")
+              (c-chmod (Array.unsafe-raw &(terminated &program)) 493i32)
+              (script &cache &path)
+              (script &(str "off") &path)        ; without a cache: the script itself
+              (listing &cache)
+              ; A cache that cannot be made is no cache.
+              (script &(join &path "/nope") &path)))
+        (run rm -rf @&cache @&path)
+        0)))

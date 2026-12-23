@@ -72,7 +72,7 @@ A new checker rule also needs an entry in `tests/mutants.md` that removes the ru
 
 The model has `Int`, `Bool`, `(Array Int)`, references to them, locals, temporaries, `let`, `do`, `if`, `while`, `set!`, `@`, `&`, `Array.length`, `Array.nth` and `Array.push-back`.
 
-Only `./nob.slarp test` covers numeric types other than `Int`, numeric literals, `cast`, `deftype`, generic data types, `match`, nested arrays, `Array.aset`, setters, parameters, `cond`, `when`, `and`, `or`, raw pointers, inference, generic functions, closures, references inside data types, arrays and closures, `include`, modules, macros and `std/`.
+Only `./nob.slarp test` covers numeric types other than `Int`, numeric literals, `cast`, the `bit-` operators, `Pointer.address` and `Pointer.at`, `process.slarp`, the cache of scripts, `deftype`, generic data types, `match`, nested arrays, `Array.aset`, setters, parameters, `cond`, `when`, `and`, `or`, raw pointers, inference, generic functions, closures, references inside data types, arrays and closures, `include`, modules, macros and `std/`.
 
 Nothing covers these.
 

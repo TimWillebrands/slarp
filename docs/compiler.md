@@ -6,10 +6,10 @@ around it. That connects these with pipes:
 
 | Step | By | Makes |
 | --- | --- | --- |
-| Compile | `slarp`, in a process of its own | MLIR |
+| Compile | `slarp`, in a process of its own | MLIR, in a file without a name |
 | Lower to the LLVM dialect | `mlir-opt` | MLIR |
 | Translate | `mlir-translate` | LLVM IR |
-| `slarp x.slarp` | `lli` | A running program |
+| `slarp x.slarp` | `lli`, or [the cache](start.md#scripts-and-executables) | A running program |
 | `slarp com x.slarp` | `clang -O2` | An executable |
 
 To see what happens in between, start with `slarp mlir x.slarp`. `slarp com x.mlir` takes it
@@ -20,6 +20,13 @@ from there.
 | `LLVM` | The LLVM, by its prefix | The usual places of Homebrew and apt |
 | `SLARP_STD` | The standard library | `std/` next to `slarp` |
 | `SLARP_FILE` | The path of a program on stdin, for errors and to find what it includes | `<stdin>`, and the current directory |
+| `SLARP_CACHE` | Where scripts that run again are kept as executables. `off` for nowhere | `$XDG_CACHE_HOME/slarp`, or `~/.cache/slarp` |
+
+A script only pays for LLVM when it is new. `slarp` makes a key of the MLIR, which is the
+program, what it includes and the compiler in one. The first run notes the key, the
+second compiles with `clang -O2` in a process that nobody waits for, and every run after
+that is the compiler and then the executable. `run-program` in
+[`src/slarp.slarp`](../src/slarp.slarp) has the details, and `./nob.slarp` is such a script itself.
 
 ## From source to MLIR
 

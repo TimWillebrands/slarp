@@ -80,7 +80,7 @@ For `argc` and older registrations that receive a C `int` as `Int`, use
 ## Command line arguments
 
 Give `main` the parameters that C has. The first argument is at 1. What is at 0 depends on
-how the program was started: for a script it is not its name.
+how the program was started: for a script it is its path, or a name that `lli` gave it.
 
 ```clojure
 (include "std.slarp")
@@ -105,12 +105,40 @@ how the program was started: for a script it is not its name.
 | `(Pointer.get p i)` | Reads element `i` |
 | `(Pointer.set! p i value)` | Writes it |
 | `(Pointer.add p i)` | Points `i` elements further |
+| `(Pointer.address p)` | The address it holds, as an `Int` |
+| `(Pointer.at T n)` | A `(Ptr T)` to address `n`, whatever is there |
 | `(def buf (static Byte 64))` | 64 zeroed bytes that are always there |
 
 Nothing is checked: not the bounds, not whether the memory is still there. Managed
 values cannot go through a pointer, because it owns nothing. Neither can values that
 [hold a reference](ownership.md#hold-a-reference), because nobody would know what they borrow.
-There is no null and no way to compare pointers, so let C do that where you need it.
+
+Slarp itself has no null. C does: `getenv` returns it for a variable that is not set.
+The [library](library.md#pointers) asks with `Pointer.null?`, makes one with `Pointer.null`
+and compares two pointers with `Pointer.eq`. All three are `Pointer.address` and `Pointer.at`
+underneath. Pointers do not compare with `=`: two texts that read the same are rarely at the same address.
+
+With an address you can look at the same memory as another type, or at memory that nobody
+gave you: the registers of a device, which have a fixed address.
+
+```clojure
+(include "std.slarp")
+(register c-getenv (Fn [(Ptr Byte)] (Ptr Byte)) "getenv")
+
+(def cells (static UInt16 2))
+
+(defn main []
+  (let [bytes (Pointer.at Byte (Pointer.address cells))]   ; the same memory, byte by byte
+    (do (Pointer.set! cells 1 (cast UInt16 0x1234))
+        (print-int (cast Int (Pointer.get bytes 2))) (print " ")  ; 0x34: the low byte is first
+        (print-int (- (Pointer.address (Pointer.add cells 1)) (Pointer.address cells)))
+        (println (if (Pointer.null? (c-getenv "NOT_SET_ANYWHERE")) " and no such variable" ""))
+        0)))
+```
+
+```text
+52 2 and no such variable
+```
 
 ## Your own allocator
 

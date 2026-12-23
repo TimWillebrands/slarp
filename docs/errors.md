@@ -43,9 +43,10 @@ macro made, or one that had the name of something a macro meant.
 | `cannot compare` | Only numbers and booleans compare | Compare fields, or `String.=` |
 | `expected a number, got` | A cast uses a non-numeric type | Use a [numeric type](numbers.md#choose-a-type) for both the input and result |
 | `mod needs integers` | Floating-point remainder | Use integer operands |
+| `bit operations need integers` | A [`bit-` operator](syntax.md#operators) on a float | `cast` to an integer type first |
 | `expected a reference, got` | `@`, or a function that wants `&` | |
 | `expected an array, got` | | |
-| `expected a pointer, got` | `Pointer.` functions work on a `(Ptr T)` | |
+| `expected a pointer, got` | `Pointer.` functions work on a `(Ptr T)`. A reference is not one | |
 | `expected a function, got`, `cannot call this` | The head of a list is not a function | |
 | `parameters do not match` | A `fn` has another number of parameters than its type | |
 | `parameters do not match sig` | Same, for `defn` and `sig` | |

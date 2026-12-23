@@ -164,6 +164,36 @@ Literals, operations and casts, in declared and in inferred functions.
 | `(cast Int true)` | `expected a number, got Bool` |
 | `(do (cast Bool 1) 0)` | `expected a number, got Bool` |
 | `(cast Int)` | `wrong number of arguments: cast` |
+| `(do (bit-and 3.0 2.0) 0)` | `bit operations need integers` |
+| `(do (bit-shift-left 1f32 2f32) 0)` | `bit operations need integers` |
+| `(do (bit-not 1.5) 0)` | `bit operations need integers` |
+| `(do (bit-or true false) 0)` | `expected Int, got Bool` |
+| `(do (bit-not true) 0)` | `expected Int, got Bool` |
+| `(do (bit-xor 1u8 1) 0)` | `expected Byte, got Int` |
+| `(do (bit-shift-right 1u16 1u8) 0)` | `expected UInt16, got Byte` |
+| `(bit-not 1 2)` | `wrong number of arguments: bit-not` |
+| `(bit-and 1)` | `wrong number of arguments: bit-and` |
+| `(bit-xor (bit-not p) (bit-shift-right (bit-or p 0x10) (bit-and p 0x3f)))` | accepted |
+| `0x` | `bad number` |
+| `0xfg` | `bad number` |
+| `-0x10` | `bad number` |
+| `0x10u8` | `bad number` |
+| `0x12345678901234567` | `integer literal too large` |
+| `0XaB` | `bad number` |
+| `(+ 0xffffffffffffffff (+ 0xaB 0x0))` | accepted |
+| `(Pointer.address p)` | `expected a pointer, got Int` |
+| `(Pointer.address &g)` | `expected a pointer, got (Ref Int)` |
+| `(Pointer.address)` | `wrong number of arguments: Pointer.address` |
+| `(- (Pointer.address (Pointer.add s 1)) (Pointer.address s))` | accepted |
+| `(do (Pointer.at Int true) 0)` | `expected Int, got Bool` |
+| `(do (Pointer.at Int 1u64) 0)` | `expected Int, got UInt64` |
+| `(do (Pointer.at Unit 0) 0)` | `bad type` |
+| `(do (Pointer.at (Ref Int) 0) 0)` | `bad type` |
+| `(do (Pointer.at Nope 0) 0)` | `bad type` |
+| `(do (Pointer.at Int) 0)` | `wrong number of arguments: Pointer.at` |
+| `(do (Pointer.get (Pointer.at (Array Int) 0) 0) 0)` | `needs an owner, cannot be used here: (Array Int)` |
+| `(Pointer.get (Pointer.at Int (Pointer.address s)) 0)` | accepted |
+| `(do (Pointer.set! (Pointer.at (Ptr Byte) (Pointer.address s)) 0 "x") 0)` | accepted |
 
 ```clojure
 ___
@@ -182,6 +212,24 @@ ___
 | `(defn bad [x] (do (mod 1f32 2f32) x))` | `mod needs integers` |
 | `(defn good [x] (do (cast UInt32 1) (mod 1i32 2i32) x))` | accepted |
 | `(defn bad [] (mod 1f32 2f32))` | `mod needs integers` |
+| `(defn bad [x] (do (bit-and 1f32 2f32) x))` | `bit operations need integers` |
+| `(defn bad [] (bit-shift-right 1.0 2.0))` | `bit operations need integers` |
+| `(defn bad [] (bit-not 1.5))` | `bit operations need integers` |
+| `(defn bad [x] (do (bit-not 1.5) x))` | `bit operations need integers` |
+| `(defn bad [x] (do (bit-not true) x))` | `expected Int, got Bool` |
+| `(defn bad [x] (do (Pointer.address 1) x))` | `expected a pointer, got Int` |
+| `(defn bad [x] (do (Pointer.at Int 1.5) x))` | `expected Int, got Float64` |
+| `(defn bad [x] (do (Pointer.at Unit 0) x))` | `bad type` |
+| `(defn main [] (let [Byte 5] ((fn [] (Pointer.address (Pointer.at Byte 0))))))` | accepted |
+| `(defn main [] (let [Byte 5] ((fn [] (Pointer.address (Pointer.at Byte Byte))))))` | `capturing needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)` |
+| `(defn bad [x] (bit-not (not x)))` | `expected Int, got Bool` |
+| `(defn good [x y] (bit-not (bit-or x (bit-shift-left y 1u8))))` | accepted |
+| `(defn bad [p] (Pointer.address (+ p 1)))` | `expected a pointer, got Int` |
+| `(defn good [p] (Pointer.address (Pointer.add p 1)))` | accepted |
+| `(defn bad [] (Pointer.at Int 1.5))` | `expected Int, got Float64` |
+| `(defn bad [n] (Pointer.at Unit n))` | `bad type` |
+| `(defn good [n] (Pointer.get (Pointer.at Float32 n) 0))` | accepted |
+| `(sig first (Fn [(Ptr a)] a)) (defn first [p] (Pointer.get (Pointer.at a (Pointer.address p)) 0))` | accepted |
 
 ```clojure
 (defn limits [] (do 000127i8 -128i8 255u8 65535u16 2147483647i32
@@ -200,6 +248,32 @@ x.slarp:1: error: expected Int, got Bool, in twice (Fn [Bool] Bool) from x.slarp
 ```clojure
 (defn twice [x] (+ x x))
 (defn main [] (cast Int (+ (twice 1.25) (cast Float64 (mod 7u32 2u32)))))
+```
+
+The bits of an integer, of any width. A generic function is checked for each type it is used with.
+
+```clojure
+(defn mask [x] (bit-and x (bit-not x)))
+(defn main [] (do (mask 1u8) (mask 1.5) 0))
+```
+
+```text
+x.slarp:1: error: bit operations need integers, in mask (Fn [Float64] Float64) from x.slarp:2
+```
+
+```clojure
+(defn flip [x] (bit-not x))
+(defn main [] (do (flip 1i16) (flip 2.5f32) 0))
+```
+
+```text
+x.slarp:1: error: bit operations need integers, in flip (Fn [Float32] Float32) from x.slarp:2
+```
+
+```clojure
+(defn mask [x] (bit-xor x (bit-shift-left x x)))
+(defn flip [x] (bit-not x))
+(defn main [] (+ (cast Int (mask 3u8)) (+ (mask 1) (cast Int (flip (flip 2i32))))))
 ```
 
 ## Ownership
@@ -1597,6 +1671,9 @@ ___
 | `(defmodule M (deftype Int32 [x Int])) (use M) (sig f (Fn [M.Int32] Int32)) (defn f [x] 1i32) (defn main [] (cast Int (f 1i32)))` | `expected M.Int32, got Int32` |
 | `(defmodule M (def Int32 5) (defn f [] (cast Int32 1)))` | accepted |
 | `(defmodule M (def Int32 5) (defn f [] (cast Int33 1)))` | `bad type` |
+| `(defmodule M (def Byte 5) (defn f [] (Pointer.at Byte Byte)))` | accepted |
+| `(defmodule M (deftype T [x Int]) (defn f [n] (Pointer.at T n))) (defn main [] (do (M.f 0) 0))` | accepted |
+| `(defmodule M (def Byte 5) (defn f [] (Pointer.at Bite 0)))` | `bad type` |
 | `(defmodule M (deftype (Pair a b) [first a second b]) (defn swap [p] (Pair.init @(Pair.second p) @(Pair.first p)))) (use M) (defn main [] @(Pair.first &(swap &(M.Pair.init true 40))))` | accepted |
 | `(defmodule M (private Pair) (deftype (Pair a b) [first a second b])) (sig f (Fn [(M.Pair Int Int)] Int)) (defn f [p] 1)` | `private: M.Pair` |
 | `(defmodule M (deftype a [x Int]) (deftype (Box a) [v a]))` | `bad deftype` |
