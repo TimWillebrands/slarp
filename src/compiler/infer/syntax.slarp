@@ -1,0 +1,109 @@
+; Type inference: types as they are written, with their variables.
+(defmodule Infer.Syntax
+  (use Tables Output Diagnostics Nodes Numbers Types Terms Errors)
+  (private find-scoped scoped-var parse-term-of parse-fn-term parse-data-term)
+
+  ; Is n a type variable: a lowercase name that is not a type?
+  (sig is-tyvar (Fn [Int] Bool))
+  (defn is-tyvar [n]
+    (and (= (kind n) k-sym)
+         (and (= (Pointer.get sym-typedef (value n)) 0)
+              (and (>= (Pointer.get src (Pointer.get sym-off (value n))) \a)
+                   (<= (Pointer.get src (Pointer.get sym-off (value n))) \z)))))
+
+  (sig has-tyvars (Fn [Int] Bool))
+  (defn has-tyvars [n]
+    (if (or (= (kind n) k-list) (= (kind n) k-arr))
+      (let [c (value n) found false]
+        (do (while (and (/= c 0) (not found))
+              (do (set! found (has-tyvars c)) (set! c (next c))))
+            found))
+      (is-tyvar n)))
+
+  ; Index in sv of the type variable in scope that is called s, or sv-count.
+  (sig find-scoped (Fn [Int] Int))
+  (defn find-scoped [s]
+    (let [i sv-base]
+      (do (while (and (< i sv-count) (/= (Pointer.get sv-sym i) s)) (set! i (+ i 1)))
+          i)))
+
+  (sig push-scoped (Fn [Int Int] Unit))
+  (defn push-scoped [s t]
+    (do (check-room sv-count max-scoped)
+        (Pointer.set! sv-sym sv-count s)
+        (Pointer.set! sv-term sv-count t)
+        (Pointer.set! sv-type sv-count -1)
+        (set! sv-count (+ sv-count 1))))
+
+  ; The term for type variable s, new on first use: the same name is the same
+  ; type throughout a sig, and throughout a function.
+  (sig scoped-var (Fn [Int] Int))
+  (defn scoped-var [s]
+    (let [i (find-scoped s)]
+      (do (when (= i sv-count)
+            (if sig-mode
+              (let [g (new-term tk-gen s)]
+                (do (Pointer.set! tm-b g (- i sv-base)) (push-scoped s g)))
+              (push-scoped s (new-var))))
+          (Pointer.get sv-term i))))
+
+  ; What gen takes symbol node n for, if it is a type variable of the function at
+  ; hand, or else -1.
+  (sig scoped-type (Fn [Int] Int))
+  (defn scoped-type [n]
+    (let [i (find-scoped (value n))]
+      (if (< i sv-count)
+        (do (when (= (Pointer.get sv-type i) -1)
+              (do (report-deferred) (die (line-of n) "cannot infer type, use the")))
+            (when (< (Pointer.get sv-type i) 0) (die (line-of n) "bad type"))
+            (Pointer.get sv-type i))
+        -1)))
+
+  ; parse-type, but to a term: type variables are allowed.
+  (sig parse-term (Fn [Int] Int))
+  (defn parse-term [n]
+    (cond (node-is n "Unit") t-unit
+          (node-is n "Bool") t-bool
+          (/= (number-type n) 0) (number-type n)
+          (form-is n "Ptr" 2) (parse-term-of n ty-ptr)
+          (form-is n "Ref" 2) (parse-term-of n ty-ref)
+          (form-is n "Array" 2) (parse-term-of n ty-array)
+          (form-is n "Fn" 3) (parse-fn-term n)
+          (/= (named-type n) 0) (parse-data-term n (named-type n))
+          (is-tyvar n) (scoped-var (value n))
+          (do (ifail (line-of n) "bad type") (new-var))))
+
+  (sig parse-term-of (Fn [Int Int] Int))
+  (defn parse-term-of [n k]
+    (let [e (tm-find (parse-term (next (value n))))]
+      (do (when (or (= e t-unit) (and (= k ty-ptr) (= (tm-kind-of e) ty-ref)))
+            (ifail (line-of n) "bad type"))
+          (set! inf-line (line-of n))
+          (tm-make k e))))
+
+  (sig parse-fn-term (Fn [Int] Int))
+  (defn parse-fn-term [n]
+    (let [args (next (value n)) p (value args) base ts-count]
+      (if (/= (kind args) k-arr)
+        (do (ifail (line-of n) "expected (Fn [args] ret)") (new-var))
+        (do (while (/= p 0)
+              (let [t (parse-term p)]
+                (do (when (= (tm-find t) t-unit) (ifail (line-of n) "bad type"))
+                    (ts-push t)
+                    (set! p (next p)))))
+            (tm-make-fn base (parse-term (next args)))))))
+
+  ; n names definition d.
+  (sig parse-data-term (Fn [Int Int] Int))
+  (defn parse-data-term [n d]
+    (let [a (type-args n) base ts-count]
+      (cond (not (type-args-fit n d))
+            (do (ifail-sym (line-of n) "wrong number of type arguments" (ty-arg d)) (new-var))
+            (= a 0) d
+            (do (while (/= a 0)
+                  (let [t (tm-find (parse-term a))]
+                    (do (when (or (= t t-unit) (= (tm-kind-of t) ty-ref)) (ifail (line-of a) "bad type"))
+                        (ts-push t)
+                        (set! a (next a)))))
+                (set! inf-line (line-of n))
+                (tm-make-applied (ty-kind d) base (ty-arg d)))))))

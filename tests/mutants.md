@@ -1,6 +1,6 @@
 # Broken compilers
 
-`./nob.slarp mutants` makes every change here to `src/slarpc.slarp`, one at a time, and
+`./nob.slarp mutants` makes every change here to the compiler in `src/`, one at a time, and
 requires the tests to notice. Each takes away a rule of the type and ownership checker, so one that
 survives is a rule that no test covers.
 
@@ -13,9 +13,9 @@ Inference finds most type errors too and reports what `gen` misses. Breaking a r
 shows without that. So the entries that say "Also without inference." get this change as well.
 
 ```diff
--            (define f)
--            (report-deferred)
-+            (define f)
+-              (define f)
+-              (report-deferred)
++              (define f)
 ```
 
 ## borrow check: env
@@ -70,7 +70,7 @@ shows without that. So the entries that say "Also without inference." get this c
 ## branch swap
 
 ```diff
--            (Pointer.set! env-moved i saved)
+-              (Pointer.set! env-moved i saved)
 ```
 
 ## branch merge
@@ -83,41 +83,41 @@ shows without that. So the entries that say "Also without inference." get this c
 ## move: borrow check
 
 ```diff
--        (when (managed t) (check-unborrowed e (line-of n)))
+-          (when (managed t) (check-unborrowed e (line-of n)))
 ```
 
 ## move: zero slot
 
 ```diff
 -(do (emit-store (emit-zero t) slot)
--                    (Pointer.set! env-moved e true))
+-                      (Pointer.set! env-moved e true))
 +(Pointer.set! env-moved e true)
 ```
 
 ## read ref keeps borrow
 
 ```diff
--              (widen-borrow v (Pointer.get env-lo e) (Pointer.get env-hi e))
+-                (widen-borrow v (Pointer.get env-lo e) (Pointer.get env-hi e))
 ```
 
 ## read ref keeps inner borrow
 
 ```diff
--                (widen-inner v (Pointer.get env-in-lo e) (Pointer.get env-in-hi e)))
-+                ())
+-                  (widen-inner v (Pointer.get env-in-lo e) (Pointer.get env-in-hi e)))
++                  ())
 ```
 
 ## ref: inner borrow
 
 ```diff
--            (widen-inner v (Pointer.get env-lo e) (Pointer.get env-hi e))
+-              (widen-inner v (Pointer.get env-lo e) (Pointer.get env-hi e))
 ```
 
 ## ref: member keeps inner borrow
 
 ```diff
--        (widen-inner v (Pointer.get val-in-lo from) (Pointer.get val-in-hi from)))))
-+        ())))
+-          (widen-inner v (Pointer.get val-in-lo from) (Pointer.get val-in-hi from)))))
++          ())))
 ```
 
 ## copy borrows
@@ -138,15 +138,15 @@ shows without that. So the entries that say "Also without inference." get this c
 
 ```diff
 -(do (check-unmoved e (line-of n))
--              (emit-ref
+-                (emit-ref
 +(do (emit-ref
 ```
 
 ## set!: borrow check
 
 ```diff
--                  (when (or (managed (type-of v)) (or (overlaps (type-of v)) (borrows (type-of v))))
--                    (check-unborrowed e (line-of n)))
+-                    (when (or (managed (type-of v)) (or (overlaps (type-of v)) (borrows (type-of v))))
+-                      (check-unborrowed e (line-of n)))
 ```
 
 ## set!: borrower is borrowed
@@ -166,7 +166,7 @@ shows without that. So the entries that say "Also without inference." get this c
 ## set!: borrows
 
 ```diff
--                  (widen-local e v)
+-                    (widen-local e v)
 ```
 
 ## while: again
@@ -179,26 +179,26 @@ shows without that. So the entries that say "Also without inference." get this c
 ## while: until nothing changes
 
 ```diff
--              (gen-while n a)
-+              (gen-loop n a)
+-                (gen-while n a)
++                (gen-loop n a)
 ```
 
 ## while: lambdas once
 
 ```diff
--              (set! lambda-count lambdas)
+-                (set! lambda-count lambdas)
 ```
 
 ## while: slots once
 
 ```diff
--              (set! out-len out-mark)
+-                (set! out-len out-mark)
 ```
 
 ## set!: drop old
 
 ```diff
--                  (emit-drop (Pointer.get env-val e) (type-of v))
+-                    (emit-drop (Pointer.get env-val e) (type-of v))
 ```
 
 ## set!: type
@@ -213,7 +213,7 @@ Also without inference.
 ## set!: revives
 
 ```diff
--                  (Pointer.set! env-moved e false))
+-                    (Pointer.set! env-moved e false))
 +)
 ```
 
@@ -234,22 +234,22 @@ Also without inference.
 ## call: result borrows args
 
 ```diff
--                (when (borrows ret) (absorb-argument r (Pointer.get arg-val i)))
-+                (when (borrows ret) ())
+-                  (when (borrows ret) (absorb-argument r (Pointer.get arg-val i)))
++                  (when (borrows ret) ())
 ```
 
 ## C call: small integers are extended
 
 ```diff
--            (when (or (= p t-bool) (and (numeric p) (< (Pointer.get num-bits p) 32)))
-+            (when false
+-              (when (or (= p t-bool) (and (numeric p) (< (Pointer.get num-bits p) 32)))
++              (when false
 ```
 
 ## C call: extended by their sign
 
 ```diff
--              (emit (if (signed-int p) " {llvm.signext}" " {llvm.zeroext}")))
-+              (emit " {llvm.signext}"))
+-                (emit (if (signed-int p) " {llvm.signext}" " {llvm.zeroext}")))
++                (emit " {llvm.signext}"))
 ```
 
 ## register: result fits the arguments
@@ -262,10 +262,10 @@ Also without inference.
 ## register: any result that borrows
 
 ```diff
--    (when (borrows ret)
--      (while (< i (params-of ft))
-+    (when (is-ref ret)
-+      (while (< i (params-of ft))
+-      (when (borrows ret)
+-        (while (< i (params-of ft))
++      (when (is-ref ret)
++        (while (< i (params-of ft))
 ```
 
 ## call: only what fits
@@ -285,43 +285,43 @@ Also without inference.
 ## call: what an arg points to
 
 ```diff
--    (absorb-inner v x)
--    (absorb-value v x)
-+    ()
-+    (absorb-value v x)
+-      (absorb-inner v x)
+-      (absorb-value v x)
++      ()
++      (absorb-value v x)
 ```
 
 ## absorb: args
 
 ```diff
--            (absorb-value v (Pointer.get arg-val arg-count))
-+            ()
+-              (absorb-value v (Pointer.get arg-val arg-count))
++              ()
 ```
 
 ## push-back: pending array
 
 ```diff
 -array (push-arg (gen a)) t (type-of array)]
--    (do
--      (check-array n t)
--      (let [x 
+-      (do
+-        (check-array n t)
+-        (let [x 
 +array (gen a) t (type-of array)]
-+    (do
-+      (check-array n t)
-+      (let [x 
++      (do
++        (check-array n t)
++        (let [x 
 ```
 
 ## aset: pending array
 
 ```diff
 -array (push-arg (gen a)) t (type-of array)]
--    (do
--      (check-array n t)
--      (let [i 
+-      (do
+-        (check-array n t)
+-        (let [i 
 +array (gen a) t (type-of array)]
-+    (do
-+      (check-array n t)
-+      (let [i 
++      (do
++        (check-array n t)
++        (let [i 
 ```
 
 ## set-field: pending
@@ -334,7 +334,7 @@ Also without inference.
 ## match: field borrows
 
 ```diff
--                      (absorb-value v r)
+-                        (absorb-value v r)
 ```
 
 ## nth: result borrows
@@ -348,9 +348,9 @@ Also without inference.
 
 ```diff
 -r (push-arg (gen-array-ref n a))
--        i
+-          i
 +r (gen-array-ref n a)
-+        i
++          i
 ```
 
 ## field: result borrows
@@ -377,11 +377,11 @@ Also without inference.
 ## aset!: managed
 
 ```diff
--    (do
--      (check-in-place n t)
--      (let [i (gen-as (next a) t-int
-+    (do
-+      (let [i (gen-as (next a) t-int
+-      (do
+-        (check-in-place n t)
+-        (let [i (gen-as (next a) t-int
++      (do
++        (let [i (gen-as (next a) t-int
 ```
 
 ## aset!: pending array
@@ -401,7 +401,7 @@ Also without inference.
 ## set-field!: managed
 
 ```diff
--      (check-in-place n (Pointer.get field-type f))
+-        (check-in-place n (Pointer.get field-type f))
 ```
 
 ## set-field!: pending
@@ -421,23 +421,23 @@ Also without inference.
 ## Pointer.get managed
 
 ```diff
--    (do (check-raw n t) (emit-load p t))
-+    (emit-load p t)
+-      (do (check-raw n t) (emit-load p t))
++      (emit-load p t)
 ```
 
 ## Pointer.set! managed
 
 ```diff
--    (do (check-raw n t)
--        (emit-store (gen-as
-+    (do (emit-store (gen-as
+-      (do (check-raw n t)
+-          (emit-store (gen-as
++      (do (emit-store (gen-as
 ```
 
 ## exhaustive
 
 ```diff
--            (when (not covered)
-+            (when false
+-              (when (not covered)
++              (when false
 ```
 
 ## call: arg types
@@ -463,9 +463,9 @@ Also without inference.
 Also without inference.
 
 ```diff
--            (expect y t (line-of n))
--            (emit-binary t-bool
-+            (emit-binary t-bool
+-              (expect y t (line-of n))
+-              (emit-binary t-bool
++              (emit-binary t-bool
 ```
 
 ## discard: drop
@@ -485,8 +485,8 @@ Also without inference.
 ## no borrows in raw memory
 
 ```diff
--      (when (borrows t) (die-type (line-of n) "holds a reference, cannot be used here: " t))
-+      ()
+-        (when (borrows t) (die-type (line-of n) "holds a reference, cannot be used here: " t))
++        ()
 ```
 
 ## no ref to ref
@@ -494,8 +494,8 @@ Also without inference.
 Also without inference.
 
 ```diff
--  (do (when (is-ref t) (die (line-of n) "cannot borrow a reference"))
-+  (do
+-    (do (when (is-ref t) (die (line-of n) "cannot borrow a reference"))
++    (do
 ```
 
 ## struct managed
@@ -508,29 +508,29 @@ Also without inference.
 ## params immutable
 
 ```diff
--                      (Pointer.set! env-mut (- env-count 1) false))
--                  (push-env (value p) v t false false))
--                (set! p (next p))
--                (set! v (+ v 1))))))
--      (let [v (gen (next params))]
--        (if (= ret t-unit)
--          (do (drop-value v)
--              (scope-end 0 0
-+                      ())
-+                  (push-env (value p) v t false false))
-+                (set! p (next p))
-+                (set! v (+ v 1))))))
-+      (let [v (gen (next params))]
-+        (if (= ret t-unit)
-+          (do (drop-value v)
-+              (scope-end 0 0
+-                        (Pointer.set! env-mut (- env-count 1) false))
+-                    (push-env (value p) v t false false))
+-                  (set! p (next p))
+-                  (set! v (+ v 1))))))
+-        (let [v (gen (next params))]
+-          (if (= ret t-unit)
+-            (do (drop-value v)
+-                (scope-end 0 0
++                        ())
++                    (push-env (value p) v t false false))
++                  (set! p (next p))
++                  (set! v (+ v 1))))))
++        (let [v (gen (next params))]
++          (if (= ret t-unit)
++            (do (drop-value v)
++                (scope-end 0 0
 ```
 
 ## sum: drop by tag
 
 ```diff
--                (do (emit-if-variant tag t v)
-+                (do (emit-if (emit-const t-bool 1))
+-                  (do (emit-if-variant tag t v)
++                  (do (emit-if (emit-const t-bool 1))
 ```
 
 ## struct: element size
@@ -564,7 +564,7 @@ Also without inference.
 ## closure: captures stay
 
 ```diff
--        (when (managed t) (check-not-captured e (line-of n)))
+-          (when (managed t) (check-not-captured e (line-of n)))
 ```
 
 ## closure: borrows captures
@@ -577,8 +577,8 @@ Also without inference.
 ## closure: result borrows from where it does
 
 ```diff
--          (do (absorb-inner v r)
-+          (do
+-            (do (absorb-inner v r)
++            (do
 ```
 
 ## closure: keeps what it owns
@@ -591,10 +591,10 @@ Also without inference.
 ## closure: type does not tell
 
 ```diff
--        (= (ty-kind t) ty-fn) true
--        (is-ref t)
-+        (= (ty-kind t) ty-fn) false
-+        (is-ref t)
+-          (= (ty-kind t) ty-fn) true
+-          (is-ref t)
++          (= (ty-kind t) ty-fn) false
++          (is-ref t)
 ```
 
 ## closure: pending callee
@@ -642,8 +642,8 @@ Also without inference.
 ## generic data: number of arguments
 
 ```diff
--  (and (= (chain-len (type-args n)) (params-of d))
-+  (and true
+-    (and (= (chain-len (type-args n)) (params-of d))
++    (and true
 ```
 
 ## generic data: arguments are stored
@@ -677,8 +677,8 @@ Also without inference.
 ## generic data: parameter names
 
 ```diff
--          (do (when (not (is-tyvar p)) (die (line-of f) "bad deftype"))
-+          (do
+-            (do (when (not (is-tyvar p)) (die (line-of f) "bad deftype"))
++            (do
 ```
 
 ## generic data: pattern of the type
@@ -698,8 +698,8 @@ Also without inference.
 ## data: held through an argument
 
 ```diff
--          (Pointer.set! param-inline (+ (Pointer.get type-param t) (Pointer.get tm-b r)) true)
-+          ()
+-            (Pointer.set! param-inline (+ (Pointer.get type-param t) (Pointer.get tm-b r)) true)
++            ()
 ```
 
 ## data: argument not held
@@ -712,10 +712,10 @@ Also without inference.
 ## data: endless instances
 
 ```diff
--        (when (>= same max-depth)
--          (die-sym inf-line
-+        (when false
-+          (die-sym inf-line
+-          (when (>= same max-depth)
+-            (die-sym inf-line
++          (when false
++            (die-sym inf-line
 ```
 
 ## data: managed by a field
@@ -785,7 +785,7 @@ Also without inference.
 
 ```diff
 -(do (expect x t (line-of n))
--            (expect y t (line-of n))
+-              (expect y t (line-of n))
 +(do (expect y t (line-of n))
 ```
 
@@ -794,9 +794,9 @@ Also without inference.
 Also without inference.
 
 ```diff
--            (expect y t (line-of n))
--            (when (and (sym-is h "mod")
-+            (when (and (sym-is h "mod")
+-              (expect y t (line-of n))
+-              (when (and (sym-is h "mod")
++              (when (and (sym-is h "mod")
 ```
 
 ## numeric: integer mod
@@ -850,24 +850,24 @@ Also without inference.
 ## inference: kept error
 
 ```diff
--          (do (report-deferred) (die (line-of n) "cannot infer type, use the")))
--        t)))
-+          (die (line-of n) "cannot infer type, use the"))
-+        t)))
+-            (do (report-deferred) (die (line-of n) "cannot infer type, use the")))
+-          t)))
++            (die (line-of n) "cannot infer type, use the"))
++          t)))
 ```
 
 ## inference: sig is general
 
 ```diff
--          (= (tm-kind-of a) tk-gen) false
-+          (= (tm-kind-of a) tk-gen) true
+-            (= (tm-kind-of a) tk-gen) false
++            (= (tm-kind-of a) tk-gen) true
 ```
 
 ## private
 
 ```diff
--                    (not (ns-inside c (Pointer.get sym-off t) (Pointer.get ns-private t)))))
-+                    false))
+-                      (not (ns-inside c (Pointer.get sym-off t) (Pointer.get ns-private t)))))
++                      false))
 ```
 
 ## private: what a type provides
@@ -880,547 +880,547 @@ Also without inference.
 ## private: for the module that says so
 
 ```diff
--                    (not (ns-inside c (Pointer.get sym-off t) (Pointer.get ns-private t)))))
-+                    (not (ns-inside c (Pointer.get sym-off t) (last-dot t)))))
+-                      (not (ns-inside c (Pointer.get sym-off t) (Pointer.get ns-private t)))))
++                      (not (ns-inside c (Pointer.get sym-off t) (last-dot t)))))
 ```
 
 ## private: also in a do
 
 ```diff
--            (node-is head "do")
--            (let [child (next head)]
--              (while (/= child 0) (do (ns-survey child c) (set! child (next child)))))
+-              (node-is head "do")
+-              (let [child (next head)]
+-                (while (/= child 0) (do (ns-survey child c) (set! child (next child)))))
 ```
 
 ## private: not asked of the head of a list
 
 ```diff
--      (if ns-quiet (set! ns-hushed true) (die-sym line "private" hidden)))))
-+      (die-sym line "private" hidden))))
+-        (if ns-quiet (set! ns-hushed true) (die-sym line "private" hidden)))))
++        (die-sym line "private" hidden))))
 ```
 
 ## private: only its own module
 
 ```diff
--              (or (= clen len) (= (Pointer.get src (+ coff len)) \.))))))
-+              true))))
+-                (or (= clen len) (= (Pointer.get src (+ coff len)) \.))))))
++                true))))
 ```
 
 ## private: has a definition
 
 ```diff
--        (ns-check-privates)
+-          (ns-check-privates)
 ```
 
 ## use: one module has the name
 
 ```diff
--                              (do (when (and (>= found 0) (/= q found))
-+                              (do (when false
+-                                (do (when (and (>= found 0) (/= q found))
++                                (do (when false
 ```
 
 ## use: module exists
 
 ```diff
--        (ns-check-uses)
+-          (ns-check-uses)
 ```
 
 ## use: for its own context
 
 ```diff
--          (let [at (Pointer.get ctx-uses level)]
-+          (let [at (if (= use-count 0) 0 1)]
+-            (let [at (Pointer.get ctx-uses level)]
++            (let [at (if (= use-count 0) 0 1)]
 ```
 
 ```diff
--                      (set! at (Pointer.get use-next (- at 1)))))
-+                      (set! at (if (< at use-count) (+ at 1) 0))))
+-                        (set! at (Pointer.get use-next (- at 1)))))
++                        (set! at (if (< at use-count) (+ at 1) 0))))
 ```
 
 ## use: top level first
 
 ```diff
--          (ns-fits s want mark) s
-+          (and (/= mark 0) (ns-fits s want mark)) s
+-            (ns-fits s want mark) s
++            (and (/= mark 0) (ns-fits s want mark)) s
 ```
 
 ## names: local wins
 
 ```diff
--                (if (>= local 0)
--                  (ns-use n local)
-+                (if false
-+                  (ns-use n local)
+-                  (if (>= local 0)
+-                    (ns-use n local)
++                  (if false
++                    (ns-use n local)
 ```
 
 ## names: a local binds what was written with it
 
 ```diff
--                              (= (Pointer.get ns-bound-mark i) mark))))
-+                              true)))
+-                                (= (Pointer.get ns-bound-mark i) mark))))
++                                true)))
 ```
 
 ## names: a local of a macro has its own name
 
 ```diff
--          (if (/= mark 0)
--            (Pointer.set! node-val n (ns-new-name (value n) false))
-+          (if false
-+            (Pointer.set! node-val n (ns-new-name (value n) false))
+-            (if (/= mark 0)
+-              (Pointer.set! node-val n (ns-new-name (value n) false))
++            (if false
++              (Pointer.set! node-val n (ns-new-name (value n) false))
 ```
 
 ## names: also one with a made name
 
 ```diff
--          (if (/= mark 0)
--            (Pointer.set! node-val n (ns-new-name (value n) false))
-+          (if (and (/= mark 0) (= (Pointer.get sym-serial (value n)) 0))
-+            (Pointer.set! node-val n (ns-new-name (value n) false))
+-            (if (/= mark 0)
+-              (Pointer.set! node-val n (ns-new-name (value n) false))
++            (if (and (/= mark 0) (= (Pointer.get sym-serial (value n)) 0))
++              (Pointer.set! node-val n (ns-new-name (value n) false))
 ```
 
 ## names: a made name makes way for a written one
 
 ```diff
--            (ns-keep-made (value n)))
-+            ())
+-              (ns-keep-made (value n)))
++              ())
 ```
 
 ## names: a form is a form
 
 ```diff
--              (/= form f-call) (ns-walk-all a)
+-                (/= form f-call) (ns-walk-all a)
 ```
 
 ## names: true is true
 
 ```diff
--        (cond (and (= k k-sym) (ns-is-literal (value n))) ()
--              (= k k-sym)
-+        (cond (= k k-sym)
+-          (cond (and (= k k-sym) (ns-is-literal (value n))) ()
+-                (= k k-sym)
++          (cond (= k k-sym)
 ```
 
 ## names: a built-in type is no macro
 
 ```diff
--                                 (= where in-type) (not (ns-is-type-word (value h)))
-+                                 (= where in-type) true
+-                                   (= where in-type) (not (ns-is-type-word (value h)))
++                                   (= where in-type) true
 ```
 
 ## names: a local is nothing in a type
 
 ```diff
--                                 (= where in-type) (not (ns-is-type-word (value h)))
-+                                 (= where in-type) (and (not (ns-is-type-word (value h))) (< (ns-bound-at h) 0))
+-                                   (= where in-type) (not (ns-is-type-word (value h)))
++                                   (= where in-type) (and (not (ns-is-type-word (value h))) (< (ns-bound-at h) 0))
 ```
 
 ## use: where a macro wrote it
 
 ```diff
--                            (if (= (Pointer.get node-ctx name) 0) c (Pointer.get node-ctx name)))
-+                            c)
+-                              (if (= (Pointer.get node-ctx name) 0) c (Pointer.get node-ctx name)))
++                              c)
 ```
 
 ## names: not a name in scope
 
 ```diff
--                  (when (or (>= q before) (and (not unused) (not (ns-in-scope q))))
-+                  (when (or (>= q before) (not unused))
+-                    (when (or (>= q before) (and (not unused) (not (ns-in-scope q))))
++                    (when (or (>= q before) (not unused))
 ```
 
 ## names: a new name for a local that makes way
 
 ```diff
--                  (when (or (>= q before) (and (not unused) (not (ns-in-scope q))))
-+                  (when (or (>= q before) (not (ns-in-scope q)))
+-                    (when (or (>= q before) (and (not unused) (not (ns-in-scope q))))
++                    (when (or (>= q before) (not (ns-in-scope q)))
 ```
 
 ## names: a local makes way for what a macro means
 
 ```diff
--                    (do (ns-keep-free r)
-+                    (do (when (/= (classify r) f-call) (ns-keep-free r))
+-                      (do (ns-keep-free r)
++                      (do (when (/= (classify r) f-call) (ns-keep-free r))
 ```
 
 ## names: also for a form
 
 ```diff
--                    (do (ns-keep-free r)
-+                    (do (when (= (classify r) f-call) (ns-keep-free r))
+-                      (do (ns-keep-free r)
++                      (do (when (= (classify r) f-call) (ns-keep-free r))
 ```
 
 ## names: so do its uses
 
 ```diff
--        (while (/= u 0)
--          (do (Pointer.set! node-val u fresh) (set! u (Pointer.get ns-use-next u)))))))
-+        ())))
+-          (while (/= u 0)
+-            (do (Pointer.set! node-val u fresh) (set! u (Pointer.get ns-use-next u)))))))
++          ())))
 ```
 
 ## names: a local hides a macro
 
 ```diff
--                                 (< (ns-bound-at h) 0)))
--                    (ns-head h (line-of n))
-+                                 true))
-+                    (ns-head h (line-of n))
+-                                   (< (ns-bound-at h) 0)))
+-                      (ns-head h (line-of n))
++                                   true))
++                      (ns-head h (line-of n))
 ```
 
 ## names: each expansion its own
 
 ```diff
--          (do (Pointer.set! node-mark c (+ mx-serial 1))
--              (Pointer.set! node-line c mx-line)))
-+          (do (Pointer.set! node-mark c 2)
-+              (Pointer.set! node-line c mx-line)))
+-            (do (Pointer.set! node-mark c (+ mx-serial 1))
+-                (Pointer.set! node-line c mx-line)))
++            (do (Pointer.set! node-mark c 2)
++                (Pointer.set! node-line c mx-line)))
 ```
 
 ## names: the caller's are the caller's
 
 ```diff
--              (when (= (Pointer.get node-ctx c) 0) (Pointer.set! node-ctx c cur-ctx))
--              (or (= k k-ref) (= k k-copy)) (Pointer.set! node-val c (mx-copy (value n) line))
-+              ()
-+              (or (= k k-ref) (= k k-copy)) (Pointer.set! node-val c (mx-copy (value n) line))
+-                (when (= (Pointer.get node-ctx c) 0) (Pointer.set! node-ctx c cur-ctx))
+-                (or (= k k-ref) (= k k-copy)) (Pointer.set! node-val c (mx-copy (value n) line))
++                ()
++                (or (= k k-ref) (= k k-copy)) (Pointer.set! node-val c (mx-copy (value n) line))
 ```
 
 ## names: a macro's can be where it ends up
 
 ```diff
--          (ns-resolve-in s cur-ctx want line 1)
--          r)))))
-+          r
-+          r)))))
+-            (ns-resolve-in s cur-ctx want line 1)
+-            r)))))
++            r
++            r)))))
 ```
 
 ## names: the caller's cannot
 
 ```diff
--                 (and (> mark 0) (not (ns-defined s want))))
-+                 (and true (not (ns-defined s want))))
+-                   (and (> mark 0) (not (ns-defined s want))))
++                   (and true (not (ns-defined s want))))
 ```
 
 ## names: nor what a macro's maker was given
 
 ```diff
--                 (and (> mark 0) (not (ns-defined s want))))
-+                 (and (/= mark 0) (not (ns-defined s want))))
+-                   (and (> mark 0) (not (ns-defined s want))))
++                   (and (/= mark 0) (not (ns-defined s want))))
 ```
 
 ## names: what a macro defined is its own first
 
 ```diff
--    (if (>= own 0)
--      own
-+    (if false
-+      own
+-      (if (>= own 0)
+-        own
++      (if false
++        own
 ```
 
 ## names: what another defined is not
 
 ```diff
--        (= (Pointer.get ns-def-mark q) mark) true
-+        true true
+-          (= (Pointer.get ns-def-mark q) mark) true
++          true true
 ```
 
 ## names: nor what the program defined
 
 ```diff
--  (if (= mark 0) (ns-defined q want) (ns-defined-by q want mark)))
-+  (ns-defined q want))
+-    (if (= mark 0) (ns-defined q want) (ns-defined-by q want mark)))
++    (ns-defined q want))
 ```
 
 ## names: a type a macro defined provides its own
 
 ```diff
--        (let [t (ns-member-of q)] (and (>= t 0) (= (Pointer.get ns-def-mark t) mark)))))
-+        false))
+-          (let [t (ns-member-of q)] (and (>= t 0) (= (Pointer.get ns-def-mark t) mark)))))
++          false))
 ```
 
 ## names: built-in types
 
 ```diff
--        (= want as-type) (ns-is-type-word s)
--        false))
-+        false))
+-          (= want as-type) (ns-is-type-word s)
+-          false))
++          false))
 ```
 
 ## names: symbols without macros
 
 ```diff
--      (text-end)
--      (read-top)))
-+      (text-end)
-+      (intern-keywords)
-+      (read-top)))
+-        (text-end)
+-        (read-top)))
++        (text-end)
++        (Expand.Names.intern-keywords)
++        (read-top)))
 ```
 
 ## use: not asked of a type
 
 ```diff
--                                    (if ns-quiet
--                                      (set! ns-hushed true)
--                                      (die-sym line "ambiguous, in more than one used module" s)))
-+                                    (die-sym line "ambiguous, in more than one used module" s))
+-                                      (if ns-quiet
+-                                        (set! ns-hushed true)
+-                                        (die-sym line "ambiguous, in more than one used module" s)))
++                                      (die-sym line "ambiguous, in more than one used module" s))
 ```
 
 ## use: module from the inside out
 
 ```diff
--      (do (when (< found 0) (set! found (ns-in-modules u (Pointer.get use-from i) as-module 0)))
-+      (do
+-        (do (when (< found 0) (set! found (ns-in-modules u (Pointer.get use-from i) as-module 0)))
++        (do
 ```
 
 ```diff
--          (when (and (< found 0) (not (ns-module-exists u)))
--            (set! found (ns-in-modules u c as-module 0)))
-+          ()
+-            (when (and (< found 0) (not (ns-module-exists u)))
+-              (set! found (ns-in-modules u c as-module 0)))
++            ()
 ```
 
 ## use: an empty module
 
 ```diff
--              (ns-note-module (Pointer.get sym-off q) (Pointer.get sym-len q))
+-                (ns-note-module (Pointer.get sym-off q) (Pointer.get sym-len q))
 ```
 
 ## names: local ends with its form
 
 ```diff
--              (ns-walk-all head))
--        (set! bound-count depth))))
-+              (ns-walk-all head)))))
+-                (ns-walk-all head))
+-          (set! bound-count depth))))
++                (ns-walk-all head)))))
 ```
 
 ## names: a type where a type goes
 
 ```diff
--        (= want as-type) false
+-          (= want as-type) false
 ```
 
 ## names: what a type has
 
 ```diff
--      (if (ns-has-member (Pointer.get ns-typeform t) (+ off (+ dot 1))
--                         (- (Pointer.get sym-len q) (+ dot 1)))
--        t
--        -1)
-+      t
+-        (if (ns-has-member (Pointer.get ns-typeform t) (+ off (+ dot 1))
+-                           (- (Pointer.get sym-len q) (+ dot 1)))
+-          t
+-          -1)
++        t
 ```
 
 ## names: register keeps the C name
 
 ```diff
--        (when (and (node-is (value f) "register") (/= q (ns-word (value name)))) (ns-keep-link f name))
+-          (when (and (node-is (value f) "register") (/= q (ns-word (value name)))) (ns-keep-link f name))
 ```
 
 ## macro: names of its module
 
 ```diff
--                    (mx-stamp (next params) c own other))))))))
-+                    ())))))))
+-                      (mx-stamp (next params) c own other))))))))
++                      ())))))))
 ```
 
 ## macro: what its maker was given is not its own
 
 ```diff
--    (do (cond (= mark own)
--              (do (Pointer.set! node-mark n 1)
-+    (do (cond true
-+              (do (Pointer.set! node-mark n 1)
+-      (do (cond (= mark own)
+-                (do (Pointer.set! node-mark n 1)
++      (do (cond true
++                (do (Pointer.set! node-mark n 1)
 ```
 
 ## macro: nor a local where it is called
 
 ```diff
--              (= mark 0) (Pointer.set! node-mark n other)
+-                (= mark 0) (Pointer.set! node-mark n other)
 ```
 
 ## macro: its parameters are its maker's or its caller's
 
 ```diff
--                    (mx-stamp params c own other)
+-                      (mx-stamp params c own other)
 ```
 
 ## macro: a name in it is its writer's
 
 ```diff
--                    (not (and (= (Pointer.get dy-sym i) s) (= (Pointer.get dy-mark i) mark))))
-+                    (/= (Pointer.get dy-sym i) s))
+-                      (not (and (= (Pointer.get dy-sym i) s) (= (Pointer.get dy-mark i) mark))))
++                      (/= (Pointer.get dy-sym i) s))
 ```
 
 ## macro: a function of the compiler keeps its name
 
 ```diff
--              (when (and (node-is (value f) "defndynamic") (/= (dy-classify word) d-call))
--                (die-sym (line-of f) "already defined" q))
+-                (when (and (node-is (value f) "defndynamic") (/= (dy-classify word) d-call))
+-                  (die-sym (line-of f) "already defined" q))
 ```
 
 ## macro: x# is new
 
 ```diff
--        (when (and (> len 1) (= (Pointer.get src (+ (Pointer.get sym-off s) (- len 1))) \#))
-+        (when false
+-          (when (and (> len 1) (= (Pointer.get src (+ (Pointer.get sym-off s) (- len 1))) \#))
++          (when false
 ```
 
 ## macro: too many arguments
 
 ```diff
--        (when (< i argc) (die-sym line "wrong number of arguments" who)))))
-+        ())))
+-          (when (< i argc) (die-sym line "wrong number of arguments" who)))))
++          ())))
 ```
 
 ## macro: name is free
 
 ```diff
--          (do (when (or (or (/= (ns-classify q) f-call) (ns-is-top word))
-+          (do (when (or (or false false)
+-            (do (when (or (or (/= (ns-classify q) f-call) (ns-is-top word))
++            (do (when (or (or false false)
 ```
 
 ## macro: no top-level word in a module
 
 ```diff
--          (do (when (or (or (/= (ns-classify q) f-call) (ns-is-top word))
-+          (do (when (or (or (/= (ns-classify q) f-call) (ns-is-top q))
+-            (do (when (or (or (/= (ns-classify q) f-call) (ns-is-top word))
++            (do (when (or (or (/= (ns-classify q) f-call) (ns-is-top q))
 ```
 
 ## macro: not also a function
 
 ```diff
--    (do (when (/= (Pointer.get ns-macro q) 0) (die-sym (line-of f) "already defined" q))
-+    (do
+-      (do (when (/= (Pointer.get ns-macro q) 0) (die-sym (line-of f) "already defined" q))
++      (do
 ```
 
 ## macro: defndynamic sees its own
 
 ```diff
--            (set! dy-base saved-count)
+-              (set! dy-base saved-count)
 ```
 
 ## macro: division by zero
 
 ```diff
--        (= b 0) (do (dy-bad n) n)
+-          (= b 0) (do (dy-bad n) n)
 ```
 
 ## macro: template depth
 
 ```diff
--        (when (> dy-depth max-dy-depth) (die (line-of t) "nested too deeply"))
+-          (when (> dy-depth max-dy-depth) (die (line-of t) "nested too deeply"))
 ```
 
 ## macro: depth of what it builds
 
 ```diff
--      (when (> mx-depth max-nesting) (die (line-of n) "nested too deeply"))
-+      ()
+-        (when (> mx-depth max-nesting) (die (line-of n) "nested too deeply"))
++        ()
 ```
 
 ## macro: forms compared
 
 ```diff
--        (check-room dy-steps max-dy-steps)
+-          (check-room dy-steps max-dy-steps)
 ```
 
 ## macro: one list is equal to itself
 
 ```diff
--                    (= (value a) (value b)) true
+-                      (= (value a) (value b)) true
 ```
 
 ## macro: and wants two Bools
 
 ```diff
--              (dy-bool (if (dy-truth n (dy-eval a)) (dy-truth n (dy-eval (next a))) false)))
-+              (if (dy-truth n (dy-eval a)) (dy-eval (next a)) (dy-bool false)))
+-                (dy-bool (if (dy-truth n (dy-eval a)) (dy-truth n (dy-eval (next a))) false)))
++                (if (dy-truth n (dy-eval a)) (dy-eval (next a)) (dy-bool false)))
 ```
 
 ## macro: or wants two Bools
 
 ```diff
--              (dy-bool (if (dy-truth n (dy-eval a)) true (dy-truth n (dy-eval (next a))))))
-+              (if (dy-truth n (dy-eval a)) (dy-bool true) (dy-eval (next a))))
+-                (dy-bool (if (dy-truth n (dy-eval a)) true (dy-truth n (dy-eval (next a))))))
++                (if (dy-truth n (dy-eval a)) (dy-bool true) (dy-eval (next a))))
 ```
 
 ## macro: cond has a default
 
 ```diff
--    (do (when (= (mod (chain-len a) 2) 0) (die (line-of n) "cond needs a default"))
-+    (do (when (= a 0) (die (line-of n) "cond needs a default"))
+-      (do (when (= (mod (chain-len a) 2) 0) (die (line-of n) "cond needs a default"))
++      (do (when (= a 0) (die (line-of n) "cond needs a default"))
 ```
 
 ## macro: numbers that can be written
 
 ```diff
--  (do (when (or (> v 999999999999999999) (< v -999999999999999999)) (dy-bad n))
-+  (do
+-    (do (when (or (> v 999999999999999999) (< v -999999999999999999)) (dy-bad n))
++    (do
 ```
 
 ## macro: product that fits
 
 ```diff
--        (do (when (and (/= a 0) (/= (/ (* a b) a) b)) (dy-bad n))
--            (dy-result n (* a b)))
-+        (dy-result n (* a b))
+-          (do (when (and (/= a 0) (/= (/ (* a b) a) b)) (dy-bad n))
+-              (dy-result n (* a b)))
++          (dy-result n (* a b))
 ```
 
 ## macro: splice only in a list
 
 ```diff
--          (dy-tagged t s-splice) (do (dy-bad t) t)
+-            (dy-tagged t s-splice) (do (dy-bad t) t)
 ```
 
 ## macro: note for any name
 
 ```diff
--  (when (>= mx-name 0)
-+  (when (> mx-name 0)
+-    (when (>= mx-name 0)
++    (when (> mx-name 0)
 ```
 
 ## macro: error text as it reads
 
 ```diff
--      (emit-text (value x) (Pointer.get node-len x))
-+      (emit-source (value x) (Pointer.get node-len x))
+-        (emit-text (value x) (Pointer.get node-len x))
++        (emit-source (value x) (Pointer.get node-len x))
 ```
 
 ## macro: gensym is new
 
 ```diff
--                  (when (>= q before) (set! found q))))))
--        (Pointer.set! sym-serial found mx-serial)
-+                  (set! found q)))))
-+        (Pointer.set! sym-serial found mx-serial)
+-                    (when (>= q before) (set! found q))))))
+-          (Pointer.set! sym-serial found mx-serial)
++                    (set! found q)))))
++          (Pointer.set! sym-serial found mx-serial)
 ```
 
 ## macro: x# is not a name of the program
 
 ```diff
--                      (if (= (Pointer.get sym-serial q) mx-serial)
-+                      (if true
+-                        (if (= (Pointer.get sym-serial q) mx-serial)
++                        (if true
 ```
 
 ## macro: its literals are on the line of the call
 
 ```diff
--              (Pointer.set! node-line c mx-line)))
--        (cond (= k k-sym)
-+              ()))
-+        (cond (= k k-sym)
+-                (Pointer.set! node-line c mx-line)))
+-          (cond (= k k-sym)
++                ()))
++          (cond (= k k-sym)
 ```
 
 ## macro: in the value of a global
 
 ```diff
--              (do (mx-expand rest in-code)
--                  (when (and (= (kind rest) k-list)
-+              (do
-+                  (when (and (= (kind rest) k-list)
+-                (do (mx-expand rest in-code)
+-                    (when (and (= (kind rest) k-list)
++                (do
++                    (when (and (= (kind rest) k-list)
 ```
 
 ## macro: in the size of a static
 
 ```diff
--                          (when (/= (next t) 0) (mx-expand (next t) in-code))))))
-+                          ()))))
+-                            (when (/= (next t) 0) (mx-expand (next t) in-code))))))
++                            ()))))
 ```
 
 ## macro: static keeps its name
@@ -1433,42 +1433,42 @@ Also without inference.
 ## names: numeric types are built in
 
 ```diff
--        (or (or (< t first-derived) (or (sym-is s "Int64") (sym-is s "UInt8")))
-+        (or (or false (or (sym-is s "Int64") (sym-is s "UInt8")))
+-          (or (or (< t first-derived) (or (sym-is s "Int64") (sym-is s "UInt8")))
++          (or (or false (or (sym-is s "Int64") (sym-is s "UInt8")))
 ```
 
 ## names: cast takes a type
 
 ```diff
--              (or (= form f-the) (= form f-cast))
-+              (= form f-the)
+-                (or (= form f-the) (= form f-cast))
++                (= form f-the)
 ```
 
 ## macro: a number keeps its type
 
 ```diff
--        (Pointer.set! node-type c (Pointer.get node-type n)) ; of a number
+-          (Pointer.set! node-type c (Pointer.get node-type n)) ; of a number
 ```
 
 ## macro: numbers of two types differ
 
 ```diff
--                              (or (= k k-str) (= (Pointer.get node-type a) (Pointer.get node-type b))))
-+                              true)
+-                                (or (= k k-str) (= (Pointer.get node-type a) (Pointer.get node-type b))))
++                                true)
 ```
 
 ## macro: equal numbers are equal
 
 ```diff
--                    (or (= k k-str) (= k k-number))
-+                    (= k k-str)
+-                      (or (= k k-str) (= k k-number))
++                      (= k k-str)
 ```
 
 ## macro: a number is written with its type
 
 ```diff
--                (text-cstr (Pointer.get num-suffix (Pointer.get node-type v)))))
-+                ()))
+-                  (text-cstr (Pointer.get num-suffix (Pointer.get node-type v)))))
++                  ()))
 ```
 
 ## names: a parameter of a type is no type
@@ -1481,119 +1481,119 @@ Also without inference.
 ## private: a macro's own
 
 ```diff
--        (when (and (>= found 0) (/= want as-module)) (ns-check-hidden found at line))
+-          (when (and (>= found 0) (/= want as-module)) (ns-check-hidden found at line))
 ```
 
 ## use: a private name does not count
 
 ```diff
--                              (>= (ns-hidden q c) 0) (when (< kept 0) (set! kept q))
+-                                (>= (ns-hidden q c) 0) (when (< kept 0) (set! kept q))
 ```
 
 ## use: a private name is still what is meant
 
 ```diff
--        (if (< found 0) kept found))))
-+        found)))
+-          (if (< found 0) kept found))))
++          found)))
 ```
 
 ## names: a macro's own at the top level
 
 ```diff
--          (ns-fits s want mark) s
-+          (and (= mark 0) (ns-fits s want mark)) s
+-            (ns-fits s want mark) s
++            (and (= mark 0) (ns-fits s want mark)) s
 ```
 
 ## names: a macro's own through a use
 
 ```diff
--          (ns-in-uses s c want line mark))))
-+          (/= mark 0) -1
-+          (ns-in-uses s c want line mark))))
+-            (ns-in-uses s c want line mark))))
++            (/= mark 0) -1
++            (ns-in-uses s c want line mark))))
 ```
 
 ## names: a macro that a macro made is its own
 
 ```diff
--              (Pointer.set! node-ctx f c)
--              (ns-note-defined q c name)
-+              (Pointer.set! node-ctx f c)
-+              (ns-note-module (Pointer.get sym-off q) (ns-outer (Pointer.get sym-off q) (Pointer.get sym-len q)))
+-                (Pointer.set! node-ctx f c)
+-                (ns-note-defined q c name)
++                (Pointer.set! node-ctx f c)
++                (ns-note-module (Pointer.get sym-off q) (ns-outer (Pointer.get sym-off q) (Pointer.get sym-len q)))
 ```
 
 ## names: a template goes with what its maker defined
 
 ```diff
--                (set! form (Pointer.get mx-form by)))))
-+                (set! by 0))))
+-                  (set! form (Pointer.get mx-form by)))))
++                  (set! by 0))))
 ```
 
 ## names: so does the body of a macro
 
 ```diff
--        form (if (= mark 1) dy-form-now 0)]
-+        form 0]
+-          form (if (= mark 1) dy-form-now 0)]
++          form 0]
 ```
 
 ## names: where the maker defined it
 
 ```diff
--                (set! at (Pointer.get node-ctx form))
+-                  (set! at (Pointer.get node-ctx form))
 ```
 
 ## names: a function that is called has its own maker
 
 ```diff
--            (set! dy-form-now form)
+-              (set! dy-form-now form)
 ```
 
 ## names: and its caller has its own again
 
 ```diff
--              (do (set! dy-form-now saved-form)
-+              (do
+-                (do (set! dy-form-now saved-form)
++                (do
 ```
 
 ## names: built-in names are no macro's own
 
 ```diff
--    (do (when (and (>= mark 1) (ns-is-taken s want)) (do (set! by 0) (set! form 0)))
-+    (do
+-      (do (when (and (>= mark 1) (ns-is-taken s want)) (do (set! by 0) (set! form 0)))
++      (do
 ```
 
 ## use: the module that the macro makes
 
 ```diff
--          found (ns-own u (Pointer.get use-mark i) as-module c (Pointer.get use-line i))]
-+          found -1]
+-            found (ns-own u (Pointer.get use-mark i) as-module c (Pointer.get use-line i))]
++            found -1]
 ```
 
 ## use: not one that another made
 
 ```diff
--    (do (while (and (/= at 0) (/= (Pointer.get opened-mark (- at 1)) mark))
--          (set! at (Pointer.get opened-next (- at 1))))
--        (/= at 0))))
-+    true))
+-      (do (while (and (/= at 0) (/= (Pointer.get opened-mark (- at 1)) mark))
+-            (set! at (Pointer.get opened-next (- at 1))))
+-          (/= at 0))))
++      true))
 ```
 
 ## use: also when another opens it
 
 ```diff
--                    (Pointer.set! opened-next opened-count (Pointer.get ns-openers m))
+-                      (Pointer.set! opened-next opened-count (Pointer.get ns-openers m))
 ```
 
 ## use: a module that only a name makes
 
 ```diff
--        (ns-note-opened q len c mark)
+-          (ns-note-opened q len c mark)
 ```
 
 ## use: a module of the caller is not the macro's
 
 ```diff
--      (while (> n (Pointer.get ctx-len c))
-+      (while (> n 0)
+-        (while (> n (Pointer.get ctx-len c))
++        (while (> n 0)
 ```
 
 ## names: register in front of a dot
@@ -1613,241 +1613,241 @@ Also without inference.
 ## private: in a module
 
 ```diff
--        (when (= (Pointer.get ctx-len c) 0) (die (line-of f) "private outside a module"))
+-          (when (= (Pointer.get ctx-len c) 0) (die (line-of f) "private outside a module"))
 ```
 
 ## private: needs a name
 
 ```diff
--  (let [name (next (value f))]
--    (do (when (= name 0) (die (line-of f) "bad top-level form"))
--        (when (= (Pointer.get ctx-len c) 0)
-+  (let [name (next (value f))]
-+    (do
-+        (when (= (Pointer.get ctx-len c) 0)
+-    (let [name (next (value f))]
+-      (do (when (= name 0) (die (line-of f) "bad top-level form"))
+-          (when (= (Pointer.get ctx-len c) 0)
++    (let [name (next (value f))]
++      (do
++          (when (= (Pointer.get ctx-len c) 0)
 ```
 
 ## private: only names
 
 ```diff
--            (do (expect-name name (line-of f))
--                (check-room private-count max-uses)
-+            (do
-+                (check-room private-count max-uses)
+-              (do (expect-name name (line-of f))
+-                  (check-room private-count max-uses)
++              (do
++                  (check-room private-count max-uses)
 ```
 
 ## use: needs a name
 
 ```diff
--    (do (when (= name 0) (die (line-of f) "bad top-level form"))
--        (while (/= name 0)
--          (do (expect-name name (line-of f))
--              (check-room use-count
-+    (do
-+        (while (/= name 0)
-+          (do (expect-name name (line-of f))
-+              (check-room use-count
+-      (do (when (= name 0) (die (line-of f) "bad top-level form"))
+-          (while (/= name 0)
+-            (do (expect-name name (line-of f))
+-                (check-room use-count
++      (do
++          (while (/= name 0)
++            (do (expect-name name (line-of f))
++                (check-room use-count
 ```
 
 ## use: only names
 
 ```diff
--          (do (expect-name name (line-of f))
--              (check-room use-count max-uses)
-+          (do
-+              (check-room use-count max-uses)
+-            (do (expect-name name (line-of f))
+-                (check-room use-count max-uses)
++            (do
++                (check-room use-count max-uses)
 ```
 
 ## defmodule: has a name
 
 ```diff
--    (do (when (/= (kind name) k-sym) (die (line-of f) "bad top-level form"))
--        (let [q (ns-qualify c
-+    (do
-+        (let [q (ns-qualify c
+-      (do (when (/= (kind name) k-sym) (die (line-of f) "bad top-level form"))
+-          (let [q (ns-qualify c
++      (do
++          (let [q (ns-qualify c
 ```
 
 ## macro: has a name
 
 ```diff
--        (expect-name name (line-of f))
--        (when (/= (kind params) k-arr)
-+        (when (/= (kind params) k-arr)
+-          (expect-name name (line-of f))
+-          (when (/= (kind params) k-arr)
++          (when (/= (kind params) k-arr)
 ```
 
 ## macro: parameters in square brackets
 
 ```diff
--        (when (/= (kind params) k-arr) (die (line-of f) "bad parameters"))
+-          (when (/= (kind params) k-arr) (die (line-of f) "bad parameters"))
 ```
 
 ## macro: parameters are names
 
 ```diff
--                (die (line-of f) "bad parameters"))
--              (set! p (next p))))
-+                ())
-+              (set! p (next p))))
+-                  (die (line-of f) "bad parameters"))
+-                (set! p (next p))))
++                  ())
++                (set! p (next p))))
 ```
 
 ## macro: too few arguments
 
 ```diff
--            (do (when (>= i argc) (die-sym line "wrong number of arguments" who))
-+            (do
+-              (do (when (>= i argc) (die-sym line "wrong number of arguments" who))
++              (do
 ```
 
 ## macro: wants a list
 
 ```diff
--  (do (when (and (/= (kind v) k-list) (/= (kind v) k-arr)) (dy-bad n)) v))
-+  v)
+-    (do (when (and (/= (kind v) k-list) (/= (kind v) k-arr)) (dy-bad n)) v))
++    v)
 ```
 
 ## macro: wants a number
 
 ```diff
--  (do (when (/= (kind v) k-int) (dy-bad n)) (value v)))
-+  (value v))
+-    (do (when (/= (kind v) k-int) (dy-bad n)) (value v)))
++    (value v))
 ```
 
 ## macro: wants a Bool
 
 ```diff
--  (do (when (or (/= (kind v) k-sym) (and (/= (value v) s-true) (/= (value v) s-false)))
--        (dy-bad n))
--      (= (value v) s-true)))
-+  (= (value v) s-true))
+-    (do (when (or (/= (kind v) k-sym) (and (/= (value v) s-true) (/= (value v) s-false)))
+-          (dy-bad n))
+-        (= (value v) s-true)))
++    (= (value v) s-true))
 ```
 
 ## macro: car of something
 
 ```diff
--  (cond (= code d-car) (do (when (= (value (dy-seq n x)) 0) (dy-bad n)) (value x))
-+  (cond (= code d-car) (value (dy-seq n x))
+-    (cond (= code d-car) (do (when (= (value (dy-seq n x)) 0) (dy-bad n)) (value x))
++    (cond (= code d-car) (value (dy-seq n x))
 ```
 
 ## macro: cdr of something
 
 ```diff
--        (do (when (= (value (dy-seq n x)) 0) (dy-bad n))
--            (new-node (kind x)
-+        (do (dy-seq n x)
-+            (new-node (kind x)
+-          (do (when (= (value (dy-seq n x)) 0) (dy-bad n))
+-              (new-node (kind x)
++          (do (dy-seq n x)
++              (new-node (kind x)
 ```
 
 ## macro: nth that is there
 
 ```diff
--        (when (or (= x 0) (< i 0)) (dy-bad n))
-+        (when (< i 0) (dy-bad n))
+-          (when (or (= x 0) (< i 0)) (dy-bad n))
++          (when (< i 0) (dy-bad n))
 ```
 
 ## macro: nth from the start
 
 ```diff
--        (when (or (= x 0) (< i 0)) (dy-bad n))
-+        (when (= x 0) (dy-bad n))
+-          (when (or (= x 0) (< i 0)) (dy-bad n))
++          (when (= x 0) (dy-bad n))
 ```
 
 ## macro: a name out of names, numbers and strings
 
 ```diff
--                      (dy-bad n))
--                (set! i (+ i 1)))))
-+                      ())
-+                (set! i (+ i 1)))))
+-                        (dy-bad n))
+-                  (set! i (+ i 1)))))
++                        ())
++                  (set! i (+ i 1)))))
 ```
 
 ## macro: a name has a character
 
 ```diff
--        (when (= src-len off) (dy-bad n))
+-          (when (= src-len off) (dy-bad n))
 ```
 
 ## macro: macro-error wants a string
 
 ```diff
--  (do (when (/= (kind x) k-str) (dy-bad n))
--      (error-begin mx-line)
-+  (do (error-begin mx-line)
+-    (do (when (/= (kind x) k-str) (dy-bad n))
+-        (error-begin mx-line)
++    (do (error-begin mx-line)
 ```
 
 ## macro: no such name
 
 ```diff
--          (do (die-sym (line-of n) "unbound symbol" s) n))))
-+          n)))
+-            (do (die-sym (line-of n) "unbound symbol" s) n))))
++            n)))
 ```
 
 ## macro: no such function
 
 ```diff
--      (do (die-sym (line-of n) "unknown function" (value h)) n)
-+      n
+-        (do (die-sym (line-of n) "unknown function" (value h)) n)
++        n
 ```
 
 ## macro: calls a name
 
 ```diff
--    (cond (= code 0) (do (die (line-of n) "cannot call this") n)
-+    (cond (= code 0) n
+-      (cond (= code 0) (do (die (line-of n) "cannot call this") n)
++      (cond (= code 0) n
 ```
 
 ## macro: let takes pairs
 
 ```diff
--  (let [depth dy-count b (value bindings)]
--    (do (when (or (/= (kind bindings) k-arr) (/= (mod (chain-len b) 2) 0))
--          (die (line-of n) "bad let bindings"))
-+  (let [depth dy-count b (value bindings)]
-+    (do
+-    (let [depth dy-count b (value bindings)]
+-      (do (when (or (/= (kind bindings) k-arr) (/= (mod (chain-len b) 2) 0))
+-            (die (line-of n) "bad let bindings"))
++    (let [depth dy-count b (value bindings)]
++      (do
 ```
 
 ## macro: let binds names
 
 ```diff
--          (do (expect-name b (line-of n))
--              (dy-define b
-+          (do
-+              (dy-define b
+-            (do (expect-name b (line-of n))
+-                (dy-define b
++            (do
++                (dy-define b
 ```
 
 ## macro: rounds
 
 ```diff
--                  (when (> rounds max-rounds) (die (line-of n) "macro expands without end"))
+-                    (when (> rounds max-rounds) (die (line-of n) "macro expands without end"))
 ```
 
 ## macro: depth of expansions
 
 ```diff
--      (when (> ns-depth max-nesting) (die (line-of n) "nested too deeply"))))
-+      ()))
+-        (when (> ns-depth max-nesting) (die (line-of n) "nested too deeply"))))
++        ()))
 ```
 
 ## macro: depth of evaluation
 
 ```diff
--      (when (> dy-depth max-dy-depth) (die (line-of n) "nested too deeply"))
+-        (when (> dy-depth max-dy-depth) (die (line-of n) "nested too deeply"))
 ```
 
 ## macro: forms evaluated
 
 ```diff
--      (when (> dy-evals max-dy-evals) (die (line-of n) "macro runs too long"))
+-        (when (> dy-evals max-dy-evals) (die (line-of n) "macro runs too long"))
 ```
 
 ## macro: all of what it makes can be a number
 
 ```diff
--              (Pointer.set! node-type n (Pointer.get node-type v)) ; of a number
+-                (Pointer.set! node-type n (Pointer.get node-type v)) ; of a number
 ```
 
 ## macro: a decimal without its suffix
 
 ```diff
--              (when (not (and (= (Pointer.get node-type v) t-f64)
--                              (dy-is-decimal (value v) (Pointer.get node-len v))))
-+              (when true
+-                (when (not (and (= (Pointer.get node-type v) t-f64)
+-                                (dy-is-decimal (value v) (Pointer.get node-len v))))
++                (when true
 ```

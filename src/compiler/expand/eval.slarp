@@ -1,0 +1,323 @@
+; The evaluator that runs macros at compile time.
+(defmodule Expand.Eval
+  (use Tables Diagnostics Nodes Reader Source Types State Names Values Gen.Scope)
+  (private d-quote d-quasiquote d-if d-cond d-let d-and d-or d-list d-array d-concat d-gensym d-car
+           d-cdr d-length d-empty d-is-list d-is-array d-is-symbol d-is-int d-is-string d-not d-str
+           d-macro-error d-cons d-nth d-append d-equal d-unequal d-less d-less-equal d-greater
+           d-greater-equal d-add d-sub d-mul d-div d-mod dy-form dy-result dy-arith dy-apply-1
+           dy-apply-2 dy-apply dy-tagged dy-own-name dy-template-sym dy-quasi dy-quasi-cell
+           dy-symbol dy-cond dy-let dy-call dy-list)
+
+  (def d-call 1) ; a defndynamic
+  (def d-quote 2)
+  (def d-quasiquote 3)
+  (def d-if 4)
+  (def d-cond 5)
+  (def d-let 6)
+  (def d-and 7)
+  (def d-or 8)
+  (def d-list 10) ; from here on functions: any number of arguments
+  (def d-array 11)
+  (def d-concat 12)
+  (def d-gensym 13)
+  (def d-car 20) ; 1
+  (def d-cdr 21)
+  (def d-length 22)
+  (def d-empty 23)
+  (def d-is-list 24)
+  (def d-is-array 25)
+  (def d-is-symbol 26)
+  (def d-is-int 27)
+  (def d-is-string 28)
+  (def d-not 29)
+  (def d-str 30)
+  (def d-macro-error 31)
+  (def d-cons 40) ; 2
+  (def d-nth 41)
+  (def d-append 42)
+  (def d-equal 43)
+  (def d-unequal 44)
+  (def d-less 50) ; 2, both Int
+  (def d-less-equal 51)
+  (def d-greater 52)
+  (def d-greater-equal 53)
+  (def d-add 54)
+  (def d-sub 55)
+  (def d-mul 56)
+  (def d-div 57)
+  (def d-mod 58)
+
+  (sig dy-classify (Fn [Int] Int))
+  (defn dy-classify [s]
+    (cond (= s s-quote) d-quote
+          (= s s-quasiquote) d-quasiquote
+          (sym-is s "if") d-if
+          (sym-is s "cond") d-cond
+          (sym-is s "let") d-let
+          (sym-is s "and") d-and
+          (sym-is s "or") d-or
+          (sym-is s "list") d-list
+          (sym-is s "array") d-array
+          (sym-is s "Symbol.concat") d-concat
+          (sym-is s "gensym") d-gensym
+          (sym-is s "car") d-car
+          (sym-is s "cdr") d-cdr
+          (sym-is s "length") d-length
+          (sym-is s "empty?") d-empty
+          (sym-is s "list?") d-is-list
+          (sym-is s "array?") d-is-array
+          (sym-is s "symbol?") d-is-symbol
+          (sym-is s "int?") d-is-int
+          (sym-is s "string?") d-is-string
+          (sym-is s "not") d-not
+          (sym-is s "str") d-str
+          (sym-is s "macro-error") d-macro-error
+          (sym-is s "cons") d-cons
+          (sym-is s "nth") d-nth
+          (sym-is s "append") d-append
+          (sym-is s "=") d-equal
+          (sym-is s "/=") d-unequal
+          (sym-is s "<") d-less
+          (sym-is s "<=") d-less-equal
+          (sym-is s ">") d-greater
+          (sym-is s ">=") d-greater-equal
+          (sym-is s "+") d-add
+          (sym-is s "-") d-sub
+          (sym-is s "*") d-mul
+          (sym-is s "/") d-div
+          (sym-is s "mod") d-mod
+          d-call))
+
+  (sig dy-form (Fn [Int] Int))
+  (defn dy-form [s]
+    (do (when (= (Pointer.get dy-code s) 0) (Pointer.set! dy-code s (dy-classify s)))
+        (Pointer.get dy-code s)))
+
+  ; A number is one that can be written: at most 18 digits. So two of them can
+  ; be added without overflow, and then checked.
+  (sig dy-result (Fn [Int Int] Int))
+  (defn dy-result [n v]
+    (do (when (or (> v 999999999999999999) (< v -999999999999999999)) (dy-bad n))
+        (dy-number v)))
+
+  (sig dy-arith (Fn [Int Int Int Int] Int))
+  (defn dy-arith [n code a b]
+    (cond (= code d-less) (dy-bool (< a b))
+          (= code d-less-equal) (dy-bool (<= a b))
+          (= code d-greater) (dy-bool (> a b))
+          (= code d-greater-equal) (dy-bool (>= a b))
+          (= code d-add) (dy-result n (+ a b))
+          (= code d-sub) (dy-result n (- a b))
+          (= code d-mul)
+          (do (when (and (/= a 0) (/= (/ (* a b) a) b)) (dy-bad n))
+              (dy-result n (* a b)))
+          (= b 0) (do (dy-bad n) n)
+          (= code d-div) (dy-number (/ a b))
+          (dy-number (mod a b))))
+
+  (sig dy-apply-1 (Fn [Int Int Int] Int))
+  (defn dy-apply-1 [n code x]
+    (cond (= code d-car) (do (when (= (value (dy-seq n x)) 0) (dy-bad n)) (value x))
+          (= code d-cdr)
+          (do (when (= (value (dy-seq n x)) 0) (dy-bad n))
+              (new-node (kind x) (next (value x)) mx-line))
+          (= code d-length) (dy-number (chain-len (value (dy-seq n x))))
+          (= code d-empty) (dy-bool (= (value (dy-seq n x)) 0))
+          (= code d-is-list) (dy-bool (= (kind x) k-list))
+          (= code d-is-array) (dy-bool (= (kind x) k-arr))
+          (= code d-is-symbol) (dy-bool (= (kind x) k-sym))
+          (= code d-is-int) (dy-bool (= (kind x) k-int))
+          (= code d-is-string) (dy-bool (= (kind x) k-str))
+          (= code d-not) (dy-bool (not (dy-truth n x)))
+          (= code d-str) (dy-str x)
+          (dy-macro-error n x)))
+
+  (sig dy-apply-2 (Fn [Int Int Int Int] Int))
+  (defn dy-apply-2 [n code x y]
+    (cond (= code d-cons)
+          (let [c (mx-cell x)]
+            (do (Pointer.set! node-next c (value (dy-seq n y)))
+                (new-node (kind y) c mx-line)))
+          (= code d-nth) (dy-nth n (dy-seq n x) (dy-int n y))
+          (= code d-append) (dy-append (dy-seq n x) (dy-seq n y))
+          (= code d-equal) (dy-bool (dy-equal x y))
+          (= code d-unequal) (dy-bool (not (dy-equal x y)))
+          (dy-arith n code (dy-int n x) (dy-int n y))))
+
+  ; Call n of a function of the compiler, with argc arguments on the stack.
+  (sig dy-apply (Fn [Int Int Int Int] Int))
+  (defn dy-apply [n code base argc]
+    (cond (= code d-list) (dy-build k-list base argc)
+          (= code d-array) (dy-build k-arr base argc)
+          (= code d-concat) (do (when (= argc 0) (arity n 1)) (dy-concat n base argc))
+          (= code d-gensym) (do (arity n 0) (dy-gensym))
+          (< code d-cons) (do (arity n 1) (dy-apply-1 n code (Pointer.get dy-stack base)))
+          (do (arity n 2)
+              (dy-apply-2 n code (Pointer.get dy-stack base) (Pointer.get dy-stack (+ base 1))))))
+
+  ; Bind the parameters to the argc values on the stack from base on. `who` is
+  ; called on `line`.
+  (sig dy-bind (Fn [Int Int Int Int Int] Unit))
+  (defn dy-bind [params base argc who line]
+    (let [p (value params) i 0]
+      (do (while (/= p 0)
+            (if (= (value p) s-rest)
+              (do (dy-define (next p) (dy-build k-list (+ base i) (- argc i)))
+                  (set! i argc)
+                  (set! p 0))
+              (do (when (>= i argc) (die-sym line "wrong number of arguments" who))
+                  (dy-define p (Pointer.get dy-stack (+ base i)))
+                  (set! i (+ i 1))
+                  (set! p (next p)))))
+          (when (< i argc) (die-sym line "wrong number of arguments" who)))))
+
+  ; Is t the list (s x)?
+  (sig dy-tagged (Fn [Int Int] Bool))
+  (defn dy-tagged [t s]
+    (and (= (kind t) k-list)
+         (and (/= (value t) 0)
+              (and (= (kind (value t)) k-sym)
+                   (and (= (value (value t)) s) (= (chain-len (value t)) 2))))))
+
+  ; The name that x# is in the expansion at hand: x#7, the same each time it is
+  ; asked. If the program has that name already, x#7~1 or the first after it.
+  (sig dy-own-name (Fn [Int] Int))
+  (defn dy-own-name [s]
+    (let [try 0 found -1]
+      (do (while (< found 0)
+            (let [before sym-count off (text-begin)]
+              (do (text-sym s)
+                  (text-int mx-serial)
+                  (when (> try 0) (do (text-put \~) (text-int try)))
+                  (let [q (intern-text off)]
+                    (do (when (>= q before) (Pointer.set! sym-serial q mx-serial))
+                        (if (= (Pointer.get sym-serial q) mx-serial)
+                          (set! found q)
+                          (set! try (+ try 1))))))))
+          found)))
+
+  ; A name of the template. One that ends in # becomes a name of this expansion
+  ; alone, so that it cannot be one of the caller's.
+  (sig dy-template-sym (Fn [Int] Int))
+  (defn dy-template-sym [t]
+    (let [s (value t) len (Pointer.get sym-len s) c (mx-cell t)]
+      (do (Pointer.set! node-line c mx-line)
+          (when (and (> len 1) (= (Pointer.get src (+ (Pointer.get sym-off s) (- len 1))) \#))
+            (Pointer.set! node-val c (dy-own-name s)))
+          c)))
+
+  ; `t: t itself, apart from what is unquoted in it. The result is new, except
+  ; when all of t is unquoted.
+  (sig dy-quasi (Fn [Int] Int))
+  (defn dy-quasi [t]
+    (let [k (kind t) v 0]
+      (do (set! dy-depth (+ dy-depth 1))
+          (when (> dy-depth max-dy-depth) (die (line-of t) "nested too deeply"))
+          (set! v
+      (cond (dy-tagged t s-unquote) (dy-eval (next (value t)))
+            (dy-tagged t s-splice) (do (dy-bad t) t)
+            (= k k-sym) (dy-template-sym t)
+            (or (= k k-ref) (= k k-copy)) (new-node k (dy-quasi-cell (value t)) mx-line)
+            (or (= k k-list) (= k k-arr))
+            (let [n (new-node k 0 mx-line) child (value t) last 0]
+              (do (while (/= child 0)
+                    (do (if (dy-tagged child s-splice)
+                          (let [x (value (dy-seq child (dy-eval (next (value child)))))]
+                            (while (/= x 0)
+                              (do (set! last (dy-link n last (mx-cell x))) (set! x (next x)))))
+                          (set! last (dy-link n last (dy-quasi-cell child))))
+                        (set! child (next child))))
+                  n))
+            (mx-copy t mx-line)))
+          (set! dy-depth (- dy-depth 1))
+          v)))
+
+  ; The same, as a cell to put in a list.
+  (sig dy-quasi-cell (Fn [Int] Int))
+  (defn dy-quasi-cell [t]
+    (if (dy-tagged t s-unquote) (mx-cell (dy-quasi t)) (dy-quasi t)))
+
+  (sig dy-symbol (Fn [Int] Int))
+  (defn dy-symbol [n]
+    (let [s (value n) i (dy-lookup n)]
+      (cond (or (= s s-true) (= s s-false)) n
+            (>= i 0) (Pointer.get dy-val i)
+            (do (die-sym (line-of n) "unbound symbol" s) n))))
+
+  ; a = test, value, test, value, ..., default
+  (sig dy-cond (Fn [Int Int] Int))
+  (defn dy-cond [n a]
+    (let [c a found 0]
+      (do (when (= (mod (chain-len a) 2) 0) (die (line-of n) "cond needs a default"))
+          (while (and (= found 0) (/= (next c) 0))
+            (if (dy-truth n (dy-eval c)) (set! found (next c)) (set! c (next (next c)))))
+          (dy-eval (if (= found 0) c found)))))
+
+  (sig dy-let (Fn [Int Int] Int))
+  (defn dy-let [n bindings]
+    (let [depth dy-count b (value bindings)]
+      (do (when (or (/= (kind bindings) k-arr) (/= (mod (chain-len b) 2) 0))
+            (die (line-of n) "bad let bindings"))
+          (while (/= b 0)
+            (do (expect-name b (line-of n))
+                (dy-define b (dy-eval (next b)))
+                (set! b (next (next b)))))
+          (let [v (dy-eval (next bindings))]
+            (do (set! dy-count depth) v)))))
+
+  ; Call n of a defndynamic, which sees its own parameters only.
+  (sig dy-call (Fn [Int Int Int] Int))
+  (defn dy-call [n h a]
+    (let [q (ns-resolve h as-value (line-of n)) form (Pointer.get ns-macro q)]
+      (if (or (= form 0) (not (Pointer.get ns-dynamic q)))
+        (do (die-sym (line-of n) "unknown function" (value h)) n)
+        (let [params (next (next (value form))) base dy-top argc (dy-push-args a)
+              saved-base dy-base saved-count dy-count saved-form dy-form-now]
+          (do (dy-bind params base argc q (line-of n))
+              (set! dy-base saved-count)
+              (set! dy-form-now form)
+              (let [v (dy-eval (next params))]
+                (do (set! dy-form-now saved-form)
+                    (set! dy-base saved-base)
+                    (set! dy-count saved-count)
+                    (set! dy-top base)
+                    v)))))))
+
+  (sig dy-list (Fn [Int] Int))
+  (defn dy-list [n]
+    (let [h (value n) a (next h) code (if (= (kind h) k-sym) (dy-form (value h)) 0)]
+      (cond (= code 0) (do (die (line-of n) "cannot call this") n)
+            (= code d-call) (dy-call n h a)
+            (= code d-quote) (do (arity n 1) (mx-copy a mx-line))
+            (= code d-quasiquote) (do (arity n 1) (dy-quasi a))
+            (= code d-if)
+            (do (arity n 3)
+                (dy-eval (if (dy-truth n (dy-eval a)) (next a) (next (next a)))))
+            (= code d-cond) (dy-cond n a)
+            (= code d-let) (do (arity n 2) (dy-let n a))
+            (= code d-and)
+            (do (arity n 2)
+                (dy-bool (if (dy-truth n (dy-eval a)) (dy-truth n (dy-eval (next a))) false)))
+            (= code d-or)
+            (do (arity n 2)
+                (dy-bool (if (dy-truth n (dy-eval a)) true (dy-truth n (dy-eval (next a))))))
+            (let [base dy-top argc (dy-push-args a) v (dy-apply n code base argc)]
+              (do (set! dy-top base) v)))))
+
+  ; The value of n, a piece of a macro or a defndynamic.
+  (sig dy-eval (Fn [Int] Int))
+  (defn dy-eval [n]
+    (do (set! dy-depth (+ dy-depth 1))
+        (when (> dy-depth max-dy-depth) (die (line-of n) "nested too deeply"))
+        (set! dy-evals (+ dy-evals 1))
+        (when (> dy-evals max-dy-evals) (die (line-of n) "macro runs too long"))
+        (let [k (kind n)
+              v (cond (= k k-sym) (dy-symbol n)
+                      (or (= k k-ref) (= k k-copy))
+                      (new-node k (mx-cell (dy-eval (value n))) mx-line)
+                      (= k k-arr)
+                      (let [base dy-top argc (dy-push-args (value n)) array (dy-build k-arr base argc)]
+                        (do (set! dy-top base) array))
+                      (and (= k k-list) (/= (value n) 0)) (dy-list n)
+                      n)]
+          (do (set! dy-depth (- dy-depth 1)) v)))))

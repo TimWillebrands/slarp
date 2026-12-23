@@ -2,7 +2,8 @@
 ; tests/run.slarp was compiled to build/run.
 ; Tests the tests: breaks one rule of the type and ownership checker at a time, as
 ; in mutants.md, and requires the tests to notice. Each gets a directory of its own,
-; where `run mutant` compiles all test programs with it.
+; with a copy of src/ that has the change, where `run mutant` compiles all test
+; programs with it.
 (include "lib.slarp")
 
 (deftype Mutant [name (Array Byte) changes (Array (Array Byte))]) ; old, new, old, new ...
@@ -80,22 +81,51 @@
                 (has (Output.text &out) "FAIL ") killed
                 (report "broken  " name (Output.text &out)))))))
 
-(sig try-mutant (Fn [(Ref Mutant) Int] Int))
-(defn try-mutant [mutant i]
+; The files of the compiler: `find src`, as path and text.
+(deftype Source [path (Array Byte) text (Array Byte)])
+
+(defn read-sources []
+  (Array.reduce &(String.split &(output-of "find src -name *.slarp") \newline) []
+    (fn [all path]
+      (if (= (Array.length path) 0) all (Array.push-back all (Source.init @path (read-text path)))))))
+
+; In which file a text is, if it is in the source exactly once. Otherwise minus how
+; many times it is there, with -1000000 for not at all.
+(defn place-of [sources text]
+  (let [i 0 n 0 at 0]
+    (do (while (< i (Array.length sources))
+          (let [here (times-in (Source.text (Array.nth sources i)) text)]
+            (do (when (> here 0) (set! at i))
+                (set! n (+ n here))
+                (set! i (+ i 1)))))
+        (cond (= n 1) at (= n 0) -1000000 (- 0 n)))))
+
+(sig try-mutant (Fn [(Ref Mutant) Int (Ref (Array Source))] Int))
+(defn try-mutant [mutant i sources]
   (let [name (Mutant.name mutant) changes (Mutant.changes mutant)
-        source (read-text &(str "src/slarpc.slarp")) j 0 result killed
+        files (Array.map sources (fn [s] @(Source.text s)))
+        changed (Array.map sources (fn [s] false))
+        j 0 result killed
         directory (join &[(str "build/run-mutants/") (Int.to-string i)])]
     (do (while (and (= result killed) (< j (Array.length changes)))
-          (let [n (times-in &source (Array.nth changes j))]
-            (do (if (= n 1)
-                  (set! source (String.replace &source (Array.nth changes j) (Array.nth changes (+ j 1))))
-                  (set! result (report "stale   " name &(join &[(str "matches ") (Int.to-string n) (str " times")]))))
+          (let [at (place-of sources (Array.nth changes j))]
+            (do (if (>= at 0)
+                  (let [text (String.replace (Array.nth &files at) (Array.nth changes j) (Array.nth changes (+ j 1)))]
+                    (do (set! files (Array.aset files at text))
+                        (set! changed (Array.aset changed at true))))
+                  (set! result (report "stale   " name
+                    &(join &[(str "matches ") (Int.to-string (if (= at -1000000) 0 (- 0 at))) (str " times")]))))
                 (set! j (+ j 2)))))
         (if (= result not-killed)
           not-killed
           (do (cmd "mkdir -p") (arg &directory) (more &(str "/build")) (cmd-wait (cmd-start 0 1 2))
-              (cmd "cp tests/batch.slarp") (arg &directory) (cmd-wait (cmd-start 0 1 2))
-              (write-text &(join &[@&directory (str "/slarpc.slarp")]) &source)
+              (cmd "cp -R tests/batch.slarp src") (arg &directory) (cmd-wait (cmd-start 0 1 2))
+              (set! j 0)
+              (while (< j (Array.length &files))
+                (do (when @(Array.nth &changed j)
+                      (write-text &(join &[@&directory (str "/") @(Source.path (Array.nth sources j))])
+                                  (Array.nth &files j)))
+                    (set! j (+ j 1))))
               (os-chdir (Array.unsafe-raw &(terminated &directory)))
               (cmd "ln -s ../../../slarp ../../../std ../../../tests ../../../examples .")
               (assert (= (cmd-wait (cmd-start 0 1 2)) 0) "cannot link to the tests")
@@ -137,9 +167,10 @@
                         (Array.reduce &named [(Mutant.init (str "control") [])]
                           (fn [all mutant] (Array.push-back all @mutant))))
               mine @&mutants
+              sources (read-sources)
               codes (fork-map (Array.length &mutants) jobs
                       (fn [i]
-                        (let [mutant (Array.nth &mine i) result (try-mutant mutant i)]
+                        (let [mutant (Array.nth &mine i) result (try-mutant mutant i &sources)]
                           (cond (and (not known) (= i 0))
                                 (if (= result passed) 0
                                   (do (say (str "control failed: the unmodified compiler does not pass the tests"))

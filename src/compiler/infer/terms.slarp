@@ -1,0 +1,381 @@
+; Type inference: terms with variables in them, and how they unify.
+(defmodule Infer.Terms
+  (use Tables Output Diagnostics Numbers Types)
+  (private tk-var max-terms tm-kind tm-n tp max-scratch ts mp-gen mp-term may-be-param max-work
+           too-much-work occurs unify-parts emit-term-params know-type applied-term-type)
+
+  ; gen types an expression bottom-up, which cannot say what [] holds, what a fn
+  ; takes, or which instance of a generic function a name means. So every function
+  ; body is first typed by unification, which leaves those answers in node-type.
+  ;
+  ; A term below max-types is that interned type itself, so concrete code needs no
+  ; terms at all. The others live in the tm tables.
+
+  ; Fn type of a fn node or of a use of a generic function, type of [], instance
+  ; that a member of a generic type belongs to, type of a k-number. 0: unknown.
+  (def node-type (static Int 500000))
+
+  (def tk-var 100) ; variable. tm-a: the term it is bound to, or -1
+  (def tk-gen 101) ; variable of a scheme or a deftype, fixed inside its own function. tm-a: name or -1, tm-b: number
+  (def max-terms 1000000)
+  (def tm-count 0)
+  (def tm-kind (static Int 1000000)) ; tk-var, tk-gen, or the kind of a type
+  (def tm-a (static Int 1000000))    ; element, result or name symbol, as type-arg
+  (def tm-b (static Int 1000000))    ; first parameter or type argument in tp
+  (def tm-n (static Int 1000000))    ; and how many
+  (def tm-keep 0)                    ; terms below this are part of a scheme
+  (def tp-count 0)
+  (def tp (static Int 1000000))
+  ; Scratch stack: the parameters or type arguments of a term being built.
+  (def max-scratch 100000)
+  (def ts-count 0)
+  (def ts (static Int 100000))
+
+  ; Functions with a sig or a defn. 0 is none, which is what registered ones have.
+  (def max-fns 20000)
+  (def fn-count 1)
+  (def fn-sym (static Int 20000))
+  (def fn-node (static Int 20000))      ; the defn, 0 until it is seen
+  (def fn-sigged (static Bool 20000))
+  (def fn-scheme (static Int 20000))    ; its type as a term, with tk-gen variables if generic
+  (def fn-generic (static Bool 20000))
+  (def fn-state (static Int 20000))     ; 0: to be inferred, 1: being inferred, 2: scheme is known
+  (def fn-index (static Int 20000))     ; Tarjan's numbers: functions that call each
+  (def fn-low (static Int 20000))       ; other have to be inferred together
+  (def fn-vars (static Int 20000))      ; type variables of its sig: first in sv
+  (def fn-var-count (static Int 20000))
+  (def fn-scc (static Int 20000))       ; a function inferred together with it, the same for all of them
+  (def fn-insts (static Int 20000))     ; latest instance, see inst-next
+  (def sym-fn (static Int 20000))
+  (def sym-form (static Int 20000))     ; form code of a list starting with this symbol, 0: not looked up yet
+  (def sym-owner (static Int 20000))    ; f-member: the type
+  (def inf-fn 0)                        ; function whose scheme is being inferred
+  (def tj-next 1)
+  (def tj-count 0)
+  (def tj-stack (static Int 20000))
+
+  ; Instances of generic functions, generated one by one after everything else.
+  (def max-insts 20000)
+  (def max-depth 40)                  ; instances of one function inside each other
+  (def inst-count 1)
+  (def inst-fn (static Int 20000))
+  (def inst-type (static Int 20000))
+  (def inst-next (static Int 20000))  ; next instance of the same function
+  (def inst-line (static Int 20000))  ; the call that first asked for it
+  (def inst-parent (static Int 20000)) ; the instance whose body asked, or 0
+  (def cur-inst 0)                    ; instance being inferred and generated, or 0
+
+  ; Local environment of inference. A function inferred on demand, in the middle
+  ; of another one, sees only what lies above ienv-base.
+  (def max-ienv 100000)
+  (def ienv-count 0)
+  (def ienv-base 0)
+  (def ienv-sym (static Int 100000))
+  (def ienv-term (static Int 100000))
+
+  ; Type variables by name: those of sigs for good, then from sv-base on those in
+  ; scope in the current function. sv-type is what gen reads them as.
+  (def max-scoped 10000)
+  (def sv-count 0)
+  (def sv-base 0)
+  (def sv-perm 0)
+  (def sv-sym (static Int 10000))
+  (def sv-term (static Int 10000))
+  (def sv-type (static Int 10000))
+  (def sig-mode false) ; new names are scheme variables
+  ; Scheme variables and what stands for them in the instance being made.
+  (def mp-start 0) ; where the current use starts
+  (def mp-keep 0)  ; below this: for the function being typed itself
+  (def mp-count 0)
+  (def mp-gen (static Int 10000))
+  (def mp-term (static Int 10000))
+  (def gen-count 0)
+
+  ; Nodes whose type gen will ask for.
+  (def max-records 100000)
+  (def rec-count 0)
+  (def rec-node (static Int 100000))
+  (def rec-term (static Int 100000))
+
+  ; When gen follows, its own message should win: the first error of inference is
+  ; kept, for when gen misses a type or finds nothing wrong itself.
+  (def defer-errors false)
+  (def max-deferred 100000)
+  (def deferred-len 0)
+  (def deferred (static Byte 100000))
+  (def inf-line 0) ; line of the form being inferred
+
+  (sig new-term (Fn [Int Int] Int))
+  (defn new-term [k a]
+    (do (when (< tm-count max-types) (set! tm-count max-types))
+        (let [x tm-count]
+          (do (check-room x max-terms)
+              (set! tm-count (+ x 1))
+              (Pointer.set! tm-kind x k)
+              (Pointer.set! tm-a x a)
+              (Pointer.set! tm-n x 0)
+              x))))
+
+  (sig new-var (Fn [] Int))
+  (defn new-var [] (new-term tk-var -1))
+
+  (sig is-var (Fn [Int] Bool))
+  (defn is-var [x] (and (>= x max-types) (= (Pointer.get tm-kind x) tk-var)))
+
+  ; What x stands for: follows bound variables, and shortens the way for next time.
+  (sig tm-find (Fn [Int] Int))
+  (defn tm-find [x]
+    (let [r x y x]
+      (do (while (and (is-var r) (>= (Pointer.get tm-a r) 0)) (set! r (Pointer.get tm-a r)))
+          (while (/= y r)
+            (let [after (Pointer.get tm-a y)]
+              (do (Pointer.set! tm-a y r) (set! y after))))
+          r)))
+
+  ; These take a term that tm-find returned.
+  (sig tm-kind-of (Fn [Int] Int))
+  (defn tm-kind-of [x] (if (< x max-types) (ty-kind x) (Pointer.get tm-kind x)))
+  (sig tm-arg (Fn [Int] Int))
+  (defn tm-arg [x] (if (< x max-types) (ty-arg x) (Pointer.get tm-a x)))
+  (sig tm-params (Fn [Int] Int))
+  (defn tm-params [x] (if (< x max-types) (params-of x) (Pointer.get tm-n x)))
+  (sig tm-param (Fn [Int Int] Int))
+  (defn tm-param [x i]
+    (if (< x max-types) (param-of x i) (Pointer.get tp (+ (Pointer.get tm-b x) i))))
+
+  (sig ts-push (Fn [Int] Unit))
+  (defn ts-push [x]
+    (do (check-room ts-count max-scratch)
+        (Pointer.set! ts ts-count x)
+        (set! ts-count (+ ts-count 1))))
+
+  ; (Ptr x), (Ref x) or (Array x). Interned if that is a type that may exist.
+  (sig tm-make (Fn [Int Int] Int))
+  (defn tm-make [k x]
+    (let [a (tm-find x)]
+      (if (and (< a max-types) (and (/= a t-unit) (not (and (= k ty-ptr) (is-ref a)))))
+        (do (when (and (= k ty-array) (= first-array-line 0)) (set! first-array-line inf-line))
+            (make-type k a))
+        (new-term k a))))
+
+  ; Kind k with this arg, as make-applied, and the parameters on the scratch stack
+  ; from `base` on. Interned if that is a type that may exist.
+  (sig tm-make-applied (Fn [Int Int Int] Int))
+  (defn tm-make-applied [k base arg]
+    (let [i base r 0 concrete (or (is-data-kind k) (< arg max-types))]
+      (do (while (< i ts-count)
+            (let [p (tm-find (Pointer.get ts i))]
+              (do (Pointer.set! ts i p)
+                  (when (or (>= p max-types) (not (may-be-param k p))) (set! concrete false))
+                  (set! i (+ i 1)))))
+          (set! i base)
+          (if concrete
+            (let [first param-count]
+              (do (while (< i ts-count) (do (push-param (Pointer.get ts i)) (set! i (+ i 1))))
+                  (set! r (make-applied k first arg))))
+            (do (set! r (new-term k arg))
+                (Pointer.set! tm-b r tp-count)
+                (Pointer.set! tm-n r (- ts-count base))
+                (check-room (+ tp-count (- ts-count base)) max-terms)
+                (while (< i ts-count)
+                  (do (Pointer.set! tp tp-count (Pointer.get ts i))
+                      (set! tp-count (+ tp-count 1))
+                      (set! i (+ i 1))))))
+          (set! ts-count base)
+          r)))
+
+  ; May type p be a parameter of a function, or the argument of a data type? That
+  ; one is stored, so it cannot be Unit. Nor a reference: fields may put it in a Ptr.
+  (sig may-be-param (Fn [Int Int] Bool))
+  (defn may-be-param [k p] (and (/= p t-unit) (or (= k ty-fn) (not (is-ref p)))))
+
+  (sig tm-make-fn (Fn [Int Int] Int))
+  (defn tm-make-fn [base ret] (tm-make-applied ty-fn base (tm-find ret)))
+
+  ; Definition d with new variables for its type parameters.
+  (sig open-data (Fn [Int] Int))
+  (defn open-data [d]
+    (let [base ts-count i 0]
+      (if (= (params-of d) 0)
+        d
+        (do (while (< i (params-of d)) (do (ts-push (new-var)) (set! i (+ i 1))))
+            (tm-make-applied (ty-kind d) base (ty-arg d))))))
+
+  ; Definition of the struct or sum t, a type or a term.
+  (sig def-of (Fn [Int] Int))
+  (defn def-of [t] (Pointer.get sym-typedef (tm-arg (tm-find t))))
+
+  ; Is type t the definition of a generic type? That is no type of any value: its
+  ; type arguments are its own parameters.
+  (sig is-generic (Fn [Int] Bool))
+  (defn is-generic [t] (and (is-data t) (and (> (params-of t) 0) (= (def-of t) t))))
+
+  ; A type that uses its parts more than once can be exponentially larger than the
+  ; source, and the functions below walk all of it.
+  (def max-work 20000000)
+  (def work 0)
+  (sig too-much-work (Fn [] Bool))
+  (defn too-much-work []
+    (do (set! work (+ work 1))
+        (when (> work max-work) (die inf-line "type too large"))
+        false))
+
+  ; Binding v to something that contains v would make an endless type.
+  (sig occurs (Fn [Int Int] Bool))
+  (defn occurs [v x]
+    (let [t (tm-find x) k (tm-kind-of t) i 0 found false]
+      (cond (< t max-types) false
+            (too-much-work) false
+            (= t v) true
+            (or (= k tk-var) (= k tk-gen)) false
+            (do (while (and (not found) (< i (tm-params t)))
+                  (do (set! found (occurs v (tm-param t i))) (set! i (+ i 1))))
+                (or found (and (not (is-data-kind k)) (occurs v (tm-arg t))))))))
+
+  ; For two terms of the same kind.
+  (sig unify-parts (Fn [Int Int] Bool))
+  (defn unify-parts [a b]
+    (let [i 0 n (tm-params a) data (is-data-kind (tm-kind-of a))
+          ok (and (= n (tm-params b)) (or (not data) (= (tm-arg a) (tm-arg b))))]
+      (do (while (and ok (< i n))
+            (do (set! ok (unify (tm-param a i) (tm-param b i))) (set! i (+ i 1))))
+          (and ok (or data (unify (tm-arg a) (tm-arg b)))))))
+
+  ; Make x and y the same type. Two different interned types never are.
+  (sig unify (Fn [Int Int] Bool))
+  (defn unify [x y]
+    (let [a (tm-find x) b (tm-find y)]
+      (cond (= a b) true
+            (is-var a) (if (occurs a b) false (do (Pointer.set! tm-a a b) true))
+            (is-var b) (if (occurs b a) false (do (Pointer.set! tm-a b a) true))
+            (and (< a max-types) (< b max-types)) false
+            (/= (tm-kind-of a) (tm-kind-of b)) false
+            (= (tm-kind-of a) tk-gen) false
+            (unify-parts a b))))
+
+  ; The argument of x, which has to be (k argument). A variable becomes that; -1
+  ; when x is something else.
+  (sig tm-open (Fn [Int Int] Int))
+  (defn tm-open [x k]
+    (let [r (tm-find x)]
+      (cond (is-var r) (let [t (new-var)] (do (Pointer.set! tm-a r (new-term k t)) t))
+            (= (tm-kind-of r) k) (tm-arg r)
+            -1)))
+
+  (sig emit-term (Fn [Int] Unit))
+  (defn emit-term [x]
+    (let [t (tm-find x) k (tm-kind-of t)]
+      (cond (= t t-unit) (emit "Unit")
+            (= t t-bool) (emit "Bool")
+            (numeric t) (emit (Pointer.get num-name t))
+            (= k tk-var) (put \_)
+            (= k tk-gen)
+            (if (>= (Pointer.get tm-a t) 0)
+              (emit-sym (Pointer.get tm-a t))
+              (put (Int.to-byte (+ 97 (mod (Pointer.get tm-b t) 26)))))
+            (= k ty-fn)
+            (do (emit "(Fn [") (emit-term-params t) (emit "] ") (emit-term (tm-arg t)) (emit ")"))
+            (and (is-data-kind k) (= (tm-params t) 0)) (emit-sym (tm-arg t))
+            (is-data-kind k)
+            (do (emit "(") (emit-sym (tm-arg t)) (put \space) (emit-term-params t) (emit ")"))
+            (do (emit (cond (= k ty-ptr) "(Ptr " (= k ty-ref) "(Ref " "(Array "))
+                (emit-term (tm-arg t))
+                (emit ")")))))
+
+  (sig emit-term-params (Fn [Int] Unit))
+  (defn emit-term-params [t]
+    (let [i 0]
+      (while (< i (tm-params t))
+        (do (when (> i 0) (put \space))
+            (emit-term (tm-param t i))
+            (set! i (+ i 1))))))
+
+  ; The interned type of a term. -1 while a variable is left in it, -2 if it is a
+  ; type that may not exist, such as a pointer to a reference.
+  (sig term-type (Fn [Int] Int))
+  (defn term-type [x]
+    (let [t (tm-find x) k (tm-kind-of t)]
+      (cond (< t max-types) t
+            (or (= k tk-var) (= k tk-gen)) -1
+            (too-much-work) -1
+            (or (= k ty-fn) (is-data-kind k)) (know-type t (applied-term-type t k))
+            (let [e (term-type (tm-arg t))]
+              (cond (< e 0) e
+                    (or (= e t-unit) (and (= k ty-ptr) (is-ref e))) -2
+                    (do (when (and (= k ty-array) (= first-array-line 0))
+                          (set! first-array-line inf-line))
+                        (know-type t (make-type k e))))))))
+
+  ; Term x turned out to be type t: from now on that is what it stands for.
+  (sig know-type (Fn [Int Int] Int))
+  (defn know-type [x t]
+    (do (when (>= t 0) (do (Pointer.set! tm-kind x tk-var) (Pointer.set! tm-a x t)))
+        t))
+
+  ; Making a type can push parameters of its own. So the first round makes the types
+  ; of all parameters, and the second pushes them next to each other.
+  (sig applied-term-type (Fn [Int Int] Int))
+  (defn applied-term-type [t k]
+    (let [i 0 n (tm-params t) arg (if (= k ty-fn) (term-type (tm-arg t)) (tm-arg t))
+          worst (if (< arg 0) arg 0) base 0]
+      (do (while (< i n)
+            (let [p (term-type (tm-param t i))]
+              (do (when (< p worst) (set! worst p))
+                  (when (and (>= p 0) (not (may-be-param k p))) (set! worst -2))
+                  (set! i (+ i 1)))))
+          (if (< worst 0)
+            worst
+            (do (set! base param-count)
+                (set! i 0)
+                (while (< i n) (do (push-param (term-type (tm-param t i))) (set! i (+ i 1))))
+                (make-applied k base arg))))))
+
+  ; Turn the variables left in x into scheme variables. Returns how many x has.
+  (sig generalize (Fn [Int] Int))
+  (defn generalize [x]
+    (let [t (tm-find x) k (tm-kind-of t) i 0 count 0]
+      (cond (< t max-types) 0
+            (= k tk-gen) 1
+            (too-much-work) 0
+            (= k tk-var)
+            (do (Pointer.set! tm-kind t tk-gen)
+                (Pointer.set! tm-b t gen-count)
+                (set! gen-count (+ gen-count 1))
+                1)
+            (do (while (< i (tm-params t))
+                  (do (set! count (+ count (generalize (tm-param t i)))) (set! i (+ i 1))))
+                (+ count (if (is-data-kind k) 0 (generalize (tm-arg t))))))))
+
+  ; The variable that stands for scheme variable g in the instance being made.
+  (sig mapped (Fn [Int] Int))
+  (defn mapped [g]
+    (let [i mp-start]
+      (do (while (and (< i mp-count) (/= (Pointer.get mp-gen i) g)) (set! i (+ i 1)))
+          (when (= i mp-count)
+            (do (check-room i max-scoped)
+                (set! mp-count (+ i 1))
+                (Pointer.set! mp-gen i g)
+                (Pointer.set! mp-term i (new-var))))
+          (Pointer.get mp-term i))))
+
+  ; A copy of x with its scheme variables replaced: see mapped, or if x is part of
+  ; the definition of `owner`, a type or a term, by the type arguments of that.
+  (sig copy-term (Fn [Int Int] Int))
+  (defn copy-term [x owner]
+    (let [t (tm-find x) k (tm-kind-of t) i 0 base ts-count]
+      (cond (< t max-types) t
+            (= k tk-gen)
+            (if (= owner 0) (mapped t) (tm-param (tm-find owner) (Pointer.get tm-b t)))
+            (= k tk-var) t
+            (too-much-work) t
+            (or (= k ty-fn) (is-data-kind k))
+            (do (while (< i (tm-params t))
+                  (do (ts-push (copy-term (tm-param t i) owner)) (set! i (+ i 1))))
+                (if (= k ty-fn)
+                  (tm-make-fn base (copy-term (tm-arg t) owner))
+                  (tm-make-applied k base (tm-arg t))))
+            (tm-make k (copy-term (tm-arg t) owner)))))
+
+  ; Type of field f of t, a type or a term. f is a field of its shape.
+  (sig field-term (Fn [Int Int] Int))
+  (defn field-term [t f] (copy-term (Pointer.get field-type f) t)))

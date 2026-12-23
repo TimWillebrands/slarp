@@ -1,0 +1,255 @@
+; Type inference: one function, or a group that call each other, at a time.
+(defmodule Infer.Functions
+  (use Tables Output Diagnostics Nodes Types Terms Errors Syntax Expressions Gen.Scope Declare)
+  (private new-fn infer-body finish-fn finish-scc inst-scc begin-inference scope-sig release-terms
+           resolve-records resolve-scoped fn-use lower)
+
+  (sig new-fn (Fn [Int] Int))
+  (defn new-fn [s]
+    (let [i fn-count]
+      (do (check-room i max-fns)
+          (set! fn-count (+ i 1))
+          (Pointer.set! fn-sym i s)
+          (Pointer.set! sym-fn s i)
+          i)))
+
+  ; The type a sig or register declares. A sig with type variables makes a generic
+  ; function, whose sym-type stays Unit: its uses have their types in node-type.
+  (sig declared-type (Fn [Int Int Int] Int))
+  (defn declared-type [f s t]
+    (if (not (node-is (value f) "sig"))
+      (parse-type t)
+      (let [i (new-fn s)]
+        (do (Pointer.set! fn-sigged i true)
+            (Pointer.set! fn-state i 2)
+            (if (has-tyvars t)
+              (do (set! sig-mode true)
+                  (set! sv-base sv-count)
+                  (Pointer.set! fn-generic i true)
+                  (Pointer.set! fn-scheme i (parse-term t))
+                  (Pointer.set! fn-vars i sv-base)
+                  (Pointer.set! fn-var-count i (- sv-count sv-base))
+                  (set! sv-base sv-count)
+                  (set! sv-perm sv-count)
+                  (set! sig-mode false)
+                  t-unit)
+              (let [ft (parse-type t)]
+                (do (Pointer.set! fn-scheme i ft) ft)))))))
+
+  ; A defn takes its place in the function table: under its sig, or else as a
+  ; function to infer.
+  (sig register-defn (Fn [Int] Unit))
+  (defn register-defn [f]
+    (let [s (value (next (value f))) i (Pointer.get sym-fn s)]
+      (cond (= (Pointer.get sym-kind s) g-none)
+            (do (add-global s g-fn t-unit (line-of f))
+                (Pointer.set! fn-node (new-fn s) f))
+            (and (/= i 0) (= (Pointer.get fn-node i) 0))
+            (do (Pointer.set! fn-node i f) (Pointer.set! sym-defined s true))
+            ())))
+
+  (sig check-params (Fn [Int Int Int] Unit))
+  (defn check-params [f i params]
+    (let [p (value params) sigged (Pointer.get fn-sigged i)]
+      (do (when (or (/= (kind params) k-arr)
+                    (and sigged (/= (chain-len p) (tm-params (Pointer.get fn-scheme i)))))
+            (die (line-of f) (if sigged "parameters do not match sig" "bad parameters")))
+          (while (/= p 0) (do (expect-name p (line-of f)) (set! p (next p)))))))
+
+  (sig ienv-push (Fn [Int Int] Unit))
+  (defn ienv-push [s t]
+    (do (check-room ienv-count max-ienv)
+        (Pointer.set! ienv-sym ienv-count s)
+        (Pointer.set! ienv-term ienv-count t)
+        (set! ienv-count (+ ienv-count 1))))
+
+  ; Index of the innermost binding, or -1.
+  (sig ienv-lookup (Fn [Int] Int))
+  (defn ienv-lookup [s]
+    (let [i (- ienv-count 1)]
+      (do (while (and (>= i ienv-base) (/= (Pointer.get ienv-sym i) s)) (set! i (- i 1)))
+          (if (< i ienv-base) -1 i))))
+
+  ; Type the body of function i as type t. A sig that says Unit takes any body.
+  (sig infer-body (Fn [Int Int] Unit))
+  (defn infer-body [i t]
+    (let [f (Pointer.get fn-node i) params (next (next (value f))) p (value params) k 0]
+      (do (while (/= p 0)
+            (do (ienv-push (value p) (tm-param t k)) (set! p (next p)) (set! k (+ k 1))))
+          (let [b (infer (next params))]
+            (when (not (and (Pointer.get fn-sigged i)
+                            (= (tm-find (tm-arg (Pointer.get fn-scheme i))) t-unit)))
+              (expect-term b (tm-arg t) (line-of f)))))))
+
+  ; Function m is inferred: what is still free in its type makes it generic.
+  (sig finish-fn (Fn [Int Int] Unit))
+  (defn finish-fn [m scc]
+    (let [t (Pointer.get fn-scheme m) line (line-of (Pointer.get fn-node m))]
+      (do (Pointer.set! fn-state m 2)
+          (Pointer.set! fn-scc m scc)
+          (set! gen-count 0)
+          (if (> (generalize t) 0)
+            (Pointer.set! fn-generic m true)
+            (let [ft (do (set! inf-line line) (term-type t))]
+              (do (when (< ft 0) (ifail-term line "bad type: " t))
+                  (Pointer.set! fn-scheme m ft)
+                  (Pointer.set! sym-type (Pointer.get fn-sym m) ft)))))))
+
+  ; Function i and those inferred after it call each other, and nothing before it.
+  (sig finish-scc (Fn [Int] Unit))
+  (defn finish-scc [i]
+    (let [m 0]
+      (do (while (/= m i)
+            (do (set! tj-count (- tj-count 1))
+                (set! m (Pointer.get tj-stack tj-count))
+                (finish-fn m i)))
+          (set! tm-keep tm-count))))
+
+  ; Infer the type of function i, which has no sig, from its body. That may be
+  ; asked for in the middle of another function, which has to find its state back.
+  (sig infer-scheme (Fn [Int] Unit))
+  (defn infer-scheme [i]
+    (let [f (Pointer.get fn-node i) params (next (next (value f))) p 0
+          outer inf-fn base ienv-base depth ienv-count scope sv-base scoped sv-count
+          records rec-count defer defer-errors inst cur-inst
+          index tj-next args ts-count]
+      (do (check-params f i params)
+          (set! tj-next (+ index 1))
+          (Pointer.set! fn-state i 1)
+          (Pointer.set! fn-index i index)
+          (Pointer.set! fn-low i index)
+          (Pointer.set! tj-stack tj-count i)
+          (set! tj-count (+ tj-count 1))
+          (set! inf-fn i)
+          (set! ienv-base depth)
+          (set! sv-base scoped)
+          (set! defer-errors false)
+          (set! cur-inst 0)
+          (set! p (value params))
+          (while (/= p 0) (do (ts-push (new-var)) (set! p (next p))))
+          (Pointer.set! fn-scheme i (tm-make-fn args (new-var)))
+          (infer-body i (Pointer.get fn-scheme i))
+          (when (= (Pointer.get fn-low i) index) (finish-scc i))
+          (set! inf-fn outer)
+          (set! ienv-base base)
+          (set! ienv-count depth)
+          (set! sv-base scope)
+          (set! sv-count scoped)
+          (set! rec-count records)
+          (set! defer-errors defer)
+          (set! cur-inst inst))))
+
+  (def inst-scc 0) ; fn-scc of the function that infer-instance is typing
+
+  (sig begin-inference (Fn [] Unit))
+  (defn begin-inference []
+    (do (set! work 0)
+        (set! mp-keep 0)
+        (set! inst-scc 0)
+        (set! ienv-count 0)
+        (set! ienv-base 0)
+        (set! rec-count 0)
+        (set! ts-count 0)
+        (set! sv-base sv-perm)
+        (set! sv-count sv-perm)
+        (set! inf-fn 0)))
+
+  ; Bring the type variables of the sig of function i in scope: as themselves to
+  ; check the body against the sig, else as what they are in this instance.
+  (sig scope-sig (Fn [Int Bool] Unit))
+  (defn scope-sig [i instance]
+    (let [j (Pointer.get fn-vars i) end (+ j (Pointer.get fn-var-count i))]
+      (while (< j end)
+        (do (push-scoped (Pointer.get sv-sym j)
+                         (if instance (mapped (Pointer.get sv-term j)) (Pointer.get sv-term j)))
+            (set! j (+ j 1))))))
+
+  ; Give the terms of a finished function back, unless a scheme was made on the way.
+  (sig release-terms (Fn [Int Int] Unit))
+  (defn release-terms [mark tp-mark]
+    (when (<= tm-keep mark) (do (set! tm-count mark) (set! tp-count tp-mark))))
+
+  ; Check the body of generic function i against its sig.
+  (sig infer-check (Fn [Int] Unit))
+  (defn infer-check [i]
+    (let [mark tm-count tp-mark tp-count]
+      (do (begin-inference)
+          (scope-sig i false)
+          (infer-body i (Pointer.get fn-scheme i))
+          (release-terms mark tp-mark))))
+
+  (sig resolve-records (Fn [] Unit))
+  (defn resolve-records []
+    (let [i 0]
+      (while (< i rec-count)
+        (let [n (Pointer.get rec-node i)
+              t (do (set! inf-line (line-of n)) (term-type (Pointer.get rec-term i)))]
+          (do (when (= t -2) (ifail-term (line-of n) "bad type: " (Pointer.get rec-term i)))
+              (Pointer.set! node-type n (if (< t 0) 0 t))
+              (set! i (+ i 1)))))))
+
+  (sig resolve-scoped (Fn [] Unit))
+  (defn resolve-scoped []
+    (let [i sv-base]
+      (while (< i sv-count)
+        (do (Pointer.set! sv-type i (term-type (Pointer.get sv-term i)))
+            (set! i (+ i 1))))))
+
+  ; Type the body of function i as the concrete type ft, right before gen does
+  ; the same, and leave what gen will ask for in node-type.
+  (sig infer-instance (Fn [Int Int] Unit))
+  (defn infer-instance [i ft]
+    (let [mark tm-count tp-mark tp-count]
+      (do (begin-inference)
+          (set! defer-errors true)
+          (set! deferred-len 0)
+          (when (Pointer.get fn-generic i)
+            (do (set! mp-start 0)
+                (set! mp-count 0)
+                (unify (copy-term (Pointer.get fn-scheme i) 0) ft)
+                (scope-sig i true)
+                (set! mp-keep mp-count)
+                (set! inst-scc (Pointer.get fn-scc i))))
+          (infer-body i ft)
+          (resolve-records)
+          (resolve-scoped)
+          (set! defer-errors false)
+          (release-terms mark tp-mark))))
+
+  (sig record (Fn [Int Int] Unit))
+  (defn record [n t]
+    (do (check-room rec-count max-records)
+        (Pointer.set! rec-node rec-count n)
+        (Pointer.set! rec-term rec-count t)
+        (set! rec-count (+ rec-count 1))))
+
+  ; Type of function i, used at node n: a fresh copy of the scheme of a generic one.
+  ; Functions inferred together have one type throughout, so in an instance their
+  ; calls of each other keep what the scheme variables of that instance stand for.
+  (sig fn-use (Fn [Int Int] Int))
+  (defn fn-use [n i]
+    (if (Pointer.get fn-generic i)
+      (let [together (and (/= inst-scc 0) (= (Pointer.get fn-scc i) inst-scc))
+            t (do (set! mp-start (if together 0 mp-keep))
+                  (set! mp-count mp-keep)
+                  (copy-term (Pointer.get fn-scheme i) 0))]
+        (do (record n t) t))
+      (Pointer.get fn-scheme i)))
+
+  (sig lower (Fn [Int Int] Unit))
+  (defn lower [i v]
+    (when (< v (Pointer.get fn-low i)) (Pointer.set! fn-low i v)))
+
+  ; Type of top-level function s, used at symbol node n. One without a sig is
+  ; inferred now if need be. If it turns out to call the function being inferred,
+  ; directly or not, they share one type until all of them are done.
+  (sig fn-ref (Fn [Int Int] Int))
+  (defn fn-ref [n s]
+    (let [i (Pointer.get sym-fn s) state (Pointer.get fn-state i)]
+      (cond (= i 0) (Pointer.get sym-type s)
+            (= state 2) (fn-use n i)
+            (= state 1) (do (lower inf-fn (Pointer.get fn-index i)) (Pointer.get fn-scheme i))
+            (do (infer-scheme i)
+                (if (= (Pointer.get fn-state i) 2)
+                  (fn-use n i)
+                  (do (lower inf-fn (Pointer.get fn-low i)) (Pointer.get fn-scheme i))))))))

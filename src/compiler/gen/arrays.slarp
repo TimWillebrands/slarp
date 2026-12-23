@@ -1,0 +1,121 @@
+; Code for arrays.
+(defmodule Gen.Arrays
+  (use Tables Output Nodes Types Instructions Ownership Expressions)
+  (private check-array gen-array-ref emit-nth)
+
+  (sig gen-array (Fn [Int Int] Int))
+  (defn gen-array [n first]
+    (let [base arg-count a first len (chain-len first) i 0]
+      (do
+        (while (/= a 0)
+          (do (push-arg (gen a))
+              (expect (Pointer.get arg-val (- arg-count 1))
+                      (type-of (Pointer.get arg-val base)) (line-of n))
+              (set! a (next a))))
+        (when (= first-array-line 0) (set! first-array-line (line-of n)))
+        (let [t (type-of (Pointer.get arg-val base))]
+          (do
+            (when (= t t-unit) (die-type (line-of n) "cannot store in an array: " t))
+            (let [count (emit-const t-int len)
+                  bytes (emit-binary t-int "arith.muli" "" count (emit-size t))
+                  data (fresh (make-type ty-ptr t))]
+              (do
+                (emit "func.call @\".alloc\"(") (emit-val bytes) (emit ") : (i64) -> !llvm.ptr\n")
+                (while (< i len)
+                  (do (emit-store (Pointer.get arg-val (+ base i))
+                                  (emit-element data (emit-const t-int i) t (type-of data)))
+                      (set! i (+ i 1))))
+                (absorb-args
+                  (emit-insert
+                    (emit-insert (emit-insert (emit-zero (make-type ty-array t)) data 0) count 1)
+                    count 2)
+                  base))))))))
+
+  (sig check-array (Fn [Int Int] Unit))
+  (defn check-array [n t]
+    (when (/= (ty-kind t) ty-array) (die-type (line-of n) "expected an array, got " t)))
+
+  ; Generate a reference to an array.
+  (sig gen-array-ref (Fn [Int Int] Int))
+  (defn gen-array-ref [n a]
+    (let [r (gen a) t (type-of r)]
+      (do (when (not (is-ref t)) (die-type (line-of n) "expected a reference, got " t))
+          (check-array n (ty-arg t))
+          r)))
+
+  ; Reference to element i of the array at p, bounds checked.
+  (sig emit-nth (Fn [Int Int Int] Int))
+  (defn emit-nth [p i t]
+    (let [size (emit-size t) v (fresh (make-type ty-ref t))]
+      (do (emit "func.call @\".nth\"(") (emit-val p) (emit ", ") (emit-val i) (emit ", ")
+          (emit-val size) (emit ") : (!llvm.ptr, i64, i64) -> !llvm.ptr\n")
+          v)))
+
+  (sig gen-length (Fn [Int Int] Int))
+  (defn gen-length [n a]
+    (let [r (gen-array-ref n a)]
+      (emit-load (emit-member r (ty-arg (type-of r)) 1 (type-of r)) t-int)))
+
+  (sig gen-raw (Fn [Int Int] Int))
+  (defn gen-raw [n a]
+    (let [r (gen-array-ref n a) t (ty-arg (type-of r))]
+      (emit-load (emit-member r t 0 (type-of r)) (make-type ty-ptr (ty-arg t)))))
+
+  (sig gen-nth (Fn [Int Int] Int))
+  (defn gen-nth [n a]
+    (let [base arg-count
+          r (push-arg (gen-array-ref n a))
+          i (gen-as (next a) t-int (line-of n))
+          v (emit-nth r i (ty-arg (ty-arg (type-of r))))]
+      (do (set! arg-count base) (borrow-from v r) v)))
+
+  (sig gen-push-back (Fn [Int Int] Int))
+  (defn gen-push-back [n a]
+    (let [base arg-count array (push-arg (gen a)) t (type-of array)]
+      (do
+        (check-array n t)
+        (let [x (push-arg (gen-as (next a) (ty-arg t) (line-of n))) size (emit-size (ty-arg t)) grown (fresh t)]
+          (do
+            (emit "func.call @\".grow\"(") (emit-val array) (emit ", ") (emit-val size)
+            (emit ") : (") (emit-type t) (emit ", i64) -> ") (emit-type t) (put \newline)
+            (let [data (emit-extract grown 0 (make-type ty-ptr (ty-arg t)))
+                  len (emit-extract grown 1 t-int)]
+              (do (emit-store x (emit-element data len (ty-arg t) (type-of data)))
+                  (absorb-args
+                    (emit-insert grown
+                                 (emit-binary t-int "arith.addi" "" len (emit-const t-int 1))
+                                 1)
+                    base))))))))
+
+  ; Array.aset: owned array in, owned array out.
+  (sig gen-aset (Fn [Int Int] Int))
+  (defn gen-aset [n a]
+    (let [base arg-count array (push-arg (gen a)) t (type-of array)]
+      (do
+        (check-array n t)
+        (let [i (gen-as (next a) t-int (line-of n))
+              x (push-arg (gen-as (next (next a)) (ty-arg t) (line-of n)))
+              slot (spill array)
+              p (emit-nth slot i (ty-arg t))]
+          (do (emit-drop p (ty-arg t)) (emit-store x p) (absorb-args (emit-load slot t) base))))))
+
+  ; Values of type t are replaced through a reference. References are shared, so
+  ; another one may point into the old value. That is only harmless if it owns
+  ; nothing, and if what was a field cannot become part of another variant. And
+  ; who owns the place would not hear what a new reference in it borrows from.
+  (sig check-in-place (Fn [Int Int] Unit))
+  (defn check-in-place [n t]
+    (do (check-raw n t)
+        (when (overlaps t) (die-type (line-of n) "cannot be replaced in place: " t))))
+
+  ; Array.aset!: in place.
+  (sig gen-aset-ref (Fn [Int Int] Int))
+  (defn gen-aset-ref [n a]
+    (let [base arg-count r (push-arg (gen-array-ref n a)) t (ty-arg (ty-arg (type-of r)))]
+      (do
+        (check-in-place n t)
+        (let [i (gen-as (next a) t-int (line-of n))
+              x (gen-as (next (next a)) t (line-of n))]
+          (emit-store x (emit-nth r i t)))
+        (set! arg-count base)
+        0))))

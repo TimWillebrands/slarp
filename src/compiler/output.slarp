@@ -1,0 +1,81 @@
+; What the compiler writes: the buffer for the MLIR, and a message when it cannot go on.
+(defmodule Output
+  (use Tables)
+  (private copy-out)
+
+  (register sys-read (Fn [Int (Ptr Byte) Int] Int) "read")
+  (register sys-write (Fn [Int (Ptr Byte) Int] Int) "write")
+  (register sys-exit (Fn [Int] Unit) "exit")
+
+  (sig str-len (Fn [(Ptr Byte)] Int))
+  (defn str-len [s]
+    (let [i 0]
+      (do (while (/= (Pointer.get s i) (Int.to-byte 0)) (set! i (+ i 1)))
+          i)))
+
+  (sig fatal (Fn [(Ptr Byte)] Unit))
+  (defn fatal [msg]
+    (do (sys-write 2 msg (str-len msg)) (sys-exit 1)))
+
+  ; Every table push goes through this.
+  (sig check-room (Fn [Int Int] Unit))
+  (defn check-room [used limit]
+    (when (>= used limit) (fatal "slarp: input too large, a compiler table is full\n")))
+
+  (sig put (Fn [Byte] Unit))
+  (defn put [c]
+    (if to-body
+      (do (check-room body-len max-out)
+          (Pointer.set! body body-len c)
+          (set! body-len (+ body-len 1)))
+      (do (check-room out-len max-out)
+          (Pointer.set! out out-len c)
+          (set! out-len (+ out-len 1)))))
+
+  ; Copy text s to `to` from `at` on. Returns where it ends.
+  (sig copy-out (Fn [(Ptr Byte) Int (Ptr Byte)] Int))
+  (defn copy-out [to at s]
+    (let [i 0]
+      (do (while (/= (Pointer.get s i) (Int.to-byte 0))
+            (do (check-room (+ at i) max-out)
+                (Pointer.set! to (+ at i) (Pointer.get s i))
+                (set! i (+ i 1))))
+          (+ at i))))
+
+  (sig emit (Fn [(Ptr Byte)] Unit))
+  (defn emit [s]
+    (if to-body
+      (set! body-len (copy-out body body-len s))
+      (set! out-len (copy-out out out-len s))))
+
+  ; Add the body of a finished function to the output.
+  (sig emit-body (Fn [] Unit))
+  (defn emit-body []
+    (let [i 0 at out-len]
+      (do (check-room (+ out-len body-len) max-out)
+          (while (< i body-len)
+            (do (Pointer.set! out (+ at i) (Pointer.get body i)) (set! i (+ i 1))))
+          (set! out-len (+ at body-len)))))
+
+  (sig emit-int (Fn [Int] Unit))
+  (defn emit-int [n]
+    (cond (< n 0) (do (put \-) (emit-int (- 0 n)))
+          (< n 10) (put (Int.to-byte (+ n 48)))
+          (do (emit-int (/ n 10)) (emit-int (mod n 10)))))
+
+  (sig emit-source (Fn [Int Int] Unit))
+  (defn emit-source [off len]
+    (let [i 0]
+      (while (< i len)
+        (do (put (Pointer.get src (+ off i))) (set! i (+ i 1))))))
+
+  (sig emit-sym (Fn [Int] Unit))
+  (defn emit-sym [s]
+    (emit-source (Pointer.get sym-off s) (Pointer.get sym-len s)))
+
+  (sig write-all (Fn [Int (Ptr Byte) Int] Unit))
+  (defn write-all [fd p len]
+    (let [done 0]
+      (while (< done len)
+        (let [n (sys-write fd (Pointer.add p done) (- len done))]
+          (if (<= n 0) (sys-exit 1) (set! done (+ done n))))))))

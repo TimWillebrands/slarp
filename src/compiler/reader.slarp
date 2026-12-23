@@ -1,0 +1,162 @@
+; Text becomes nodes.
+(defmodule Reader
+  (use Tables Diagnostics Nodes Numbers Source Expand.Names)
+  (private is-space is-alpha read-seq read-string char-named read-char read-symbol read-prefix
+           read-quoted begins-form nesting read-form-here)
+
+  (def pos 0)
+  (def line 1)
+
+  (sig peek (Fn [] Byte))
+  (defn peek [] (Pointer.get src pos))
+
+  (sig at-end (Fn [] Bool))
+  (defn at-end [] (>= pos src-end))
+
+  (sig advance (Fn [] Unit))
+  (defn advance []
+    (do (when (= (peek) \newline) (set! line (+ line 1)))
+        (set! pos (+ pos 1))))
+
+  (sig is-space (Fn [Byte] Bool))
+  (defn is-space [c]
+    (or (or (= c \space) (= c \newline)) (or (= c \tab) (= c \return))))
+
+  (sig is-digit (Fn [Byte] Bool))
+  (defn is-digit [c] (and (>= c \0) (<= c \9)))
+
+  (sig is-alpha (Fn [Byte] Bool))
+  (defn is-alpha [c]
+    (or (and (>= c \a) (<= c \z)) (and (>= c \A) (<= c \Z))))
+
+  (sig is-delimiter (Fn [Byte] Bool))
+  (defn is-delimiter [c]
+    (or (or (is-space c) (or (= c \;) (= c \")))
+        (or (or (= c \() (= c \)))
+            (or (or (= c \[) (= c \])) (= c (Int.to-byte 0))))))
+
+  (sig skip-blank (Fn [] Unit))
+  (defn skip-blank []
+    (while (or (is-space (peek)) (= (peek) \;))
+      (if (= (peek) \;)
+        (while (and (not (at-end)) (/= (peek) \newline)) (advance))
+        (advance))))
+
+  (sig read-seq (Fn [Int Byte] Int))
+  (defn read-seq [k close]
+    (let [n (new-node k 0 line) last 0]
+      (do (advance)
+          (skip-blank)
+          (while (/= (peek) close)
+            (do (when (at-end) (die (line-of n) "unclosed bracket"))
+                (let [child (read-form)]
+                  (do (if (= last 0)
+                        (Pointer.set! node-val n child)
+                        (Pointer.set! node-next last child))
+                      (set! last child)))
+                (skip-blank)))
+          (advance)
+          n)))
+
+  (sig read-string (Fn [] Int))
+  (defn read-string []
+    (let [n (new-node k-str (+ pos 1) line)]
+      (do (advance)
+          (while (/= (peek) \")
+            (do (when (= (peek) \\) (advance))
+                (when (at-end) (die (line-of n) "unclosed string"))
+                (advance)))
+          (Pointer.set! node-len n (- pos (value n)))
+          (advance)
+          n)))
+
+  (sig char-named (Fn [Int Int] Int))
+  (defn char-named [off len]
+    (cond (= len 1) (Byte.to-int (Pointer.get src off))
+          (source-is off len "space") 32
+          (source-is off len "newline") 10
+          (source-is off len "tab") 9
+          (source-is off len "return") 13
+          (do (die line "unknown character name") 0)))
+
+  (sig read-char (Fn [] Int))
+  (defn read-char []
+    (do (advance)
+        (let [start pos alpha (is-alpha (peek))]
+          (do (advance)
+              (while (and alpha (is-alpha (peek))) (advance))
+              (new-node k-byte (char-named start (- pos start)) line)))))
+
+  (sig read-symbol (Fn [] Int))
+  (defn read-symbol []
+    (let [start pos]
+      (do (while (not (is-delimiter (peek))) (advance))
+          (when (= pos start) (die line "unexpected character"))
+          (new-node k-sym (intern start (- pos start)) line))))
+
+  (sig read-prefix (Fn [Int] Int))
+  (defn read-prefix [k]
+    (let [n (new-node k 0 line)]
+      (do (advance) (Pointer.set! node-val n (read-form)) n)))
+
+  ; For macros: 'x `x %x and %@x read as the lists (quote x), (quasiquote x),
+  ; (unquote x) and (unquote-splicing x). These names are interned when the
+  ; first one is needed: a program without macros has the symbols it always had.
+  (def keywords-known false)
+  (def s-quote 0)
+  (def s-quasiquote 0)
+  (def s-unquote 0)
+  (def s-splice 0)
+  (def s-true 0)
+  (def s-false 0)
+  (def s-rest 0)
+
+  ; which: 0 quote, 1 quasiquote, 2 unquote, 3 unquote-splicing
+  (sig read-quoted (Fn [Int Int] Int))
+  (defn read-quoted [which skip]
+    (let [n (new-node k-list 0 line) head (new-node k-sym 0 line)]
+      (do (intern-keywords)
+          (Pointer.set! node-val head
+                        (cond (= which 0) s-quote
+                              (= which 1) s-quasiquote
+                              (= which 2) s-unquote
+                              s-splice))
+          (set! pos (+ pos skip))
+          (Pointer.set! node-val n head)
+          (Pointer.set! node-next head (read-form))
+          n)))
+
+  ; Can a form start with c? If not, a quote character before it is just a name.
+  (sig begins-form (Fn [Byte] Bool))
+  (defn begins-form [c]
+    (not (or (or (is-space c) (= c \;))
+             (or (or (= c \)) (= c \])) (= c (Int.to-byte 0))))))
+
+  ; Everything after the reader recurses as deep as the source nests.
+  (def max-nesting 1000)
+  (def nesting 0)
+
+  (sig read-form (Fn [] Int))
+  (defn read-form []
+    (do (set! nesting (+ nesting 1))
+        (when (> nesting max-nesting) (die line "nested too deeply"))
+        (let [n (read-form-here)] (do (set! nesting (- nesting 1)) n))))
+
+  (sig read-form-here (Fn [] Int))
+  (defn read-form-here []
+    (do (skip-blank)
+        (when (at-end) (die line "unexpected end of input"))
+        (let [c (peek)]
+          (cond (= c \() (read-seq k-list \))
+                (= c \[) (read-seq k-arr \])
+                (= c \") (read-string)
+                (= c \&) (read-prefix k-ref)
+                (= c \@) (read-prefix k-copy)
+                (= c \\) (read-char)
+                (and (= c \%) (= (Pointer.get src (+ pos 1)) \@)) (read-quoted 3 2)
+                (and (= c \%) (begins-form (Pointer.get src (+ pos 1)))) (read-quoted 2 1)
+                (and (= c \') (begins-form (Pointer.get src (+ pos 1)))) (read-quoted 0 1)
+                (and (= c \`) (begins-form (Pointer.get src (+ pos 1)))) (read-quoted 1 1)
+                (or (is-digit c)
+                    (and (= c \-) (is-digit (Pointer.get src (+ pos 1))))) (read-number)
+                (read-symbol))))))

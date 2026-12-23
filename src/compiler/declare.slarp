@@ -1,0 +1,256 @@
+; The top-level forms: types, globals and signatures.
+(defmodule Declare
+  (use Tables Output Diagnostics Nodes Numbers Types Infer.Terms Infer.Errors Infer.Syntax
+       Infer.Functions Gen.Instructions Gen.Scope Gen.Ownership Gen.Expressions Gen.Data Linker)
+  (private declare-var emit-array-type declare-static declare-def check-registered declare-fn
+           form-name is-builtin-type declare-params check-inline add-field add-variant end-variant
+           define-struct define-sum)
+
+  (sig add-global (Fn [Int Int Int Int] Unit))
+  (defn add-global [s k t line]
+    (do (Pointer.set! sym-kind s k)
+        (Pointer.set! sym-type s t)
+        (Pointer.set! sym-line s line)
+        (Pointer.set! sym-defined s true)
+        (Pointer.set! global-sym global-count s)
+        (set! global-count (+ global-count 1))))
+
+  (sig declare-var (Fn [Int Int Int Int] Unit))
+  (defn declare-var [f s t init]
+    (do (add-global s g-var t (line-of f))
+        (emit "llvm.mlir.global internal ") (emit-link s) (put \()
+        (cond (= (kind init) k-number) (emit-number init)
+              (= t t-bool) (emit-int (if (node-is init "true") 1 0))
+              (emit-int (value init)))
+        (emit " : ") (emit-type t) (emit ") : ") (emit-type t) (put \newline)))
+
+  (sig emit-array-type (Fn [Int Int] Unit))
+  (defn emit-array-type [len t]
+    (do (emit "!llvm.array<") (emit-int len) (emit " x ") (emit-type t) (emit ">")))
+
+  (sig declare-static (Fn [Int Int Int Int] Unit))
+  (defn declare-static [f s t len]
+    (do (when (or (or (= t t-unit) (is-ref t)) (<= len 0)) (die (line-of f) "bad static"))
+        (check-raw f t)
+        (add-global s g-static (make-type ty-ptr t) (line-of f))
+        (emit "llvm.mlir.global internal ") (emit-link s) (emit "() : ")
+        (emit-array-type len t)
+        (emit " {\n  %z = llvm.mlir.zero : ") (emit-array-type len t)
+        (emit "\n  llvm.return %z : ") (emit-array-type len t)
+        (emit "\n}\n")))
+
+  (sig declare-def (Fn [Int Int Int] Unit))
+  (defn declare-def [f s init]
+    (cond (= (kind init) k-int) (declare-var f s t-int init)
+          (= (kind init) k-number) (declare-var f s (node-type-of init) init)
+          (= (kind init) k-byte) (declare-var f s t-byte init)
+          (or (node-is init "true") (node-is init "false")) (declare-var f s t-bool init)
+          (and (form-is init "static" 3) (= (kind (next (next (value init)))) k-int))
+          (declare-static f s (parse-type (next (value init)))
+                          (value (next (next (value init)))))
+          (die (line-of f) "def needs a literal or (static T n)")))
+
+  ; Calls assume that a result only points into an argument that has something of
+  ; the right type in it, see absorb-argument. Slarp functions cannot do otherwise,
+  ; but C can return a pointer to any byte of what it was given. A wrapper or a
+  ; function value would hide that, so such a function cannot be registered at all.
+  (sig check-registered (Fn [Int Int] Unit))
+  (defn check-registered [f ft]
+    (let [i 0 ret (ty-arg ft)]
+      (when (borrows ret)
+        (while (< i (params-of ft))
+          (let [p (param-of ft i)]
+            (do (when (and (is-ref p) (not (points-into ret (ty-arg p))))
+                  (die-type (line-of f) "result of a C function cannot point into: " p))
+                (set! i (+ i 1))))))))
+
+  ; t = (Fn [args] ret)
+  (sig declare-fn (Fn [Int Int Int] Unit))
+  (defn declare-fn [f s t]
+    (do
+      (when (not (form-is t "Fn" 3)) (die (line-of f) "expected (Fn [args] ret)"))
+      (let [ft (declared-type f s t)]
+        (do
+          (add-global s g-fn ft (line-of f))
+          (if (node-is (value f) "sig")
+            (Pointer.set! sym-defined s false)
+            (do (check-registered f ft)
+                (Pointer.set! sym-link s (if (= (next t) 0) (name-node s (line-of f)) (next t)))
+                (when (declares-link f s)
+                  (do (emit "func.func private ") (emit-link s) (put \()
+                      (emit-c-params ft) (emit ") -> ")
+                      (emit-type (ty-arg ft)) (put \newline)))))))))
+
+  ; Check the shape of a top-level form.
+  (sig check-top (Fn [Int] Unit))
+  (defn check-top [f]
+    (do
+      (when (or (/= (kind f) k-list) (/= (kind (value f)) k-sym))
+        (die (line-of f) "bad top-level form"))
+      (let [head (value f) name (next head)]
+        (cond
+          (node-is head "deftype")
+          (do (when (< (chain-len head) 3) (arity f 2))
+              (when (and (= (kind name) k-list) (< (chain-len (value name)) 2))
+                (die (line-of f) "bad deftype")))
+          (form-is f "register" 4)
+          (when (or (/= (kind (next (next name))) k-str)
+                    (= (Pointer.get node-len (next (next name))) 0))
+            (die (line-of f) "bad register"))
+          (or (node-is head "sig") (or (node-is head "register") (node-is head "def")))
+          (arity f 2)
+          (node-is head "defn")
+          (arity f 3)
+          (die-sym (line-of f) "unknown top-level form" (value head))))
+      (expect-name (form-name f) (line-of f))))
+
+  ; The node with the name that top-level form f defines: what comes after its
+  ; head, or for (deftype (Name parameters...) ...) the first in there.
+  (sig form-name (Fn [Int] Int))
+  (defn form-name [f]
+    (let [name (next (value f))]
+      (if (and (node-is (value f) "deftype") (= (kind name) k-list)) (value name) name)))
+
+  (sig declare (Fn [Int] Unit))
+  (defn declare [f]
+    (let [head (value f) name (next head)]
+      (when (not (or (node-is head "defn") (node-is head "deftype")))
+        (do
+          (when (/= (Pointer.get sym-kind (value name)) g-none)
+            (die-sym (line-of f) "already defined" (value name)))
+          (if (node-is head "def")
+            (declare-def f (value name) (next name))
+            (declare-fn f (value name) (next name)))))))
+
+  ; Names of the types that are built in, and of what they provide.
+  (sig is-builtin-type (Fn [Int] Bool))
+  (defn is-builtin-type [n]
+    (or (or (or (node-is n "Unit") (node-is n "Bool")) (/= (number-type n) 0))
+        (or (or (node-is n "Array") (or (node-is n "Ptr") (node-is n "Pointer")))
+            (or (node-is n "Ref") (node-is n "Fn")))))
+
+  (sig declare-type (Fn [Int] Unit))
+  (defn declare-type [f]
+    (let [name (form-name f) s (value name) t type-count]
+      (do
+        (when (or (/= (Pointer.get sym-typedef s) 0) (is-builtin-type name))
+          (die-sym (line-of f) "already defined" s))
+        (new-type (if (= (kind (next (next (value f)))) k-arr) ty-struct ty-sum) s)
+        (Pointer.set! sym-typedef s t)
+        (declare-params f t (type-args (next (value f)))))))
+
+  ; The type parameters of definition t, whose nodes start at `first`.
+  (sig declare-params (Fn [Int Int Int] Unit))
+  (defn declare-params [f t first]
+    (let [p first i 0]
+      (do
+        (Pointer.set! type-param t param-count)
+        (while (/= p 0)
+          (do (expect-name p (line-of f))
+              (let [g (new-term tk-gen (value p)) j 0]
+                (do (while (< j i)
+                      (do (when (= (Pointer.get tm-a (param-of t j)) (value p))
+                            (die-sym (line-of f) "already defined" (value p)))
+                          (set! j (+ j 1))))
+                    (Pointer.set! tm-b g i)
+                    (push-param g)))
+              (set! i (+ i 1))
+              (Pointer.set! type-params t i)
+              (set! p (next p)))))))
+
+  ; x is held directly by a field of definition t, not through a pointer. So its
+  ; size has to be known first: what it holds directly itself comes earlier.
+  (sig check-inline (Fn [Int Int Int] Unit))
+  (defn check-inline [x t line]
+    (let [r (tm-find x) k (tm-kind-of r) i 0]
+      (cond (= k tk-gen)
+            (Pointer.set! param-inline (+ (Pointer.get type-param t) (Pointer.get tm-b r)) true)
+            (is-data-kind k)
+            (let [d (def-of r)]
+              (do (when (not (Pointer.get type-defined d))
+                    (die-sym line "type must be defined earlier, or used through Array" (ty-arg d)))
+                  (while (< i (tm-params r))
+                    (do (when (Pointer.get param-inline (+ (Pointer.get type-param d) i))
+                          (check-inline (tm-param r i) t line))
+                        (set! i (+ i 1))))))
+            ())))
+
+  (sig add-field (Fn [Int Int Int] Unit))
+  (defn add-field [t s n]
+    (let [x (tm-find (parse-term n))]
+      (do (check-room field-count max-fields)
+          ; A type variable that parse-term had to add is not a parameter of t.
+          (when (or (= x t-unit) (> sv-count (params-of t)))
+            (die (line-of n) "bad type"))
+          (check-inline x t (line-of n))
+          (Pointer.set! field-type field-count x)
+          (Pointer.set! field-sym field-count s)
+          (set! field-count (+ field-count 1))
+          (Pointer.set! type-fields t (+ (Pointer.get type-fields t) 1)))))
+
+  (sig add-variant (Fn [Int Int] Unit))
+  (defn add-variant [t s]
+    (do (check-room variant-count max-variants)
+        (Pointer.set! variant-sym variant-count s)
+        (Pointer.set! variant-field variant-count field-count)
+        (set! variant-count (+ variant-count 1))
+        (Pointer.set! type-variants t (+ (Pointer.get type-variants t) 1))))
+
+  (sig end-variant (Fn [] Unit))
+  (defn end-variant []
+    (let [i (- variant-count 1)]
+      (Pointer.set! variant-fields i (- field-count (Pointer.get variant-field i)))))
+
+  (sig define-struct (Fn [Int Int Int] Unit))
+  (defn define-struct [f t first]
+    (let [n first]
+      (do
+        (when (or (/= (chain-len (value f)) 3) (/= (mod (chain-len first) 2) 0))
+          (die (line-of f) "bad deftype"))
+        (add-variant t 0)
+        (while (/= n 0)
+          (do (expect-name n (line-of f))
+              (when (>= (find-field t (Pointer.get sym-off (value n)) (Pointer.get sym-len (value n))) 0)
+                (die-sym (line-of f) "already defined" (value n)))
+              (add-field t (value n) (next n))
+              (set! n (next (next n)))))
+        (end-variant))))
+
+  ; A variant is (Name [types...]), or just Name.
+  (sig define-sum (Fn [Int Int Int] Unit))
+  (defn define-sum [f t first]
+    (let [n first]
+      (while (/= n 0)
+        (let [name (if (= (kind n) k-list) (value n) n)]
+          (do
+            (expect-name name (line-of f))
+            (when (and (= (kind n) k-list)
+                       (or (/= (chain-len name) 2) (/= (kind (next name)) k-arr)))
+              (die (line-of f) "bad deftype"))
+            (when (>= (find-variant t (Pointer.get sym-off (value name)) (Pointer.get sym-len (value name))) 0)
+              (die-sym (line-of f) "already defined" (value name)))
+            (add-variant t (value name))
+            (when (= (kind n) k-list)
+              (let [p (value (next name))]
+                (while (/= p 0) (do (add-field t 0 p) (set! p (next p))))))
+            (end-variant)
+            (set! n (next n)))))))
+
+  (sig define-type (Fn [Int] Unit))
+  (defn define-type [f]
+    (let [name (next (value f)) t (Pointer.get sym-typedef (value (form-name f)))
+          p (type-args name) i 0]
+      (do (set! sig-mode true)
+          (while (/= p 0)
+            (do (when (not (is-tyvar p)) (die (line-of f) "bad deftype"))
+                (push-scoped (value p) (param-of t i))
+                (set! i (+ i 1))
+                (set! p (next p))))
+          (Pointer.set! type-variant t variant-count)
+          (Pointer.set! type-field t field-count)
+          (if (= (ty-kind t) ty-struct)
+            (define-struct f t (value (next name)))
+            (define-sum f t (next name)))
+          (set! sig-mode false)
+          (set! sv-count 0)
+          (Pointer.set! type-defined t true)))))

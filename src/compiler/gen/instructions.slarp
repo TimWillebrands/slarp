@@ -1,0 +1,210 @@
+; The MLIR instructions that the rest of gen is made of.
+(defmodule Gen.Instructions
+  (use Tables Output Nodes Numbers Types Layout Closures)
+  (private emit-load-sized)
+
+  (sig new-val (Fn [Int] Int))
+  (defn new-val [t]
+    (let [v val-count]
+      (do (check-room v max-vals)
+          (set! val-count (+ v 1))
+          (Pointer.set! val-type v t)
+          (Pointer.set! val-lo v no-lo)
+          (Pointer.set! val-hi v -1)
+          (Pointer.set! val-in-lo v no-lo)
+          (Pointer.set! val-in-hi v -1)
+          v)))
+
+  (sig emit-val (Fn [Int] Unit))
+  (defn emit-val [v] (do (emit "%v") (emit-int v)))
+
+  ; Start an instruction producing a value: "  %vN = "
+  (sig fresh (Fn [Int] Int))
+  (defn fresh [t]
+    (let [v (new-val t)]
+      (do (emit "  ") (emit-val v) (emit " = ") v)))
+
+  ; Stack slot. Goes to the function entry, so loops do not grow the stack.
+  (sig new-slot (Fn [Int] Int))
+  (defn new-slot [t]
+    (do (set! to-body false)
+        (let [v (fresh t)]
+          (do (emit "llvm.alloca %one x ") (emit-type t) (emit " : (i64) -> !llvm.ptr\n")
+              (set! to-body true)
+              v))))
+
+  ; An array of elements without a size has no memory: its pointer is null, and
+  ; LLVM takes any access to that as proof that the code is never reached.
+  (sig emit-load (Fn [Int Int] Int))
+  (defn emit-load [p t]
+    (if (= (size-of t) 0) (emit-zero t) (emit-load-sized p t)))
+
+  (sig emit-load-sized (Fn [Int Int] Int))
+  (defn emit-load-sized [p t]
+    (let [v (fresh t)]
+      (do (emit "llvm.load ") (emit-val p) (emit " : !llvm.ptr -> ") (emit-type t)
+          (put \newline)
+          v)))
+
+  (sig emit-store (Fn [Int Int] Unit))
+  (defn emit-store [v p]
+    (when (/= (size-of (type-of v)) 0)
+      (do (emit "  llvm.store ") (emit-val v) (emit ", ") (emit-val p)
+          (emit " : ") (emit-type (type-of v)) (emit ", !llvm.ptr\n"))))
+
+  (sig emit-const (Fn [Int Int] Int))
+  (defn emit-const [t n]
+    (let [v (fresh t)]
+      (do (emit "arith.constant ") (emit-int n) (emit " : ") (emit-type t)
+          (put \newline)
+          v)))
+
+  (sig emit-binary (Fn [Int (Ptr Byte) (Ptr Byte) Int Int] Int))
+  (defn emit-binary [t op op2 x y]
+    (let [v (fresh t)]
+      (do (emit op) (emit op2) (put \space) (emit-val x) (emit ", ") (emit-val y)
+          (emit " : ") (emit-type (type-of x)) (put \newline)
+          v)))
+
+  (sig emit-not (Fn [Int] Int))
+  (defn emit-not [x]
+    (emit-binary t-bool "arith.xori" "" x (emit-const t-bool 1)))
+
+  (sig emit-if (Fn [Int] Unit))
+  (defn emit-if [c]
+    (do (emit "  scf.if ") (emit-val c) (emit " {\n")))
+
+  (sig emit-hex (Fn [Int] Unit))
+  (defn emit-hex [d]
+    (put (Int.to-byte (+ d (if (< d 10) 48 55)))))
+
+  ; One byte inside an MLIR string literal.
+  (sig emit-escaped (Fn [Byte] Unit))
+  (defn emit-escaped [c]
+    (if (and (and (>= c \space) (<= c \~)) (and (/= c \") (/= c \\)))
+      (put c)
+      (do (put \\)
+          (emit-hex (/ (Byte.to-int c) 16))
+          (emit-hex (mod (Byte.to-int c) 16)))))
+
+  (sig emit-escaped-source (Fn [Int Int] Unit))
+  (defn emit-escaped-source [off len]
+    (let [i 0]
+      (while (< i len)
+        (do (emit-escaped (Pointer.get src (+ off i))) (set! i (+ i 1))))))
+
+  ; @"name" of a global. Only main and what the program registers are known to
+  ; the linker by that name. Everything else gets a prefix no C symbol has, so
+  ; that a function called `write` cannot take the place of the one in libc.
+  (sig emit-link (Fn [Int] Unit))
+  (defn emit-link [s]
+    (let [link (Pointer.get sym-link s)]
+      (do (emit "@\"")
+          (if (/= link 0)
+            (emit-escaped-source (value link) (Pointer.get node-len link))
+            (do (when (not (sym-is s "main")) (emit "slarp."))
+                (emit-escaped-source (Pointer.get sym-off s) (Pointer.get sym-len s))))
+          (put \"))))
+
+  (sig emit-address (Fn [Int Int] Int))
+  (defn emit-address [s t]
+    (let [v (fresh t)]
+      (do (emit "llvm.mlir.addressof ") (emit-link s) (emit " : !llvm.ptr\n")
+          v)))
+
+  (sig emit-zero (Fn [Int] Int))
+  (defn emit-zero [t]
+    (let [v (fresh t)]
+      (do (emit "llvm.mlir.zero : ") (emit-type t) (put \newline) v)))
+
+  ; Put a value in a new stack slot.
+  (sig spill (Fn [Int] Int))
+  (defn spill [v]
+    (let [s (new-slot (type-of v))] (do (emit-store v s) s)))
+
+  ; The pointer p itself, as a value of type t.
+  (sig emit-retype (Fn [Int Int] Int))
+  (defn emit-retype [p t]
+    (let [v (fresh t)]
+      (do (emit "llvm.getelementptr ") (emit-val p) (emit "[0] : (!llvm.ptr) -> !llvm.ptr, i8\n")
+          v)))
+
+  ; Pointer of type `result` to member `index` of the aggregate of type t at p.
+  (sig emit-member (Fn [Int Int Int Int] Int))
+  (defn emit-member [p t index result]
+    (let [v (fresh result)]
+      (do (emit "llvm.getelementptr ") (emit-val p) (emit "[0, ") (emit-int index)
+          (emit "] : (!llvm.ptr) -> !llvm.ptr, ") (emit-type t) (put \newline)
+          v)))
+
+  (sig emit-insert (Fn [Int Int Int] Int))
+  (defn emit-insert [aggregate x index]
+    (let [v (fresh (type-of aggregate))]
+      (do (emit "llvm.insertvalue ") (emit-val x) (emit ", ") (emit-val aggregate)
+          (put \[) (emit-int index) (emit "] : ") (emit-type (type-of aggregate))
+          (put \newline)
+          v)))
+
+  (sig emit-extract (Fn [Int Int Int] Int))
+  (defn emit-extract [aggregate index t]
+    (let [v (fresh t)]
+      (do (emit "llvm.extractvalue ") (emit-val aggregate)
+          (put \[) (emit-int index) (emit "] : ") (emit-type (type-of aggregate))
+          (put \newline)
+          v)))
+
+  ; Not asked from LLVM: mlir-translate folds the answer with the default data
+  ; layout, where i64 aligns to 4, and that is not how the elements end up.
+  (sig emit-size (Fn [Int] Int))
+  (defn emit-size [t] (emit-const t-int (size-of t)))
+
+  ; Pointer of type `result` to element i of the data at p.
+  (sig emit-element (Fn [Int Int Int Int] Int))
+  (defn emit-element [p i t result]
+    (let [v (fresh result)]
+      (do (emit "llvm.getelementptr ") (emit-val p) (put \[) (emit-val i)
+          (emit "] : (!llvm.ptr, i64) -> !llvm.ptr, ") (emit-type t) (put \newline)
+          v)))
+
+  ; Drop the value stored at p. Moved-out storage is zero, for which this does nothing.
+  (sig emit-drop (Fn [Int Int] Unit))
+  (defn emit-drop [p t]
+    (when (managed t)
+      (do (emit "  func.call @\".drop") (emit-helper t) (emit "\"(") (emit-val p)
+          (emit ") : (!llvm.ptr) -> ()\n"))))
+
+  (sig drop-value (Fn [Int] Unit))
+  (defn drop-value [v]
+    (when (managed (type-of v)) (emit-drop (spill v) (type-of v))))
+
+  (sig emit-copy (Fn [Int Int] Int))
+  (defn emit-copy [p t]
+    (if (managed t)
+      (let [v (fresh t)]
+        (do (emit "func.call @\".copy") (emit-helper t) (emit "\"(") (emit-val p)
+            (emit ") : (!llvm.ptr) -> ") (emit-type t) (put \newline)
+            v))
+      (emit-load p t)))
+
+  ; Comma separated parameter types of a function type.
+  (sig emit-params (Fn [Int] Unit))
+  (defn emit-params [t]
+    (let [i 0]
+      (while (< i (params-of t))
+        (do (when (> i 0) (emit ", "))
+            (emit-type (param-of t i))
+            (set! i (+ i 1))))))
+
+  ; The same for a C function, which may count on a register that is extended from
+  ; a small integer: on macOS that is up to the caller. A small result gets no such
+  ; attribute. There it would be a promise by C, which only macOS makes.
+  (sig emit-c-params (Fn [Int] Unit))
+  (defn emit-c-params [t]
+    (let [i 0]
+      (while (< i (params-of t))
+        (let [p (param-of t i)]
+          (do (when (> i 0) (emit ", "))
+              (emit-type p)
+              (when (or (= p t-bool) (and (numeric p) (< (Pointer.get num-bits p) 32)))
+                (emit (if (signed-int p) " {llvm.signext}" " {llvm.zeroext}")))
+              (set! i (+ i 1))))))))

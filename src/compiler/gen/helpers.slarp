@@ -1,0 +1,179 @@
+; The functions that the compiler writes itself: drop, copy, and the strings.
+(defmodule Gen.Helpers
+  (use Tables Output Diagnostics Nodes Types Instructions Layout Closures)
+  (private emit-for-elements emit-drop-fn emit-copy-array emit-copy-fn unescape)
+
+  ; Every managed type t gets .drop<t> and .copy<t>, which take a pointer to the
+  ; value. For a sum both look at the tag: only the fields of that variant exist.
+
+  (sig emit-internal (Fn [] Unit))
+  (defn emit-internal []
+    (emit " attributes {llvm.linkage = #llvm.linkage<internal>} {\n"))
+
+  (sig begin-helper (Fn [] Int))
+  (defn begin-helper []
+    (do (set! val-count 1) (new-val (make-type ty-ptr t-byte))))
+
+  (sig emit-for-elements (Fn [Int] Int))
+  (defn emit-for-elements [len]
+    (let [zero (emit-const t-int 0) one (emit-const t-int 1) i (new-val t-int)]
+      (do (emit "  scf.for ") (emit-val i) (emit " = ") (emit-val zero) (emit " to ")
+          (emit-val len) (emit " step ") (emit-val one) (emit " : i64 {\n")
+          i)))
+
+  (sig emit-drop-fn (Fn [Int] Unit))
+  (defn emit-drop-fn [t]
+    (let [p (begin-helper)]
+      (do
+        (emit "func.func private @\".drop") (emit-int t) (emit "\"(%v1: !llvm.ptr)")
+        (emit-internal)
+        (if (= (ty-kind t) ty-array)
+          (let [et (ty-arg t) ptr (make-type ty-ptr et) array (emit-load p t)
+                data (emit-extract array 0 ptr)]
+            (do
+              (when (managed et)
+                (let [i (emit-for-elements (emit-extract array 1 t-int))]
+                  (do (emit-drop (emit-element data i et ptr) et) (emit "  }\n"))))
+              (emit "  func.call @\".free\"(") (emit-val data) (emit ") : (!llvm.ptr) -> ()\n")))
+          (emit-drop-data p t))
+        (emit "  func.return\n}\n"))))
+
+  (sig emit-copy-array (Fn [Int Int] Int))
+  (defn emit-copy-array [p t]
+    (let [et (ty-arg t) ptr (make-type ty-ptr et) array (emit-load p t)
+          data (emit-extract array 0 ptr) len (emit-extract array 1 t-int)
+          bytes (emit-binary t-int "arith.muli" "" len (emit-size et))
+          new (fresh ptr)]
+      (do
+        (emit "func.call @\".alloc\"(") (emit-val bytes) (emit ") : (i64) -> !llvm.ptr\n")
+        (let [i (emit-for-elements len)]
+          (do (emit-store (emit-copy (emit-element data i et ptr) et) (emit-element new i et ptr))
+              (emit "  }\n")))
+        (emit-insert (emit-insert array new 0) len 2))))
+
+  (sig emit-copy-fn (Fn [Int] Unit))
+  (defn emit-copy-fn [t]
+    (let [p (begin-helper) v 0]
+      (do
+        (emit "func.func private @\".copy") (emit-int t) (emit "\"(%v1: !llvm.ptr) -> ")
+        (emit-type t) (emit-internal)
+        (set! v (if (= (ty-kind t) ty-array) (emit-copy-array p t) (emit-copy-data p t)))
+        (emit "  func.return ") (emit-val v) (emit " : ") (emit-type t) (emit "\n}\n"))))
+
+  ; The program's own function with this name and one parameter, or -1.
+  (sig find-hook (Fn [(Ptr Byte) Int Int] Int))
+  (defn find-hook [name param ret]
+    (let [i 0]
+      (do (while (and (< i sym-count) (not (sym-is i name))) (set! i (+ i 1)))
+          (cond (= i sym-count) -1
+                (/= (Pointer.get sym-kind i) g-fn) -1
+                (/= (params-of (Pointer.get sym-type i)) 1) -1
+                (/= (param-of (Pointer.get sym-type i) 0) param) -1
+                (/= (ty-arg (Pointer.get sym-type i)) ret) -1
+                i))))
+
+  (sig emit-array-support (Fn [] Unit))
+  (defn emit-array-support []
+    (let [bytes (make-type ty-ptr t-byte)
+          alloc (find-hook "alloc" t-int bytes)
+          dealloc (find-hook "dealloc" bytes t-unit)]
+      (do
+        (when (or (< alloc 0) (< dealloc 0))
+          (die first-array-line "Array needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)"))
+        ; Null for 0 bytes, trap when out of memory.
+        (emit "func.func private @\".alloc\"(%n: i64) -> !llvm.ptr") (emit-internal)
+        (emit "  %zero = arith.constant 0 : i64
+  %null = llvm.mlir.zero : !llvm.ptr
+  %empty = arith.cmpi eq, %n, %zero : i64
+  %r = scf.if %empty -> (!llvm.ptr) {
+    scf.yield %null : !llvm.ptr
+  } else {
+    %p = func.call ") (emit-link alloc) (emit "(%n) : (i64) -> !llvm.ptr
+    %failed = llvm.icmp \"eq\" %p, %null : !llvm.ptr
+    scf.if %failed {
+      \"llvm.intr.trap\"() : () -> ()
+    }
+    scf.yield %p : !llvm.ptr
+  }
+  func.return %r : !llvm.ptr
+}
+")
+        (emit "func.func private @\".free\"(%p: !llvm.ptr)") (emit-internal)
+        (emit "  %null = llvm.mlir.zero : !llvm.ptr
+  %some = llvm.icmp \"ne\" %p, %null : !llvm.ptr
+  scf.if %some {
+    func.call ") (emit-link dealloc) (emit "(%p) : (!llvm.ptr) -> ()
+  }
+  func.return
+}
+")
+        ; Address of an element, trap when out of bounds.
+        (emit "func.func private @\".nth\"(%a: !llvm.ptr, %i: i64, %size: i64) -> !llvm.ptr")
+        (emit-internal)
+        (emit "  %array = llvm.load %a : !llvm.ptr -> !llvm.struct<(ptr, i64, i64)>
+  %data = llvm.extractvalue %array[0] : !llvm.struct<(ptr, i64, i64)>
+  %len = llvm.extractvalue %array[1] : !llvm.struct<(ptr, i64, i64)>
+  %bad = arith.cmpi uge, %i, %len : i64
+  scf.if %bad {
+    \"llvm.intr.trap\"() : () -> ()
+  }
+  %offset = arith.muli %i, %size : i64
+  %p = llvm.getelementptr %data[%offset] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  func.return %p : !llvm.ptr
+}
+")
+        ; Make room for one more element.
+        (emit "func.func private @\".grow\"(%a: !llvm.struct<(ptr, i64, i64)>, %size: i64) -> !llvm.struct<(ptr, i64, i64)>")
+        (emit-internal)
+        (emit "  %data = llvm.extractvalue %a[0] : !llvm.struct<(ptr, i64, i64)>
+  %len = llvm.extractvalue %a[1] : !llvm.struct<(ptr, i64, i64)>
+  %cap = llvm.extractvalue %a[2] : !llvm.struct<(ptr, i64, i64)>
+  %full = arith.cmpi eq, %len, %cap : i64
+  %r = scf.if %full -> (!llvm.struct<(ptr, i64, i64)>) {
+    %min = arith.constant 4 : i64
+    %double = arith.addi %cap, %cap : i64
+    %new_cap = arith.maxsi %double, %min : i64
+    %bytes = arith.muli %new_cap, %size : i64
+    %new = func.call @\".alloc\"(%bytes) : (i64) -> !llvm.ptr
+    %used = arith.muli %len, %size : i64
+    \"llvm.intr.memcpy\"(%new, %data, %used) <{isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i64) -> ()
+    func.call @\".free\"(%data) : (!llvm.ptr) -> ()
+    %a1 = llvm.insertvalue %new, %a[0] : !llvm.struct<(ptr, i64, i64)>
+    %a2 = llvm.insertvalue %new_cap, %a1[2] : !llvm.struct<(ptr, i64, i64)>
+    scf.yield %a2 : !llvm.struct<(ptr, i64, i64)>
+  } else {
+    scf.yield %a : !llvm.struct<(ptr, i64, i64)>
+  }
+  func.return %r : !llvm.struct<(ptr, i64, i64)>
+}
+"))))
+
+  (sig emit-type-functions (Fn [] Unit))
+  (defn emit-type-functions []
+    (let [t first-derived]
+      (do
+        (when (/= first-array-line 0) (emit-array-support))
+        (while (< t type-count)
+          (do (when (and (managed t) (/= (ty-kind t) ty-fn))
+                (do (emit-drop-fn t) (emit-copy-fn t)))
+              (set! t (+ t 1))))
+        (emit-fn-support))))
+
+  (sig unescape (Fn [Byte Int] Byte))
+  (defn unescape [c line]
+    (cond (= c \n) \newline
+          (= c \t) \tab
+          (or (= c \") (= c \\)) c
+          (do (die line "unknown string escape") c)))
+
+  (sig emit-string-global (Fn [Int Int] Unit))
+  (defn emit-string-global [id n]
+    (let [i (value n) end (+ i (Pointer.get node-len n))]
+      (do (emit "llvm.mlir.global internal constant @\".str") (emit-int id) (emit "\"(\"")
+          (while (< i end)
+            (do (if (= (Pointer.get src i) \\)
+                  (do (set! i (+ i 1))
+                      (emit-escaped (unescape (Pointer.get src i) (line-of n))))
+                  (emit-escaped (Pointer.get src i)))
+                (set! i (+ i 1))))
+          (emit "\\00\")\n")))))

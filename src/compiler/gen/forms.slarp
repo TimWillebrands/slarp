@@ -1,0 +1,74 @@
+; Code for a call, and for every list: which built-in form it is.
+(defmodule Gen.Forms
+  (use Tables Output Diagnostics Nodes Types Infer.Expressions Instructions Scope Ownership
+       Expressions Arrays Data Closures Instances)
+  (private gen-call)
+
+  (sig gen-call (Fn [Int Int Int] Int))
+  (defn gen-call [n s a]
+    (do
+      (when (/= (Pointer.get sym-kind s) g-fn) (die-sym (line-of n) "unknown function" s))
+      (arity n (params-of (fn-type-at (value n) s)))
+      (let [base arg-count arg a t (fn-type-at (value n) s) ret (ty-arg t) r 0]
+        (do
+          (while (/= arg 0)
+            (do (push-arg (gen-as arg (param-of t (- arg-count base)) (line-of n)))
+                (set! arg (next arg))))
+          (if (= ret t-unit) (emit "  ") (set! r (fresh ret)))
+          (emit "func.call ") (emit-fn-link s t (line-of n)) (put \()
+          (let [i base]
+            (while (< i arg-count)
+              (do (when (> i base) (emit ", "))
+                  (emit-val (Pointer.get arg-val i))
+                  ; What comes out may borrow from whatever went in. That holds for a
+                  ; C function too, see check-registered.
+                  (when (borrows ret) (absorb-argument r (Pointer.get arg-val i)))
+                  (set! i (+ i 1)))))
+          (set! arg-count base)
+          (emit ") : (") (emit-params t)
+          (emit ") -> ") (emit-type ret) (put \newline)
+          r))))
+
+  (sig gen-list (Fn [Int] Int))
+  (defn gen-list [n]
+    (if (/= (kind (value n)) k-sym)
+      (gen-call-value n (value n))
+      (let [h (value (value n)) a (next (value n))]
+        (cond
+          (sym-is h "do") (gen-do a)
+          (sym-is h "let") (do (arity n 2) (gen-let n a))
+          (sym-is h "if") (do (arity n 3) (gen-cond n a))
+          (sym-is h "cond") (gen-cond n a)
+          (sym-is h "when") (do (arity n 2) (gen-when n a))
+          (sym-is h "while") (do (arity n 2) (gen-while n a))
+          (sym-is h "set!") (do (arity n 2) (gen-set n a))
+          (sym-is h "and") (do (arity n 2) (gen-and-or n a true))
+          (sym-is h "or") (do (arity n 2) (gen-and-or n a false))
+          (sym-is h "not") (do (arity n 1) (emit-not (gen-as a t-bool (line-of n))))
+          (= (form-of h) f-arith) (gen-arith n a h)
+          (sym-is h "=") (gen-compare n a "eq," false)
+          (sym-is h "/=") (gen-compare n a "ne," false)
+          (sym-is h "<") (gen-compare n a "lt," true)
+          (sym-is h "<=") (gen-compare n a "le," true)
+          (sym-is h ">") (gen-compare n a "gt," true)
+          (sym-is h ">=") (gen-compare n a "ge," true)
+          (sym-is h "cast") (do (arity n 2) (gen-cast n a))
+          (sym-is h "Byte.to-int") (do (arity n 1) (convert (gen-as a t-byte (line-of n)) t-int))
+          (sym-is h "Int.to-byte") (do (arity n 1) (convert (gen-as a t-int (line-of n)) t-byte))
+          (sym-is h "Pointer.add") (do (arity n 2) (gen-offset n a))
+          (sym-is h "Pointer.get") (do (arity n 2) (gen-pointer-get n a))
+          (sym-is h "Pointer.set!") (do (arity n 3) (gen-pointer-set n a))
+          (sym-is h "the") (do (arity n 2) (gen-the n a))
+          (sym-is h "fn") (do (arity n 2) (gen-fn n))
+          (sym-is h "match") (if (= a 0) (do (die (line-of n) "bad match") 0) (gen-match n a false))
+          (sym-is h "match-ref") (if (= a 0) (do (die (line-of n) "bad match") 0) (gen-match n a true))
+          (sym-is h "Array.length") (do (arity n 1) (gen-length n a))
+          (sym-is h "Array.nth") (do (arity n 2) (gen-nth n a))
+          (sym-is h "Array.push-back") (do (arity n 2) (gen-push-back n a))
+          (sym-is h "Array.aset") (do (arity n 3) (gen-aset n a))
+          (sym-is h "Array.aset!") (do (arity n 3) (gen-aset-ref n a))
+          (sym-is h "Array.unsafe-raw") (do (arity n 1) (gen-raw n a))
+          (>= (lookup h) 0) (gen-call-value n (value n)) ; a local shadows a function
+          (and (= (Pointer.get sym-kind h) g-none) (/= (member-type h) 0))
+          (gen-member n h (member-type h) a)
+          (gen-call n h a))))))

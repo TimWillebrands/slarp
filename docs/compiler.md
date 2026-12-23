@@ -1,7 +1,7 @@
 # Compiler
 
-One file, [`src/slarpc.slarp`](../src/slarpc.slarp), written in Slarp. It reads Slarp on
-stdin and writes MLIR to stdout. [`src/slarp.slarp`](../src/slarp.slarp) is the command
+Written in Slarp, in [`src/`](../src). [`src/slarpc.slarp`](../src/slarpc.slarp) reads Slarp
+on stdin and writes MLIR to stdout. [`src/slarp.slarp`](../src/slarp.slarp) is the command
 around it. That connects these with pipes:
 
 | Step | By | Makes |
@@ -43,6 +43,62 @@ from there.
 
 Types are checked twice. Inference finds out what is what, `gen` has the last word. If
 both see an error, the one from `gen` is shown.
+
+## Where things are
+
+`slarpc.slarp` includes the parts and has `compile`, which runs them in the order above.
+Each part is a [module](modules.md) with a file of its own in `src/compiler/`.
+
+| Module | File | What |
+| --- | --- | --- |
+| `Tables` | [`tables.slarp`](../src/compiler/tables.slarp) | The tables that all of the compiler shares, and their limits |
+| `Output` | [`output.slarp`](../src/compiler/output.slarp) | What the compiler writes: the buffer for the MLIR, and a message when it cannot go on |
+| `Diagnostics` | [`diagnostics.slarp`](../src/compiler/diagnostics.slarp) | The error that the compiler stops with: where it is, and what led to it |
+| `Nodes` | [`nodes.slarp`](../src/compiler/nodes.slarp) | The forms of the program as the reader left them, and the names in it |
+| `Reader` | [`reader.slarp`](../src/compiler/reader.slarp) | Text becomes nodes |
+| `Numbers` | [`numbers.slarp`](../src/compiler/numbers.slarp) | Numeric types and literals |
+| `Source` | [`source.slarp`](../src/compiler/source.slarp) | The files of a program: the one on stdin, and what it includes |
+| `Types` | [`types.slarp`](../src/compiler/types.slarp) | Types: what they are made of, how they are written and how MLIR spells them |
+| `Expand.State` | [`expand/state.slarp`](../src/compiler/expand/state.slarp) | The tables of modules and macros |
+| `Expand.Names` | [`expand/names.slarp`](../src/compiler/expand/names.slarp) | What a name means where it is written: modules, use and private |
+| `Expand.Values` | [`expand/values.slarp`](../src/compiler/expand/values.slarp) | The values that macros work with: the nodes of the reader |
+| `Expand.Eval` | [`expand/eval.slarp`](../src/compiler/expand/eval.slarp) | The evaluator that runs macros at compile time |
+| `Expand.Macros` | [`expand/macros.slarp`](../src/compiler/expand/macros.slarp) | A macro call becomes what the macro returns |
+| `Expand.Survey` | [`expand/survey.slarp`](../src/compiler/expand/survey.slarp) | First round over the program: what is defined, and where |
+| `Expand.Flatten` | [`expand/flatten.slarp`](../src/compiler/expand/flatten.slarp) | Second round: open every defmodule, until only definitions are left |
+| `Expand.Walk` | [`expand/walk.slarp`](../src/compiler/expand/walk.slarp) | Third round: write every name in a body in full |
+| `Expand` | [`expand.slarp`](../src/compiler/expand.slarp) | Modules and macros: from here on the program is flat, with every name in full |
+| `Infer.Terms` | [`infer/terms.slarp`](../src/compiler/infer/terms.slarp) | Type inference: terms with variables in them, and how they unify |
+| `Infer.Errors` | [`infer/errors.slarp`](../src/compiler/infer/errors.slarp) | Type inference: its errors, which wait for the ones of gen |
+| `Infer.Syntax` | [`infer/syntax.slarp`](../src/compiler/infer/syntax.slarp) | Type inference: types as they are written, with their variables |
+| `Infer.Functions` | [`infer/functions.slarp`](../src/compiler/infer/functions.slarp) | Type inference: one function, or a group that call each other, at a time |
+| `Infer.Expressions` | [`infer/expressions.slarp`](../src/compiler/infer/expressions.slarp) | Type inference: the type of every form |
+| `Gen.Instructions` | [`gen/instructions.slarp`](../src/compiler/gen/instructions.slarp) | The MLIR instructions that the rest of gen is made of |
+| `Gen.Scope` | [`gen/scope.slarp`](../src/compiler/gen/scope.slarp) | The locals that are in scope |
+| `Gen.Ownership` | [`gen/ownership.slarp`](../src/compiler/gen/ownership.slarp) | Moves and borrows: who owns a value, and what a reference may outlive |
+| `Gen.Expressions` | [`gen/expressions.slarp`](../src/compiler/gen/expressions.slarp) | Code for expressions: checks types and ownership, and writes MLIR |
+| `Gen.Arrays` | [`gen/arrays.slarp`](../src/compiler/gen/arrays.slarp) | Code for arrays |
+| `Gen.Layout` | [`gen/layout.slarp`](../src/compiler/gen/layout.slarp) | How a sum type lies in memory |
+| `Gen.Data` | [`gen/data.slarp`](../src/compiler/gen/data.slarp) | Code for structs, sums and match |
+| `Gen.Forms` | [`gen/forms.slarp`](../src/compiler/gen/forms.slarp) | Code for a call, and for every list: which built-in form it is |
+| `Gen.Closures` | [`gen/closures.slarp`](../src/compiler/gen/closures.slarp) | Code for lambdas and function values |
+| `Gen.Instances` | [`gen/instances.slarp`](../src/compiler/gen/instances.slarp) | A generic function, once for each type it is used with |
+| `Gen.Helpers` | [`gen/helpers.slarp`](../src/compiler/gen/helpers.slarp) | The functions that the compiler writes itself: drop, copy, and the strings |
+| `Declare` | [`declare.slarp`](../src/compiler/declare.slarp) | The top-level forms: types, globals and signatures |
+| `Settle` | [`settle.slarp`](../src/compiler/settle.slarp) | Give every type that is used its fields and layout, and generate each function |
+| `Linker` | [`linker.slarp`](../src/compiler/linker.slarp) | The names that the linker sees |
+
+Every file starts the same way:
+
+- `(use ...)` lists the modules whose names it uses. That is all a module depends on.
+- `(private ...)` lists the names that are only for the module itself. Whatever is not
+  in that list, other modules may use. Take a name out of the list when you need it
+  elsewhere, and put new helpers in.
+
+Inside `Infer`, `Errors` means `Infer.Errors`, as [any name](modules.md#what-a-name-means) is
+looked up from the inside out. So no module at the top has the name of one inside
+`Expand`, `Infer` or `Gen`: that is why it is `Diagnostics` next to `Infer.Errors`, and
+`Expand.State` next to `Tables`.
 
 ## Ownership, inside
 
@@ -118,10 +174,11 @@ that it needs.
 ## Add something to the language
 
 1. Write a program that uses it, in `tests/`, with the output you expect.
-2. For a built-in form, change `classify` and `infer-form` for its type, and `gen-list` for
-   its code. If it binds names, as `let` does, or takes a type, as `the` does, teach that to
-   `scan-list` and to `ns-walk-list` as well. A new built-in type that is not a number goes
-   in `ns-is-type-word`.
+2. For a built-in form, change `classify` and `infer-form` in `Infer.Expressions` for its
+   type, and `gen-list` in `Gen.Forms` for its code. If it binds names, as `let` does, or
+   takes a type, as `the` does, teach that to `scan-list` in `Gen.Closures` and to
+   `ns-walk-list` in `Expand.Walk` as well. A new built-in type that is not a number goes
+   in `ns-is-type-word` in `Expand.Names`.
 3. For a new rule, add to [`tests/errors.md`](../tests/errors.md) a program that is rejected and a
    similar one that is accepted. Add to [`tests/mutants.md`](../tests/mutants.md) a change that
    takes the rule out of the compiler.

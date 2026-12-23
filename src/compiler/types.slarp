@@ -1,0 +1,187 @@
+; Types: what they are made of, how they are written and how MLIR spells them.
+(defmodule Types
+  (use Tables Output Diagnostics Nodes Numbers Infer.Terms Infer.Syntax Gen.Layout Settle)
+  (private is-applied parse-fn-type parse-data-type parse-element parse-pointee)
+
+  (sig ty-kind (Fn [Int] Int))
+  (defn ty-kind [t] (Pointer.get type-kind t))
+  (sig ty-arg (Fn [Int] Int))
+  (defn ty-arg [t] (Pointer.get type-arg t))
+  (sig managed (Fn [Int] Bool))
+  (defn managed [t] (Pointer.get type-managed t))
+  (sig overlaps (Fn [Int] Bool))
+  (defn overlaps [t] (Pointer.get type-overlaps t))
+  (sig is-ref (Fn [Int] Bool))
+  (defn is-ref [t] (= (ty-kind t) ty-ref))
+  (sig is-data (Fn [Int] Bool))
+  (defn is-data [t] (is-data-kind (ty-kind t)))
+  (sig is-data-kind (Fn [Int] Bool))
+  (defn is-data-kind [k] (or (= k ty-struct) (= k ty-sum)))
+
+  (sig new-type (Fn [Int Int] Int))
+  (defn new-type [k arg]
+    (let [t type-count]
+      (do (check-room t max-types)
+          (set! type-count (+ t 1))
+          (Pointer.set! type-kind t k)
+          (Pointer.set! type-arg t arg)
+          (Pointer.set! type-managed t (or (= k ty-array) (= k ty-fn)))
+          t)))
+
+  ; The type (Ptr arg), (Ref arg) or (Array arg).
+  (sig make-type (Fn [Int Int] Int))
+  (defn make-type [k arg]
+    (let [t first-derived]
+      (do (while (and (< t type-count) (not (and (= (ty-kind t) k) (= (ty-arg t) arg))))
+            (set! t (+ t 1)))
+          (if (= t type-count) (new-type k arg) t))))
+
+  ; Type of parameter i of function type t.
+  (sig param-of (Fn [Int Int] Int))
+  (defn param-of [t i] (Pointer.get param-type (+ (Pointer.get type-param t) i)))
+  (sig params-of (Fn [Int] Int))
+  (defn params-of [t] (Pointer.get type-params t))
+
+  (sig push-param (Fn [Int] Unit))
+  (defn push-param [t]
+    (do (check-room param-count max-params)
+        (Pointer.set! param-type param-count t)
+        (set! param-count (+ param-count 1))))
+
+  ; Is t of kind k with this arg and the parameters from `base` on?
+  (sig is-applied (Fn [Int Int Int Int] Bool))
+  (defn is-applied [t k base arg]
+    (let [i 0 len (- param-count base)]
+      (if (and (= (ty-kind t) k) (and (= (ty-arg t) arg) (= (params-of t) len)))
+        (do (while (and (< i len) (= (param-of t i) (Pointer.get param-type (+ base i))))
+              (set! i (+ i 1)))
+            (= i len))
+        false)))
+
+  ; The function type with result arg, or the struct or sum called arg. Its
+  ; parameters or type arguments were just pushed, from index `base` on.
+  (sig make-applied (Fn [Int Int Int] Int))
+  (defn make-applied [k base arg]
+    (let [t first-derived len (- param-count base)]
+      (do (while (and (< t type-count) (not (is-applied t k base arg))) (set! t (+ t 1)))
+          (if (< t type-count)
+            (set! param-count base)
+            (do (new-type k arg)
+                (Pointer.set! type-param t base)
+                (Pointer.set! type-params t len)
+                (when (is-data-kind k)
+                  (do (Pointer.set! type-line t inf-line)
+                      (Pointer.set! type-parent t settling)
+                      (check-type-depth t)
+                      (settle-types)))))
+          t)))
+
+  (sig emit-type (Fn [Int] Unit))
+  (defn emit-type [t]
+    (cond (= t t-unit) (emit "()")
+          (= t t-bool) (emit "i1")
+          (numeric t) (do (put (if (floating t) \f \i)) (emit-int (Pointer.get num-bits t)))
+          (= (ty-kind t) ty-array) (emit "!llvm.struct<(ptr, i64, i64)>") ; data, length, capacity
+          (= (ty-kind t) ty-fn) (emit "!llvm.struct<(ptr, ptr)>") ; code, environment
+          (= (ty-kind t) ty-sum) (emit-sum-type t)
+          (is-data t) (emit-data-type t)
+          (emit "!llvm.ptr")))
+
+  (sig emit-data-type (Fn [Int] Unit))
+  (defn emit-data-type [t]
+    (let [i 0]
+      (do (emit "!llvm.struct<(")
+          (while (< i (Pointer.get type-fields t))
+            (do (when (> i 0) (emit ", "))
+                (emit-type (Pointer.get field-type (+ (Pointer.get type-field t) i)))
+                (set! i (+ i 1))))
+          (emit ")>"))))
+
+  ; n = (Fn [args] ret)
+  (sig parse-fn-type (Fn [Int] Int))
+  (defn parse-fn-type [n]
+    (let [args (next (value n)) p (value args) base ts-count]
+      (do (when (/= (kind args) k-arr) (die (line-of n) "expected (Fn [args] ret)"))
+          (while (/= p 0)
+            (let [t (parse-type p)]
+              (do (when (= t t-unit) (die (line-of n) "bad type"))
+                  (ts-push t)
+                  (set! p (next p)))))
+          (tm-make-fn base (parse-type (next args))))))
+
+  ; The definition that n names, alone or as (Name arguments...), or 0.
+  (sig named-type (Fn [Int] Int))
+  (defn named-type [n]
+    (let [name (if (= (kind n) k-list) (value n) n)]
+      (if (= (kind name) k-sym) (Pointer.get sym-typedef (value name)) 0)))
+
+  (sig type-args (Fn [Int] Int))
+  (defn type-args [n] (if (= (kind n) k-list) (next (value n)) 0))
+
+  ; Does n give definition d as many type arguments as it has parameters?
+  (sig type-args-fit (Fn [Int Int] Bool))
+  (defn type-args-fit [n d]
+    (and (= (chain-len (type-args n)) (params-of d))
+         (or (= (kind n) k-sym) (/= (type-args n) 0))))
+
+  ; n names definition d.
+  (sig parse-data-type (Fn [Int Int] Int))
+  (defn parse-data-type [n d]
+    (let [a (type-args n) base ts-count]
+      (do (when (not (type-args-fit n d))
+            (die-sym (line-of n) "wrong number of type arguments" (ty-arg d)))
+          (while (/= a 0) (do (ts-push (parse-pointee a)) (set! a (next a))))
+          (set! inf-line (line-of n))
+          (if (= ts-count base) d (tm-make-applied (ty-kind d) base (ty-arg d))))))
+
+  (sig parse-type (Fn [Int] Int))
+  (defn parse-type [n]
+    (cond (node-is n "Unit") t-unit
+          (node-is n "Bool") t-bool
+          (/= (number-type n) 0) (number-type n)
+          (form-is n "Ptr" 2) (make-type ty-ptr (parse-pointee (next (value n))))
+          (form-is n "Ref" 2) (make-type ty-ref (parse-element (next (value n))))
+          (form-is n "Fn" 3) (parse-fn-type n)
+          (form-is n "Array" 2)
+          (do (when (= first-array-line 0) (set! first-array-line (line-of n)))
+              (make-type ty-array (parse-element (next (value n)))))
+          (/= (named-type n) 0) (parse-data-type n (named-type n))
+          (and (= (kind n) k-sym) (>= (scoped-type n) 0))
+          (scoped-type n)
+          (do (die (line-of n) "bad type") 0)))
+
+  ; Storage cannot hold Unit.
+  (sig parse-element (Fn [Int] Int))
+  (defn parse-element [n]
+    (let [t (parse-type n)]
+      (do (when (= t t-unit) (die (line-of n) "bad type"))
+          t)))
+
+  ; Nobody knows what raw memory borrows from, so it cannot hold references. A type
+  ; argument cannot be one either, see may-be-param.
+  (sig parse-pointee (Fn [Int] Int))
+  (defn parse-pointee [n]
+    (let [t (parse-element n)]
+      (do (when (is-ref t) (die (line-of n) "bad type"))
+          t)))
+
+  (sig type-of (Fn [Int] Int))
+  (defn type-of [v] (Pointer.get val-type v))
+
+  (sig die-type (Fn [Int (Ptr Byte) Int] Unit))
+  (defn die-type [line msg t]
+    (do (error-begin line) (emit msg) (emit-term t) (error-end)))
+
+  (sig expect (Fn [Int Int Int] Unit))
+  (defn expect [v t line]
+    (when (/= (type-of v) t)
+      (do (error-begin line)
+          (emit "expected ") (emit-term t)
+          (emit ", got ") (emit-term (type-of v))
+          (error-end))))
+
+  ; Check that list n has k arguments after its head.
+  (sig arity (Fn [Int Int] Unit))
+  (defn arity [n k]
+    (when (/= (chain-len (next (value n))) k)
+      (die-sym (line-of n) "wrong number of arguments" (value (value n))))))
