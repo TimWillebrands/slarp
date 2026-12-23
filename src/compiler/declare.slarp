@@ -1,8 +1,9 @@
 ; The top-level forms: types, globals and signatures.
 (defmodule Declare
   (use Tables Output Diagnostics Nodes Numbers Types Infer.Terms Infer.Errors Infer.Syntax
-       Infer.Functions Gen.Instructions Gen.Scope Gen.Ownership Gen.Expressions Gen.Data Linker)
-  (private declare-var emit-array-type declare-static declare-def check-registered declare-fn
+       Infer.Functions Gen.Instructions Gen.Scope Gen.Ownership Gen.Drops Gen.Expressions Gen.Data
+       Linker)
+  (private declare-var emit-array-type declare-static declare-def check-registered check-c-drops declare-fn
            form-name is-builtin-type declare-params check-inline add-field add-variant end-variant
            define-struct define-sum)
 
@@ -64,6 +65,17 @@
                   (die-type (line-of f) "result of a C function cannot point into: " p))
                 (set! i (+ i 1))))))))
 
+  ; C does not know that a value with a drop function has a mark, nor that it is
+  ; dropped once.
+  (sig check-c-drops (Fn [Int Int] Unit))
+  (defn check-c-drops [f ft]
+    (let [i -1]
+      (while (< i (params-of ft))
+        (let [t (if (< i 0) (ty-arg ft) (param-of ft i))]
+          (do (when (/= (find-owned t a-drop) 0)
+                (die-type (line-of f) "C cannot take or return what has a drop function: " t))
+              (set! i (+ i 1)))))))
+
   ; t = (Fn [args] ret)
   (sig declare-fn (Fn [Int Int Int] Unit))
   (defn declare-fn [f s t]
@@ -75,6 +87,7 @@
           (if (node-is (value f) "sig")
             (Pointer.set! sym-defined s false)
             (do (check-registered f ft)
+                (check-c-drops f ft)
                 (Pointer.set! sym-link s (if (= (next t) 0) (name-node s (line-of f)) (next t)))
                 (when (declares-link f s)
                   (do (emit "func.func private ") (emit-link s) (put \()
@@ -106,6 +119,11 @@
           (arity f 2)
           (node-is head "defn")
           (arity f 3)
+          (node-is head "implement")
+          (do (arity f 3)
+              (when (/= name 0)
+                (do (expect-name (next name) (line-of f))
+                    (expect-name (next (next name)) (line-of f)))))
           (die-sym (line-of f) "unknown top-level form" (value head))))
       (expect-name (form-name f) (line-of f))))
 
@@ -119,7 +137,8 @@
   (sig declare (Fn [Int] Unit))
   (defn declare [f]
     (let [head (value f) name (next head)]
-      (when (not (or (node-is head "defn") (or (node-is head "deftype") (node-is head "export"))))
+      (when (not (or (or (node-is head "defn") (node-is head "deftype"))
+                     (or (node-is head "export") (node-is head "implement"))))
         (do
           (when (/= (Pointer.get sym-kind (value name)) g-none)
             (die-sym (line-of f) "already defined" (value name)))

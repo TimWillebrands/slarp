@@ -1,12 +1,12 @@
 ; Code for lambdas and function values.
 (defmodule Gen.Closures
   (use Tables Output Diagnostics Nodes Types Infer.Terms Infer.Errors Infer.Expressions Instructions
-       Scope Ownership Expressions Layout Instances Helpers)
+       Scope Ownership Drops Expressions Layout Instances Helpers)
   (private max-lambdas lambda-node lambda-type lambda-name lambda-cap lambda-caps max-caps cap-sym
            cap-type cap-node capture-count first-capture-line fn-values sym-thunk inst-thunk
            scan-base is-form is-bound capture scan scan-all scan-let scan-cases scan-list
            emit-code-type emit-fn-pointer emit-env-type emit-env-member env-size emit-env-new
-           gen-captures gen-callee emit-env-drop emit-env-copy emit-lambda emit-thunk)
+           gen-captures gen-callee emit-env-drop is-unique emit-env-copy emit-lambda emit-thunk)
 
   ; A function value is {code, environment}. The code takes the environment
   ; before its arguments. Nothing captured: the environment is null. Otherwise it
@@ -215,6 +215,7 @@
         (while (< i len)
           (let [use (Pointer.get cap-node (+ first i)) e (lookup (value use))]
             (do (Pointer.set! cap-type (+ first i) (Pointer.get env-type e))
+                (note-capture (Pointer.get lambda-type q) (Pointer.get env-type e) (line-of n))
                 (set! i (+ i 1)))))
         (when (= first-capture-line 0) (set! first-capture-line (line-of n)))
         (set! block (emit-env-new q))
@@ -311,21 +312,31 @@
                 (set! i (+ i 1)))))
         (emit "  func.call @\".free\"(%v1) : (!llvm.ptr) -> ()\n  func.return\n}\n"))))
 
-  ; The environment's own copy: a new block with a copy of every capture.
+  ; Did lambda q capture something with a drop function?
+  (sig is-unique (Fn [Int] Bool))
+  (defn is-unique [q]
+    (let [i (Pointer.get lambda-cap q) end (+ i (Pointer.get lambda-caps q))]
+      (do (while (and (< i end) (= (find-owned (Pointer.get cap-type i) a-drop) 0)) (set! i (+ i 1)))
+          (< i end))))
+
+  ; The environment's own copy: a new block with a copy of every capture. Never
+  ; called if one cannot be copied, see check-copies.
   (sig emit-env-copy (Fn [Int] Unit))
   (defn emit-env-copy [q]
     (let [p (begin-helper) first (Pointer.get lambda-cap q) i 0]
       (do
         (emit "func.func private @\".fn") (emit-int (Pointer.get lambda-name q))
         (emit ".copy\"(%v1: !llvm.ptr) -> !llvm.ptr") (emit-internal)
-        (let [new (emit-env-new q)]
-          (do
-            (while (< i (Pointer.get lambda-caps q))
-              (let [t (Pointer.get cap-type (+ first i))]
-                (do (emit-store (emit-copy (emit-env-member p q (+ i 2)) t)
-                                (emit-env-member new q (+ i 2)))
-                    (set! i (+ i 1)))))
-            (emit "  func.return ") (emit-val new) (emit " : !llvm.ptr\n}\n"))))))
+        (if (is-unique q)
+          (emit "  \"llvm.intr.trap\"() : () -> ()\n  func.return %v1 : !llvm.ptr\n}\n")
+          (let [new (emit-env-new q)]
+            (do
+              (while (< i (Pointer.get lambda-caps q))
+                (let [t (Pointer.get cap-type (+ first i))]
+                  (do (emit-store (emit-copy (emit-env-member p q (+ i 2)) t)
+                                  (emit-env-member new q (+ i 2)))
+                      (set! i (+ i 1)))))
+              (emit "  func.return ") (emit-val new) (emit " : !llvm.ptr\n}\n")))))))
 
   ; The code of waiting lambda q, as `define` does it for a defn. Its captures
   ; are locals that stay in the environment: scopes end above them.
