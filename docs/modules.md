@@ -180,7 +180,7 @@ x.slarp:3: error: sealed: Door
   there. So call only macros you trust in there.
 
 Sealing does not stop code that goes around the names: a [raw pointer](c.md#raw-memory) reaches
-all memory.
+all memory. For code that you do not trust, use [`include-safe`](c.md#safe-code) as well: that has none.
 
 ## C functions
 

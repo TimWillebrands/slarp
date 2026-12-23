@@ -87,6 +87,10 @@ macro made, or one that had the name of something a macro meant.
 | `sealed` | A `defmodule`, a definition or a type puts something in a [sealed module](modules.md#sealed), from outside its brackets | Put it in the module, or choose another name |
 | `sealed outside a module` | `(sealed)` at the top level | Put it in the `defmodule` |
 | `macro would get names of a sealed module` | A macro of a sealed module calls what you give it with names of its own, and you gave it a macro | [Give it a function](modules.md#sealed) |
+| `not allowed in safe code` | A file that was read by `include-safe` uses something that [safe code](c.md#safe-code) cannot | Let trusted code offer a function for it, or trust the file: `include` |
+| `module of trusted code` | Safe code puts something in a module that trusted code, or the language, has a part in | Give it a module of its own |
+| `safe code cannot set! what is of trusted code` | Only trusted code changes its globals | Let trusted code offer a function |
+| `trusted code cannot call a macro of safe code` | It would write code in trusted code. Also when a trusted macro calls the macro it was given | [Use a function](c.md#safe-code) |
 | `unknown module` | `use` of a module that no `defmodule` or type makes | A typo, or a missing `include` |
 | `ambiguous, in more than one used module` | Two modules [in use](modules.md#use) have this name | Write the prefix |
 | `bad argument in macro` | The code of a macro got a form it cannot work with, such as `car` of a number, or made a number of more than 18 digits. It says which function | Test first, with `list?` or `empty?` |
@@ -111,7 +115,8 @@ A message of your own, from [`macro-error`](macros.md#deciding), has no fixed te
 | `registered with another type than` | One C function, two types | |
 | `result of a C function cannot point into` | It returns a reference, or something that holds one, and takes a reference to a type that has no such thing in it. Slarp could not tell what the result borrows | Use a `(Ptr T)` for one of the two, see [C](c.md#call-a-c-function) |
 | `linker name is reserved` | `main`, or a name that starts with `.` or `slarp.` | |
-| `bad include` | Needs one file name in quotes | |
+| `bad include` | `include` and `include-safe` need one file name in quotes | |
+| `already included as trusted code` | Trusted code has the same file in an `include` and in an `include-safe`. One of the two is a mistake | Choose one |
 | `include not found`, `cannot read` | Looked next to the file, then in `std/` | |
 
 ## Text
@@ -151,5 +156,6 @@ exist. From `mlir-opt` it is a bug in Slarp: please keep the program.
 ## When it runs
 
 A program that dies from a signal, exit code above 128, hit one of these: an index
-outside an array, no memory left, a bad raw pointer, or a stack that ran out by recursion.
+outside an array, no memory left, a bad raw pointer, a stack that ran out by recursion, or a
+division by zero in [safe code](c.md#safe-code).
 There is no message, though a script shows a stack dump of `lli`. Use `assert` to find out where.

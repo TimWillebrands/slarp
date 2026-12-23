@@ -80,6 +80,10 @@ Clojure and thinks like Carp, but it is neither: habits from both will mislead y
 
 [Modules](modules.md) and [Macros](macros.md) have the rules.
 
+`(include-safe "plugin.slarp")` includes a file you do not trust. It can call what you offer, but has no C, no raw
+pointers and no way into your modules. With a sealed module that is enough to hand out
+[permissions as values](c.md#safe-code).
+
 ## Four characters that matter
 
 | Write | Means |

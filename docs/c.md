@@ -181,3 +181,87 @@ That is 4, 8, 16, 32, 64 and 128 elements of 8 bytes: an array doubles when it i
 
 For a system without C, note that LLVM may turn a loop into a call to `memset` or `strlen`.
 Provide those, or turn that off.
+
+## Safe code
+
+`(include-safe "plugin.slarp")` reads a file that you do not trust, together with everything that
+file includes. Such code cannot use anything on this page. All it can do is compute, and call
+what your code offers:
+
+```clojure
+(include "std.slarp")
+(include-safe "examples/plugin.slarp")
+
+(defmodule Till
+  (sealed)
+  (private Till)
+  (deftype Till [prefix (Array Byte)])
+  (defn open [name] (Till.init (String.from-cstr name)))
+  (defn note [till text] (do (String.print (Till.prefix till)) (println text))))
+
+(defn main []
+  (let [till (Till.open "till: ")]
+    (do (print-int (Plugin.price &till 1250)) (println "") 0)))
+```
+
+[`examples/plugin.slarp`](../examples/plugin.slarp) gets a `Till`, and can only write through it.
+[`examples/plugins.slarp`](../examples/plugins.slarp) is the whole program. The file that includes
+decides what is safe code, never the file itself:
+
+```clojure
+(include-safe "tests/safe/raw.slarp")
+```
+
+```text
+tests/safe/raw.slarp:2: error: not allowed in safe code: Pointer.get
+```
+
+What is not in this table is allowed, and what is new in the language belongs in it.
+
+| Not in safe code | Because |
+| --- | --- |
+| `Pointer.get`, `Pointer.set!` | They follow a pointer without looking at bounds or lifetime |
+| `Pointer.at`, `Pointer.add` | They make a pointer to anywhere, and any function that takes a pointer, such as `print`, follows it |
+| `Array.unsafe-raw` | That pointer stays when the array is gone |
+| `(def x (static T n))` | Its value is a raw pointer to `n` elements, and nothing remembers `n` |
+| `register`, and calling a C function | The compiler takes your word for the type, and C can do anything |
+| Naming a `static` of trusted code | The same, from the other side |
+| `alloc`, `dealloc`, `write-bytes`, `Pointer.null`, `cmd-get`, `cmd-more`, `pipe-fd` | Functions of the library that believe what they are told about memory |
+| Defining `main`, `alloc` or `dealloc` | They are the program's. An allocator that hands out the same memory twice breaks all of it |
+| `include` | It would be trusted. `include-safe` is fine |
+| `set!` of a global of trusted code | It may be the length that a check of yours relies on. Reading it is fine |
+| Defining what trusted code defines, or anything in a module of trusted code or of the language, such as `Array` | It would change what your code does, or see what is private there |
+
+| In safe code | Because |
+| --- | --- |
+| `Pointer.address` | A number. Nothing in safe code makes a pointer of it again |
+| `Array.nth`, `Array.aset`, `Array.aset!`, `Array.push-back`, `Array.length` | They check the index, and own what they hold |
+| `/` and `mod` | In safe code they stop the program when they divide by 0, or the smallest number of a signed type by -1. LLVM would do anything at all there, such as skip a check that comes later |
+| Other arithmetic, comparing, `cast`, the `bit-` operators | Numbers only. Every result is defined |
+| `let`, `if`, `match`, `while`, `fn`, `set!` and the rest | [Ownership](ownership.md) is checked as everywhere |
+| `the` | Says a type, and does not change one |
+| `defn`, `def` of a number, `sig`, `deftype`, `defmodule`, `use`, `private`, `sealed` | In modules of its own. A type has no code that runs when it goes |
+| `defmacro`, `defndynamic` | They run in the compiler, and only make code |
+
+Macros do not get around this. Every name counts as written by who wrote it:
+
+- A macro of trusted code works in safe code, and brings along what it needs, a `Pointer.get`
+  too. It is up to that macro to check what it was given.
+- What safe code writes stays safe code, also as an argument of such a macro, or as a piece of a name
+  in `Symbol.concat`. What a `defndynamic` of trusted code returns to a macro of safe code is safe code as well.
+- Trusted code cannot call a macro of safe code: that would write in trusted code. Nor can a trusted macro
+  call one that it was given. Offer it a function.
+
+Where the `include-safe` stands does not matter. All trusted code is read first, and a name in it means what
+trusted code defined, if there is such a thing.
+
+What stays up to you:
+
+- Safe code can call every function you include. With `std.slarp` that is `read-file` and `write-file`, and with
+  `process.slarp` it is `run`. The library has no switch for that yet: include `core.slarp` alone, with an
+  [allocator](#your-own-allocator), when a plugin should not have those.
+- A function of yours that takes a pointer and a length, or that divides by what it gets, has to check that itself.
+  Or make it `private` in a module.
+- [Sealed](modules.md#sealed) modules are what keeps a value from being forged. A type at the top level can be made by anyone.
+- Safe code can run forever, use all memory and all of the stack, or call `panic`.
+- It can read any file as Slarp, with `include-safe`, while it compiles.

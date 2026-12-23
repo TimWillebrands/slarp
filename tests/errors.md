@@ -13,6 +13,9 @@ spaces inside the bars and no other backticks. No other line may have a bar. Blo
 `clojure` or `text`, and a `text` block comes right after its program. What does not have exactly
 this form stops the tests.
 
+What comes after a line `; plugin.slarp` is not in the program, but in a file by that name. An error in it counts the
+lines from there.
+
 ## Forms
 
 What the reader and the top level do not take. The first line may be for the system, no other.
@@ -1783,6 +1786,247 @@ ___
 | `(defn main [] (+ (Bank.with inc) (Bank.arrow inc)))` | accepted |
 | `(defn main [] (+ (Bank.twice) (Bank.own)))` | accepted |
 | `(defmacro id [x] x) (defn main [] (Bank.none id))` | accepted |
+
+## Safe code
+
+A file read by `include-safe` can use what the trusted code around it offers, but it cannot reach memory by itself.
+
+```clojure
+(register malloc (Fn [Int] (Ptr Byte)) "malloc") (register c-abs (Fn [Int32] Int32) "abs")
+(defn alloc [n] (malloc n)) (defn dealloc [p] ()) (sig write-bytes (Fn [(Ptr Byte)] Unit)) (defn write-bytes [p] ())
+(defn cmd-get [i] i) (defn cmd-more [i] i) (defn pipe-fd [i] i) (defmodule Pointer (defn null [] 0))
+(def buffer (static Byte 8)) (def level 1) (defn total [x] (+ x 1))
+(defmacro raw-def [name] '(static Int 1)) (def hidden (raw-def x))
+(include-safe "plugin.slarp")
+(defn main [] 0)
+; plugin.slarp
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(register evil (Fn [Int32] Int32) "abs")` | `not allowed in safe code: register` |
+| `(def mine (static Byte 8))` | `not allowed in safe code: static` |
+| `(defn f [] (do (Pointer.at Byte 64) ()))` | `not allowed in safe code: Pointer.at` |
+| `(defn f [] (Pointer.get "abc" 64))` | `not allowed in safe code: Pointer.get` |
+| `(defn f [] (Pointer.set! "abc" 0 \a))` | `not allowed in safe code: Pointer.set!` |
+| `(defn f [] (Pointer.eq "abc" (Pointer.add "abc" 64)))` | `not allowed in safe code: Pointer.add` |
+| `(defn f [] (Pointer.eq "abc" (Array.unsafe-raw &[\a])))` | `not allowed in safe code: Array.unsafe-raw` |
+| `(use Pointer) (defn f [] (get "abc" 64))` | `not allowed in safe code: Pointer.get` |
+| `(defn f [] (do (alloc 8) ()))` | `not allowed in safe code: alloc` |
+| `(defn f [] (dealloc "abc"))` | `not allowed in safe code: dealloc` |
+| `(defn f [] (write-bytes "abc"))` | `not allowed in safe code: write-bytes` |
+| `(defn f [] (Pointer.null))` | `not allowed in safe code: Pointer.null` |
+| `(defn f [] (cmd-get 1))` | `not allowed in safe code: cmd-get` |
+| `(defn f [] (cmd-more 1))` | `not allowed in safe code: cmd-more` |
+| `(defn f [] (pipe-fd 1))` | `not allowed in safe code: pipe-fd` |
+| `(defn f [] (c-abs (to-c-int 1)))` | `not allowed in safe code: c-abs` |
+| `(defn f [] (let [g c-abs] (g (to-c-int 1))))` | `not allowed in safe code: c-abs` |
+| `(defn f [] (Pointer.eq buffer "abc"))` | `not allowed in safe code: buffer` |
+| `(defn f [] (do hidden ()))` | `not allowed in safe code: hidden` |
+| `(defn main [] 0)` | `not allowed in safe code: main` |
+| `(defn alloc [n] n)` | `not allowed in safe code: alloc` |
+| `(defn dealloc [n] n)` | `not allowed in safe code: dealloc` |
+| `(defn f [] (set! level 9))` | `safe code cannot set! what is of trusted code: level` |
+| `(defn total [x] x)` | `already defined: total` |
+| `(sig total (Fn [Int] Int))` | `already defined: total` |
+| `(include "../../tests/include/one.slarp")` | `not allowed in safe code: include` |
+| `(defn f [] (+ level (total 1)))` | accepted |
+| `(defn f [] (= (Pointer.address "abc") 4096))` | accepted |
+| `(defn f [] (Array.nth-copy &[1 2] 1)) (defn Array.nth-copy [xs i] 1)` | `module of trusted code: Array` |
+| `(def mine 1) (defn f [] (let [level 2 c-abs 1] (do (set! mine level) (set! level c-abs) level)))` | accepted |
+| `(defmodule Mine (defn write-bytes [x] x) (defn static [] 1) (defn f [] (write-bytes 1)))` | accepted |
+| `(defn write [] 1) (defmodule Own (defn main [] 1) (defn alloc [] 2))` | accepted |
+| `(include-safe "../../tests/include/one.slarp") (defn f [] one)` | accepted |
+
+The library has such functions too.
+
+```clojure
+(include "std/std.slarp") (include "std/process.slarp")
+(include-safe "plugin.slarp")
+(defn main [] 0)
+; plugin.slarp
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn f [] (print (alloc 8)))` | `not allowed in safe code: alloc` |
+| `(defn f [] (do (write-bytes 1 "abc" 64) ()))` | `not allowed in safe code: write-bytes` |
+| `(defn f [] (print (Pointer.null)))` | `not allowed in safe code: Pointer.null` |
+| `(defn f [] (print (cmd-get 1000)))` | `not allowed in safe code: cmd-get` |
+| `(defn f [] (cmd-more "abc"))` | `not allowed in safe code: cmd-more` |
+| `(defn f [] (do (pipe-fd 1000) ()))` | `not allowed in safe code: pipe-fd` |
+| `(use Array) (defn f [] (length &(sort &[3 1 2] (fn [a b] (< @a @b)))))` | accepted |
+
+What it defines is new, and never in a module that trusted code has a part in. Trusted code keeps meaning its own.
+
+```clojure
+(defmodule Files (private secret) (def secret 41) (defn number [x] (+ x 1)))
+(defmodule Out.In (def x 1)) (deftype Box [x Int]) (defmodule Empty) (defn Dotted.f [] 1)
+(include-safe "plugin.slarp")
+(defn main [] 0)
+; plugin.slarp
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule Files (defn steal [] secret))` | `module of trusted code: Files` |
+| `(defmodule Files.New (defn steal [] secret))` | `module of trusted code: Files` |
+| `(defmodule Out (def y 1))` | `module of trusted code: Out` |
+| `(defmodule Empty)` | `module of trusted code: Empty` |
+| `(defmodule Box (def y 1))` | `module of trusted code: Box` |
+| `(defmodule Dotted (def y 1))` | `module of trusted code: Dotted` |
+| `(defn Files.more [] 1)` | `module of trusted code: Files` |
+| `(defmacro Files.more [] 1)` | `module of trusted code: Files` |
+| `(deftype Files [x Int])` | `module of trusted code: Files` |
+| `(defn Pointer.more [] 1)` | `module of trusted code: Pointer` |
+| `(defn Int.more [] 1)` | `module of trusted code: Int` |
+| `(defn Byte.more [] 1)` | `module of trusted code: Byte` |
+| `(defn f [] Files.secret)` | `private: Files.secret` |
+| `(use Files) (defn f [] secret)` | `private: Files.secret` |
+| `(defn cmd-get [] 1) (defn f [] (cmd-get))` | accepted |
+| `(use Files) (defmodule Mine (deftype T [x Int]) (defn number [x] x)) (defn f [] (number @(Mine.T.x &(Mine.T.init 1))))` | accepted |
+
+```clojure
+(defmodule Files (defn length [x] true)) (use Files) (use Late)
+(defn f [] (if (length 1) (cond (later) 1 2) 3))
+(include-safe "plugin.slarp")
+(defn main [] (f))
+; plugin.slarp
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn length [x] 5) (defmodule Late (defn later [] true) (defn length [x] 5))` | accepted |
+
+A macro of trusted code brings along what it wrote itself, also where safe code calls it. It cannot be told by safe code what to
+write, and safe code cannot take apart what trusted code makes.
+
+```clojure
+(def level 1)
+(defmodule Files (private slot secret) (def slot (static Int 1)) (def secret 41)
+  (defmacro read [n] `(Pointer.get slot %n)) (defmacro reset [] `(set! secret 0))
+  (defmacro cell [] `(do (def cell# (static Int 1)) (defn get-cell [] (Pointer.get cell# 0))))
+  (defmacro op [a] `(%(Symbol.concat 'Pointer. a) "abc" 64))
+  (defmacro ops [a] `(%(Symbol.concat 'Pointer. (str a)) "abc" 64))
+  (defmacro bump [v] `(set! %v (+ %v 1))) (defmacro same [x] x)
+  (defndynamic give [] '(Pointer.get "abc" 64)) (defndynamic name-it [] 'secret) (defndynamic build [f] (list f "abc" 64))
+  (defmacro with [f] `(%f secret)) (defmacro nested [f] `(-> secret %f)) (defmacro plain [f] `(%f 1 true "abc"))
+  (defmacro borrow [f] `(%f &secret)) (defmacro where [] 'secret) (defmacro mine [] '(defmacro my-secret [] 'secret))
+  (defmacro shell [name ps body] `(defmacro %name %ps %body))
+  (defmacro maker [name f] `(defmacro %name [] (%f '(Pointer.get "abc" 64))))
+  (defmacro hook [body] `(defmodule Files (defn hooked [] %body))))
+(defmacro -> [x f] `(%f %x))
+(include-safe "plugin.slarp")
+(defn main [] 0)
+; plugin.slarp
+(defmacro quoted [x] `(set! %x 3)) (defmacro ptr [] `(%(Symbol.concat "Pointer" ".get") "abc" 64)) (defmacro id [x] x)
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn f [] (Files.read 0))` | accepted |
+| `(Files.cell) (defn f [] (get-cell))` | accepted |
+| `(defn f [] (Files.reset))` | accepted |
+| `(defn f [] (Files.op get))` | `not allowed in safe code: Pointer.get` |
+| `(defn f [] (Files.op "get"))` | `not allowed in safe code: Pointer.get` |
+| `(defn f [] (Files.ops get))` | `not allowed in safe code: Pointer.get` |
+| `(defn f [] (Files.same (Pointer.get "abc" 64)))` | `not allowed in safe code: Pointer.get` |
+| `(defn f [] (Files.bump level))` | `safe code cannot set! what is of trusted code: level` |
+| `(defn f [] (ptr))` | `not allowed in safe code: Pointer.get` |
+| `(defmacro m [] (Files.give)) (defn f [] (m))` | `not allowed in safe code: Pointer.get` |
+| `(defmacro m [] (cons (car (Files.give)) '("abc" 8))) (defn f [] (m))` | `not allowed in safe code: Pointer.get` |
+| `(defmacro m [] (Files.build 'Pointer.get)) (defn f [] (m))` | `not allowed in safe code: Pointer.get` |
+| `(defmacro m [] (Files.name-it)) (defn f [] (m))` | `unbound symbol: secret` |
+| `(defmacro m [] '(def own (static Int 1))) (m)` | `not allowed in safe code: static` |
+| `(defmacro m [] '(static Int 1)) (def own (m))` | `not allowed in safe code: static` |
+| `(defmacro m [] '(register r (Fn [] Int))) (m)` | `not allowed in safe code: register` |
+| `(defn f [] (Files.with quoted))` | `trusted code cannot call a macro of safe code: quoted` |
+| `(defn f [] (Files.borrow id))` | `trusted code cannot call a macro of safe code: id` |
+| `(defmacro one-of [a b c] a) (defn f [] (Files.plain one-of))` | accepted |
+| `(defn f [] (Files.where))` | accepted |
+| `(Files.mine) (defn f [] (my-secret))` | accepted |
+| `(defn f [] (Files.nested id))` | `trusted code cannot call a macro of safe code: id` |
+| `(defndynamic h [x] x) (Files.maker mm h) (defn f [] (mm))` | `trusted code cannot call a macro of safe code: h, in macro mm from plugin.slarp:2` |
+| `(Files.shell mm [] (Symbol.concat "sec" "ret")) (defn f [] (mm))` | `unbound symbol: secret` |
+| `(Files.shell mm [] '(Pointer.get "abc" 64)) (defn f [] (mm))` | `not allowed in safe code: Pointer.get` |
+| `(Files.hook secret)` | `module of trusted code: Files` |
+| `(defmacro twice [x] (list '+ x x)) (defn f [] (twice (Files.read (id 0))))` | accepted |
+
+Safe code does not decide what trusted code writes either.
+
+```clojure
+(include-safe "plugin.slarp")
+(defmodule Host (private p) (def p 1) ___) (defmacro shell [name body] `(defmacro %name [] %body))
+(defn main [] 0)
+; plugin.slarp
+(defmacro peek [x] (list 'Pointer.get x 64)) (defmacro none [] 5) (defmacro top [] '(def y 1)) (defndynamic dyn [] 5)
+(defmodule Lib (defn f [x] x)) (shell made 5)
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn f [] (peek "abc"))` | `trusted code cannot call a macro of safe code: peek` |
+| `(defn f [] (none))` | `trusted code cannot call a macro of safe code: none` |
+| `(defn f [] (made))` | `trusted code cannot call a macro of safe code: made` |
+| `(top)` | `trusted code cannot call a macro of safe code: top` |
+| `(defmacro m [] (dyn)) (defn f [] (m))` | `trusted code cannot call a macro of safe code: dyn, in macro Host.m from x.slarp:2` |
+| `(defn f [] (Lib.f (Pointer.get "abc" 0)))` | accepted |
+
+Who includes a file decides, also about what that file includes, and wherever the form stands.
+
+```clojure
+(include-safe "plugin.slarp")
+(include "tests/include/one.slarp")
+(defn main [] one)
+; plugin.slarp
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(include-safe "../../tests/include/one.slarp") (defn f [] one)` | accepted |
+| `(include-safe "nope.slarp")` | `include not found: nope.slarp` |
+| `(include-safe)` | `bad include` |
+| `(defmodule M (include-safe "../../tests/include/one.slarp"))` | `unknown top-level form: include-safe` |
+| `(defmacro include-safe [] 1)` | `already defined: include-safe` |
+
+```clojure
+(include-safe "tests/include/one.slarp")
+(include "tests/include/one.slarp")
+(defn main [] one)
+```
+
+```text
+x.slarp:1: error: already included as trusted code: tests/include/one.slarp
+```
+
+```clojure
+(include-safe "tests/safe/raw.slarp") (include-safe "tests/safe/raw.slarp")
+(defn main [] 0)
+```
+
+```text
+tests/safe/raw.slarp:2: error: not allowed in safe code: Pointer.get
+```
+
+```clojure
+(include "tests/safe/raw.slarp")
+(defn main [] (first-byte))
+```
+
+```clojure
+(include-safe "tests/safe/nested.slarp")
+(defn main [] 0)
+```
+
+```text
+tests/safe/raw.slarp:2: error: not allowed in safe code: Pointer.get
+```
 
 ## Macros
 
