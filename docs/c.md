@@ -55,8 +55,42 @@ x.slarp:1: error: result of a C function cannot point into: (Ref Int)
 Take or return a `(Ptr Byte)` instead. A raw pointer borrows nothing, so keeping the
 memory alive is then up to you.
 
-Only `main` and what you register is visible to the linker. You can call your own function
+Only `main`, what you register and what you [export](#export-a-function) is visible to the linker. You can call your own function
 `write` or `malloc` without upsetting C.
+
+## Export a function
+
+`export` is the other side of `register`: something that is not Slarp can call the function. That can
+be C, assembler, or a program that loads yours.
+
+```clojure
+(def ticks 0)
+
+(sig tick (Fn [Int32] Unit))
+(defn tick [n] (set! ticks (+ ticks (cast Int n))))
+(export tick "timer_tick")                 ; void timer_tick(int)
+
+(defmodule Timer
+  (defn elapsed [] ticks)
+  (export elapsed))                        ; long elapsed(void)
+```
+
+Without a string it has the name it has in Slarp, [without the module](modules.md#c-functions).
+Nothing changes for Slarp: call it by its Slarp name. It is one function, that the linker knows by
+the other name, so it can be exported once.
+
+- It takes and returns what is in the table above, or a `(Ref T)`, which is a `const T *` for C. Not an array, a
+  struct, a sum or a closure: use a `(Ptr T)`. Small results are extended as C expects them.
+- It has one type. If it would be [generic](functions.md#generic-functions), give it a `sig`.
+- A C function that is also registered may be exported if both have the same type. Then the program has its
+  own, and what calls the registered one gets that. This is how you give the library
+  another [`write`](freestanding.md#a-whole-one). In a program with a libc, that may use it as well.
+- The compiler believes what C passes. A `(Ref T)` has to point to a `T` that stays
+  as long as the call, and nobody else may change it meanwhile.
+
+C cannot link with a `.slarp` file yet. [Make an object file](freestanding.md#make-an-object-file) for
+that. In a script, the only thing that is not Slarp is [assembler](#instructions) and what the libraries of the system
+look up by name.
 
 ## C int
 
@@ -140,6 +174,90 @@ gave you: the registers of a device, which have a fixed address.
 52 2 and no such variable
 ```
 
+### Volatile
+
+LLVM may leave out a read whose value it knows, or a write that is overwritten, and it may change their
+order. For memory that is only that, no one can tell. A register of a device is something
+else: reading it twice gives two answers, and every write does something.
+
+| Form | Does |
+| --- | --- |
+| `(Pointer.get-volatile p i)` | `Pointer.get`, that happens each time |
+| `(Pointer.set-volatile! p i value)` | `Pointer.set!`, that happens each time |
+
+They are not removed, not merged, and stay in order with each other. A number, a `Bool` or a pointer is
+one access of exactly its width, so give a 32-bit register a `(Ptr UInt32)`. A struct is more than one,
+in no order you can count on. The address has to be a multiple of the size.
+
+```clojure
+(include "std.slarp")
+
+(def device (static UInt32 2))             ; for a real one, (Pointer.at UInt32 0x09000000)
+
+(defn main []
+  (do (Pointer.set-volatile! device 1 1u32)
+      (Pointer.set-volatile! device 1 2u32) ; both are written
+      (print-int (cast Int (Pointer.get-volatile device 1)))
+      (println "")
+      0))
+```
+
+```text
+2
+```
+
+Other reads and writes can still move past them, and the processor has an order of its own. A barrier, such as
+`(asm "dsb sy")`, holds both.
+
+## Instructions
+
+`(asm "nop")` executes the text as instructions, and gives `()`. The text is assembler for one processor: a program
+with `asm` in it only compiles there. The examples are for aarch64. More lines are one text, with `\n` between them.
+
+After the text can come the operands, as [LLVM has them](https://llvm.org/docs/LangRef.html#inline-asm-constraint-string):
+one string that says in which registers they go, and then the inputs. Every operand is an `Int`, and so is the
+result.
+
+```clojure
+(include "std.slarp")
+
+(defn clock [] (asm "isb\n\tmrs $0, cntvct_el0" "=r"))  ; one output
+
+(defn main []
+  (let [start (clock)]
+    (do (asm "dmb ish")                                ; no operands
+        (print-int (asm "add $0, $1, $2, lsl #4" "=r,r,r" 2 5)) ; and two inputs
+        (println (if (>= (clock) start) " later" " earlier"))
+        0)))
+```
+
+```text
+82 later
+```
+
+| In the string, with commas and no spaces | Means |
+| --- | --- |
+| `=r` | The result, in any register. Only one, and first. Without it `asm` gives `()` |
+| `=&r` | The same, but not a register of an input: for text that writes it before it has read them all |
+| `r` | An input, in any register |
+| `={x0}` `{x0}` | In this register |
+| `0` | An input in the register of operand 0 |
+| `~{x9}` | Not an operand: the text changes this register. After the others |
+
+In the text `$0` is the first operand, with the result in front if there is one, and `$1` the next.
+`${0:w}` is the lower half of it, `w0` instead of `x0`. A `$` itself is `$$`.
+
+- Name every register that the text changes, or LLVM may have something in it. Memory and the flags it always
+  takes for changed, so `(asm "")` is a barrier for LLVM alone.
+- It is always executed, also if nobody uses the result.
+- LLVM may copy a function into its callers. So number the labels in the text, as in `1:` and `b 1b`.
+- `cast` a smaller number to `Int` first, and give a pointer as `(Pointer.address p)`.
+- Leave the stack as it was, and do not jump out of the text. A call has to name [all registers that a function
+  may change](../tests/freestanding.slarp).
+
+The compiler checks the number of operands. Mistakes in the text are for LLVM to find, which names a line of the text and
+not of your program, and does not look for registers you forgot. It is as unsafe as it looks.
+
 ## Your own allocator
 
 Arrays and closures get memory from two functions with these types. Define or register
@@ -179,5 +297,5 @@ This one hands out memory and never takes it back:
 
 That is 4, 8, 16, 32, 64 and 128 elements of 8 bytes: an array doubles when it is full.
 
-For a system without C, note that LLVM may turn a loop into a call to `memset` or `strlen`.
-Provide those, or turn that off.
+For a system without C, LLVM may turn a loop into a call to `memset` or `strlen`. What else such a program
+needs is in [Without an operating system](freestanding.md).
