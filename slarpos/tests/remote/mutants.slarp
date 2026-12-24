@@ -1,0 +1,60 @@
+#!./slarp
+; Are the tests of the protocol any good? Take out one check at a time, and see that protocol.slarp fails:
+; ./slarpos/tests/remote/mutants.slarp, from the root of the repository. It first runs those tests as they are.
+(include "std.slarp")
+(include "process.slarp")
+
+(defn str [c] (String.from-cstr c))
+(sig contents (Fn [(Ptr Byte)] (Array Byte)))
+(defn contents [path] (match (read-file path) (Maybe.Just s) s (Maybe.Nothing) (do (eprint "cannot read ") (eprint path) (eprint "\n") (exit 1) (str ""))))
+(sig save (Fn [(Ptr Byte) (Ref (Array Byte))] Unit))
+(defn save [path s] (assert (write-file path s) "cannot write in build/remote-mutants"))
+
+(deftype Mutant [name (Ptr Byte) old (Ptr Byte) new (Ptr Byte)])
+
+(defn mutants []
+  [(Mutant.init "a frame without its count" "(Hmac.of-all key &[&c head payload])" "(Hmac.of-all key &[head payload])")
+   (Mutant.init "a frame without its length and type" "(Hmac.of-all key &[&c head payload])" "(Hmac.of-all key &[&c payload])")
+   (Mutant.init "a frame without its payload" "(Hmac.of-all key &[&c head payload])" "(Hmac.of-all key &[&c head])")
+   (Mutant.init "any mac" "(if (Hmac.same &end &(mac (Link.theirs link) n &head &payload))" "(if true")
+   (Mutant.init "frames are not counted" "(Link.set-got! link (+ n 1))" "(Link.set-got! link n)")
+   (Mutant.init "one key for both directions" "slarpos 1 from session" "slarpos 1 from agent")
+   (Mutant.init "one proof for both sides" "\"slarpos 1 session\"" "\"slarpos 1 agent\"")
+   (Mutant.init "a proof without what the agent made up" "&[&w a b]" "&[&w b]")
+   (Mutant.init "a proof without what the session made up" "&[&w a b]" "&[&w a]")
+   (Mutant.init "any proof of a session" "(Hmac.same &(String.slice s 40 from-session) &(proof key \"slarpos 1 session\" a &(nonce s)))" "true")
+   (Mutant.init "any proof of an agent" "(Hmac.same s &(agent-proof key a b))" "true")
+   (Mutant.init "any length" "(> size Proto.most)" "false")
+   (Mutant.init "it goes on after a mistake" "(Heard.Frame @(Array.nth &head 4) payload))\n                        (Heard.Broken))" "(Heard.Frame @(Array.nth &head 4) payload))\n (do (Link.set-at! link (+ at (+ size Proto.around))) (Heard.Broken)))")
+   (Mutant.init "a key with other letters" "(or (< high 0) (< low 0))" "false")
+   (Mutant.init "a key that is too long" "(or (= n 64) " "(or (>= n 64) ")
+   (Mutant.init "only the last byte counts" "(bit-or wrong (bit-xor @(Array.nth a i) @(Array.nth b i)))" "(bit-xor @(Array.nth a i) @(Array.nth b i))")
+   (Mutant.init "only some bits count" "(= wrong 0u8)" "(= (bit-and wrong 127u8) 0u8)")
+   (Mutant.init "a long key of a mac is cut off" "(Sha.of key)" "(String.slice key 0 64)")
+   (Mutant.init "the length is not in the hash" "(* total 8)" "0")])
+
+; What the tests end with, for this code. What they say is only of interest if they should not fail.
+(sig tested (Fn [(Ref (Array Byte)) (Ref (Array Byte)) Bool] Int))
+(defn tested [hash protocol show]
+  (do (save "build/remote-mutants/remote/hash.slarp" hash)
+      (save "build/remote-mutants/remote/protocol.slarp" protocol)
+      (let [ran (Command.capture (sh sh -c "./slarp test build/remote-mutants/tests/remote/protocol.slarp 2>&1"))]
+        (do (when show (String.print (Capture.text &ran)))
+            (if (>= (String.find (Capture.text &ran) &(str " failed\n") 0) 0) @(Capture.code &ran) 2)))))
+
+(defn main []
+  (let [hash (contents "slarpos/remote/hash.slarp") protocol (contents "slarpos/remote/protocol.slarp") all (mutants) bad 0]
+    (do (run mkdir -p "build/remote-mutants/remote" "build/remote-mutants/tests/remote")
+        (save "build/remote-mutants/tests/remote/protocol.slarp" &(contents "slarpos/tests/remote/protocol.slarp"))
+        (if (/= (tested &hash &protocol true) 0)
+          (do (println "FAILED, before anything was taken out") 1)
+          (do (foreach [m &all]
+                (let [old (str @(Mutant.old m)) new (str @(Mutant.new m)) h (String.replace &hash &old &new) p (String.replace &protocol &old &new)]
+                  (if (and (String.= &h &hash) (String.= &p &protocol))
+                    (do (print "stale: ") (println @(Mutant.name m)) (set! bad (+ bad 1)))
+                    (let [code (tested &h &p false)]
+                      (when (/= code 1)
+                        (do (print (if (= code 0) "SURVIVED: " "broken: ")) (println @(Mutant.name m)) (set! bad (+ bad 1))))))))
+              (if (= bad 0)
+                (do (print "ok: ") (print-int (Array.length &all)) (println " mutants, and the tests noticed each") 0)
+                1))))))
