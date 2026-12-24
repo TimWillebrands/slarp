@@ -14,7 +14,7 @@ The arrows, and Z X A S for the buttons A B X Y. Escape stops. In `wasmmark` the
 | --- | --- | --- |
 | `room.slarp` | All memory that a cartridge can touch. Every index is cut to size, so nothing gets out | yes |
 | `wasm.slarp` | An interpreter for WebAssembly. It knows nothing of TIC-80, so use it for something else as well | no |
-| `font.slarp` | The letters | no |
+| `font.slarp` | The letters, and the 160 other characters that TIC-80 has | no |
 | `console.slarp` | The cartridge, drawing, buttons, and what a cartridge can call | no |
 | `host.slarp` | What hosts with files share | yes |
 | `macos.slarp` `headless.slarp` | The hosts | yes |
@@ -25,10 +25,10 @@ What is not trusted is [safe code](../../docs/c.md#safe-code): it has no pointer
 
 ## Another system
 
-The first four files need `core.slarp`, 5.8 MB of zeroed memory and floating point. They never allocate. From outside they want `memset`,
-`strlen` and `write`, the last two only to print. So a host for SlarpOS is a file next to `macos.slarp` that does this:
+The first four files need `core.slarp`, 6.8 MB of zeroed memory, floating point and 24 KB of stack. They never allocate. From outside they
+want `memset`, `strlen` and `write`, the last two only to print. So a host for SlarpOS is a file next to `macos.slarp` that does this:
 
-1. Put the bytes of the cartridge in place with `(Room.put-file! i byte)`, and call `(Console.open size)`. If that is false,
+1. Put the bytes of the cartridge, at most `Console.largest`, in place with `(Room.put-file! i byte)`, and call `(Console.open size)`. If that is false,
    `(Console.why)` says why.
 2. 60 times a second, call `(Console.frame pads mouse keys ms date)`. `pads` has a bit for each button: up, down, left, right, A, B, X, Y. The
    others may be 0. `ms` is a `Float64`, since the start.
@@ -37,13 +37,15 @@ The first four files need `core.slarp`, 5.8 MB of zeroed memory and floating poi
 
 ## Limits
 
-- No sound, and `sync` cannot write to the cartridge. What `pmem` keeps is gone afterwards.
-- `ttri`, `paint`, `rrect` and `rrectb` are not there. The cartridge goes on without them, after a line that says so. `map` does not call
-  its remap function.
-- Text is ASCII. Another character is a question mark.
+- No sound. `sfx` and `music` do nothing, and what TIC-80 keeps in memory about the sound that it plays is 0.
+- What `sync` writes to the cartridge is there until the end, as in TIC-80: the file does not change. What `pmem` keeps is also gone afterwards.
+- A cartridge goes on without a function that is not there, after a line that says so.
+- In `spr`, `map`, `font` and `ttri`, no list of transparent colors means that there are none, whatever the count says. TIC-80 then takes them from
+  the first pixels of the screen.
 - A module has at most 256 KB of memory, as in TIC-80. The interpreter has WebAssembly 1.0, sign extension, saturating conversions, bulk memory
   and more than one result. No vectors, threads, exceptions or garbage collection.
 - A function that does not come back is stopped after 400 million jumps. That is seconds.
+- The function that `map` asks what to draw can call `map` with such a function itself, up to 16 deep.
 
 ## Where the cartridges come from
 
