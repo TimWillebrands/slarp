@@ -9,6 +9,8 @@ are in [`os.drawio`](os.drawio), a page for each. After a change there, export t
 It should run several apps at once on a Raspberry Pi 4. One of them is [a fantasy console](#a-fantasy-console) in the style of the first
 PlayStation. For now the Pi is an emulator. It does not have to run programs made for Linux.
 
+And it should be able to [make itself](#without-llvm): change the kernel there, compile it and start it, with nothing but Slarp after the firmware of the Pi.
+
 ## In short
 
 | Decision | Because |
@@ -343,7 +345,31 @@ These are not. [Not there yet](freestanding.md#not-there-yet) has the smaller on
 - **An array that can say no.** `Array.push-back` stops the program without memory. The kernel needs one that gives a `Result`.
 - **A `set!` through a function.** `replace!` needs a local at the start of the place. So a function of the kernel takes all of its state and gives it back.
 
+## Without LLVM
+
+LLVM makes the image, on another computer. On SlarpOS the back end in [`slarpos/native/`](../slarpos/README.md#compile-on-slarpos) makes the programs. It
+can take the place of LLVM everywhere, if it learns these things:
+
+- **An assembler.** The kernel has about 30 different instructions in its `asm`, and some directives.
+- **Other files.** The image of the kernel, and programs for Linux and macOS. Those for SlarpOS are ELF files already, as on Linux. macOS has a format of its
+  own, wants a signature in it, and its system can only be called through its C library.
+- **Better code.** It is slower now, as below.
+
+These are times of the same source, made by LLVM and by this back end. The first two are in the emulator:
+
+| | LLVM | `native/` |
+| --- | --- | --- |
+| The compiler compiles itself | 0.33 seconds | 1.0 seconds |
+| A frame of a TIC-80 cartridge with rabbits | 1.8 ms | 13.9 ms |
+| Compile the compiler for SlarpOS, on a Mac | 1.7 seconds | 0.03 seconds |
+
 ## Open questions
+
+- **Fast enough without LLVM?** `native/` gives each value a register or a place in the frame, and does little else. How far do better use of registers and calls
+  that are written out in place bring it? [QBE](https://c9x.me/compile/) aims at 70% of the speed of large compilers with 10% of their code.
+- **The first `slarp` without LLVM.** Now that is `bootstrap/slarp.mlir`, which LLVM compiles. It could be a program for each system in the repository, with
+  a check that the source makes the same bytes.
+- **Other processors.** `native/` only knows that of the Pi and of new Macs. A computer with an Intel or AMD processor would need a second one.
 
 - **The state of the kernel with more cores.** It has one owner. How does it get from core to core, in a way that the checker can follow?
 - **What a game comes as.** Machine code behind page tables is the fastest. WebAssembly in an interpreter runs on any processor and keeps a game inside
@@ -361,13 +387,17 @@ These are not. [Not there yet](freestanding.md#not-there-yet) has the smaller on
 2. Done: the loop, with serial port and screen, and a test in the emulator that CI runs
 3. Done: several apps, with ranks, permissions and messages
 4. Done: page tables, and apps as files
-5. The renderer as an app, with shared memory, and the first game of the console
-6. Uxn, if the console wants games that are not compiled
-7. More cores
-8. USB and rings
-9. Sound, and the graphics chip
+5. SlarpOS makes its own kernel, and that kernel makes itself again, to the same bytes
+6. The same back end for Linux and macOS, with faster code. Then [LLVM goes](#without-llvm)
+7. A real Raspberry Pi 4
+8. The SD card, an editor, and a keyboard over USB. Then no other computer is needed
+9. The renderer as an app, with shared memory, and the first game of the console
+10. Uxn, if the console wants games that are not compiled
+11. More cores
+12. Rings
+13. Sound, and the graphics chip
 
-Only the last one needs a real Raspberry Pi 4. The emulator [has no PWM](https://www.qemu.org/docs/master/system/arm/raspi.html), which makes the sound of the headphone jack, and no graphics chip. But all of it is for
+Number 7 and the last one need a real Raspberry Pi 4. The emulator [has no PWM](https://www.qemu.org/docs/master/system/arm/raspi.html), which makes the sound of the headphone jack, and no graphics chip. But all of it is for
 a real one, and trying that earlier finds mistakes earlier.
 
 ## Where this comes from
