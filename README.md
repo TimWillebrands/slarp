@@ -15,6 +15,7 @@ garbage collector.
 | `std/` | The standard library, also in Slarp |
 | `docs/` | The documentation |
 | `examples/` | Small programs that use it |
+| `apps/` | Larger ones. [`tic80`](apps/tic80/README.md) plays TIC-80 cartridges, and has an interpreter for WebAssembly |
 
 Needs only an LLVM with MLIR (`brew install llvm`). Make the first `./slarp` once per clone:
 

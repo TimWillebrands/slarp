@@ -1,0 +1,862 @@
+; An interpreter for WebAssembly: https://webassembly.github.io/spec/core/
+;
+; (Wasm.load at size link) reads a module out of Room's file and turns it into code of its own,
+; (Wasm.call (Wasm.export "name") host) runs a function of it. Safe code: include it with include-safe,
+; after room.slarp. It knows nothing of what it runs for.
+;
+; It has WebAssembly 1.0, and what compilers use without being asked: sign extension, conversions
+; that saturate, memory.copy, memory.fill, memory.init, and more than one result. Not there: vectors,
+; threads, exceptions, tables that change, and importing anything but functions and a memory.
+;
+; A number of 32 bits is in a cell with its sign extended. So comparing, and, or, xor and more
+; are the same instruction for i32 and i64.
+
+(defmodule Wasm
+  (sealed)
+  (private byte number unsigned signed skip-name room low wrap patch jump take give open close
+           else block-type end-is-here compile-body compile-one numeric memory-access more-ops translate
+           inputs constant value-type run branch unary binary load-op store-op truth in-bounds
+           at stop here types type-count functions function-count import-count bodies global-cells global-count
+           table table-size segments segment-count most exports
+           depth height highest floor dead label-cells label
+           divide remainder divide-unsigned remainder-unsigned ones leading rotate truncate
+           whole whole-near smaller larger root-bits)
+
+  ; ================================================================ what went wrong
+
+  (def trouble 0)                      ; 0 is nothing. A host can stop a module with a number of its own
+  (defn fail [n] (when (= trouble 0) (set! trouble n)))
+
+  (defn clear [] (set! trouble 0))     ; for a host that goes on after it
+
+  (defn why []
+    (cond (= trouble 0) "nothing"
+          (= trouble 1) "the module ends too early"
+          (= trouble 2) "the module is broken"
+          (= trouble 3) "the module uses something that this interpreter does not have"
+          (= trouble 4) "the module is too large"
+          (= trouble 5) "it reached outside its memory"
+          (= trouble 6) "it ran into unreachable, which is how it says that it gave up"
+          (= trouble 7) "it divided by zero"
+          (= trouble 8) "a number does not fit"
+          (= trouble 9) "too many calls in calls"
+          (= trouble 10) "it called something that is not a function of that type"
+          (= trouble 11) "it did not stop"
+          (= trouble 12) "it called a function that is not there"
+          "it was stopped"))
+
+  ; ================================================================ reading
+
+  (def at 0)                           ; the next byte of the file
+  (def stop 0)                         ; where the module ends
+
+  (defn byte []
+    (let [i at]
+      (do (set! at (+ at 1))
+          (if (< i stop) (Room.file i) (do (fail 1) 0)))))
+
+  ; LEB128: 7 bits a byte, the lowest first, and the highest bit says that there are more.
+  (defn number [with-sign]
+    (let [n 0 shift 0 b 128]
+      (do (while (and (>= b 128) (< shift 70))
+            (do (set! b (byte))
+                (set! n (bit-or n (bit-shift-left (bit-and b 127) shift)))
+                (set! shift (+ shift 7))))
+          (if (and with-sign (and (< shift 64) (>= b 64))) (bit-or n (bit-shift-left -1 shift)) n))))
+  (defn unsigned [] (bit-and (number false) 0xFFFFFFFF))
+  (defn signed [] (number true))
+
+  (defn low [n] (bit-and n 0xFFFFFFFF))
+  (defn wrap [n] (cast Int (cast Int32 n)))
+
+  (defn value-type []
+    (let [t (byte)] (when (or (< t 0x7C) (> t 0x7F)) (fail 3))))
+
+  ; ================================================================ cells
+  ; From the bottom: tables, code, and then the stack. The labels of the function that is being
+  ; compiled are at the top, where the stack does not come before there is something to run.
+
+  (def here 1)                         ; the next free cell. Code at 0 means: nowhere
+  (def label-cells 0x7C000)
+
+  (defn room [n]
+    (let [first here]
+      (do (if (> n 0x60000) (fail 4) (set! here (+ here n)))
+          (when (> here 0x70000) (do (fail 4) (set! here first)))
+          first)))
+
+  (def types 0)                        ; 5 cells each: parameters, results, the first type that is the same, and its text
+  (def type-count 0)
+  (def functions 0)                    ; 2 cells each: type and code
+  (def function-count 0)
+  (def import-count 0)                 ; these come first
+  (def bodies 0)                       ; how many have been compiled
+  (def global-cells 0)
+  (def global-count 0)
+  (def table 0)                        ; the number of a function, and one more. 0 is empty
+  (def table-size 0)
+  (def segments 0)                     ; 2 cells each: where in the file, and the length
+  (def segment-count 0)
+  (def pages 0)                        ; the size of the memory now, and what it can become
+  (def most 0)
+  (def exports 0)                      ; where that section is in the file
+  (def start -1)                       ; the function to call first
+
+  (defmacro each [i n body]
+    `(let [%i 0 end %n] (while (and (< %i end) (= trouble 0)) (do %body (set! %i (+ %i 1))))))
+  (private each)
+
+  ; ================================================================ code
+  ; An instruction is one cell: what to do in the lowest 8 bits, and a number above that. Its
+  ; number is that of WebAssembly, but for these:
+  ;   0x01 enter a function, 0x02 call the host, 0x04 jump if zero, 0x0F return,
+  ;   0x41 a constant, 0x42 a constant in the next cell, 0xA8 float to integer.
+  ; A jump has the number of values that it takes along (8 bits), the height of the stack where it
+  ; goes (20 bits, from the first parameter) and the cell. That cell is not known yet
+  ; for a jump forward. Then there is the previous jump to the same place, or 0.
+
+  (defn emit [op n]
+    (let [cell (room 1)] (do (Room.put! cell (bit-or op (bit-shift-left n 8))) cell)))
+  (private emit)
+
+  (defn patch [cell]
+    (let [c cell]
+      (while (/= c 0)
+        (let [old (Room.get c)]
+          (do (Room.put! c (bit-or (bit-and old 0xFFFFFFFFF) (bit-shift-left here 36)))
+              (set! c (bit-shift-right old 36)))))))
+
+  ; A label is a block that is open, in 7 cells.
+  (def depth 0)
+  (defn label [back field] (+ (+ label-cells field) (* 7 (- (- depth 1) back))))
+  (defmacro Kind [] 0)                 ; 0 block, 1 loop, 2 if, 3 what else is about
+  (defmacro Floor [] 1)                ; the height below its parameters
+  (defmacro Takes [] 2)
+  (defmacro Gives [] 3)
+  (defmacro Target [] 4)               ; where a loop starts, or the last jump to the end
+  (defmacro Otherwise [] 5)            ; the jump of an if
+  (defmacro Dead [] 6)                 ; whether the code around it can be reached
+  (private Kind Floor Takes Gives Target Otherwise Dead)
+
+  ; The height of the stack is known at every instruction. So a function that takes more
+  ; than there is, is found here and not while it runs. What type a value has is not checked:
+  ; the wrong one gives a wrong number, and nothing worse.
+  (def height 0)
+  (def highest 0)
+  (def floor 0)
+  (def dead 0)                         ; 1 after a jump: this cannot be reached, and can take anything
+
+  (defn take [n]
+    (do (when (< (- height n) floor)
+          (if (= dead 1) (set! height (+ floor n)) (fail 2)))
+        (set! height (- height n))))
+  (defn give [n]
+    (do (set! height (+ height n)) (when (> height highest) (set! highest height))))
+  (defn kill [] (do (set! dead 1) (set! height floor)))
+  (private kill)
+
+  (defn open [kind takes gives]
+    (do (take takes)
+        (when (>= depth 2048) (do (fail 4) (set! depth 0)))
+        (when (or (> takes 255) (> gives 255)) (fail 4))
+        (set! depth (+ depth 1))
+        (Room.put! (label 0 (Kind)) kind)
+        (Room.put! (label 0 (Floor)) height)
+        (Room.put! (label 0 (Takes)) takes)
+        (Room.put! (label 0 (Gives)) gives)
+        (Room.put! (label 0 (Target)) (if (= kind 1) here 0))
+        (Room.put! (label 0 (Otherwise)) 0)
+        (Room.put! (label 0 (Dead)) dead)
+        (set! floor height)
+        (give takes)))
+
+  ; The end of a block, or of the first half of an if: what it gives has to be there, and no more.
+  (defn end-is-here []
+    (do (take (Room.get (label 0 (Gives))))
+        (when (and (/= height floor) (= dead 0)) (fail 2))
+        (set! height floor)
+        (set! dead (Room.get (label 0 (Dead))))))
+
+  ; A jump out of `back` blocks.
+  (defn jump [op back]
+    (if (or (< back 0) (>= back depth)) (fail 2)
+      (let [loops (= (Room.get (label back (Kind))) 1)
+            n (Room.get (label back (if loops (Takes) (Gives))))
+            target (Room.get (label back (Target)))]
+        (do (take n) (give n)
+            (let [cell (emit op (bit-or (bit-or n (bit-shift-left (Room.get (label back (Floor))) 8))
+                                        (bit-shift-left target 28)))]
+              (unless loops (Room.put! (label back (Target)) cell)))))))
+
+  (defn else []
+    (if (/= (Room.get (label 0 (Kind))) 2) (fail 2)
+      (do (jump 0x0C 0)
+          (end-is-here)
+          (patch (Room.get (label 0 (Otherwise))))
+          (Room.put! (label 0 (Kind)) 3)
+          (give (Room.get (label 0 (Takes)))))))
+
+  (defn close []
+    (do (end-is-here)
+        (when (= (Room.get (label 0 (Kind))) 2)     ; an if without an else gives what it takes
+          (do (patch (Room.get (label 0 (Otherwise))))
+              (when (/= (Room.get (label 0 (Takes))) (Room.get (label 0 (Gives)))) (fail 2))))
+        (when (/= (Room.get (label 0 (Kind))) 1) (patch (Room.get (label 0 (Target)))))
+        (let [gives (Room.get (label 0 (Gives)))]
+          (do (set! depth (- depth 1))
+              (set! floor (if (= depth 0) 0 (Room.get (label 0 (Floor)))))
+              (give gives)))))
+
+  (defn block-type [kind]
+    (let [t (signed)]
+      (cond (= t -64) (open kind 0 0)
+            (and (>= t -4) (<= t -1)) (open kind 0 1)
+            (and (>= t 0) (< t type-count))
+              (open kind (Room.get (+ types (* 5 t))) (Room.get (+ (+ types (* 5 t)) 1)))
+            (do (fail 3) (open kind 0 0)))))
+
+  ; The instruction that does the same, or -1 if there is nothing to do.
+  (defn translate [op]
+    (cond (and (>= op 0x45) (<= op 0x4F)) (+ op 11)                 ; i32 compares as i64
+          (or (= op 0x6F) (and (>= op 0x71) (<= op 0x73))) (+ op 18) ; rem_s and or xor
+          (or (= op 0xA7) (= op 0xBC)) 0xC4                         ; wrap, reinterpret: the lower half
+          (or (= op 0xC0) (= op 0xC1)) (+ op 2)
+          (or (= op 0xB2) (= op 0xB7)) (+ op 2)                     ; i32 converts as i64
+          (or (= op 0xAC) (and (>= op 0xBD) (<= op 0xBF))) -1
+          op))
+
+  (defn inputs [op]
+    (if (or (or (or (= op 0x45) (= op 0x50)) (or (and (>= op 0x67) (<= op 0x69)) (and (>= op 0x79) (<= op 0x7B))))
+            (or (or (and (>= op 0x8B) (<= op 0x91)) (and (>= op 0x99) (<= op 0x9F))) (>= op 0xA7)))
+      1 2))
+
+  ; Float to integer: bits 0 and 1 say to what (i32, u32, i64, u64), 2 that it is a Float32, 3 that it saturates.
+  (defn numeric [op]
+    (do (take (inputs op)) (give 1)
+        (cond (and (>= op 0xA8) (<= op 0xAB)) (do (emit 0xA8 (bit-xor (- op 0xA8) (if (< op 0xAA) 4 2))) ())
+              (and (>= op 0xAE) (<= op 0xB1)) (do (emit 0xA8 (if (< op 0xB0) (- op 0xA8) (- op 0xAE))) ())
+              (let [same (translate op)] (unless (= same -1) (do (emit same 0) ()))))))
+
+  (defn constant! [n]
+    (if (= (bit-shift-right (bit-shift-left n 8) 8) n) (do (emit 0x41 n) ())
+      (do (emit 0x42 0) (Room.put! (room 1) n))))
+  (private constant!)
+
+  (defn file-number [bytes]                    ; little-endian, as in the file
+    (let [n 0 i 0]
+      (do (while (< i bytes) (do (set! n (bit-or n (bit-shift-left (byte) (* 8 i)))) (set! i (+ i 1)))) n)))
+  (private file-number)
+
+  (defn memory-access [op]
+    (let [align (unsigned) offset (unsigned)
+          same (cond (= op 0x28) 0x34 (= op 0x2A) 0x34 (= op 0x2B) 0x29     ; by the number of bits only
+                     (and (>= op 0x2C) (<= op 0x2F)) (+ op 4)
+                     (= op 0x36) 0x3E (= op 0x38) 0x3E (= op 0x39) 0x37
+                     (= op 0x3A) 0x3C (= op 0x3B) 0x3D
+                     op)]
+      (do (when (> align 3) (fail 3))
+          (if (< op 0x36) (do (take 1) (give 1)) (take 2))
+          (emit same offset)
+          ())))
+
+  (defn more-ops [op]                          ; those after 0xFC
+    (cond (< op 8) (do (take 1) (give 1)
+                       (emit 0xA8 (+ 8 (cond (< op 2) (+ op 4) (< op 4) (- op 2) (< op 6) (+ op 2) (- op 4)))) ())
+          (= op 8) (let [segment (unsigned)]
+                     (do (when (/= (byte) 0) (fail 3)) (take 3) (emit 0xD8 segment) ()))
+          (= op 9) (do (emit 0xD9 (unsigned)) ())
+          (= op 10) (do (when (/= (+ (byte) (byte)) 0) (fail 3)) (take 3) (emit 0xDA 0) ())
+          (= op 11) (do (when (/= (byte) 0) (fail 3)) (take 3) (emit 0xDB 0) ())
+          (fail 3)))
+
+  (defn call-type [t]
+    (do (take (Room.get (+ types (* 5 t)))) (give (Room.get (+ (+ types (* 5 t)) 1)))))
+  (private call-type)
+
+  ; One instruction. slots is how many parameters and locals there are.
+  (defn compile-one [slots]
+    (let [op (byte)]
+      (cond
+        (= op 0x00) (do (emit 0 0) (kill))
+        (= op 0x01) ()
+        (= op 0x02) (block-type 0)
+        (= op 0x03) (block-type 1)
+        (= op 0x04) (do (take 1)
+                        (block-type 2)
+                        (Room.put! (label 0 (Otherwise)) (emit 0x04 0)))
+        (= op 0x05) (else)
+        (= op 0x0B) (close)
+        (= op 0x0C) (do (jump 0x0C (unsigned)) (kill))
+        (= op 0x0D) (do (take 1) (jump 0x0D (unsigned)))
+        (= op 0x0E) (let [n (unsigned)]
+                      (do (take 1) (emit 0x0E n)
+                          (each i n (jump 0x0C (unsigned)))
+                          (jump 0x0C (unsigned))
+                          (kill)))
+        (= op 0x0F) (do (jump 0x0C (- depth 1)) (kill))
+        (= op 0x10) (let [f (unsigned)]
+                      (if (>= f function-count) (fail 2)
+                        (do (call-type (Room.get (+ functions (* 2 f)))) (emit 0x10 f) ())))
+        (= op 0x11) (let [t (unsigned) which (unsigned)]
+                      (if (or (>= t type-count) (/= which 0)) (fail 2)
+                        (do (take 1) (call-type t) (emit 0x11 (Room.get (+ (+ types (* 5 t)) 2))) ())))
+        (= op 0x1A) (do (take 1) (emit 0x1A 0) ())
+        (or (= op 0x1B) (= op 0x1C))
+          (do (when (= op 0x1C) (each i (unsigned) (value-type)))
+              (take 3) (give 1) (emit 0x1B 0) ())
+        (and (>= op 0x20) (<= op 0x22))
+          (let [slot (unsigned)]
+            (if (>= slot slots) (fail 2)
+              (do (unless (= op 0x20) (take 1))
+                  (unless (= op 0x21) (give 1))
+                  (emit op slot) ())))
+        (or (= op 0x23) (= op 0x24))
+          (let [g (unsigned)]
+            (if (>= g global-count) (fail 2)
+              (do (if (= op 0x23) (give 1) (take 1)) (emit op (+ global-cells g)) ())))
+        (and (>= op 0x28) (<= op 0x3E)) (memory-access op)
+        (or (= op 0x3F) (= op 0x40))
+          (do (when (/= (byte) 0) (fail 3)) (when (= op 0x40) (take 1)) (give 1) (emit op 0) ())
+        (= op 0x41) (do (give 1) (constant! (wrap (signed))))
+        (= op 0x42) (do (give 1) (constant! (signed)))
+        (= op 0x43) (do (give 1) (constant! (wrap (file-number 4))))
+        (= op 0x44) (do (give 1) (constant! (file-number 8)))
+        (and (>= op 0x45) (<= op 0xC4)) (numeric op)
+        (= op 0xFC) (more-ops (unsigned))
+        (fail 3))))
+
+  ; The frame of a function: its parameters, its locals, the frame and the cell to go back to, and
+  ; then what it computes with.
+  (defn compile-body [f]
+    (let [size (unsigned) finish (+ at size)
+          type (+ types (* 5 (Room.get (+ functions (* 2 f)))))
+          takes (Room.get type) gives (Room.get (+ type 1)) slots takes]
+      (do (each i (unsigned) (let [n (unsigned)] (do (value-type) (set! slots (+ slots n)))))
+          (when (> slots 50000) (do (fail 4) (set! slots 0)))
+          (Room.put! (+ (+ functions (* 2 f)) 1) here)
+          (emit 0x01 (bit-or takes (bit-shift-left (- slots takes) 16)))
+          (let [cell (room 1)]
+            (do (set! dead 0) (set! depth 0)
+                (set! height (+ slots 2)) (set! highest height) (set! floor height)
+                (open 0 0 gives)
+                (while (and (> depth 0) (= trouble 0)) (compile-one slots))
+                (Room.put! cell highest)
+                (emit 0x0F (bit-or gives (bit-shift-left slots 8)))
+                (when (/= at finish) (fail 2)))))))
+
+  ; ================================================================ the module
+
+  (defn constant []                            ; an expression that is one constant
+    (let [op (byte)
+          n (cond (= op 0x41) (wrap (signed))
+                  (= op 0x42) (signed)
+                  (= op 0x43) (wrap (file-number 4))
+                  (= op 0x44) (file-number 8)
+                  (= op 0x23) (let [g (unsigned)] (if (< g global-count) (Room.get (+ global-cells g)) 0))
+                  (do (fail 3) 0))]
+      (do (when (/= (byte) 0x0B) (fail 3)) n)))
+
+  (defn same-text? [a b n]
+    (let [i 0]
+      (do (while (and (< i n) (= (Room.file (+ a i)) (Room.file (+ b i)))) (set! i (+ i 1)))
+          (= i n))))
+  (private same-text?)
+
+  (defn read-types []
+    (do (set! type-count (unsigned))
+        (when (> type-count 4096) (fail 4))
+        (set! types (room (* 5 type-count)))
+        (each i type-count
+          (let [type (+ types (* 5 i)) same 0]
+            (do (when (/= (byte) 0x60) (fail 3))
+                (let [from at]
+                  (do (Room.put! type (unsigned))
+                      (each j (Room.get type) (value-type))
+                      (Room.put! (+ type 1) (unsigned))
+                      (each j (Room.get (+ type 1)) (value-type))
+                      (Room.put! (+ type 3) from)
+                      (Room.put! (+ type 4) (- at from))
+                      (while (and (< same i)
+                                  (not (and (= (Room.get (+ (+ types (* 5 same)) 4)) (- at from))
+                                            (same-text? (Room.get (+ (+ types (* 5 same)) 3)) from (- at from)))))
+                        (set! same (+ same 1)))
+                      (Room.put! (+ type 2) same))))))))
+  (private read-types)
+
+  (defn add-function [type code]
+    (let [cell (room 2)]
+      (do (when (= function-count 0) (set! functions cell))
+          (if (>= type type-count) (fail 2)
+            (do (Room.put! cell type) (Room.put! (+ cell 1) code)
+                (set! function-count (+ function-count 1)))))))
+  (private add-function)
+
+  (defn read-memory []
+    (let [flags (byte) least (unsigned)]
+      (do (when (> flags 1) (fail 3))
+          (set! most (if (= flags 1) (unsigned) Room.pages))
+          (when (> most Room.pages) (set! most Room.pages))
+          (when (> least Room.pages) (fail 4))
+          (set! pages least))))
+  (private read-memory)
+
+  ; What a function of the host does is up to `link`: it gets where the name of the function is in the
+  ; file, for (Wasm.named? at "name"), and gives the number that the host will be called with, or 0.
+  (sig read-imports (Fn [(Ref (Fn [Int] Int))] Unit))
+  (defn read-imports [link]
+    (each i (unsigned)
+      (let [ignored (skip-name) name (skip-name) kind (byte)]
+        (cond (= kind 0) (let [type (unsigned)] (add-function type (link name)))
+              (= kind 2) (do (read-memory) (set! pages Room.pages) (set! most Room.pages))
+              (fail 3)))))
+  (private read-imports)
+
+  (defn skip-name []                           ; gives where it is
+    (let [name at n (unsigned)] (do (set! at (+ at n)) name)))
+
+  (defn named? [name text]
+    (let [before at]
+      (do (set! at name)
+          (let [n (unsigned) same (Room.file-is? at n text)]
+            (do (set! at before) same)))))
+
+  ; For every import a piece of code that calls the host. So a table can have one in it.
+  (defn stubs []
+    (each i import-count
+      (let [f (+ functions (* 2 i)) type (+ types (* 5 (Room.get f))) host (Room.get (+ f 1))]
+        (do (Room.put! (+ f 1) here)
+            (emit 0x02 (bit-or (bit-or (bit-and (Room.get type) 0xFFFF) (bit-shift-left (bit-and (Room.get (+ type 1)) 0xFFFF) 16))
+                               (bit-shift-left host 32)))
+            ()))))
+  (private stubs)
+
+  (defn read-table []
+    (each i (unsigned)
+      (let [type (byte) flags (byte) n (unsigned)]
+        (do (when (or (> i 0) (or (/= type 0x70) (> flags 1))) (fail 3))
+            (when (= flags 1) (do (unsigned) ()))
+            (set! table (room n))
+            (set! table-size n)
+            (each j n (Room.put! (+ table j) 0))))))
+  (private read-table)
+
+  (defn read-elements []
+    (each i (unsigned)
+      (let [flags (unsigned)]
+        (if (> flags 3) (fail 3)
+          (do (when (and (= flags 2) (/= (unsigned) 0)) (fail 3))
+              (let [active (= (bit-and flags 1) 0) to (if active (low (constant)) 0)]
+                (do (when (and (/= flags 0) (/= (byte) 0)) (fail 3))
+                    (each j (unsigned)
+                      (let [f (unsigned)]
+                        (when active
+                          (if (or (>= (+ to j) table-size) (>= f function-count)) (fail 2)
+                            (Room.put! (+ table (+ to j)) (+ f 1)))))))))))))
+  (private read-elements)
+
+  (defn read-data []
+    (do (set! segment-count (unsigned))
+        (when (> segment-count 65536) (fail 4))
+        (set! segments (room (* 2 segment-count)))
+        (each i segment-count
+          (let [flags (unsigned)]
+            (do (when (or (> flags 2) (and (= flags 2) (/= (unsigned) 0))) (fail 3))
+                (let [active (/= flags 1) to (if active (low (constant)) 0) n (unsigned)
+                      cell (+ segments (* 2 i))]
+                  (do (when (> (+ at n) stop) (fail 1))
+                      (when active
+                        (if (> (+ to n) (* pages 65536)) (fail 5)
+                          (each j n (Room.put-byte! (+ to j) (Room.file (+ at j))))))
+                      (Room.put! cell at)
+                      (Room.put! (+ cell 1) (if active 0 n))
+                      (set! at (+ at n)))))))))
+  (private read-data)
+
+  (sig read-section (Fn [Int (Ref (Fn [Int] Int))] Unit))
+  (defn read-section [id link]
+    (cond (= id 1) (read-types)
+          (= id 2) (do (read-imports link) (set! import-count function-count))
+          (= id 3) (each i (unsigned) (add-function (unsigned) 0))
+          (= id 4) (read-table)
+          (= id 5) (each i (unsigned) (read-memory))
+          (= id 6) (let [n (unsigned)]
+                     (do (set! global-cells (room n))
+                         (each i n
+                           (do (value-type) (byte)
+                               (Room.put! (+ global-cells i) (constant))
+                               (set! global-count (+ i 1))))))
+          (= id 7) (set! exports at)
+          (= id 8) (let [f (unsigned)] (if (< f function-count) (set! start f) (fail 2)))
+          (= id 9) (read-elements)
+          (= id 10) (do (stubs)
+                        (when (/= (unsigned) (- function-count import-count)) (fail 2))
+                        (each i (- function-count import-count) (compile-body (+ import-count i))))
+          (= id 11) (read-data)
+          ()))                                 ; a name, a count, or something new that can be missed
+  (private read-section)
+
+  ; Read the module of `size` bytes at `from` in the file. See trouble, and then call start.
+  ; Its memory is not cleared: the host may have put something there.
+  (sig load (Fn [Int Int (Ref (Fn [Int] Int))] Unit))
+  (defn load [from size link]
+    (do (set! trouble 0) (set! here 1) (set! at from) (set! stop (+ from size))
+        (set! type-count 0) (set! function-count 0) (set! import-count 0) (set! global-count 0)
+        (set! table-size 0) (set! segment-count 0) (set! pages 0) (set! most 0) (set! exports 0) (set! start -1)
+        (when (or (/= (file-number 4) 0x6D736100) (/= (file-number 4) 1)) (do (set! trouble 0) (fail 2)))
+        (let [end stop]
+          (while (and (< at end) (= trouble 0))
+            (let [id (byte) n (unsigned) next (+ at n)]
+              (if (> next end) (fail 1)
+                (do (set! stop next)
+                    (read-section id link)
+                    (set! stop end)
+                    (set! at next))))))))
+
+  ; The number of a function that the module exports, or -1.
+  (defn export [text]
+    (let [found -1]
+      (do (when (> exports 0)
+            (do (set! at exports)
+                (each i (unsigned)
+                  (let [name (skip-name) kind (byte) f (unsigned)]
+                    (when (and (= kind 0) (and (< f function-count) (named? name text))) (set! found f))))))
+          found)))
+
+  ; ================================================================ arithmetic
+
+  (defn divide [a b least]
+    (cond (= b 0) (do (fail 7) 0)
+          (and (= b -1) (= a least)) (do (fail 8) 0)
+          (/ a b)))
+  (defn remainder [a b] (cond (= b 0) (do (fail 7) 0) (= b -1) 0 (mod a b)))
+  (defn divide-unsigned [a b]
+    (if (= b 0) (do (fail 7) 0) (cast Int (/ (cast UInt64 a) (cast UInt64 b)))))
+  (defn remainder-unsigned [a b]
+    (if (= b 0) (do (fail 7) 0) (cast Int (mod (cast UInt64 a) (cast UInt64 b)))))
+
+  (defn shift-unsigned [a n] (cast Int (bit-shift-right (cast UInt64 a) (cast UInt64 n))))
+  (private shift-unsigned)
+
+  (defn ones [n]                               ; how many bits are 1: per 2, per 4, per 8, and all
+    (let [a (- n (bit-and (shift-unsigned n 1) 0x5555555555555555))
+          b (+ (bit-and a 0x3333333333333333) (bit-and (shift-unsigned a 2) 0x3333333333333333))
+          c (bit-and (+ b (shift-unsigned b 4)) 0x0F0F0F0F0F0F0F0F)]
+      (shift-unsigned (* c 0x0101010101010101) 56)))
+  (defn leading [n]                            ; how many zeroes are in front
+    (let [a (bit-or n (shift-unsigned n 1)) b (bit-or a (shift-unsigned a 2)) c (bit-or b (shift-unsigned b 4))
+          d (bit-or c (shift-unsigned c 8)) e (bit-or d (shift-unsigned d 16)) f (bit-or e (shift-unsigned e 32))]
+      (- 64 (ones f))))
+  (defn trailing [n] (ones (- (bit-and n (- 0 n)) 1)))
+  (private trailing)
+  (defn rotate [n by]                          ; 32 bits, to the left
+    (let [k (bit-and by 31) m (low n)]
+      (wrap (bit-or (bit-shift-left m k) (bit-shift-right m (- 32 k))))))
+
+  (defn truncate [x how]
+    (let [to (bit-and how 3)]
+      (do (when (< how 8)
+            (unless (cond (= to 0) (and (> x -2147483649.0) (< x 2147483648.0))
+                          (= to 1) (and (> x -1.0) (< x 4294967296.0))
+                          (= to 2) (and (>= x -9223372036854775808.0) (< x 9223372036854775808.0))
+                          (and (> x -1.0) (< x 18446744073709551616.0)))
+              (fail 8)))
+          (cond (= to 0) (cast Int (cast Int32 x))
+                (= to 1) (wrap (cast Int (cast UInt32 x)))
+                (= to 2) (cast Int x)
+                (cast Int (cast UInt64 x))))))
+
+  ; 0 up, 1 down, 2 towards zero, 3 to the nearest, and halfway to an even one: the order of WebAssembly.
+  (defn whole [x how]
+    (if (not (and (> x -4503599627370496.0) (< x 4503599627370496.0))) x      ; all of these are whole, or not a number
+      (let [t (cast Float64 (cast Int x))
+            n (cond (= how 0) (if (< t x) (+ t 1.0) t)
+                    (= how 1) (if (> t x) (- t 1.0) t)
+                    (= how 2) t
+                    (whole-near x (if (> t x) (- t 1.0) t)))]
+        (if (= n 0.0) (* 0.0 x) n))))                                       ; -0.0 stays that
+  (defn whole-near [x below]
+    (let [rest (- x below)]
+      (cond (< rest 0.5) below
+            (> rest 0.5) (+ below 1.0)
+            (= (bit-and (cast Int below) 1) 0) below
+            (+ below 1.0))))
+
+  ; -0.0 is smaller than 0.0, and what is not a number wins.
+  (defn smaller [a b]
+    (cond (< a b) a (> a b) b (= a b) (if (= a 0.0) (* -1.0 (+ (* -1.0 a) (* -1.0 b))) a) (+ a b)))
+  (defn larger [a b]
+    (cond (> a b) a (< a b) b (= a b) (if (= a 0.0) (+ a b) a) (+ a b)))
+
+  ; The square root of a Float64, on its bits: long division for roots, a bit of the answer at a time.
+  (defn root-bits [bits]
+    (let [e (bit-and (bit-shift-right bits 52) 0x7FF) m (bit-and bits 0xFFFFFFFFFFFFF)]
+      (cond (= (bit-shift-left bits 1) 0) bits                              ; 0.0 and -0.0
+            (and (= e 0x7FF) (/= m 0)) (bit-or bits 0x8000000000000)        ; not a number
+            (< bits 0) 0x7FF8000000000000                                   ; no root
+            (= e 0x7FF) bits                                                ; infinite
+            (do (if (= e 0)
+                  (do (set! e 1) (while (< m 0x10000000000000) (do (set! m (* m 2)) (set! e (- e 1)))))
+                  (set! m (bit-or m 0x10000000000000)))
+                (when (= (bit-and e 1) 0) (do (set! m (* m 2)) (set! e (- e 1))))
+                (let [root 0 rest 0 i 0]                                    ; m is below 2^54, and gets 54 zeroes
+                  (do (while (< i 54)
+                        (let [pair (if (< i 27) (bit-and (bit-shift-right m (- 52 (* 2 i))) 3) 0)
+                              next (+ (* rest 4) pair) try-it (+ (* root 4) 1)]
+                          (do (if (>= next try-it)
+                                (do (set! rest (- next try-it)) (set! root (+ (* root 2) 1)))
+                                (do (set! rest next) (set! root (* root 2))))
+                              (set! i (+ i 1)))))
+                      (+ (bit-shift-left (+ (/ (- e 1075) 2) 1049) 52)
+                         (- (bit-shift-right (+ root 1) 1) 0x10000000000000))))))))
+
+  ; ================================================================ running
+  ; What an instruction does to the stack, whose next free cell is sp. The macros get the names of the
+  ; caller's variables, for a template cannot see them.
+
+  (defmacro truth [test] `(if %test 1 0))
+  (defmacro unary [sp x value] `(let [%x (Room.get (- %sp 1))] (Room.put! (- %sp 1) %value)))
+  (defmacro binary [sp a b value]
+    `(let [%a (Room.get (- %sp 2)) %b (Room.get (- %sp 1))]
+       (do (set! %sp (- %sp 1)) (Room.put! (- %sp 1) %value))))
+  (defmacro unary-from [get put sp x value] `(let [%x (%get (- %sp 1))] (%put (- %sp 1) %value)))
+  (defmacro binary-from [get put sp a b value]
+    `(let [%a (%get (- %sp 2)) %b (%get (- %sp 1))]
+       (do (set! %sp (- %sp 1)) (%put (- %sp 1) %value))))
+  (private unary-from binary-from)
+
+  (defmacro in-bounds [address bytes size body]
+    `(if (> (+ %address %bytes) %size) (fail 5) %body))
+  (defmacro load-op [sp cell size bytes from value]
+    `(let [%from (+ (low (Room.get (- %sp 1))) (bit-shift-right %cell 8))]
+       (in-bounds %from %bytes %size (Room.put! (- %sp 1) %value))))
+  (defmacro store-op [sp cell size bytes to value store]
+    `(let [%to (+ (low (Room.get (- %sp 2))) (bit-shift-right %cell 8)) %value (Room.get (- %sp 1))]
+       (do (set! %sp (- %sp 2)) (in-bounds %to %bytes %size %store))))
+
+  ; Jump: take the values along to the height of the stack where the block began.
+  (defmacro branch [cell pc sp frame patience]
+    `(let [n (bit-and (bit-shift-right %cell 8) 255)
+           to (+ %frame (bit-and (bit-shift-right %cell 16) 0xFFFFF))]
+       (do (when (> n 0)
+             (let [i 0] (while (< i n) (do (Room.put! (+ to i) (Room.get (+ (- %sp n) i))) (set! i (+ i 1))))))
+           (set! %sp (+ to n))
+           (set! %patience (- %patience 1))
+           (set! %pc (bit-shift-right %cell 36)))))
+
+  (defmacro StackEnd [] 0x80000)
+  ; How many jumps and calls before a function has to come back: about two seconds of them.
+  (defmacro Patience [] 400000000)
+  (private StackEnd Patience)
+
+  (sig run (Fn [Int Int (Ref (Fn [Int Int] Unit))] Unit))
+  (defn run [entry top host]
+    (let [pc entry sp top frame top back 0 going true size (* pages 65536) patience (Patience)]
+      (while (and going (= trouble 0))
+        (let [cell (Room.get pc) op (bit-and cell 255)]
+          (do
+            (set! pc (+ pc 1))
+            (cond
+              (= op 0x20) (do (Room.put! sp (Room.get (+ frame (bit-shift-right cell 8)))) (set! sp (+ sp 1)))
+              (= op 0x21) (do (set! sp (- sp 1)) (Room.put! (+ frame (bit-shift-right cell 8)) (Room.get sp)))
+              (= op 0x22) (Room.put! (+ frame (bit-shift-right cell 8)) (Room.get (- sp 1)))
+              (= op 0x23) (do (Room.put! sp (Room.get (bit-shift-right cell 8))) (set! sp (+ sp 1)))
+              (= op 0x24) (do (set! sp (- sp 1)) (Room.put! (bit-shift-right cell 8) (Room.get sp)))
+              (= op 0x41) (do (Room.put! sp (bit-shift-right cell 8)) (set! sp (+ sp 1)))
+              (= op 0x42) (do (Room.put! sp (Room.get pc)) (set! pc (+ pc 1)) (set! sp (+ sp 1)))
+              (= op 0x1A) (set! sp (- sp 1))
+              (= op 0x1B) (do (set! sp (- sp 2))
+                              (when (= (low (Room.get (+ sp 1))) 0) (Room.put! (- sp 1) (Room.get sp))))
+
+              ; ------------------------------------------------ control
+              (= op 0x00) (fail 6)
+              (= op 0x04) (do (set! sp (- sp 1))
+                              (when (= (low (Room.get sp)) 0) (set! pc (bit-shift-right cell 36))))
+              (= op 0x0C) (do (branch cell pc sp frame patience) (when (< patience 0) (fail 11)))
+              (= op 0x0D) (do (set! sp (- sp 1))
+                              (when (/= (low (Room.get sp)) 0)
+                                (do (branch cell pc sp frame patience) (when (< patience 0) (fail 11)))))
+              (= op 0x0E) (let [n (bit-shift-right cell 8) i (low (Room.get (- sp 1)))]   ; n jumps come after it
+                            (do (set! sp (- sp 1)) (set! pc (+ pc (if (< i n) i n)))))
+              (= op 0x10) (do (set! back pc)
+                              (set! patience (- patience 1))
+                              (when (< patience 0) (fail 11))
+                              (set! pc (Room.get (+ (+ functions (* 2 (bit-shift-right cell 8))) 1))))
+              (= op 0x11) (let [i (low (Room.get (- sp 1))) f (- (if (< i table-size) (Room.get (+ table i)) 0) 1)
+                                type (if (< f 0) -1 (Room.get (+ functions (* 2 f))))]
+                            (do (set! sp (- sp 1))
+                                (if (or (< f 0) (/= (Room.get (+ (+ types (* 5 type)) 2)) (bit-shift-right cell 8)))
+                                  (fail 10)
+                                  (do (set! back pc) (set! patience (- patience 1))
+                                      (set! pc (Room.get (+ (+ functions (* 2 f)) 1)))))))
+              (= op 0x01) (let [locals (bit-shift-right cell 24) i 0 new (- sp (bit-and (bit-shift-right cell 8) 0xFFFF))]
+                            (if (> (+ new (Room.get pc)) (StackEnd)) (fail 9)
+                              (do (while (< i locals) (do (Room.put! (+ sp i) 0) (set! i (+ i 1))))
+                                  (set! sp (+ sp locals))
+                                  (Room.put! sp frame)
+                                  (Room.put! (+ sp 1) back)
+                                  (set! sp (+ sp 2))
+                                  (set! frame new)
+                                  (set! pc (+ pc 1)))))
+              (= op 0x0F) (let [n (bit-and (bit-shift-right cell 8) 255) i 0 to frame
+                                saved (+ frame (bit-shift-right cell 16))]
+                            (do (set! pc (Room.get (+ saved 1)))
+                                (set! frame (Room.get saved))
+                                (while (< i n) (do (Room.put! (+ to i) (Room.get (+ (- sp n) i))) (set! i (+ i 1))))
+                                (set! sp (+ to n))
+                                (set! going (/= pc 0))))
+              (= op 0x02) (let [to (- sp (bit-and (bit-shift-right cell 8) 0xFFFF)) f (bit-shift-right cell 40)]
+                            (do (if (= f 0) (fail 12) (host f to))
+                                (set! sp (+ to (bit-and (bit-shift-right cell 24) 0xFFFF)))
+                                (set! pc back)
+                                (set! going (/= pc 0))))
+
+              ; ------------------------------------------------ memory
+              (= op 0x29) (load-op sp cell size 8 a (Room.wide a))
+              (= op 0x30) (load-op sp cell size 1 a (cast Int (cast Int8 (Room.byte a))))
+              (= op 0x31) (load-op sp cell size 1 a (Room.byte a))
+              (= op 0x32) (load-op sp cell size 2 a (cast Int (cast Int16 (Room.half a))))
+              (= op 0x33) (load-op sp cell size 2 a (Room.half a))
+              (= op 0x34) (load-op sp cell size 4 a (wrap (Room.word a)))
+              (= op 0x35) (load-op sp cell size 4 a (Room.word a))
+              (= op 0x37) (store-op sp cell size 8 a v (Room.put-wide! a v))
+              (= op 0x3C) (store-op sp cell size 1 a v (Room.put-byte! a v))
+              (= op 0x3D) (store-op sp cell size 2 a v (Room.put-half! a v))
+              (= op 0x3E) (store-op sp cell size 4 a v (Room.put-word! a v))
+              (= op 0x3F) (do (Room.put! sp pages) (set! sp (+ sp 1)))
+              (= op 0x40) (unary sp n (let [old pages]
+                                        (if (> (+ old (low n)) most) -1
+                                          (do (set! pages (+ old (low n))) (set! size (* pages 65536)) old))))
+
+              ; ------------------------------------------------ integers
+              (= op 0x50) (unary sp a (truth (= a 0)))
+              (= op 0x51) (binary sp a b (truth (= a b)))
+              (= op 0x52) (binary sp a b (truth (/= a b)))
+              (= op 0x53) (binary sp a b (truth (< a b)))
+              (= op 0x54) (binary sp a b (truth (< (cast UInt64 a) (cast UInt64 b))))
+              (= op 0x55) (binary sp a b (truth (> a b)))
+              (= op 0x56) (binary sp a b (truth (> (cast UInt64 a) (cast UInt64 b))))
+              (= op 0x57) (binary sp a b (truth (<= a b)))
+              (= op 0x58) (binary sp a b (truth (<= (cast UInt64 a) (cast UInt64 b))))
+              (= op 0x59) (binary sp a b (truth (>= a b)))
+              (= op 0x5A) (binary sp a b (truth (>= (cast UInt64 a) (cast UInt64 b))))
+
+              (= op 0x67) (unary sp a (- (leading (low a)) 32))
+              (= op 0x68) (unary sp a (trailing (bit-or a 0x100000000)))
+              (= op 0x69) (unary sp a (ones (low a)))
+              (= op 0x6A) (binary sp a b (wrap (+ a b)))
+              (= op 0x6B) (binary sp a b (wrap (- a b)))
+              (= op 0x6C) (binary sp a b (wrap (* a b)))
+              (= op 0x6D) (binary sp a b (divide a b -2147483648))
+              (= op 0x6E) (binary sp a b (wrap (divide-unsigned (low a) (low b))))
+              (= op 0x70) (binary sp a b (wrap (remainder-unsigned (low a) (low b))))
+              (= op 0x74) (binary sp a b (wrap (bit-shift-left a (bit-and b 31))))
+              (= op 0x75) (binary sp a b (bit-shift-right a (bit-and b 31)))
+              (= op 0x76) (binary sp a b (wrap (bit-shift-right (low a) (bit-and b 31))))
+              (= op 0x77) (binary sp a b (rotate a b))
+              (= op 0x78) (binary sp a b (rotate a (- 0 b)))
+
+              (= op 0x79) (unary sp a (leading a))
+              (= op 0x7A) (unary sp a (trailing a))
+              (= op 0x7B) (unary sp a (ones a))
+              (= op 0x7C) (binary sp a b (+ a b))
+              (= op 0x7D) (binary sp a b (- a b))
+              (= op 0x7E) (binary sp a b (* a b))
+              (= op 0x7F) (binary sp a b (divide a b (bit-shift-left 1 63)))
+              (= op 0x80) (binary sp a b (divide-unsigned a b))
+              (= op 0x81) (binary sp a b (remainder a b))
+              (= op 0x82) (binary sp a b (remainder-unsigned a b))
+              (= op 0x83) (binary sp a b (bit-and a b))
+              (= op 0x84) (binary sp a b (bit-or a b))
+              (= op 0x85) (binary sp a b (bit-xor a b))
+              (= op 0x86) (binary sp a b (bit-shift-left a (bit-and b 63)))
+              (= op 0x87) (binary sp a b (bit-shift-right a (bit-and b 63)))
+              (= op 0x88) (binary sp a b (shift-unsigned a (bit-and b 63)))
+              (= op 0x89) (binary sp a b (bit-or (bit-shift-left a (bit-and b 63)) (shift-unsigned a (bit-and (- 0 b) 63))))
+              (= op 0x8A) (binary sp a b (bit-or (shift-unsigned a (bit-and b 63)) (bit-shift-left a (bit-and (- 0 b) 63))))
+
+              ; ------------------------------------------------ Float32
+              (= op 0x5B) (binary-from Room.get32 Room.put! sp a b (truth (= a b)))
+              (= op 0x5C) (binary-from Room.get32 Room.put! sp a b (truth (/= a b)))
+              (= op 0x5D) (binary-from Room.get32 Room.put! sp a b (truth (< a b)))
+              (= op 0x5E) (binary-from Room.get32 Room.put! sp a b (truth (> a b)))
+              (= op 0x5F) (binary-from Room.get32 Room.put! sp a b (truth (<= a b)))
+              (= op 0x60) (binary-from Room.get32 Room.put! sp a b (truth (>= a b)))
+              (= op 0x8B) (unary sp a (bit-and a 0x7FFFFFFF))
+              (= op 0x8C) (unary sp a (bit-xor a 0x80000000))
+              (and (>= op 0x8D) (<= op 0x90))
+                (unary-from Room.get32 Room.put32! sp a (cast Float32 (whole (cast Float64 a) (- op 0x8D))))
+              (= op 0x91) (let [i (- sp 1)]
+                            (do (Room.put64! i (cast Float64 (Room.get32 i)))
+                                (Room.put! i (root-bits (Room.get i)))
+                                (Room.put32! i (cast Float32 (Room.get64 i)))))
+              (= op 0x92) (binary-from Room.get32 Room.put32! sp a b (+ a b))
+              (= op 0x93) (binary-from Room.get32 Room.put32! sp a b (- a b))
+              (= op 0x94) (binary-from Room.get32 Room.put32! sp a b (* a b))
+              (= op 0x95) (binary-from Room.get32 Room.put32! sp a b (/ a b))
+              (= op 0x96) (binary-from Room.get32 Room.put32! sp a b (cast Float32 (smaller (cast Float64 a) (cast Float64 b))))
+              (= op 0x97) (binary-from Room.get32 Room.put32! sp a b (cast Float32 (larger (cast Float64 a) (cast Float64 b))))
+              (= op 0x98) (binary sp a b (bit-or (bit-and a 0x7FFFFFFF) (bit-and b 0x80000000)))
+
+              ; ------------------------------------------------ Float64
+              (= op 0x61) (binary-from Room.get64 Room.put! sp a b (truth (= a b)))
+              (= op 0x62) (binary-from Room.get64 Room.put! sp a b (truth (/= a b)))
+              (= op 0x63) (binary-from Room.get64 Room.put! sp a b (truth (< a b)))
+              (= op 0x64) (binary-from Room.get64 Room.put! sp a b (truth (> a b)))
+              (= op 0x65) (binary-from Room.get64 Room.put! sp a b (truth (<= a b)))
+              (= op 0x66) (binary-from Room.get64 Room.put! sp a b (truth (>= a b)))
+              (= op 0x99) (unary sp a (bit-and a 0x7FFFFFFFFFFFFFFF))
+              (= op 0x9A) (unary sp a (bit-xor a (bit-shift-left 1 63)))
+              (and (>= op 0x9B) (<= op 0x9E)) (unary-from Room.get64 Room.put64! sp a (whole a (- op 0x9B)))
+              (= op 0x9F) (unary sp a (root-bits a))
+              (= op 0xA0) (binary-from Room.get64 Room.put64! sp a b (+ a b))
+              (= op 0xA1) (binary-from Room.get64 Room.put64! sp a b (- a b))
+              (= op 0xA2) (binary-from Room.get64 Room.put64! sp a b (* a b))
+              (= op 0xA3) (binary-from Room.get64 Room.put64! sp a b (/ a b))
+              (= op 0xA4) (binary-from Room.get64 Room.put64! sp a b (smaller a b))
+              (= op 0xA5) (binary-from Room.get64 Room.put64! sp a b (larger a b))
+              (= op 0xA6) (binary sp a b (bit-or (bit-and a 0x7FFFFFFFFFFFFFFF) (bit-and b (bit-shift-left 1 63))))
+
+              ; ------------------------------------------------ from one to the other
+              (= op 0xA8) (let [how (bit-shift-right cell 8)
+                                x (if (= (bit-and how 4) 4) (cast Float64 (Room.get32 (- sp 1))) (Room.get64 (- sp 1)))]
+                            (Room.put! (- sp 1) (truncate x how)))
+              (= op 0xAD) (unary sp a (low a))
+              (= op 0xB3) (unary-from Room.get Room.put32! sp a (cast Float32 (low a)))
+              (= op 0xB4) (unary-from Room.get Room.put32! sp a (cast Float32 a))
+              (= op 0xB5) (unary-from Room.get Room.put32! sp a (cast Float32 (cast UInt64 a)))
+              (= op 0xB6) (unary-from Room.get64 Room.put32! sp a (cast Float32 a))
+              (= op 0xB8) (unary-from Room.get Room.put64! sp a (cast Float64 (low a)))
+              (= op 0xB9) (unary-from Room.get Room.put64! sp a (cast Float64 a))
+              (= op 0xBA) (unary-from Room.get Room.put64! sp a (cast Float64 (cast UInt64 a)))
+              (= op 0xBB) (unary-from Room.get32 Room.put64! sp a (cast Float64 a))
+              (= op 0xC2) (unary sp a (cast Int (cast Int8 a)))
+              (= op 0xC3) (unary sp a (cast Int (cast Int16 a)))
+              (= op 0xC4) (unary sp a (wrap a))
+
+              ; ------------------------------------------------ many bytes
+              (= op 0xD8) (let [s (bit-shift-right cell 8) to (low (Room.get (- sp 3))) from (low (Room.get (- sp 2)))
+                                n (low (Room.get (- sp 1))) segment (+ segments (* 2 s))]
+                            (do (set! sp (- sp 3))
+                                (if (or (> (+ to n) size) (or (>= s segment-count) (> (+ from n) (Room.get (+ segment 1)))))
+                                  (fail 5)
+                                  (each i n (Room.put-byte! (+ to i) (Room.file (+ (Room.get segment) (+ from i))))))))
+              (= op 0xD9) (when (< (bit-shift-right cell 8) segment-count)
+                            (Room.put! (+ (+ segments (* 2 (bit-shift-right cell 8))) 1) 0))
+              (= op 0xDA) (let [to (low (Room.get (- sp 3))) from (low (Room.get (- sp 2))) n (low (Room.get (- sp 1)))]
+                            (do (set! sp (- sp 3))
+                                (if (or (> (+ to n) size) (> (+ from n) size)) (fail 5) (Room.copy! to from n))))
+              (= op 0xDB) (let [to (low (Room.get (- sp 3))) v (Room.get (- sp 2)) n (low (Room.get (- sp 1)))]
+                            (do (set! sp (- sp 3))
+                                (if (> (+ to n) size) (fail 5) (Room.fill! to v n))))
+              (fail 2)))))))
+
+  ; Where the first argument of the next call goes. The result is there afterwards.
+  (defn stack [] here)
+
+  ; Run a function, whose arguments are at (stack). host gets the number of a function of its own
+  ; and the cell with the first argument, where it also puts the result. A function -1 does nothing.
+  (sig call (Fn [Int (Ref (Fn [Int Int] Unit))] Unit))
+  (defn call [f host]
+    (when (and (and (>= f 0) (< f function-count)) (= trouble 0))
+      (let [f-cell (+ functions (* 2 f))]
+        (run (Room.get (+ f-cell 1)) (+ here (Room.get (+ types (* 5 (Room.get f-cell))))) host)))))

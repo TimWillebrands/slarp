@@ -1,0 +1,122 @@
+; All the memory that a WebAssembly module and its host can touch. This is the only file of the
+; runner with raw pointers: every index is cut to the size of what it points into, so
+; whatever the code that uses it does, it stays in here. It needs no allocator.
+
+(defmodule Room
+  (sealed)
+  (private memory cells files at-memory)
+
+  ; What the module sees as its memory, and from 0x40000 as much again for the host. The 8 bytes
+  ; after it are for a wide access to the last one.
+  (def memory (static Byte 524296))
+  ; Code, tables and the stack of the interpreter.
+  (def cells (static Int 524288))
+  ; The file that was loaded. The last byte of this and of memory is never written, and stays 0.
+  (def files (static Byte 1048577))
+
+  (def pages 4)                        ; the largest memory of a module, in 64 KB
+  (def cell-count 524288)
+  (def file-size 1048576)
+
+  ; ---------------------------------------------------------------- memory, little-endian
+
+  (defmacro at-memory [i] `(Pointer.add memory (bit-and %i 0x7FFFF)))
+
+  (sig byte (Fn [Int] Int))
+  (defn byte [i] (cast Int (Pointer.get (at-memory i) 0)))
+  (sig half (Fn [Int] Int))
+  (defn half [i]
+    (let [p (at-memory i)]
+      (bit-or (cast Int (Pointer.get p 0)) (bit-shift-left (cast Int (Pointer.get p 1)) 8))))
+  (sig word (Fn [Int] Int))
+  (defn word [i]
+    (let [p (at-memory i)]
+      (bit-or (bit-or (cast Int (Pointer.get p 0)) (bit-shift-left (cast Int (Pointer.get p 1)) 8))
+              (bit-or (bit-shift-left (cast Int (Pointer.get p 2)) 16)
+                      (bit-shift-left (cast Int (Pointer.get p 3)) 24)))))
+  (sig wide (Fn [Int] Int))
+  (defn wide [i] (let [j (bit-and i 0x7FFFF)] (bit-or (word j) (bit-shift-left (word-after j) 32))))
+  (private word-after)
+  (defn word-after [j]                 ; the 4 bytes after those at j, also at the very end
+    (let [p (Pointer.add memory (+ j 4))]
+      (bit-or (bit-or (cast Int (Pointer.get p 0)) (bit-shift-left (cast Int (Pointer.get p 1)) 8))
+              (bit-or (bit-shift-left (cast Int (Pointer.get p 2)) 16)
+                      (bit-shift-left (cast Int (Pointer.get p 3)) 24)))))
+
+  (sig put-byte! (Fn [Int Int] Unit))
+  (defn put-byte! [i v] (Pointer.set! (at-memory i) 0 (cast Byte v)))
+  (sig put-half! (Fn [Int Int] Unit))
+  (defn put-half! [i v]
+    (let [p (at-memory i)]
+      (do (Pointer.set! p 0 (cast Byte v)) (Pointer.set! p 1 (cast Byte (bit-shift-right v 8))))))
+  (sig put-word! (Fn [Int Int] Unit))
+  (defn put-word! [i v]
+    (let [p (at-memory i)]
+      (do (Pointer.set! p 0 (cast Byte v)) (Pointer.set! p 1 (cast Byte (bit-shift-right v 8)))
+          (Pointer.set! p 2 (cast Byte (bit-shift-right v 16)))
+          (Pointer.set! p 3 (cast Byte (bit-shift-right v 24))))))
+  (sig put-wide! (Fn [Int Int] Unit))
+  (defn put-wide! [i v]
+    (let [p (at-memory i) n 0]
+      (while (< n 8)
+        (do (Pointer.set! p n (cast Byte (bit-shift-right v (* n 8)))) (set! n (+ n 1))))))
+
+  ; Is there room for n bytes at i?
+  (sig fits? (Fn [Int Int] Bool))
+  (defn fits? [i n] (and (and (>= i 0) (<= i 524288)) (and (>= n 0) (<= n (- 524288 i)))))
+
+  (sig fill! (Fn [Int Int Int] Unit))
+  (defn fill! [to v n]
+    (when (fits? to n)
+      (let [i 0 b (cast Byte v)]
+        (while (< i n) (do (Pointer.set! memory (+ to i) b) (set! i (+ i 1)))))))
+
+  ; The two may overlap.
+  (sig copy! (Fn [Int Int Int] Unit))
+  (defn copy! [to from n]
+    (when (and (fits? to n) (fits? from n))
+      (let [i 0]
+        (if (< to from)
+          (while (< i n) (do (Pointer.set! memory (+ to i) (Pointer.get memory (+ from i))) (set! i (+ i 1))))
+          (do (set! i n)
+              (while (> i 0)
+                (do (set! i (- i 1)) (Pointer.set! memory (+ to i) (Pointer.get memory (+ from i))))))))))
+
+  ; ---------------------------------------------------------------- cells
+  ; 64 bits each. A Float32 is in the lower half, and what is in the upper half then means nothing.
+
+  (sig get (Fn [Int] Int))
+  (defn get [i] (Pointer.get cells (bit-and i 0x7FFFF)))
+  (sig put! (Fn [Int Int] Unit))
+  (defn put! [i v] (Pointer.set! cells (bit-and i 0x7FFFF) v))
+  (sig get32 (Fn [Int] Float32))
+  (defn get32 [i] (Pointer.get (Pointer.at Float32 (Pointer.address cells)) (* 2 (bit-and i 0x7FFFF))))
+  (sig put32! (Fn [Int Float32] Unit))
+  (defn put32! [i v] (Pointer.set! (Pointer.at Float32 (Pointer.address cells)) (* 2 (bit-and i 0x7FFFF)) v))
+  (sig get64 (Fn [Int] Float64))
+  (defn get64 [i] (Pointer.get (Pointer.at Float64 (Pointer.address cells)) (bit-and i 0x7FFFF)))
+  (sig put64! (Fn [Int Float64] Unit))
+  (defn put64! [i v] (Pointer.set! (Pointer.at Float64 (Pointer.address cells)) (bit-and i 0x7FFFF) v))
+
+  ; ---------------------------------------------------------------- the file
+
+  (sig file (Fn [Int] Int))
+  (defn file [i] (cast Int (Pointer.get files (bit-and i 0xFFFFF))))
+  (sig put-file! (Fn [Int Int] Unit))
+  (defn put-file! [i v] (Pointer.set! files (bit-and i 0xFFFFF) (cast Byte v)))
+
+  ; Are the length bytes at i in the file this text? A literal is all that safe code can give.
+  (sig file-is? (Fn [Int Int (Ptr Byte)] Bool))
+  (defn file-is? [i length text]
+    (let [n 0]
+      (do (while (and (< n length) (and (/= (Pointer.get text n) 0u8)
+                                        (= (file (+ i n)) (cast Int (Pointer.get text n)))))
+            (set! n (+ n 1)))
+          (and (= n length) (= (Pointer.get text n) 0u8)))))
+
+  ; ---------------------------------------------------------------- text, up to a 0
+
+  (sig print-text (Fn [Int] Unit))
+  (defn print-text [i] (print (at-memory i)))
+  (sig print-file (Fn [Int] Unit))
+  (defn print-file [i] (print (Pointer.add files (bit-and i 0xFFFFF)))))
