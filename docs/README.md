@@ -18,6 +18,10 @@ Language
 - [C and raw memory](c.md): calling C, being called by it, pointers, instructions, your own allocator, code you do not trust
 - [Without an operating system](freestanding.md): what a kernel or a driver needs, and what is not there yet
 
+Plans
+
+- [An operating system](os.md): the design of the one that Slarp is meant for, what was tried of it, and what is open
+
 Look up
 
 - [Errors](errors.md): every compiler message, its cause and the fix
