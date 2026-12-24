@@ -1,12 +1,15 @@
 # An operating system
 
-This is the design of the operating system that Slarp is meant for. It is the shape of the idea now, and not a law. Nothing of it is in
-this repository yet. Prototypes showed that the main ideas work, and [what was tried](#what-was-tried) says how far that goes.
+This is the design of the operating system that Slarp is meant for. It is the shape of the idea now, and not a law. A first one is in
+[`slarpos/`](../slarpos): a kernel, a shell, and the compiler on top of it. [What there is](#what-there-is) says how far that goes, and where it
+is not like this page.
 What a program without a system under it needs from the language is in [Without an operating system](freestanding.md). The diagrams
 are in [`os.drawio`](os.drawio), a page for each. After a change there, export the image again.
 
 It should run several apps at once on a Raspberry Pi 4. One of them is [a fantasy console](#a-fantasy-console) in the style of the first
 PlayStation. For now the Pi is an emulator. It does not have to run programs made for Linux.
+
+And it should be able to [make itself](#without-llvm): change the kernel there, compile it and start it, with nothing but Slarp after the firmware of the Pi.
 
 ## In short
 
@@ -30,7 +33,7 @@ PlayStation. For now the Pi is an emulator. It does not have to run programs mad
 | --- | --- | --- |
 | Trusted core: `asm`, page tables, raw memory, rings | Nothing. It is in [sealed modules](modules.md#sealed) | Yes |
 | The rest of the kernel, with the small drivers | The compiler, as [safe code](c.md#safe-code) | Not with memory. It can still stop or hang the system |
-| Apps | Page tables, once there are any | No |
+| Apps | Page tables | No |
 
 The compiler can only vouch for what it compiled. So an app gets walls made by the hardware, whatever language it is in.
 All of this also trusts the compiler itself. [The proof](ownership.md#is-it-true) covers arrays, references and
@@ -273,9 +276,38 @@ as it is, and still nothing changes behind its back.
 
 A renderer has the most to gain. The lock costs little as long as apps seldom need the kernel, and [frames](#frames) make sure of that.
 
-## What was tried
+## What there is
 
-Prototypes, that are not in this repository. Each is an image of less than 10 KB, in Slarp with about 150 lines of assembler, and
+[SlarpOS](../slarpos) boots in the emulator, and [its tests](../slarpos/README.md#tests) run in CI. Of this design it has:
+
+- The loop, with nothing that interrupts the kernel, turns of 20 ms and [ranks](#who-goes-first). The kernel is safe code around a trusted core in sealed modules.
+- Page tables for each app, and [apps as files](#apps-are-actors). A mistake ends one app, and the kernel says which mistake.
+- Permissions in a table for each app, and messages where the sender waits. What goes with a message is gone at the sender.
+- For an app, a permission is a value of an [opaque type](modules.md#opaque-types). So the ownership rules hold for it: lend it, or give it away.
+- Files in memory, which the image starts with, a console with colours, and a shell with pipes, all of it safe code.
+- The compiler. It compiles programs there, itself too, without LLVM.
+
+This is different from the page above:
+
+| Here | In SlarpOS now | Because |
+| --- | --- | --- |
+| A game sends a list, and a renderer draws it | An app makes its own picture, and the kernel copies that to the screen | It works without shared memory. The copy is work in the kernel for each frame, so it is not how it should stay |
+| Flags wake who waits | A call that waits is tried again when something changed | Less to keep track of. It costs more with many apps that wait |
+| Uxn comes before page tables | There is no Uxn | With page tables an app can be any program, and the compiler could already make those |
+| It says nothing of files | They are in the kernel, in memory | The compiler and the shell needed some. With a disk they could be an app |
+
+These numbers come from the emulator, on a fast computer. It does not know the time that a real Pi takes.
+
+| | |
+| --- | --- |
+| From nothing to a shell | Less than 0.2 seconds |
+| The image, with 19 programs and all sources in it | 2.2 MB |
+| The cube, 320 by 240 with textures | 4 ms for a frame |
+| The compiler and its back end compile themselves, twice | 2 seconds for the four |
+
+## What was tried before
+
+Prototypes, that are not in this repository. Each was an image of less than 10 KB, in Slarp with about 150 lines of assembler, and
 ran in `qemu-system-aarch64 -M raspi4b`, version 11.2.
 
 | It showed that | Seen |
@@ -289,28 +321,55 @@ ran in `qemu-system-aarch64 -M raspi4b`, version 11.2.
 | Safe Slarp can draw in that style | Up to 3024 [triangles with textures](#a-fantasy-console) |
 | It can be a test | The kernel ends the emulator with an exit code. The run with three apps takes 0.2 seconds |
 
-Not tried yet:
+Not tried yet, also not in SlarpOS:
 
 - **A real Raspberry Pi.** The emulator counts instructions, and not the time that they take. It also does not show most mistakes with caches and
   the order of memory.
-- **Page tables.** The apps could reach all memory.
-- **Drawing in an app.** The renderer ran in the kernel. The game and renderer in the test of ranks only counted, for as long as real ones might work.
-- **Messages with something in them**, permissions, rings, and more than one core.
-- **Floats in apps.** Their registers were not kept.
+- **Shared memory**: rings, and the lists and pictures of [frames](#frames).
+- **More than one core.**
 
 ## What it needs from Slarp
 
-[Not there yet](freestanding.md#not-there-yet) lists what is missing for a kernel. Most of that goes away with the first of these:
+A kernel asked for these, and now they are there:
 
-1. **Assembler at the top level.** The start of the kernel, the table of vectors and `enter_user` can then be in a Slarp file. MLIR has this
-   as `llvm.module_asm`, and that works with the steps that `slarp com` takes. A section or `naked` on a `func.func` does not: it
-   disappears without a message.
-2. **Alignment for a `static`.** A page table has to be at a multiple of 4096.
-3. **A target for `slarp com`** that gives an image for the Pi. This needs `lld`, which is not a part of `brew install llvm`.
-4. **A part of `core.slarp` without a system**, so that a kernel does not register `open` and `creat`.
-5. **A trap that says why.** A bad index and no memory left are now the same `brk #1`.
+- [Assembler at the top level](c.md#outside-a-function), for the start of the kernel, the table of vectors and entering an app.
+- [Alignment for a `static`](syntax.md#top-level), as a page table has to be at a multiple of 4096.
+- [A target for `slarp com`](freestanding.md#an-image) that gives an image for the Pi.
+- [A trap that says why](freestanding.md#when-it-stops).
+- [`replace!`](ownership.md#take-something-out). The state of the kernel is one value, and an app has to come out of its table without a copy.
+- [Opaque types](modules.md#opaque-types), so that a `sig` in safe code can name a permission that only the core can make.
+
+These are not. [Not there yet](freestanding.md#not-there-yet) has the smaller ones.
+
+- **A part of `core.slarp` without a system**, so that a kernel does not register `open` and `creat`.
+- **An array that can say no.** `Array.push-back` stops the program without memory. The kernel needs one that gives a `Result`.
+- **A `set!` through a function.** `replace!` needs a local at the start of the place. So a function of the kernel takes all of its state and gives it back.
+
+## Without LLVM
+
+LLVM makes the image, on another computer. On SlarpOS the back end in [`slarpos/native/`](../slarpos/README.md#compile-on-slarpos) makes the programs. It
+can take the place of LLVM everywhere, if it learns these things:
+
+- **An assembler.** The kernel has about 30 different instructions in its `asm`, and some directives.
+- **Other files.** The image of the kernel, and programs for Linux and macOS. Those for SlarpOS are ELF files already, as on Linux. macOS has a format of its
+  own, wants a signature in it, and its system can only be called through its C library.
+- **Better code.** It is slower now, as below.
+
+These are times of the same source, made by LLVM and by this back end. The first two are in the emulator:
+
+| | LLVM | `native/` |
+| --- | --- | --- |
+| The compiler compiles itself | 0.33 seconds | 1.0 seconds |
+| A frame of a TIC-80 cartridge with rabbits | 1.8 ms | 13.9 ms |
+| Compile the compiler for SlarpOS, on a Mac | 1.7 seconds | 0.03 seconds |
 
 ## Open questions
+
+- **Fast enough without LLVM?** `native/` gives each value a register or a place in the frame, and does little else. How far do better use of registers and calls
+  that are written out in place bring it? [QBE](https://c9x.me/compile/) aims at 70% of the speed of large compilers with 10% of their code.
+- **The first `slarp` without LLVM.** Now that is `bootstrap/slarp.mlir`, which LLVM compiles. It could be a program for each system in the repository, with
+  a check that the source makes the same bytes.
+- **Other processors.** `native/` only knows that of the Pi and of new Macs. A computer with an Intel or AMD processor would need a second one.
 
 - **The state of the kernel with more cores.** It has one owner. How does it get from core to core, in a way that the checker can follow?
 - **What a game comes as.** Machine code behind page tables is the fastest. WebAssembly in an interpreter runs on any processor and keeps a game inside
@@ -319,23 +378,26 @@ Not tried yet:
 - **No memory left.** Now `Array.push-back` stops the program. A kernel should refuse the app that asked.
 - **Taking back.** Can `shell` take the screen away from a renderer that still runs, and from all that the renderer gave it to?
 - **Devices that write to memory by themselves.** A driver as an app has page tables around it, but its device may not. What does the Pi 4 have for that?
-- **Code that is in the image of the kernel and runs as an app.** It cannot use the allocator of the kernel, because
-  the timer can stop it halfway. This is only a question until apps are files of their own.
+- **Who can change what the system starts.** `bin` and `etc/gives` are ordinary files now. A program that you start in the folder of everything can write in them.
 - **The proof.** Which part of the kernel is worth a model in Lean first? The tables of permissions are small, and matter most.
 
 ## The order
 
-1. The first three things that it [needs from Slarp](#what-it-needs-from-slarp)
-2. The loop, with serial port and screen, and a test in the emulator that CI runs
-3. Uxn, with keys over the serial port
-4. Several apps, with ranks, permissions and messages
-5. Page tables, and apps as files
-6. The renderer as an app, and the first game of the console
-7. More cores
-8. USB and rings
-9. Sound, and the graphics chip
+1. Done: what it needed from Slarp
+2. Done: the loop, with serial port and screen, and a test in the emulator that CI runs
+3. Done: several apps, with ranks, permissions and messages
+4. Done: page tables, and apps as files
+5. SlarpOS makes its own kernel, and that kernel makes itself again, to the same bytes
+6. The same back end for Linux and macOS, with faster code. Then [LLVM goes](#without-llvm)
+7. A real Raspberry Pi 4
+8. The SD card, an editor, and a keyboard over USB. Then no other computer is needed
+9. The renderer as an app, with shared memory, and the first game of the console
+10. Uxn, if the console wants games that are not compiled
+11. More cores
+12. Rings
+13. Sound, and the graphics chip
 
-Only the last one needs a real Raspberry Pi 4. The emulator [has no PWM](https://www.qemu.org/docs/master/system/arm/raspi.html), which makes the sound of the headphone jack, and no graphics chip. But all of it is for
+Number 7 and the last one need a real Raspberry Pi 4. The emulator [has no PWM](https://www.qemu.org/docs/master/system/arm/raspi.html), which makes the sound of the headphone jack, and no graphics chip. But all of it is for
 a real one, and trying that earlier finds mistakes earlier.
 
 ## Where this comes from

@@ -1,0 +1,192 @@
+; The devices of a Raspberry Pi 4 that the kernel uses itself. Each is a sealed module, so
+; what stands here is all that ever touches its registers.
+;
+; Where they are: "BCM2711 ARM Peripherals", in the view of the processor, where its main
+; peripherals start at 0xFE000000.
+
+(defmodule Register
+  (defn read [address] (cast Int (Pointer.get-volatile (Pointer.at UInt32 address) 0)))
+  (defn write [address value] (Pointer.set-volatile! (Pointer.at UInt32 address) 0 (cast UInt32 value))))
+
+; ------------------------------------------------------------ the serial port, a PL011
+
+(defmodule Serial
+  (sealed)
+  (private data flags)
+  (offer get put ready)
+  (def data 0xFE201000)
+  (def flags 0xFE201018)
+
+  ; 115200 baud, 8 bits, no parity: what every serial console expects.
+  (sig open (Fn [] Unit))
+  (defn open []
+    (do (Register.write 0xFE201030 0)                  ; off while it changes
+        (Register.write 0xFE200004                     ; pins 14 and 15 belong to this port
+                        (bit-or (bit-and (Register.read 0xFE200004) (bit-not 0x3F000)) 0x24000))
+        (Register.write 0xFE201044 0x7FF)              ; forget old interrupts
+        (Register.write 0xFE201024 26)                 ; 48 MHz / (16 * 115200) is 26 and 3/64
+        (Register.write 0xFE201028 3)
+        (Register.write 0xFE20102C 0x70)               ; 8 bits, with a queue
+        (Register.write 0xFE201038 0x50)               ; an interrupt when something came in
+        (Register.write 0xFE201030 0x301)))
+
+  ; Is there room for a byte? What it sends goes slowly, some 11 bytes in a millisecond.
+  (sig ready (Fn [] Bool))
+  (defn ready [] (= (bit-and (Register.read flags) 0x20) 0))
+
+  (sig put (Fn [Byte] Unit))
+  (defn put [b]
+    (do (while (not (ready)) (asm "yield"))
+        (Register.write data (Byte.to-int b))))
+
+  ; What came in, or -1.
+  (sig get (Fn [] Int))
+  (defn get []
+    (if (/= (bit-and (Register.read flags) 0x10) 0)
+      -1
+      (bit-and (Register.read data) 0xFF)))
+
+  ; What print and the messages of panic end up in.
+  (sig write (Fn [Int (Ptr Byte) Int] Int))
+  (defn write [fd text len]
+    (let [i 0]
+      (do (while (< i len)
+            (let [b (Pointer.get text i)]
+              (do (when (= b \newline) (put \return))
+                  (put b)
+                  (set! i (+ i 1)))))
+          len)))
+  (export write "write"))
+
+; ------------------------------------------------------------ time and interrupts
+
+(defmodule Clock
+  (sealed)
+  (private frequency)
+  (offer now alarm)
+
+  (sig frequency (Fn [] Int))
+  (defn frequency [] (asm "mrs $0, cntfrq_el0" "=r"))
+
+  ; Microseconds since the machine started. The product would not fit after some hours.
+  (sig now (Fn [] Int))
+  (defn now []
+    (let [ticks (asm "isb\n\tmrs $0, cntpct_el0" "=r") f (frequency)]
+      (+ (* (/ ticks f) 1000000) (/ (* (mod ticks f) 1000000) f))))
+
+  ; Ask for an interrupt at this moment. There is one alarm: the last one counts.
+  (sig alarm (Fn [Int] Unit))
+  (defn alarm [at]
+    (let [f (frequency) ticks (+ (* (/ at 1000000) f) (/ (* (mod at 1000000) f) 1000000))]
+      (do (asm "msr cntp_cval_el0, $0" "r" ticks)
+          (asm "msr cntp_ctl_el0, $0\n\tisb" "r" 1)))))
+
+(defmodule Interrupts
+  (sealed)
+  (private gate cpu timer serial enable)
+  (offer next sleep)
+  (def gate 0xFF841000)                ; the GIC-400, that collects them
+  (def cpu 0xFF842000)                 ; and its side for this core
+  (def timer 30)
+  (def serial 153)                     ; 57 of the video core
+
+  (sig enable (Fn [Int] Unit))
+  (defn enable [n]
+    (let [p (Pointer.at Byte gate)]
+      (do (Pointer.set-volatile! p (+ 0x400 n) 160u8)                ; its priority
+          (Pointer.set-volatile! p (+ 0x800 n) 1u8)                    ; for the first core
+          (Register.write (+ (+ gate 0x100) (* 4 (/ n 32))) (bit-shift-left 1 (mod n 32))))))
+
+  (sig open (Fn [] Unit))
+  (defn open []
+    (do (Register.write gate 0)
+        (enable timer)
+        (enable serial)
+        (Register.write gate 3)
+        (Register.write (+ cpu 4) 0xFF)                                ; let every priority through
+        (Register.write cpu 3)))
+
+  ; Take one that waits, and say what it was: 1 for the clock, 2 for the serial port, 0 if there is
+  ; none that means something. The one of the serial port ends when its queue is empty.
+  (sig next (Fn [] Int))
+  (defn next []
+    (let [answer (Register.read (+ cpu 0xC)) n (bit-and answer 0x3FF)]
+      (do (when (= n timer) (asm "msr cntp_ctl_el0, $0\n\tisb" "r" 0))
+          (when (= n serial) (Register.write 0xFE201044 0x50))
+          (when (< n 1020) (Register.write (+ cpu 0x10) answer))
+          (cond (= n timer) 1 (= n serial) 2 0))))
+
+  ; Until there is one. It does not have to be let in for that.
+  (sig sleep (Fn [] Unit))
+  (defn sleep [] (asm "dsb sy\n\twfi")))
+
+; ------------------------------------------------------------ the firmware
+
+; A message to the video core, which runs the firmware: a list of questions in memory, where the
+; answers come in the same place. All of it is asked before the caches are on.
+(defmodule Firmware
+  (sealed)
+  (private message len ask-one ask put start-message)
+  (offer restart)
+  (def message (static UInt32 64 16))
+  (def len 0)
+
+  (sig put (Fn [Int] Unit))
+  (defn put [n] (do (Pointer.set-volatile! message len (cast UInt32 n)) (set! len (+ len 1))))
+
+  (sig start-message (Fn [] Unit))
+  (defn start-message [] (do (set! len 0) (put 0) (put 0)))
+
+  ; Question `tag` with two numbers, and room for two. Returns where the answer will be.
+  (sig ask-one (Fn [Int Int Int] Int))
+  (defn ask-one [tag a b]
+    (do (put tag) (put 8) (put 0) (put a) (put b) (- len 2)))
+
+  (sig ask (Fn [] Bool))
+  (defn ask []
+    (do (put 0)
+        (Pointer.set-volatile! message 0 (cast UInt32 (* 4 len)))
+        (asm "dsb sy")
+        (while (/= (bit-and (Register.read 0xFE00B898) 0x80000000) 0) (asm "yield"))
+        (Register.write 0xFE00B8A0 (bit-or (Pointer.address message) 8))
+        (while (or (/= (bit-and (Register.read 0xFE00B898) 0x40000000) 0)
+                   (/= (bit-and (Register.read 0xFE00B880) 0xF) 8))
+          (asm "yield"))
+        (asm "dsb sy")
+        (= (Pointer.get-volatile message 1) 2147483648u32)))
+
+  (sig answer (Fn [Int] Int))
+  (defn answer [at] (cast Int (Pointer.get-volatile message at)))
+
+  ; Where the memory of the processor ends. What comes after is for the video core.
+  (sig memory-end (Fn [] Int))
+  (defn memory-end []
+    (do (start-message)
+        (let [at (ask-one 0x10005 0 0)]
+          (if (ask) (+ (answer at) (answer (+ at 1))) 0x10000000))))
+
+  ; Ask for a screen of this size with 32 bits for each pixel. Returns its address, or 0. The bytes
+  ; from one line to the next are in `pitch`.
+  (def pitch 0)
+  (sig screen (Fn [Int Int] Int))
+  (defn screen [width height]
+    (do (start-message)
+        (ask-one 0x48003 width height)
+        (ask-one 0x48004 width height)
+        (ask-one 0x48009 0 0)
+        (ask-one 0x48005 32 0)
+        (ask-one 0x48006 0 0)                          ; blue in the lowest byte
+        (let [place (ask-one 0x40001 4096 0) line (ask-one 0x40008 0 0)]
+          (if (ask)
+            (do (set! pitch (answer line)) (bit-and (answer place) 0x3FFFFFFF))
+            0))))
+
+  ; Stop, or start again. The firmware looks at the partition that it should start from: 63 means
+  ; none at all.
+  (sig restart (Fn [Bool] Unit))
+  (defn restart [halt]
+    (do (when halt
+          (Register.write 0xFE100020 (bit-or 0x5A000000 (bit-or (bit-and (Register.read 0xFE100020) 0xFFFFFAAA) 0x555))))
+        (Register.write 0xFE100024 0x5A00000A)
+        (Register.write 0xFE10001C (bit-or 0x5A000000 (bit-or (bit-and (Register.read 0xFE10001C) 0xFFFFFFCF) 0x20)))
+        (while true (asm "wfe")))))

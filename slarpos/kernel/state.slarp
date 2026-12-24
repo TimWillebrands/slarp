@@ -1,0 +1,131 @@
+; What the kernel knows: the apps, the files, the screen, and what waits to be read or shown. All of it is one
+; value with one owner, the loop at the end of loop.slarp.
+
+; A thing that an app may use, in its table. The app only knows its number there. `full` says
+; whether it is all of it, or the part that Call describes.
+(deftype Kind Nothing Keys Text Folder File End App Ended Screen Apps Machine)
+(deftype Thing [kind Kind
+                what Int        ; the place of a file, the number of a channel or an app, or a code
+                side Int        ; the number of a file, or which end of the channel: 0 or 1
+                place Int       ; in a file: where the next read or write is
+                full Bool])
+
+(defmodule Thing
+  (sig none (Fn [] Thing))
+  (defn none [] (Thing.init (Kind.Nothing) 0 0 0 false))
+
+  (sig number (Fn [(Ref Thing)] Int))
+  (defn number [t]
+    (match-ref (Thing.kind t)
+      (Kind.Nothing) Call.nothing
+      (Kind.Keys) Call.keys
+      (Kind.Text) Call.text
+      (Kind.Folder) Call.folder-kind
+      (Kind.File) Call.file
+      (Kind.End) Call.end
+      (Kind.App) Call.app
+      (Kind.Ended) Call.ended
+      (Kind.Screen) Call.screen
+      (Kind.Apps) Call.apps
+      (Kind.Machine) Call.machine)))
+
+(deftype App [id Int                  ; never used again
+              name (Array Byte)
+              rank Int                ; the highest that can run goes first
+              space Space.Space           ; its memory and registers. Dropped with the app, and then free
+              things (Array Thing)
+              waits Int               ; the call that it waits in, or -1 if it can run
+              ran Int])               ; for how long, in microseconds
+(deftype Slot Free (Busy [App]))
+
+(deftype Kernel [slots (Array Slot)
+                 files (Array File)
+                 console Console.Console
+                 keys Queue.Queue
+                 out Queue.Queue            ; text for the serial port
+                 changed Bool         ; something happened that an app may wait for
+                 painter Int])        ; the id of the app that has the screen, or 0
+
+(defmodule Kernel
+  (def never 0x7FFFFFFFFFFFFFFF)
+  (def most-things 32)
+  (def last-id 0)
+
+  (sig busy (Fn [(Ref Kernel) Int] Bool))
+  (defn busy [k who]
+    (match-ref (Array.nth (Kernel.slots k) who) (Slot.Free) false (Slot.Busy _) true))
+
+  ; The app in this slot, that has to be there.
+  (sig app (Fn [(Ref Kernel) Int] (Ref App)))
+  (defn app [k who]
+    (match-ref (Array.nth (Kernel.slots k) who)
+      (Slot.Busy a) a
+      (Slot.Free) (do (panic "there is no such app") (app k who)))) ; panic does not return
+
+  (defn space [k who] (App.space (app k who)))
+  (defn things [k who] (App.things (app k who)))
+
+  ; Argument n of the call that the app does.
+  (sig argument (Fn [(Ref Kernel) Int Int] Int))
+  (defn argument [k who n] (Space.register (space k who) n))
+
+  ; The thing with this number in the table of an app. For a wrong number that is Nothing: the first one that an
+  ; app has no way to change.
+  (sig has-thing (Fn [(Ref Kernel) Int Int] Bool))
+  (defn has-thing [k who h] (and (>= h 0) (< h most-things)))
+
+  (sig thing (Fn [(Ref Kernel) Int Int] Thing))
+  (defn thing [k who h] (if (has-thing k who h) @(Array.nth (things k who) h) (Thing.none)))
+
+  ; Is it one of this kind? `full`: and all of it.
+  (sig is-kind (Fn [(Ref Thing) Int Bool] Bool))
+  (defn is-kind [t kind full] (and (= (Thing.number t) kind) (or (not full) @(Thing.full t))))
+
+  ; Put a thing in a free place of the table. Returns that place, or an error.
+  (sig give! (Fn [(Ref Kernel) Int Thing] Int))
+  (defn give! [k who t]
+    (let [h 0 table (things k who)]
+      (do (while (and (< h most-things) (/= (Thing.number (Array.nth table h)) Call.nothing)) (set! h (+ h 1)))
+          (if (= h most-things)
+            Call.no-room
+            (do (Array.aset! table h t) h)))))
+
+  ; Do something with each app: f gets its slot.
+  (sig each-app (Fn [(Ref Kernel) (Fn [Int] Unit)] Unit))
+  (defn each-app [k f]
+    (let [who 0]
+      (while (< who (Array.length (Kernel.slots k)))
+        (do (when (busy k who) (f who)) (set! who (+ who 1))))))
+
+  ; Does anybody have this end of a channel?
+  (sig has-end (Fn [(Ref Kernel) Int Int] Bool))
+  (defn has-end [k channel side]
+    (let [who 0 found false]
+      (do (while (and (not found) (< who (Array.length (Kernel.slots k))))
+            (do (when (busy k who)
+                  (set! found (Array.reduce (things k who) false
+                                (fn [yes t] (or yes (and (is-kind t Call.end false)
+                                                         (and (= @(Thing.what t) channel) (= @(Thing.side t) side))))))))
+                (set! who (+ who 1))))
+          found)))
+
+  ; The slot of the app with this id, or -1.
+  (sig find (Fn [(Ref Kernel) Int] Int))
+  (defn find [k id]
+    (let [who 0 found -1]
+      (do (while (and (< found 0) (< who (Array.length (Kernel.slots k))))
+            (do (when (and (busy k who) (= @(App.id (app k who)) id)) (set! found who))
+                (set! who (+ who 1))))
+          found)))
+
+  ; Text for whoever looks at the machine: on the screen now, and over the serial port as fast as that goes.
+  (sig say! (Fn [(Ref Kernel) Byte] Unit))
+  (defn say! [k b]
+    (do (when (= b \newline) (Queue.put! (Kernel.out k) 13))
+        (Queue.put! (Kernel.out k) (Byte.to-int b))
+        (Console.put! (Kernel.console k) b)))
+
+  (sig tell! (Fn [(Ref Kernel) (Ref (Array Byte))] Unit))
+  (defn tell! [k text]
+    (do (Array.each text (fn [b] (say! k @b)))
+        (Console.show! (Kernel.console k)))))

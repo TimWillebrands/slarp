@@ -1,0 +1,335 @@
+; SlarpOS for its apps: (include "../lib/os.slarp"), after std.slarp.
+;
+; What an app may use is in a table in the kernel, and here each of those things is a value: a Folder, the
+; Screen, one end of a channel. Nobody else can make one, so who has the value has the permission. They follow the rules
+; of every value in Slarp. One that is dropped is closed, one that you give away is gone, and what you lend out
+; you still have. So safe code can have them: it can do what they allow, and nothing else.
+;
+; What an app got from who started it is `mine`, as in (Folder.mine). That comes from nothing, so it is not for safe code.
+(include "../calls.slarp")
+
+(defmodule OS
+  (sealed)
+  (private raw ask Thing close copy why answer text)
+
+  (register raw (Fn [Int Int Int Int Int Int Int] Int) "os_call")
+
+  ; Why something was not done.
+  (deftype Problem
+    NotYours          ; it is not in the table of this app, or it does not allow that
+    Missing           ; nothing has that name
+    NoRoom
+    Closed            ; nobody has the other end
+    Wrong             ; what was asked makes no sense
+    Late              ; it did not happen in time
+    NotEmpty)         ; a folder with something in it
+
+  ; The same for a person.
+  (sig because (Fn [(Ref Problem)] (Ptr Byte)))
+  (defn because [p]
+    (match-ref p
+      (Problem.NotYours) "that is not allowed"
+      (Problem.Missing) "there is nothing with that name"
+      (Problem.NoRoom) "there is no room"
+      (Problem.Closed) "there is nobody at the other end"
+      (Problem.Wrong) "that cannot be done"
+      (Problem.Late) "it took too long"
+      (Problem.NotEmpty) "that folder is not empty"))
+
+  (sig why (Fn [Int] Problem))
+  (defn why [n]
+    (cond (= n Call.not-yours) (Problem.NotYours)
+          (= n Call.missing) (Problem.Missing)
+          (= n Call.no-room) (Problem.NoRoom)
+          (= n Call.closed) (Problem.Closed)
+          (= n Call.late) (Problem.Late)
+          (= n Call.not-empty) (Problem.NotEmpty)
+          (Problem.Wrong)))
+
+  (sig answer (Fn [Int] (Result Int Problem)))
+  (defn answer [n] (if (< n 0) (Result.Err (why n)) (Result.Ok n)))
+
+  ; The place of a thing in the table. It is closed when this is dropped.
+  (deftype Thing [h Int])
+  (sig close (Fn [(Ref Thing)] Unit))
+  (defn close [t] (when (>= @(Thing.h t) 0) (do (raw Call.close @(Thing.h t) 0 0 0 0 0) ())))
+  (implement drop Thing close)
+
+  ; Another place for the same thing: h is + 256 for one that may do less.
+  (sig copy (Fn [Int] Thing))
+  (defn copy [h] (Thing.init (raw Call.copy h 0 0 0 0 0)))
+
+  (sig ask (Fn [Int (Ref Thing) Int Int Int] Int))
+  (defn ask [call t a b c] (raw call @(Thing.h t) a b c 0 0))
+
+  ; The address and the length of a text, for a call.
+  (defn address [s] (Pointer.address (Array.unsafe-raw s)))
+  (private address)
+
+  ; A path or another text can be written out, or be a String.
+  (defndynamic text [x] (if (string? x) `&(String.from-cstr %x) x))
+
+  ; ------------------------------------------------------------ what every kind has
+
+  ; A thing on its way to another app: from (Folder.gift &folder), or with `Gift.less` one that may do less.
+  (defmodule Gift
+    (opaque Gift)
+    (offer less none)
+    (deftype Gift [thing Thing])
+    (sig of (Fn [Thing] Gift))
+    (defn of [t] (Gift.init t))
+    (sig place (Fn [(Ref Gift)] Int))
+    (defn place [g] @(Thing.h (Gift.thing g)))
+    (sig none (Fn [] Gift))
+    (defn none [] (of (Thing.init -1)))
+    (sig less (Fn [Gift] Gift))
+    (defn less [g] (Gift.init (copy (+ @(Thing.h (Gift.thing &g)) 256)))))
+
+  ; The type of one kind of thing, in a module of its own. (from n) is the one at that place when
+  ; the app starts.
+  (defmacro kind [name]
+    `(do (opaque %name)
+         (private from)
+         (offer gift)
+         (deftype %name [thing Thing])
+         (sig from (Fn [Int] %name))
+         (defn from [h] (%(Symbol.concat name '.init) (copy h)))
+         (sig place (Fn [(Ref %name)] Int))
+         (defn place [x] @(Thing.h (%(Symbol.concat name '.thing) x)))
+         (sig gift (Fn [(Ref %name)] Gift.Gift))
+         (defn gift [x] (Gift.of (copy (place x))))))
+
+  ; ------------------------------------------------------------ time
+
+  (defmodule Clock
+    (offer now sleep)
+    ; Microseconds since the machine started.
+    (sig now (Fn [] Int))
+    (defn now [] (raw Call.clock 0 0 0 0 0 0))
+    (sig sleep (Fn [Int] Unit))
+    (defn sleep [until] (do (raw Call.sleep until 0 0 0 0 0) ())))
+
+  ; ------------------------------------------------------------ files
+
+  (deftype Entry [name (Array Byte) folder Bool size Int])
+
+  (defmodule Folder
+    (kind Folder)
+    (private with-path entry before)
+    (offer under read-path write-path add-path remove-path make-path list-text read-only)
+
+    ; The folder that this app works in, and the one that everything is in. The second only a few get.
+    (defn mine [] (from 3))
+    (defn all [] (from 4))
+
+    (sig read-only (Fn [(Ref Folder)] Folder))
+    (defn read-only [f] (Folder.init (copy (+ (place f) 256))))
+
+    (sig with-path (Fn [Int (Ref Folder) (Ref (Array Byte)) Int] Int))
+    (defn with-path [call f path how] (ask call (Folder.thing f) (address path) (Array.length path) how))
+
+    (sig open-as (Fn [(Ref Folder) (Ref (Array Byte)) Int] (Result Thing Problem)))
+    (defn open-as [f path how]
+      (let [h (with-path Call.open f path how)] (if (< h 0) (Result.Err (why h)) (Result.Ok (Thing.init h)))))
+
+    ; All that can be read from a thing.
+    (sig pull-all (Fn [(Ref Thing)] (Result (Array Byte) Problem)))
+    (defn pull-all [t]
+      (let [text (the (Array Byte) []) n 1]
+        (do (while (> n 0)
+              (do (set! n (ask Call.read t (Pointer.address room) 65536 0))
+                  (for [i 0 n] (set! text (Array.push-back text (Pointer.get room i))))))
+            (if (< n 0) (Result.Err (why n)) (Result.Ok text)))))
+    (def room (static Byte 65536))
+    (private room)
+
+    (sig push-all (Fn [(Ref Thing) (Ref (Array Byte))] (Result Int Problem)))
+    (defn push-all [t text]
+      (let [done 0 n 1]
+        (do (while (and (> n 0) (< done (Array.length text)))
+              (do (set! n (ask Call.write t (+ (address text) done) (- (Array.length text) done) 0))
+                  (when (> n 0) (set! done (+ done n)))))
+            (if (< n 0) (Result.Err (why n)) (Result.Ok done)))))
+
+    (sig under (Fn [(Ref Folder) (Ref (Array Byte))] (Result Folder Problem)))
+    (defn under [f path]
+      (match (open-as f path Call.to-read)
+        (Result.Err e) (Result.Err e)
+        (Result.Ok t) (if (= (ask Call.kind &t 0 0 0) Call.folder-kind)
+                        (Result.Ok (Folder.init t))
+                        (Result.Err (Problem.Wrong)))))
+    ; (Folder.open &f "a/b"): that folder in it.
+    (defmacro open [f path] `(under %f %(text path)))
+
+    (sig read-path (Fn [(Ref Folder) (Ref (Array Byte))] (Result (Array Byte) Problem)))
+    (defn read-path [f path] (try [t (open-as f path Call.to-read)] (pull-all &t)))
+    ; (Folder.read &f "a.txt"): all that is in the file.
+    (defmacro read [f path] `(read-path %f %(text path)))
+
+    (sig write-path (Fn [(Ref Folder) (Ref (Array Byte)) (Ref (Array Byte))] (Result Int Problem)))
+    (defn write-path [f path s] (try [t (open-as f path Call.to-write)] (push-all &t s)))
+    ; (Folder.write &f "a.txt" &s): create or replace it.
+    (defmacro write [f path s] `(write-path %f %(text path) %s))
+
+    (sig add-path (Fn [(Ref Folder) (Ref (Array Byte)) (Ref (Array Byte))] (Result Int Problem)))
+    (defn add-path [f path s] (try [t (open-as f path Call.to-add)] (push-all &t s)))
+    (defmacro add [f path s] `(add-path %f %(text path) %s))
+
+    (sig remove-path (Fn [(Ref Folder) (Ref (Array Byte))] (Result Int Problem)))
+    (defn remove-path [f path] (answer (with-path Call.remove f path 0)))
+    (defmacro remove [f path] `(remove-path %f %(text path)))
+
+    (sig make-path (Fn [(Ref Folder) (Ref (Array Byte))] (Result Int Problem)))
+    (defn make-path [f path] (answer (with-path Call.folder f path 0)))
+    ; (Folder.make &f "a"): a new folder in it.
+    (defmacro make [f path] `(make-path %f %(text path)))
+
+    ; What is in it, in the order of the names.
+    (sig list-text (Fn [(Ref Folder)] (Result (Array Byte) Problem)))
+    (defn list-text [f] (try [t (open-as f &(String.from-cstr "") Call.to-read)] (pull-all &t)))
+    (sig entry (Fn [(Ref (Array Byte))] Entry))
+    (defn entry [line]
+      (let [tab (String.find line &[\tab] 0) n (Array.length line)]
+        (if (< tab 0)
+          (Entry.init (String.slice line 0 (- n 1)) true 0)
+          (Entry.init (String.slice line 0 tab) false (Maybe.or (String.to-int &(String.slice line (+ tab 1) n)) 0)))))
+    (sig list (Fn [(Ref Folder)] (Result (Array Entry) Problem)))
+    (defn list [f]
+      (try [text (list-text f)]
+        (let [lines (Array.filter &(String.split &text \newline) (fn [l] (> (Array.length l) 0)))]
+          (Result.Ok (Array.sort &(Array.map &lines entry)
+                                 (fn [a b] (before (Entry.name a) (Entry.name b))))))))
+    (sig before (Fn [(Ref (Array Byte)) (Ref (Array Byte))] Bool))
+    (defn before [a b]
+      (let [i 0 n (Int.min (Array.length a) (Array.length b))]
+        (do (while (and (< i n) (= @(Array.nth a i) @(Array.nth b i))) (set! i (+ i 1)))
+            (if (= i n) (< (Array.length a) (Array.length b)) (< @(Array.nth a i) @(Array.nth b i)))))))
+
+  ; One file, to give to another app as what it reads or writes.
+  (defmodule File
+    (kind File)
+    (offer open-path)
+    (sig open-path (Fn [(Ref Folder.Folder) (Ref (Array Byte)) Int] (Result File Problem)))
+    (defn open-path [f path how]
+      (match (Folder.open-as f path how) (Result.Err e) (Result.Err e) (Result.Ok t) (Result.Ok (File.init t))))
+    (defmacro to-read [f path] `(open-path %f %(text path) Call.to-read))
+    (defmacro to-write [f path] `(open-path %f %(text path) Call.to-write))
+    (defmacro to-add [f path] `(open-path %f %(text path) Call.to-add)))
+
+  ; ------------------------------------------------------------ keys, text and pictures
+
+  (defmodule Keys
+    (kind Keys)
+    (offer next)
+    (def key (static Byte 8))
+    (private key)
+    (defn mine [] (from 0))
+    ; The next key, or nothing if there is none before that moment. 0 is no such moment.
+    (sig next (Fn [(Ref Keys) Int] (Maybe Byte)))
+    (defn next [k until]
+      (if (= (ask Call.read (Keys.thing k) (Pointer.address key) 1 until) 1) (Maybe.Just (Pointer.get key 0)) (Maybe.Nothing))))
+
+  ; Where print goes too, but as something to give away.
+  (defmodule Text
+    (kind Text)
+    (offer write)
+    (defn mine [] (from 1))
+    (sig write (Fn [(Ref Text) (Ref (Array Byte))] (Result Int Problem)))
+    (defn write [t s] (Folder.push-all (Text.thing t) s)))
+
+  (defmodule Screen
+    (kind Screen)
+    (offer show)
+    (defn mine [] (from 5))
+    ; A picture of w by h pixels, 0xRRGGBB each, as large as it fits. The console comes back when the app ends.
+    (sig show (Fn [(Ref Screen) (Ref (Array UInt32)) Int Int] (Result Int Problem)))
+    (defn show [s picture w h]
+      (if (or (or (< w 1) (< h 1)) (or (> w 4096) (/= (* w h) (Array.length picture))))
+        (Result.Err (Problem.Wrong))
+        (answer (ask Call.picture (Screen.thing s) (Pointer.address (Array.unsafe-raw picture)) w h)))))
+
+  ; ------------------------------------------------------------ channels
+
+  ; An app has one end of a channel, and another app has the other one. Who sends waits until it is taken.
+  (deftype Message [text (Array Byte) gift Gift.Gift])
+  (defmodule End
+    (kind End)
+    (offer channel send receive)
+    (deftype Ends (Both [End End]))
+
+    (sig channel (Fn [] (Result Ends Problem)))
+    (defn channel []
+      (let [n (raw Call.channel 0 0 0 0 0 0)]
+        (if (< n 0)
+          (Result.Err (why n))
+          (Result.Ok (Ends.Both (End.init (Thing.init (mod n 256))) (End.init (Thing.init (/ n 256))))))))
+
+    ; What goes with it is gone here: (Gift.none) if that is nothing.
+    (sig send (Fn [(Ref End) (Ref (Array Byte)) Gift.Gift] (Result Int Problem)))
+    (defn send [e text gift]
+      (answer (ask Call.send (End.thing e) (address text) (Array.length text) (Gift.place &gift))))
+
+    (def room (static Byte 4096))
+    (private room)
+    (sig receive (Fn [(Ref End) Int] (Result Message Problem)))
+    (defn receive [e until]
+      (let [n (ask Call.receive (End.thing e) (Pointer.address room) 4096 until) text (the (Array Byte) [])]
+        (if (< n 0)
+          (Result.Err (why n))
+          (do (for [i 0 (bit-and n 0xFFFF)] (set! text (Array.push-back text (Pointer.get room i))))
+              (Result.Ok (Message.init text (Gift.of (Thing.init (- (bit-shift-right n 32) 1))))))))))
+
+  ; ------------------------------------------------------------ apps
+
+  (defmodule App
+    (kind App)
+    (offer start wait stop)
+
+    ; Start a program that is in this folder. The words are its path and its arguments. What it gets are the
+    ; gifts, in that order: 0 is what it reads, 1 and 2 where it writes, 3 the folder that it works in.
+    ; Its rank is at most that of this app.
+    (sig start (Fn [(Ref Folder.Folder) (Ref (Array (Array Byte))) (Ref (Array Gift.Gift)) Int] (Result App Problem)))
+    (defn start [folder words gifts rank]
+      (let [line (Array.reduce words (the (Array Byte) []) (fn [all w] (Array.push-back (String.append all w) 0u8)))
+            list (Array.map gifts Gift.place)
+            h (raw Call.start (Folder.place folder) (address &line) (Array.length &line)
+                   (Pointer.address (Array.unsafe-raw &list)) (Array.length &list) rank)]
+        (if (< h 0) (Result.Err (why h)) (Result.Ok (App.init (Thing.init h))))))
+
+    ; The code that it ended with, or Late if it still runs at that moment.
+    (sig wait (Fn [(Ref App) Int] (Result Int Problem)))
+    (defn wait [a until] (answer (ask Call.wait (App.thing a) until 0 0)))
+
+    (sig stop (Fn [(Ref App)] (Result Int Problem)))
+    (defn stop [a] (answer (ask Call.stop (App.thing a) 0 0 0)))
+
+    ; What such a code means, or nothing if it is one of the app itself.
+    (sig reason (Fn [Int] (Ptr Byte)))
+    (defn reason [code]
+      (cond (= code 257) "index out of bounds"
+            (= code 258) "it got no memory"
+            (= code 259) "division by 0"
+            (= code 260) "it got where it cannot be"
+            (= code Call.bad-address) "an address that is not its own"
+            (= code Call.no-memory) "it used all the memory that it can get"
+            (= code Call.bad-instruction) "an instruction that is not for apps"
+            (= code Call.stopped) "from outside"
+            "")))
+
+  ; All apps that there are.
+  (defmodule Apps
+    (kind Apps)
+    (offer list stop)
+    (defn mine [] (from 6))
+    ; A line for each: id, rank, memory in MB, milliseconds, whether it runs, name.
+    (sig list (Fn [(Ref Apps)] (Result (Array Byte) Problem)))
+    (defn list [a] (Folder.pull-all (Apps.thing a)))
+    (sig stop (Fn [(Ref Apps) Int] (Result Int Problem)))
+    (defn stop [a id] (answer (ask Call.stop (Apps.thing a) id 0 0))))
+
+  (defmodule Machine
+    (kind Machine)
+    (offer power)
+    (defn mine [] (from 7))
+    (sig power (Fn [(Ref Machine) Bool] (Result Int Problem)))
+    (defn power [m again] (answer (ask Call.power (Machine.thing m) (if again 1 0) 0 0)))))

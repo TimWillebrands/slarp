@@ -11,6 +11,7 @@ around it. That connects these with pipes:
 | Translate | `mlir-translate` | LLVM IR |
 | `slarp x.slarp` | `lli`, or [the cache](start.md#scripts-and-executables) | A running program |
 | `slarp com x.slarp` | `clang -O2` | An executable |
+| `slarp com x.slarp --target pi4` | `clang -O2` and `ld.lld` | [An image](freestanding.md#an-image). With `slarpos` an app, from the program and `slarpos/runtime.slarp` |
 | `slarp check x.slarp`, `slarp sigs x.slarp` | Only the first step | [The errors, or the types](#check-sigs-eval-and-test) |
 
 To see what happens in between, start with `slarp mlir x.slarp`. `slarp com x.mlir` takes it
@@ -34,7 +35,7 @@ that is the compiler and then the executable. `run-program` in
 1. **Read.** Text becomes a table of nodes. `include` reads the other file on the spot. A line
    number also says which file it is in.
 2. **Expand.** `expand-program` runs every macro and writes every name in full. What it
-   leaves has no `defmodule`, `use`, `private`, `sealed`, `offer` or `defmacro` in it, and the steps below
+   leaves has no `defmodule`, `use`, `private`, `opaque`, `sealed`, `offer` or `defmacro` in it, and the steps below
    know nothing of them. See [Modules and macros, inside](#modules-and-macros-inside).
 3. **Declare.** First all types, then all globals and signatures. That is why order is free.
    The fields of a generic type are kept as terms with variables in them. Each type it is
@@ -280,6 +281,7 @@ that it needs.
 | `./nob.slarp lean` | Whether the [proof](ownership.md#is-it-true) holds, and the compiler agrees with it |
 | `./nob.slarp docs-test` | Whether the examples in these pages work |
 | `./nob.slarp check-bootstrap` | Whether the bootstrap is honest |
+| `./nob.slarp os-test` | Whether [SlarpOS](../slarpos) works, in the emulator. That also runs the compiler and most test programs on it |
 
 `./nob.slarp test Modules` runs only the checks with that word in their name, and
 `./nob.slarp mutants borrow` only those mutants. How to run a part, and how to judge a

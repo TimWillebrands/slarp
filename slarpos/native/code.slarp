@@ -1,0 +1,118 @@
+; The instructions of the processor, as numbers. The names are those of the manual of ARM, for the forms
+; that are used here. x31 is sp or zero, depending on the instruction.
+(defmodule Code
+  (use Text)
+  (def most 4000000)
+  (def code (static UInt32 4000000))
+  (def len 0)
+
+  (sig put (Fn [Int] Unit))
+  (defn put [instruction]
+    (do (check-room len most) (Pointer.set! code len (cast UInt32 instruction)) (set! len (+ len 1))))
+
+  (def zero 31)
+  (def sp 31)
+
+  ; Three registers: to, a, b.
+  (sig three (Fn [Int Int Int Int] Unit))
+  (defn three [op to a b] (put (bit-or op (bit-or to (bit-or (bit-shift-left a 5) (bit-shift-left b 16))))))
+  (def add 0x8B000000) (def sub 0xCB000000) (def and-op 0x8A000000) (def or-op 0xAA000000) (def xor-op 0xCA000000)
+  (def signed-divide 0x9AC00C00) (def unsigned-divide 0x9AC00800)
+  (def shift-left 0x9AC02000) (def shift-right 0x9AC02400) (def shift-signed 0x9AC02800)
+
+  (sig move (Fn [Int Int] Unit))
+  (defn move [to from] (when (/= to from) (three or-op to zero from)))
+  (sig multiply (Fn [Int Int Int] Unit))
+  (defn multiply [to a b] (three 0x9B007C00 to a b))
+  ; to = c + a * b, and c - a * b
+  (sig multiply-add (Fn [Int Int Int Int] Unit))
+  (defn multiply-add [to a b c] (three (bit-or 0x9B000000 (bit-shift-left c 10)) to a b))
+  (sig multiply-subtract (Fn [Int Int Int Int] Unit))
+  (defn multiply-subtract [to a b c] (three (bit-or 0x9B008000 (bit-shift-left c 10)) to a b))
+  (sig add-shifted (Fn [Int Int Int Int] Unit))
+  (defn add-shifted [to a b places] (three (bit-or add (bit-shift-left places 10)) to a b))
+
+  ; Any number in a register.
+  (sig load (Fn [Int Int] Unit))
+  (defn load [to n]
+    (let [part (fn [i] (bit-and (bit-shift-right n (* 16 i)) 0xFFFF))]
+      (if (and (< n 0) (>= n -65536))
+        (put (bit-or 0x92800000 (bit-or to (bit-shift-left (bit-and (bit-not n) 0xFFFF) 5))))
+        (let [i 1]
+          (do (put (bit-or 0xD2800000 (bit-or to (bit-shift-left (part 0) 5))))
+              (while (< i 4)
+                (do (when (/= (part i) 0)
+                      (put (bit-or 0xF2800000 (bit-or to (bit-or (bit-shift-left (part i) 5) (bit-shift-left i 21))))))
+                    (set! i (+ i 1)))))))))
+
+  (sig is-small (Fn [Int] Bool))
+  (defn is-small [n] (and (>= n 0) (< n 4096)))
+
+  ; to = from + n. x17 is only for this and for a place that is far away.
+  (sig add-number (Fn [Int Int Int] Unit))
+  (defn add-number [to from n]
+    (cond (is-small n) (put (bit-or 0x91000000 (bit-or to (bit-or (bit-shift-left from 5) (bit-shift-left n 10)))))
+          (is-small (- 0 n)) (put (bit-or 0xD1000000 (bit-or to (bit-or (bit-shift-left from 5) (bit-shift-left (- 0 n) 10)))))
+          (do (load 17 n) (put (bit-or 0x8B206000 (bit-or to (bit-or (bit-shift-left from 5) (bit-shift-left 17 16)))))))) ; also from sp
+
+  ; ---- compare. A condition is the number that the processor has for it: the lowest bit turns it around.
+  (def eq 0) (def ne 1) (def hs 2) (def lo 3) (def mi 4) (def hi 8) (def ls 9) (def ge 10) (def lt 11) (def gt 12) (def le 13)
+
+  (sig compare (Fn [Int Int] Unit))
+  (defn compare [a b] (three 0xEB000000 zero a b))
+  (sig compare-number (Fn [Int Int] Unit))
+  (defn compare-number [a n] (put (bit-or 0xF100001F (bit-or (bit-shift-left a 5) (bit-shift-left n 10)))))
+  (sig set-if (Fn [Int Int] Unit))
+  (defn set-if [to condition] (put (bit-or 0x9A9F07E0 (bit-or to (bit-shift-left (bit-xor condition 1) 12)))))
+  ; to = a if the condition holds, or else b
+  (sig choose (Fn [Int Int Int Int] Unit))
+  (defn choose [to a b condition] (three (bit-or 0x9A800000 (bit-shift-left condition 12)) to a b))
+
+  ; ---- parts of a register: keep the lowest bytes, with zeroes or with the sign
+  (sig keep (Fn [Int Int Int] Unit))
+  (defn keep [to from bits] (put (bit-or 0xD3400000 (bit-or to (bit-or (bit-shift-left from 5) (bit-shift-left (- bits 1) 10))))))
+  (sig keep-signed (Fn [Int Int Int] Unit))
+  (defn keep-signed [to from bits] (put (bit-or 0x93400000 (bit-or to (bit-or (bit-shift-left from 5) (bit-shift-left (- bits 1) 10))))))
+
+  ; ---- memory: size bytes at base + offset, to or from a register
+  (sig memory (Fn [Bool Int Int Int Int] Unit))
+  (defn memory [store register base offset size]
+    (let [scale (cond (= size 1) 0 (= size 2) 1 (= size 4) 2 3)
+          op (bit-or (bit-or 0x39000000 (bit-shift-left scale 30)) (if store 0 0x400000))]
+      (if (and (= (mod offset size) 0) (and (>= offset 0) (< offset (* 4096 size))))
+        (put (bit-or op (bit-or register (bit-or (bit-shift-left base 5) (bit-shift-left (/ offset size) 10)))))
+        (do (add-number 17 base offset)
+            (put (bit-or op (bit-or register (bit-shift-left 17 5))))))))
+
+  ; ---- floats: they live in the same registers as everything else, and only visit d0 to d7
+  ; `double`: 64 bits, else 32
+  (sig to-float (Fn [Int Int Bool] Unit))
+  (defn to-float [d from double] (put (bit-or (if double 0x9E670000 0x1E270000) (bit-or d (bit-shift-left from 5)))))
+  (sig from-float (Fn [Int Int Bool] Unit))
+  (defn from-float [to d double] (put (bit-or (if double 0x9E660000 0x1E260000) (bit-or to (bit-shift-left d 5)))))
+  (sig float-op (Fn [Int Bool Int Int Int] Unit))
+  (defn float-op [op double to a b] (three (bit-or op (if double 0x400000 0)) to a b))
+  (def float-add 0x1E202800) (def float-sub 0x1E203800) (def float-mul 0x1E200800) (def float-div 0x1E201800)
+  (def float-compare 0x1E202000)
+
+  ; ---- jumps. One to a place that is not known yet is a 0, and `land` fills it in.
+  (def always 100)
+  (def if-zero 101)                    ; + the register
+
+  ; Leave room for a jump, and say where that is.
+  (sig jump (Fn [Int] Int))
+  (defn jump [condition] (do (put (cond (= condition always) 0x14000000
+                                        (>= condition if-zero) (bit-or 0xB4000000 (- condition if-zero))
+                                        (bit-or 0x54000000 condition)))
+                             (- len 1)))
+
+  ; Make the jump at `from` go to `to`.
+  (sig aim (Fn [Int Int] Unit))
+  (defn aim [from to]
+    (let [op (cast Int (Pointer.get code from)) far (- to from)]
+      (if (= (bit-and op 0xFC000000) 0x14000000)
+        (Pointer.set! code from (cast UInt32 (bit-or op (bit-and far 0x3FFFFFF))))
+        (do (when (or (> far 262000) (< far -262000)) (stop "a function that is too long"))
+            (Pointer.set! code from (cast UInt32 (bit-or op (bit-shift-left (bit-and far 0x7FFFF) 5))))))))
+  (sig land (Fn [Int] Unit))
+  (defn land [from] (aim from len)))

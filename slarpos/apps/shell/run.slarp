@@ -1,0 +1,154 @@
+; Do what a line says.
+(use OS)
+
+; What the shell has.
+(deftype Given [keys Keys.Keys text Text.Text all Folder.Folder screen Screen.Screen apps Apps.Apps machine Machine.Machine])
+
+(defmodule Shell
+  (private is-word extras gifts-for program start-all wait-all built-in go help clean-path)
+
+  (sig is-word (Fn [(Ref (Array Byte)) (Ptr Byte)] Bool))
+  (defn is-word [w text] (String.= w &(String.from-cstr text)))
+
+  ; What a program gets besides keys, text and the folder: etc/gives has a line for each that needs more, with its
+  ; name and the things. A program that is not in there cannot even ask.
+  (sig extras (Fn [(Ref Given) (Ref (Array Byte))] (Array (Array Byte))))
+  (defn extras [mine name]
+    (match (Folder.read (Given.all mine) "etc/gives")
+      (Result.Err _) (the (Array (Array Byte)) [])
+      (Result.Ok text)
+      (let [found (the (Array (Array Byte)) [])]
+        (do (foreach [line &(String.split &text \newline)]
+              (let [words (Command.words line)]
+                (when (and (> (Array.length &words) 1) (String.= (Array.nth &words 0) name)) (set! found words))))
+            found))))
+
+  (sig gifts-for (Fn [(Ref Given) (Ref (Array Byte)) (Ref Folder.Folder) Gift.Gift Gift.Gift] (Array Gift.Gift)))
+  (defn gifts-for [mine name here in out]
+    (let [more (extras mine name)
+          has (let [words &more] (fn [w] (Array.reduce words false (fn [yes x] (or yes (is-word x w))))))]
+      [in out (Text.gift (Given.text mine)) (Folder.gift here)
+       (if (has "files") (Gift.less (Folder.gift (Given.all mine))) (Gift.none))
+       (if (has "screen") (Screen.gift (Given.screen mine)) (Gift.none))
+       (if (has "apps") (Gift.less (Apps.gift (Given.apps mine))) (Gift.none))]))
+
+  ; Start one step. A name with a / in it is a program in this folder, any other is one in bin/.
+  (sig program (Fn [(Ref Given) (Ref Step) (Ref Folder.Folder) Gift.Gift Gift.Gift] (Result App.App Problem)))
+  (defn program [mine step here in out]
+    (let [words @(Step.words step) name @(Array.nth &words 0) gifts (gifts-for mine &name here in out)]
+      (if (>= (String.find &name &[\/] 0) 0)
+        (App.start here &words &gifts 5)
+        (do (set! words (Array.aset words 0 (String.append (String.from-cstr "bin/") &name)))
+            (App.start (Given.all mine) &words &gifts 5)))))
+
+  ; Start all steps, with a channel between each two. The shell keeps no end of those, so a step sees
+  ; the end when the one before it is done.
+  (sig start-all (Fn [(Ref Given) (Ref Command) (Ref Folder.Folder)] (Result (Array App.App) Problem)))
+  (defn start-all [mine command here]
+    (let [apps (the (Array App.App) []) steps (Command.steps command) n (Array.length steps)
+          from (the (Maybe End.End) (Maybe.Nothing)) wrong (the (Maybe Problem) (Maybe.Nothing)) i 0]
+      (do (while (< i n)
+            (let [step (Array.nth steps i) last (= i (- n 1))
+                  ends (if last (Result.Err (Problem.Closed)) (End.channel))
+                  in (match-ref &from
+                       (Maybe.Just e) (Result.Ok (End.gift e))
+                       (Maybe.Nothing) (if (> (Array.length (Step.in step)) 0)
+                                         (Result.map (File.to-read here (Step.in step)) (fn [f] (File.gift &f)))
+                                         (Result.Ok (if @(Command.background command)
+                                                      (Gift.none)
+                                                      (Gift.less (Keys.gift (Given.keys mine)))))))
+                  out (match-ref &ends
+                        (Result.Ok both) (match-ref both (End.Ends.Both a _) (Result.Ok (End.gift a)))
+                        (Result.Err _) (cond (= (Array.length (Step.out step)) 0) (Result.Ok (Text.gift (Given.text mine)))
+                                             @(Step.add step) (Result.map (File.to-add here (Step.out step)) (fn [f] (File.gift &f)))
+                                             (Result.map (File.to-write here (Step.out step)) (fn [f] (File.gift &f)))))]
+              (do (set! from (match ends
+                               (Result.Ok both) (match both (End.Ends.Both _ b) (Maybe.Just b))
+                               (Result.Err _) (Maybe.Nothing)))
+                  (match (try [a in b out app (program mine step here a b)] (Result.Ok app))
+                    (Result.Ok app) (do (set! apps (Array.push-back apps app)) (set! i (+ i 1)))
+                    (Result.Err why) (do (set! wrong (Maybe.Just why)) (set! i n))))))
+          (match wrong
+            (Maybe.Nothing) (Result.Ok apps)
+            (Maybe.Just why) (Result.Err why)))))
+
+  ; Wait for all of them, and say how the last one ended if that was not well.
+  (sig wait-all (Fn [(Ref (Array App.App))] Unit))
+  (defn wait-all [apps]
+    (foreach [app apps]
+      (match (App.wait app 0)
+        (Result.Err why) (println (because &why))
+        (Result.Ok code)
+        (let [reason (String.from-cstr (App.reason code))]
+          (cond (> (Array.length &reason) 0) (do (print "stopped: ") (String.print &reason) (println ""))
+                (/= code 0) (do (print "ended with ") (print-int code) (println ""))
+                ())))))
+
+  (sig help (Fn [] Unit))
+  (defn help []
+    (println "programs are in /bin: ls bin shows them, and ./name starts one in this folder
+a | b    a > file    a >> file    a < file    a &    \"one word\"
+cd FOLDER   clear   help   stop ID   off   restart
+Ctrl-C stops a program. The arrows bring back older lines."))
+
+  ; What the shell does itself. False if this is not one of those.
+  (sig built-in (Fn [(Ref Given) (Ref (Array (Array Byte)))] Bool))
+  (defn built-in [mine words]
+    (let [w (Array.nth words 0) more (> (Array.length words) 1)]
+      (cond (is-word w "help") (do (help) true)
+            (is-word w "clear") (do (print "\e[2J") true)
+            (is-word w "off") (do (Machine.power (Given.machine mine) false) true)
+            (is-word w "restart") (do (Machine.power (Given.machine mine) true) true)
+            (and more (is-word w "stop"))
+            (do (match (Maybe.ok-or (String.to-int (Array.nth words 1)) (Problem.Wrong))
+                  (Result.Err why) (println (because &why))
+                  (Result.Ok id) (match (Apps.stop (Given.apps mine) id)
+                                   (Result.Err why) (println (because &why))
+                                   (Result.Ok _) ()))
+                true)
+            false)))
+
+  ; The path after `cd to`, seen from this one. It is worked out here, as for the kernel nothing is above a folder.
+  (sig clean-path (Fn [(Ref (Array Byte)) (Ref (Array Byte))] (Array Byte)))
+  (defn clean-path [path to]
+    (let [names (the (Array (Array Byte)) []) whole (the (Array Byte) [])
+          full (if (String.at to 0 &[\/]) @to (String.append (Array.push-back @path \/) to))]
+      (do (foreach [name &(String.split &full \/)]
+            (cond (or (= (Array.length name) 0) (is-word name ".")) ()
+                  (is-word name "..") (let [keep &(Array.range 0 (Int.max 0 (- (Array.length &names) 1)))
+                                            fewer (Array.map keep (let [all &names] (fn [i] @(Array.nth all @i))))]
+                                        (set! names fewer))
+                  (set! names (Array.push-back names @name))))
+          (foreach [name &names]
+            (set! whole (String.append (if (= (Array.length &whole) 0) whole (Array.push-back whole \/)) name)))
+          whole)))
+
+  (sig go (Fn [(Ref Given) (Ref (Array Byte)) (Ref Folder.Folder)] Unit))
+  (defn go [mine line here]
+    (let [command (Command.parse line) steps (Command.steps &command)]
+      (cond (Array.reduce steps false (fn [yes s] (or yes (= (Array.length (Step.words s)) 0))))
+            (println "a program is missing in this line")
+            (built-in mine (Step.words (Array.nth steps 0))) ()
+            (match (start-all mine &command here)
+              (Result.Err why) (println (because &why))
+              (Result.Ok apps) (when (not @(Command.background &command)) (wait-all &apps))))))
+
+  (sig run (Fn [(Ref Given) Folder.Folder] Int))
+  (defn run [mine start]
+    (let [here start path (the (Array Byte) []) older (the (Array (Array Byte)) []) open true]
+      (do (println "Hello. This is SlarpOS, and it is all Slarp. Try help.")
+          (while open
+            (do (print "\e[36m/") (String.print &path) (print "\e[0m> ")
+                (match (Line.read (Given.keys mine) &older)
+                  (Maybe.Nothing) (set! open false)
+                  (Maybe.Just line)
+                  (let [words (Command.words &line)]
+                    (when (> (Array.length &words) 0)
+                      (do (set! older (Array.push-back older @&line))
+                          (if (is-word (Array.nth &words 0) "cd")
+                            (let [to (if (> (Array.length &words) 1) (clean-path &path (Array.nth &words 1)) (the (Array Byte) []))]
+                              (match (Folder.open (Given.all mine) &to)
+                                (Result.Ok folder) (do (set! here folder) (set! path to))
+                                (Result.Err why) (println (because &why))))
+                            (go mine &line &here))))))))
+          0))))

@@ -1,0 +1,254 @@
+; The memory of the apps, and the registers of each while it does not run. This is what keeps an app in: it has
+; page tables of its own, and only what those have can be reached by it.
+;
+; Whoever holds a Space has the memory of one app. When that is dropped all of it is free again, which is
+; the only way in which the kernel ever takes something back.
+(defmodule Space
+  (sealed)
+  (opaque Space)
+  (private piece kernel-top kernel-low tops lows saved used frames frame-count current floats-of normal
+           device uncached kernel-only for-app entry-of place-of use-table release zero sync-code row
+           enter-user save-floats load-floats chunk)
+  (offer make enter register set-register! map! has pieces read put! fault-address picture free-pieces first
+         size piece-size)
+
+  (def slots 64)
+  (def first 0x1000000000)             ; where the memory of every app starts: 64 GB
+  (def size 0x40000000)                ; and there is at most 1 GB of it
+  (def piece 0x200000)                 ; which the kernel gives out 2 MB at a time
+  (defn piece-size [] piece)
+
+  ; Two levels of tables: an entry of the top is 1 GB, one of the low tables 2 MB. In every space the
+  ; first and fourth GB are those of the kernel, which an app cannot reach. So nothing has to change
+  ; when the processor comes back to the kernel.
+  (def kernel-top (static Int 512 4096))
+  (def kernel-low (static Int 512 4096))
+  (def tops (static Int 32768 4096))   ; 512 for each slot
+  (def lows (static Int 32768 4096))
+  (def saved (static Int 6656 16))     ; Boot.saved-size for each slot
+  (def used (static Bool 64))
+
+  (def frames (static Int 512))        ; the free pieces, by address
+  (def frame-count 0)
+  (def current -1)                     ; the slot whose table is in use, -1 for that of the kernel
+  (def floats-of -1)                   ; the slot whose numbers are in the floating-point registers
+
+  ; An entry of a table. Bit 0: it is there. 2 to 4: the kind of memory. 6: for apps too. 7: read-only. 8 and 9: shared
+  ; between cores. 10: may be used. 11: of one space. 53 and 54: no code, for the kernel and for apps.
+  (def normal 0x40000000000701)
+  (def uncached 0x60000000000709)
+  (def device 0x60000000000405)
+  (def kernel-only 0x20000000000000)
+  (defn for-app [code] (if code 0x20000000000FC1 0x60000000000F41))
+
+  (register enter-user (Fn [(Ptr Int)] Int) "enter_user")
+  (register save-floats (Fn [(Ptr Int)] Unit) "save_floats")
+  (register load-floats (Fn [(Ptr Int)] Unit) "load_floats")
+
+  (deftype Space [slot Int])
+
+  ; Turn the page tables and the caches on. The kernel sees all memory at its own address. What is above
+  ; `heap` never has code of the kernel, and from there to `end` goes to the apps.
+  (sig open (Fn [Int Int] Unit))
+  (defn open [heap end]
+    (let [i 0]
+      (do (while (< i 512)
+            (let [at (* i piece)]
+              (do (Pointer.set! kernel-low i
+                                (bit-or at (cond (>= at end) uncached
+                                                 (>= at heap) (bit-or normal kernel-only)
+                                                 normal)))
+                  (set! i (+ i 1)))))
+          (Pointer.set! kernel-top 0 (bit-or (Pointer.address kernel-low) 3))
+          (Pointer.set! kernel-top 3 (bit-or 0xC0000000 device))
+          (asm "msr mair_el1, $0" "r" 0x4404FF)
+          (asm "msr tcr_el1, $0" "r" 0x100803519)              ; 39 bits of address, pages of 4 KB, one table
+          (asm "msr ttbr0_el1, $0" "r" (Pointer.address kernel-top))
+          (asm "dsb ish\n\ttlbi vmalle1\n\tdsb ish\n\tic iallu\n\tdsb ish\n\tisb")
+          (asm "msr sctlr_el1, $0\n\tisb" "r" 0x30D0D81D))))
+
+  ; The memory from here to there is for apps.
+  (sig add-frames (Fn [Int Int] Unit))
+  (defn add-frames [from to]
+    (let [at to]
+      (while (and (>= (- at piece) from) (< frame-count 512))
+        (do (set! at (- at piece))
+            (Pointer.set! frames frame-count at)
+            (set! frame-count (+ frame-count 1))))))
+
+  (defn free-pieces [] frame-count)
+
+  (sig use-table (Fn [Int] Unit))
+  (defn use-table [slot]
+    (when (/= slot current)
+      (do (set! current slot)
+          (asm "msr ttbr0_el1, $0\n\tisb" "r"
+               (if (< slot 0)
+                 (Pointer.address kernel-top)
+                 (bit-or (bit-shift-left (+ slot 1) 48) (Pointer.address (Pointer.add tops (* slot 512)))))))))
+
+  ; A new and empty one, or nothing if there are as many as there can be.
+  (sig make (Fn [] (Maybe Space)))
+  (defn make []
+    (let [slot 0]
+      (do (while (and (< slot slots) (Pointer.get used slot)) (set! slot (+ slot 1)))
+          (if (= slot slots)
+            (Maybe.Nothing)
+            (let [top (Pointer.add tops (* slot 512)) low (Pointer.add lows (* slot 512)) i 0]
+              (do (Pointer.set! used slot true)
+                  (while (< i 512) (do (Pointer.set! top i 0) (Pointer.set! low i 0) (set! i (+ i 1))))
+                  (Pointer.set! top 0 (Pointer.get kernel-top 0))
+                  (Pointer.set! top 3 (Pointer.get kernel-top 3))
+                  (Pointer.set! top 64 (bit-or (Pointer.address low) 3))
+                  (set! i 0)
+                  (while (< i Boot.saved-size)
+                    (do (Pointer.set! saved (+ (* slot Boot.saved-size) i) 0) (set! i (+ i 1))))
+                  (asm "dsb ish\n\tisb")
+                  (Maybe.Just (Space.init slot))))))))
+
+  ; Nobody has the space any more: its memory and its slot can be used again.
+  (sig release (Fn [(Ref Space)] Unit))
+  (defn release [s]
+    (let [slot @(Space.slot s) low (Pointer.add lows (* slot 512)) i 0]
+      (do (when (= current slot) (use-table -1))
+          (when (= floats-of slot) (set! floats-of -1))
+          (while (< i 512)
+            (do (when (/= (Pointer.get low i) 0)
+                  (do (Pointer.set! frames frame-count (bit-and (Pointer.get low i) 0xFFFFFE00000))
+                      (set! frame-count (+ frame-count 1))
+                      (Pointer.set! low i 0)))
+                (set! i (+ i 1))))
+          (asm "dsb ish\n\ttlbi aside1, $0\n\tdsb ish\n\tisb" "r" (bit-shift-left (+ slot 1) 48))
+          (Pointer.set! used slot false))))
+  (implement drop Space release)
+
+  ; ---- the registers: x0 to x30 are 0 to 30, then sp and pc
+
+  (sig register (Fn [(Ref Space) Int] Int))
+  (defn register [s i]
+    (do (assert (and (>= i 0) (<= i 32)) "no such register")
+        (Pointer.get saved (+ (* @(Space.slot s) Boot.saved-size) i))))
+
+  ; Not pstate, that comes after these: it says that an app is an app.
+  (sig set-register! (Fn [(Ref Space) Int Int] Unit))
+  (defn set-register! [s i value]
+    (do (assert (and (>= i 0) (<= i 32)) "no such register")
+        (Pointer.set! saved (+ (* @(Space.slot s) Boot.saved-size) i) value)))
+
+  ; Run the app until something happens, and say what: see enter_user in Boot.
+  (sig enter (Fn [(Ref Space)] Int))
+  (defn enter [s]
+    (let [slot @(Space.slot s) mine (Pointer.add saved (* slot Boot.saved-size))]
+      (do (use-table slot)
+          (when (/= floats-of slot)
+            (do (when (>= floats-of 0) (save-floats (Pointer.add saved (* floats-of Boot.saved-size))))
+                (load-floats mine)
+                (set! floats-of slot)))
+          (enter-user mine))))
+
+  ; The address that an app could not reach, just after it tried.
+  (sig fault-address (Fn [] Int))
+  (defn fault-address [] (asm "mrs $0, far_el1" "=r"))
+
+  ; ---- memory
+
+  ; Where the entry for this address of the app is, or -1 if no app has such an address.
+  (sig entry-of (Fn [(Ref Space) Int] Int))
+  (defn entry-of [s address]
+    (if (and (>= address first) (< address (+ first size)))
+      (+ (* @(Space.slot s) 512) (/ (- address first) piece))
+      -1))
+
+  ; The real address of this one of the app, or 0 if there is nothing.
+  (sig place-of (Fn [(Ref Space) Int] Int))
+  (defn place-of [s address]
+    (let [at (entry-of s address) entry (if (< at 0) 0 (Pointer.get lows at))]
+      (if (= entry 0) 0 (+ (bit-and entry 0xFFFFFE00000) (mod address piece)))))
+
+  (sig has (Fn [(Ref Space) Int] Bool))
+  (defn has [s address] (/= (place-of s address) 0))
+
+  ; How many pieces it has.
+  (sig pieces (Fn [(Ref Space)] Int))
+  (defn pieces [s]
+    (let [i 0 n 0]
+      (do (while (< i 512)
+            (do (when (/= (Pointer.get lows (+ (* @(Space.slot s) 512) i)) 0) (set! n (+ n 1)))
+                (set! i (+ i 1))))
+          n)))
+
+  (sig zero (Fn [Int] Unit))
+  (defn zero [place]
+    (let [at place end (+ place piece)]
+      (while (< at end) (do (asm "dc zva, $0" "r" at) (set! at (+ at 64))))))
+
+  ; Put a piece of memory with zeroes at this address, for code or for data. False if there is no
+  ; memory left, or if an app cannot have that address.
+  (sig map! (Fn [(Ref Space) Int Bool] Bool))
+  (defn map! [s address code]
+    (let [at (entry-of s address)]
+      (cond (< at 0) false
+            (/= (Pointer.get lows at) 0) true
+            (= frame-count 0) false
+            (let [frame (Pointer.get frames (- frame-count 1))]
+              (do (set! frame-count (- frame-count 1))
+                  (zero frame)
+                  (Pointer.set! lows at (bit-or frame (for-app code)))
+                  (asm "dsb ish\n\tisb")
+                  true)))))
+
+  ; How much of `len` bytes from this address on is in the same piece.
+  (sig chunk (Fn [Int Int] Int))
+  (defn chunk [address len] (Int.min len (- piece (mod address piece))))
+
+  ; The processor reads instructions by another way than data. So what was written there has to go
+  ; to memory first, and what it already read has to be forgotten.
+  (sig sync-code (Fn [Int Int] Unit))
+  (defn sync-code [place len]
+    (let [at (- place (mod place 64)) end (+ place len)]
+      (do (while (< at end) (do (asm "dc cvau, $0" "r" at) (set! at (+ at 64))))
+          (asm "dsb ish\n\tic iallu\n\tdsb ish\n\tisb"))))
+
+  ; Write these bytes of `from` in the memory of the app. False if it does not have all of that memory.
+  (sig put! (Fn [(Ref Space) Int (Ref (Array Byte)) Int Int] Bool))
+  (defn put! [s address from start len]
+    (let [done 0 ok (and (and (>= start 0) (>= len 0)) (<= len (- (Array.length from) start)))]
+      (do (while (and ok (< done len))
+            (let [place (place-of s (+ address done)) n (chunk (+ address done) (- len done))]
+              (if (= place 0)
+                (set! ok false)
+                (do (Bytes.copy (Pointer.at Byte place) (Pointer.add (Array.unsafe-raw from) (+ start done)) n)
+                    (when (= (bit-and (Pointer.get lows (entry-of s (+ address done))) 0x80) 0x80) (sync-code place n))
+                    (set! done (+ done n))))))
+          ok)))
+
+  ; A copy of what the app has here, or nothing if it does not have all of it.
+  (sig read (Fn [(Ref Space) Int Int] (Maybe (Array Byte))))
+  (defn read [s address len]
+    (let [bytes (the (Array Byte) []) done 0 ok (and (>= len 0) (<= len size))]
+      (do (while (and ok (< done len))
+            (let [place (place-of s (+ address done)) n (chunk (+ address done) (- len done)) i 0]
+              (if (= place 0)
+                (set! ok false)
+                (do (while (< i n)
+                      (do (set! bytes (Array.push-back bytes (Pointer.get (Pointer.at Byte place) i)))
+                          (set! i (+ i 1))))
+                    (set! done (+ done n))))))
+          (if ok (Maybe.Just bytes) (Maybe.Nothing)))))
+
+  ; Show a picture of w by h pixels that the app has here. Each line is copied out first.
+  (def row (static UInt32 1024 16))
+  (sig picture (Fn [(Ref Space) Int Int Int] Bool))
+  (defn picture [s address w h]
+    (let [y 0 ok (> (Screen.picture-room w h) 0)]
+      (do (while (and ok (< y h))
+            (let [done 0 len (* w 4) from (+ address (* y (* w 4)))]
+              (do (while (and ok (< done len))
+                    (let [place (place-of s (+ from done)) n (chunk (+ from done) (- len done))]
+                      (if (= place 0)
+                        (set! ok false)
+                        (do (Bytes.copy (Pointer.at Byte (+ (Pointer.address row) done)) (Pointer.at Byte place) n)
+                            (set! done (+ done n))))))
+                  (when ok (Screen.line row y w h))
+                  (set! y (+ y 1)))))
+          ok))))

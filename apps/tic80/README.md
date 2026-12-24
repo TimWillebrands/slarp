@@ -17,7 +17,7 @@ The arrows, and Z X A S for the buttons A B X Y. Escape stops. In `wasmmark` the
 | `font.slarp` | The letters, and the 160 other characters that TIC-80 has | no |
 | `console.slarp` | The cartridge, drawing, buttons, and what a cartridge can call | no |
 | `host.slarp` | What hosts with files share | yes |
-| `macos.slarp` `headless.slarp` | The hosts | yes |
+| `macos.slarp` `headless.slarp` | The hosts. That for [SlarpOS](../../slarpos/README.md) is [`slarpos/apps/tic80.slarp`](../../slarpos/apps/tic80.slarp) | yes |
 
 `./nob.slarp test tic80` runs [`tests/tic80.slarp`](../../tests/tic80.slarp).
 
@@ -26,7 +26,7 @@ What is not trusted is [safe code](../../docs/c.md#safe-code): it has no pointer
 ## Another system
 
 The first four files need `core.slarp`, 6.8 MB of zeroed memory, floating point and 24 KB of stack. They never allocate. From outside they
-want `memset`, `strlen` and `write`, the last two only to print. So a host for SlarpOS is a file next to `macos.slarp` that does this:
+want `memset`, `strlen` and `write`, the last two only to print. So a host is a file next to `macos.slarp` that does this:
 
 1. Put the bytes of the cartridge, at most `Console.largest`, in place with `(Room.put-file! i byte)`, and call `(Console.open size)`. If that is false,
    `(Console.why)` says why.

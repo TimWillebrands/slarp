@@ -9,6 +9,12 @@ If your work shows that something here is wrong, or that there is a better way, 
 An operating system in Slarp that runs several apps at once on a Raspberry Pi 4. One of the apps is a fantasy console in the style of the first PlayStation:
 textured triangles, 320 by 240 pixels, and fixed limits. It is a machine of its own with its own games, and not an emulator of a PlayStation.
 
+That system can make itself. You change the kernel on the Pi, compile it there and start it, without another computer. After the firmware of the Pi
+there is nothing but Slarp.
+
+So LLVM goes in the end, also for programs on macOS and Linux. `slarpos/native/` is the start of what comes instead: a back end in Slarp that writes programs
+itself. Until that can do everything LLVM stays, and is the second opinion on what it makes.
+
 For now all of it runs in QEMU, as `raspi4b`. Programs made for Linux do not have to work.
 
 The console is the test of the rest. It needs an app that starts another, permissions, messages, time that is shared well, and safe code that is fast.
@@ -32,10 +38,11 @@ The console is the test of the rest. It needs an app that starts another, permis
 
 | | |
 | --- | --- |
-| Tried in the emulator | The loop, turns and ranks, faults, a screen, a renderer in safe Slarp that ran in the kernel |
-| Only on paper | Permissions, messages, rings, page tables, the renderer as an app, more cores |
+| Works in the emulator, in `slarpos/` | The loop, turns and ranks, faults, page tables, permissions, messages, apps as files, a screen, a shell, the compiler on top of it |
+| Only on paper | Shared memory: rings, and lists for a renderer that is an app. More cores |
 | Never seen | A real Raspberry Pi. No number in the design is a time on one |
 | Open | `docs/os.md#open-questions` |
 
-No kernel is in this repository yet, and the prototypes are not in it either. What comes next is in `docs/os.md#the-order`. It starts with the
-compiler: assembler at the top level, alignment for a `static`, and a target for the Pi.
+SlarpOS is in `slarpos/`, and `slarpos/README.md` says how to run, test and change it. `docs/os.md#what-there-is` has where it is not like the
+design: above all, an app draws its own picture and the kernel copies it. What comes next is in `docs/os.md#the-order`: SlarpOS makes
+its own kernel, and then LLVM goes.

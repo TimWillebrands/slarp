@@ -1,0 +1,142 @@
+#!./slarp
+; Build SlarpOS, and try it: ./slarpos/build.slarp [COMMAND], from the root of the repository.
+(include "std.slarp")
+(include "process.slarp")
+(include "test.slarp")
+
+(defn str [c] (String.from-cstr c))
+(defn join [parts] (Array.reduce parts (str "") (fn [all p] (String.append all p))))
+
+; What a command writes, or stop.
+(defn output [c]
+  (match (Command.output c) (Result.Ok s) s (Result.Err code) (do (exit 1) (str ""))))
+(defn must [code] (when (/= code 0) (exit 1)))
+(defn lines [s] (Array.filter &(String.split s \newline) (fn [l] (> (Array.length l) 0))))
+
+(defn contents [file]
+  (match (read-file (Array.unsafe-raw &(Array.push-back @file 0u8)))
+    (Maybe.Just s) s
+    (Maybe.Nothing) (do (eprint "cannot read ") (eprint (Array.unsafe-raw &(Array.push-back @file 0u8))) (eprint "\n")
+                        (exit 1) (str ""))))
+
+; ------------------------------------------------------------ the image
+
+; The programs of the system: apps/ and some of the examples, that are the same programs as everywhere else.
+(defn programs []
+  (let [all (lines &(output (sh find "slarpos/apps" -maxdepth 1 -name "*.slarp")))]
+    (do (foreach [name &(lines &(str "cat\nwc\nwords\nprimes\nfizzbuzz"))]
+          (set! all (Array.push-back all (join &[(str "examples/") @name (str ".slarp")]))))
+        all)))
+
+; The name of a file without its folder and what comes after the dot.
+(defn short [file]
+  (let [parts (String.split file \/) name (Array.nth &parts (- (Array.length &parts) 1))]
+    (String.slice name 0 (String.find name &[\.] 0))))
+
+(defn built [file] (String.append (str "build/slarpos/bin/") &(short file)))
+
+; All at the same time: each is a compiler of its own.
+(defn build-programs []
+  (let [all (programs)
+        started (Array.map &all (fn [file] (Command.start &(sh ./slarp com @file -o (built file) --target slarpos) 0 1 -1)))]
+    (do (foreach [pids &started] (must (Command.wait pids)))
+        ; What bin/native puts under each program that it makes.
+        (must (run ./slarp com "slarpos/lib/start.slarp" -o "build/slarpos/start" --target slarpos)))))
+
+; Put a file in the image: a line with its name and its size, and then what is in it. Nothing in a folder.
+(defn pack [all name data]
+  (String.append (join &[all name (str " ") (Int.to-string (Array.length &data)) (str "\n")]) &data))
+
+; The files that the system starts with.
+(defn files []
+  (let [all (str "")]
+    (do (foreach [folder &(lines &(output (sh sh -c "find apps examples std src tests slarpos -type d | sed 's|^slarpos/etc|etc|; s|$|/|' | sort; echo bin/; echo lib/; echo tmp/")))]
+          (set! all (pack all @folder (str ""))))
+        (foreach [file &(programs)]
+          (let [name (short file)]
+            (set! all (pack all (if (String.= &name &(str "init")) @&name (String.append (str "bin/") &name))
+                            (contents &(built file))))))
+        (set! all (pack all (str "lib/start") (contents &(str "build/slarpos/start"))))
+        ; The sources too, so that it can make its own programs.
+        (foreach [file &(lines &(output (sh find "apps" "examples" "std" "src" "tests" "slarpos" -type f)))]
+          (when (not (String.at file (- (Array.length file) 3) &(str ".md")))
+            (set! all (pack all (if (String.at file 0 &(str "slarpos/etc/")) (String.slice file 8 (Array.length file)) @file)
+                            (contents file)))))
+        all)))
+
+(defn build []
+  (do (must (run mkdir -p "build/slarpos/bin"))
+      (build-programs)
+      (assert (write-file "build/slarpos/files" &(files)) "cannot write the files of the image")
+      (must (run ./slarp com "slarpos/kernel.slarp" -o "build/slarpos/slarpos.img" --target pi4))))
+
+; ------------------------------------------------------------ tests
+
+; Programs of tests/ that need what SlarpOS does not have: other programs of the system, or more of C.
+(defn elsewhere []
+  (lines &(str "cache\ncapabilities\ncommands\nfreestanding\nnumbers\noutside\nprocess\nresults\nsafe")))
+
+; Where the last line of this text starts.
+(defn last-line [text]
+  (let [at 0 next 0]
+    (do (while (>= next 0) (do (set! at next) (set! next (String.find text &(str "\n") next)) (when (>= next 0) (set! next (+ next 1)))
+                               (when (>= next (Array.length text)) (set! next -1))))
+        at)))
+
+; The other ones, compiled and run there. Each has to say what it says on this system, which is in its .out file.
+(defn programs-session []
+  (let [all (str "...\n/> mkdir build\n") skip (elsewhere)]
+    (do (foreach [file &(lines &(output (sh sh -c "ls tests/*.out")))]
+          (let [name (String.slice file 6 (- (Array.length file) 4)) text (contents file)
+                left-out (Array.reduce &skip false (let [n &name] (fn [yes s] (or yes (String.= s n)))))
+                at (last-line &text) end (if (String.at &text at &(str "exit ")) at -1)]
+            (when (not left-out)
+              (set! all (join &[all (str "/> slarp tests/") @&name (str ".slarp\n")
+                                (cond (< end 0) (String.replace &text &(str "trapped\n") &(str "stopped: index out of bounds\nended with 1\n"))
+                                      (String.at &text end &(str "exit 0\n")) (String.slice &text 0 end)
+                                      (String.append (String.slice &text 0 end) &(String.replace &(String.slice &text end (Array.length &text)) &(str "exit") &(str "ended with"))))])))))
+        (String.append all &(str "/> off\n")))))
+
+(defn play [name session]
+  (do (print "[TEST] ") (String.print name) (println "")
+      (Session.play &(Session.parse session) tested)))
+
+; All sessions, or only those with one of these words in their name.
+(defn test [words]
+  (let [bad 0 wanted (fn [name] (or (= (Array.length words) 0) (Array.reduce words false (fn [yes w] (or yes (>= (String.find name w 0) 0))))))]
+    (do (foreach [file &(lines &(output (sh sh -c "ls slarpos/tests/*.session")))]
+          (when (wanted file) (when (not (play file &(contents file))) (set! bad (+ bad 1)))))
+        (when (wanted &(str "programs")) (when (not (play &(str "programs of tests/") &(programs-session))) (set! bad (+ bad 1))))
+        (if (= bad 0) (println "ok: SlarpOS does what it should") (do (print-int bad) (println " sessions FAILED")))
+        (if (= bad 0) 0 1))))
+
+; ------------------------------------------------------------ in the emulator
+
+; With a screen the window has that, and this terminal is the serial port.
+(defn machine [screen]
+  (if screen
+    (sh qemu-system-aarch64 -M raspi4b -kernel "build/slarpos/slarpos.img" -no-reboot -serial stdio)
+    (sh qemu-system-aarch64 -M raspi4b -kernel "build/slarpos/slarpos.img" -no-reboot -serial "mon:stdio" -display none)))
+; For a test: the serial port is stdin and stdout, and the monitor is two pipes.
+(defn tested []
+  (sh qemu-system-aarch64 -M raspi4b -kernel "build/slarpos/slarpos.img" -no-reboot -display none
+      -serial stdio -monitor "pipe:build/slarpos/monitor"))
+
+(defn usage []
+  (do (eprint "usage: ./slarpos/build.slarp [COMMAND], from the root of the repository
+  build     make build/slarpos/slarpos.img (default)
+  run       and start it in QEMU, with a screen. This terminal is the serial port
+  serial    the same without a screen
+  test [WORD ...]
+            play the sessions of slarpos/tests, and run the programs of tests/ there.
+            With words, only those with one of them in their name
+")
+      (exit 2)))
+
+(defn main [argc argv]
+  (let [command (str (if (> argc 1) (Pointer.get argv 1) "build")) is (let [c &command] (fn [s] (String.= c &(str s))))]
+    (cond (is "build") (do (build) 0)
+          (is "run") (do (build) (Command.run (machine true)))
+          (is "serial") (do (build) (Command.run (machine false)))
+          (is "test") (do (build) (test &(Array.map &(Array.range 2 (Int.max argc 2)) (fn [i] (str (Pointer.get argv @i))))))
+          (do (usage) 2))))

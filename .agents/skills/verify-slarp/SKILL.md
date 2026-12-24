@@ -15,14 +15,17 @@ A new worktree has no `./slarp` yet: make it with the command in `README.md`.
 | 3 | `./nob.slarp mutants` (2 min, then 20 s) | `ok: N of N mutants killed` |
 | 4 | `./nob.slarp lean` (25 s, `elan`) | `ok: N programs, 0 differences` |
 | 5 | `./nob.slarp docs-test` | `ok: N programs in N pages` |
-| 6 | `./slarp x.slarp; echo $?` | The output and exit code you expect from a program that uses your change |
+| 6 | `./nob.slarp os-test` (20 s, `lld` and `qemu`) | `ok: SlarpOS does what it should` |
+| 7 | `./slarp x.slarp; echo $?` | The output and exit code you expect from a program that uses your change |
 
-CI runs `./nob.slarp` with `test`, `mutants`, `lean`, `docs-test` and `check-bootstrap` on arm64 Linux.
+CI runs `./nob.slarp` with `test`, `mutants`, `lean`, `docs-test`, `check-bootstrap` and `os-test` on arm64 Linux.
+Step 6 is for changes to `slarpos/`, to the code that the compiler generates, and to `std/`. Its back end in `slarpos/native/` reads that code as text:
+an instruction that is new there has to be added in `lines.slarp`.
 Steps 3 and 4 are for changes to types, moves, borrows, scopes, drops, their tests or `formal/`.
 
 ## Run a part
 
-While you work on one thing, run only what is about it. Run all six steps before you say it works.
+While you work on one thing, run only what is about it. Run all seven steps before you say it works.
 
 | Run | Runs only |
 | --- | --- |
@@ -31,6 +34,7 @@ While you work on one thing, run only what is about it. Run all six steps before
 | `./nob.slarp test errors "private outside"` | The cases that expect that error. |
 | `./nob.slarp mutants borrow` | The mutants with that in their name. |
 | `./nob.slarp docs-test modules` | The programs of the pages with that in their path. |
+| `./nob.slarp os-test shell` | The sessions of `slarpos/tests/` with that in their name. `programs` is for the programs of `tests/`, compiled and run on SlarpOS. |
 
 Nothing is made twice, so a second run is quicker than the first.
 
@@ -52,6 +56,8 @@ The tests are programs in `tests/`, and what they check is mostly data.
 - A function in `std/` that calls C: nothing, if it is not for safe code. `tests/authority.slarp` finds it, and fails if safe code can use it. If it should be, `(offer ...)` it and add it to `exceptions` in that file, with a reason and all C functions it ends up in.
 - What safe code can do with a `Files` or `Programs`: `tests/safe/agent.slarp`, which `tests/capabilities.slarp` runs.
 - Something about the `slarp` command: `special-checks` in `tests/run.slarp`. About `check`, `sigs`, `eval` or `test`: `tests/commands.slarp`, whose output has to be `tests/commands.out`.
+
+- Something about SlarpOS: a session in `slarpos/tests/`, exactly as you would see it. The top of `slarpos/test.slarp` says how.
 
 A new checker rule also needs an entry in `tests/mutants.md` that removes the rule. If the model covers that part of the language, change `check` in `formal/Slarp/Model.lean` and repair the proof.
 
@@ -86,8 +92,9 @@ Nothing covers these.
 - the trap when `alloc` returns null
 - a full disk, or a system without room for a process, for `Files.write` and `Programs.output`
 - the compiler's table limits in `check-room`
+- the example of a kernel in `docs/freestanding.md` is only compiled. Boot it by hand after a change to it
 - integer division by zero in trusted code. In safe code it stops the program, and `tests/safe.slarp` covers that
-- a program that runs on a machine without an operating system. It is only compiled for one
+- a real Raspberry Pi 4. SlarpOS only ran in the emulator, which shows no mistakes with caches
 - `asm` for another processor than aarch64
 - 64-bit overflow
 - platforms other than arm64 macOS and arm64 Linux

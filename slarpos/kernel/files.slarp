@@ -1,0 +1,192 @@
+; The files. All of them are in memory: they come out of the image when the machine starts, and what
+; changes is gone when it stops. A name is the whole path without a / in front, and the first one, "", is the folder
+; that everything is in.
+
+; Every file ever made has a number of its own. So a permission for one that was removed does not
+; become one for what has its place now. 0 is a place without a file.
+;
+; What is in a file is cut in pieces of one size, the last one shorter. So memory that one file gives back
+; fits any other, and an app that writes until there is no room finds that out, and not the kernel.
+(deftype File [id Int name (Array Byte) pieces (Array (Array Byte)) size Int folder Bool])
+
+(defmodule Files
+  (private is-child clean none nothing piece used most most-files longest last-slash)
+
+  (def piece 4096)                                     ; bytes
+  (def last-id 0)
+  (def used 0)                                         ; pieces, of all of them
+  ; With these limits all files together stay below 100 MB, how ever they grew. The kernel has 128.
+  (def most 12000)                                     ; pieces
+  (def most-files 4096)
+  (def longest 255)                                    ; of a name, that is a whole path
+
+  (sig nothing (Fn [] (Array (Array Byte))))
+  (defn nothing [] [])
+
+  (sig none (Fn [] (Array File)))
+  (defn none [] (do (set! last-id 1) [(File.init 1 (String.from-cstr "") (nothing) 0 true)]))
+
+  ; A path that an app gave, below this folder. There is nothing to go up with: `..` is
+  ; not a name, so what is outside of the folder has none.
+  (sig clean (Fn [(Ref (Array Byte)) (Ref (Array Byte))] (Maybe (Array Byte))))
+  (defn clean [folder path]
+    (let [parts (String.split path \/) whole @folder ok true i 0]
+      (do (while (< i (Array.length &parts))
+            (let [part (Array.nth &parts i)]
+              (do (cond (or (= (Array.length part) 0) (String.= part &[\.])) ()
+                        (String.= part &[\. \.]) (set! ok false)
+                        (do (when (> (Array.length &whole) 0) (set! whole (Array.push-back whole \/)))
+                            (set! whole (String.append whole part))))
+                  (set! i (+ i 1)))))
+          (if ok (Maybe.Just whole) (Maybe.Nothing)))))
+
+  (sig find (Fn [(Ref (Array File)) (Ref (Array Byte))] Int))
+  (defn find [files name]
+    (let [i 0 found -1]
+      (do (while (and (< found 0) (< i (Array.length files)))
+            (let [f (Array.nth files i)]
+              (do (when (and (/= @(File.id f) 0) (String.= (File.name f) name)) (set! found i))
+                  (set! i (+ i 1)))))
+          found)))
+
+  ; The file that this path means, or an error.
+  (sig locate (Fn [(Ref (Array File)) Int (Ref (Array Byte))] Int))
+  (defn locate [files folder path]
+    (match (clean (File.name (Array.nth files folder)) path)
+      (Maybe.Nothing) Call.missing
+      (Maybe.Just name) (let [i (find files &name)] (if (< i 0) Call.missing i))))
+
+  ; Is this the name of something in that folder, and not deeper?
+  (sig is-child (Fn [(Ref (Array Byte)) (Ref (Array Byte))] Bool))
+  (defn is-child [folder name]
+    (let [n (Array.length folder) start (if (= n 0) 0 (+ n 1))]
+      (and (and (> (Array.length name) start) (String.at name 0 folder))
+           (and (or (= n 0) (= @(Array.nth name n) \/)) (< (String.find name &[\/] start) 0)))))
+
+  ; Make a file or a folder without anything in it. Returns its place, or an error.
+  (deftype Made (At [(Array File) Int]))
+  (sig make (Fn [(Array File) Int (Ref (Array Byte)) Bool] Made))
+  (defn make [files folder path is-folder]
+    (match (clean (File.name (Array.nth &files folder)) path)
+      (Maybe.Nothing) (Made.At files Call.missing)
+      (Maybe.Just name)
+      (let [slash (last-slash &name) parent (find &files &(String.slice &name 0 (Int.max slash 0)))]
+        (cond (or (= (Array.length &name) 0) (>= (find &files &name) 0)) (Made.At files Call.wrong)
+              (> (Array.length &name) longest) (Made.At files Call.wrong)
+              (< parent 0) (Made.At files Call.missing)
+              (not @(File.folder (Array.nth &files parent))) (Made.At files Call.missing)
+              (let [place 0 all files]
+                (do (while (and (< place (Array.length &all)) (/= @(File.id (Array.nth &all place)) 0))
+                      (set! place (+ place 1)))
+                    (if (>= place most-files)
+                      (Made.At all Call.no-room)
+                      (do (set! last-id (+ last-id 1))
+                          (let [new (File.init last-id name (nothing) 0 is-folder)]
+                            (set! all (if (= place (Array.length &all)) (Array.push-back all new) (Array.aset all place new))))
+                          (Made.At all place)))))))))
+
+  (sig last-slash (Fn [(Ref (Array Byte))] Int))
+  (defn last-slash [name]
+    (let [i (- (Array.length name) 1)]
+      (do (while (and (>= i 0) (/= @(Array.nth name i) \/)) (set! i (- i 1))) i)))
+
+  (sig is-empty (Fn [(Ref (Array File)) Int] Bool))
+  (defn is-empty [files folder]
+    (let [name (File.name (Array.nth files folder))]
+      (Array.reduce files true (fn [empty f] (and empty (or (= @(File.id f) 0) (not (is-child name (File.name f)))))))))
+
+  (sig remove (Fn [(Array File) Int] (Array File)))
+  (defn remove [files place]
+    (do (set! used (- used (Array.length (File.pieces (Array.nth &files place)))))
+        (Array.aset files place (File.init 0 (the (Array Byte) []) (nothing) 0 false))))
+
+  ; What reading a folder gives: a line for each name, with a / behind that of a folder and the
+  ; size behind that of a file.
+  (sig list (Fn [(Ref (Array File)) Int] (Array Byte)))
+  (defn list [files folder]
+    (let [name (File.name (Array.nth files folder)) text (the (Array Byte) []) i 0]
+      (do (while (< i (Array.length files))
+            (let [f (Array.nth files i) start (+ (last-slash (File.name f)) 1)]
+              (do (when (and (/= @(File.id f) 0) (is-child name (File.name f)))
+                    (do (set! text (String.append text &(String.slice (File.name f) start (Array.length (File.name f)))))
+                        (set! text (if @(File.folder f)
+                                     (String.append-cstr text "/")
+                                     (String.append (String.append-cstr text "\t")
+                                                    &(Int.to-string @(File.size f)))))
+                        (set! text (String.append-cstr text "\n"))))
+                  (set! i (+ i 1)))))
+          text)))
+
+  ; Byte i, that has to be there.
+  (sig byte (Fn [(Ref File) Int] Byte))
+  (defn byte [f i] @(Array.nth (Array.nth (File.pieces f) (/ i piece)) (mod i piece)))
+
+  ; Copy `len` bytes from `from` on to the memory of an app. False if the file or the app does not have all of that.
+  (sig put! (Fn [(Ref Space.Space) Int (Ref File) Int Int] Bool))
+  (defn put! [space address f from len]
+    (let [done 0 ok (and (and (>= from 0) (>= len 0)) (<= len (- @(File.size f) from)))]
+      (do (while (and ok (< done len))
+            (let [at (+ from done) start (mod at piece) n (Int.min (- len done) (- piece start))]
+              (do (set! ok (Space.put! space (+ address done) (Array.nth (File.pieces f) (/ at piece)) start n))
+                  (set! done (+ done n)))))
+          ok)))
+
+  ; Can `len` bytes be written there?
+  (sig has-room (Fn [(Ref File) Int Int] Bool))
+  (defn has-room [f at len]
+    (let [size (Int.max @(File.size f) (+ (Int.min at @(File.size f)) len))]
+      (<= (+ used (- (/ (+ size (- piece 1)) piece) (Array.length (File.pieces f)))) most)))
+
+  ; Put bytes in a file, from `at` on or else behind the last one. What is there already is replaced.
+  (sig write (Fn [(Array File) Int Int (Ref (Array Byte))] (Array File)))
+  (defn write [all place at bytes]
+    (let [files all pieces (replace! (File.pieces (Array.nth &files place)) (nothing)) before (Array.length &pieces)
+          size @(File.size (Array.nth &files place)) to (Int.min at size) i 0]
+      (do (while (< i (Array.length bytes))
+            (let [p (/ to piece) start (mod to piece) end (+ i (Int.min (- (Array.length bytes) i) (- piece start)))]
+              (do (when (= p (Array.length &pieces)) (set! pieces (Array.push-back pieces (the (Array Byte) []))))
+                  (let [part (replace! (Array.nth &pieces p) (the (Array Byte) []))]
+                    (do (while (< i end)
+                          (let [b @(Array.nth bytes i) j (mod to piece)]
+                            (do (if (< j (Array.length &part)) (Array.aset! &part j b) (set! part (Array.push-back part b)))
+                                (set! to (+ to 1))
+                                (set! i (+ i 1)))))
+                        (replace! (Array.nth &pieces p) part)
+                        ())))))
+          (set! used (+ used (- (Array.length &pieces) before)))
+          (File.set-size! (Array.nth &files place) (Int.max size to))
+          (replace! (File.pieces (Array.nth &files place)) pieces)
+          files)))
+
+  (sig empty (Fn [(Array File) Int] (Array File)))
+  (defn empty [all place]
+    (let [files all old (replace! (File.pieces (Array.nth &files place)) (nothing))]
+      (do (set! used (- used (Array.length &old)))
+          (File.set-size! (Array.nth &files place) 0)
+          files)))
+
+  ; ---- what comes with the image: a line with a name and a size for each, and then its bytes
+
+  (sig from-image (Fn [] (Array File)))
+  (defn from-image []
+    (let [files (none) at 0]
+      (do (while (< at Image.size)
+            (let [name (the (Array Byte) []) size 0 pieces (nothing) i 0]
+              (do (while (/= (Image.byte at) \space)
+                    (do (set! name (Array.push-back name (Image.byte at))) (set! at (+ at 1))))
+                  (set! at (+ at 1))
+                  (while (/= (Image.byte at) \newline)
+                    (do (set! size (+ (* 10 size) (- (Byte.to-int (Image.byte at)) 48))) (set! at (+ at 1))))
+                  (set! at (+ at 1))
+                  (while (< i size)
+                    (let [part (the (Array Byte) []) end (Int.min size (+ i piece))]
+                      (do (while (< i end)
+                            (do (set! part (Array.push-back part (Image.byte (+ at i)))) (set! i (+ i 1))))
+                          (set! pieces (Array.push-back pieces part)))))
+                  (set! at (+ at size))
+                  (set! last-id (+ last-id 1))
+                  (set! used (+ used (Array.length &pieces)))
+                  (let [folder (= @(Array.nth &name (- (Array.length &name) 1)) \/)
+                        short (if folder (String.slice &name 0 (- (Array.length &name) 1)) name)]
+                    (set! files (Array.push-back files (File.init last-id short pieces size folder)))))))
+          files))))

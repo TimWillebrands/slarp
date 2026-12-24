@@ -1,0 +1,130 @@
+; slarp FILE [ARGUMENT ...]: compile a Slarp program here, and run it. The same words as on other systems:
+;   slarp com FILE [-o OUT]    make a program of it, to start with ./OUT
+;   slarp check FILE           only look for errors
+;   slarp mlir FILE            what the compiler makes of it
+; The compiler, bin/slarpc, sends its MLIR through a channel to bin/native, which writes the program.
+(include "std.slarp")
+(include "../lib/os.slarp")
+(use OS)
+
+; What this program got, and lends to the ones that it starts.
+(deftype Given [all Folder.Folder here Folder.Folder keys Keys.Keys text Text.Text])
+
+(defmodule Slarp
+  (private str is start wait open last-end front back made without-end)
+
+  (sig str (Fn [(Ptr Byte)] (Array Byte)))
+  (defn str [s] (String.from-cstr s))
+  (sig is (Fn [(Ref (Array Byte)) (Ptr Byte)] Bool))
+  (defn is [a b] (String.= a &(str b)))
+
+  (sig start (Fn [(Ref Given) (Array (Array Byte)) Gift.Gift Gift.Gift] (Result App.App Problem)))
+  (defn start [mine words in out]
+    (App.start (Given.all mine) &words
+               &[in out (Text.gift (Given.text mine)) (Folder.gift (Given.here mine)) (Folder.gift (Given.all mine))] 5))
+
+  ; The code that it ended with. If it was stopped, say why: that is 1.
+  (sig wait (Fn [(Ref App.App)] (Result Int Problem)))
+  (defn wait [app]
+    (try [code (App.wait app 0)]
+      (do (when (> code 255) (do (eprint "stopped: ") (eprint (App.reason code)) (eprint "\n")))
+          (Result.Ok (if (> code 255) 1 code)))))
+
+  ; A path that starts with a / is seen from the folder that everything is in.
+  (sig open (Fn [(Ref Given) (Ref (Array Byte))] (Result File.File Problem)))
+  (defn open [mine file]
+    (if (String.at file 0 &[\/])
+      (File.to-read (Given.all mine) file)
+      (File.to-read (Given.here mine) file)))
+
+  ; Start the compiler on this file, with the MLIR to `out`.
+  (sig front (Fn [(Ref Given) (Ref (Array Byte)) Gift.Gift] (Result App.App Problem)))
+  (defn front [mine file out]
+    (try [source (open mine file)]
+      (start mine [(str "bin/slarpc") @file] (File.gift &source) out)))
+
+  (sig back (Fn [(Ref Given) (Ref (Array Byte)) Gift.Gift] (Result App.App Problem)))
+  (defn back [mine to in]
+    (try [out (File.to-write (Given.here mine) to)]
+      (start mine [(str "bin/native")] in (File.gift &out))))
+
+  (sig check (Fn [(Ref Given) (Ref (Array Byte))] (Result Int Problem)))
+  (defn check [mine file]
+    (try [ends (End.channel)]
+      (match ends
+        (End.Ends.Both a b)
+        (try [app (last-end mine file a)]
+          (do (while (match (End.receive &b 0) (Result.Ok _) true (Result.Err _) false) ()) ; nobody wants the MLIR
+              (wait &app))))))
+  ; `out` is dropped here, so the channel ends when the compiler does.
+  (sig last-end (Fn [(Ref Given) (Ref (Array Byte)) End.End] (Result App.App Problem)))
+  (defn last-end [mine file out] (front mine file (End.gift &out)))
+
+  (sig mlir (Fn [(Ref Given) (Ref (Array Byte))] (Result Int Problem)))
+  (defn mlir [mine file] (try [app (front mine file (Text.gift (Given.text mine)))] (wait &app)))
+
+  ; The two at the same time. This app keeps no end of the channel, so `native` sees where the MLIR ends.
+  (deftype Two (Both [App.App App.App]))
+  (sig made (Fn [(Ref Given) (Ref (Array Byte)) (Ref (Array Byte)) End.Ends] (Result Two Problem)))
+  (defn made [mine file to ends]
+    (match ends
+      (End.Ends.Both a b)
+      (try [compiler (front mine file (End.gift &a))
+            native (back mine to (End.gift &b))]
+        (Result.Ok (Two.Both compiler native)))))
+
+  ; 0 if `to` is a program now. Half a program does not stay.
+  (sig com (Fn [(Ref Given) (Ref (Array Byte)) (Ref (Array Byte))] (Result Int Problem)))
+  (defn com [mine file to]
+    (try [ends (End.channel)
+          two (made mine file to ends)]
+      (match two
+        (Two.Both compiler native)
+        (try [a (wait &compiler)
+              b (wait &native)]
+          (let [code (if (= a 0) b a)]
+            (do (when (/= code 0) (do (Folder.remove (Given.here mine) to) ()))
+                (Result.Ok code)))))))
+
+  ; It gets the keys, the text and this folder, and nothing else.
+  (sig go (Fn [(Ref Given) (Array (Array Byte))] (Result Int Problem)))
+  (defn go [mine words]
+    (let [to (str ".slarp-run") file @(Array.nth &words 0)]
+      (try [code (com mine &file &to)]
+        (if (/= code 0)
+          (Result.Ok code)
+          (let [app (App.start (Given.here mine) &(Array.aset words 0 @&to)
+                               &[(Keys.gift (Given.keys mine)) (Text.gift (Given.text mine)) (Text.gift (Given.text mine))
+                                 (Folder.gift (Given.here mine))] 5)]
+            (do (Folder.remove (Given.here mine) &to)
+                (try [running app] (wait &running))))))))
+
+  ; a/b.slarp becomes a/b.
+  (sig without-end (Fn [(Ref (Array Byte))] (Array Byte)))
+  (defn without-end [file]
+    (let [n (Array.length file)]
+      (if (and (> n 6) (String.at file (- n 6) &(str ".slarp"))) (String.slice file 0 (- n 6)) (String.append @file &(str ".out")))))
+
+  (sig usage (Fn [] (Result Int Problem)))
+  (defn usage []
+    (do (eprint "usage: slarp FILE [ARGUMENT ...]    com FILE [-o OUT]    check FILE    mlir FILE\n") (Result.Ok 2)))
+
+  (sig run (Fn [(Ref Given) (Array (Array Byte))] (Result Int Problem)))
+  (defn run [mine words]
+    (let [n (Array.length &words) first (if (> n 0) @(Array.nth &words 0) (str ""))]
+      (cond (= n 0) (usage)
+            (and (is &first "check") (= n 2)) (check mine (Array.nth &words 1))
+            (and (is &first "mlir") (= n 2)) (mlir mine (Array.nth &words 1))
+            (and (is &first "com") (= n 2)) (com mine (Array.nth &words 1) &(without-end (Array.nth &words 1)))
+            (and (is &first "com") (and (= n 4) (is (Array.nth &words 2) "-o")))
+            (com mine (Array.nth &words 1) (Array.nth &words 3))
+            (or (is &first "com") (or (is &first "check") (is &first "mlir"))) (usage)
+            (go mine words)))))
+
+(sig main (Fn [Int (Ptr (Ptr Byte))] Int))
+(defn main [argc argv]
+  (let [mine (Given.init (Folder.all) (Folder.mine) (Keys.mine) (Text.mine))
+        words (Array.map &(Array.range 1 argc) (fn [i] (String.from-cstr (Pointer.get argv @i))))]
+    (match (Slarp.run &mine words)
+      (Result.Ok code) code
+      (Result.Err why) (do (eprint "slarp: ") (eprint (because &why)) (eprint "\n") 1))))

@@ -1,0 +1,181 @@
+; Play a session with SlarpOS in the emulator, and compare what it says. For build.slarp.
+;
+; A file in tests/ is such a session as you would see it: what the machine writes, and behind each prompt what you
+; type. The machine starts for each file again. Colours are not compared. These lines are something else:
+;
+;   ...               any lines, or none
+;   ; text            only before the first line of the machine: what this is about
+;   @wait MS          wait, while a program runs
+;   @keys KEYS        press these. ^C is ctrl-c, ^[ is escape, ^? is backspace
+;   @type KEYS        press these at the prompt above this line, instead of what is written behind it
+;   @screen NUMBER    this has to come on the screen, within 20 seconds: a sum over all of its pixels
+(defmodule Session
+  (private str is number-of time-limit wrong until-prompt plain press keys screen-sum same-lines is-prompt)
+
+  (register sleep-us (Fn [Int] Int) "usleep")
+  (register c-read (Fn [Int (Ptr Byte) Int] Int) "read")
+  (register os-kill (Fn [Int Int] Int) "kill")
+  (private sleep-us c-read os-kill)
+
+  (sig str (Fn [(Ptr Byte)] (Array Byte)))
+  (defn str [s] (String.from-cstr s))
+  (sig is (Fn [(Ref (Array Byte)) Int (Ptr Byte)] Bool))
+  (defn is [line at s] (String.at line at &(str s)))
+  (sig number-of (Fn [(Ref (Array Byte)) Int] Int))
+  (defn number-of [line at] (Maybe.or (String.to-int &(String.slice line at (Array.length line))) 0))
+
+  ; What is said and done between one prompt and the next.
+  (deftype Step [prompt (Array Byte) typed (Array Byte) actions (Array (Array Byte)) said (Array (Array Byte))])
+
+  ; Where the prompt in this line ends: "/a/b> ". 0 if it has none.
+  (sig is-prompt (Fn [(Ref (Array Byte))] Int))
+  (defn is-prompt [line]
+    (let [end (String.find line &(str "> ") 0)]
+      (if (and (is line 0 "/") (and (> end 0) (< (String.find line &(str " ") 0) (+ end 2)))) (+ end 2) 0)))
+
+  (sig parse (Fn [(Ref (Array Byte))] (Array Step)))
+  (defn parse [file]
+    (let [steps (the (Array Step) []) prompt (str "") typed (str "") actions (the (Array (Array Byte)) [])
+          said (the (Array (Array Byte)) []) all (String.split file \newline)]
+      (do (foreach [line &all]
+            (let [end (is-prompt line)]
+              (cond (> end 0)
+                    (do (set! steps (Array.push-back steps (Step.init prompt typed actions said)))
+                        (set! prompt (String.slice line 0 end))
+                        (set! typed (String.append (String.slice line end (Array.length line)) &(str "\n")))
+                        (set! actions (the (Array (Array Byte)) []))
+                        (set! said (the (Array (Array Byte)) [])))
+                    (is line 0 "@type ") (set! typed (String.append (keys &(String.slice line 6 (Array.length line))) &(str "\n")))
+                    (is line 0 "@") (set! actions (Array.push-back actions @line))
+                    (and (= (Array.length &steps) 0) (is line 0 "; ")) ()
+                    (set! said (Array.push-back said @line)))))
+          (Array.push-back steps (Step.init prompt typed actions said)))))
+
+  ; ^C and so on, as the byte that it is.
+  (sig keys (Fn [(Ref (Array Byte))] (Array Byte)))
+  (defn keys [s]
+    (let [out (str "") i 0]
+      (do (while (< i (Array.length s))
+            (let [c @(Array.nth s i)]
+              (if (and (= c \^) (< (+ i 1) (Array.length s)))
+                (do (set! out (Array.push-back out (cast Byte (bit-xor (cast Int @(Array.nth s (+ i 1))) 64)))) (set! i (+ i 2)))
+                (do (set! out (Array.push-back out c)) (set! i (+ i 1))))))
+          out)))
+
+  ; ------------------------------------------------------------ the machine
+
+  (def time-limit 120)                 ; seconds for a whole session
+  (def room (static Byte 65536))
+  (private room)
+
+  ; Without the colours, and a line ends as it does here.
+  (sig plain (Fn [(Ref (Array Byte))] (Array Byte)))
+  (defn plain [s]
+    (let [out (str "") i 0 n (Array.length s)]
+      (do (while (< i n)
+            (let [c @(Array.nth s i)]
+              (cond (= c \return) (set! i (+ i 1))
+                    (= c 27u8) (do (while (and (< i n) (not (let [x @(Array.nth s i)] (or (and (>= x \a) (<= x \z)) (and (>= x \A) (<= x \Z))))))
+                                     (set! i (+ i 1)))
+                                   (set! i (+ i 1)))
+                    (do (set! out (Array.push-back out c)) (set! i (+ i 1))))))
+          out)))
+
+  ; Read until there is a prompt, or until the machine stops.
+  (sig until-prompt (Fn [Int] (Array Byte)))
+  (defn until-prompt [from]
+    (let [all (str "") mark (str "\e[0m> ") going true]
+      (do (while going
+            (let [n (c-read from room 65536)]
+              (do (when (<= n 0) (set! going false))
+                  (for [i 0 n] (set! all (Array.push-back all (Pointer.get room i))))
+                  (when (and (>= (Array.length &all) 6) (String.at &all (- (Array.length &all) 6) &mark)) (set! going false)))))
+          all)))
+
+  (sig press (Fn [Int (Ref (Array Byte))] Unit))
+  (defn press [to s] (do (os-write to (Array.unsafe-raw s) (Array.length s)) ()))
+
+  ; The monitor of QEMU writes the screen in a file. It is done when it asks for the next command.
+  (sig screen-sum (Fn [] Int))
+  (defn screen-sum []
+    (let [to (file-create "build/slarpos/monitor.in") from (file-open "build/slarpos/monitor.out") sum 5381 seen (str "")]
+      (do (press to &(str "screendump build/slarpos/screen.ppm\nprint 1234\n"))
+          (while (< (String.find &seen &(str "0x4d2") 0) 0)
+            (let [n (c-read from room 65536)]
+              (do (when (<= n 0) (panic "the monitor of the emulator is gone"))
+                  (for [i 0 n] (set! seen (Array.push-back seen (Pointer.get room i)))))))
+          (os-close to)
+          (os-close from)
+          (match (read-file "build/slarpos/screen.ppm")
+            (Maybe.Nothing) (panic "the emulator made no picture of the screen")
+            (Maybe.Just data) (foreach [b &data] (set! sum (mod (+ (* sum 33) (cast Int @b)) 1000000007))))
+          sum)))
+
+  ; ------------------------------------------------------------ compare
+
+  ; Do these lines fit, from i and j on? ... fits any number of them.
+  (sig same-lines (Fn [(Ref (Array (Array Byte))) Int (Ref (Array (Array Byte))) Int] Bool))
+  (defn same-lines [want i got j]
+    (cond (= i (Array.length want)) (= j (Array.length got))
+          (and (= (Array.length (Array.nth want i)) 3) (is (Array.nth want i) 0 "..."))
+          (or (same-lines want (+ i 1) got j) (and (< j (Array.length got)) (same-lines want i got (+ j 1))))
+          (and (< j (Array.length got))
+               (and (String.= (Array.nth want i) (Array.nth got j)) (same-lines want (+ i 1) got (+ j 1))))))
+
+  (sig wrong (Fn [(Ptr Byte) (Ref Step) (Ref (Array (Array Byte)))] Unit))
+  (defn wrong [what step got]
+    (do (println what)
+        (print "  ") (String.print (Step.prompt step)) (String.print (Step.typed step)) (println "")
+        (println "  expected:")
+        (foreach [l (Step.said step)] (do (print "    ") (String.print l) (println "")))
+        (println "  but it said:")
+        (foreach [l got] (do (print "    ") (String.print l) (println "")))))
+
+  ; Play these steps. True if all of it was as it should be, and the machine ended well.
+  (sig play (Fn [(Ref (Array Step)) (Fn [] Command)] Bool))
+  (defn play [steps machine]
+    (let [good true]
+      (do (run rm -f "build/slarpos/monitor.in" "build/slarpos/monitor.out")
+          (run mkfifo "build/slarpos/monitor.in" "build/slarpos/monitor.out")
+          (pipe-open)
+          (let [keys-out pipe-out keys-in pipe-in]
+            (do (pipe-open)
+                (let [text-out pipe-out text-in pipe-in]
+                  (do (set! cmd-timeout time-limit)
+                      (let [pids (Command.start &(machine) keys-out text-in keys-in) n (Array.length steps)]
+                        (do (os-close keys-out)
+                            (os-close text-in)
+                            (set! cmd-timeout 0)
+                            (for [i 0 n]
+                              (when good
+                                (let [step (Array.nth steps i)]
+                                  (do (press keys-in (Step.typed step))
+                                      (foreach [a (Step.actions step)]
+                                        (cond (is a 0 "@wait ") (do (sleep-us (* 1000 (number-of a 6))) ())
+                                              (is a 0 "@keys ") (press keys-in &(keys &(String.slice a 6 (Array.length a))))
+                                              (is a 0 "@screen ")
+                                              (let [sum (screen-sum) tries 0]
+                                                (do (while (and (/= sum (number-of a 8)) (< tries 100))
+                                                      (do (sleep-us 200000) (set! sum (screen-sum)) (set! tries (+ tries 1))))
+                                                (when (/= sum (number-of a 8))
+                                                  (do (print "the screen is not as expected, see build/slarpos/screen.ppm: ")
+                                                      (print-int sum) (println "") (set! good false)))))
+                                              (panic "a line that starts with @ is not known")))
+                                      (let [raw (plain &(until-prompt text-out))
+                                            ; The first line is what was typed, and the last one is the next prompt.
+                                            from (if (= i 0) 0 (+ (String.find &raw &(str "\n") 0) 1))
+                                            got (String.split &(String.slice &raw from (Array.length &raw)) \newline)
+                                            last (Array.nth &got (- (Array.length &got) 1))
+                                            next (if (< (+ i 1) n) @(Step.prompt (Array.nth steps (+ i 1))) (str ""))
+                                            want (Array.push-back @(Step.said step) next)]
+                                        (when (not (same-lines (if (< (+ i 1) n) &want (Step.said step)) 0 &got 0))
+                                          (do (wrong "this is not as expected" step &got) (set! good false))))))))
+                            ; A machine that is still on is stopped by its time limit, which is too long to wait for.
+                            (when (not good) (foreach [pid &pids] (os-kill @pid 9)))
+                            (os-close keys-in)
+                            (let [code (Command.wait &pids)]
+                              (when (and good (/= code 0))
+                                (do (print "the machine did not end well: ") (print-int code) (println "") (set! good false))))
+                            (os-close text-out)
+                            good)))))))))
+  )

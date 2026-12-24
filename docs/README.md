@@ -20,7 +20,7 @@ Language
 
 Plans
 
-- [An operating system](os.md): the design of the one that Slarp is meant for, what was tried of it, and what is open
+- [An operating system](os.md): the design of the one that Slarp is meant for, what there is of it in [`slarpos/`](../slarpos), and what is open
 
 Look up
 

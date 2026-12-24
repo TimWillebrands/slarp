@@ -3,7 +3,7 @@
   (use Tables Output Diagnostics Nodes Numbers Types Infer.Terms Infer.Errors Infer.Syntax
        Infer.Functions Gen.Instructions Gen.Scope Gen.Ownership Gen.Drops Gen.Expressions Gen.Data
        Linker)
-  (private declare-var emit-array-type declare-static declare-def check-registered check-c-drops declare-fn
+  (private declare-var emit-array-type is-alignment is-static declare-static declare-def check-registered check-c-drops declare-fn
            form-name is-builtin-type declare-params check-inline add-field add-variant end-variant
            define-struct define-sum)
 
@@ -29,16 +29,31 @@
   (defn emit-array-type [len t]
     (do (emit "!llvm.array<") (emit-int len) (emit " x ") (emit-type t) (emit ">")))
 
-  (sig declare-static (Fn [Int Int Int Int] Unit))
-  (defn declare-static [f s t len]
-    (do (when (or (or (= t t-unit) (is-ref t)) (<= len 0)) (die (line-of f) "bad static"))
+  ; `align` is what its address has to be a multiple of, or 0 if the type says that.
+  (sig declare-static (Fn [Int Int Int Int Int] Unit))
+  (defn declare-static [f s t len align]
+    (do (when (or (or (= t t-unit) (is-ref t)) (or (<= len 0) (not (is-alignment align))))
+          (die (line-of f) "bad static"))
         (check-raw f t)
         (add-global s g-static (make-type ty-ptr t) (line-of f))
-        (emit "llvm.mlir.global internal ") (emit-link s) (emit "() : ")
+        (emit "llvm.mlir.global internal ") (emit-link s) (emit "() ")
+        (when (> align 0) (do (emit "{alignment = ") (emit-int align) (emit " : i64} ")))
+        (emit ": ")
         (emit-array-type len t)
         (emit " {\n  %z = llvm.mlir.zero : ") (emit-array-type len t)
         (emit "\n  llvm.return %z : ") (emit-array-type len t)
         (emit "\n}\n")))
+
+  ; A power of two that LLVM takes, or 0 for none.
+  (sig is-alignment (Fn [Int] Bool))
+  (defn is-alignment [n]
+    (let [m 1] (do (while (and (< m n) (< m 4294967296)) (set! m (* m 2))) (or (= n 0) (= n m)))))
+
+  ; Is this (static T n) or (static T n align), with numbers for both?
+  (sig is-static (Fn [Int] Bool))
+  (defn is-static [init]
+    (let [n (if (or (form-is init "static" 3) (form-is init "static" 4)) (next (next (value init))) 0)]
+      (and (/= n 0) (and (= (kind n) k-int) (or (= (next n) 0) (= (kind (next n)) k-int))))))
 
   (sig declare-def (Fn [Int Int Int] Unit))
   (defn declare-def [f s init]
@@ -46,9 +61,11 @@
           (= (kind init) k-number) (declare-var f s (node-type-of init) init)
           (= (kind init) k-byte) (declare-var f s t-byte init)
           (or (node-is init "true") (node-is init "false")) (declare-var f s t-bool init)
-          (and (form-is init "static" 3) (= (kind (next (next (value init)))) k-int))
-          (declare-static f s (parse-type (next (value init)))
-                          (value (next (next (value init)))))
+          (is-static init)
+          (let [n (next (next (value init)))]
+            (do (when (and (/= (next n) 0) (<= (value (next n)) 0)) (die (line-of f) "bad static"))
+                (declare-static f s (parse-type (next (value init))) (value n)
+                                (if (= (next n) 0) 0 (value (next n))))))
           (die (line-of f) "def needs a literal or (static T n)")))
 
   ; Calls assume that a result only points into an argument that has something of
@@ -119,13 +136,16 @@
           (arity f 2)
           (node-is head "defn")
           (arity f 3)
+          (node-is head "asm") ; instructions outside any function: see emit-module-start
+          (do (arity f 1)
+              (when (/= (kind name) k-str) (die (line-of f) "asm needs its text in quotes")))
           (node-is head "implement")
           (do (arity f 3)
               (when (/= name 0)
                 (do (expect-name (next name) (line-of f))
                     (expect-name (next (next name)) (line-of f)))))
           (die-sym (line-of f) "unknown top-level form" (value head))))
-      (expect-name (form-name f) (line-of f))))
+      (when (not (node-is (value f) "asm")) (expect-name (form-name f) (line-of f)))))
 
   ; The node with the name that top-level form f defines: what comes after its
   ; head, or for (deftype (Name parameters...) ...) the first in there.
@@ -138,7 +158,7 @@
   (defn declare [f]
     (let [head (value f) name (next head)]
       (when (not (or (or (node-is head "defn") (node-is head "deftype"))
-                     (or (node-is head "export") (node-is head "implement"))))
+                     (or (node-is head "asm") (or (node-is head "export") (node-is head "implement")))))
         (do
           (when (/= (Pointer.get sym-kind (value name)) g-none)
             (die-sym (line-of f) "already defined" (value name)))

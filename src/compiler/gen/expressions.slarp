@@ -1,7 +1,7 @@
 ; Code for expressions: checks types and ownership, and writes MLIR.
 (defmodule Gen.Expressions
   (use Tables Output Diagnostics Nodes Numbers Types Infer.Errors Infer.Expressions Instructions
-       Scope Ownership Drops Arrays Forms Closures Instances)
+       Scope Ownership Drops Arrays Data Forms Closures Instances)
   (private gen-string gen-symbol gen-copy gen-discard gen-loop shift-count)
 
   ; gen returns a value id. Arguments `a` are the first argument node.
@@ -251,6 +251,45 @@
                 (die-sym (line-of n) "cannot set!" s))
           0))))
 
+  ; The local that place a is in, or -1. A place is a field or an element of a local, at
+  ; any depth: (Array.nth &x i), (Point.x &p), (Point.x (Array.nth &x i)). Only the getters
+  ; count, as those point into what the local owns and nowhere else. A local can have the name
+  ; of a getter, and then it is what gets called.
+  (sig place-root (Fn [Int] Int))
+  (defn place-root [a]
+    (let [n a found -1 going true]
+      (do (while going
+            (cond (= (kind n) k-ref)
+                  (do (when (= (kind (value n)) k-sym) (set! found (lookup (value (value n)))))
+                      (set! going false))
+                  (and (and (= (kind n) k-list) (/= (value n) 0))
+                       (and (= (kind (value n)) k-sym)
+                            (and (< (lookup (value (value n))) 0) (is-getter (value (value n))))))
+                  (set! n (next (value n)))
+                  (set! going false)))
+          found)))
+
+  ; (replace! place value): puts value in the place, and gives what was there. It is
+  ; set! for a part of a local, except that nothing is dropped. So what holds for set! holds
+  ; here for that local: nobody may be looking into it, and it may borrow from more now.
+  (sig gen-replace (Fn [Int Int] Int))
+  (defn gen-replace [n a]
+    (let [e (place-root a) base arg-count]
+      (do
+        (when (or (< e 0) (= (kind a) k-ref)) (die (line-of n) "replace! needs a field or an element of a local"))
+        (when (not (Pointer.get env-mut e)) (die-sym (line-of n) "cannot set!" (Pointer.get env-sym e)))
+        (let [r (push-arg (gen a)) t (ty-arg (type-of r)) v (gen-as (next a) t (line-of n))]
+          (do
+            (set! arg-count base)
+            (when (or (managed t) (or (overlaps t) (borrows t))) (check-unborrowed e (line-of n)))
+            (when (>= (Pointer.get val-hi v) e)
+              (die (line-of n) "reference outlives the value it borrows"))
+            (widen-local e v)
+            (let [old (emit-load r t)]
+              (do (absorb-inner old r)
+                  (emit-store v r)
+                  old)))))))
+
   ; Either operand can determine the type. With two open terms, unify them
   ; and check each instance. For a non-number with no numeric neighbour,
   ; report the default integer type as before.
@@ -287,7 +326,8 @@
                                     (emit-binary t-bool "arith.cmpi " "eq," y (emit-const t -1)))]
               (set! bad (emit-binary t-bool "arith.ori" "" bad over))))
           (emit-if bad)
-          (emit "    \"llvm.intr.trap\"() : () -> ()\n  }\n"))))
+          (emit-trap trap-divide)
+          (emit "  }\n"))))
 
   (sig gen-arith (Fn [Int Int Int] Int))
   (defn gen-arith [n a h]

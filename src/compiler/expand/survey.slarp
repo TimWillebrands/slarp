@@ -21,7 +21,7 @@
         (or (or (or (sym-is s "deftype") (sym-is s "include"))
                 (or (sym-is s "defmodule") (sym-is s "use")))
             (or (or (or (sym-is s "private") (sym-is s "sealed")) (or (sym-is s "do") (sym-is s "include-safe")))
-                (or (or (sym-is s "defmacro") (sym-is s "defndynamic"))
+                (or (or (sym-is s "defmacro") (or (sym-is s "defndynamic") (sym-is s "opaque")))
                     (or (or (sym-is s "static") (sym-is s "offer")) (sym-is s "implement")))))))
 
   (sig ns-is-definition (Fn [Int] Bool))
@@ -89,26 +89,31 @@
                 (Pointer.set! ctx-last-use c use-count)
                 (set! name (next name)))))))
 
-  ; Form f says something about q, so there has to be one: ns-check-privates.
-  (sig ns-name-exists (Fn [Int Int] Unit))
-  (defn ns-name-exists [f q]
+  ; Form f, in context c, says something about q, so there has to be one: ns-check-privates.
+  (sig ns-name-exists (Fn [Int Int Int] Unit))
+  (defn ns-name-exists [f q c]
     (do (check-room private-count max-uses)
         (Pointer.set! private-sym private-count q)
         (Pointer.set! private-line private-count (line-of f))
+        (Pointer.set! private-ctx private-count (if (node-is (value f) "opaque") c 0))
         (set! private-count (+ private-count 1))))
 
-  ; (private name...)
+  ; (private name...), or (opaque name...) for types that everybody may name
   (sig ns-survey-private (Fn [Int Int] Unit))
   (defn ns-survey-private [f c]
     (let [name (next (value f))]
       (do (when (= name 0) (die (line-of f) "bad top-level form"))
-          (when (= (Pointer.get ctx-len c) 0) (die (line-of f) "private outside a module"))
+          (when (= (Pointer.get ctx-len c) 0)
+            (if (node-is (value f) "opaque")
+              (die (line-of f) "opaque outside a module")
+              (die (line-of f) "private outside a module")))
           (while (/= name 0)
             (let [q (if (= (kind name) k-sym) (ns-qualify c (value name)) 0)]
               (do (expect-name name (line-of f))
                   (when (> (Pointer.get ctx-len c) (Pointer.get ns-private q))
                     (Pointer.set! ns-private q (Pointer.get ctx-len c)))
-                  (ns-name-exists f q)
+                  (when (node-is (value f) "opaque") (Pointer.set! ns-opaque q true))
+                  (ns-name-exists f q c)
                   (set! name (next name))))))))
 
   ; (offer name...)
@@ -120,7 +125,7 @@
           (while (/= name 0)
             (do (expect-name name (line-of f))
                 (let [q (ns-qualify c (value name))]
-                  (do (Pointer.set! ns-offered q true) (ns-name-exists f q)))
+                  (do (Pointer.set! ns-offered q true) (ns-name-exists f q c)))
                 (set! name (next name)))))))
 
   ; (sealed)
@@ -191,7 +196,7 @@
               (let [child (next head)]
                 (while (/= child 0) (do (ns-survey child c) (set! child (next child)))))
               (node-is head "use") (ns-survey-use f c)
-              (node-is head "private") (ns-survey-private f c)
+              (or (node-is head "private") (node-is head "opaque")) (ns-survey-private f c)
               (node-is head "offer") (ns-survey-offer f c)
               (node-is head "sealed") (ns-survey-sealed f c)
               (or (node-is head "defmacro") (node-is head "defndynamic")) (ns-survey-macro f c)

@@ -160,7 +160,9 @@ shows without that. So the entries that say "Also without inference." get this c
 
 ```diff
 -(when (>= (Pointer.get val-hi v) e)
+-                      (die
 +(when false
++                      (die
 ```
 
 ## set!: borrows
@@ -1579,7 +1581,13 @@ Also without inference.
 ## macro: in the size of a static
 
 ```diff
--                            (when (/= (next t) 0) (mx-expand (next t) in-code))))))
+-                            (when (/= (next t) 0) (mx-expand (next t) in-code))
+```
+
+## macro: in the alignment of a static
+
+```diff
+-                            (when (/= (next (next t)) 0) (mx-expand (next (next t)) in-code))))))
 +                            ()))))
 ```
 
@@ -1648,13 +1656,13 @@ Also without inference.
 ## private: a macro's own
 
 ```diff
--          (when (and (>= found 0) (/= want as-module)) (ns-check-hidden found at line))
+-          (when (and (>= found 0) (/= want as-module)) (ns-check-hidden found at want line))
 ```
 
 ## use: a private name does not count
 
 ```diff
--                                (>= (ns-hidden q c) 0) (when (< kept 0) (set! kept q))
+-                                (>= (ns-hidden q c want) 0) (when (< kept 0) (set! kept q))
 ```
 
 ## use: a private name is still what is meant
@@ -1780,7 +1788,10 @@ Also without inference.
 ## private: in a module
 
 ```diff
--          (when (= (Pointer.get ctx-len c) 0) (die (line-of f) "private outside a module"))
+-          (when (= (Pointer.get ctx-len c) 0)
+-            (if (node-is (value f) "opaque")
+-              (die (line-of f) "opaque outside a module")
+-              (die (line-of f) "private outside a module")))
 ```
 
 ## private: needs a name
@@ -3638,7 +3649,7 @@ Also without inference.
 ## outside: an offer of nothing
 
 ```diff
--(do (Pointer.set! ns-offered q true) (ns-name-exists f q))
+-(do (Pointer.set! ns-offered q true) (ns-name-exists f q c))
 +(Pointer.set! ns-offered q true)
 ```
 
@@ -3647,4 +3658,141 @@ Also without inference.
 ```diff
 -(or (sym-is s "static") (sym-is s "offer"))
 +(sym-is s "static")
+```
+
+## replace!: only a part
+
+```diff
+-(or (< e 0) (= (kind a) k-ref))
++(< e 0)
+```
+
+## replace!: only through getters
+
+```diff
+-(and (< (lookup (value (value n))) 0) (is-getter (value (value n))))
++(< (lookup (value (value n))) 0)
+```
+
+## replace!: a local with the name of a getter
+
+```diff
+-(and (< (lookup (value (value n))) 0) (is-getter (value (value n))))
++(is-getter (value (value n)))
+```
+
+## replace!: a getter of a type
+
+```diff
+-(and (and (/= t 0) (= (Pointer.get sym-kind s) g-none))
+-               (>= (find-field t (+ (Pointer.get sym-off s) skip) (- (Pointer.get sym-len s) skip)) 0))
++(/= t 0)
+```
+
+## replace!: a local that can change
+
+```diff
+-        (when (not (Pointer.get env-mut e)) (die-sym (line-of n) "cannot set!" (Pointer.get env-sym e)))
+```
+
+## replace!: the place is in use
+
+```diff
+-(push-arg (gen a)) t (ty-arg
++(gen a) t (ty-arg
+```
+
+## replace!: borrow check
+
+```diff
+-            (when (or (managed t) (or (overlaps t) (borrows t))) (check-unborrowed e (line-of n)))
+```
+
+## replace!: borrower is borrowed
+
+```diff
+-(when (or (managed t) (or (overlaps t) (borrows t))) (check-unborrowed
++(when (managed t) (check-unborrowed
+```
+
+## replace!: older only
+
+```diff
+-(when (>= (Pointer.get val-hi v) e)
+-              (die
++(when false
++              (die
+```
+
+## replace!: borrows
+
+```diff
+-              (die (line-of n) "reference outlives the value it borrows"))
+-            (widen-local e v)
++              (die (line-of n) "reference outlives the value it borrows"))
+```
+
+## replace!: what was there borrows
+
+```diff
+-(do (absorb-inner old r)
+-                  (emit-store v r)
++(do (emit-store v r)
+```
+
+## opaque: only the name
+
+```diff
+-(and (= want as-type) (Pointer.get ns-opaque r))
++(Pointer.get ns-opaque r)
+```
+
+## opaque: only what says so
+
+```diff
+-(and (= want as-type) (Pointer.get ns-opaque r))
++(= want as-type)
+```
+
+## opaque: not from outside a sealed module
+
+```diff
+-(if (node-is (value f) "opaque") c 0)
++0
+```
+
+## opaque: private from outside takes nothing
+
+```diff
+-(if (node-is (value f) "opaque") c 0)
++c
+```
+
+## opaque: only a type
+
+```diff
+-(when (and (Pointer.get ns-opaque q) (= (Pointer.get ns-typeform q) 0))
++(when false
+```
+
+## static: alignment
+
+```diff
+-(or (<= len 0) (not (is-alignment align)))
++(<= len 0)
+```
+
+## static: an alignment of 0
+
+```diff
+-(when (and (/= (next n) 0) (<= (value (next n)) 0)) (die
++(when false (die
+```
+
+## asm: one text at the top level
+
+```diff
+-(do (arity f 1)
+-              (when (/= (kind name) k-str)
++(do (when (/= (kind name) k-str)
 ```
