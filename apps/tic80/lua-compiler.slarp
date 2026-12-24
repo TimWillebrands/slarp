@@ -1,0 +1,943 @@
+; Lua 5.3 as text, into code for lua.slarp. Safe code, on top of lua-heap.slarp.
+;
+; It reads the text once, and writes code as it goes. That works as in Lua itself (lparser.c and lcode.c): a function
+; has registers, the first are its local variables, and an expression is only put in one when it is clear where it goes.
+; Different is that a global variable is a cell with a fixed place. So reading one is as cheap as a constant.
+;
+; Not there: ... for any number of arguments, attributes such as <const>, _ENV and _G.
+
+; An instruction is one cell: what to do (8 bits), a (12), b (22) and c (22). R is a register, and V the value of a
+; register if it is below 256, or else of that cell: a constant or a global. A test is followed by a jump, that is taken if the
+; test gives what it says, and skipped if not.
+(defmodule Op
+  (defmacro Move [] 1)                         ; R a = V b
+  (defmacro MoveSkip [] 2)                     ; the same, and skip the next one
+  (defmacro GetUp [] 3) (defmacro SetUp [] 4)  ; R a = shared variable b; shared variable c = V b
+  (defmacro SetGlobal [] 5)                    ; cell c = V b
+  (defmacro Field [] 6) (defmacro Index [] 7)  ; R a = V b [V c], for a c that is a string in the text, and for all others
+  (defmacro SetField [] 8) (defmacro SetIndex [] 9)                            ; R a [V b] = V c
+  (defmacro Method [] 10)                      ; R a+1 = V b, R a = V b [V c]
+  (defmacro NewTable [] 11)                    ; R a = { }, with room for b in the list and c others
+  (defmacro SetList [] 12)                     ; R a [c + i] = R a+i, for b of them or up to the top
+  (defmacro Closure [] 13)                     ; R a = the function at b, whose shared variables are at c
+  (defmacro Not [] 14) (defmacro Minus [] 15) (defmacro BitNot [] 16) (defmacro Length [] 17)      ; R a = op V b
+  (defmacro Join [] 18)                        ; R a = R b .. up to R c
+  (defmacro Jump [] 19)                        ; to b. Before that, stop sharing the variables from register a-1 on
+  (defmacro Test [] 20) (defmacro TestSet [] 21)                               ; is V b true? c. TestSet then puts it in R a
+  (defmacro Equal [] 22) (defmacro Less [] 23) (defmacro LessEqual [] 24)      ; V b op V c? a
+  (defmacro Call [] 25)                        ; R a with b-1 arguments after it, for c-1 results. 0: up to the top
+  (defmacro Return [] 26) (defmacro ReturnOne [] 27)                           ; b-1 values from R a on; V b
+  (defmacro ForStart [] 28) (defmacro ForNext [] 29)                           ; jump to b, for the loop at R a
+  (defmacro EachCall [] 30) (defmacro EachNext [] 31)
+  (defmacro Add [] 32) (defmacro Subtract [] 33) (defmacro Multiply [] 34) (defmacro Divide [] 35)    ; R a = V b op V c
+  (defmacro Modulo [] 36) (defmacro DivideFloor [] 37) (defmacro Power [] 38)
+  (defmacro And [] 39) (defmacro Or [] 40) (defmacro Xor [] 41) (defmacro ShiftLeft [] 42) (defmacro ShiftRight [] 43))
+
+(defmodule Compiler
+  (use Heap)
+
+  (def here 0)                                 ; where the next instruction goes
+  (def line 0)
+  (private at stop token word said spoken)
+  (def at 0) (def stop 0)                      ; what is left of the text
+  (def token 0)                                ; what is there now
+  (def word 0)                                 ; and its string, if it is a name or a string
+  (def spoken 0)                               ; the line of the token before it
+  (def said 0) (def said-to 0)                 ; the line of the last instruction, and where that is written down
+
+  ; ================================================================ words
+  ; A token of one character is that character.
+
+  (defmacro End [] 0) (defmacro Name [] 1) (defmacro Text [] 2) (defmacro Numeral [] 3)
+  (defmacro KAnd [] 130) (defmacro KBreak [] 131) (defmacro KDo [] 132) (defmacro KElse [] 133) (defmacro KElseif [] 134)
+  (defmacro KEnd [] 135) (defmacro KFalse [] 136) (defmacro KFor [] 137) (defmacro KFunction [] 138) (defmacro KGoto [] 139)
+  (defmacro KIf [] 140) (defmacro KIn [] 141) (defmacro KLocal [] 142) (defmacro KNil [] 143) (defmacro KNot [] 144)
+  (defmacro KOr [] 145) (defmacro KRepeat [] 146) (defmacro KReturn [] 147) (defmacro KThen [] 148) (defmacro KTrue [] 149)
+  (defmacro KUntil [] 150) (defmacro KWhile [] 151)
+  (defmacro Floor2 [] 200) (defmacro Dots2 [] 201) (defmacro Dots3 [] 202) (defmacro Same [] 203) (defmacro AtLeast [] 204)
+  (defmacro AtMost [] 205) (defmacro Differs [] 206) (defmacro Left2 [] 207) (defmacro Right2 [] 208) (defmacro Colon2 [] 209)
+
+  (defn keyword [text number]
+    (do (Room.put-as! (Number) (String) (literal text)) (put-whole! (Value) number)
+        (Heap.set (Room.get (WordsCell)) (Number) (Value))))
+  (defn keywords []
+    (do (keyword "and" (KAnd)) (keyword "break" (KBreak)) (keyword "do" (KDo)) (keyword "else" (KElse)) (keyword "elseif" (KElseif))
+        (keyword "end" (KEnd)) (keyword "false" (KFalse)) (keyword "for" (KFor)) (keyword "function" (KFunction))
+        (keyword "goto" (KGoto)) (keyword "if" (KIf)) (keyword "in" (KIn)) (keyword "local" (KLocal)) (keyword "nil" (KNil))
+        (keyword "not" (KNot)) (keyword "or" (KOr)) (keyword "repeat" (KRepeat)) (keyword "return" (KReturn))
+        (keyword "then" (KThen)) (keyword "true" (KTrue)) (keyword "until" (KUntil)) (keyword "while" (KWhile))))
+
+  (defn wrong [n] (do (Heap.fail n) (set! token (End))))       ; and that ends every loop that waits for a token
+
+  (defmacro is [c character] `(= %c (cast Int %character)))
+  (defn ahead [n] (if (< (+ at n) stop) (Room.file (+ at n)) 0))
+  (defn digit? [c] (and (>= c 48) (<= c 57)))
+  (defn letter? [c] (or (is c \_) (let [l (bit-or c 32)] (and (>= l 97) (<= l 122)))))
+  (defn hex-of [c]                             ; or -1
+    (let [l (bit-or c 32)] (cond (digit? c) (- c 48) (and (>= l 97) (<= l 102)) (- l 87) -1)))
+
+  ; Is there a long bracket, [[ or [==[ ? Gives how many = are in it, or -1.
+  (defn bracket [from]
+    (let [i 1]
+      (do (while (is (ahead (+ from i)) \=) (set! i (+ i 1)))
+          (if (and (is (ahead from) \[) (is (ahead (+ from i)) \[)) (- i 1) -1))))
+
+  ; Read up to the end of such a bracket, and put what is in it in memory. Gives how much that is.
+  (defn long-text [level]
+    (let [n 0 open true]
+      (do (set! at (+ at (+ level 2)))
+          (when (is (ahead 0) \return) (set! at (+ at 1)))
+          (when (is (ahead 0) \newline) (do (set! line (+ line 1)) (set! at (+ at 1))))
+          (while (and open (< at stop))
+            (let [i 1]
+              (do (when (is (ahead 0) \]) (while (is (ahead i) \=) (set! i (+ i 1))))
+                  (if (and (is (ahead 0) \]) (and (= i (+ level 1)) (is (ahead i) \])))
+                    (do (set! open false) (set! at (+ at (+ level 2))))
+                    (do (when (is (ahead 0) \newline) (set! line (+ line 1)))
+                        (Room.put-byte! (+ (Heap.Text) (Int.min n (TextSize))) (ahead 0))
+                        (set! n (+ n 1)) (set! at (+ at 1)))))))
+          (when open (wrong 2))
+          n)))
+
+  (defn skip-space []
+    (let [going true]
+      (while going
+        (let [c (ahead 0)]
+          (cond (is c \newline) (do (set! line (+ line 1)) (set! at (+ at 1)))
+                (or (is c \space) (or (is c \tab) (is c \return))) (set! at (+ at 1))
+                (and (is c \-) (is (ahead 1) \-))
+                  (let [level (bracket 2)]
+                    (if (>= level 0) (do (set! at (+ at 2)) (long-text level) ())
+                      (while (and (< at stop) (not (is (ahead 0) \newline))) (set! at (+ at 1)))))
+                (set! going false))))))
+
+  (defn text-token [n] (if (> n (TextSize)) (wrong 14) (do (set! token (Text)) (set! word (string (Heap.Text) n)))))
+
+  (defn scan-name []
+    (let [n 0]
+      (do (while (or (letter? (ahead 0)) (digit? (ahead 0)))
+            (do (Room.put-byte! (+ (Heap.Text) (bit-and n 0xFFF)) (ahead 0)) (set! n (+ n 1)) (set! at (+ at 1))))
+          (set! word (string (Heap.Text) (Int.min n 0xFFF)))
+          (let [known (field (Room.get (WordsCell)) word)]
+            (set! token (if (= known 0) (Name) (Room.get known)))))))
+
+  (defn escape []                              ; what comes after a \ . Gives the character, or -1 for none
+    (let [c (ahead 0) i 0 n 0]
+      (do (set! at (+ at 1))
+          (cond (is c \n) 10 (is c \t) 9 (is c \r) 13 (is c \a) 7 (is c \b) 8 (is c \f) 12 (is c \v) 11
+                (is c \newline) (do (set! line (+ line 1)) 10)
+                (is c \x) (do (set! n (+ (* 16 (hex-of (ahead 0))) (hex-of (ahead 1)))) (set! at (+ at 2)) (bit-and n 255))
+                (is c \z) (do (skip-space) -1)
+                (digit? c) (do (set! n (- c 48))
+                               (while (and (< i 2) (digit? (ahead 0)))
+                                 (do (set! n (+ (* 10 n) (- (ahead 0) 48))) (set! i (+ i 1)) (set! at (+ at 1))))
+                               (bit-and n 255))
+                (letter? c) (do (wrong 2) -1)
+                c))))
+
+  (defn scan-string [quote]
+    (let [n 0]
+      (do (set! at (+ at 1))
+          (while (and (< at stop) (and (/= (ahead 0) quote) (not (is (ahead 0) \newline))))
+            (let [c (ahead 0)]
+              (do (set! at (+ at 1))
+                  (when (= c 92) (set! c (escape)))
+                  (when (>= c 0) (do (Room.put-byte! (+ (Heap.Text) (Int.min n (TextSize))) c) (set! n (+ n 1)))))))
+          (if (= (ahead 0) quote) (do (set! at (+ at 1)) (text-token n)) (wrong 2)))))
+
+  (defn scan-number []
+    (let [n 0 e 0 point false real false going true]
+      (do (if (and (is (ahead 0) \0) (= (bit-or (ahead 1) 32) 120))
+            (do (set! at (+ at 2))
+                (while (>= (hex-of (ahead 0)) 0) (do (set! n (+ (* 16 n) (hex-of (ahead 0)))) (set! at (+ at 1)))))
+            (do (while going
+                  (let [c (ahead 0)]
+                    (do (cond (and (is c \.) (not point)) (do (set! point true) (set! real true))
+                              (not (digit? c)) (set! going false)
+                              (< n 100000000000000000) (do (set! n (+ (* 10 n) (- c 48))) (when point (set! e (- e 1))))
+                              (do (set! real true) (unless point (set! e (+ e 1)))))
+                        (when going (set! at (+ at 1))))))
+                (when (= (bit-or (ahead 0) 32) 101)
+                  (let [less (is (ahead 1) \-) more 0]
+                    (do (set! real true)
+                        (set! at (+ at (if (or less (is (ahead 1) \+)) 2 1)))
+                        (unless (digit? (ahead 0)) (wrong 2))
+                        (while (digit? (ahead 0)) (do (set! more (Int.min 400 (+ (* 10 more) (- (ahead 0) 48)))) (set! at (+ at 1))))
+                        (set! e (if less (- e more) (+ e more))))))))
+          (if real (put-real! (Number) (if (< e 0) (/ (cast Float64 n) (Maths.ten-to (- 0 e))) (* (cast Float64 n) (Maths.ten-to e))))
+            (put-whole! (Number) n))
+          (if (letter? (ahead 0)) (wrong 2) (set! token (Numeral))))))
+
+  (defn symbol [n length] (do (set! token n) (set! at (+ at length))))
+
+  (defn scan []
+    (do (skip-space)
+        (let [c (ahead 0) d (ahead 1)]
+          (cond (>= at stop) (set! token (End))
+                (letter? c) (scan-name)
+                (or (digit? c) (and (is c \.) (digit? d))) (scan-number)
+                (or (= c 34) (= c 39)) (scan-string c)
+                (>= (bracket 0) 0) (text-token (long-text (bracket 0)))
+                (is c \=) (if (is d \=) (symbol (Same) 2) (symbol c 1))
+                (is c \~) (if (is d \=) (symbol (Differs) 2) (symbol c 1))
+                (is c \<) (cond (is d \=) (symbol (AtMost) 2) (is d \<) (symbol (Left2) 2) (symbol c 1))
+                (is c \>) (cond (is d \=) (symbol (AtLeast) 2) (is d \>) (symbol (Right2) 2) (symbol c 1))
+                (is c \/) (if (is d \/) (symbol (Floor2) 2) (symbol c 1))
+                (is c \:) (if (is d \:) (symbol (Colon2) 2) (symbol c 1))
+                (is c \.) (cond (not (is d \.)) (symbol c 1) (is (ahead 2) \.) (symbol (Dots3) 3) (symbol (Dots2) 2))
+                (and (> c 32) (< c 127)) (symbol c 1)
+                (wrong 2)))))
+
+  (defn advance [] (do (set! spoken line) (if (= Heap.trouble 0) (scan) (set! token (End)))))
+  (defn next-is? [t] (if (= token t) (do (advance) true) false))
+  (defn expect [t] (unless (next-is? t) (wrong 2)))
+  (defn name [] (let [s word] (do (expect (Name)) s)))
+  (defmacro at? [character] `(= token (cast Int %character)))
+  (defmacro take? [character] `(next-is? (cast Int %character)))
+  (defmacro need [character] `(expect (cast Int %character)))
+
+  ; ================================================================ instructions
+
+  (defn put-at [cell op a b c]
+    (Room.put! cell (bit-or (bit-or op (bit-shift-left a 8)) (bit-or (bit-shift-left b 20) (bit-shift-left c 42)))))
+  (defn emit [op a b c]
+    (do (when (/= spoken said)
+          (do (when (< said-to (LinesEnd)) (do (Room.put! said-to (bit-or (bit-shift-left here 24) spoken)) (set! said-to (+ said-to 1))))
+              (set! said spoken)))
+        (if (> (+ here 8) Heap.constants) (wrong 3) (do (put-at here op a b c) (set! here (+ here 1))))
+        (- here 1)))
+
+  (defn op-of [pc] (bit-and (Room.get pc) 255))
+  (defn a-of [pc] (bit-and (bit-shift-right (Room.get pc) 8) 0xFFF))
+  (defn b-of [pc] (bit-and (bit-shift-right (Room.get pc) 20) 0x3FFFFF))
+  (defn c-of [pc] (bit-and (bit-shift-right (Room.get pc) 42) 0x3FFFFF))
+  (defn set-a! [pc a] (put-at pc (op-of pc) a (b-of pc) (c-of pc)))
+  (defn set-b! [pc b] (put-at pc (op-of pc) (a-of pc) b (c-of pc)))
+  (defn set-c! [pc c] (put-at pc (op-of pc) (a-of pc) (b-of pc) c))
+
+  ; The line of an instruction, for when it goes wrong.
+  (defn line-of [pc]
+    (let [i (Lines) found 0]
+      (do (while (and (< i said-to) (<= (bit-shift-right (Room.get i) 24) pc))
+            (do (set! found (bit-and (Room.get i) 0xFFFFFF)) (set! i (+ i 1))))
+          found)))
+
+  (defn constant [cell]                        ; the cell of a constant with that value
+    (let [known (if (= (Room.kind cell) (Real)) 0 (find (Room.get (ConstantsCell)) cell))]
+      (if (/= known 0) (Room.get known)
+        (let [new (new-constant)]
+          (do (Room.move! new cell)
+              (unless (= (Room.kind cell) (Real))
+                (do (put-whole! (Value) new) (Heap.set (Room.get (ConstantsCell)) cell (Value))))
+              new)))))
+  (defn text-constant [s] (do (Room.put-as! (Number) (String) s) (constant (Number))))
+
+  (defn global [s]                             ; the cell of a global variable
+    (let [known (field (Room.get (GlobalsCell)) s)]
+      (if (/= known 0) (Room.get known)
+        (let [new (new-constant)]
+          (do (put-nil! new)
+              (Room.put-as! (Number) (String) s) (put-whole! (Value) new)
+              (Heap.set (Room.get (GlobalsCell)) (Number) (Value))
+              new)))))
+
+  (defn constant? [cell] (let [k (Room.kind cell)] (or (< cell (Code)) (or (= k (String)) (or (= k (Whole)) (= k (Real)))))))
+
+  ; ---------------------------------------------------------------- jumps
+  ; Jumps that go to the same place, which is not known yet, are a list: each has the one before it as its target, up to 0.
+
+  (defn jump [] (emit (Op.Jump) 0 0 0))
+  (defn join-jumps [a b]
+    (cond (= b 0) a (= a 0) b
+          (let [last a] (do (while (/= (b-of last) 0) (set! last (b-of last))) (set-b! last b) a))))
+
+  (defn test-of [pc] (let [op (op-of (- pc 1))] (if (and (>= op (Op.Test)) (<= op (Op.LessEqual))) (- pc 1) pc)))
+
+  ; If a jump is after a TestSet, let that put its value in this register, or in none (255). Gives whether it is.
+  (defn give-value [pc register]
+    (let [i (test-of pc)]
+      (if (/= (op-of i) (Op.TestSet)) false
+        (do (if (and (/= register 255) (/= register (b-of i))) (set-a! i register) (put-at i (Op.Test) 0 (b-of i) (c-of i)))
+            true))))
+
+  ; The jumps of a list that bring a value along go to the one place, and the others to the other.
+  (defn land [list register with-value without]
+    (let [pc list]
+      (while (/= pc 0)
+        (let [next (b-of pc)] (do (set-b! pc (if (give-value pc register) with-value without)) (set! pc next))))))
+  (defn land-at [list to] (land list 255 to to))
+  (defn land-here [list] (land-at list here))
+  (defn drop-values [list] (let [pc list] (while (/= pc 0) (do (give-value pc 255) (set! pc (b-of pc))))))
+  (defn some-without? [list]
+    (let [pc list found false]
+      (do (while (/= pc 0) (do (when (/= (op-of (test-of pc)) (Op.TestSet)) (set! found true)) (set! pc (b-of pc)))) found)))
+  (defn stop-sharing [list from] (let [pc list] (while (/= pc 0) (do (set-a! pc (+ from 1)) (set! pc (b-of pc))))))
+
+  ; ================================================================ functions and blocks
+  ; While there is nothing to run, the stack has what is known of the functions that are not finished.
+
+  (defmacro Expressions [] 0x60000) (defmacro Levels [] 0x62000) (defmacro Ups [] 0x63000)
+  (defmacro Blocks [] 0x6B000) (defmacro Locals [] 0x6C000) (defmacro Labels [] 0x6D000) (defmacro Gotos [] 0x6E000)
+
+  (def level 0)                                ; of 64 functions in each other
+  (def names 0)                                ; how many locals have a name, in all of those
+  (def blocks 0) (def labels 0) (def gotos 0)
+  (def register 0) (def highest 0)             ; the first that is free, and how far that has been
+  (def nested 0)
+
+  ; Of a function: its first local, how many there are now, and how many variables it shares with the functions around it.
+  (defn first-of [l] (+ (Levels) (* 3 l)))
+  (defn vars-of [l] (+ (+ (Levels) (* 3 l)) 1))
+  (defn ups-of [l] (+ (+ (Levels) (* 3 l)) 2))
+  (defn up-cell [l i] (+ (+ (Ups) (* 512 l)) (* 2 i)))
+  (defn vars [] (Room.get (vars-of level)))
+
+  ; Of a block: the locals before it, its function, if it is a loop, if a function in it uses a local of it, and the labels and
+  ; gotos before it.
+  (defn block-cell [i field] (+ (+ (Blocks) (* 6 i)) field))
+  (defn block [field] (Room.get (block-cell (- blocks 1) field)))
+  (defmacro Before [] 0) (defmacro Level [] 1) (defmacro Loop [] 2) (defmacro Shared [] 3) (defmacro FirstLabel [] 4) (defmacro FirstGoto [] 5)
+
+  (defn deeper [] (do (set! nested (+ nested 1)) (when (> nested 200) (wrong 4))))
+  (defn shallower [] (set! nested (- nested 1)))
+
+  (defn reserve [n]
+    (do (set! register (+ register n))
+        (when (> register 250) (do (wrong 5) (set! register 200)))
+        (set! highest (Int.max highest register))))
+  (defn release [r] (when (and (< r 256) (>= r (vars))) (set! register (- register 1))))
+
+  (defn declare [s]
+    (do (when (or (>= names 4000) (>= (- names (Room.get (first-of level))) 200)) (do (wrong 5) (set! names 0)))
+        (Room.put! (+ (Locals) names) s)
+        (set! names (+ names 1))))
+  (defn activate [n] (Room.put! (vars-of level) (+ (vars) n)))
+
+  (defn share [l r]                            ; local r of function l is used by a function in it
+    (let [i (- blocks 1)]
+      (do (while (and (> i 0) (not (and (= (Room.get (block-cell i (Level))) l) (<= (Room.get (block-cell i (Before))) r))))
+            (set! i (- i 1)))
+          (Room.put! (block-cell i (Shared)) 1))))
+
+  ; Where a variable is for function l: a register, 1000 and one that it shares, or -1 for a global.
+  (sig variable (Fn [Int Int] Int))
+  (defn variable [l s]
+    (if (< l 0) -1
+      (let [first (Room.get (first-of l)) i (- (Room.get (vars-of l)) 1) u 0 n (Room.get (ups-of l))]
+        (do (while (and (>= i 0) (/= (Room.get (+ (Locals) (+ first i))) s)) (set! i (- i 1)))
+            (if (>= i 0) (do (when (/= l level) (share l i)) i)
+              (do (while (and (< u n) (/= (Room.get (up-cell l u)) s)) (set! u (+ u 1)))
+                  (if (< u n) (+ 1000 u)
+                    (let [outer (variable (- l 1) s)]
+                      (cond (< outer 0) -1
+                            (>= n 250) (do (wrong 5) -1)
+                            (do (Room.put! (up-cell l n) s) (Room.put! (+ (up-cell l n) 1) outer)
+                                (Room.put! (ups-of l) (+ n 1))
+                                (+ 1000 n)))))))))))
+
+  (defn enter [loop]
+    (do (when (>= blocks 600) (do (wrong 4) (set! blocks 1)))
+        (set! blocks (+ blocks 1))
+        (Room.put! (block-cell (- blocks 1) (Before)) (vars)) (Room.put! (block-cell (- blocks 1) (Level)) level)
+        (Room.put! (block-cell (- blocks 1) (Loop)) (if loop 1 0)) (Room.put! (block-cell (- blocks 1) (Shared)) 0)
+        (Room.put! (block-cell (- blocks 1) (FirstLabel)) labels) (Room.put! (block-cell (- blocks 1) (FirstGoto)) gotos)))
+
+  ; ---------------------------------------------------------------- goto and break
+  ; A goto and a label have a name, an instruction, and how many locals there are. The name of a break is -1.
+
+  (defn label-cell [i field] (+ (+ (Labels) (* 3 i)) field))
+  (defn goto-cell [i field] (+ (+ (Gotos) (* 3 i)) field))
+
+  (defn meet [g l]                             ; goto g is for label l, and does not wait any longer
+    (let [i g]
+      (do (when (< (Room.get (goto-cell g 2)) (Room.get (label-cell l 2))) (wrong 8))
+          (land-at (Room.get (goto-cell g 1)) (Room.get (label-cell l 1)))
+          (set! gotos (- gotos 1))
+          (while (< i gotos)
+            (do (Room.put! (goto-cell i 0) (Room.get (goto-cell (+ i 1) 0))) (Room.put! (goto-cell i 1) (Room.get (goto-cell (+ i 1) 1)))
+                (Room.put! (goto-cell i 2) (Room.get (goto-cell (+ i 1) 2))) (set! i (+ i 1)))))))
+
+  (defn find-label [g]                         ; one of this block, for goto g. Gives whether there is
+    (let [i (block (FirstLabel)) name (Room.get (goto-cell g 0))]
+      (do (while (and (< i labels) (/= (Room.get (label-cell i 0)) name)) (set! i (+ i 1)))
+          (if (>= i labels) false
+            (do (when (> (Room.get (goto-cell g 2)) (Room.get (label-cell i 2)))
+                  (stop-sharing (Room.get (goto-cell g 1)) (Room.get (label-cell i 2))))
+                (meet g i)
+                true)))))
+
+  (defn new-goto [s]
+    (let [pc (jump)]
+      (do (when (>= gotos 2000) (do (wrong 4) (set! gotos 0)))
+          (Room.put! (goto-cell gotos 0) s) (Room.put! (goto-cell gotos 1) pc) (Room.put! (goto-cell gotos 2) (vars))
+          (set! gotos (+ gotos 1))
+          (find-label (- gotos 1))
+          ())))
+
+  (defn new-label [s count]                    ; here, and what was waiting for it in this block
+    (let [i (block (FirstGoto))]
+      (do (when (>= labels 1300) (do (wrong 4) (set! labels 0)))
+          (Room.put! (label-cell labels 0) s) (Room.put! (label-cell labels 1) here) (Room.put! (label-cell labels 2) count)
+          (set! labels (+ labels 1))
+          (while (< i gotos) (if (= (Room.get (goto-cell i 0)) s) (meet i (- labels 1)) (set! i (+ i 1)))))))
+
+  (defn leave []
+    (let [before (block (Before)) shared (= (block (Shared)) 1) outer (and (> blocks 1) (= (Room.get (block-cell (- blocks 2) (Level))) level))
+          i (block (FirstGoto))]
+      (do (when (and outer shared) (let [pc (jump)] (do (stop-sharing pc before) (land-here pc))))
+          (when (= (block (Loop)) 1) (new-label -1 (vars)))
+          (set! labels (block (FirstLabel)))
+          (set! blocks (- blocks 1))
+          (Room.put! (vars-of level) before)
+          (set! names (+ (Room.get (first-of level)) before))
+          (set! register before)
+          (if outer
+            (while (< i gotos)                                                 ; these go to somewhere in the block around it
+              (do (when (> (Room.get (goto-cell i 2)) before)
+                    (do (when shared (stop-sharing (Room.get (goto-cell i 1)) before)) (Room.put! (goto-cell i 2) before)))
+                  (unless (find-label i) (set! i (+ i 1)))))
+            (when (< i gotos) (wrong 8))))))
+
+  ; ================================================================ expressions
+  ; What is known of one, in 6 cells: what kind it is, two numbers, the jumps that leave it with true and those with false,
+  ; and the one before it in an assignment.
+
+  (defmacro Void [] 0)
+  (defmacro Constant [] 1) (defmacro Global [] 2)                              ; the cell
+  (defmacro Local [] 3) (defmacro Up [] 4)
+  (defmacro Indexed [] 5)                      ; the table and the key, each as an instruction wants them
+  (defmacro Jumps [] 6)                        ; the jump after a test
+  (defmacro Fresh [] 7)                        ; an instruction that has no register yet for what it gives
+  (defmacro Register [] 8)                     ; the register. Then where the code was, if it is a copy of a global
+  (defmacro Calls [] 9)                        ; the instruction
+
+  (def free-expression 0)
+  (defn expression []
+    (let [e free-expression i 0]
+      (do (if (> (+ e 12) (Levels)) (wrong 4) (set! free-expression (+ e 6)))
+          (while (< i 6) (do (Room.put! (+ e i) 0) (set! i (+ i 1))))
+          e)))
+  (defn done [e] (set! free-expression e))
+
+  (defn kind [e] (Room.get e))
+  (defn info [e] (Room.get (+ e 1)))
+  (defn key [e] (Room.get (+ e 2)))
+  (defn yes [e] (Room.get (+ e 3)))
+  (defn no [e] (Room.get (+ e 4)))
+  (defn yes! [e list] (Room.put! (+ e 3) list))
+  (defn no! [e list] (Room.put! (+ e 4) list))
+  (defn be [e kind info] (do (Room.put! e kind) (Room.put! (+ e 1) info) (Room.put! (+ e 2) 0)))
+  (defn become [e other] (let [i 0] (while (< i 5) (do (Room.put! (+ e i) (Room.get (+ other i))) (set! i (+ i 1))))))
+  (defn jumps? [e] (or (= (kind e) (Jumps)) (/= (yes e) (no e))))
+
+  (defn release-of [e] (when (= (kind e) (Register)) (release (info e))))
+
+  (defn settle [e]                             ; no variable any more: a constant, a register, or an instruction for one
+    (let [k (kind e)]
+      (cond (= k (Global)) (be e (Fresh) (emit (Op.Move) 0 (info e) 0))
+            (= k (Local)) (be e (Register) (info e))
+            (= k (Up)) (be e (Fresh) (emit (Op.GetUp) 0 (info e) 0))
+            (= k (Indexed)) (let [table (info e) with (key e)]
+                              (do (release with) (release table)
+                                  (be e (Fresh) (emit (if (and (>= with 256) (= (Room.kind with) (String))) (Op.Field) (Op.Index)) 0 table with))))
+            (= k (Calls)) (be e (Register) (a-of (info e)))
+            ())))
+
+  (defn put-in [e r]                           ; without its jumps
+    (do (settle e)
+        (let [k (kind e)]
+          (cond (= k (Constant)) (do (emit (Op.Move) r (info e) 0) (be e (Register) r))
+                (= k (Fresh)) (do (set-a! (info e) r) (be e (Register) r))
+                (= k (Register)) (do (when (/= (info e) r) (do (emit (Op.Move) r (info e) 0) ())) (be e (Register) r))
+                ()))))
+
+  (defn to-register [e r]
+    (do (put-in e r)
+        (when (= (kind e) (Jumps)) (yes! e (join-jumps (yes e) (info e))))
+        (when (jumps? e)
+          (let [on-false 0 on-true 0]
+            (do (when (or (some-without? (yes e)) (some-without? (no e)))
+                  (let [past (if (= (kind e) (Jumps)) 0 (jump))]
+                    (do (set! on-false (emit (Op.MoveSkip) r (FalseCell) 0))
+                        (set! on-true (emit (Op.Move) r (TrueCell) 0))
+                        (land-here past))))
+                (land (no e) r here on-false)
+                (land (yes e) r here on-true))))
+        (yes! e 0) (no! e 0)
+        (be e (Register) r)))
+
+  (defn next-register [e] (do (settle e) (release-of e) (reserve 1) (to-register e (- register 1))))
+  (defn any-register [e]
+    (do (settle e)
+        (cond (and (= (kind e) (Register)) (not (jumps? e))) ()
+              (and (= (kind e) (Register)) (>= (info e) (vars))) (to-register e (info e))
+              (next-register e))
+        (info e)))
+
+  ; As an instruction wants it that comes right now.
+  (defn operand [e]
+    (if (and (not (jumps? e)) (or (= (kind e) (Constant)) (= (kind e) (Global)))) (info e) (any-register e)))
+
+  ; For what comes first of two: what is after it can change a global. If that has no code at all, the copy goes away again.
+  (defn first-operand [e]
+    (cond (jumps? e) (do (any-register e) ())
+          (= (kind e) (Constant)) ()
+          (= (kind e) (Global)) (do (next-register e) (Room.put! (+ e 2) here))
+          (do (any-register e) ())))
+  (defn no-copy [e]
+    (when (and (= (kind e) (Register)) (= (key e) here))
+      (let [cell (b-of (- here 1))] (do (set! here (- here 1)) (set! register (- register 1)) (be e (Global) cell)))))
+
+  ; ---------------------------------------------------------------- true and false
+
+  (defn true? [cell] (>= (Room.kind cell) (True)))
+  (defn test-jump [op a b c] (do (emit op a b c) (jump)))
+  (defn negate [e] (let [test (test-of (info e))] (set-a! test (- 1 (a-of test)))))
+
+  (defn tested [e]                             ; as an operand, without its jumps
+    (do (when (and (/= (kind e) (Global)) (/= (kind e) (Register))) (do (reserve 1) (put-in e (- register 1))))
+        (release-of e)
+        (info e)))
+  (defn jump-if [e when-true]
+    (if (and (= (kind e) (Fresh)) (= (op-of (info e)) (Op.Not)))
+      (let [b (b-of (info e))] (do (set! here (- here 1)) (test-jump (Op.Test) 0 b (- 1 when-true))))
+      (test-jump (Op.TestSet) 255 (tested e) when-true)))
+
+  ; Go on only if it is true, or only if it is false.
+  (defn if-true [e]
+    (do (unless (= (kind e) (Global)) (settle e))
+        (let [pc (cond (= (kind e) (Jumps)) (do (negate e) (info e)) (and (= (kind e) (Constant)) (true? (info e))) 0 (jump-if e 0))]
+          (do (no! e (join-jumps (no e) pc)) (land-here (yes e)) (yes! e 0)))))
+  (defn if-false [e]
+    (do (unless (= (kind e) (Global)) (settle e))
+        (let [pc (cond (= (kind e) (Jumps)) (info e) (and (= (kind e) (Constant)) (not (true? (info e)))) 0 (jump-if e 1))]
+          (do (yes! e (join-jumps (yes e) pc)) (land-here (no e)) (no! e 0)))))
+
+  (defn not-of [e]
+    (do (unless (= (kind e) (Global)) (settle e))
+        (cond (= (kind e) (Constant)) (be e (Constant) (if (true? (info e)) (FalseCell) (TrueCell)))
+              (= (kind e) (Jumps)) (negate e)
+              (be e (Fresh) (emit (Op.Not) 0 (tested e) 0)))
+        (let [list (yes e)] (do (yes! e (no e)) (no! e list)))
+        (drop-values (yes e)) (drop-values (no e))))
+
+  ; ---------------------------------------------------------------- operators
+
+  (defn left-of [t]                            ; how tight it binds what is to the left of it. 0 is no operator
+    (cond (= t (KOr)) 1 (= t (KAnd)) 2
+          (or (or (is t \<) (is t \>)) (and (>= t (Same)) (<= t (Differs)))) 3
+          (is t \|) 4 (is t \~) 5 (is t \&) 6 (or (= t (Left2)) (= t (Right2))) 7
+          (= t (Dots2)) 9 (or (is t \+) (is t \-)) 10
+          (or (or (is t \*) (is t \/)) (or (is t \%) (= t (Floor2)))) 11
+          (is t \^) 14
+          0))
+  (defn right-of [t] (cond (= t (Dots2)) 8 (is t \^) 13 (left-of t)))
+
+  (defn op-for [t]
+    (cond (is t \+) (Op.Add) (is t \-) (Op.Subtract) (is t \*) (Op.Multiply) (is t \/) (Op.Divide) (is t \%) (Op.Modulo)
+          (= t (Floor2)) (Op.DivideFloor) (is t \^) (Op.Power) (is t \&) (Op.And) (is t \|) (Op.Or) (is t \~) (Op.Xor)
+          (= t (Left2)) (Op.ShiftLeft) (Op.ShiftRight)))
+
+  (defn unary [op e]
+    (cond (= op (KNot)) (not-of e)
+          (and (is op \-) (and (and (= (kind e) (Constant)) (not (jumps? e))) (number? (info e))))
+            (let [cell (info e)]
+              (do (if (= (Room.kind cell) (Whole)) (put-whole! (Number) (- 0 (Room.get cell))) (put-real! (Number) (* -1.0 (Room.get64 cell))))
+                  (be e (Constant) (constant (Number)))))
+          (let [x (operand e)]
+            (do (release-of e)
+                (be e (Fresh) (emit (cond (is op \-) (Op.Minus) (is op \~) (Op.BitNot) (Op.Length)) 0 x 0))))))
+
+  (defn after-left [op e]
+    (cond (= op (KAnd)) (if-true e) (= op (KOr)) (if-false e) (= op (Dots2)) (next-register e) (first-operand e)))
+
+  (defn compare [t x y]
+    (cond (= t (Same)) (test-jump (Op.Equal) 1 x y) (= t (Differs)) (test-jump (Op.Equal) 0 x y)
+          (is t \<) (test-jump (Op.Less) 1 x y) (is t \>) (test-jump (Op.Less) 1 y x)
+          (= t (AtMost)) (test-jump (Op.LessEqual) 1 x y) (test-jump (Op.LessEqual) 1 y x)))
+
+  (defn binary [t a b]                         ; a becomes a op b
+    (do (when (= (kind b) (Calls)) (settle b))
+        (cond (= t (KAnd)) (do (no! b (join-jumps (no b) (no a))) (become a b))
+              (= t (KOr)) (do (yes! b (join-jumps (yes b) (yes a))) (become a b))
+              (= t (Dots2))
+                (do (if (jumps? b) (do (any-register b) ()) (settle b))
+                    (if (and (= (kind b) (Fresh)) (= (op-of (info b)) (Op.Join)))
+                      (do (release-of a) (set-b! (info b) (info a)) (be a (Fresh) (info b)))
+                      (do (next-register b)
+                          (let [x (info a) y (info b)] (do (release-of b) (release-of a) (be a (Fresh) (emit (Op.Join) 0 x y)))))))
+              (do (no-copy a)
+                  (let [y (operand b) x (operand a)]
+                    (do (release-of b) (release-of a)
+                    (if (= (left-of t) 3) (be a (Jumps) (compare t x y)) (be a (Fresh) (emit (op-for t) 0 x y)))))))))
+
+  ; ---------------------------------------------------------------- reading them
+
+  (sig above (Fn [Int Int] Unit))
+  (defn above [e limit]                        ; with all operators that bind tighter than limit
+    (do (deeper)
+        (if (or (= token (KNot)) (or (at? \-) (or (at? \~) (at? \#))))
+          (let [op token] (do (advance) (above e 12) (unary op e)))
+          (simple e))
+        (while (> (left-of token) limit)
+          (let [op token right (expression)]
+            (do (advance) (after-left op e) (above right (right-of op)) (binary op e right) (done right))))
+        (shallower)))
+  (defn read-expression [e] (above e 0))
+
+  (defn read-list [e]                          ; a, b, c: all but the last in registers. Gives how many
+    (let [n 1]
+      (do (read-expression e)
+          (while (take? \,) (do (next-register e) (be e (Void) 0) (read-expression e) (set! n (+ n 1))))
+          n)))
+
+  (defn simple [e]
+    (cond (= token (Numeral)) (do (be e (Constant) (constant (Number))) (advance))
+          (= token (Text)) (do (be e (Constant) (text-constant word)) (advance))
+          (= token (KNil)) (do (be e (Constant) (NilCell)) (advance))
+          (= token (KTrue)) (do (be e (Constant) (TrueCell)) (advance))
+          (= token (KFalse)) (do (be e (Constant) (FalseCell)) (advance))
+          (= token (Dots3)) (wrong 7)
+          (at? \{) (constructor e)
+          (= token (KFunction)) (do (advance) (body e false))
+          (suffixed e)))
+
+  (defn single [e]
+    (let [s (name) v (if (= Heap.trouble 0) (variable level s) 0)]
+      (cond (< v 0) (be e (Global) (global s)) (>= v 1000) (be e (Up) (- v 1000)) (be e (Local) v))))
+
+  (defn index-by [e table with] (do (be e (Indexed) table) (Room.put! (+ e 2) with)))
+  (defn dot-name [e] (do (advance) (let [with (text-constant (name))] (index-by e (operand e) with))))
+
+  (defn suffixed [e]
+    (let [going true]
+      (do (deeper)
+          (if (take? \()
+            (do (read-expression e) (need \)) (unless (= (kind e) (Global)) (settle e)))
+            (single e))
+          (while going
+            (cond (at? \.) (dot-name e)
+                  (take? \[) (let [with (expression)]
+                               (do (if (= (kind e) (Constant)) (do (any-register e) ()) (first-operand e))
+                                   (read-expression with) (need \])
+                                   (no-copy e)
+                                   (let [cell (operand with)] (index-by e (operand e) cell))
+                                   (done with)))
+                  (take? \:) (let [with (text-constant (name)) table (operand e) base 0]
+                               (do (release-of e)
+                                   (set! base register)
+                                   (reserve 2)
+                                   (emit (Op.Method) base table with)
+                                   (be e (Register) base)
+                                   (arguments e)))
+                  (or (at? \() (or (at? \{) (= token (Text)))) (do (next-register e) (arguments e))
+                  (set! going false)))
+          (shallower))))
+
+  ; The function is in the register of e, and the arguments come after it.
+  (defn arguments [e]
+    (let [base (info e) list (expression)]
+      (do (cond (= token (Text)) (simple list)
+                (at? \{) (constructor list)
+                (do (need \()
+                    (unless (at? \)) (do (read-list list) ()))
+                    (need \))))
+          (let [open (= (kind list) (Calls))]
+            (do (cond open (set-c! (info list) 0) (/= (kind list) (Void)) (next-register list) ())
+                (be e (Calls) (emit (Op.Call) base (if open 0 (- register base)) 2))
+                (yes! e 0) (no! e 0)
+                (set! register (+ base 1))))
+          (done list))))
+
+  (defn followed-by-equals? []                 ; is there an = after this name?
+    (let [old-at at old-line line found false]
+      (do (skip-space)
+          (set! found (and (is (ahead 0) \=) (not (is (ahead 1) \=))))
+          (set! at old-at) (set! line old-line)
+          found)))
+
+  (defn constructor [e]
+    (let [pc (emit (Op.NewTable) 0 0 0) item (expression) list 0 others 0 waiting 0 going true base 0
+          flush (fn [t n waiting count] (do (emit (Op.SetList) t count (- n waiting)) ()))]
+      (do (be e (Fresh) pc)
+          (next-register e)
+          (set! base (info e))
+          (need \{)
+          (while (and going (not (at? \})))
+            (do (when (/= (kind item) (Void))
+                  (do (next-register item) (be item (Void) 0)
+                      (when (= waiting 50) (do (flush base list waiting waiting) (set! waiting 0) (set! register (+ base 1))))))
+                (if (or (at? \[) (and (= token (Name)) (followed-by-equals?)))
+                  (let [with (expression) value (expression) before register cell 0]
+                    (do (if (take? \[) (do (read-expression with) (need \]) (first-operand with) (set! cell (info with)))
+                          (set! cell (text-constant (name))))
+                        (need \=)
+                        (read-expression value)
+                        (let [v (operand value)] (emit (if (and (>= cell 256) (= (Room.kind cell) (String))) (Op.SetField) (Op.SetIndex)) base cell v))
+                        (set! register before)
+                        (set! others (+ others 1))
+                        (done with)))
+                  (do (read-expression item) (set! list (+ list 1)) (set! waiting (+ waiting 1))))
+                (set! going (or (take? \,) (take? \;)))))
+          (need \})
+          (when (> waiting 0)
+            (if (= (kind item) (Calls))
+              (do (set-c! (info item) 0) (flush base list waiting 0) (set! list (- list 1)))
+              (do (when (/= (kind item) (Void)) (next-register item)) (flush base list waiting waiting))))
+          (set! register (+ base 1))
+          (put-at pc (Op.NewTable) base list others)
+          (done item))))
+
+  ; A function is where it is written, with a jump over it. First comes a cell with how many parameters it has, how many
+  ; registers, and how many variables it shares. After the code, where it gets those from.
+  (defn body [e method]
+    (let [over (jump) at-start here parameters 0 going true old-register register old-highest highest]
+      (do (emit 0 0 0 0)
+          (when (>= level 63) (do (wrong 4) (set! level 0)))
+          (open-level)
+          (when method (do (declare (literal "self")) (set! parameters 1)))
+          (need \()
+          (set! going (not (at? \))))
+          (while going
+            (do (if (= token (Dots3)) (wrong 7) (declare (name)))
+                (set! parameters (+ parameters 1))
+                (set! going (take? \,))))
+          (need \))
+          (activate parameters)
+          (reserve parameters)
+          (statements)
+          (expect (KEnd))
+          (let [shared (close-level at-start parameters)]
+            (do (set! register old-register) (set! highest old-highest)
+                (land-here over)
+                (yes! e 0) (no! e 0)
+                (be e (Fresh) (emit (Op.Closure) 0 at-start shared)))))))
+
+  (defn open-level []
+    (do (set! level (+ level 1))
+        (Room.put! (first-of level) names) (Room.put! (vars-of level) 0) (Room.put! (ups-of level) 0)
+        (set! register 0) (set! highest 0)
+        (enter false)))
+  (defn close-level [at-start parameters]      ; gives where the variables are that it shares
+    (let [n (Room.get (ups-of level)) i 0 shared 0]
+      (do (emit (Op.Return) 0 1 0)
+          (leave)
+          (set! shared here)
+          (while (< i n) (do (emit 0 0 (Room.get (+ (up-cell level i) 1)) 0) (set! i (+ i 1))))
+          (put-at at-start 0 parameters (+ highest 8) n)
+          (set! level (- level 1))
+          shared)))
+
+  ; ================================================================ statements
+
+  (defn block-ends? []
+    (or (= token (End)) (or (= token (KEnd)) (or (= token (KElse)) (or (= token (KElseif)) (= token (KUntil)))))))
+
+  (sig statements (Fn [] Unit))
+  (defn statements []
+    (let [going true]
+      (while (and going (not (block-ends?)))
+        (do (set! going (/= token (KReturn))) (statement)))))
+
+  (defn inner-block [] (do (enter false) (statements) (leave)))
+
+  (defn condition []                           ; gives the jumps for when it is false
+    (let [e (expression)] (do (read-expression e) (if-true e) (done e) (no e))))
+
+  (defn statement []
+    (do (deeper)
+        (cond (take? \;) ()
+              (= token (KIf)) (if-statement)
+              (= token (KWhile)) (let [start here]
+                                   (do (advance)
+                                       (let [out (condition)]
+                                         (do (enter true) (expect (KDo)) (inner-block) (land-at (jump) start) (expect (KEnd)) (leave) (land-here out)))))
+              (next-is? (KDo)) (do (inner-block) (expect (KEnd)))
+              (next-is? (KFor)) (for-statement)
+              (next-is? (KRepeat)) (repeat-statement)
+              (next-is? (KFunction)) (function-statement)
+              (next-is? (KLocal)) (if (next-is? (KFunction)) (local-function) (local-statement))
+              (next-is? (Colon2)) (label-statement)
+              (next-is? (KReturn)) (return-statement)
+              (next-is? (KBreak)) (new-goto -1)
+              (next-is? (KGoto)) (new-goto (name))
+              (expression-statement))
+        (set! register (vars))
+        (shallower)))
+
+  (defn if-statement []
+    (let [escape 0 going true]
+      (do (while going
+            (do (advance)
+                (let [out (condition)]
+                  (do (expect (KThen)) (inner-block)
+                      (when (or (= token (KElse)) (= token (KElseif))) (set! escape (join-jumps escape (jump))))
+                      (land-here out)))
+                (set! going (= token (KElseif)))))
+          (when (next-is? (KElse)) (inner-block))
+          (expect (KEnd))
+          (land-here escape))))
+
+  (defn repeat-statement []
+    (let [start here]
+      (do (enter true) (enter false)
+          (statements) (expect (KUntil))
+          (let [again (condition)]
+            (do (when (= (block (Shared)) 1) (stop-sharing again (block (Before))))
+                (leave)
+                (land-at again start)
+                (leave))))))
+
+  (defn label-statement []
+    (let [s (name) i (block (FirstLabel))]
+      (do (expect (Colon2))
+          (while (< i labels) (do (when (= (Room.get (label-cell i 0)) s) (wrong 2)) (set! i (+ i 1))))
+          (while (take? \;) ())
+          (new-label s (if (block-ends?) (block (Before)) (vars))))))          ; at the end no local is in use any more
+
+  ; for a = 1, 2, 3 do, with three registers of its own before the variable; or for a, b in f, s, a do, also with three.
+  (defn for-statement []
+    (let [base register first (name) e (expression) count 1 each (not (at? \=)) start 0]
+      (do (enter true)
+          (declare 0) (declare 0) (declare 0)
+          (declare first)
+          (if (not each)
+            (do (advance)
+                (read-expression e) (next-register e)
+                (need \,)
+                (be e (Void) 0) (read-expression e) (next-register e)
+                (if (take? \,) (do (be e (Void) 0) (read-expression e) (next-register e))
+                  (do (put-whole! (Number) 1) (be e (Constant) (constant (Number))) (next-register e))))
+            (do (while (take? \,) (do (declare (name)) (set! count (+ count 1))))
+                (expect (KIn))
+                (adjust 3 (read-list e) e)))
+          (done e)
+          (expect (KDo))
+          (activate 3)
+          (reserve 3)                                                          ; what a call in EachCall needs
+          (set! register (- register 3))
+          (set! start (emit (if each (Op.Jump) (Op.ForStart)) (if each 0 base) 0 0))
+          (enter false)
+          (activate count) (reserve count)
+          (inner-block)
+          (leave)
+          (set-b! start here)
+          (if each (do (emit (Op.EachCall) base 0 count) (emit (Op.EachNext) (+ base 2) (+ start 1) 0))
+            (emit (Op.ForNext) base (+ start 1) 0))
+          (expect (KEnd))
+          (leave))))
+
+  (defn function-statement []
+    (let [e (expression) f (expression) method false]
+      (do (single e)
+          (while (at? \.) (dot-name e))
+          (when (at? \:) (do (dot-name e) (set! method true)))
+          (hold e)
+          (body f method)
+          (store e f)
+          (done e))))
+
+  (defn local-function []
+    (let [e (expression)]
+      (do (declare (name)) (activate 1) (reserve 1) (body e false) (to-register e (- (vars) 1)) (done e))))
+
+  (defn local-statement []
+    (let [e (expression) n 1]
+      (do (declare (name))
+          (while (take? \,) (do (declare (name)) (set! n (+ n 1))))
+          (adjust n (if (take? \=) (read-list e) 0) e)
+          (activate n)
+          (done e))))
+
+  ; There are `have` values, of which e is the last, and `want` have to be in registers.
+  (defn adjust [want have e]
+    (let [more (- want have)]
+      (if (= (kind e) (Calls))
+        (let [n (Int.max 0 (+ more 1))] (do (set-c! (info e) (+ n 1)) (reserve (Int.max 0 (- n 1)))))   ; it has one
+        (do (when (/= (kind e) (Void)) (next-register e))
+            (while (> more 0) (do (emit (Op.Move) register (NilCell) 0) (reserve 1) (set! more (- more 1))))))))
+
+  (defn return-statement []
+    (let [e (expression)]
+      (do (if (or (block-ends?) (at? \;)) (do (emit (Op.Return) 0 1 0) ())
+            (let [n (read-list e)]
+              (cond (= (kind e) (Calls)) (do (set-c! (info e) 0) (emit (Op.Return) (vars) 0 0) ())
+                    (= n 1) (do (emit (Op.ReturnOne) 0 (operand e) 0) ())
+                    (do (next-register e) (emit (Op.Return) (vars) (+ n 1) 0) ()))))
+          (while (take? \;) ())
+          (done e)
+          (unless (block-ends?) (wrong 2)))))
+
+  ; ---------------------------------------------------------------- assignment
+
+  (defn hold [e]                               ; what will be written to, before anything else can change what it is in
+    (let [copy (fn [cell] (do (emit (Op.Move) register cell 0) (reserve 1) (- register 1)))]
+      (when (= (kind e) (Indexed))
+        (do (when (>= (info e) 256) (Room.put! (+ e 1) (copy (info e))))
+            (when (and (>= (key e) 256) (not (constant? (key e)))) (Room.put! (+ e 2) (copy (key e))))))))
+
+  (defn store [to e]                           ; to = e
+    (let [k (kind to)]
+      (cond (= k (Local)) (do (settle e) (release-of e) (to-register e (info to)))
+            (let [v (operand e)]
+              (do (cond (= k (Up)) (do (emit (Op.SetUp) 0 v (info to)) ())
+                        (= k (Global)) (do (emit (Op.SetGlobal) 0 v (info to)) ())
+                        (= k (Indexed)) (do (emit (if (and (>= (key to) 256) (= (Room.kind (key to)) (String))) (Op.SetField) (Op.SetIndex))
+                                                  (info to) (key to) v) ())
+                        (wrong 2))
+                  (release-of e))))))
+
+  ; In a[i], i = ... the i of a[i] is the old one.
+  (defn keep-old [last local]
+    (let [e last changed false]
+      (do (while (/= e 0)
+            (do (when (= (kind e) (Indexed))
+                  (do (when (= (info e) (info local)) (do (Room.put! (+ e 1) register) (set! changed true)))
+                      (when (= (key e) (info local)) (do (Room.put! (+ e 2) register) (set! changed true)))))
+                (set! e (Room.get (+ e 5)))))
+          (when changed (do (emit (Op.Move) register (info local) 0) (reserve 1))))))
+
+  (sig assign (Fn [Int Int] Unit))
+  (defn assign [e count]                       ; e is the last of so many
+    (let [stored false]
+      (do (hold e)
+          (if (take? \,)
+            (let [next (expression)]
+              (do (Room.put! (+ next 5) e)
+                  (suffixed next)
+                  (when (= (kind next) (Local)) (keep-old e next))
+                  (if (> count 100) (wrong 4) (assign next (+ count 1)))
+                  (done next)))
+            (let [value (expression)]
+              (do (need \=)
+                  (let [n (read-list value)]
+                    (if (= n count) (do (store e value) (set! stored true))
+                      (do (adjust count n value) (when (> n count) (set! register (- register (- n count)))))))
+                  (done value))))
+          (unless stored (let [value (expression)] (do (be value (Register) (- register 1)) (store e value) (done value)))))))
+
+  (defn expression-statement []
+    (let [e (expression)]
+      (do (suffixed e)
+          (cond (or (at? \=) (at? \,)) (assign e 1)
+                (= (kind e) (Calls)) (set-c! (info e) 1)
+                (wrong 2))
+          (done e))))
+
+  ; ================================================================ all of it
+
+  ; Translate the text of `size` bytes from `from` on in the file of the cartridge. Gives where its function is.
+  (defn compile [from size]
+    (let [start (Code)]
+      (do (keywords)
+          (set! at from) (set! stop (+ from size)) (set! line 1) (set! spoken 1) (set! said 0) (set! said-to (Lines))
+          (set! here start) (set! free-expression (Expressions)) (set! nested 0)
+          (set! level -1) (set! names 0) (set! blocks 0) (set! labels 0) (set! gotos 0)
+          (advance)
+          (emit 0 0 0 0)
+          (open-level)
+          (statements)
+          (when (/= token (End)) (wrong 2))
+          (close-level start 0)
+          start)))
+)

@@ -1,0 +1,151 @@
+; What Lua wants of floating point, on nothing but + - * and /. Safe code, on top of room.slarp and lua-heap.slarp.
+; The series for sine, cosine, arctangent, exponent and logarithm are those of fdlibm:
+; Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved. Developed at SunPro, a Sun Microsystems, Inc.
+; business. Permission to use, copy, modify, and distribute this software is freely granted, provided that this
+; notice is preserved.
+
+(defmodule Maths
+  (private series parts)
+
+  (defn bits [x] (do (Room.put64! (Heap.Bits) x) (Room.get (Heap.Bits))))
+  (defn from-bits [n] (do (Room.put! (Heap.Bits) n) (Room.get64 (Heap.Bits))))
+  (defn size [x] (from-bits (bit-and (bits x) 0x7FFFFFFFFFFFFFFF)))
+  (def pi 3.141592653589793)
+
+  (defn ten-to [n] (let [x 1.0 i 0] (do (while (< i n) (do (set! x (* x 10.0)) (set! i (+ i 1)))) x)))
+
+  ; (series x a b c) is a + x * (b + x * c)
+  (defndynamic parts [x terms] (if (empty? (cdr terms)) (car terms) `(+ %(car terms) (* %x %(parts x (cdr terms))))))
+  (defmacro series [x :rest terms] (parts x terms))
+
+  ; What a * b is more than it gives, because that was rounded.
+  (defn rest-of [a b]
+    (let [p (* a b) s (* a 134217729.0) t (* b 134217729.0) a1 (- s (- s a)) b1 (- t (- t b)) a2 (- a a1) b2 (- b b1)]
+      (- (* a2 b2) (- (- (- p (* a1 b1)) (* a2 b1)) (* a1 b2)))))
+
+  (defn root [x]
+    (cond (not (and (> x 0.0) (< x 1.7976931348623157e308))) (if (< x 0.0) (/ 0.0 0.0) x)
+          (< x 1.0e-290) (/ (root (* x 1.2089258196146292e24)) 1.099511627776e12)
+          (let [y (from-bits (+ (bit-shift-right (bits x) 1) 0x1FF8000000000000)) i 0]       ; half of its exponent
+            (do (while (< i 5) (do (set! y (* 0.5 (+ y (/ x y)))) (set! i (+ i 1))))
+                (+ y (/ (- (- x (* y y)) (rest-of y y)) (* 2.0 y)))))))
+  (sig root (Fn [Float64] Float64))
+
+  ; x - trunc(x / y) * y, with the sign of y: the remainder of Lua.
+  (defn remainder [x y]
+    (let [q (/ x y)]
+      (cond (and (= (- x x) 0.0) (and (/= y y) false)) x
+            (and (/= y y) true) y
+            (/= (- y y) 0.0) (if (or (= x 0.0) (= (< x 0.0) (< y 0.0))) x y)                 ; y is infinite
+            (let [n (Heap.floor q) r (- (- x (* n y)) (rest-of n y))]                       ; n can be one off
+              (cond (= r 0.0) (* 0.0 y)
+                    (/= (< r 0.0) (< y 0.0)) (+ r y)
+                    (>= (size r) (size y)) (- r y)
+                    r)))))
+
+  ; ---------------------------------------------------------------- sine and cosine
+  ; Of what is left after quarter turns, in two numbers: b is what does not fit in a.
+
+  (defn sine-near [a b]
+    (let [z (* a a) v (* z a)
+          r (series z 8.33333333332248946124e-03 -1.98412698298579493134e-04 2.75573137070700676789e-06
+                      -2.50507602534068634195e-08 1.58969099521155010221e-10)]
+      (- a (- (- (* z (- (* 0.5 b) (* v r))) b) (* v -1.66666666666666324348e-01)))))
+  (defn cosine-near [a b]
+    (let [z (* a a) half (* 0.5 z) w (- 1.0 half)
+          r (* z (series z 4.16666666666666019037e-02 -1.38888888888741095749e-03 2.48015872894767294178e-05
+                           -2.75573143513906633035e-07 2.08757232129817482790e-09 -1.13596475577881948265e-11))]
+      (+ w (+ (- (- 1.0 w) half) (- (* z r) (* a b))))))
+  (private sine-near cosine-near)
+
+  (defn turned [x quarters]                    ; the sine of x and that many quarter turns
+    (if (not (< (size x) 1.0e15)) (/ 0.0 0.0)
+      (let [n (Heap.floor (+ (* x 6.36619772367581382433e-01) 0.5))
+            t (- x (* n 1.57079632673412561417e+00)) w (* n 6.07710050630396597660e-11) r (- t w)
+            rest (- (* n 2.02226624879595063154e-21) (- (- t r) w)) a (- r rest) b (- (- r a) rest)
+            q (bit-and (+ (cast Int n) quarters) 3) s (if (= (bit-and q 1) 0) (sine-near a b) (cosine-near a b))]
+        (if (> q 1) (- 0.0 s) s))))
+  (private turned)
+  (defn sine [x] (turned x 0))
+  (defn cosine [x] (turned x 1))
+
+  ; ---------------------------------------------------------------- arctangent
+
+  (defn arctangent-of [x]                      ; for x from 0
+    (let [near (< x 0.4375)
+          to (cond near 0.0 (< x 0.6875) 4.63647609000806093515e-01 (< x 1.1875) 7.85398163397448278999e-01
+                   (< x 2.4375) 9.82793723247329054082e-01 1.57079632679489655800e+00)
+          more (cond near 0.0 (< x 0.6875) 2.26987774529616870924e-17 (< x 1.1875) 3.06161699786838301793e-17
+                     (< x 2.4375) 1.39033110312309984516e-17 6.12323399573676603587e-17)
+          t (cond near x (< x 0.6875) (/ (- (* 2.0 x) 1.0) (+ 2.0 x)) (< x 1.1875) (/ (- x 1.0) (+ x 1.0))
+                  (< x 2.4375) (/ (- x 1.5) (+ 1.0 (* 1.5 x))) (/ -1.0 x))
+          z (* t t) w (* z z)
+          odd (* z (series w 3.33333333333329318027e-01 1.42857142725034663711e-01 9.09088713343650656196e-02
+                             6.66107313738753120669e-02 4.97687799461593236017e-02 1.62858201153657823623e-02))
+          even (* w (series w -1.99999999998764832476e-01 -1.11111104054623557880e-01 -7.69187620504482999495e-02
+                              -5.83357013379057348645e-02 -3.65315727442169155270e-02))]
+      (if near (- t (* t (+ odd even))) (- to (- (- (* t (+ odd even)) more) t)))))
+  (private arctangent-of)
+
+  (defn arctangent [y x]                       ; the angle of the point x y
+    (let [below (< (bits y) 0) left (< (bits x) 0)
+          a (cond (or (/= x x) (/= y y)) (/ 0.0 0.0)
+                  (= y 0.0) 0.0
+                  (= x 0.0) (/ pi 2.0)
+                  (and (= (size x) (size y)) (/= (- x x) 0.0)) (/ pi 4.0)                    ; both infinite
+                  (arctangent-of (size (/ y x))))
+          b (if left (- pi (- a 1.2246467991473531772e-16)) a)]
+      (if below (- 0.0 b) b)))
+
+  ; ---------------------------------------------------------------- exponent, logarithm and power
+
+  (defn exponent [x]
+    (cond (/= x x) x (> x 709.782712893384) (/ 1.0 0.0) (< x -745.1332191019411) 0.0
+          (let [k (Heap.floor (+ (* x 1.44269504088896338700) 0.5))
+                high (- x (* k 6.93147180369123816490e-01)) low (* k 1.90821492927058770002e-10) r (- high low) z (* r r)
+                c (- r (* z (series z 1.66666666666666019037e-01 -2.77777777770155933842e-03 6.61375632143793436117e-05
+                                      -1.65339022054652515390e-06 4.13813679705723846039e-08)))
+                y (- 1.0 (- (- low (/ (* r c) (- 2.0 c))) high)) n (cast Int k)]
+            (if (< n -1000) (* (* y (from-bits (bit-shift-left (+ n 1123) 52))) 7.888609052210118e-31)       ; 2^-100
+              (* (* y (from-bits (bit-shift-left (+ n 1022) 52))) 2.0)))))
+
+  ; The logarithm in two parts, so that power does not lose what matters: k * log 2, and that of what is left.
+  (def whole-part 0.0)
+  (defn near-one [x]                           ; x from 0
+    (let [n (bits (if (< x 2.2250738585072014e-308) (* x 18014398509481984.0) x))
+          k (- (bit-and (bit-shift-right n 52) 0x7FF) (if (< x 2.2250738585072014e-308) 1077 1023))
+          m (from-bits (bit-or (bit-and n 0xFFFFFFFFFFFFF) 0x3FF0000000000000)) large (> m 1.4142135623730951)]
+      (do (set! whole-part (cast Float64 (if large (+ k 1) k))) (if large (* 0.5 m) m))))
+  (private whole-part near-one)
+  (defn rest-of-logarithm [x]                  ; of near-one, and whole-part has the rest
+    (let [f (- (near-one x) 1.0) s (/ f (+ 2.0 f)) z (* s s) half (* (* 0.5 f) f)
+          r (* z (series z 6.666666666666735130e-01 3.999999999940941908e-01 2.857142874366239149e-01 2.222219843214978396e-01
+                           1.818357216161805012e-01 1.531383769920937332e-01 1.479819860511658591e-01))]
+      (- f (- half (* s (+ half r))))))
+  (private rest-of-logarithm)
+  (defn logarithm [x]
+    (cond (or (/= x x) (< x 0.0)) (/ 0.0 0.0) (= x 0.0) (/ -1.0 0.0) (> x 1.7976931348623157e308) x
+          (let [rest (rest-of-logarithm x)]
+            (+ (* whole-part 6.93147180369123816490e-01) (+ rest (* whole-part 1.90821492927058770002e-10))))))
+  (defn any-power [x y]                        ; e^(y * log x), with what was rounded off in the exponent
+    (let [rest (rest-of-logarithm x) a (* whole-part 6.93147180369123816490e-01) b (+ rest (* whole-part 1.90821492927058770002e-10))
+          high (+ a b) low (- b (- high a)) t (* y high) z (exponent t)]
+      (if (or (= z 0.0) (/= (- z z) 0.0)) z (+ z (* z (+ (rest-of y high) (* y low)))))))
+  (private any-power)
+
+  (defn power [x y]
+    (let [whole (= (Heap.floor y) y) odd (and (and whole (< (size y) 9.0e15)) (= (bit-and (cast Int y) 1) 1))]
+      (cond (or (= y 0.0) (= x 1.0)) 1.0
+            (= y 2.0) (* x x)
+            (= y 0.5) (root x)
+            (and whole (<= (size y) 64.0))                                                 ; so that whole numbers stay that
+              (let [n (cast Int (size y)) square x all 1.0]
+                (do (while (> n 0)
+                      (do (when (= (bit-and n 1) 1) (set! all (* all square))) (set! square (* square square)) (set! n (bit-shift-right n 1))))
+                    (if (< y 0.0) (/ 1.0 all) all)))
+            (< x 0.0) (cond (not whole) (/ 0.0 0.0) odd (- 0.0 (power (- 0.0 x) y)) (power (- 0.0 x) y))
+            (= x 0.0) (if (< y 0.0) (/ 1.0 0.0) 0.0)
+            (/= (- x x) 0.0) (if (< y 0.0) 0.0 x)
+            (any-power x y))))
+  (sig power (Fn [Float64 Float64] Float64))
+)
