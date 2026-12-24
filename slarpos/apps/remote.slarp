@@ -1,0 +1,57 @@
+; remote: start a session for each connection that `net` has. That one sends two messages for it, `in IP:PORT` with the end
+; to read what the agent sends, and `out IP:PORT` with the one to write to. This never says anything back.
+;
+; It is not net itself that starts them: net reads what strangers send, so it may not have what a session needs.
+(include "std.slarp")
+(include "../lib/os.slarp")
+(include-safe "../remote/hash.slarp")
+(include-safe "../remote/protocol.slarp")
+(use OS)
+
+(deftype Half [who (Array Byte) gift Gift.Gift])
+
+(defn str [c] (String.from-cstr c))
+
+(sig start (Fn [(Ref (Array Byte)) Gift.Gift Gift.Gift] Unit))
+(defn start [who in out]
+  (match (App.start-job &(Folder.all) &[(str "bin/session") @who]
+           &[in out (Text.gift &(Text.mine)) (Folder.gift &(Folder.all)) (Folder.gift &(Folder.all)) (Screen.gift &(Screen.mine))
+             (Apps.gift &(Apps.mine)) (Machine.gift &(Machine.mine))] 8)
+    (Result.Ok _) ()                     ; it ends when the connection does, or when this app does
+    (Result.Err why) (do (print "remote: no session: ") (println (because &why)))))
+
+; An image that is tried out says after how many seconds the machine starts again, unless an agent was there.
+(sig alone (Fn [] Unit))
+(defn alone []
+  (match (Folder.read &(Folder.all) "etc/alone")
+    (Result.Err _) ()
+    (Result.Ok text)
+    (let [end (String.find &text &[\newline] 0)]
+      (match (String.to-int &(if (< end 0) text (String.slice &text 0 end)))
+        (Maybe.Just n) (do (Machine.leave-at &(Machine.mine) (+ (Clock.now) (* 1000000 (Int.max n 1)))) ())
+        (Maybe.Nothing) (println "remote: there is no number in etc/alone")))))
+
+(sig has-key (Fn [] Bool))
+(defn has-key []
+  (match (Folder.read &(Folder.all) "etc/key")
+    (Result.Err _) false
+    (Result.Ok text) (match (Hello.key &text) (Maybe.Just _) true (Maybe.Nothing) false)))
+
+(defn main []
+  (let [net (End.mine 9) who (str "") first (Gift.none) going true]    ; the first half of a connection
+    (do (alone)
+        (while going
+          (match (End.receive &net 0)
+            (Result.Err _) (set! going false)             ; net is gone, and init starts both again
+            (Result.Ok message)
+            (let [m message text @(Message.text &m) n (Array.length &text) gift (replace! (Message.gift &m) (Gift.none))]
+              (cond (String.at &text 0 &(str "in ")) (do (set! who (String.slice &text 3 n)) (set! first gift))
+                    (and (String.at &text 0 &(str "out ")) (String.= &who &(String.slice &text 4 n)))
+                    (let [in first]
+                      (do (set! first (Gift.none))
+                          (if (has-key)
+                            (start &who in gift)           ; who does not get in has no ends left: net closes that connection
+                            (do (print "remote: there is no key in etc/key, so nobody gets in: ") (String.print &who) (println "")))
+                          (set! who (str ""))))
+                    ()))))
+        1)))

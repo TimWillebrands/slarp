@@ -1,0 +1,420 @@
+; The side of SlarpOS: do what an agent asks, see protocol.slarp. This is safe code, that gets all it has from
+; apps/session.slarp.
+(use OS)
+
+; One connection. `waiting` was not sent yet, and is only used while a program runs. `scratch` is a folder of this connection.
+(deftype Line [in End.End out End.End link Link open Bool spoke Int scratch (Array Byte)])
+
+(defmodule Session
+  (private str push-all say say-data done refused deny Asked ask pull-in take prove path-in parents do-put do-get do-list do-make
+           remove-all do-scratch do-info do-apps do-kill Flow do-run running answer)
+
+  (sig str (Fn [(Ptr Byte)] (Array Byte)))
+  (defn str [s] (String.from-cstr s))
+
+  (sig is-late (Fn [(Ref Problem)] Bool))
+  (defn is-late [why] (match-ref why (Problem.Late) true _ false))
+  (private is-late)
+
+  ; ------------------------------------------------------------ to the agent
+
+  ; Send all of this. False if nobody is there any more, or not before this moment: 0 is no such moment.
+  (sig push-all (Fn [(Ref End.End) (Ref (Array Byte)) Int] Bool))
+  (defn push-all [out s until]
+    (let [n (Array.length s) at 0 ok true]
+      (do (while (and ok (< at n))
+            (match (if (= at 0) (End.push out s until) (End.push out &(String.slice s at n) until))
+              (Result.Ok took) (set! at (+ at took))
+              (Result.Err _) (set! ok false)))
+          ok)))
+
+  ; One frame, and wait until it is gone.
+  (sig say (Fn [(Ref Line) Byte (Ref (Array Byte))] Unit))
+  (defn say [line type payload]
+    (when @(Line.open line)
+      (do (when (not (push-all (Line.out line) &(Link.frame (Line.link line) type payload) 0)) (Line.set-open! line false))
+          (Line.set-spoke! line (Clock.now)))))
+
+  ; More than fits in one frame.
+  (sig say-data (Fn [(Ref Line) (Ref (Array Byte))] Unit))
+  (defn say-data [line s]
+    (let [at 0 n (Array.length s)]
+      (while (and @(Line.open line) (< at n))
+        (let [end (Int.min n (+ at 32768))] (do (say line Proto.data &(String.slice s at end)) (set! at end))))))
+
+  (sig done (Fn [(Ref Line) Int (Array Byte)] Unit))
+  (defn done [line status why] (say line Proto.done &(Proto.texts &[(Int.to-string status) why])))
+  (sig refused (Fn [(Ref Line) (Array Byte)] Unit))
+  (defn refused [line why] (say line Proto.refused &(Proto.texts &[why])))
+  ; This could not be done with that path.
+  (sig deny (Fn [(Ref Line) (Ref (Array Byte)) (Ref Problem)] Unit))
+  (defn deny [line what why]
+    (refused line (String.append-cstr (String.append-cstr (String.append (str "/") what) ": ") (because why))))
+
+  ; ------------------------------------------------------------ from the agent
+
+  (deftype Asked (Asked [Line Heard]))
+  ; What it said next. As long as that is nothing, say each 5 seconds that this side is here: then the network finds
+  ; out when the other side is not.
+  (sig ask (Fn [Line] Asked))
+  (defn ask [line0]
+    (let [line line0 heard (Heard.More) going true]
+      (do (while (and going @(Line.open &line))
+            (do (set! heard (Link.next (Line.link &line)))
+                (match-ref &heard
+                  (Heard.More)
+                  (let [until (+ @(Line.spoke &line) Proto.quiet)]
+                    (match (Watch.any &[(End.watch (Line.in &line))] until)
+                      (Maybe.Nothing) (say &line Proto.here &(str ""))
+                      (Maybe.Just _) (set! line (pull-in line))))
+                  _ (set! going false))))
+          (Asked.Asked line heard))))
+
+  ; Take what is there. [] is the end of the connection.
+  (sig pull-in (Fn [Line] Line))
+  (defn pull-in [line0]
+    (let [line line0]
+      (do (match (End.pull (Line.in &line) (+ (Clock.now) 1000000))
+            (Result.Ok s) (if (= (Array.length &s) 0)
+                            (Line.set-open! &line false)
+                            (let [link (replace! (Line.link &line) (Link.make (the (Array Byte) []) (the (Array Byte) [])))]
+                              (do (replace! (Line.link &line) (Link.feed link &s)) ())))
+            (Result.Err why) (when (not (is-late &why)) (Line.set-open! &line false)))
+          line)))
+
+  ; ------------------------------------------------------------ the start
+
+  ; Read until there are n bytes, or until it is clear that this is no agent. Nothing if it is not that. `first` says
+  ; that it has to look like the first message.
+  (sig take (Fn [(Ref End.End) Int Bool Int] (Maybe (Array Byte))))
+  (defn take [in n first until]
+    (let [s (the (Array Byte) []) going true]
+      (do (while (and going (< (Array.length &s) n))
+            (match (End.pull in until)
+              (Result.Ok part)
+              (do (set! s (String.append s &part))
+                  (when (or (= (Array.length &part) 0) (and first (not (Hello.fits &s)))) (set! going false))
+                  (when (and first (and (>= (Hello.version-of &s) 0) (/= (Hello.version-of &s) Proto.version))) (set! going false)))
+              (Result.Err _) (set! going false)))
+          (if (= (Array.length &s) n)
+            (Maybe.Just s)
+            (do (when (and first (and (Hello.fits &s) (and (>= (Hello.version-of &s) 0) (/= (Hello.version-of &s) Proto.version))))
+                  (set! going true))
+                (if going (Maybe.Just (the (Array Byte) [])) (Maybe.Nothing)))))))
+
+  ; Does the other side have the key? The agent does not say more before it heard the answer to its first message.
+  (sig prove (Fn [End.End End.End (Ref (Array Byte))] (Maybe Line)))
+  (defn prove [in out key]
+    (let [until (+ (Clock.now) Proto.patience)]
+      (match (take &in Hello.from-agent true until)
+        (Maybe.Nothing) (Maybe.Nothing)
+        (Maybe.Just hello)
+        (if (= (Array.length &hello) 0)
+          (do (push-all &out &(Hello.other-version) until) (Maybe.Nothing))
+          (let [a (Hello.nonce &hello)
+                b (Array.reduce &(Array.range 0 4) (the (Array Byte) []) (fn [all i] (String.append all &(Proto.number (random) 8))))]
+            (if (not (push-all &out &(Hello.session key &a &b) until))
+              (Maybe.Nothing)
+              (match (take-proof &in until)
+                (Maybe.Nothing) (Maybe.Nothing)
+                (Maybe.Just s)
+                (if (not (Hello.agent-is-right key &a &b &(String.slice &s 0 Hello.proof-size)))
+                  (Maybe.Nothing)
+                  ; Its first frames may have come in the same piece.
+                  (let [link (Link.feed (Hello.session-link key &a &b) &(String.slice &s Hello.proof-size (Array.length &s)))]
+                    (Maybe.Just (Line.init in out link true (Clock.now) (str ""))))))))))))
+
+  ; The proof, and what came with it.
+  (sig take-proof (Fn [(Ref End.End) Int] (Maybe (Array Byte))))
+  (defn take-proof [in until]
+    (let [s (the (Array Byte) []) going true]
+      (do (while (and going (< (Array.length &s) Hello.proof-size))
+            (match (End.pull in until)
+              (Result.Ok part) (do (when (= (Array.length &part) 0) (set! going false)) (set! s (String.append s &part)))
+              (Result.Err _) (set! going false)))
+          (if going (Maybe.Just s) (Maybe.Nothing)))))
+  (private take-proof)
+
+  ; ------------------------------------------------------------ files
+
+  (sig path-in (Fn [(Ref (Array (Array Byte))) Int] (Array Byte)))
+  (defn path-in [texts i] (if (< i (Array.length texts)) (Path.clean &(str "") (Array.nth texts i)) (str "")))
+
+  ; Make the folders that this path is in.
+  (sig parents (Fn [(Ref Folder.Folder) (Ref (Array Byte))] Unit))
+  (defn parents [all path]
+    (for [i 0 (Array.length path)]
+      (when (= @(Array.nth path i) \/) (do (Folder.make all &(String.slice path 0 i)) ()))))
+
+  ; The data comes first and is written in one go after that. So if the connection is lost, the old file is still there.
+  (sig do-put (Fn [Line (Ref Folder.Folder) (Ref (Array (Array Byte)))] Line))
+  (defn do-put [line0 all texts]
+    (let [line line0 size (if (= (Array.length texts) 2) (Maybe.or (String.to-int (Array.nth texts 0)) -1) -1)
+          path (path-in texts 1) data (the (Array Byte) [])]
+      (if (or (< size 0) (> size 50000000))              ; there is less room for files than this
+        (do (refused &line (str "there is no room for a file of this size")) line)
+        (do (while (and @(Line.open &line) (< (Array.length &data) size))
+              (match (ask line)
+                (Asked.Asked l heard)
+                (do (set! line l)
+                    (match heard
+                      (Heard.Frame type part)
+                      (if (= type Proto.data) (set! data (String.append data &part)) (Line.set-open! &line false))
+                      _ (Line.set-open! &line false)))))
+            (when @(Line.open &line)
+              (do (parents all &path)
+                  (match (Folder.write all &path &data)
+                    (Result.Ok _) (done &line 0 (str ""))
+                    (Result.Err why) (do (match-ref &why
+                                           (Problem.NoRoom) (do (Folder.remove all &path) ())    ; not half a file
+                                           _ ())
+                                         (deny &line &path &why)))))
+            line))))
+
+  (sig do-get (Fn [(Ref Line) (Ref Folder.Folder) (Ref (Array Byte))] Unit))
+  (defn do-get [line all path]
+    (match (if (= (Array.length path) 0) (Result.Ok true) (Result.map (Folder.open all path) (fn [f] true)))
+      (Result.Ok _) (done line 1 (str "that is a folder"))
+      (Result.Err _) (match (Folder.read all path)
+                       (Result.Err why) (deny line path &why)
+                       (Result.Ok data) (do (say-data line &data) (done line 0 (str ""))))))
+
+  (sig do-list (Fn [(Ref Line) (Ref Folder.Folder) (Ref (Array Byte))] Unit))
+  (defn do-list [line all path]
+    (match (if (= (Array.length path) 0) (Folder.list-text all) (try [f (Folder.open all path)] (Folder.list-text &f)))
+      (Result.Err why) (deny line path &why)
+      (Result.Ok text) (do (say-data line &text) (done line 0 (str "")))))
+
+  (sig do-make (Fn [(Ref Line) (Ref Folder.Folder) (Ref (Array Byte))] Unit))
+  (defn do-make [line all path]
+    (do (parents all path)
+        (Folder.make all path)
+        (match (Folder.open all path)                    ; it does not matter who made it
+          (Result.Ok _) (done line 0 (str ""))
+          (Result.Err why) (if (= (Array.length path) 0) (done line 0 (str "")) (deny line path &why)))))
+
+  ; Remove it with all that is in it.
+  (sig remove-all (Fn [(Ref Folder.Folder) (Ref (Array Byte))] (Result Int Problem)))
+  (defn remove-all [all path]
+    (do (match (try [f (Folder.open all path)] (Folder.list &f))
+          (Result.Err _) ()
+          (Result.Ok entries)
+          (foreach [e &entries]
+            (do (remove-all all &(String.append (Array.push-back @path \/) (Entry.name e))) ())))
+        (Folder.remove all path)))
+
+  (sig do-remove (Fn [(Ref Line) (Ref Folder.Folder) (Ref (Array Byte)) Bool] Unit))
+  (defn do-remove [line all path whole]
+    (match (cond (= (Array.length path) 0) (Result.Err (Problem.Wrong)) whole (remove-all all path) (Folder.remove all path))
+      (Result.Ok _) (done line 0 (str ""))
+      (Result.Err why) (deny line path &why)))
+  (private do-remove)
+
+  (sig do-scratch (Fn [Line (Ref Folder.Folder)] Line))
+  (defn do-scratch [line0 all]
+    (let [line line0 path (if (= (Array.length (Line.scratch &line)) 0)
+                            (String.append (str "tmp/agent-") &(Int.to-string (random)))
+                            @(Line.scratch &line))]
+      (do (parents all &path)
+          (Folder.make all &path)
+          (replace! (Line.scratch &line) @&path)
+          (say-data &line &path)
+          (done &line 0 (str ""))
+          line)))
+
+  ; ------------------------------------------------------------ the machine
+
+  (sig do-info (Fn [(Ref Line) (Ref Folder.Folder)] Unit))
+  (defn do-info [line all]
+    (let [version (match (Folder.read all "etc/version")
+                    (Result.Ok v) (let [end (String.find &v &[\newline] 0)] (if (< end 0) v (String.slice &v 0 end)))
+                    (Result.Err _) (str "unknown"))
+          text (String.append (str "version ") &version)]
+      (do (say-data line &(String.append-cstr
+                            (String.append (String.append-cstr text "\nup ") &(Int.to-string (/ (Clock.now) 1000000))) "\n"))
+          (done line 0 (str "")))))
+
+  (sig do-apps (Fn [(Ref Line) (Ref Apps.Apps)] Unit))
+  (defn do-apps [line apps]
+    (match (Apps.list apps)
+      (Result.Ok text) (do (say-data line &text) (done line 0 (str "")))
+      (Result.Err why) (refused line (str (because &why)))))
+
+  (sig do-kill (Fn [(Ref Line) (Ref Apps.Apps) (Ref (Array (Array Byte)))] Unit))
+  (defn do-kill [line apps texts]
+    (match (try [id (Maybe.ok-or (if (= (Array.length texts) 1) (String.to-int (Array.nth texts 0)) (Maybe.Nothing)) (Problem.Wrong))]
+             (Apps.stop apps id))
+      (Result.Ok _) (done line 0 (str ""))
+      (Result.Err why) (refused line (str (match-ref &why (Problem.Missing) "there is no app with that id" _ (because &why))))))
+
+  ; ------------------------------------------------------------ run a program
+
+  ; The ends of the three channels of a program that this side has. One is gone when the other side is.
+  (deftype Flow [in (Maybe End.End) out (Maybe End.End) err (Maybe End.End)])
+
+  (deftype Started (Started [App.App Flow]))
+  ; Nobody else keeps the ends of the program: this drops them.
+  (sig start (Fn [(Ref Gives.Rights) (Ref (Array (Array Byte)))] (Result Started Problem)))
+  (defn start [rights texts]
+    (try [here (let [path (path-in texts 0)]
+                 (if (= (Array.length &path) 0) (Folder.open (Gives.Rights.all rights) &(str ".")) (Folder.open (Gives.Rights.all rights) &path)))
+          i (End.channel)
+          o (End.channel)
+          e (End.channel)]
+      (match i
+        (End.Ends.Both in-there in-here)
+        (match o
+          (End.Ends.Both out-there out-here)
+          (match e
+            (End.Ends.Both err-there err-here)
+            (try [app (Gives.start rights &(Array.map &(Array.range 1 (Array.length texts)) (fn [i] @(Array.nth texts @i)))
+                                   &here (End.gift &in-there) (End.gift &out-there) (End.gift &err-there) true)]
+              (Result.Ok (Started.Started app (Flow.init (Maybe.Just in-here) (Maybe.Just out-here) (Maybe.Just err-here))))))))))
+  (private start Started)
+
+  (sig do-run (Fn [Line (Ref Gives.Rights) (Ref (Array (Array Byte)))] Line))
+  (defn do-run [line rights texts]
+    (if (< (Array.length texts) 2)
+      (do (refused &line (str "there is no program in this")) line)
+      (match (start rights texts)
+        (Result.Err why) (do (deny &line (Array.nth texts 1) &why) line)
+        (Result.Ok started) (match started (Started.Started app flow) (running line app flow)))))
+
+  (def from-agent 0) (def to-agent 1) (def to-program 2) (def from-out 3) (def from-err 4) (def the-end 5)
+  (private from-agent to-agent to-program from-out from-err the-end)
+
+  ; Pass on what goes both ways until the program ended and all that it wrote is with the agent.
+  ;
+  ; It never waits for one side only, so a program that writes for ever, or never reads, does not keep a `stop` from
+  ; getting here. What the program writes is only taken when the agent has the piece before it: so the program waits
+  ; for a slow agent. What it reads is only asked for when it wants to read: so what the agent sends never has to wait here,
+  ; and the `stop` behind it does not either.
+  (sig running (Fn [Line App.App Flow] Line))
+  (defn running [line0 app flow0]
+    (let [line line0 flow flow0
+          waiting (the (Array Byte) []) at 0             ; frames on their way to the agent, and how much of that is gone
+          input (the (Array Byte) [])                    ; for the program
+          asked false                                    ; the agent knows that the program wants to read
+          code -1                                        ; what the program ended with
+          last 0                                         ; from then on, when to give up on what others still have open
+          going true]
+      (do (while going
+            (let [list [(End.watch (Line.in &line))] tags [from-agent] full (< at (Array.length &waiting))]
+              (do (when full
+                    (do (set! list (Array.push-back list (End.watch-send (Line.out &line)))) (set! tags (Array.push-back tags to-agent))))
+                  (when (or (> (Array.length &input) 0) (not asked))
+                    (match-ref (Flow.in &flow)
+                      (Maybe.Just e) (do (set! list (Array.push-back list (End.watch-send e))) (set! tags (Array.push-back tags to-program)))
+                      (Maybe.Nothing) ()))
+                  (when (not full)
+                    (do (match-ref (Flow.out &flow)
+                          (Maybe.Just e) (do (set! list (Array.push-back list (End.watch e))) (set! tags (Array.push-back tags from-out)))
+                          (Maybe.Nothing) ())
+                        (match-ref (Flow.err &flow)
+                          (Maybe.Just e) (do (set! list (Array.push-back list (End.watch e))) (set! tags (Array.push-back tags from-err)))
+                          (Maybe.Nothing) ())))
+                  (when (< code 0) (do (set! list (Array.push-back list (App.watch &app))) (set! tags (Array.push-back tags the-end))))
+                  (let [until (if (>= code 0) last (+ @(Line.spoke &line) Proto.quiet))
+                        i (Maybe.or (Watch.any &list (Int.max until 1)) -1) what (if (< i 0) -1 @(Array.nth &tags i))]
+                    (cond
+                      (= what from-agent) (set! line (pull-in line))
+                      (= what to-agent)
+                      (match (End.push (Line.out &line) &(String.slice &waiting at (Array.length &waiting)) (+ (Clock.now) 100000))
+                        (Result.Ok n) (do (set! at (+ at n))
+                                          (Line.set-spoke! &line (Clock.now))
+                                          (when (>= at (Array.length &waiting)) (do (set! waiting (the (Array Byte) [])) (set! at 0))))
+                        (Result.Err why) (when (not (is-late &why)) (Line.set-open! &line false)))
+                      (= what to-program)
+                      (if (= (Array.length &input) 0)
+                        (do (set! waiting (String.append waiting &(Link.frame (Line.link &line) Proto.wants &(str "")))) (set! asked true))
+                        (match (match-ref (Flow.in &flow)
+                                 (Maybe.Just e) (End.push e &input (+ (Clock.now) 100000))
+                                 (Maybe.Nothing) (Result.Err (Problem.Closed)))
+                          (Result.Ok n) (do (set! input (String.slice &input n (Array.length &input)))
+                                            (when (= (Array.length &input) 0) (set! asked false)))
+                          (Result.Err why)
+                          (when (not (is-late &why)) (do (set! input (the (Array Byte) [])) (replace! (Flow.in &flow) (Maybe.Nothing)) ()))))
+                      (or (= what from-out) (= what from-err))
+                      (let [part (match-ref (if (= what from-out) (Flow.out &flow) (Flow.err &flow))
+                                   (Maybe.Just e) (match (End.pull e (+ (Clock.now) 100000))
+                                                    (Result.Ok s) (Maybe.Just s)
+                                                    (Result.Err why) (if (is-late &why) (Maybe.Nothing) (Maybe.Just (the (Array Byte) []))))
+                                   (Maybe.Nothing) (Maybe.Nothing))]
+                        (match part
+                          (Maybe.Nothing) ()
+                          (Maybe.Just s)
+                          (cond (> (Array.length &s) 0)
+                                (do (set! waiting (Link.frame (Line.link &line) (if (= what from-out) Proto.out Proto.err) &s))
+                                    (when (>= code 0) (set! last (+ (Clock.now) 500000))))
+                                (= what from-out) (do (replace! (Flow.out &flow) (Maybe.Nothing)) ())
+                                (do (replace! (Flow.err &flow) (Maybe.Nothing)) ()))))
+                      (= what the-end)
+                      ; All that was started for it is gone too. Only who got an end in another way can still have one.
+                      (do (set! code (Result.or (App.wait &app 0) Call.stopped))
+                          (replace! (Flow.in &flow) (Maybe.Nothing))
+                          (set! last (+ (Clock.now) 500000)))
+                      ; Nothing happened.
+                      (>= code 0) (when (not full) (set! going false))
+                      (when (not full) (set! waiting (Link.frame (Line.link &line) Proto.here &(str ""))))))
+                  ; What did the agent say?
+                  (let [more true]
+                    (while (and more @(Line.open &line))
+                      (match (Link.next (Line.link &line))
+                        (Heard.More) (set! more false)
+                        (Heard.Broken) (Line.set-open! &line false)
+                        (Heard.Frame type payload)
+                        (cond (= type Proto.stop) (do (App.stop &app) ())
+                              (= type Proto.input)
+                              (if (= (Array.length &payload) 0)
+                                (do (replace! (Flow.in &flow) (Maybe.Nothing)) ())
+                                (set! input (String.append input &payload)))
+                              (Line.set-open! &line false)))))
+                  (when (not @(Line.open &line)) (do (App.stop &app) (set! going false)))
+                  (when (and (and (>= code 0) (= at (Array.length &waiting)))
+                             (and (is-none (Flow.out &flow)) (is-none (Flow.err &flow))))
+                    (set! going false)))))
+          (done &line code (str (App.reason code)))
+          line)))
+  (sig is-none (Fn [(Ref (Maybe End.End))] Bool))
+  (defn is-none [m] (match-ref m (Maybe.Nothing) true (Maybe.Just _) false))
+  (private is-none)
+
+  ; ------------------------------------------------------------ all of it
+
+  (sig answer (Fn [Line (Ref Gives.Rights) Byte (Array Byte)] Line))
+  (defn answer [line0 rights type payload]
+    (let [line line0 all (Gives.Rights.all rights) texts (Proto.read-texts &payload) path (path-in &texts 0)]
+      (do (cond (= type Proto.run) (set! line (do-run line rights &texts))
+                (= type Proto.put) (set! line (do-put line all &texts))
+                (= type Proto.get) (do-get &line all &path)
+                (= type Proto.list) (do-list &line all &path)
+                (= type Proto.make) (do-make &line all &path)
+                (= type Proto.remove) (do-remove &line all &path false)
+                (= type Proto.clear) (do-remove &line all &path true)
+                (= type Proto.scratch) (set! line (do-scratch line all))
+                (= type Proto.apps) (do-apps &line (Gives.Rights.apps rights))
+                (= type Proto.kill) (do-kill &line (Gives.Rights.apps rights) &texts)
+                (= type Proto.info) (do-info &line all)
+                ; These crossed the end of what they were for.
+                (or (= type Proto.input) (or (= type Proto.stop) (= type Proto.data))) ()
+                (refused &line (str "this session does not know that")))
+          line)))
+
+  ; Do what the one at the other side of these asks, if it has the key. False if it has not.
+  (sig run (Fn [(Ref Gives.Rights) End.End End.End (Ref (Array Byte))] Bool))
+  (defn run [rights in out key]
+    (match (prove in out key)
+      (Maybe.Nothing) false
+      (Maybe.Just proved)
+      (let [line proved]
+        (do (Machine.leave-at (Gives.Rights.machine rights) 0)          ; who can be reached has no need to start again
+            (while @(Line.open &line)
+              (match (ask line)
+                (Asked.Asked l heard)
+                (do (set! line l)
+                    (match heard
+                      (Heard.Frame type payload) (set! line (answer line rights type payload))
+                      _ (Line.set-open! &line false)))))
+            (when (> (Array.length (Line.scratch &line)) 0)
+              (do (remove-all (Gives.Rights.all rights) (Line.scratch &line)) ()))
+            true)))))
