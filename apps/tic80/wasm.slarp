@@ -17,7 +17,7 @@
            else block-type end-is-here compile-body compile-one numeric memory-access more-ops translate
            inputs constant value-type run branch unary binary load-op store-op truth in-bounds
            at stop here types type-count functions function-count import-count bodies global-cells global-count
-           table table-size segments segment-count most exports
+           table table-size segments segment-count most exports free left nested
            depth height highest floor dead label-cells label
            divide remainder divide-unsigned remainder-unsigned ones leading rotate truncate
            whole whole-near smaller larger root-bits)
@@ -73,11 +73,11 @@
     (let [t (byte)] (when (or (< t 0x7C) (> t 0x7F)) (fail 3))))
 
   ; ================================================================ cells
-  ; From the bottom: tables, code, and then the stack. The labels of the function that is being
-  ; compiled are at the top, where the stack does not come before there is something to run.
+  ; From the bottom: tables, code, and then the stack, up to those that Room keeps for the host. The labels of the
+  ; function that is being compiled are at the end, where the stack does not come before there is something to run.
 
   (def here 1)                         ; the next free cell. Code at 0 means: nowhere
-  (def label-cells 0x7C000)
+  (def label-cells 0x74000)
 
   (defn room [n]
     (let [first here]
@@ -510,7 +510,8 @@
                 (do (set! stop next)
                     (read-section id link)
                     (set! stop end)
-                    (set! at next))))))))
+                    (set! at next))))))
+        (set! free here)))
 
   ; The number of a function that the module exports, or -1.
   (defn export [text]
@@ -643,15 +644,18 @@
            (set! %patience (- %patience 1))
            (set! %pc (bit-shift-right %cell 36)))))
 
-  (defmacro StackEnd [] 0x80000)
+  (defmacro StackEnd [] 0x77F00)       ; after it is room for 256 arguments
   ; How many jumps and calls before a function has to come back: about two seconds of them.
   (defmacro Patience [] 400000000)
   (private StackEnd Patience)
+  (def left 0)                         ; of that, for what a function of the host calls
+  (def free 0)                         ; the first cell above all that runs now
+  (def nested 0)                       ; how many calls wait for each other. Each takes from the stack of the host itself
 
   (sig run (Fn [Int Int (Ref (Fn [Int Int] Unit))] Unit))
   (defn run [entry top host]
-    (let [pc entry sp top frame top back 0 going true size (* pages 65536) patience (Patience)]
-      (while (and going (= trouble 0))
+    (let [pc entry sp top frame top back 0 going true size (* pages 65536) patience left]
+      (do (while (and going (= trouble 0))
         (let [cell (Room.get pc) op (bit-and cell 255)]
           (do
             (set! pc (+ pc 1))
@@ -704,8 +708,11 @@
                                 (while (< i n) (do (Room.put! (+ to i) (Room.get (+ (- sp n) i))) (set! i (+ i 1))))
                                 (set! sp (+ to n))
                                 (set! going (/= pc 0))))
-              (= op 0x02) (let [to (- sp (bit-and (bit-shift-right cell 8) 0xFFFF)) f (bit-shift-right cell 40)]
-                            (do (if (= f 0) (fail 12) (host f to))
+              (= op 0x02) (let [to (- sp (bit-and (bit-shift-right cell 8) 0xFFFF)) f (bit-shift-right cell 40) below free]
+                            (do (set! free sp) (set! left patience)
+                                (if (= f 0) (fail 12) (host f to))
+                                (set! free below) (set! patience left)
+                                (set! size (* pages 65536))                    ; it may have called one that needs more
                                 (set! sp (+ to (bit-and (bit-shift-right cell 24) 0xFFFF)))
                                 (set! pc back)
                                 (set! going (/= pc 0))))
@@ -848,10 +855,19 @@
               (= op 0xDB) (let [to (low (Room.get (- sp 3))) v (Room.get (- sp 2)) n (low (Room.get (- sp 1)))]
                             (do (set! sp (- sp 3))
                                 (if (> (+ to n) size) (fail 5) (Room.fill! to v n))))
-              (fail 2)))))))
+              (fail 2)))))
+          (set! left patience))))
 
-  ; Where the first argument of the next call goes. The result is there afterwards.
-  (defn stack [] here)
+  ; Where the first argument of the next call goes. The result is there afterwards. A function of the host can call
+  ; too, while the module waits for it. Then this is above what the module still needs.
+  (defn stack [] free)
+
+  ; The number of the function at place i of the table, which is how a module gives one to its host. It has to take
+  ; that many values, and give none.
+  (defn callback [i takes]
+    (let [f (- (if (and (>= i 0) (< i table-size)) (Room.get (+ table i)) 0) 1)
+          type (if (< f 0) 0 (+ types (* 5 (Room.get (+ functions (* 2 f))))))]
+      (if (and (>= f 0) (and (= (Room.get type) takes) (= (Room.get (+ type 1)) 0))) f (do (fail 10) -1))))
 
   ; Run a function, whose arguments are at (stack). host gets the number of a function of its own
   ; and the cell with the first argument, where it also puts the result. A function -1 does nothing.
@@ -859,4 +875,9 @@
   (defn call [f host]
     (when (and (and (>= f 0) (< f function-count)) (= trouble 0))
       (let [f-cell (+ functions (* 2 f))]
-        (run (Room.get (+ f-cell 1)) (+ here (Room.get (+ types (* 5 (Room.get f-cell))))) host)))))
+        (do (set! left (if (= free here) (Patience) (- left 1)))
+            (cond (< left 0) (fail 11)
+                  (>= nested 16) (fail 9)
+                  (do (set! nested (+ nested 1))
+                      (run (Room.get (+ f-cell 1)) (+ free (Room.get (+ types (* 5 (Room.get f-cell))))) host)
+                      (set! nested (- nested 1)))))))))
