@@ -1,0 +1,353 @@
+; The values of Lua, in the cells of room.slarp: numbers, strings, tables, and the memory they are in.
+; Safe code, and it never allocates: what a program does not use any more is found by copying all that it does use.
+;
+; A value is a cell with its kind. Strings, tables and functions are objects: the cell has the place of the first
+; cell of the object, which says how many cells it is (24 bits) and above that something to look it up by.
+; An object moves when there is no room left (collect). So a place is only good until the next collect, and what has
+; to last longer is in a cell of the stack.
+
+(defmodule Heap
+  (private From Half Names NameCount Key List Nodes Mask Used Spare
+           end half strings ids limit mask-of same-bytes? forward! forward-all! remember grow-list grow-nodes add count-nodes
+           new-node pull hash-cell find-node)
+
+  ; ================================================================ kinds
+
+  (defmacro Nil [] 0) (defmacro False [] 1) (defmacro True [] 2)               ; from True on, a value counts as true
+  (defmacro Whole [] 3) (defmacro Real [] 4)
+  (defmacro Native [] 5)                       ; a function that is not in Lua: its number
+  (defmacro String [] 8) (defmacro Table [] 9) (defmacro Function [] 10)       ; from 8 on, the place of an object
+  (defmacro Box [] 11)                         ; a variable that functions share: where it is, and room for it
+  (defmacro Block [] 12)                       ; cells of a table
+  (defmacro Moved [] 255)
+
+  ; ================================================================ what went wrong
+
+  (def trouble 0)
+  (defn fail [n] (when (= trouble 0) (set! trouble n)))
+
+  ; ================================================================ where things are
+  ; Cells 1 to 255 are never code or a constant, so an instruction can use these numbers for its registers. The
+  ; constants are from Constants down, and code comes from below.
+
+  (defmacro Number [] 2)                       ; the last number that was read
+  (defmacro Key [] 3)                          ; a key that is not in a cell yet
+  (defmacro Value [] 4)                        ; for others: a value that is not
+  (defmacro Bits [] 5)                         ; a number of 64 bits, to see it as the other kind
+  (defmacro Fixed [] 256)
+  (defmacro NilCell [] 256) (defmacro FalseCell [] 257) (defmacro TrueCell [] 258)
+  (defmacro EmptyCell [] 259)                  ; the string ""
+  (defmacro StringsCell [] 260)                ; what a string has as methods
+  (defmacro OpenCell [] 261)                   ; the first Box of a variable that is still on the stack
+  (defmacro GlobalsCell [] 262)                ; the cell of each global, by name
+  (defmacro ConstantsCell [] 263)              ; and of each constant
+  (defmacro WordsCell [] 264)                  ; the number of each word of the language
+  (defmacro Code [] 512)
+  (defmacro Constants [] 0x50000)
+  (defmacro Names [] 0x50000) (defmacro NameCount [] 0x10000)                  ; to find a string by what is in it
+  (defmacro Stack [] 0x60000) (defmacro StackEnd [] 0x70000)
+  (defmacro Frames [] 0x70000) (defmacro Lines [] 0x74000) (defmacro LinesEnd [] 0x78000)
+  (defmacro From [] 0x80000) (defmacro Half [] 0x40000)
+
+  ; In the memory of room.slarp: text on its way to be a string, and what gsub makes.
+  (defmacro Text [] 0x20000) (defmacro Made [] 0x30000) (defmacro TextSize [] 0x10000)
+
+  (def constants 0)                            ; the last one that was made
+  (defn new-constant [] (do (set! constants (- constants 1)) constants))
+  (def free 0) (def end 0) (def half 0) (def limit 0)
+  (def strings 0) (def ids 0)
+
+  ; ================================================================ objects
+
+  (defn size-of [object] (bit-and (Room.get object) 0xFFFFFF))
+  (defn tag-of [object] (bit-shift-right (Room.get object) 24))
+
+  (defn enough? [n] (or (<= (+ free n) end) (do (fail 1) false)))
+
+  ; n cells, the first with the size and the tag, and the others nil. See enough? first.
+  (defn allot [n tag]
+    (let [object free]
+      (do (set! free (+ free n))
+          (Room.clear-cells! object n)
+          (Room.put! object (bit-or n (bit-shift-left tag 24)))
+          object)))
+
+  (defn new-id [] (do (set! ids (bit-and (+ ids 1) 0xFFFFFFFF)) ids))
+
+  ; ================================================================ strings
+  ; The length, and then 8 bytes in a cell. No two strings are the same, so comparing the places is enough.
+
+  (defn length [s] (Room.get (+ s 1)))
+  (defn char [s i] (bit-and (bit-shift-right (Room.get (+ (+ s 2) (bit-shift-right i 3))) (* 8 (bit-and i 7))) 255))
+
+  (defn mix [n] (let [m (* n 0x9E3779B97F4A7C15)] (bit-and (bit-xor m (bit-shift-right m 32)) 0xFFFFFFFF)))
+
+  (defn mask-of [n] (if (>= n 8) -1 (- (bit-shift-left 1 (* 8 n)) 1)))         ; of the bytes that count
+  (defn same-bytes? [s from n]
+    (let [i 0]
+      (do (while (and (< i n) (= (Room.get (+ (+ s 2) (bit-shift-right i 3))) (bit-and (Room.wide (+ from i)) (mask-of (- n i)))))
+            (set! i (+ i 8)))
+          (>= i n))))
+
+  (defn remember [s]                           ; for a string that is not there yet
+    (let [i (bit-and (tag-of s) 0xFFFF)]
+      (do (while (/= (Room.get (+ (Names) i)) 0) (set! i (bit-and (+ i 1) 0xFFFF)))
+          (set! strings (+ strings 1))
+          (Room.put! (+ (Names) i) s))))
+
+  ; The string of the n bytes in memory from `from` on.
+  (defn string [from n]
+    (let [hash n i 0 found 0]
+      (do (while (< i n)
+            (do (set! hash (mix (bit-xor hash (bit-and (Room.wide (+ from i)) (mask-of (- n i)))))) (set! i (+ i 8))))
+          (set! i (bit-and hash 0xFFFF))
+          (set! found (Room.get (+ (Names) i)))
+          (while (and (/= found 0) (not (and (= (tag-of found) hash) (and (= (length found) n) (same-bytes? found from n)))))
+            (do (set! i (bit-and (+ i 1) 0xFFFF)) (set! found (Room.get (+ (Names) i)))))
+          (cond (/= found 0) found
+                (not (enough? (+ 3 (/ n 8)))) (Room.get (EmptyCell))
+                (> strings 60000) (do (fail 1) (Room.get (EmptyCell)))
+                (let [s (allot (+ 2 (/ (+ n 7) 8)) hash)]
+                  (do (Room.put! (+ s 1) n)
+                      (set! i 0)
+                      (while (< i n)
+                        (do (Room.put! (+ (+ s 2) (bit-shift-right i 3)) (bit-and (Room.wide (+ from i)) (mask-of (- n i))))
+                            (set! i (+ i 8))))
+                      (remember s)
+                      s))))))
+  (defn literal [text] (string (Text) (Room.put-text! (Text) text)))
+
+  ; Write the bytes of a string in memory, if it fits before `stop`. Gives where it ends.
+  (defn write-string [s to stop]
+    (let [n (length s) i 0]
+      (if (> (+ to n) stop) (do (fail 14) to)
+        (do (while (< (+ i 8) n) (do (Room.put-wide! (+ to i) (Room.get (+ (+ s 2) (bit-shift-right i 3)))) (set! i (+ i 8))))
+            (while (< i n) (do (Room.put-byte! (+ to i) (char s i)) (set! i (+ i 1))))
+            (+ to n)))))
+
+  (defn before? [a b]                          ; in the order of the bytes
+    (let [i 0 n (Int.min (length a) (length b))]
+      (do (while (and (< i n) (= (char a i) (char b i))) (set! i (+ i 1)))
+          (if (< i n) (< (char a i) (char b i)) (< (length a) (length b))))))
+
+  ; ================================================================ numbers
+
+  (defn put-whole! [to n] (Room.put-as! to (Whole) n))
+  (defn put-real! [to x] (do (Room.put-kind! to (Real)) (Room.put64! to x)))
+  (defn put-bool! [to b] (Room.put-as! to (if b (True) (False)) 0))
+  (defn put-nil! [to] (Room.put-as! to (Nil) 0))
+  (defn number? [cell] (let [k (Room.kind cell)] (or (= k (Whole)) (= k (Real)))))
+  (defn real [cell] (if (= (Room.kind cell) (Whole)) (cast Float64 (Room.get cell)) (Room.get64 cell)))
+
+  (defn floor [x]
+    (if (not (and (> x -4503599627370496.0) (< x 4503599627370496.0))) x       ; all of these are whole, or not a number
+      (let [t (cast Float64 (cast Int x))] (if (> t x) (- t 1.0) t))))
+
+  ; Is x a whole number that an Int can be?
+  (defn exact? [x] (and (and (>= x -9223372036854775808.0) (< x 9223372036854775808.0)) (= (floor x) x)))
+
+  ; ================================================================ tables
+  ; In the cells of a table: its list (1), how many are in it (2) and how many fit (3), its nodes (4), one less than how
+  ; many of those there are (5), and how many have a key (6). The list has the values of the keys 1, 2 and so on, and its last
+  ; is not nil. All others are in the nodes, a key and a value each. A key stays when its value becomes nil.
+
+  (defmacro List [] 1) (defmacro Count [] 2) (defmacro Fits [] 3)
+  (defmacro Nodes [] 4) (defmacro Mask [] 5) (defmacro Used [] 6)
+
+  (defn new-table [list nodes]                 ; with room for that many
+    (let [table (allot 7 (new-id)) n 4]
+      (do (Room.put! (+ table (Mask)) -1)
+          (when (and (> list 0) (enough? (+ list 1)))
+            (do (Room.put-as! (+ table (List)) (Block) (allot (+ list 1) 0)) (Room.put! (+ table (Fits)) list)))
+          (when (> nodes 0)
+            (do (while (< (* n 3) (* nodes 4)) (set! n (* n 2)))
+                (when (enough? (+ (* 2 n) 1))
+                  (do (Room.put-as! (+ table (Nodes)) (Block) (allot (+ (* 2 n) 1) 0)) (Room.put! (+ table (Mask)) (- n 1))))))
+          table)))
+
+  (defn count [table] (Room.get (+ table (Count))))
+
+  (defn hash-cell [cell]
+    (let [k (Room.kind cell)]
+      (cond (= k (String)) (tag-of (Room.get cell))
+            (>= k 8) (mix (tag-of (Room.get cell)))
+            (mix (+ (Room.get cell) k)))))
+
+  ; Where the value of a key is among the nodes, or 0. Nodes are never full, so there is an end to it.
+  (defn find-node [table k v hash]
+    (let [mask (Room.get (+ table (Mask)))]
+      (if (< mask 0) 0
+        (let [nodes (+ (Room.get (+ table (Nodes))) 1) i (bit-and hash mask) at (+ nodes (* 2 i)) kind (Room.kind at)]
+          (do (while (not (or (= kind (Nil)) (and (= (Room.get at) v) (= kind k))))
+                (do (set! i (bit-and (+ i 1) mask)) (set! at (+ nodes (* 2 i))) (set! kind (Room.kind at))))
+              (if (= kind (Nil)) 0 (+ at 1)))))))
+
+  ; Three ways to find the cell of a value: by a string, by a whole number, by what is in a cell. Cell 0 is always nil.
+  (defn field [table s] (find-node table (String) s (tag-of s)))
+  (defn item [table n]
+    (if (and (>= n 1) (<= n (Room.get (+ table (Count))))) (+ (Room.get (+ table (List))) n)
+      (find-node table (Whole) n (mix (+ n (Whole))))))
+  (defn find [table key]
+    (let [k (Room.kind key)]
+      (cond (= k (Whole)) (item table (Room.get key))
+            (and (= k (Real)) (exact? (Room.get64 key))) (item table (cast Int (Room.get64 key)))
+            (= k (Nil)) 0
+            (find-node table k (Room.get key) (hash-cell key)))))
+
+  (defn grow-list [table n]                    ; so that n fit. Gives whether that could be
+    (let [fits (Room.get (+ table (Fits))) new (Int.max 4 (Int.max n (* 2 fits)))]
+      (cond (>= fits n) true
+            (not (enough? (+ new 1))) false
+            (let [list (allot (+ new 1) 0)]
+              (do (Room.copy-cells! (+ list 1) (+ (Room.get (+ table (List))) 1) (count table))
+                  (Room.put-as! (+ table (List)) (Block) list)
+                  (Room.put! (+ table (Fits)) new)
+                  true)))))
+
+  (defn count-nodes [table]                    ; those that have a value
+    (let [nodes (Room.get (+ table (Nodes))) i 0 n 0]
+      (do (while (<= i (Room.get (+ table (Mask))))
+            (do (when (/= (Room.kind (+ nodes (+ 2 (* 2 i)))) (Nil)) (set! n (+ n 1))) (set! i (+ i 1))))
+          n)))
+
+  (defn new-node [table key]                   ; for a key that is not there. Gives the cell for its value
+    (let [mask (Room.get (+ table (Mask))) nodes (+ (Room.get (+ table (Nodes))) 1) i (bit-and (hash-cell key) mask)]
+      (do (while (/= (Room.kind (+ nodes (* 2 i))) (Nil)) (set! i (bit-and (+ i 1) mask)))
+          (Room.move! (+ nodes (* 2 i)) key)
+          (Room.put! (+ table (Used)) (+ (Room.get (+ table (Used))) 1))
+          (+ (+ nodes (* 2 i)) 1))))
+
+  (defn grow-nodes [table]                     ; so that there is room for one more, and without keys that have no value
+    (let [old (+ (Room.get (+ table (Nodes))) 1) most (Room.get (+ table (Mask))) live (+ (count-nodes table) 1) n 4 i 0]
+      (do (while (< (* n 5) (* live 8)) (set! n (* n 2)))
+          (when (enough? (+ (* 2 n) 1))
+            (do (Room.put-as! (+ table (Nodes)) (Block) (allot (+ (* 2 n) 1) 0))
+                (Room.put! (+ table (Mask)) (- n 1))
+                (Room.put! (+ table (Used)) 0)
+                (while (<= i most)
+                  (do (when (/= (Room.kind (+ old (+ (* 2 i) 1))) (Nil))
+                        (Room.move! (new-node table (+ old (* 2 i))) (+ old (+ (* 2 i) 1))))
+                      (set! i (+ i 1)))))))))
+
+  ; Give a key that has no cell yet a value that is not nil.
+  (defn add [table key value]
+    (let [k (Room.kind key) x (if (= k (Real)) (Room.get64 key) 0.0)
+          whole (or (= k (Whole)) (and (= k (Real)) (exact? x)))
+          n (cond (= k (Whole)) (Room.get key) whole (cast Int x) 0)]
+      (cond (or (= k (Nil)) (/= x x)) (fail 6)
+            (and whole (= n (+ (count table) 1)))
+              (when (grow-list table n)
+                (do (Room.move! (+ (Room.get (+ table (List))) n) value)
+                    (Room.put! (+ table (Count)) n)
+                    (pull table)))
+            (do (when (>= (* 4 (+ (Room.get (+ table (Used))) 1)) (* 3 (+ (Room.get (+ table (Mask))) 1))) (grow-nodes table))
+                (when (= trouble 0)
+                  (do (when whole (put-whole! (Key) n))
+                      (Room.move! (new-node table (if whole (Key) key)) value)))))))
+
+  ; What comes after the list may be among the nodes already.
+  (defn pull [table]
+    (when (> (Room.get (+ table (Used))) 0)
+      (let [next (+ (count table) 1) at (item table next)]
+        (while (and (/= (Room.kind at) (Nil)) (grow-list table next))
+          (do (Room.move! (+ (Room.get (+ table (List))) next) at)
+              (put-nil! at)
+              (Room.put! (+ table (Count)) next)
+              (set! next (+ next 1))
+              (set! at (item table next)))))))
+
+  ; The last of the list is not nil: make it shorter until that is so.
+  (defn trim [table]
+    (let [list (Room.get (+ table (List))) n (count table)]
+      (do (while (and (> n 0) (= (Room.kind (+ list n)) (Nil))) (set! n (- n 1)))
+          (Room.put! (+ table (Count)) n))))
+
+  ; table[key] = value. Key and value are cells.
+  (defn set [table key value]
+    (let [at (find table key)]
+      (cond (/= at 0) (do (Room.move! at value) (when (= (Room.kind value) (Nil)) (trim table)))
+            (/= (Room.kind value) (Nil)) (add table key value)
+            ())))
+  (defn set-item [table n value] (do (put-whole! (Key) n) (set table (Key) value)))
+
+  ; How many cells `set` can want at most, for its table alone.
+  (defn wants [table] (+ 64 (+ (* 2 (Room.get (+ table (Fits)))) (* 8 (+ (Room.get (+ table (Mask))) 1)))))
+
+  ; Put n values, from `from` on, at the places after `after` in a list, as { } does. Some can be nil.
+  (defn set-list [table after n from]
+    (if (= (count table) after)
+      (when (grow-list table (+ after n))
+        (do (Room.copy-cells! (+ (+ (Room.get (+ table (List))) after) 1) from n)
+            (Room.put! (+ table (Count)) (+ after n))
+            (trim table)
+            (pull table)))
+      (let [i 0]
+        (while (and (< i n) (= trouble 0)) (do (set-item table (+ (+ after i) 1) (+ from i)) (set! i (+ i 1)))))))
+
+  ; Write the key and the value that come after a key, or after nil the first ones. False if that was the last.
+  (defn next [table key to]
+    (let [n (count table) list (Room.get (+ table (List))) nodes (+ (Room.get (+ table (Nodes))) 1) mask (Room.get (+ table (Mask)))
+          k (Room.kind key) v (Room.get key)
+          at (if (or (= k (Nil)) (and (= k (Whole)) (and (>= v 1) (<= v n)))) 0 (find table key))
+          i (cond (= k (Nil)) 0
+                  (and (= k (Whole)) (and (>= v 1) (<= v n))) v
+                  (/= at 0) (+ (+ n 1) (/ (- at nodes) 2))
+                  (and (= k (Whole)) (<= v (Room.get (+ table (Fits))))) n     ; the list became shorter on the way
+                  (do (fail 12) n))]
+      (do (while (and (< i n) (= (Room.kind (+ list (+ i 1))) (Nil))) (set! i (+ i 1)))
+          (if (< i n) (do (put-whole! to (+ i 1)) (Room.move! (+ to 1) (+ list (+ i 1))) true)
+            (do (set! i (- i n))
+                (while (and (<= i mask) (= (Room.kind (+ nodes (+ (* 2 i) 1))) (Nil))) (set! i (+ i 1)))
+                (if (> i mask) false
+                  (do (Room.move! to (+ nodes (* 2 i))) (Room.move! (+ to 1) (+ nodes (+ (* 2 i) 1))) true)))))))
+
+  ; ================================================================ no room left
+  ; Copy all that can be reached to the other half: first what the cells outside the heap have, and then what is in
+  ; the copies themselves. A place that was copied says where it went.
+
+  (defn forward! [cell]
+    (let [k (Room.kind cell)]
+      (when (>= k 8)
+        (let [object (Room.get cell)]
+          (if (= (Room.kind object) (Moved)) (Room.put! cell (Room.get object))
+            (let [n (size-of object) to free]
+              (do (Room.copy-cells! to object n)
+                  (set! free (+ to n))
+                  (cond (= k (String)) (remember to)
+                        (= k (Box)) (when (= (Room.get (+ object 1)) (+ object 2)) (Room.put! (+ to 1) (+ to 2)))
+                        ())
+                  (Room.put-as! object (Moved) to)
+                  (Room.put! cell to))))))))
+
+  (defn forward-all! [from to] (let [i from] (while (< i to) (do (forward! i) (set! i (+ i 1))))))
+
+  ; Has it been so much that it is time to look what is still in use? There are always this many cells left then.
+  (defmacro Spare [] 0x5000)
+  (defn full? [] (> free limit))
+  (defn tight? [n] (or (> (+ free n) end) (or (> free limit) (> strings 45000))))
+
+  (defn collect [top]                          ; top is where the stack ends
+    (do (set! half (- (Half) half))
+        (set! free (+ (From) half)) (set! end (+ free (Half))) (set! limit (- end (Spare)))
+        (set! strings 0)
+        (Room.clear-cells! (Names) (NameCount))
+        (let [scan free]
+          (do (forward-all! (Fixed) (Code))
+              (forward-all! constants (Constants))
+              (forward-all! (Stack) top)
+              (while (< scan free) (do (forward! scan) (set! scan (+ scan 1))))))
+        (Room.clear-cells! top (- (StackEnd) top))                             ; what is there, has moved
+        (when (or (full?) (> strings 45000)) (fail 1))))
+
+  (defn start []
+    (do (set! trouble 0) (set! half 0) (set! strings 0) (set! ids 0)
+        (set! free (From)) (set! end (+ free (Half))) (set! limit (- end (Spare)))
+        (set! constants (Constants))
+        (Room.clear-cells! 0 (Frames))
+        (Room.put-kind! (FalseCell) (False)) (Room.put-kind! (TrueCell) (True))
+        (Room.put-as! (EmptyCell) (String) (string (Text) 0))
+        (Room.put-as! (StringsCell) (Table) (new-table 0 16))
+        (Room.put-as! (GlobalsCell) (Table) (new-table 0 1000))
+        (Room.put-as! (ConstantsCell) (Table) (new-table 0 1000))
+        (Room.put-as! (WordsCell) (Table) (new-table 0 30))))
+)

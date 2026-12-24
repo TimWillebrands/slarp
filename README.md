@@ -15,7 +15,7 @@ garbage collector.
 | `std/` | The standard library, also in Slarp |
 | `docs/` | The documentation |
 | `examples/` | Small programs that use it |
-| `apps/` | Larger ones. [`tic80`](apps/tic80/README.md) plays TIC-80 cartridges, and has an interpreter for WebAssembly |
+| `apps/` | Larger ones. [`tic80`](apps/tic80/README.md) plays TIC-80 cartridges, and has interpreters for WebAssembly and Lua |
 | `slarpos/` | [SlarpOS](slarpos/README.md): an operating system for the Raspberry Pi 4, kernel and apps in Slarp |
 
 Needs only an LLVM with MLIR (`brew install llvm`). Make the first `./slarp` once per clone:
