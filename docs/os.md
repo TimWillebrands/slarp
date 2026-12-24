@@ -299,7 +299,7 @@ These numbers come from the emulator, on a fast computer. It does not know the t
 | | |
 | --- | --- |
 | From nothing to a shell | Less than 0.2 seconds |
-| The image, with 18 programs and all sources in it | 1.9 MB |
+| The image, with 19 programs and all sources in it | 2.2 MB |
 | The cube, 320 by 240 with textures | 4 ms for a frame |
 | The compiler and its back end compile themselves, twice | 2 seconds for the four |
 

@@ -16,6 +16,8 @@ What you type goes in the terminal, not in the window: there is no driver for US
 /> ls examples
 /> cat < etc/welcome.txt | wc
 /> cube                          a cube with textures. Ctrl-C stops it
+/> tic80 apps/tic80/carts/wasmmark.tic
+                                 a TIC-80 cartridge. The up arrow makes rabbits, Escape stops it
 /> crash null                    an app that does what it cannot do. Only that app ends
 /> cat > tmp/a.slarp             what you type now goes in that file, until Ctrl-D on an empty line
 (include "std.slarp")

@@ -1,0 +1,78 @@
+; tic80 CART: play a cartridge of TIC-80 that has WebAssembly in it. tic80 CART -20 is only frame 20, which stays.
+; The arrows, Z X A S for the buttons A B X Y, and Escape to stop.
+(include "../../apps/tic80/host.slarp")
+(include "../lib/os.slarp")
+(use OS)
+
+; There are only keys that go down, and again and again while they stay there. So one is down for this many frames.
+(def stays 8)
+(def quit false)
+
+(sig press (Fn [(Ref (Array Int)) Int Int] Unit))
+(defn press [until key frame] (when (> key 0) (Array.aset! until key (+ frame stays))))
+
+; An arrow comes as three characters, of which the first is Escape.
+(sig read-keys (Fn [(Ref Keys.Keys) (Ref (Array Int)) Int] Unit))
+(defn read-keys [keys until frame]
+  (let [more true soon (fn [] (Keys.next keys (+ (Clock.now) 2000)))]
+    (while more
+      (match (Keys.next keys (Clock.now))
+        (Maybe.Nothing) (set! more false)
+        (Maybe.Just c)
+        (if (/= c 27u8)
+          (press until (Host.key-of (if (= c \return) \newline c)) frame)
+          (match (soon)
+            (Maybe.Nothing) (do (set! quit true) (set! more false))
+            (Maybe.Just _)
+            (match (soon)
+              (Maybe.Nothing) ()
+              (Maybe.Just c) (press until (cond (= c \A) 58 (= c \B) 59 (= c \D) 60 (= c \C) 61 0) frame))))))))
+
+(sig pads (Fn [(Ref (Array Int)) Int] Int))
+(defn pads [until frame]
+  (let [all 0 keys [58 59 60 61 26 24 1 19]]
+    (do (for [i 0 8] (when (> @(Array.nth until @(Array.nth &keys i)) frame) (set! all (bit-or all (bit-shift-left 1 i)))))
+        all)))
+
+; The first four that are down, 8 bits each.
+(sig down (Fn [(Ref (Array Int)) Int] Int))
+(defn down [until frame]
+  (let [all 0 n 0]
+    (do (for [key 1 66]
+          (when (and (< n 4) (> @(Array.nth until key) frame))
+            (do (set! all (bit-or all (bit-shift-left key (* 8 n)))) (set! n (+ n 1)))))
+        all)))
+
+(sig show (Fn [(Ref Screen.Screen) (Ref (Array UInt32))] Unit))
+(defn show [screen picture]
+  (do (for [i 0 32640] (Array.aset! picture i (cast UInt32 (bit-and (Room.word (+ Console.picture (* 4 i))) 0xFFFFFF))))
+      (match (Screen.show screen picture 240 136)
+        (Result.Ok _) ()
+        (Result.Err why) (do (eprint "tic80: ") (eprint (because &why)) (eprint "\n") (set! quit true)))))
+
+; Play until it stops, or show only this frame. Then time goes with the frames, so it is the same picture every time.
+(sig play (Fn [Int] Unit))
+(defn play [only]
+  (let [screen (Screen.mine) keys (Keys.mine) picture (Array.map &(Array.range 0 32640) (fn [i] 0u32))
+        until (Array.map &(Array.range 0 66) (fn [i] 0)) frame 0 start (Clock.now) next start busy 0]
+    (do (while (and (not quit) (and (= Console.over 0) (or (= only 0) (< frame only))))
+          (let [now (Clock.now)]
+            (do (read-keys &keys &until frame)
+                (Console.frame (pads &until frame) 0 (down &until frame)
+                               (if (> only 0) (/ (* 1000.0 (cast Float64 frame)) 60.0) (/ (cast Float64 (- now start)) 1000.0)) 0)
+                (when (or (= only 0) (= frame (- only 1))) (show &screen &picture))
+                (set! frame (+ frame 1))
+                (set! busy (+ busy (- (Clock.now) now)))
+                (when (= only 0)
+                  (do (set! next (if (> (- (Clock.now) next) 100000) (Clock.now) (+ next 16667)))  ; too late: do not catch up
+                      (Clock.sleep next))))))
+        (if (and (> only 0) (not quit))
+          (while true (Clock.sleep (+ (Clock.now) 1000000)))
+          (do (print-int frame) (print " frames, ") (print-int (/ busy (Int.max frame 1))) (println " us for each"))))))
+
+(sig main (Fn [Int (Ptr (Ptr Byte))] Int))
+(defn main [argc argv]
+  (cond (< argc 2) (do (eprint "usage: tic80 CART [-FRAME]\n") 2)
+        (not (Host.load (Pointer.get argv 1))) 1
+        (do (play (if (> argc 2) (Int.max 0 (- 0 (Maybe.or (String.to-int &(String.from-cstr (Pointer.get argv 2))) 0))) 0))
+            (if (Host.well? (Pointer.get argv 1)) 0 1))))
