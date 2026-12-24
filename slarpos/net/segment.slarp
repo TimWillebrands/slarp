@@ -1,0 +1,74 @@
+; One TCP segment: what a frame says, and how to make one.
+(include-safe "near.slarp")
+
+(defmodule Net
+  (deftype Segment [ip Int port Int mac Int      ; from
+                    here Int to-port Int         ; to
+                    seq Int ack Int flags Int
+                    window Int                   ; as it is in the header
+                    at Int size Int              ; where its bytes are in the frame
+                    most Int                     ; the MSS that the other side wants, 0 if it does not say
+                    scale Int])                  ; its window scale, -1 if it does not say
+
+  (defmodule Segment
+    (def fin 1)
+    (def syn 2)
+    (def rst 4)
+    (def push 8)
+    (def ack-flag 16)
+
+    (sig has (Fn [(Ref Segment) Int] Bool))
+    (defn has [g flag] (/= (bit-and @(flags g) flag) 0))
+
+    ; How far it goes: SYN and FIN count as a byte.
+    (sig length (Fn [(Ref Segment)] Int))
+    (defn length [g] (+ @(size g) (+ (if (has g syn) 1 0) (if (has g fin) 1 0))))
+
+    ; A number of 32 bits from the wire, as the one closest to `ref`. So inside, the numbers just go on after 2^32.
+    (sig near (Fn [Int Int] Int))
+    (defn near [wire ref] (+ ref (cast Int (cast Int32 (- wire ref)))))
+
+    ; What is at this place in the frame, with so many bytes. Nothing if it is no good TCP.
+    (sig parse (Fn [(Ref (Array Byte)) Int Int Int Int Int] (Maybe Segment)))
+    (defn parse [f from size ip here mac]
+      (let [head (if (< size 20) 0 (* 4 (bit-shift-right (Bytes.get f (+ from 12)) 4)))]
+        (if (or (or (< head 20) (> head size))
+                (/= 0 (Bytes.fold (Bytes.sum f from size (+ (+ tcp size) (Bytes.sum f (- from 8) 8 0))))))
+          (Maybe.Nothing)
+          (let [g (Segment.init ip (Bytes.get2 f from) mac here (Bytes.get2 f (+ from 2))
+                                (Bytes.get4 f (+ from 4)) (Bytes.get4 f (+ from 8)) (Bytes.get f (+ from 13))
+                                (Bytes.get2 f (+ from 14)) (+ from head) (- size head) 0 -1)
+                i (+ from 20) end (+ from head)]
+            (do (while (< i end)
+                  (let [kind (Bytes.get f i) len (if (< (+ i 1) end) (Bytes.get f (+ i 1)) 0)]
+                    (cond (= kind 0) (set! i end)
+                          (= kind 1) (set! i (+ i 1))
+                          (or (< len 2) (> (+ i len) end)) (set! i end)
+                          (do (when (and (= kind 2) (= len 4)) (set-most! &g (Bytes.get2 f (+ i 2))))
+                              (when (and (= kind 3) (= len 3)) (set-scale! &g (Int.min 14 (Bytes.get f (+ i 2)))))
+                              (set! i (+ i len))))))
+                (Maybe.Just g))))))
+
+    ; Begin one, with this much after the header that every segment has. The answer is where that goes.
+    (sig begin! (Fn [(Ref Out) Int Int Int Int Int Int Int Int Int Int] Int))
+    (defn begin! [o mac here ip ports seq ack flags window options size]
+      (let [at (Out.ip! o mac here ip tcp (+ 20 (+ options size)) 64) b (Out.bytes o)]
+        (do (Bytes.put4! b at ports)
+            (Bytes.put4! b (+ at 4) seq)
+            (Bytes.put4! b (+ at 8) ack)
+            (Bytes.put2! b (+ at 12) (bit-or (bit-shift-left (+ 5 (/ options 4)) 12) flags))
+            (Bytes.put2! b (+ at 14) window)
+            (Bytes.put4! b (+ at 16) 0)
+            (+ at 20))))
+    (sig send! (Fn [(Ref Out)] Unit))
+    (defn send! [o] (Out.send-ip! o 16))
+
+    ; The answer to a segment that belongs to nothing here.
+    (sig refuse! (Fn [(Ref Out) (Ref Segment)] Unit))
+    (defn refuse! [o g]
+      (when (not (has g rst))
+        (let [ports (Out.ports @(to-port g) @(port g))]
+          (do (if (has g ack-flag)
+                (begin! o @(mac g) @(here g) @(ip g) ports @(ack g) 0 rst 0 0 0)
+                (begin! o @(mac g) @(here g) @(ip g) ports 0 (+ @(seq g) (length g)) (+ rst ack-flag) 0 0 0))
+              (send! o)))))))

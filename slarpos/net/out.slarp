@@ -1,0 +1,110 @@
+; The frames that wait to be sent. There is a fixed number of places, so who has a lot to say has to look at `room`. A
+; frame is made in its place: first the headers, then what is in it, and `send!` counts it.
+(include-safe "bytes.slarp")
+
+(defmodule Net
+  (deftype Out [bytes (Array Byte) sizes (Array Int) first Int count Int
+                mac Int          ; ours
+                id Int])         ; of the next IP packet
+
+  (def everybody 0xFFFFFFFFFFFF)
+  (def udp 17)
+  (def tcp 6)
+  (def icmp 1)
+
+  (defmodule Out
+    (def most 64)
+    (def place-size 1536)
+
+    ; One place more than can wait: a frame for which there is no room is made there, and then forgotten.
+    (sig make (Fn [Int] Out))
+    (defn make [mac]
+      (init (Bytes.zeros (* place-size (+ most 1))) (Array.map &(Array.range 0 (+ most 1)) (fn [i] 0)) 0 0 mac 1))
+
+    (sig room (Fn [(Ref Out)] Int))
+    (defn room [o] (- most @(count o)))
+
+    (sig start (Fn [(Ref Out)] Int))
+    (defn start [o] (* place-size (mod (+ @(first o) @(count o)) (+ most 1))))
+
+    ; Begin a frame. The answer is where its contents go in `bytes`.
+    (sig ethernet! (Fn [(Ref Out) Int Int] Int))
+    (defn ethernet! [o to type]
+      (let [at (start o)]
+        (do (Bytes.put6! (bytes o) at to)
+            (Bytes.put6! (bytes o) (+ at 6) @(mac o))
+            (Bytes.put2! (bytes o) (+ at 12) type)
+            (+ at 14))))
+
+    ; It is done, with so many bytes after the header of Ethernet. The smallest frame has 60 bytes.
+    (sig send! (Fn [(Ref Out) Int] Unit))
+    (defn send! [o size]
+      (let [at (start o) end (+ size 14)]
+        (when (> (room o) 0)
+          (do (when (< end 60) (for [i end 60] (Bytes.put! (bytes o) (+ at i) 0)))
+              (Array.aset! (sizes o) (/ at place-size) (Int.max end 60))
+              (set-count! o (+ @(count o) 1))))))
+
+    ; Begin an IP packet with so many bytes in it. The answer is where those go.
+    (sig ip! (Fn [(Ref Out) Int Int Int Int Int Int] Int))
+    (defn ip! [o to-mac from to protocol size hops]
+      (let [at (ethernet! o to-mac 0x0800) b (bytes o)]
+        (do (Bytes.put2! b at 0x4500)
+            (Bytes.put2! b (+ at 2) (+ size 20))
+            (Bytes.put2! b (+ at 4) @(id o))
+            (Bytes.put2! b (+ at 6) 0x4000)            ; nobody may cut it
+            (Bytes.put2! b (+ at 8) (bit-or (bit-shift-left hops 8) protocol))
+            (Bytes.put2! b (+ at 10) 0)
+            (Bytes.put4! b (+ at 12) from)
+            (Bytes.put4! b (+ at 16) to)
+            (Bytes.put2! b (+ at 10) (Bytes.fold (Bytes.sum b at 20 0)))
+            (set-id! o (bit-and (+ @(id o) 1) 0xFFFF))
+            (+ at 20))))
+
+    ; It is done: fill in the checksum of what is in the packet, at this place, and send it.
+    (sig send-ip! (Fn [(Ref Out) Int] Unit))
+    (defn send-ip! [o checksum]
+      (let [b (bytes o) at (+ (start o) 14)
+            size (- (Bytes.get2 b (+ at 2)) 20)
+            protocol (Bytes.get b (+ at 9))
+            start-sum (if (= protocol icmp) 0 (Bytes.sum b (+ at 12) 8 (+ protocol size)))]
+        (do (Bytes.put2! b (+ at (+ 20 checksum)) 0)
+            (let [n (Bytes.fold (Bytes.sum b (+ at 20) size start-sum))]
+              ; 0 means for UDP that there is none
+              (Bytes.put2! b (+ at (+ 20 checksum)) (if (and (= n 0) (= protocol udp)) 0xFFFF n)))
+            (send! o (+ size 20)))))
+
+    ; Begin a UDP packet with so many bytes in it. (send-ip! o 6) ends it.
+    (sig udp! (Fn [(Ref Out) Int Int Int Int Int Int] Int))
+    (defn udp! [o to-mac from to ports size hops]
+      (let [at (ip! o to-mac from to udp (+ size 8) hops)]
+        (do (Bytes.put4! (bytes o) at ports)
+            (Bytes.put2! (bytes o) (+ at 4) (+ size 8))
+            (+ at 8))))
+    ; Two ports as the header has them.
+    (sig ports (Fn [Int Int] Int))
+    (defn ports [from to] (bit-or (bit-shift-left from 16) to))
+
+    ; What Ethernet or Wi-Fi knows of an address.
+    (sig arp! (Fn [(Ref Out) Int Int Int Int Int] Unit))
+    (defn arp! [o to-mac what from about-mac about]
+      (let [at (ethernet! o to-mac 0x0806) b (bytes o)]
+        (do (Bytes.put4! b at 0x00010800)
+            (Bytes.put4! b (+ at 4) (bit-or 0x06040000 what))
+            (Bytes.put6! b (+ at 8) @(mac o))
+            (Bytes.put4! b (+ at 14) from)
+            (Bytes.put6! b (+ at 18) about-mac)
+            (Bytes.put4! b (+ at 24) about)
+            (send! o 28))))
+
+    ; The first of them, as a frame of its own, and [] if there is none.
+    (sig frame (Fn [(Ref Out)] (Array Byte)))
+    (defn frame [o]
+      (let [at (* place-size @(first o))]
+        (if (= @(count o) 0) (the (Array Byte) [])
+          (String.slice (bytes o) at (+ at @(Array.nth (sizes o) @(first o)))))))
+    (sig sent! (Fn [(Ref Out)] Unit))
+    (defn sent! [o]
+      (when (> @(count o) 0)
+        (do (set-first! o (mod (+ @(first o) 1) (+ most 1)))
+            (set-count! o (- @(count o) 1)))))))
