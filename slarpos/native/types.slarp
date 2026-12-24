@@ -1,12 +1,12 @@
 ; The types: how large a value is, and where its fields are.
 (defmodule Type
   (use Text)
-  (def most 20000)
-  (def kind (static Int 20000))
-  (def size (static Int 20000))
-  (def align (static Int 20000))
-  (def first (static Int 20000))       ; of a struct: its first field in `field`. Of an array: what is in it
-  (def count (static Int 20000))
+  (def most 8000)
+  (def kind (static Int 8000))
+  (def size (static Int 8000))
+  (def align (static Int 8000))
+  (def first (static Int 8000))       ; of a struct: its first field in `field`. Of an array: what is in it
+  (def count (static Int 8000))
   (def field (static Int 100000))      ; the type of each field
   (def place (static Int 100000))      ; and where it starts
   (def types 0)
@@ -33,8 +33,52 @@
         (Pointer.set! kind types k)
         (Pointer.set! size types s)
         (Pointer.set! align types a)
+        (Pointer.set! pieces types 0)
+        (Pointer.set! first-piece types piece-count)
+        (when (<= k float-kind) (add-piece types types 0))
         (set! types (+ types 1))
         (- types 1)))
+
+  ; ---- the pieces of a type: the scalars that are in it, and where. A type with too many has none, and is only in memory.
+  (def pieces (static Int 8000))
+  (def first-piece (static Int 8000))
+  (def most-pieces 64)
+  (def piece-type (static Int 520000))
+  (def piece-place (static Int 520000))
+  (def piece-count 0)
+  (sig add-piece (Fn [Int Int Int] Unit))
+  (defn add-piece [t p at]
+    (do (Pointer.set! piece-type piece-count p)
+        (Pointer.set! piece-place piece-count at)
+        (set! piece-count (+ piece-count 1))
+        (Pointer.set! pieces t (+ (Pointer.get pieces t) 1))))
+
+  ; Does it stay in memory?
+  (sig is-large (Fn [Int] Bool))
+  (defn is-large [t] (and (= (Pointer.get pieces t) 0) (/= t unit)))
+
+  ; Work out the pieces of a struct or an array, now that its parts are known.
+  (sig take-apart (Fn [Int] Unit))
+  (defn take-apart [t]
+    (let [n (Pointer.get count t) i 0 total 0 fits true]
+      (do (while (< i n)
+            (let [p (part-type t i)] (do (set! total (+ total (Pointer.get pieces p))) (when (is-large p) (set! fits false))
+                                         (set! i (if (> total most-pieces) n (+ i 1))))))
+          (check-room (+ piece-count most-pieces) 520000)
+          (Pointer.set! first-piece t piece-count)
+          (when (and fits (<= total most-pieces))
+            (do (set! i 0)
+                (while (< i n)
+                  (let [p (part-type t i) at (part-place t i) j 0]
+                    (do (while (< j (Pointer.get pieces p))
+                          (let [k (+ (Pointer.get first-piece p) j)]
+                            (do (add-piece t (Pointer.get piece-type k) (+ at (Pointer.get piece-place k))) (set! j (+ j 1)))))
+                        (set! i (+ i 1))))))))))
+
+  ; How many pieces are before part i.
+  (sig pieces-before (Fn [Int Int] Int))
+  (defn pieces-before [t i]
+    (let [j 0 total 0] (do (while (< j i) (do (set! total (+ total (Pointer.get pieces (part-type t j)))) (set! j (+ j 1)))) total)))
 
   (sig open (Fn [] Unit))
   (defn open []
@@ -49,6 +93,14 @@
   ; Is it a value that fits in a register?
   (sig is-scalar (Fn [Int] Bool))
   (defn is-scalar [t] (<= (Pointer.get kind t) float-kind))
+
+  ; How many bits count, of a whole number.
+  (sig bits-of (Fn [Int] Int))
+  (defn bits-of [t] (if (= t i1) 1 (* 8 (Pointer.get size t))))
+
+  ; How the graph counts with it: i32, i64, f32 or f64.
+  (sig machine (Fn [Int] Int))
+  (defn machine [t] (cond (= t ptr) i64 (< t i32) i32 t))
 
   ; Where the type that starts here ends.
   (sig end (Fn [] Int))
@@ -96,7 +148,7 @@
               (take "()") unit
               (take "array<")
               (let [n (integer) element (do (must "x") (read)) t (add array-kind (* n (Pointer.get size element)) (Pointer.get align element))]
-                (do (Pointer.set! first t element) (Pointer.set! count t n) t))
+                (do (Pointer.set! first t element) (Pointer.set! count t n) (take-apart t) t))
               (take "struct<(")
               (let [part (static-fields) n 0]
                 (do (while (not (take ")>"))
@@ -132,6 +184,7 @@
                   (set! i (+ i 1)))))
           (Pointer.set! align t most-align)
           (Pointer.set! size t (round to most-align))
+          (take-apart t)
           t)))
 
   ; The type of part i of a struct or an array, and where it starts.

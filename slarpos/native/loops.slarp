@@ -1,0 +1,161 @@
+; What is the same every time around a loop is made once, before it. For Slarp that is mostly what the variables of a module
+; hold: the loop loads them again and again, though nothing in it writes there.
+(defmodule Loops
+  (use Text)
+  (use Graph)
+  (column inside Int32 40000)         ; the last loop that this block was in, by number
+  (def number-now 0)
+  (column body Int32 40000)
+  (def bodies 0)
+  (def most-writes 400)
+  (column write-in Int32 400)          ; the instructions in the loop that may change memory
+  (def writes 0)
+  (column moved Int32 20000)           ; what this loop gave to the block before it
+  (def moves 0)
+
+  (sig add (Fn [Int] Unit))
+  (defn add [b] (when (/= (inside b) number-now) (do (set-inside! b number-now) (set-body! bodies b) (set! bodies (+ bodies 1)))))
+  ; All blocks from which there is a way back to h that does not leave the loop. False if h starts no loop.
+  (sig find-body (Fn [Int] Bool))
+  (defn find-body [h]
+    (let [i 0]
+      (do (set! number-now (+ number-now 1))
+          (set! bodies 0)
+          (while (< i (Shape.comers h)) (do (when (Shape.leads h (Shape.comer h i)) (do (add h) (add (Shape.comer h i)))) (set! i (+ i 1))))
+          (set! i 1)
+          (while (< i bodies)
+            (let [b (body i) j 0] (do (while (< j (Shape.comers b)) (do (add (Shape.comer b j)) (set! j (+ j 1)))) (set! i (+ i 1)))))
+          (> bodies 0))))
+
+  (sig find-writes (Fn [] Unit))
+  (defn find-writes []
+    (let [i 0]
+      (do (set! writes 0)
+          (while (< i bodies)
+            (let [v (top (body i))]
+              (do (while (>= v 0)
+                    (do (when (and (< writes most-writes) (any-of (is v Op.store) (is v Op.store-volatile) (is v Op.call) (is v Op.call-pointer)))
+                          (do (set-write-in! writes v) (set! writes (+ writes 1))))
+                        (set! v (next v))))
+                  (set! i (+ i 1))))))))
+
+  (sig is-outside (Fn [Int] Bool))
+  (defn is-outside [x] (cond (< x 0) true (in-no-block x) true (/= (inside (home x)) number-now)))
+
+  ; Would it be loaded in any case, before the loop can stop?
+  (sig comes-first (Fn [Int Int] Bool))
+  (defn comes-first [v h]
+    (let [w v fine (= (home v) h)]
+      (do (while (and fine (>= w 0)) (do (when (or (is w Op.call) (is w Op.call-pointer)) (set! fine false)) (set! w (prev w)))) fine)))
+  (sig same-every-time (Fn [Int Int] Bool))
+  (defn same-every-time [v h]
+    (do (Simplify.look-for v)
+        (let [i 0 fine (or (Simplify.is-thing Simplify.base) (comes-first v h))]
+          (do
+              (when (= writes most-writes) (set! fine false))
+              (while (and fine (< i writes)) (do (when (Simplify.hits (write-in i)) (set! fine false)) (set! i (+ i 1))))
+              fine))))
+
+  ; An addition of a number costs nothing where the sum is an address, and a comparison nothing where a branch uses it.
+  (sig is-worth (Fn [Int] Bool))
+  (defn is-worth [v]
+    (cond (is v Op.load) true
+          (not (is-pure v)) false
+          (any-of (is v Op.compare) (is v Op.fcompare) (is v Op.choose) (is v Op.phi)) false
+          (is v Op.xor) (not (is-number (two v)))
+          (is v Op.add) (not (is-number (two v)))
+          true))
+
+  (sig same-moved (Fn [Int] Int))
+  (defn same-moved [v]
+    (let [i 0 found -1]
+      (do (while (and (< found 0) (< i moves))
+            (let [w (moved i)]
+              (do (when (all-of (= (op w) (op v)) (= (type w) (type v)) (= (real (one w)) (real (one v))) (= (real (two w)) (real (two v))) (= (num w) (num v))
+                                (= (three w) (three v)))
+                    (set! found w))
+                  (set! i (+ i 1)))))
+          found)))
+
+  ; The block that leads to h and is not in the loop, if there is one that does nothing else then.
+  (sig before-loop (Fn [Int] Int))
+  (defn before-loop [h]
+    (let [i 0 p -1 n 0]
+      (do (while (< i (Shape.comers h))
+            (do (when (/= (inside (Shape.comer h i)) number-now) (do (set! p (Shape.comer h i)) (set! n (+ n 1)))) (set! i (+ i 1))))
+          (cond (/= n 1) -1
+                (is (bottom p) Op.jump) p
+                (= (yes p) (no p)) -1
+                (let [x (new-block)] (do (go x h) (comes-from h p x) (Tidy.turn p h x) (set-inside! x 0) x))))))
+
+  (sig from-loop (Fn [Int] Unit))
+  (defn from-loop [h]
+    (let [i (Shape.rank h) p -1]
+      (do (set! moves 0)
+          (find-writes)
+          (while (< i Shape.reached)
+            (let [b (Shape.order i) v (if (= (inside b) number-now) (top b) -1)]
+              (do (while (>= v 0)
+                    (let [after (next v)]
+                      (do (when (is-worth v)
+                            (when (all-of (is-outside (real (one v))) (or (< (two v) 0) (is-outside (real (two v)))) (or (< (three v) 0) (is-outside (real (three v)))))
+                              (when (or (not (is v Op.load)) (same-every-time v h))
+                                (let [w (same-moved v)]
+                                  (if (>= w 0)
+                                    (do (now-is v w) (unlink v))
+                                    (do (when (= moves 0) (set! p (before-loop h)))
+                                        (when (and (>= p 0) (< moves 20000))
+                                          (do (take-out v) (before (bottom p) v)
+                                              (set-moved! moves v) (set! moves (+ moves 1))))))))))
+                          (set! v after))))
+                  (set! i (+ i 1))))))))
+
+  ; Numbers that take more than one instruction to make, and addresses, once it is known where they have to be in a register.
+  (sig is-long (Fn [Int] Bool))
+  (defn is-long [v]
+    (or (is v Op.put-address)
+        (and (is v Op.put-number)
+             (let [n (num v) parts (fn [none] (let [i 0 count 0] (do (while (< i 64) (do (when (/= (bit-and (bit-shift-right n i) 0xFFFF) none) (set! count (+ count 1))) (set! i (+ i 16)))) count)))]
+               (and (> (Int.min (parts 0) (parts 0xFFFF)) 1) (or (is-float v) (< (Code.pattern n 64) 0)))))))
+  (sig same-put (Fn [Int] Int))
+  (defn same-put [v]
+    (let [i 0 found -1]
+      (do (while (and (< found 0) (< i moves))
+            (let [w (moved i)] (do (when (all-of (= (op w) (op v)) (= (type w) (type v)) (= (num w) (num v)) (= (spot w) (spot v))) (set! found w)) (set! i (+ i 1)))))
+          found)))
+  (sig puts-from (Fn [Int] Unit))
+  (defn puts-from [h]
+    (let [i (Shape.rank h) p -1]
+      (do (set! moves 0)
+          (while (< i Shape.reached)
+            (let [b (Shape.order i) v (if (= (inside b) number-now) (top b) -1)]
+              (do (while (>= v 0)
+                    (let [after (next v)]
+                      (do (when (is-long v)
+                            (let [w (same-put v)]
+                              (if (>= w 0)
+                                (do (set-uses! w (+ (uses w) (uses v))) (now-is v w) (unlink v))
+                                (do (when (= moves 0) (set! p (before-loop h)))
+                                    (when (and (>= p 0) (< moves 20000))
+                                      (do (take-out v) (before (bottom p) v)
+                                          (set-moved! moves v) (set! moves (+ moves 1))))))))
+                          (set! v after))))
+                  (set! i (+ i 1))))))))
+  (sig puts (Fn [] Unit))
+  (defn puts []
+    (let [i 0]
+      (do (start-same)
+          (while (< i Shape.reached)
+            (let [h (Shape.order i)] (do (when (find-body h) (puts-from h)) (set! i (+ i 1)))))
+          (follow-all)
+          (Shape.lay-out))))
+
+  ; The outer loops first: what is the same in all of them moves out in one go.
+  (sig all (Fn [] Unit))
+  (defn all []
+    (let [i 0]
+      (do (Slots.find-out)
+          (while (< i Shape.reached)
+            (let [h (Shape.order i)] (do (when (find-body h) (from-loop h)) (set! i (+ i 1)))))
+          (follow-all)
+          (Shape.look)))))

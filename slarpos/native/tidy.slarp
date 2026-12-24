@@ -1,0 +1,251 @@
+; Blocks that do not have to be there: one that only leads on, one that has a single way in from a block with a single way
+; out, and a branch on something that was decided before.
+(defmodule Tidy
+  (use Text)
+  (use Graph)
+  (def changed false)
+  (column gained Int32 40000)         ; the round in which other blocks came to lead to it: then Shape is out of date for it
+  (def turns 0)
+
+  ; b goes on in s, and nothing else comes there: make it one block.
+  (sig join (Fn [Int] Unit))
+  (defn join [b]
+    (let [s (yes b) v (top s)]
+      (do (unlink (bottom b))
+          (while (and (>= v 0) (is v Op.phi)) (let [after (next v)] (do (now-is v (real (nth v 0))) (unlink v) (set! v after))))
+          (when (>= v 0)
+            (do (let [w v] (while (>= w 0) (do (set-home! w b) (set! w (next w)))))
+                (set-prev! v (bottom b))
+                (if (< (bottom b) 0) (set-top! b v) (set-next! (bottom b) v))
+                (set-bottom! b (bottom s))))
+          (set-top! s -1) (set-bottom! s -1)
+          (when (>= (yes s) 0) (comes-from (yes s) s b))
+          (when (>= (no s) 0) (comes-from (no s) s b))
+          (set-yes! b (yes s)) (set-no! b (no s))
+          (set-yes! s -1) (set-no! s -1)
+          (set! changed true))))
+
+  (sig has-phis (Fn [Int] Bool))
+  (defn has-phis [b] (and (>= (top b) 0) (is (top b) Op.phi)))
+  (sig leads-to (Fn [Int Int] Bool))
+  (defn leads-to [b to] (or (= (yes b) to) (= (no b) to)))
+  (sig turn (Fn [Int Int Int] Unit))
+  (defn turn [b old to] (do (when (= (yes b) old) (set-yes! b to)) (when (= (no b) old) (set-no! b to))))
+
+  ; b does nothing but go to s: who comes to b can go there.
+  (sig skip (Fn [Int] Unit))
+  (defn skip [b]
+    (let [s (yes b) i 0 fine (and (/= s b) (/= (gained b) turns))]
+      (when fine
+        (do (while (< i (Shape.comers b)) (do (when (leads-to (Shape.comer b i) s) (set! fine false)) (set! i (+ i 1))))
+            (when (and fine (or (not (has-phis s)) (= (Shape.comers b) 1)))
+              (do (set! i 0)
+                  (if (has-phis s) (comes-from s b (Shape.comer b 0)) ())
+                  (while (< i (Shape.comers b)) (do (turn (Shape.comer b i) b s) (set! i (+ i 1))))
+                  (set-yes! b -1) (unlink (bottom b))
+                  (set-gained! s turns)
+                  (set! changed true)))))))
+
+  ; p branches to two ways that meet again at once, in s: then the phis there are a choice in p.
+  ; What little they do on the way p does then in any case.
+  (sig is-cheap (Fn [Int] Bool))
+  (defn is-cheap [v]
+    (let [o (op v)]
+      (any-of (= o Op.add) (= o Op.sub) (and (>= o Op.and-op) (<= o Op.sar)) (= o Op.compare) (= o Op.sign) (and (= o Op.choose) (not (is-float v))))))
+  (sig cheap (Fn [Int] Int))
+  (defn cheap [b]
+    (let [v (top b) n 0]
+      (do (while (and (>= v 0) (not (is v Op.jump))) (do (set! n (if (is-cheap v) (+ n 1) 100)) (set! v (if (> n 2) -1 (next v))))) (if (< v 0) 100 n))))
+  (sig side (Fn [Int Int] Int))
+  (defn side [p b] (if (and (= (Shape.comers b) 1) (<= (cheap b) 1)) (yes b) b))
+  (sig before-end (Fn [Int Int] Unit))
+  (defn before-end [p b]
+    (let [v (top b)] (while (not (is v Op.jump)) (let [after (next v)] (do (take-out v) (before (bottom p) v) (set! v after))))))
+  (sig choose (Fn [Int] Unit))
+  (defn choose [p]
+    (let [y (yes p) n (no p) sy (side p y) sn (side p n) s (cond (= sy sn) sy (= sy n) n (= sn y) y -1)]
+      (when (all-of (>= s 0) (= (Shape.comers s) 2) (/= s p) (or (/= y s) (/= n s)))
+        (let [from-y (if (= y s) p y) from-n (if (= n s) p n) v (top s) count 0 c (one (bottom p)) going true]
+          (do (while (and (>= v 0) (is v Op.phi)) (do (set! count (+ count 1)) (set! v (next v))))
+              (when (and (<= count 2) (/= from-y from-n))
+                (do (when (/= y s) (before-end p y))
+                    (when (/= n s) (before-end p n))
+                    (set! v (top s))
+                    (while (and (>= v 0) (is v Op.phi))
+                      (let [after (next v) x (value Op.choose (type v) c (nth v (from-block v from-y)) (nth v (from-block v from-n)) 0)]
+                        (do (before (bottom p) x) (now-is v x) (unlink v) (set! v after))))
+                    (when (/= y s) (do (unlink (bottom y)) (set-yes! y -1)))
+                    (when (/= n s) (do (unlink (bottom n)) (set-yes! n -1)))
+                    (set-op! (bottom p) Op.jump) (set-one! (bottom p) -1)
+                    (set-yes! p s) (set-no! p -1)
+                    (set! changed true))))))))
+
+  ; ---- a branch on a phi, with a number for some of the ways in: those go straight to where it leads
+
+  ; The answer of the condition c for who comes from p, or -1. In the block are only phis, c, and perhaps its opposite.
+  (sig answer (Fn [Int Int Int] Int))
+  (defn answer [c b p]
+    (let [known (fn [x] (let [y (if (and (is x Op.phi) (= (home x) b)) (real (nth x (from-block x p))) x)] (if (is-number y) y -1)))]
+      (cond (is-number c) (num c)
+            (is c Op.phi) (let [x (known c)] (if (< x 0) -1 (if (= (num x) 0) 0 1)))
+            (and (is c Op.xor) (is-number (two c))) (let [a (answer (one c) b p)] (if (or (< a 0) (/= (num (two c)) 1)) -1 (- 1 a)))
+            (is c Op.compare) (let [x (known (one c)) y (known (two c))] (if (or (< x 0) (< y 0)) -1 (if (Simplify.holds (num c) (type c) (num x) (num y)) 1 0)))
+            -1)))
+
+  ; Is all that b makes only used in b, and by phis right behind it?
+  (sig is-inside (Fn [Int] Bool))
+  (defn is-inside [b]
+    (let [v (top b) fine true budget 12]
+      (do (while (and fine (not (is v Op.branch)))
+            (do (set! budget (- budget 1))
+                (when (any-of (< budget 0) (not (any-of (is v Op.phi) (is v Op.compare) (is v Op.xor)))) (set! fine false))
+                (set-inside! v 0)
+                (set! v (next v))))
+          (when fine
+            (do (set! v (top b))
+                (while (>= v 0) (do (count-inside v b) (set! v (next v))))
+                (count-behind (yes b) b) (count-behind (no b) b)
+                (set! v (top b))
+                (while (and fine (not (is v Op.branch))) (do (when (/= (inside v) (uses v)) (set! fine false)) (set! v (next v))))))
+          fine)))
+  (column inside Int32 200000)
+  (sig one-inside (Fn [Int Int] Unit))
+  (defn one-inside [x b] (when (>= x 0) (when (= (home x) b) (set-inside! x (+ (inside x) 1)))))
+  (sig count-inside (Fn [Int Int] Unit))
+  (defn count-inside [v b]
+    (let [i 0]
+      (do (one-inside (one v) b) (one-inside (two v) b)
+          (when (is v Op.phi) (while (< i (size v)) (do (one-inside (nth v i) b) (set! i (+ i 2))))))))
+  (sig count-behind (Fn [Int Int] Unit))
+  (defn count-behind [s b]
+    (when (/= s b)
+      (let [v (top s)]
+        (while (and (>= v 0) (is v Op.phi)) (do (let [i (from-block v b)] (when (>= i 0) (one-inside (nth v i) b))) (set! v (next v)))))))
+
+  ; Do the phis behind b get something that p has too?
+  (sig is-known (Fn [Int Int Int] Bool))
+  (defn is-known [to b p]
+    (let [v (top to) fine true]
+      (do (while (and (>= v 0) (is v Op.phi))
+            (let [x (nth v (from-block v b))]
+              (do (when (all-of (= (home x) b) (not (is x Op.phi)) (< (answer x b p) 0)) (set! fine false)) (set! v (next v)))))
+          fine)))
+
+  (sig thread (Fn [Int] Unit))
+  (defn thread [b]
+    (when (all-of (has-phis b) (is (bottom b) Op.branch) (/= (yes b) b) (/= (no b) b))
+      (when (is-inside b)
+        (let [i 0 c (one (bottom b))]
+          (while (< i (Shape.comers b))
+            (let [p (Shape.comer b i)]
+              (do (when (all-of (>= (bottom p) 0) (/= p b) (leads-to p b) (/= (yes p) (no p)))
+                    (let [a (answer c b p)]
+                      (when (>= a 0)
+                        (let [to (if (= a 1) (yes b) (no b)) v (top to)]
+                          (when (and (is-known to b p) (not (leads-to p to))) (do
+                              (while (and (>= v 0) (is v Op.phi))
+                                (let [x (nth v (from-block v b)) y (cond (/= (home x) b) x (is x Op.phi) (nth x (from-block x p)) (number (answer x b p)))]
+                                  (do (more-room v) (comes v y p) (use y 1) (set! v (next v)))))
+                              (forget b p)
+                              (turn p b to)
+                              (set! changed true)))))))
+                  (set! i (+ i 1)))))))))
+  ; The phis of b do not hear from p any more.
+  (sig forget (Fn [Int Int] Unit))
+  (defn forget [b p]
+    (let [v (top b)]
+      (while (and (>= v 0) (is v Op.phi))
+        (do (let [i (from-block v p)] (when (>= i 0) (do (use (nth v i) -1) (one-less (nth v i) b) (drop-item v i)))) (set! v (next v))))))
+  (sig one-less (Fn [Int Int] Unit))
+  (defn one-less [x b] (when (= (home x) b) (set-inside! x (- (inside x) 1))))
+  ; A list that gets longer goes to the end of the items.
+  (sig more-room (Fn [Int] Unit))
+  (defn more-room [v]
+    (let [old (list v) n (size v) i 0]
+      (do (new-list v (+ n 2)) (while (< i n) (do (set-item! (+ (list v) i) (item (+ old i))) (set! i (+ i 1)))))))
+
+  (sig round (Fn [(Fn [Int] Unit)] Unit))
+  (defn round [f]
+    (let [i 0]
+      (do (set! changed false)
+          (set! turns (+ turns 1))
+          (while (< i Shape.reached) (do (let [b (Shape.order i)] (when (>= (bottom b) 0) (f b))) (set! i (+ i 1))))
+          (when changed (do (follow-all) (Shape.look) (set! ever true))))))
+  (def ever false)
+
+  (sig all (Fn [] Unit))
+  (defn all []
+    (let [i 0]
+      (do (set! ever true)
+          (Shape.look)
+          (while (and ever (< i 6))
+            (do (set! ever false)
+                (round (fn [b] (when (is (bottom b) Op.branch) (choose b))))
+                (count-uses)
+                (round thread)
+                (round (fn [b] (when (all-of (/= b 0) (is (top b) Op.jump)) (skip b))))
+                (round (fn [b] (while (all-of (>= (bottom b) 0) (is (bottom b) Op.jump) (/= (yes b) b) (/= (yes b) 0) (= (Shape.comers (yes b)) 1)) (join b))))
+                (set! i (+ i 1)))))))
+
+  ; ---- at the end: a few instructions and a jump on, where many ways come together. It costs less to have them on each way
+  ; than to jump to them.
+  (column copy Int32 200000)          ; of a value of that block, for one of the ways
+  (sig is-short-end (Fn [Int] Bool))
+  (defn is-short-end [b]
+    (let [v (top b) n 0 fine (all-of (> (Shape.comers b) 1) (is (bottom b) Op.jump) (/= (yes b) b) (> (Shape.rank b) 0))]
+      (do (while (and fine (not (is v Op.jump)))
+            (do (when (not (is v Op.phi)) (set! n (+ n 1)))
+                (when (or (> n 3) (not (any-of (is v Op.phi) (is-cheap v) (Slots.is-plain v)))) (set! fine false))
+                (set-inside! v 0)
+                (set! v (next v))))
+          (when fine
+            (do (set! v (top b))
+                (while (>= v 0) (do (count-inside v b) (set! v (next v))))
+                (count-behind (yes b) b)
+                (set! v (top b))
+                (while (and fine (not (is v Op.jump))) (do (when (/= (inside v) (uses v)) (set! fine false)) (set! v (next v))))))
+          fine)))
+  (sig copied (Fn [Int Int] Int))
+  (defn copied [x b] (if (< x 0) x (if (= (home x) b) (copy x) x)))
+  ; p does what b does, and goes on from there.
+  (sig copy-into (Fn [Int Int] Unit))
+  (defn copy-into [p b]
+    (let [v (top b) s (yes b)]
+      (do (while (not (is v Op.jump))
+            (do (set-copy! v (if (is v Op.phi)
+                               (nth v (from-block v p))
+                               (let [w (value (op v) (type v) (copied (one v) b) (copied (two v) b) (copied (three v) b) (num v))] (do (before (bottom p) w) w))))
+                (set! v (next v))))
+          (set! v (top s))
+          (while (and (>= v 0) (is v Op.phi))
+            (do (more-room v) (comes v (copied (nth v (from-block v b)) b) p) (set! v (next v))))
+          (set! v (top b))
+          (while (is v Op.phi) (do (drop-item v (from-block v p)) (set! v (next v))))
+          (set-yes! p s))))
+  (sig copy-ends (Fn [] Unit))
+  (defn copy-ends []
+    (let [i 0 end Shape.reached any false]
+      (do (count-uses)
+          (while (< i end)
+            (let [b (Shape.order i) j 0 last -1]
+              (do (when (is-short-end b)
+                    (do ; the last one before it stays: that one does not have to jump
+                        (while (< j (Shape.comers b)) (do (let [r (Shape.rank (Shape.comer b j))] (when (and (< r i) (> r last)) (set! last r))) (set! j (+ j 1))))
+                        (set! j 0)
+                        (while (< j (Shape.comers b))
+                          (let [p (Shape.comer b j)]
+                            (do (when (all-of (is (bottom p) Op.jump) (/= p b) (/= (Shape.rank p) last)) (do (copy-into p b) (set! any true)))
+                                (set! j (+ j 1)))))))
+                  (set! i (+ i 1)))))
+          (when any (do (Shape.look) (only-ways))))))
+  ; Where one way is left, its phis are what comes from there.
+  (sig only-ways (Fn [] Unit))
+  (defn only-ways []
+    (let [i 0]
+      (do (start-same)
+          (while (< i Shape.reached)
+            (let [b (Shape.order i)]
+              (do (when (= (Shape.comers b) 1)
+                    (while (is (top b) Op.phi) (let [v (top b)] (do (now-is v (nth v 0)) (unlink v)))))
+                  (set! i (+ i 1)))))
+          (follow-all)))))

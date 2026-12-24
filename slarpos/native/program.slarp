@@ -8,162 +8,166 @@
   (def top 0x103C000000)
   (def piece 0x200000)                 ; code and data are not in the same 2 MB
 
-  (def constants (static Byte 20000000))
+  (def constants (static Byte 4000000))
   (def constants-len 0)
   (def data (static Byte 4000000))
   (def data-len 0)
   (def zeroes 0)
   (def zeroes-alignment 4096)          ; the largest of them
 
-  ; ------------------------------------------------------------ functions
+  ; ------------------------------------------------------------ what is in the program
 
-  ; Instructions that need the size of the frame, which is only known at the end: for arguments that came on the stack.
-  (def late (static Int 256))
-  (def lates 0)
+  ; Read the whole text once, before anything is compiled: where the functions are, what they use, and what
+  ; happens to each global.
+  (def most-references 200000)
+  (column reference Int32 200000)     ; the functions that each function calls, or as -1 - s: takes the address of
+  (def references 0)
+  (column references-at Int32 65536)
+  (column references-end Int32 65536)
 
-  (sig frame-parts (Fn [Int Int] Unit))
-  (defn frame-parts [at size]
-    (do (Pointer.set! Code.code at (cast UInt32 (bit-or 0xD2800011 (bit-shift-left (bit-and size 0xFFFF) 5))))
-        (Pointer.set! Code.code (+ at 1) (cast UInt32 (bit-or 0xF2A00011 (bit-shift-left (bit-shift-right size 16) 5))))))
+  (def most-functions 20000)
+  (column function-symbol Int32 20000) ; in the order of the text, and then: what a function uses comes before it
+  (def functions 0)
+  (column in-order Int32 20000)
+  (def ordered 0)
+  (column is-visited Byte 65536)
 
-  ; Two registers at sp + offset.
-  (sig pair (Fn [Bool Int Int Int] Int))
-  (defn pair [store a b offset]
-    (bit-or (if store 0xA90003E0 0xA94003E0) (bit-or a (bit-or (bit-shift-left b 10) (bit-shift-left (/ offset 8) 15)))))
+  (sig refer (Fn [Int] Unit))
+  (defn refer [s] (do (check-room references most-references) (set-reference! references s) (set! references (+ references 1))))
 
   (sig function (Fn [] Unit))
   (defn function []
-    (do (take "private ")
-        (let [s (Symbol.read) header at last at]
-          (do (while (/= (now) \newline) (do (when (/= (now) \space) (set! last at)) (set! at (+ at 1))))
-              (if (/= (Pointer.get text last) \{)
-                (next-line)                                            ; only a name: it is in the runtime
-                (do (set! at header)
-                    (count header)
-                    (set! at header)
-                    (compile s header)))))))
+    (let [is-private (take "private ") s (Symbol.read) header at last at]
+      (do (while (/= (now) \newline) (do (when (/= (now) \space) (set! last at)) (set! at (+ at 1))))
+          (set! at header)
+          (if (/= (Pointer.get text last) \{)
+            (outside s)                                                ; only a name: it is in the runtime
+            (do (check-room functions most-functions)
+                (set-function-symbol! functions s)
+                (set! functions (+ functions 1))
+                (Symbol.set-body! s header)
+                (Symbol.set-is-public! s (if is-private 0 1))
+                (set-references-at! s references)
+                (Names.forget)
+                (next-line)
+                (while (/= (now) \}) (scan-line))
+                (set-references-end! s references)))
+          (next-line))))
 
-  ; Read the parameters: f gets the type of each, after its name.
-  (sig parameters (Fn [(Fn [Int] Unit)] Unit))
-  (defn parameters [f]
-    (do (must "(")
-        (while (not (take ")")) (do (name) (let [from name-at size name-len]
-                                             (do (must ":")
-                                                 (let [t (Type.read)] (do (set! name-at from) (set! name-len size) (f t)))))
-                                    (take ",") (spaces)))))
+  ; What C is given: (i8 {llvm.signext}, i64) -> ...
+  (sig outside (Fn [Int] Unit))
+  (defn outside [s]
+    (let [i 0]
+      (do (must "(")
+          (while (not (take ")"))
+            (do (Type.read) (spaces)
+                (when (and (sees "{llvm.signext") (< i 60)) (Symbol.set-signs! s (bit-or (Symbol.signs s) (bit-shift-left 1 i))))
+                (Reader.skip-braces) (take ",") (spaces)
+                (set! i (+ i 1)))))))
 
-  (sig in-body (Fn [] Bool))
-  (defn in-body [] (/= (now) \}))
+  ; A name in here only means something if it is the address of a global.
+  (sig scan-line (Fn [] Unit))
+  (defn scan-line []
+    (let [from 0 size 0]
+      (do (spaces)
+          (when (= (now) \%) (do (name) (set! from name-at) (set! size name-len) (spaces) (when (take "=") (spaces))))
+          (cond (take "//") ()
+                (take "llvm.mlir.addressof ") (let [s (Symbol.read)] (do (set! name-at from) (set! name-len size) (Names.bind s)))
+                (take "llvm.load %") (do (set! at (- at 1)) (name))
+                (take "llvm.store %")
+                (do (set! at (- at 1)) (name) (share)
+                    (must ",") (name)
+                    (let [s (Names.meaning)] (when (>= s 0) (Symbol.set-is-changed! s 1))))
+                (while (/= (now) \newline)
+                  (cond (= (now) \%) (do (name) (share))
+                        (take "func.call ") (refer (Symbol.read))
+                        (take "func.constant ") (refer (- -1 (Symbol.read)))
+                        (= (now) \") (do (set! at (+ at 1)) (while (/= (now) \") (set! at (+ at 1))) (set! at (+ at 1)))
+                        (set! at (+ at 1)))))
+          (next-line))))
+  (sig share (Fn [] Unit))
+  (defn share [] (let [s (Names.meaning)] (when (>= s 0) (do (Symbol.set-is-shared! s 1) (Symbol.set-is-changed! s 1)))))
 
-  (sig count (Fn [Int] Unit))
-  (defn count [header]
-    (do (Value.new-round)
-        (set! Value.current-loop 0)
-        (set! Value.loops 0)
-        (set! Line.blocks 0)
-        (set! Line.most-calls 0)
-        (parameters (fn [t] (Value.bind (Value.count-new))))
-        (next-line)
-        (while (in-body) (Line.count-line))))
+  ; What a function uses comes before it, so far as that is possible. What nobody uses does not come, and does not count.
+  (sig visit (Fn [Int] Unit))
+  (defn visit [s]
+    (when (and (= (is-visited s) 0) (> (Symbol.body s) 0))
+      (do (set-is-visited! s 1)
+          (let [i (references-at s)]
+            (while (< i (references-end s))
+              (let [r (reference i)]
+                (do (if (< r 0) (Symbol.set-is-taken! (- -1 r) 1) (Symbol.set-calls! r (+ (Symbol.calls r) 1)))
+                    (visit (if (< r 0) (- -1 r) r))
+                    (set! i (+ i 1))))))
+          (set-in-order! ordered s)
+          (set! ordered (+ ordered 1)))))
 
-  (sig result (Fn [] Int))
-  (defn result [] (do (spaces) (if (take "->") (do (spaces) (when (not (sees "()")) (take "(")) (Type.read)) Type.unit)))
+  (sig enter (Fn [Int] Unit))
+  (defn enter [s] (do (set! within (Pointer.get Symbol.from s)) (set! within-size (Pointer.get Symbol.size s))))
 
-  (sig compile (Fn [Int Int] Unit))
-  (defn compile [s header]
-    (let [outgoing (* 16 (/ (+ (Int-most (- Line.most-calls 8) 0) 1) 2)) entry Code.len returns-to -1 returns Type.unit]
-      (do (Value.new-round)
-          (Value.open (+ outgoing 96))
-          (set! Line.blocks 0)
-          (set! lates 0)
-          (Symbol.define s Symbol.in-code entry)
-          (Code.put 0) (Code.put 0) (Code.put 0) (Code.put 0) (Code.put 0) (Code.put 0) (Code.put 0) (Code.put 0) (Code.put 0)
-          (let [here at]
-            (do (while (/= (now) \)) (if (= (now) \() (do (set! at (+ at 1)) (skip-types)) (set! at (+ at 1))))
-                (set! at (+ at 1))
-                (set! returns (result))
-                (set! at here)))
-          (when (and (/= returns Type.unit) (not (Type.is-scalar returns)))
-            (do (set! returns-to (Value.room 8)) (Code.memory true 8 Code.sp returns-to 8)))
-          (set! whole-in 0)
-          (set! floats-in 0)
-          (parameters parameter)
-          (next-line)
-          (while (and (in-body) (not (sees "  func.return"))) (Line.compile))
-          (spaces)
-          (take "func.return")
-          (spaces)
-          (when (= (now) \%)
-            (let [v (Value.read) t returns]
-              (cond (not (Type.is-scalar t)) (do (Code.memory false 10 Code.sp returns-to 8)
-                                                 (Line.copy 10 0 Code.sp (Line.what v) (Pointer.get Type.size t)))
-                    (= (Pointer.get Type.kind t) Type.float-kind) (Code.to-float 0 (Line.in-register v 9) (= t Type.f64))
-                    (Line.into v 0))))
-          (next-line)
-          (next-line)                                                  ; and the }
-          (finish entry outgoing))))
+  ; Read function s and make it as simple as it gets. What it calls was done before it, so far as that is possible.
+  (sig improve (Fn [Int] Unit))
+  (defn improve [s]
+    (let [rounds 0 going true]
+      (do (enter s)
+          (Reader.function s)
+          (Shape.look)
+          (while (and going (< rounds 6))
+            (do (Slots.to-registers)
+                (Sweep.all)
+                (Simplify.all)
+                (Tidy.all)
+                (Shape.look)
+                (Loads.all)
+                (Simplify.all)
+                (Shape.look)
+                (Sweep.all)
+                (let [fewer (Heap.all) more (and (< rounds 4) (Inline.all))]
+                  (do (set! going (or fewer more))
+                      (set! rounds (+ rounds 1))
+                      (Shape.look)))))
+          (Loops.all)
+          (Library.keep s))))
 
-  ; To the ) of the parameters.
-  (sig skip-types (Fn [] Unit))
-  (defn skip-types []
-    (let [depth 0]
-      (while (not (and (= depth 0) (= (now) \))))
-        (do (cond (= (now) \() (set! depth (+ depth 1)) (= (now) \)) (set! depth (- depth 1)) ()) (set! at (+ at 1))))))
+  (sig compile (Fn [Int] Unit))
+  (defn compile [s]
+    (do (enter s)
+        (Library.get s)
+        (Shape.look)
+        (Chain.all)
+        (Tidy.copy-ends)
+        (Shape.split)
+        (Shape.lay-out)
+        (Select.all)
+        (Loops.puts)
+        (Registers.choose-all)
+        (Emit.function s)))
 
-  (sig Int-most (Fn [Int Int] Int))
-  (defn Int-most [a b] (if (> a b) a b))
+  ; Only what is still called, or whose address is taken.
+  (sig need (Fn [Int] Unit))
+  (defn need [s]
+    (when (and (= (Library.is-kept s) 1) (/= (is-visited s) 2))
+      (do (set-is-visited! s 2)
+          (let [k (Library.from-value s) end (+ k (Library.value-count s))]
+            (while (< k end)
+              (do (when (or (= (Library.kept-op k) Op.call) (= (Library.kept-op k) Op.symbol)) (need (Library.kept-num k))) (set! k (+ k 1))))))))
 
-  (def whole-in 0)
-  (def floats-in 0)
-  (sig parameter (Fn [Int] Unit))
-  (defn parameter [t]
-    (let [v (Value.new t)]
-      (do (Value.bind v)
-          (Value.settle v)
-          (if (= (Pointer.get Type.kind t) Type.float-kind)
-            (let [to (if (Line.is v Value.register) (Line.what v) 11)]
-              (do (Code.from-float to floats-in (= t Type.f64)) (Line.done v) (set! floats-in (+ floats-in 1))))
-            (let [from (if (< whole-in 8) whole-in 9)]
-              (do (when (>= whole-in 8)
-                    (do (check-room lates 256)
-                        (Pointer.set! late lates Code.len)
-                        (set! lates (+ lates 1))
-                        (Code.put 0) (Code.put 0)
-                        (Code.put 0x8B3163F1)                          ; add x17, sp, x17
-                        (Code.memory false 9 17 (* 8 (- whole-in 8)) 8)))
-                  (if (Type.is-scalar t)
-                    (do (if (Line.is v Value.register) (Code.move (Line.what v) from) (Code.memory true from Code.sp (Line.what v) 8))
-                        (Value.check-over v))
-                    (do (keep-arguments-free from t v) (Value.check-over v)))
-                  (set! whole-in (+ whole-in 1))))))))
-
-  ; Copy what a parameter points to. A long copy is a call, that would change the parameters after it.
-  (sig keep-arguments-free (Fn [Int Int Int] Unit))
-  (defn keep-arguments-free [from t v]
-    (let [size (Pointer.get Type.size t) i 0]
-      (while (< i size)
-        (let [left (- size i) n (cond (>= left 8) 8 (>= left 4) 4 (>= left 2) 2 1)]
-          (do (Code.memory false 12 from i n) (Code.memory true 12 Code.sp (+ (Line.what v) i) n) (set! i (+ i n)))))))
-
-  ; The end of a function, and its start now that it is known what that has to do.
-  (sig finish (Fn [Int Int] Unit))
-  (defn finish [entry outgoing]
-    (let [size (Type.round Value.frame-size 16) i 0 set (fn [k n] (Pointer.set! Code.code (+ entry k) (cast UInt32 n)))]
-      (do (frame-parts entry size)
-          (set 2 0xCB3163FF)                                           ; sub sp, sp, x17
-          (set 3 (pair true 29 30 (+ outgoing 80)))
-          (while (< i 5)
-            (let [a (+ 19 (* 2 i)) used (or (Pointer.get Value.register-used a) (Pointer.get Value.register-used (+ a 1)))]
-              (do (set (+ 4 i) (if used (pair true a (+ a 1) (+ outgoing (* 16 i))) 0xD503201F))
-                  (when used (Code.put (pair false a (+ a 1) (+ outgoing (* 16 i)))))
-                  (set! i (+ i 1)))))
-          (Code.put (pair false 29 30 (+ outgoing 80)))
-          (frame-parts Code.len size)
-          (set! Code.len (+ Code.len 2))
-          (Code.put 0x8B3163FF)                                        ; add sp, sp, x17
-          (Code.put 0xD65F03C0)
+  (sig compile-all (Fn [] Unit))
+  (defn compile-all []
+    (let [i 0]
+      (do (while (< i functions) (do (when (= (Symbol.is-public (function-symbol i)) 1) (visit (function-symbol i))) (set! i (+ i 1))))
+          (Library.open)
           (set! i 0)
-          (while (< i lates) (do (frame-parts (Pointer.get late i) size) (set! i (+ i 1)))))))
+          (while (< i ordered) (do (improve (in-order i)) (set! i (+ i 1))))
+          (set! i 0)
+          (while (< i functions) (do (when (= (Symbol.is-public (function-symbol i)) 1) (need (function-symbol i))) (set! i (+ i 1))))
+          (let [n 0]
+            (do (set! i 0)
+                (while (< i ordered)
+                  (do (when (= (is-visited (in-order i)) 2) (do (set-in-order! n (in-order i)) (set! n (+ n 1)))) (set! i (+ i 1))))
+                (set! ordered n)))
+          (set! i 0)
+          (while (< i ordered) (do (compile (in-order i)) (set! i (+ i 1)))))))
 
   ; ------------------------------------------------------------ globals
 
@@ -176,6 +180,11 @@
             (set! data-len (+ data-len 1))
             (set! i (+ i 1))))))
 
+  (column zero-start Int 65536)       ; what starts as 0: where it is, how large, and what its address is a multiple of
+  (column zero-size Int 65536)
+  (column zero-alignment Int 65536)
+  (def zero-parts 0)
+
   ; internal constant @"name"("text\00"), internal @"name"(5 : i64) : i64, or internal @"name"() : T { and two lines
   (sig global (Fn [] Unit))
   (defn global []
@@ -185,17 +194,20 @@
           (do (must "(")
               (cond (take "\"") (do (Symbol.define s Symbol.in-constants constants-len) (string))
                     (take ")")
-                    (let [alignment (if (do (spaces) (take "{alignment = ")) (integer) 8)]
-                      (do (Line.skip-braces)
-                          (while (/= (now) \:) (set! at (+ at 1)))
-                          (must ":")
-                          (let [t (Type.read) from (Type.round zeroes (if (< alignment 16) 16 alignment))]
-                            (do (when (> alignment zeroes-alignment) (set! zeroes-alignment alignment))
+                    (let [alignment (if (do (spaces) (take "{alignment = ")) (let [n (integer)] (do (must ":") (must "i64") (must "}") n)) 8)]
+                      (do (must ":")
+                          (let [t (Type.read) by (if (< alignment 16) 16 alignment) from (Type.round zeroes by)]
+                            (do (check-room zero-parts 65536)
+                                (set-zero-start! zero-parts from) (set-zero-size! zero-parts (Pointer.get Type.size t)) (set-zero-alignment! zero-parts by)
+                                (set! zero-parts (+ zero-parts 1))
+                                (when (> alignment zeroes-alignment) (set! zeroes-alignment alignment))
                                 (Symbol.define s Symbol.in-zeroes from)
                                 (set! zeroes (+ from (Pointer.get Type.size t)))
                                 (while (/= (now) \}) (next-line))))))
-                    (let [n (Line.constant) size (Pointer.get Type.size Line.constant-type)]
-                      (do (while (/= (mod data-len 8) 0) (put-bytes 0 1))
+                    (let [n (Constant.constant) size (Pointer.get Type.size Constant.made)]
+                      (do (Symbol.set-has-value! s 1)
+                          (Symbol.set-starts-as! s n)
+                          (while (/= (mod data-len 8) 0) (put-bytes 0 1))
                           (Symbol.define s Symbol.in-data data-len)
                           (put-bytes n size))))
               (next-line)))))
@@ -204,7 +216,7 @@
   (defn string []
     (while (not (take "\""))
       (let [c (now)]
-        (do (check-room constants-len 20000000)
+        (do (check-room constants-len 4000000)
             (set! at (+ at 1))
             (Pointer.set! constants constants-len
               (cond (/= c \\) c
@@ -283,15 +295,16 @@
   (defn link []
     (let [i 0]
       (while (< i Symbol.fixes)
-        (let [at-code (Pointer.get Symbol.fix-at i) here (+ base (* 4 at-code)) to (address (Pointer.get Symbol.fix-symbol i))
+        (let [at-code (Pointer.get Symbol.fix-at i) here (+ base (* 4 at-code)) to (+ (address (Pointer.get Symbol.fix-symbol i)) (Pointer.get Symbol.fix-more i))
               op (cast Int (Pointer.get Code.code at-code))]
           (do (check-room (if (< to here) (- here to) (- to here)) (if (= (bit-and op 0x7C000000) 0x14000000) 0x8000000 0x100000000))
               (if (= (bit-and op 0x7C000000) 0x14000000)
                 (Pointer.set! Code.code at-code (cast UInt32 (bit-or op (bit-and (/ (- to here) 4) 0x3FFFFFF))))
-                (let [pages (- (bit-shift-right to 12) (bit-shift-right here 12)) second (cast Int (Pointer.get Code.code (+ at-code 1)))]
+                (let [pages (- (bit-shift-right to 12) (bit-shift-right here 12)) second (cast Int (Pointer.get Code.code (+ at-code 1)))
+                      scale (if (= (bit-and second 0x3B000000) 0x39000000) (bit-shift-right second 30) 0)] ; a load counts in its own size
                   (do (Pointer.set! Code.code at-code
                         (cast UInt32 (bit-or op (bit-or (bit-shift-left (bit-and pages 3) 29) (bit-shift-left (bit-and (bit-shift-right pages 2) 0x7FFFF) 5)))))
-                      (Pointer.set! Code.code (+ at-code 1) (cast UInt32 (bit-or second (bit-shift-left (bit-and to 4095) 10)))))))
+                      (Pointer.set! Code.code (+ at-code 1) (cast UInt32 (bit-or second (bit-shift-left (bit-shift-right (bit-and to 4095) scale) 10)))))))
               (set! i (+ i 1)))))))
 
   (def head (static Int 64))
@@ -345,21 +358,34 @@
 
   ; ------------------------------------------------------------ all of it
 
-  (sig run (Fn [Int Int] Unit))
-  (defn run [program runtime]
-    (do (set! start-len (read-all runtime start 4000000))
-        (set! len (read-all program text most))
+  (sig read (Fn [Int] Unit))
+  (defn read [program]
+    (do (set! len (read-all program text most))
         (set! tail (+ len 1))
         (Pointer.set! text len \newline)
         (Type.open)
-        (Symbol.fix (Symbol.named "main"))
-        (Code.put 0x14000000)                                          ; the runtime jumps to the first instruction
         (while (< at len)
           (cond (take "func.func ") (function)
                 (take "llvm.mlir.global ") (global)
                 (or (= (now) \newline) (take "//")) (next-line)
                 (sees "module") (stop "assembler is only for the system itself")
-                (stop "this cannot be compiled here")))
+                (stop "this cannot be compiled here")))))
+
+  (sig run (Fn [Int Int] Unit))
+  (defn run [program runtime]
+    (do (set! start-len (read-all runtime start 4000000))
+        (read program)
+        (Symbol.fix (Symbol.named "main") 0)
+        (Code.put 0x14000000)                                          ; the runtime jumps to the first instruction
+        (compile-all)
         (bridges)
         (link)
-        (write))))
+        (write)))
+
+  ; As text for an assembler.
+  (sig list (Fn [Int Bool] Unit))
+  (defn list [program linux]
+    (do (read program)
+        (compile-all)
+        (set! Listing.linux linux)
+        (Listing.write))))

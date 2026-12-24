@@ -1,0 +1,271 @@
+; The function that the back end works on: blocks of instructions, where every value is made in one place (SSA).
+;
+; A value is a number, and what it is stands in the columns below. All whole numbers and pointers are in registers of 64
+; bits, with zeroes above what is smaller. So the type of a value is one of four: i32 (or less), i64, f32 or f64.
+; A struct is not a value here: the reader takes it apart.
+
+; A column of numbers, one for each value: (name i) and (set-name! i x).
+(defmacro column [name T size]
+  `(do (def %(Symbol.concat name '-column) (static %T %size))
+       (sig %name (Fn [Int] Int))
+       (defn %name [i] (cast Int (Pointer.get %(Symbol.concat name '-column) i)))
+       (sig %(Symbol.concat 'set- name '!) (Fn [Int Int] Unit))
+       (defn %(Symbol.concat 'set- name '!) [i x] (Pointer.set! %(Symbol.concat name '-column) i (cast %T x)))))
+
+(defmacro all-of [x :rest more] (if (empty? more) x `(and %x (all-of %@more))))
+(defmacro any-of [x :rest more] (if (empty? more) x `(or %x (any-of %@more))))
+
+(defmodule Op
+  (def gone 0)
+  ; ---- in no block: they are the same everywhere
+  (def number 1)                       ; num: its bits
+  (def symbol 2)                       ; the address of symbol num
+  (def slot 3)                         ; the address of slot num, in the frame
+  (def parameter 4)                    ; parameter num
+  ; ---- a value from one and two. The type says how wide it counts
+  (def add 10) (def sub 11) (def mul 12) (def sdiv 13) (def udiv 14) (def srem 15) (def urem 16)
+  (def and-op 17) (def or-op 18) (def xor 19) (def shl 20) (def shr 21) (def sar 22)
+  (def smax 23) (def smin 24) (def umax 25) (def umin 26)
+  (def compare 27)                     ; num is the condition, the type is that of one and two
+  (def fadd 28) (def fsub 29) (def fmul 30) (def fdiv 31)
+  (def fcompare 32)
+  ; ---- from one
+  (def sign 33)                        ; the lowest num bits, with their sign above them
+  (def widen 34) (def narrow 35)       ; f32 to f64 and back
+  (def from-signed 36) (def from-unsigned 37) (def to-signed 38) (def to-unsigned 39)
+  (def bits 40)                        ; the same bits, in the other kind of register
+  (def choose 41)                      ; two if one, or else three
+  ; ---- memory: num is the size. A store has the address in one and what it writes in two
+  (def load 50) (def store 51) (def load-volatile 52) (def store-volatile 53)
+  (def call 54)                        ; symbol num, with a list of arguments
+  (def call-pointer 55)                ; one
+  (def result 56)                      ; of call one: what is in register num, by its type a whole or a float one
+  (def phi 57)                         ; a list of values, each with the block that it comes from
+  ; ---- the last of a block
+  (def jump 60)                        ; to `yes` of the block
+  (def branch 61)                      ; to `yes` if one, or else to `no`
+  (def return 62)                      ; a list
+  (def stop 63)                        ; trap num
+  ; ---- only from Select on: closer to what the processor has
+  (def put-number 42)                  ; num in a register
+  (def put-address 43)                 ; of symbol `spot`
+  (def put-place 44)                   ; of slot `spot`, + aux
+  (def mul-add 45) (def mul-sub 46)    ; three + one * two, and three - one * two
+  (def field 47)                       ; num bits of one, from bit aux on
+  (def load-signed 48)                 ; a load, with the sign in the bits above
+  (def flags 49)                       ; a comparison without a value, for the instruction right behind it
+  (def fflags 58)
+  (def and-not 59))                    ; one and the opposite of two
+
+(defmodule Graph
+  (use Text)
+  (def most 200000)
+  (column op Byte 200000)
+  (column type Byte 200000)
+  (column one Int32 200000)
+  (column two Int32 200000)
+  (column three Int32 200000)
+  (column num Int 200000)
+  (column next Int32 200000)          ; in its block
+  (column prev Int32 200000)
+  (column home Int32 200000)          ; its block, or -1
+  (column list Int32 200000)          ; where its list starts in `item`
+  (column size Int32 200000)          ; and how many are in it: for a phi two for each value
+  (column form Byte 200000)           ; from Select on: which kind of operands, see there
+  (column aux Int 200000)
+  (column spot Int32 200000)
+  (def values 0)
+
+  (def most-items 1000000)
+  (column item Int32 1000000)
+  (def items 0)
+
+  (def most-blocks 40000)
+  (column top Int32 40000)            ; its first and last instruction, or -1
+  (column bottom Int32 40000)
+  (column yes Int32 40000)
+  (column no Int32 40000)
+  (def blocks 0)                       ; the first is where the function starts
+
+  (def most-slots 30000)
+  (column slot-size Int 30000)
+  (def slots 0)
+
+  (column parameter-type Byte 1024)
+  (def parameters 0)
+
+  ; ---- new things
+
+  (sig value (Fn [Int Int Int Int Int Int] Int))
+  (defn value [o t x y z n]
+    (let [v values]
+      (do (check-room v most)
+          (set! values (+ v 1))
+          (set-op! v o) (set-type! v t) (set-one! v x) (set-two! v y) (set-three! v z) (set-num! v n)
+          (set-next! v -1) (set-prev! v -1) (set-home! v -1) (set-list! v 0) (set-size! v 0)
+          (set-form! v 0) (set-aux! v 0) (set-spot! v -1) (set-same! v -1)
+          v)))
+
+  ; What is in no block is there once: a table finds it.
+  (def table-size 65536)
+  (column known Int32 65536)
+  (column known-round Int32 65536)
+  (def round 0)
+  (sig free (Fn [Int Int Int] Int))
+  (defn free [o t n]
+    (let [h (bit-and (+ (bit-xor n (bit-shift-right n 13)) (* 77 (+ o (* 8 t)))) (- table-size 1))]
+      (do (while (and (= (known-round h) round)
+                      (not (let [v (known h)] (all-of (= (num v) n) (= (op v) o) (= (type v) t)))))
+            (set! h (bit-and (+ h 1) (- table-size 1))))
+          (when (/= (known-round h) round)
+            (do (set-known-round! h round) (set-known! h (value o t -1 -1 -1 n))))
+          (known h))))
+
+  (sig number (Fn [Int] Int))
+  (defn number [n] (free Op.number Type.i64 n))
+  (sig float-number (Fn [Int Int] Int))
+  (defn float-number [t n] (free Op.number t n))
+  (sig symbol-of (Fn [Int] Int))
+  (defn symbol-of [s] (free Op.symbol Type.i64 s))
+  (sig slot-of (Fn [Int] Int))
+  (defn slot-of [s] (free Op.slot Type.i64 s))
+
+  (sig new-slot (Fn [Int] Int))
+  (defn new-slot [bytes]
+    (do (check-room slots most-slots) (set-slot-size! slots bytes) (set! slots (+ slots 1)) (- slots 1)))
+
+  (sig new-block (Fn [] Int))
+  (defn new-block []
+    (do (check-room blocks most-blocks)
+        (set-top! blocks -1) (set-bottom! blocks -1) (set-yes! blocks -1) (set-no! blocks -1)
+        (set! blocks (+ blocks 1))
+        (- blocks 1)))
+
+  (sig new-list (Fn [Int Int] Unit))
+  (defn new-list [v room] (do (check-room (+ items room) most-items) (set-list! v items) (set! items (+ items room))))
+  (sig push (Fn [Int Int] Unit))
+  (defn push [v x] (do (set-item! (+ (list v) (size v)) x) (set-size! v (+ (size v) 1))))
+  (sig nth (Fn [Int Int] Int))
+  (defn nth [v i] (item (+ (list v) i)))
+
+  (sig empty (Fn [] Unit))
+  (defn empty [] (do (set! round (+ round 1)) (set! values 0) (set! items 0) (set! blocks 0) (set! slots 0) (set! parameters 0)))
+
+  ; ---- in a block
+
+  (sig append (Fn [Int Int] Unit))
+  (defn append [b v]
+    (let [last (bottom b)]
+      (do (set-home! v b) (set-prev! v last) (set-next! v -1) (set-bottom! b v)
+          (if (< last 0) (set-top! b v) (set-next! last v)))))
+
+  (sig before (Fn [Int Int] Unit))
+  (defn before [x v]
+    (let [b (home x) p (prev x)]
+      (do (set-home! v b) (set-prev! v p) (set-next! v x) (set-prev! x v)
+          (if (< p 0) (set-top! b v) (set-next! p v)))))
+
+  ; Out of its block, to go into another one.
+  (sig take-out (Fn [Int] Unit))
+  (defn take-out [v]
+    (let [b (home v) p (prev v) x (next v)]
+      (do (if (< p 0) (set-top! b x) (set-next! p x))
+          (if (< x 0) (set-bottom! b p) (set-prev! x p))
+          (set-home! v -1))))
+  (sig unlink (Fn [Int] Unit))
+  (defn unlink [v] (do (take-out v) (set-op! v Op.gone)))
+
+  ; ---- what it is
+
+  (sig is (Fn [Int Int] Bool))
+  (defn is [v o] (= (op v) o))
+  (sig is-float (Fn [Int] Bool))
+  (defn is-float [v] (and (>= (type v) Type.f32) (not (is v Op.fcompare))))
+  (sig is-number (Fn [Int] Bool))
+  (defn is-number [v] (is v Op.number))
+  (sig in-no-block (Fn [Int] Bool))
+  (defn in-no-block [v] (<= (op v) Op.parameter))
+  ; Only depends on what it is made of, and changes nothing. A division by zero gives 0 on this processor.
+  (sig is-pure (Fn [Int] Bool))
+  (defn is-pure [v] (and (>= (op v) Op.add) (<= (op v) Op.choose)))
+  (sig ends (Fn [Int] Bool))
+  (defn ends [v] (>= (op v) Op.jump))
+
+  ; Jump, or branch, at the end of b.
+  (sig go (Fn [Int Int] Unit))
+  (defn go [b to] (do (append b (value Op.jump 0 -1 -1 -1 0)) (set-yes! b to) (set-no! b -1)))
+  (sig fork (Fn [Int Int Int Int] Unit))
+  (defn fork [b c to else] (do (append b (value Op.branch 0 c -1 -1 0)) (set-yes! b to) (set-no! b else)))
+
+  ; ---- phis
+
+  (sig new-phi (Fn [Int Int Int] Int))
+  (defn new-phi [b t room]
+    (let [v (value Op.phi t -1 -1 -1 0)]
+      (do (new-list v (* 2 room)) (if (< (top b) 0) (append b v) (before (top b) v)) v)))
+  (sig comes (Fn [Int Int Int] Unit))
+  (defn comes [phi x from] (do (push phi x) (push phi from)))
+  ; Which item of the phi is for this block. It has to be there.
+  (sig from-block (Fn [Int Int] Int))
+  (defn from-block [phi b]
+    (let [i 0] (do (while (and (< i (size phi)) (/= (nth phi (+ i 1)) b)) (set! i (+ i 2))) (if (< i (size phi)) i -1))))
+  (sig drop-item (Fn [Int Int] Unit))
+  (defn drop-item [phi i]
+    (let [last (- (size phi) 2) at (list phi)]
+      (do (set-item! (+ at i) (item (+ at last)))
+          (set-item! (+ at (+ i 1)) (item (+ at (+ last 1))))
+          (set-size! phi last))))
+  ; The block b does not go to `to` any more.
+  (sig cut (Fn [Int Int] Unit))
+  (defn cut [b to]
+    (let [v (top to)]
+      (while (and (>= v 0) (is v Op.phi))
+        (do (let [i (from-block v b)] (when (>= i 0) (drop-item v i))) (set! v (next v))))))
+  ; What came to `to` from block b now comes from block c.
+  (sig comes-from (Fn [Int Int Int] Unit))
+  (defn comes-from [to b c]
+    (let [v (top to)]
+      (while (and (>= v 0) (is v Op.phi))
+        (do (let [i (from-block v b)] (when (>= i 0) (set-item! (+ (list v) (+ i 1)) c))) (set! v (next v))))))
+
+  ; ---- how often a value is used
+
+  (column uses Int32 200000)
+  (sig use (Fn [Int Int] Unit))
+  (defn use [v by] (when (>= v 0) (set-uses! v (+ (uses v) by))))
+  ; All that v uses, once more or once less.
+  (sig use-all (Fn [Int Int] Unit))
+  (defn use-all [v by]
+    (do (use (one v) by) (use (two v) by) (use (three v) by)
+        (let [i 0 step (if (is v Op.phi) 2 1)] (while (< i (size v)) (do (use (nth v i) by) (set! i (+ i step)))))))
+  (sig count-uses (Fn [] Unit))
+  (defn count-uses []
+    (let [i 0 b 0]
+      (do (while (< i values) (do (set-uses! i 0) (set! i (+ i 1))))
+          (while (< b blocks)
+            (let [v (top b)] (do (while (>= v 0) (do (use-all v 1) (set! v (next v)))) (set! b (+ b 1))))))))
+
+  ; ---- one value instead of another. `same` says which: what uses the old one follows it.
+  (column same Int32 200000)
+  (sig now-is (Fn [Int Int] Unit))
+  (defn now-is [v x] (set-same! v x))
+  (sig start-same (Fn [] Unit))
+  (defn start-same [] (let [i 0] (while (< i values) (do (set-same! i -1) (set! i (+ i 1))))))
+  (sig real (Fn [Int] Int))
+  (defn real [v]
+    (if (< v 0)
+      v
+      (let [x v] (do (while (>= (same x) 0) (set! x (same x))) x))))
+  (sig follow (Fn [Int] Unit))
+  (defn follow [v]
+    (do (set-one! v (real (one v)))
+        (when (>= (two v) 0) (set-two! v (real (two v))))
+        (when (>= (three v) 0) (set-three! v (real (three v))))
+        (when (> (size v) 0)
+          (let [i 0 step (if (is v Op.phi) 2 1) at (list v) end (size v)]
+            (while (< i end) (do (set-item! (+ at i) (real (item (+ at i)))) (set! i (+ i step))))))))
+  (sig follow-all (Fn [] Unit))
+  (defn follow-all []
+    (let [b 0]
+      (while (< b blocks)
+        (let [v (top b)] (do (while (>= v 0) (do (follow v) (set! v (next v)))) (set! b (+ b 1))))))))

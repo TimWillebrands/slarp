@@ -1,0 +1,171 @@
+; How the blocks of a function hang together: in which order they come, which is always before which, and the loops.
+; Call `look` again after the blocks changed.
+(defmodule Shape
+  (use Text)
+  (use Graph)
+  (column order Int32 40000)          ; the blocks that can be reached: each before what it leads to, except back in a loop
+  (def reached 0)
+  (column rank Int32 40000)           ; where a block is in there, or -1
+  (column comers-at Int32 40000)      ; the blocks that lead to it
+  (column comers Int32 40000)
+  (column comer-item Int32 100000)
+  (column above Int32 40000)          ; the last block that every way to this one goes through
+  (column tree-start Int32 40000)     ; for `leads`: the blocks below it have a number in this range
+  (column tree-size Int32 40000)
+  (column tree-next Int32 40000)
+  (column depth Byte 40000)           ; how many loops it is in
+  (column loop-start Int32 40000)     ; where the innermost starts, or -1
+
+  (column work Int32 100000)
+  (column state Byte 40000)
+  (column seen Int32 40000)
+  (def seen-round 0)
+
+  ; What b leads to: at most two blocks.
+  (sig exits (Fn [Int] Int))
+  (defn exits [b] (cond (< (yes b) 0) 0 (< (no b) 0) 1 2))
+  (sig comer (Fn [Int Int] Int))
+  (defn comer [b i] (comer-item (+ (comers-at b) i)))
+
+  ; The one that is visited last comes first. So that is what stays in the loop.
+  (sig last-visit (Fn [Int Bool] Int))
+  (defn last-visit [b by-depth]
+    (if (and by-depth (> (depth (no b)) (depth (yes b)))) (no b) (yes b)))
+
+  (sig find-order (Fn [Bool] Unit))
+  (defn find-order [by-depth]
+    (let [n 1 i 0 done blocks]
+      (do (while (< i blocks) (do (set-rank! i -1) (set-state! i 0) (set! i (+ i 1))))
+          (set-work! 0 0)
+          (set-state! 0 1)
+          (while (> n 0)
+            (let [b (work (- n 1)) s (state b) e (exits b)
+                  to (cond (= e 0) -1
+                           (= e 1) (if (= s 1) (yes b) -1)
+                           (= s 1) (if (= (last-visit b by-depth) (yes b)) (no b) (yes b))
+                           (= s 2) (last-visit b by-depth)
+                           -1)]
+              (do (set-state! b (+ s 1))
+                  (cond (< to 0) (do (set! n (- n 1)) (set! done (- done 1)) (set-order! done b))
+                        (= (state to) 0) (do (set-state! to 1) (set-work! n to) (set! n (+ n 1)))
+                        ()))))
+          (set! reached (- blocks done))
+          (set! i 0)
+          (while (< i reached) (do (set-order! i (order (+ done i))) (set-rank! (order i) i) (set! i (+ i 1)))))))
+
+  (sig find-comers (Fn [] Unit))
+  (defn find-comers []
+    (let [i 0 total 0]
+      (do (while (< i reached) (do (set-comers! (order i) 0) (set! i (+ i 1))))
+          (set! i 0)
+          (while (< i reached)
+            (let [b (order i)]
+              (do (when (>= (yes b) 0) (set-comers! (yes b) (+ (comers (yes b)) 1)))
+                  (when (>= (no b) 0) (set-comers! (no b) (+ (comers (no b)) 1)))
+                  (set! i (+ i 1)))))
+          (set! i 0)
+          (while (< i reached)
+            (let [b (order i)] (do (set-comers-at! b total) (set! total (+ total (comers b))) (set-comers! b 0) (set! i (+ i 1)))))
+          (set! i 0)
+          (while (< i reached)
+            (let [b (order i) add (fn [to] (when (>= to 0) (do (set-comer-item! (+ (comers-at to) (comers to)) b) (set-comers! to (+ (comers to) 1)))))]
+              (do (add (yes b)) (add (no b)) (set! i (+ i 1))))))))
+
+  ; A phi forgets the blocks that are never reached.
+  (sig clean-phis (Fn [] Unit))
+  (defn clean-phis []
+    (let [i 0]
+      (while (< i reached)
+        (let [v (top (order i))]
+          (do (while (and (>= v 0) (is v Op.phi))
+                (let [j 0]
+                  (do (while (< j (size v)) (if (< (rank (nth v (+ j 1))) 0) (drop-item v j) (set! j (+ j 2))))
+                      (set! v (next v)))))
+              (set! i (+ i 1)))))))
+
+  (sig meet (Fn [Int Int] Int))
+  (defn meet [a b]
+    (let [x a y b]
+      (do (while (/= x y)
+            (if (> (rank x) (rank y)) (set! x (above x)) (set! y (above y))))
+          x)))
+
+  (sig find-above (Fn [] Unit))
+  (defn find-above []
+    (let [i 0 more true]
+      (do (while (< i reached) (do (set-above! (order i) -1) (set! i (+ i 1))))
+          (set-above! 0 0)
+          (while more
+            (do (set! more false)
+                (set! i 1)
+                (while (< i reached)
+                  (let [b (order i) j 0 x -1]
+                    (do (while (< j (comers b))
+                          (let [p (comer b j)]
+                            (do (when (>= (above p) 0) (set! x (if (< x 0) p (meet x p)))) (set! j (+ j 1)))))
+                        (when (/= x (above b)) (do (set-above! b x) (set! more true)))
+                        (set! i (+ i 1)))))))
+          (set! i 0)
+          (while (< i reached) (do (set-tree-size! (order i) 1) (set! i (+ i 1))))
+          (set! i (- reached 1))
+          (while (> i 0)
+            (let [b (order i)] (do (set-tree-size! (above b) (+ (tree-size (above b)) (tree-size b))) (set! i (- i 1)))))
+          (set-tree-start! 0 0)
+          (set-tree-next! 0 1)
+          (set! i 1)
+          (while (< i reached)
+            (let [b (order i) p (above b)]
+              (do (set-tree-start! b (tree-next p))
+                  (set-tree-next! p (+ (tree-next p) (tree-size b)))
+                  (set-tree-next! b (+ (tree-start b) 1))
+                  (set! i (+ i 1))))))))
+
+  ; Does every way to b go through a?
+  (sig leads (Fn [Int Int] Bool))
+  (defn leads [a b] (and (>= (tree-start b) (tree-start a)) (< (tree-start b) (+ (tree-start a) (tree-size a)))))
+
+  (sig find-loops (Fn [] Unit))
+  (defn find-loops []
+    (let [i 0]
+      (do (while (< i reached) (do (set-depth! (order i) 0) (set-loop-start! (order i) -1) (set! i (+ i 1))))
+          (set! i 0)
+          (while (< i reached)
+            (let [h (order i) j 0 n 0]
+              (do (set! seen-round (+ seen-round 1))
+                  (while (< j (comers h))
+                    (let [p (comer h j)]
+                      (do (when (and (leads h p) (/= (seen p) seen-round)) (do (set-seen! p seen-round) (set-work! n p) (set! n (+ n 1))))
+                          (set! j (+ j 1)))))
+                  (when (> n 0)
+                    (do (when (/= (seen h) seen-round) (do (set-seen! h seen-round) (in-loop h h)))
+                        (while (> n 0)
+                          (let [b (work (- n 1)) k 0]
+                            (do (set! n (- n 1))
+                                (in-loop b h)
+                                (when (/= b h)
+                                  (while (< k (comers b))
+                                    (let [p (comer b k)]
+                                      (do (when (/= (seen p) seen-round) (do (set-seen! p seen-round) (set-work! n p) (set! n (+ n 1))))
+                                          (set! k (+ k 1)))))))))))
+                  (set! i (+ i 1))))))))
+  (sig in-loop (Fn [Int Int] Unit))
+  (defn in-loop [b h] (do (set-depth! b (if (< (depth b) 100) (+ (depth b) 1) 100)) (set-loop-start! b h)))
+
+  (sig look (Fn [] Unit))
+  (defn look [] (do (find-order false) (find-comers) (clean-phis) (find-above) (find-loops)))
+  ; A block that leads to two others, one of which has phis: the moves for those need a block of their own.
+  (sig split (Fn [] Unit))
+  (defn split []
+    (let [i 0]
+      (while (< i reached)
+        (let [b (order i)
+              between (fn [to] (let [x (new-block)] (do (go x to) (comes-from to b x) x)))
+              has-phis (fn [to] (and (>= (top to) 0) (is (top to) Op.phi)))]
+          (do (when (= (exits b) 2)
+                (do (when (has-phis (yes b)) (set-yes! b (between (yes b))))
+                    (when (has-phis (no b)) (set-no! b (between (no b))))))
+              (set! i (+ i 1)))))))
+
+  ; The last time: with what is in a loop together.
+  (sig lay-out (Fn [] Unit))
+  (defn lay-out [] (do (look) (find-order true) (find-comers) (find-above) (find-loops))))

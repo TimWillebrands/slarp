@@ -351,22 +351,47 @@ LLVM makes the image, on another computer. On SlarpOS the back end in [`slarpos/
 can take the place of LLVM everywhere, if it learns these things:
 
 - **An assembler.** The kernel has about 30 different instructions in its `asm`, and some directives.
-- **Other files.** The image of the kernel, and programs for Linux and macOS. Those for SlarpOS are ELF files already, as on Linux. macOS has a format of its
-  own, wants a signature in it, and its system can only be called through its C library.
-- **Better code.** It is slower now, as below.
+- **Other files.** The image of the kernel, and programs for Linux and macOS without their assembler and linker. Those for SlarpOS are ELF files already, as
+  on Linux. macOS has a format of its own, wants a signature in it, and its system can only be called through its C library.
 
-These are times of the same source, made by LLVM and by this back end. The first two are in the emulator:
+Programs for Linux and macOS it makes already, as text for the assembler of that system: `native --linux` and `native --macos`.
 
-| | LLVM | `native/` |
-| --- | --- | --- |
-| The compiler compiles itself | 0.33 seconds | 1.0 seconds |
-| A frame of a TIC-80 cartridge with rabbits | 1.8 ms | 13.9 ms |
-| Compile the compiler for SlarpOS, on a Mac | 1.7 seconds | 0.03 seconds |
+It learned from LLVM only what helps Slarp. Six programs were timed with each step left out:
+
+| Step | Without it a program takes |
+| --- | --- |
+| Put a function in the place of a call to it. Slarp programs are many small functions and closures | 1.5 to 2.7 times as long |
+| Locals in registers | 1.3 to 2.5 times |
+| Work out what is known, and make nothing twice | 1.1 to 2.4 times |
+| Load nothing twice: the variables of a module are in memory | 1.0 to 1.9 times |
+| No heap for a closure that does not outlive its function | 1.0 to 1.9 times |
+| Find the answer of a long `cond` or `match` by halves | 1.0 to 1.3 times, for an interpreter |
+| Fewer jumps | 1.04 to 1.1 times |
+| Load once before a loop what does not change in it | 1.0 to 1.05 times |
+
+LLVM does more. Leave out its tail calls, vectors, unrolled loops or its order of the instructions, and the same programs take at most 5% longer. So those are
+not here.
+
+These are its times on an Apple M4 Pro, by `./nob.slarp speed`:
+
+| | LLVM | `native/` | |
+| --- | --- | --- | --- |
+| Sort numbers and words, with closures | 169 ms | 167 ms | 0.99 |
+| The compiler compiles itself | 14 ms | 16 ms | 1.11 |
+| `native/` compiles the compiler | 56 ms | 70 ms | 1.26 |
+| 600 frames of a TIC-80 cartridge | 862 ms | 1139 ms | 1.32 |
+| 200 pictures of the cube, with floats | 35 ms | 51 ms | 1.46 |
+
+To compile the compiler, 2 MB of MLIR, LLVM takes 1.2 seconds and `native/` 0.05, or 0.2 with the assembler of macOS.
+
+The first `native/`, without any of this, took 1.9 to 4.8 times as long as LLVM. The interpreter depends most on how well the processor guesses where a jump
+goes, so a small change there can make a large difference.
+
+`./nob.slarp native-test` compares what programs do with what they do when LLVM compiles them: those of `tests/`, and 2000 random ones. As long as there is
+an LLVM, it is the second opinion.
 
 ## Open questions
 
-- **Fast enough without LLVM?** `native/` gives each value a register or a place in the frame, and does little else. How far do better use of registers and calls
-  that are written out in place bring it? [QBE](https://c9x.me/compile/) aims at 70% of the speed of large compilers with 10% of their code.
 - **The first `slarp` without LLVM.** Now that is `bootstrap/slarp.mlir`, which LLVM compiles. It could be a program for each system in the repository, with
   a check that the source makes the same bytes.
 - **Other processors.** `native/` only knows that of the Pi and of new Macs. A computer with an Intel or AMD processor would need a second one.
@@ -388,7 +413,7 @@ These are times of the same source, made by LLVM and by this back end. The first
 3. Done: several apps, with ranks, permissions and messages
 4. Done: page tables, and apps as files
 5. SlarpOS makes its own kernel, and that kernel makes itself again, to the same bytes
-6. The same back end for Linux and macOS, with faster code. Then [LLVM goes](#without-llvm)
+6. The same back end for Linux and macOS. Done: faster code, and text for their assembler. Then [LLVM goes](#without-llvm)
 7. A real Raspberry Pi 4
 8. The SD card, an editor, and a keyboard over USB. Then no other computer is needed
 9. The renderer as an app, with shared memory, and the first game of the console

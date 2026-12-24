@@ -1,0 +1,421 @@
+; Which register every value is in.
+;
+; Each value is needed from where it is made to its last use: a few stretches of places in the code. Values that go into
+; one phi share a register if they are never needed at the same time. Then the one that is used most for its length
+; picks first. What finds no register, or only one that costs more than it saves, is in the frame.
+;
+; Registers 0 to 31 are the whole ones, 32 to 63 are d0 to d31. x15 to x17 and d29 to d31 are left for one instruction at a
+; time, x18 belongs to the system, and x29 and x30 are for calls.
+(defmodule Registers
+  (use Text)
+  (use Graph)
+
+  ; ---- places: an instruction reads at 2 * i and writes at 2 * i + 1
+  (column place Int32 200000)
+  (column from Int32 40000)           ; the first and last place of a block
+  (column to Int32 40000)
+  (def places 0)
+
+  (sig needs (Fn [Int] Bool))
+  (defn needs [v] (and (>= v 0) (>= (op v) Op.parameter)))
+
+  ; The phis are at the start of the block, all at once. So are the results of a call, right behind it.
+  (sig number-places (Fn [] Unit))
+  (defn number-places []
+    (let [i 0 n 1]
+      (do (while (< i Shape.reached)
+            (let [b (Shape.order i) v (top b) p n]
+              (do (set-from! b (* 2 n))
+                  (while (>= v 0)
+                    (do (when (not (is v Op.phi))
+                          (when (not (and (is v Op.result) (and (>= (prev v) 0) (is (prev v) Op.result)))) (set! p (+ p 1))))
+                        (set-place! v p)
+                        (set! v (next v))))
+                  (set-to! b (+ (* 2 p) 1))
+                  (set! n (+ p 1))
+                  (set! i (+ i 1)))))
+          (set! places (* 2 n)))))
+
+  ; ---- how often a block runs, as a guess: 8 times for each loop that it is in, and half after each choice
+  (column often Int 40000)
+  (sig is-cold (Fn [Int] Bool))
+  (defn is-cold [b] (and (>= (bottom b) 0) (is (bottom b) Op.stop)))
+  (sig share (Fn [Int Int] Int))
+  (defn share [p b]
+    (let [f (often p) other (if (= (yes p) b) (no p) (yes p)) down (- (Shape.depth p) (Shape.depth b))]
+      (cond (or (< (yes p) 0) (< (no p) 0)) f
+            (is-cold b) 1
+            (> down 0) (/ f (bit-shift-left 1 (if (> down 10) 30 (* 3 down))))
+            (or (is-cold other) (< (Shape.depth other) (Shape.depth p))) f
+            (/ f 2))))
+  (sig guess (Fn [] Unit))
+  (defn guess []
+    (let [i 0]
+      (while (< i Shape.reached)
+        (let [b (Shape.order i) j 0 f (if (= i 0) 1024 0) loops false]
+          (do (while (< j (Shape.comers b))
+                (let [p (Shape.comer b j)]
+                  (do (if (>= (Shape.rank p) i) (set! loops true) (set! f (+ f (share p b)))) (set! j (+ j 1)))))
+              (when loops (set! f (* f 8)))
+              (set-often! b (cond (< f 1) 1 (> f 100000000000) 100000000000 f))
+              (set! i (+ i 1)))))))
+
+  ; ---- stretches of places, in a list for each value
+
+  (def most-stretches 600000)
+  (column stretch-from Int32 600000)
+  (column stretch-to Int32 600000)
+  (column stretch-next Int32 600000)
+  (def stretches 0)
+  (column stretch-list Int32 200000)
+  (column last-stretch Int32 200000)
+  (column length Int 200000)
+  (column weight Int 200000)          ; how often it is read and written
+
+  (sig add-stretch (Fn [Int Int Int] Unit))
+  (defn add-stretch [v a b]
+    (let [s stretches]
+      (do (check-room s most-stretches)
+          (set! stretches (+ s 1))
+          (set-stretch-from! s a) (set-stretch-to! s b) (set-stretch-next! s (stretch-list v))
+          (when (< (stretch-list v) 0) (set-last-stretch! v s))
+          (set-stretch-list! v s)
+          (set-length! v (+ (length v) (+ (- b a) 1))))))
+
+  ; ---- where each value is used
+  (def most-spots 600000)
+  (column use-place Int32 600000)
+  (column use-block Int32 600000)
+  (column use-next Int32 600000)
+  (def used 0)
+  (column use-list Int32 200000)
+  (sig add-use (Fn [Int Int Int] Unit))
+  (defn add-use [v p b]
+    (when (needs v)
+      (do (check-room used most-spots)
+          (set-use-place! used p) (set-use-block! used b) (set-use-next! used (use-list v))
+          (set-use-list! v used)
+          (set-weight! v (+ (weight v) (often b)))
+          (set! used (+ used 1)))))
+
+  (sig find-uses (Fn [] Unit))
+  (defn find-uses []
+    (let [i 0]
+      (do (while (< i values)
+            (do (set-use-list! i -1) (set-stretch-list! i -1) (set-length! i 0) (set-weight! i 0) (set-class! i i) (set-wish-list! i -1) (set! i (+ i 1))))
+          (set! used 0) (set! stretches 0)
+          (set! i 0)
+          (while (< i Shape.reached)
+            (let [b (Shape.order i) v (top b)]
+              (do (while (>= v 0)
+                    (let [p (* 2 (place v)) j 0]
+                      (do (when (not (is v Op.result)) (add-use (one v) p b))
+                          (add-use (two v) p b)
+                          (add-use (three v) p b)
+                          (if (is v Op.phi)
+                            (while (< j (size v)) (let [q (nth v (+ j 1))] (do (add-use (nth v j) (- (to q) 1) q) (set! j (+ j 2)))))
+                            (while (< j (size v)) (do (add-use (nth v j) p b) (set! j (+ j 1)))))
+                          (when (needs v) (set-weight! v (+ (weight v) (often b))))
+                          (set! v (next v)))))
+                  (set! i (+ i 1))))))))
+
+  (sig made-at (Fn [Int] Int))
+  (defn made-at [v]
+    (cond (is v Op.parameter) 0
+          (is v Op.phi) (from (home v))
+          (is v Op.result) (* 2 (place v))
+          (+ (* 2 (place v)) 1)))
+
+  ; From each use back to where it is made.
+  (column mark Int32 40000)
+  (column until Int32 40000)
+  (column todo Int32 40000)
+  (def todos 0)
+  (def round 0)
+  (sig touch (Fn [Int Int] Unit))
+  (defn touch [b p]
+    (if (/= (mark b) round)
+      (do (set-mark! b round) (set-until! b p) (set-todo! todos b) (set! todos (+ todos 1)))
+      (when (> p (until b)) (set-until! b p))))
+  (sig find-stretches (Fn [Int] Unit))
+  (defn find-stretches [v]
+    (let [d (if (is v Op.parameter) 0 (home v)) start (made-at v) last start u (use-list v) i 0]
+      (do (set! round (+ round 1))
+          (set! todos 0)
+          (while (>= u 0)
+            (do (if (and (= (use-block u) d) (>= (use-place u) start)) (when (> (use-place u) last) (set! last (use-place u))) (touch (use-block u) (use-place u)))
+                (set! u (use-next u))))
+          (while (< i todos)
+            (let [b (todo i) j 0]
+              (do (while (< j (Shape.comers b))
+                    (let [p (Shape.comer b j)]
+                      (do (if (= p d) (set! last (to p)) (touch p (to p))) (set! j (+ j 1)))))
+                  (set! i (+ i 1)))))
+          (set! i 0)
+          (while (< i todos) (let [b (todo i)] (do (add-stretch v (from b) (until b)) (set! i (+ i 1)))))
+          (add-stretch v start last))))
+
+  ; ---- which places are taken, as bits: a row for each register, one to compare with, and one for the calls
+  (def most-words 450000)
+  (def taken (static Int 450000))
+  (def words 0)                        ; in a row
+  (def spare-row 64)
+  (def call-row 65)
+
+  (sig from-bit (Fn [Int] Int))
+  (defn from-bit [n] (bit-shift-left -1 (bit-and n 63)))
+  (sig to-bit (Fn [Int] Int))
+  (defn to-bit [n] (bit-not (bit-shift-left -2 (bit-and n 63))))
+  (sig change (Fn [Int Int Int Bool] Unit))
+  (defn change [row a b on]
+    (let [i (/ a 64) last (/ b 64)]
+      (while (<= i last)
+        (let [at (+ (* row words) i) m (bit-and (if (= i (/ a 64)) (from-bit a) -1) (if (= i last) (to-bit b) -1))]
+          (do (Pointer.set! taken at (if on (bit-or (Pointer.get taken at) m) (bit-and (Pointer.get taken at) (bit-not m))))
+              (set! i (+ i 1)))))))
+  (sig meets (Fn [Int Int Int] Bool))
+  (defn meets [row a b]
+    (let [i (/ a 64) last (/ b 64) hit false]
+      (do (while (and (not hit) (<= i last))
+            (let [m (bit-and (if (= i (/ a 64)) (from-bit a) -1) (if (= i last) (to-bit b) -1))]
+              (do (when (/= (bit-and m (Pointer.get taken (+ (* row words) i))) 0) (set! hit true)) (set! i (+ i 1)))))
+          hit)))
+  (sig change-all (Fn [Int Int Bool] Unit))
+  (defn change-all [row v on] (let [s (stretch-list v)] (while (>= s 0) (do (change row (stretch-from s) (stretch-to s) on) (set! s (stretch-next s))))))
+  (sig meets-any (Fn [Int Int] Bool))
+  (defn meets-any [row v]
+    (let [s (stretch-list v) hit false]
+      (do (while (and (not hit) (>= s 0)) (do (set! hit (meets row (stretch-from s) (stretch-to s))) (set! s (stretch-next s)))) hit)))
+
+  ; ---- values that share a register: a class has the number of one of them
+  (column class Int32 200000)
+  (sig class-of (Fn [Int] Int))
+  (defn class-of [v] (let [x v] (do (while (/= (class x) x) (set! x (class x))) x)))
+
+  (sig join (Fn [Int Int] Unit))
+  (defn join [v w]
+    (let [a (class-of v) b (class-of w)]
+      (when (all-of (/= a b) (= (is-float a) (is-float b)))
+        (do (change-all spare-row a true)
+            (let [apart (not (meets-any spare-row b))]
+              (do (change-all spare-row a false)
+                  (when apart
+                    (do (set-class! b a)
+                        (set-stretch-next! (last-stretch a) (stretch-list b))
+                        (set-last-stretch! a (last-stretch b))
+                        (set-length! a (+ (length a) (length b)))
+                        (set-weight! a (+ (weight a) (weight b)))))))))))
+
+  (def deepest 0)                      ; how many loops are in each other
+  (sig join-phis (Fn [] Unit))
+  (defn join-phis []
+    (let [level deepest]
+      (while (>= level 0)                                              ; first in the innermost loops
+        (let [i 0]
+          (do (while (< i Shape.reached)
+                (let [b (Shape.order i) v (top b)]
+                  (do (when (= (Shape.depth b) level)
+                        (while (and (>= v 0) (is v Op.phi))
+                          (let [j 0]
+                            (do (while (< j (size v)) (do (when (needs (nth v j)) (join v (nth v j))) (set! j (+ j 2))))
+                                (set! v (next v))))))
+                      (set! i (+ i 1)))))
+              (set! level (- level 1)))))))
+
+  ; ---- registers that would save a move: a number, or 64 + a class that has one
+  (def most-wishes 600000)
+  (column wish-register Int32 600000)
+  (column wish-weight Int 600000)
+  (column wish-next Int32 600000)
+  (def wishes 0)
+  (column wish-list Int32 200000)
+  (sig wish (Fn [Int Int Int] Unit))
+  (defn wish [v r w]
+    (when (needs v)
+      (let [c (class-of v)]
+        (do (check-room wishes most-wishes)
+            (set-wish-register! wishes r) (set-wish-weight! wishes w) (set-wish-next! wishes (wish-list c))
+            (set-wish-list! c wishes)
+            (set! wishes (+ wishes 1))))))
+
+  ; Where the arguments of a call are, or what comes back: f gets each with its register, or -1 - its place on the stack.
+  (def wholes 0)
+  (def floats 0)
+  (def beyond 0)
+  (sig start-row (Fn [] Unit))
+  (defn start-row [] (do (set! wholes 0) (set! floats 0) (set! beyond 0)))
+  (sig next-place (Fn [Bool] Int))
+  (defn next-place [float]
+    (cond (and float (< floats 8)) (do (set! floats (+ floats 1)) (+ 31 floats))
+          (and (not float) (< wholes 8)) (do (set! wholes (+ wholes 1)) (- wholes 1))
+          (do (set! beyond (+ beyond 1)) (- 0 beyond))))
+
+  (sig find-wishes (Fn [] Unit))
+  (defn find-wishes []
+    (let [i 0]
+      (do (set! wishes 0)
+          (start-row)
+          (while (< i parameters)
+            (let [t (parameter-type i) r (next-place (>= t Type.f32))]
+              (do (when (>= r 0) (wish (free Op.parameter t i) r 1024)) (set! i (+ i 1)))))
+          (set! i 0)
+          (while (< i Shape.reached)
+            (let [b (Shape.order i) v (top b) w (often b)]
+              (do (while (>= v 0)
+                    (let [j 0]
+                      (do (cond (is v Op.result) (wish v (+ (num v) (if (is-float v) 32 0)) w)
+                                (any-of (is v Op.call) (is v Op.call-pointer) (is v Op.return))
+                                (do (start-row)
+                                    (while (< j (size v))
+                                      (let [x (nth v j) r (next-place (is-float x))] (do (when (>= r 0) (wish x r w)) (set! j (+ j 1))))))
+                                (is v Op.phi)
+                                (while (< j (size v))
+                                  (let [x (nth v j)]
+                                    (do (when (needs x)
+                                          (when (/= (class-of x) (class-of v))
+                                            (do (wish v (+ 64 (class-of x)) (often (nth v (+ j 1)))) (wish x (+ 64 (class-of v)) (often (nth v (+ j 1)))))))
+                                        (set! j (+ j 2)))))
+                                ())
+                          (set! v (next v)))))
+                  (set! i (+ i 1))))))))
+
+  ; ---- pick
+
+  (column register Int16 200000)      ; of a class: -1 if it is in the frame
+  (column frame-place Int32 200000)   ; and where
+  (def register-used (static Bool 64))
+  (def spills 0)
+
+  (column saved-class Int32 600000)   ; for a call: what is in a register that the call changes
+  (column saved-next Int32 600000)
+  (def saved 0)
+  (column saved-list Int32 200000)
+  (column call-at Int32 50000)       ; the calls, by their place
+  (def calls 0)
+
+  ; What calls it crosses cost, if it has to be saved around each. `save` also writes down that it is.
+  (sig crossed (Fn [Int Bool] Int))
+  (defn crossed [c save]
+    (let [s (stretch-list c) total 0]
+      (do (while (>= s 0)
+            (do (when (meets call-row (stretch-from s) (stretch-to s))
+                  (let [low 0 high calls]
+                    (do (while (< low high)                            ; the first call from here on
+                          (let [middle (/ (+ low high) 2)]
+                            (if (< (+ (* 2 (place (call-at middle))) 1) (stretch-from s)) (set! low (+ middle 1)) (set! high middle))))
+                        (while (and (< low calls) (<= (+ (* 2 (place (call-at low))) 1) (stretch-to s)))
+                          (let [v (call-at low)]
+                            (do (set! total (+ total (* 2 (often (home v)))))
+                                (when save
+                                  (do (check-room saved 600000)
+                                      (set-saved-class! saved c) (set-saved-next! saved (saved-list v)) (set-saved-list! v saved)
+                                      (set! saved (+ saved 1))))
+                                (set! low (+ low 1))))))))
+                (set! s (stretch-next s))))
+          total)))
+
+  (def score (static Int 64))
+  (sig stays (Fn [Int] Bool))
+  (defn stays [r] (or (and (>= r 19) (<= r 28)) (and (>= r 40) (<= r 47)))) ; a call leaves it as it was
+  (sig usable (Fn [Int] Bool))
+  (defn usable [r] (or (or (<= r 14) (and (>= r 19) (<= r 28))) (and (>= r 32) (<= r 60))))
+
+  (sig pick (Fn [Int] Unit))
+  (defn pick [c]
+    (let [float (is-float c) first (if float 32 0) r first w (wish-list c) crossing (meets-any call-row c) around (if crossing (crossed c false) 0)
+          best -1 best-cost (weight c)]
+      (do (while (< r (+ first 32)) (do (Pointer.set! score r 0) (set! r (+ r 1))))
+          (while (>= w 0)
+            (let [x (wish-register w) at (if (< x 64) x (let [k (class-of (- x 64))] (if (= (frame-place k) -2) (register k) -1)))]
+              (do (when (and (>= at first) (< at (+ first 32))) (Pointer.set! score at (+ (Pointer.get score at) (wish-weight w))))
+                  (set! w (wish-next w)))))
+          (set! r first)
+          (while (< r (+ first 32))
+            (do (when (usable r)
+                  (let [cost (- (cond (stays r) (if (Pointer.get register-used r) 1 2048) crossing around 0) (Pointer.get score r))]
+                    (when (or (< cost best-cost) (and (= cost best-cost) (>= best 0)))
+                      (when (not (meets-any r c))
+                        (do (set! best r) (set! best-cost cost))))))
+                (set! r (+ r 1))))
+          (set-register! c best)
+          (if (>= best 0)
+            (do (change-all best c true)
+                (Pointer.set! register-used best true)
+                (set-frame-place! c -2)
+                (when (and crossing (not (stays best)))
+                  (do (crossed c true) (give-place c))))
+            (give-place c)))))
+  (sig give-place (Fn [Int] Unit))
+  (defn give-place [c] (do (set-frame-place! c spills) (set! spills (+ spills 8))))
+
+  ; ---- the most useful first
+  (column order Int32 200000)
+  (def picks 0)
+  (def value-of (static Float64 200000))
+  (sig worth (Fn [Int] Float64))
+  (defn worth [i] (Pointer.get value-of (order i)))
+  (sig sort (Fn [] Unit))
+  (defn sort []
+    (let [gap 1]
+      (do (while (< gap picks) (set! gap (+ (* 3 gap) 1)))
+          (while (> gap 0)
+            (let [i gap]
+              (do (while (< i picks)
+                    (let [x (order i) w (Pointer.get value-of x) j i]
+                      (do (while (and (>= j gap) (let [y (order (- j gap)) u (Pointer.get value-of y)] (or (< u w) (and (= u w) (> y x)))))
+                            (do (set-order! j (order (- j gap))) (set! j (- j gap))))
+                          (set-order! j x)
+                          (set! i (+ i 1)))))
+                  (set! gap (/ gap 3))))))))
+
+  (sig reset (Fn [] Unit))
+  (defn reset []
+    (let [i 0]
+      (do (set! words (+ (/ places 64) 1))
+          (check-room (* 66 words) most-words)
+          (while (< i (* 66 words)) (do (Pointer.set! taken i 0) (set! i (+ i 1))))
+          (set! i 0)
+          (while (< i 64) (do (Pointer.set! register-used i false) (set! i (+ i 1))))
+          (set! spills 0) (set! saved 0) (set! calls 0) (set! picks 0) (set! deepest 0))))
+
+  (sig each (Fn [(Fn [Int] Unit)] Unit))
+  (defn each [f]
+    (let [i 0]
+      (do (while (< i parameters)
+            (do (f (free Op.parameter (parameter-type i) i)) (set! i (+ i 1))))
+          (set! i 0)
+          (while (< i Shape.reached)
+            (let [v (top (Shape.order i))] (do (while (>= v 0) (do (f v) (set! v (next v)))) (set! i (+ i 1))))))))
+  ; Does it make something that is used later?
+  (sig gives (Fn [Int] Bool))
+  (defn gives [v]
+    (let [o (op v)] (not (any-of (ends v) (= o Op.store) (= o Op.store-volatile) (= o Op.call) (= o Op.call-pointer) (= o Op.flags) (= o Op.fflags)))))
+
+  (sig choose-all (Fn [] Unit))
+  (defn choose-all []
+    (do (each (fn [v] ()))                                             ; the parameters are values from here on
+        (number-places)
+        (guess)
+        (reset)
+        (find-uses)
+        (each (fn [v] (do (when (gives v) (find-stretches v))
+                          (set-saved-list! v -1)
+                          (when (or (is v Op.call) (is v Op.call-pointer))
+                            (do (check-room calls 50000) (set-call-at! calls v) (set! calls (+ calls 1))
+                                (change call-row (+ (* 2 (place v)) 1) (+ (* 2 (place v)) 1) true))))))
+        (let [i 0] (while (< i Shape.reached) (do (when (> (Shape.depth (Shape.order i)) deepest) (set! deepest (Shape.depth (Shape.order i)))) (set! i (+ i 1)))))
+        (join-phis)
+        (find-wishes)
+        (each (fn [v] (when (and (gives v) (= (class v) v))
+                        (do (set-order! picks v)
+                            (set-frame-place! v -1)
+                            (Pointer.set! value-of v (/ (cast Float64 (weight v)) (cast Float64 (+ (length v) 4))))
+                            (set! picks (+ picks 1))))))
+        (sort)
+        (let [i 0] (while (< i picks) (do (pick (order i)) (set! i (+ i 1)))))))
+
+  ; Where a value is, now that all have picked: its register or -1, and then its place among the spills.
+  (sig where (Fn [Int] Int))
+  (defn where [v] (register (class-of v)))
+  (sig spill (Fn [Int] Int))
+  (defn spill [v] (frame-place (class-of v))))
