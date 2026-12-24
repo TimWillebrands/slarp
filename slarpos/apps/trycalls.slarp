@@ -1,0 +1,117 @@
+; Try what the network needs of the kernel: waiting for one of several things, sends that end in time, jobs, and what
+; only the machine gives. For slarpos/tests/calls.session. Each line says what it saw.
+(include "std.slarp")
+(include "../lib/os.slarp")
+(use OS)
+
+(defn str [c] (String.from-cstr c))
+(sig say (Fn [(Ptr Byte) Bool] Unit))
+(defn say [what ok] (do (print (if ok "ok     " "WRONG  ")) (println what)))
+(defn soon [ms] (+ (Clock.now) (* ms 1000)))
+
+; Which one was ready, or -1.
+(defn first-of [list until] (match (Watch.any list until) (Maybe.Just n) n (Maybe.Nothing) -1))
+(sig is-text (Fn [(Result (Array Byte) Problem) (Ptr Byte)] Bool))
+(defn is-text [r want] (match r (Result.Ok t) (String.= &t &(str want)) (Result.Err _) false))
+(sig is-late (Fn [(Result Int Problem)] Bool))
+(defn is-late [r] (match r (Result.Ok _) false (Result.Err why) (match why (Problem.Late) true _ false)))
+(sig is-count (Fn [(Result Int Problem) Int] Bool))
+(defn is-count [r want] (match r (Result.Ok n) (= n want) (Result.Err _) false))
+(sig drop-it (Fn [End.End] Unit))
+(defn drop-it [e] ())
+
+; ------------------------------------------------------------ what this program is when it starts itself
+
+(sig echo (Fn [(Ref End.End) (Ref End.End)] Int))
+(defn echo [in out]
+  (let [going true]
+    (do (while going
+          (match (End.pull in 0)
+            (Result.Ok t) (if (= (Array.length &t) 0) (set! going false) (do (End.push out &t 0) ()))
+            (Result.Err _) (set! going false)))
+        7)))
+
+(sig child (Fn [(Ref (Array Byte))] Int))
+(defn child [what]
+  (let [in (End.mine 0) out (End.mine 1)]
+    (cond (String.= what &(str "echo")) (echo &in &out)
+          (String.= what &(str "slow")) (do (Clock.sleep (soon 100)) (End.push &out &(str "late") 0) 0)
+          (String.= what &(str "loop")) (do (while true ()) 0)
+          (match (App.start &(Folder.all) &[(str "bin/trycalls") (str "loop")] &[(Gift.none)] 3)      ; "parent"
+            (Result.Ok app) (do (App.wait &app 0) 0)
+            (Result.Err _) 9))))
+
+(sig start-one (Fn [(Ptr Byte) Gift.Gift Gift.Gift Bool] App.App))
+(defn start-one [what in out job]
+  (let [words [(str "bin/trycalls") (str what)]
+        gifts [in out (Text.gift &(Text.mine)) (Gift.none) (Folder.gift &(Folder.all))]]
+    (match (if job (App.start-job &(Folder.all) &words &gifts 4) (App.start &(Folder.all) &words &gifts 4))
+      (Result.Ok app) app
+      (Result.Err why) (do (println (because &why)) (exit 3) (start-one what (Gift.none) (Gift.none) job)))))
+
+; How many of this program run.
+(sig running (Fn [] Int))
+(defn running []
+  (match (Apps.list &(Apps.mine))
+    (Result.Ok t) (Array.reduce &(String.split &t \newline) 0
+                    (fn [n l] (if (>= (String.find l &(str "trycalls") 0) 0) (+ n 1) n)))
+    (Result.Err _) -1))
+
+; ------------------------------------------------------------ the tests
+
+(sig pair (Fn [] End.Ends))
+(defn pair [] (match (End.channel) (Result.Ok e) e (Result.Err _) (do (exit 4) (pair))))
+
+(sig try-echo (Fn [App.App End.End End.End End.End End.End] Unit))
+(defn try-echo [app to child-in child-out from]
+  (do (drop-it child-in)
+      (drop-it child-out)
+      (say "nothing to read yet" (= (first-of &[(End.watch &from)] (soon 20)) -1))
+      (say "the child waits to read" (= (first-of &[(End.watch &from) (End.watch-send &to)] (soon 1000)) 1))
+      (say "it takes what is sent" (is-count (End.push &to &(str "hello") (soon 1000)) 5))
+      (say "there is an answer" (= (first-of &[(App.watch &app) (End.watch &from)] (soon 1000)) 1))
+      (say "the child waits with that, so it does not read" (is-late (End.push &to &(str "x") (soon 20))))
+      (say "the answer is the same" (is-text (End.pull &from 0) "hello"))
+      (drop-it to)
+      (say "it ends when nobody can send" (is-count (App.wait &app (soon 1000)) 7))
+      (say "an app that ended is something" (= (first-of &[(App.watch &app)] (soon 1000)) 0))
+      (say "and so is a channel without an other end" (= (first-of &[(End.watch &from)] (soon 1000)) 0))
+      (say "with nothing in it" (is-text (End.pull &from 0) ""))))
+
+(sig try-times (Fn [End.End End.End] Unit))
+(defn try-times [a b]
+  (do (say "a message that nobody takes is late" (is-late (End.send-by &a &(str "x") (Gift.none) (soon 20))))
+      (let [t (Clock.now)]
+        (do (End.push &a &(str "x") 1) (say "a moment that was does not wait" (< (- (Clock.now) t) 20000))))
+      (let [slow (start-one "slow" (Gift.none) (End.gift &b) false) t (Clock.now)]
+        (do (say "a wait ends when it can" (= (first-of &[(End.watch &a)] (soon 5000)) 0))
+            (say "and at once" (< (- (Clock.now) t) 1000000))
+            (say "with what came" (is-text (End.pull &a 0) "late"))
+            (App.wait &slow 0)))))
+
+(sig try-job (Fn [Bool Int] Unit))
+(defn try-job [job left]
+  (let [before (running) app (start-one "parent" (Gift.none) (Gift.none) job)]
+    (do (Clock.sleep (soon 200))
+        (say "an app and what it started run" (= (running) (+ before 2)))
+        (App.stop &app)
+        (say (if job "a job is gone with what it started" "what is no job leaves that") (= (running) (+ before left))))))
+
+(sig try-all (Fn [] Int))
+(defn try-all []
+  (do (match (pair)
+        (End.Ends.Both to child-in)
+        (match (pair)
+          (End.Ends.Both child-out from)
+          (let [app (start-one "echo" (End.gift &child-in) (End.gift &child-out) true)]
+            (try-echo app to child-in child-out from))))
+      (match (pair) (End.Ends.Both a b) (try-times a b))
+      (try-job true 0)
+      (say "nothing is there that is no image" (not (is-count (Machine.start-next &(Machine.mine) 0) 0)))
+      (say "it can say when the machine goes" (is-count (Machine.leave-at &(Machine.mine) (soon 60000)) 0))
+      (say "and take that back" (is-count (Machine.leave-at &(Machine.mine) 0) 0))
+      (try-job false 1)
+      0))
+
+(sig main (Fn [Int (Ptr (Ptr Byte))] Int))
+(defn main [argc argv] (if (> argc 1) (child &(str (Pointer.get argv 1))) (try-all)))

@@ -230,6 +230,40 @@ Safe code cannot break memory. It can still stop on a bad index, or loop forever
 So the large drivers, such as USB and network, are apps. The small ones are in the kernel: serial port, timer, screen. They have little
 code that can go wrong. The driver of the screen only asks for the memory of the screen, and an app with that permission draws in it.
 
+## Over the network
+
+A Raspberry Pi with only a network cable has to be enough to work on SlarpOS: no screen, no keyboard and no serial port. So an agent on another computer
+connects to it, puts files there, compiles and runs them, and replaces the kernel.
+
+    agent on a computer
+      |  TCP, each message signed
+    net        only the wire, and a channel to remote
+      |  two channels for each connection
+    session    everything, once the agent proved that it has the key
+      `-- slarp, your programs
+
+- **The driver is in the trusted core, and only passes frames on.** An Ethernet port reads and writes memory by itself, and no page table stops that. So only the core knows where
+  that memory is. All that is above it, from ARP to TCP, is safe code in an app.
+- **What reads the network may do nothing.** `net` parses what strangers send. If somebody finds a mistake in it, they have a wire and a channel.
+- **A session is a program with a stream in and a stream out**, as every other. What it starts is a job: when the connection is gone, all of that ends.
+- **Who has the key may do everything.** The key is in the image. There is no way in without one. Messages are signed, so nobody can change or repeat them, but they are not
+  secret: others on the same network can read them.
+- **An image is a kernel with files behind it.** So a system can write its own image, with all that changed since it started. A new kernel starts in the place of the old one with the
+  files of that, and an image that you copy to another computer is how work outlives the power switch, as long as there is no disk.
+
+There is no session with variables that stay, as in a REPL of another Lisp: Slarp is compiled. The state of a session is a file with definitions, and each expression is a program that
+includes it. What has to stay alive is an app of its own.
+
+### The way back
+
+A mistake in a kernel can make a machine unreachable, and here nobody is there to pull the plug. So every way to go wrong ends in a restart by the firmware, that starts what is on the card:
+
+| What goes wrong | What notices |
+| --- | --- |
+| The kernel stops on an error | The kernel. It tells the whole network why, and starts the machine again |
+| The kernel hangs | The watchdog, a timer in the chip that the loop has to set back |
+| It runs, but nobody can reach it | `remote`: when no agent proved that it has the key within a time that the image says |
+
 ## A fantasy console
 
 All of the above has to be good enough for this app. It is not an emulator of a PlayStation, but a machine of its own that never existed,
@@ -385,8 +419,11 @@ These are times for the same source, compiled by LLVM and by this back end. The 
 - **A program that cannot allocate.** With a mark for that, the compiler would reject everything that does. Nothing checks it now: with the first version of Lua
   in `apps/tic80`, two closures brought in `malloc`, and all tests passed.
 - **Taking back.** Can `shell` take the screen away from a renderer that still runs, and from all that the renderer gave it to?
-- **Devices that write to memory by themselves.** A driver as an app has page tables around it, but its device may not. What does the Pi 4 have for that?
-- **Who can change what the system starts.** `bin` and `etc/gives` are ordinary files now. A program that you start in `/` can write in them.
+- **Devices that write to memory by themselves.** For [Ethernet](#over-the-network) the part that says where is in the trusted core. For USB, with a driver as large as an app, does the Pi 4 have something
+  that keeps the device in?
+- **Who can change what the system starts.** `bin` and `etc/gives` are ordinary files now. A program that you start in `/` can write in them, and an agent
+  has to be able to.
+- **Secrets on the network.** A session is signed and not encrypted. That needs a key exchange and a cipher in Slarp, and those are only safe if they always take as long.
 - **The proof.** Which part of the kernel is worth a model in Lean first? The tables of permissions are small, and matter most.
 
 ## The order
