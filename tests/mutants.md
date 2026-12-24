@@ -1,8 +1,8 @@
 # Broken compilers
 
 `./nob.slarp mutants` makes every change here to the compiler in `src/`, one at a time, and
-requires the tests to notice. Each takes away a rule of the type and ownership checker, so one that
-survives is a rule that no test covers.
+requires the tests to notice. Each change takes away a rule of the type and ownership checker. If a
+change survives, no test covers that rule.
 
 The `-` lines have to be in the source exactly once, from the first character to the last. They
 can start halfway a line. If the source changes under an entry, the entry is stale: update it.

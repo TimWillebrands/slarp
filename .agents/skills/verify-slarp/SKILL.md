@@ -20,8 +20,8 @@ A new worktree has no `./slarp` yet: make it with the command in `README.md`.
 | 8 | `./slarp x.slarp; echo $?` | The output and exit code you expect from a program that uses your change |
 
 CI runs `./nob.slarp` with `test`, `mutants`, `lean`, `docs-test`, `check-bootstrap`, `os-test` and `native-test` on arm64 Linux.
-Steps 6 and 7 are for changes to `slarpos/`, to the code that the compiler generates, and to `std/`. Its back end in `slarpos/native/` reads that code as text:
-an instruction that is new there has to be added in `reader.slarp`.
+Steps 6 and 7 are for changes to `slarpos/`, to the code that the compiler generates, and to `std/`. The back end in `slarpos/native/` reads that code as text.
+If the compiler generates an instruction that it did not generate before, add it in `reader.slarp`.
 Steps 3 and 4 are for changes to types, moves, borrows, scopes, drops, their tests or `formal/`.
 
 ## Run a part
@@ -31,17 +31,17 @@ While you work on one thing, run only what is about it. Run all eight steps befo
 | Run | Runs only |
 | --- | --- |
 | `./nob.slarp test errors` | The cases of `tests/errors.md`. Also `scripts` and `programs`. |
-| `./nob.slarp test Modules` | The checks with that word in their name or in the error they expect. A case of `tests/errors.md` is called `tests/errors.md:LINE Its heading`, a program `tests/NAME`. More words: any of them. A word that fits no check is an error. |
+| `./nob.slarp test Modules` | The checks with that word in their name or in the error they expect. A case of `tests/errors.md` is called `tests/errors.md:LINE Its heading`, a program `tests/NAME`. With more words, it runs the checks that have any of them. A word that fits no check is an error. |
 | `./nob.slarp test errors "private outside"` | The cases that expect that error. |
 | `./nob.slarp mutants borrow` | The mutants with that in their name. |
 | `./nob.slarp docs-test modules` | The programs of the pages with that in their path. |
 | `./nob.slarp os-test shell` | The sessions of `slarpos/tests/` with that in their name. `programs` is for the programs of `tests/`, compiled and run on SlarpOS. |
 
-Nothing is made twice, so a second run is quicker than the first.
+The script keeps what it made, so a second run is quicker than the first.
 
 - `./nob.slarp` keeps `build/stage0` until the bootstrap changes. It skips the last stage when your change leaves the code that the compiler generates as it was.
 - `./nob.slarp test` keeps the executable of a test program while its MLIR stays the same.
-- `./nob.slarp mutants` remembers in `build/mutant-memory/` which case noticed each mutant, and tries that one first. All cases only run for a mutant that it no longer notices. The control, which runs all cases on the unchanged compiler, only runs again after the compiler, the library or a test changed.
+- `./nob.slarp mutants` remembers in `build/mutant-memory/` which case noticed each mutant, and tries that one first. It only runs all cases for a mutant that this case no longer notices. The control, which runs all cases on the unchanged compiler, only runs again after the compiler, the library or a test changed.
 - `./nob.slarp clean` forgets all of this. Do that after you install another LLVM.
 
 `./nob.slarp speed` shows how fast the programs of that back end are next to those of LLVM. Run it before and after a change to `slarpos/native/`, with nothing
@@ -55,13 +55,12 @@ The tests are programs in `tests/`, and what they check is mostly data.
 
 - An error: a row or a block in `tests/errors.md`. The top of that file says how it works. The message and line have to be exact.
 - Something a rule must not reject: the same, with `accepted` instead of the message.
-- Something about safe code: end the program with the line `; plugin.slarp`. What comes after it is in that file, for an `(include-safe "plugin.slarp")` above it.
+- Something about safe code: put the line `; plugin.slarp` after the program. What comes after that line goes in that file, for an `(include-safe "plugin.slarp")` above it.
 - A program that runs: `tests/NAME.slarp` and `tests/NAME.out`, which ends in its exit code or `trapped`. Add it to `programs` in `tests/run.slarp`. It runs as a script and as an executable.
-- A function in `std/` that calls C: nothing, if it is not for safe code. `tests/authority.slarp` finds it, and fails if safe code can use it. If it should be, `(offer ...)` it and add it to `exceptions` in that file, with a reason and all C functions it ends up in.
+- A function in `std/` that calls C: add nothing if it is not for safe code. `tests/authority.slarp` finds it, and fails if safe code can use it. If safe code should be able to use it, `(offer ...)` it and add it to `exceptions` in that file, with a reason and all C functions it ends up in.
 - What safe code can do with a `Files` or `Programs`: `tests/safe/agent.slarp`, which `tests/capabilities.slarp` runs.
 - Something about the `slarp` command: `special-checks` in `tests/run.slarp`. About `check`, `sigs`, `eval` or `test`: `tests/commands.slarp`, whose output has to be `tests/commands.out`.
-
-- Something that the back end of `slarpos/native/` got wrong: a line in `tests/machine.slarp`. The numbers have to come out of memory, or they are worked out while compiling.
+- Something that the back end of `slarpos/native/` got wrong: a line in `tests/machine.slarp`. Let the numbers come out of memory, or they are worked out while compiling.
 - Something about SlarpOS: a session in `slarpos/tests/`, exactly as you would see it. The top of `slarpos/test.slarp` says how.
 
 A new checker rule also needs an entry in `tests/mutants.md` that removes the rule. If the model covers that part of the language, change `check` in `formal/Slarp/Model.lean` and repair the proof.
@@ -94,7 +93,7 @@ Only `./nob.slarp test` covers numeric types other than `Int`, numeric literals,
 
 `tests/authority.slarp` reads `std/` as text: a name that a macro puts together with `Symbol.concat` is not seen there. The compiler sees that one.
 
-Nothing covers these.
+Nothing covers these:
 
 - the trap when `alloc` returns null
 - a full disk, or a system without room for a process, for `Files.write` and `Programs.output`

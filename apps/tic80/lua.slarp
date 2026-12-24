@@ -1,0 +1,795 @@
+; An interpreter for a part of Lua 5.3: https://www.lua.org/manual/5.3/
+;
+;   (Lua.prepare)                    start again, with the library of Lua. Then the host adds its own functions:
+;   (Lua.define "name" n)            it will be called with n, the cell of the first argument and how many there are. It puts
+;                                    its results from the cell before that on, and gives how many
+;   (Lua.load at size)               read a program from Room's file
+;   (Lua.main host)                  run it. That makes its functions
+;   (Lua.function "name")            the cell of a function, or 0
+;   (Lua.call cell host)             call it. (Lua.call-with cell n host) gives it the number n
+;   (Lua.why), (Lua.line)            what went wrong, and where
+;
+; Safe code, on top of room.slarp, lua-heap.slarp, lua-math.slarp and lua-compiler.slarp. It knows nothing of what it
+; runs for. It wants the cells of Room but the host's, and its memory from 0x20000 up to 0x40000.
+;
+; Not there: metatables, coroutines, ... for any number of arguments, _G, load and require, captures in patterns, and
+; what is not in `prepare` of the library. A name that is not there is nil, as in Lua, so calling it stops the program.
+;
+; This and lua-compiler.slarp write the names of Heap without that prefix. A function outside of all modules comes first in
+; Slarp, so a host should not have one that is called real, item, length or so.
+
+(defmodule Lua
+  (use Heap)
+  (private frames patience failed made seed program)
+
+  (def frames 0)                               ; how many calls wait for each other
+  (def nested 0)                               ; how many of `run`. Each takes from the stack of the host itself
+  (def patience 0)
+  (def failed 0)                               ; the instruction where it went wrong
+  (def program 0)
+
+  (defn why []
+    (let [n Heap.trouble]
+      (cond (= n 0) "nothing"
+            (= n 1) "there is no memory left for it"
+            (= n 2) "this is not Lua"
+            (= n 3) "the program is too large"
+            (= n 4) "too much in each other"
+            (= n 5) "too many variables, or an expression that is too long"
+            (= n 6) "it used something as a number or a key that cannot be one"
+            (= n 7) "it uses ... , which this Lua does not have"
+            (= n 8) "a goto without a label that it can go to"
+            (= n 9) "too many calls in calls"
+            (= n 10) "it used something as a table that is not one"
+            (= n 11) "it did not stop"
+            (= n 12) "a function of the library got something that it cannot use"
+            (= n 13) "it called something that is not a function"
+            (= n 14) "a text is too long"
+            (= n 15) "a pattern or a format has something that this Lua does not have"
+            (= n 16) "it compared what cannot be compared"
+            (= n 17) "it divided by zero"
+            "it asked the host for something that is not there")))
+  (defn line [] (cond (= Heap.trouble 0) 0 (= failed 0) Compiler.line (Compiler.line-of failed)))
+
+  ; ================================================================ text of values
+
+  (defn write-char [c to stop] (if (>= to stop) (do (fail 14) to) (do (Room.put-byte! to c) (+ to 1))))
+  (defn write-literal [text to stop] (if (> (+ to 24) stop) (do (fail 14) to) (+ to (Room.put-text! to text))))
+
+  (defn write-digits [n least base to stop]    ; n from 0, with zeroes in front of it up to that many digits
+    (let [size 1 rest (/ n base) i 0]
+      (do (while (/= rest 0) (do (set! rest (/ rest base)) (set! size (+ size 1))))
+          (set! size (Int.max size least))
+          (if (> (+ to size) stop) (do (fail 14) to)
+            (do (set! rest n)
+                (while (< i size)
+                  (let [d (mod rest base)]
+                    (do (Room.put-byte! (- (- (+ to size) i) 1) (+ d (if (< d 10) 48 87))) (set! rest (/ rest base)) (set! i (+ i 1)))))
+                (+ to size))))))
+
+  (defn write-whole [n to stop]
+    (cond (>= n 0) (write-digits n 1 10 to stop)
+          (= n -9223372036854775808i64) (write-literal "-9223372036854775808" to stop)
+          (write-digits (- 0 n) 1 10 (write-char 45 to stop) stop)))
+
+  (defn write-odd [x to stop]                  ; what is infinite or not a number
+    (write-literal (cond (/= x x) (if (< (Maths.bits x) 0) "-nan" "nan") (> x 0.0) "inf" "-inf") to stop))
+
+  ; As %.14g, and with .0 if it looks like a whole number.
+  (defn write-real [value start stop]
+    (let [x (Maths.size value) to (if (and (= value value) (< (Maths.bits value) 0)) (write-char 45 start stop) start)
+          e 0 n 0 size 14 i 0]
+      (cond (/= (- value value) 0.0) (write-odd value start stop)
+            (= x 0.0) (write-literal "0.0" to stop)
+            (do (while (>= x (* 10.0 (Maths.ten-to e))) (set! e (+ e 1)))
+                (while (and (< x 1.0) (< (* x (Maths.ten-to (- 0 e))) 1.0)) (set! e (- e 1)))
+                (set! n (cast Int (+ 0.5 (if (> e 13) (/ x (Maths.ten-to (- e 13))) (* x (Maths.ten-to (- 13 e)))))))
+                (when (>= n 100000000000000) (do (set! n (/ n 10)) (set! e (+ e 1))))
+                (while (and (> size 1) (= (mod n 10) 0)) (do (set! n (/ n 10)) (set! size (- size 1))))
+                (if (or (< e -4) (> e 13))
+                  (do (set! i (cast Int (Maths.ten-to (- size 1))))
+                      (set! to (write-digits (/ n i) 1 10 to stop))
+                      (when (> size 1) (set! to (write-digits (mod n i) (- size 1) 10 (write-char 46 to stop) stop)))
+                      (write-digits (Int.abs e) 2 10 (write-char (if (< e 0) 45 43) (write-char 101 to stop) stop) stop))
+                  (do (when (> (+ e 1) size) (do (set! n (* n (cast Int (Maths.ten-to (- (+ e 1) size))))) (set! size (+ e 1))))
+                      (let [after (Int.max 0 (- size (+ e 1))) scale (cast Int (Maths.ten-to (Int.min 18 after)))]
+                        (do (set! to (write-char 46 (write-digits (/ n scale) 1 10 to stop) stop))
+                            (write-digits (mod n scale) (Int.max 1 after) 10 to stop)))))))))
+
+  ; With this many digits after the point. Halfway goes to the even one, if it is that exactly.
+  (defn write-fixed [value digits start stop]
+    (let [x (Maths.size value) to (if (and (= value value) (< (Maths.bits value) 0)) (write-char 45 start stop) start)]
+      (cond (/= (- value value) 0.0) (write-odd value start stop)
+            (or (> digits 15) (>= x 1.0e18)) (do (fail 15) to)
+            (let [whole (cast Int x) scale (Maths.ten-to digits) part (- x (cast Float64 whole)) y (* part scale)
+                  n (cast Int y) over (+ (- (- y (cast Float64 n)) 0.5) (Maths.rest-of part scale)) most (cast Int scale)]
+              (do (when (or (> over 0.0) (and (= over 0.0) (= (bit-and (if (= digits 0) whole n) 1) 1))) (set! n (+ n 1)))
+                  (when (>= n most) (do (set! n (- n most)) (set! whole (+ whole 1))))
+                  (set! to (write-digits whole 1 10 to stop))
+                  (if (= digits 0) to (write-digits n digits 10 (write-char 46 to stop) stop)))))))
+
+  (defn write-value [cell to stop]
+    (let [k (Room.kind cell)]
+      (cond (= k (String)) (write-string (Room.get cell) to stop)
+            (= k (Whole)) (write-whole (Room.get cell) to stop)
+            (= k (Real)) (write-real (Room.get64 cell) to stop)
+            (write-literal (cond (= k (Nil)) "nil" (= k (False)) "false" (= k (True)) "true" (= k (Table)) "table" "function") to stop))))
+
+  (defn text-end [] (+ (Text) (TextSize)))
+  (defn put-string! [to s] (Room.put-as! to (String) s))
+  (defn finish-text! [to end] (put-string! to (string (Text) (- end (Text)))))         ; what was written from Text on
+
+  ; ================================================================ what operators do
+
+  (defmacro number-kind? [k] `(= (bit-shift-right (+ %k 1) 1) 2))              ; Whole or Real
+
+  (defn divide-floor [a b]
+    (cond (= b 0) (do (fail 17) 0) (= b -1) (- 0 a)
+          (let [q (/ a b)] (if (and (< (bit-xor a b) 0) (/= (* q b) a)) (- q 1) q))))
+  (defn modulo [a b]
+    (cond (= b 0) (do (fail 17) 0) (= b -1) 0
+          (let [r (mod a b)] (if (and (/= r 0) (< (bit-xor r b) 0)) (+ r b) r))))
+  (defn shift [n by]                           ; to the left, and what comes free is 0
+    (cond (or (<= by -64) (>= by 64)) 0 (>= by 0) (bit-shift-left n by) (cast Int (bit-shift-right (cast UInt64 n) (cast UInt64 (- 0 by))))))
+
+  (defn to-whole [cell]                        ; for what only works on those
+    (let [k (Room.kind cell)]
+      (cond (= k (Whole)) (Room.get cell)
+            (and (= k (Real)) (exact? (Room.get64 cell))) (cast Int (Room.get64 cell))
+            (do (fail 6) 0))))
+
+  (defn same? [x y]
+    (let [k (Room.kind x) l (Room.kind y)]
+      (cond (/= k l) (and (and (number-kind? k) (number-kind? l)) (= (real x) (real y)))
+            (= k (Real)) (= (Room.get64 x) (Room.get64 y))
+            (= (Room.get x) (Room.get y)))))
+  (defn less? [x y]
+    (let [k (Room.kind x) l (Room.kind y)]
+      (cond (and (= k (Whole)) (= l (Whole))) (< (Room.get x) (Room.get y))
+            (and (number-kind? k) (number-kind? l)) (< (real x) (real y))
+            (and (= k (String)) (= l (String))) (before? (Room.get x) (Room.get y))
+            (do (fail 16) false))))
+  (defn at-most? [x y]
+    (let [k (Room.kind x) l (Room.kind y)]
+      (cond (and (= k (Whole)) (= l (Whole))) (<= (Room.get x) (Room.get y))
+            (and (number-kind? k) (number-kind? l)) (<= (real x) (real y))
+            (and (= k (String)) (= l (String))) (not (before? (Room.get y) (Room.get x)))
+            (do (fail 16) false))))
+
+  (defn join [to from last]                    ; to = from .. up to last
+    (let [cell from end (Text) limit (text-end)]
+      (do (while (<= cell last)
+            (do (if (or (number? cell) (= (Room.kind cell) (String))) (set! end (write-value cell end limit)) (fail 6))
+                (set! cell (+ cell 1))))
+          (finish-text! to end))))
+
+  ; ================================================================ variables that functions share
+  ; A Box says where its variable is: on the stack while the function that has it runs, and then in the box itself. Those of
+  ; the first kind are a list, the highest first.
+
+  (defn box-for [cell]
+    (let [link (OpenCell)]
+      (do (while (and (= (Room.kind link) (Box)) (> (Room.get (+ (Room.get link) 1)) cell)) (set! link (+ (Room.get link) 2)))
+          (if (and (= (Room.kind link) (Box)) (= (Room.get (+ (Room.get link) 1)) cell)) (Room.get link)
+            (let [new (allot 3 0)]
+              (do (Room.put! (+ new 1) cell) (Room.move! (+ new 2) link) (Room.put-as! link (Box) new) new))))))
+
+  (defn close [from]                           ; the variables from there on go in their boxes
+    (while (and (= (Room.kind (OpenCell)) (Box)) (>= (Room.get (+ (Room.get (OpenCell)) 1)) from))
+      (let [box (Room.get (OpenCell)) cell (Room.get (+ box 1))]
+        (do (Room.move! (OpenCell) (+ box 2)) (Room.move! (+ box 2) cell) (Room.put! (+ box 1) (+ box 2))))))
+
+  (defn new-function [to code shared base]
+    (let [n (Compiler.c-of code) f (allot (+ n 2) (new-id)) i 0]
+      (do (Room.put! (+ f 1) code)
+          (while (< i n)
+            (let [from (Compiler.b-of (+ shared i))]
+              (do (if (< from 1000) (Room.put-as! (+ (+ f 2) i) (Box) (box-for (+ base from)))
+                    (Room.move! (+ (+ f 2) i) (+ (+ (Room.get (- base 1)) 2) (- from 1000))))
+                  (set! i (+ i 1)))))
+          (Room.put-as! to (Function) f))))
+
+  ; ================================================================ running
+  ; A function has its registers on the stack from base on, and is in the cell before that itself. A frame is what to go back
+  ; to: the next instruction, the base, and how many results that wants.
+
+  (defmacro MostFrames [] 5400)
+  (defmacro Patience [] 400000000)             ; how many jumps and calls before it has to come back. That is seconds
+  (private MostFrames Patience)
+
+  (defmacro a-in [cell] `(bit-and (bit-shift-right %cell 8) 0xFFF))
+  (defmacro b-in [cell] `(bit-and (bit-shift-right %cell 20) 0x3FFFFF))
+  (defmacro c-in [cell] `(bit-and (bit-shift-right %cell 42) 0x3FFFFF))
+  (defmacro value-of [base n] `(let [n %n] (if (< n 256) (+ %base n) n)))      ; the cell of an operand
+
+  (defn end-of [base]                          ; of the registers of the function that runs
+    (+ base (Compiler.b-of (Room.get (+ (Room.get (- base 1)) 1)))))
+
+  ; Results are from f on. Give what was asked for: `wanted` is one more than that, or 0 for all. Gives where they end.
+  (defn fill-up [f count wanted]
+    (let [i count]
+      (do (while (< i (- wanted 1)) (do (put-nil! (+ f i)) (set! i (+ i 1))))
+          (+ f count))))
+
+  (defn give-back [to from count wanted]
+    (let [i 0 n (if (= wanted 0) count (Int.min count (- wanted 1)))]
+      (do (while (< i n) (do (Room.move! (+ to i) (+ from i)) (set! i (+ i 1))))
+          (fill-up to count wanted))))
+
+  (defn write-slowly [table key value top]     ; when there may be no place for it yet
+    (do (when (tight? (wants (Room.get table))) (collect top))
+        (when (= Heap.trouble 0) (Heap.set (Room.get table) key value))))
+
+  (defn get-slowly [to table key]
+    (cond (= (Room.kind table) (Table)) (Room.move! to (find (Room.get table) key))
+          (= (Room.kind table) (String)) (Room.move! to (find (Room.get (StringsCell)) key))
+          (fail 10)))
+
+  ; Numbers for a loop: all whole, or all not. It starts one step early, for ForNext takes one.
+  (defn for-start [a]
+    (let [limit (+ a 1) step (+ a 2)]
+      (cond (not (and (number? a) (and (number? limit) (number? step)))) (fail 6)
+            (and (= (Room.kind a) (Whole)) (= (Room.kind step) (Whole)))
+              (do (when (= (Room.kind limit) (Real))
+                    (let [x (Room.get64 limit) low (floor x)]
+                      (put-whole! limit (if (= x x) (cast Int (if (and (< (Room.get step) 0) (< low x)) (+ low 1.0) low))
+                                          (if (< (Room.get step) 0) 9223372036854775807i64 -9223372036854775808i64)))))
+                  (when (= (Room.get step) 0) (fail 12))
+                  (put-whole! a (- (Room.get a) (Room.get step))))
+            (do (put-real! limit (real limit)) (put-real! step (real step)) (put-real! a (- (real a) (real step)))))))
+
+  (defmacro on-numbers [to x y m n wholes reals]
+    `(let [k (Room.kind %x) l (Room.kind %y)]
+       (cond (and (= k (Whole)) (= l (Whole))) (let [%m (Room.get %x) %n (Room.get %y)] (put-whole! %to %wholes))
+             (and (number-kind? k) (number-kind? l)) (let [%m (real %x) %n (real %y)] (put-real! %to %reals))
+             (fail 6))))
+  (defmacro on-reals [to x y m n reals]
+    `(if (and (number-kind? (Room.kind %x)) (number-kind? (Room.kind %y))) (let [%m (real %x) %n (real %y)] (put-real! %to %reals)) (fail 6)))
+  (defmacro on-bits [to x y m n wholes] `(let [%m (to-whole %x) %n (to-whole %y)] (put-whole! %to %wholes)))
+
+  ; A test says whether to take the jump after it.
+  (defmacro take-jump [pc base]
+    `(let [jump (Room.get %pc) from (a-in jump)]
+       (do (when (/= from 0) (close (+ %base (- from 1)))) (set! patience (- patience 1)) (set! %pc (b-in jump)))))
+  (defmacro test [pc base holds] `(if %holds (take-jump %pc %base) (set! %pc (+ %pc 1))))
+
+  ; Call what is in cell f with the n values after it.
+  (defmacro call-cell [f n wanted pc base top host]
+    `(let [f %f n %n wanted %wanted k (Room.kind f) code (if (= k (Function)) (Room.get (+ (Room.get f) 1)) 0)]
+       (do (set! patience (- patience 1))
+           (when (< patience 0) (fail 11))
+           (cond (> code 0)
+                   (let [about (Room.get code) takes (a-in about) i n frame (+ (Frames) (* 3 frames))]
+                     (if (or (>= frames (MostFrames)) (> (+ (+ f (b-in about)) 300) (StackEnd))) (fail 9)
+                       (do (Room.put! frame %pc) (Room.put! (+ frame 1) %base) (Room.put! (+ frame 2) wanted)
+                           (set! frames (+ frames 1))
+                           (set! %base (+ f 1))
+                           (while (< i takes) (do (put-nil! (+ %base i)) (set! i (+ i 1))))
+                           (set! %pc (+ code 1)))))
+                 (or (< code 0) (= k (Native)))
+                   (do (when (tight? (if (= (Room.kind (+ f 1)) (Table)) (wants (Room.get (+ f 1))) 0)) (collect (Int.max (end-of %base) (+ (+ f n) 1))))
+                       (set! %top (fill-up f (native (if (< code 0) (- 0 code) (Room.get f)) (+ f 1) n %host) wanted)))
+                 (fail 13)))))
+
+  ; Run until the frame below this one is there again, and pc is 0.
+  (sig run (Fn [Int Int (Ref (Fn [Int Int Int] Int))] Unit))
+  (defn run [start start-base host]
+    (let [pc start base start-base top 0]
+      (do (while (and (/= pc 0) (= Heap.trouble 0))
+        (let [cell (Room.get pc) op (bit-and cell 255) a (+ base (a-in cell))]
+          (do
+            (set! pc (+ pc 1))
+            (cond
+              (= op (Op.Move)) (Room.move! a (value-of base (b-in cell)))
+              (= op (Op.MoveSkip)) (do (Room.move! a (value-of base (b-in cell))) (set! pc (+ pc 1)))
+              (= op (Op.GetUp)) (Room.move! a (Room.get (+ (Room.get (+ (+ (Room.get (- base 1)) 2) (b-in cell))) 1)))
+              (= op (Op.SetUp)) (Room.move! (Room.get (+ (Room.get (+ (+ (Room.get (- base 1)) 2) (c-in cell))) 1)) (value-of base (b-in cell)))
+              (= op (Op.SetGlobal)) (Room.move! (c-in cell) (value-of base (b-in cell)))
+
+              ; ------------------------------------------------ tables
+              (= op (Op.Field))
+                (let [t (value-of base (b-in cell))]
+                  (if (= (Room.kind t) (Table)) (Room.move! a (field (Room.get t) (Room.get (c-in cell))))
+                    (get-slowly a t (c-in cell))))
+              (= op (Op.Index))
+                (let [t (value-of base (b-in cell)) key (value-of base (c-in cell))]
+                  (if (and (= (Room.kind t) (Table)) (= (Room.kind key) (Whole))) (Room.move! a (item (Room.get t) (Room.get key)))
+                    (get-slowly a t key)))
+              (= op (Op.SetField))
+                (let [key (b-in cell) value (value-of base (c-in cell))]
+                  (if (/= (Room.kind a) (Table)) (fail 10)
+                    (let [at (field (Room.get a) (Room.get key))]
+                      (if (/= at 0) (Room.move! at value) (write-slowly a key value (end-of base))))))
+              (= op (Op.SetIndex))
+                (let [key (value-of base (b-in cell)) value (value-of base (c-in cell))]
+                  (if (/= (Room.kind a) (Table)) (fail 10)
+                    (let [at (if (= (Room.kind key) (Whole)) (item (Room.get a) (Room.get key)) 0)]
+                      (if (and (/= at 0) (/= (Room.kind value) (Nil))) (Room.move! at value) (write-slowly a key value (end-of base))))))
+              (= op (Op.Method))
+                (let [t (value-of base (b-in cell))]
+                  (do (Room.move! (+ a 1) t) (get-slowly a (+ a 1) (c-in cell))))
+              (= op (Op.NewTable))
+                (let [list (b-in cell) others (c-in cell)]
+                  (do (when (tight? (+ 64 (+ list (* 6 others)))) (collect (end-of base)))
+                      (when (= Heap.trouble 0) (Room.put-as! a (Table) (new-table list others)))))
+              (= op (Op.SetList))
+                (let [n (if (= (b-in cell) 0) (- top (+ a 1)) (b-in cell))]
+                  (do (when (tight? (+ (* 3 (+ n (c-in cell))) (wants (Room.get a)))) (collect (Int.max (end-of base) (+ a (+ n 1)))))
+                      (when (= Heap.trouble 0) (set-list (Room.get a) (c-in cell) n (+ a 1)))))
+              (= op (Op.Closure))
+                (do (when (tight? 1000) (collect (end-of base)))
+                    (when (= Heap.trouble 0) (new-function a (b-in cell) (c-in cell) base)))
+
+              ; ------------------------------------------------ jumps
+              (= op (Op.Jump)) (do (set! pc (- pc 1)) (take-jump pc base) (when (< patience 0) (fail 11)))
+              (= op (Op.Test)) (test pc base (= (if (>= (Room.kind (value-of base (b-in cell))) (True)) 1 0) (c-in cell)))
+              (= op (Op.TestSet))
+                (let [x (value-of base (b-in cell)) holds (= (if (>= (Room.kind x) (True)) 1 0) (c-in cell))]
+                  (do (when holds (Room.move! a x)) (test pc base holds)))
+              (= op (Op.Equal)) (test pc base (= (if (same? (value-of base (b-in cell)) (value-of base (c-in cell))) 1 0) (a-in cell)))
+              (= op (Op.Less)) (test pc base (= (if (less? (value-of base (b-in cell)) (value-of base (c-in cell))) 1 0) (a-in cell)))
+              (= op (Op.LessEqual)) (test pc base (= (if (at-most? (value-of base (b-in cell)) (value-of base (c-in cell))) 1 0) (a-in cell)))
+              (= op (Op.ForStart)) (do (for-start a) (set! pc (b-in cell)))
+              (= op (Op.ForNext))
+                (do (set! patience (- patience 1))
+                    (when (< patience 0) (fail 11))
+                    (if (= (Room.kind a) (Whole))
+                      (let [step (Room.get (+ a 2)) i (+ (Room.get a) step) limit (Room.get (+ a 1))]
+                        (when (if (> step 0) (<= i limit) (>= i limit))
+                          (do (Room.put! a i) (put-whole! (+ a 3) i) (set! pc (b-in cell)))))
+                      (let [step (Room.get64 (+ a 2)) x (+ (Room.get64 a) step) limit (Room.get64 (+ a 1))]
+                        (when (if (> step 0.0) (<= x limit) (>= x limit))
+                          (do (Room.put64! a x) (put-real! (+ a 3) x) (set! pc (b-in cell)))))))
+              (= op (Op.EachCall))
+                (let [n (c-in cell) known (if (and (= (Room.kind a) (Native)) (= (Room.kind (+ a 1)) (Table))) (Room.get a) 0)]
+                  (cond (= known (NNext))
+                          (let [found (next (Room.get (+ a 1)) (+ a 2) (+ a 3))]
+                            (do (fill-up (+ a 3) (if found 2 0) (+ n 1)) ()))
+                        (do (Room.copy-cells! (+ a 3) a 3) (call-cell (+ a 3) 2 (+ n 1) pc base top host))))
+              (= op (Op.EachNext))
+                (when (/= (Room.kind (+ a 1)) (Nil)) (do (Room.move! a (+ a 1)) (set! pc (b-in cell))))
+
+              ; ------------------------------------------------ functions
+              (= op (Op.Call)) (call-cell a (if (= (b-in cell) 0) (- top (+ a 1)) (- (b-in cell) 1)) (c-in cell) pc base top host)
+              (or (= op (Op.Return)) (= op (Op.ReturnOne)))
+                (let [from (if (= op (Op.Return)) a (value-of base (b-in cell)))
+                      n (cond (= op (Op.ReturnOne)) 1 (= (b-in cell) 0) (- top a) (- (b-in cell) 1))]
+                  (do (when (= (Room.kind (OpenCell)) (Box)) (close base))
+                      (set! frames (- frames 1))
+                      (let [frame (+ (Frames) (* 3 frames))]
+                        (do (set! top (give-back (- base 1) from n (Room.get (+ frame 2))))
+                            (set! pc (Room.get frame))
+                            (set! base (Room.get (+ frame 1)))))))
+
+              ; ------------------------------------------------ operators
+              (= op (Op.Add)) (on-numbers a (value-of base (b-in cell)) (value-of base (c-in cell)) m n (+ m n) (+ m n))
+              (= op (Op.Subtract)) (on-numbers a (value-of base (b-in cell)) (value-of base (c-in cell)) m n (- m n) (- m n))
+              (= op (Op.Multiply)) (on-numbers a (value-of base (b-in cell)) (value-of base (c-in cell)) m n (* m n) (* m n))
+              (= op (Op.Divide)) (on-reals a (value-of base (b-in cell)) (value-of base (c-in cell)) m n (/ m n))
+              (= op (Op.Modulo)) (on-numbers a (value-of base (b-in cell)) (value-of base (c-in cell)) m n (modulo m n) (Maths.remainder m n))
+              (= op (Op.DivideFloor)) (on-numbers a (value-of base (b-in cell)) (value-of base (c-in cell)) m n (divide-floor m n) (floor (/ m n)))
+              (= op (Op.Power)) (on-reals a (value-of base (b-in cell)) (value-of base (c-in cell)) m n (Maths.power m n))
+              (= op (Op.And)) (on-bits a (value-of base (b-in cell)) (value-of base (c-in cell)) m n (bit-and m n))
+              (= op (Op.Or)) (on-bits a (value-of base (b-in cell)) (value-of base (c-in cell)) m n (bit-or m n))
+              (= op (Op.Xor)) (on-bits a (value-of base (b-in cell)) (value-of base (c-in cell)) m n (bit-xor m n))
+              (= op (Op.ShiftLeft)) (on-bits a (value-of base (b-in cell)) (value-of base (c-in cell)) m n (shift m n))
+              (= op (Op.ShiftRight)) (on-bits a (value-of base (b-in cell)) (value-of base (c-in cell)) m n (if (= n -9223372036854775808i64) 0 (shift m (- 0 n))))
+              (= op (Op.Not)) (put-bool! a (< (Room.kind (value-of base (b-in cell))) (True)))
+              (= op (Op.Minus))
+                (let [x (value-of base (b-in cell))]
+                  (cond (= (Room.kind x) (Whole)) (put-whole! a (- 0 (Room.get x)))
+                        (= (Room.kind x) (Real)) (put-real! a (* -1.0 (Room.get64 x)))
+                        (fail 6)))
+              (= op (Op.BitNot)) (put-whole! a (bit-not (to-whole (value-of base (b-in cell)))))
+              (= op (Op.Length))
+                (let [x (value-of base (b-in cell))]
+                  (cond (= (Room.kind x) (Table)) (put-whole! a (count (Room.get x)))
+                        (= (Room.kind x) (String)) (put-whole! a (length (Room.get x)))
+                        (fail 10)))
+              (= op (Op.Join))
+                (do (when (tight? 0) (collect (end-of base)))
+                    (when (= Heap.trouble 0) (join a (+ base (b-in cell)) (+ base (c-in cell)))))
+              (fail 2)))))
+          (when (and (/= Heap.trouble 0) (= failed 0)) (set! failed (- pc 1))))))
+
+  ; Call from outside of run: what is in cell f, with the n values after it. The result comes in f, and is nil if there is none.
+  (sig invoke (Fn [Int Int (Ref (Fn [Int Int Int] Int))] Unit))
+  (defn invoke [f n host]
+    (let [pc 0 base 0 top 0 native-here (= (Room.kind f) (Native))]
+      (cond (/= Heap.trouble 0) ()
+            (>= nested 16) (fail 9)
+            native-here (do (fill-up f (native (Room.get f) (+ f 1) n host) 2) ())
+            (/= (Room.kind f) (Function)) (fail 13)
+            (< (Room.get (+ (Room.get f) 1)) 0) (fail 13)
+            (do (call-cell f n 2 pc base top host)
+                (set! nested (+ nested 1))
+                (run pc base host)
+                (set! nested (- nested 1))))))
+
+  ; ================================================================ the library
+  ; A native function gets its arguments from cell `at` on, and there are n. Its results go from the cell before that on.
+
+  (defn argument [at n i] (if (< i n) (+ at i) 0))                             ; cell 0 is nil
+  (defn missing? [cell] (= (Room.kind cell) (Nil)))
+  (defn whole-in [cell other]                  ; other, if there is none
+    (let [k (Room.kind cell)]
+      (cond (= k (Whole)) (Room.get cell) (= k (Nil)) other
+            (and (= k (Real)) (exact? (Room.get64 cell))) (cast Int (Room.get64 cell))
+            (do (fail 12) 0))))
+  (defn real-in [cell] (if (number? cell) (real cell) (do (fail 12) 0.0)))
+  (defn table-in [cell] (if (= (Room.kind cell) (Table)) (Room.get cell) (do (fail 12) (Room.get (StringsCell)))))
+  (defn string-in [cell]                       ; a number becomes a string there
+    (do (when (number? cell) (finish-text! cell (write-value cell (Text) (text-end))))
+        (if (= (Room.kind cell) (String)) (Room.get cell) (do (fail 12) (Room.get (EmptyCell))))))
+
+  (defn give-real [at x] (do (put-real! (- at 1) x) 1))
+  (defn give-floor [at x] (do (if (exact? x) (put-whole! (- at 1) (cast Int x)) (put-real! (- at 1) x)) 1))
+
+  ; ---------------------------------------------------------------- numbers
+
+  (def seed 1)
+  (defn random []                              ; from 0 up to 1
+    (do (set! seed (bit-xor seed (bit-shift-left seed 13)))
+        (set! seed (bit-xor seed (shift seed -7)))
+        (set! seed (bit-xor seed (bit-shift-left seed 17)))
+        (* (cast Float64 (shift seed -11)) 1.1102230246251565e-16)))
+  (defn seed! [n] (set! seed (bit-or (mix n) 0x5EED00000000)))
+
+  (defn give-random [at n]
+    (let [low (if (< n 2) 1 (whole-in at 1)) high (whole-in (argument at n (if (< n 2) 0 1)) 1)]
+      (cond (= n 0) (give-real at (random))
+            (< high low) (do (fail 12) 0)
+            (do (put-whole! (- at 1) (+ low (cast Int (* (random) (+ (cast Float64 (- high low)) 1.0))))) 1))))
+
+  (defn give-best [at n smallest]
+    (let [best at i 1]
+      (do (real-in (argument at n 0))
+          (while (and (< i n) (= Heap.trouble 0))
+            (do (real-in (+ at i))
+                (when (if smallest (less? (+ at i) best) (less? best (+ at i))) (set! best (+ at i)))
+                (set! i (+ i 1))))
+          (Room.move! (- at 1) best)
+          1)))
+
+  ; ---------------------------------------------------------------- strings
+
+  (defn give-slice [at s from to]              ; the bytes from `from` up to `to`, counted from 0
+    (let [i from n (- to from)]
+      (if (> n (TextSize)) (do (fail 14) 0)
+        (do (while (< i to) (do (Room.put-byte! (+ (Text) (- i from)) (char s i)) (set! i (+ i 1))))
+            (put-string! (- at 1) (string (Text) (Int.max 0 n)))
+            1))))
+  (defn position [i size] (cond (>= i 0) i (> (- 0 i) size) 0 (+ (+ size i) 1)))         ; -1 is the last
+
+  (defn give-changed [at s first last by]      ; other letters for those between these two
+    (let [i 0 n (length s)]
+      (do (while (< i (Int.min n (TextSize)))
+            (let [c (char s i)] (do (Room.put-byte! (+ (Text) i) (if (and (>= c first) (<= c last)) (+ c by) c)) (set! i (+ i 1)))))
+          (put-string! (- at 1) (string (Text) (Int.min n (TextSize))))
+          1)))
+
+  ; A pattern p matches the string s from i on: gives where that ends, or -1.
+  (defn in-class? [c class]
+    (let [l (bit-or class 32) letter (and (>= (bit-or c 32) 97) (<= (bit-or c 32) 122)) digit (and (>= c 48) (<= c 57))
+          is (cond (= l 97) letter (= l 100) digit (= l 108) (and letter (>= c 97)) (= l 117) (and letter (< c 97))
+                   (= l 119) (or letter digit) (= l 115) (or (= c 32) (and (>= c 9) (<= c 13)))
+                   (= l 112) (and (and (> c 32) (< c 127)) (not (or letter digit))) (= l 99) (or (< c 32) (= c 127))
+                   (= l 120) (or digit (and letter (<= (bit-or c 32) 102)))
+                   (= c class))]
+      (if (and (/= class l) (and (>= l 97) (<= l 122))) (not is) is)))         ; a capital is all others
+
+  (defn item-end [p j]                         ; one character, %x or [ ]
+    (let [size (length p) c (if (< j size) (char p j) 0) k (+ j 1)]
+      (cond (= c 37) (do (when (or (>= k size) (or (= (char p k) 98) (or (= (char p k) 102) (Compiler.digit? (char p k))))) (fail 15)) (+ j 2))
+            (or (= c 40) (= c 41)) (do (fail 15) k)
+            (/= c 91) k
+            (do (when (and (< k size) (= (char p k) 94)) (set! k (+ k 1)))
+                (set! k (+ k (if (and (< k size) (= (char p k) 37)) 2 1)))     ; a ] that comes first is one of the characters
+                (while (and (< k size) (/= (char p k) 93)) (set! k (+ k (if (= (char p k) 37) 2 1))))
+                (when (>= k size) (fail 15))
+                (+ k 1)))))
+
+  (defn fits? [s i p j end]                    ; does the character at i fit the item from j up to end?
+    (if (>= i (length s)) false
+      (let [c (char s i) d (char p j)]
+        (cond (= d 46) true
+              (= d 37) (in-class? c (char p (+ j 1)))
+              (/= d 91) (= c d)
+              (let [other (= (char p (+ j 1)) 94) k (+ j (if other 2 1)) found false]
+                (do (while (< k (- end 1))
+                      (let [e (char p k)]
+                        (cond (= e 37) (do (when (in-class? c (char p (+ k 1))) (set! found true)) (set! k (+ k 2)))
+                              (and (= (char p (+ k 1)) 45) (< (+ k 2) (- end 1)))
+                                (do (when (and (>= c e) (<= c (char p (+ k 2)))) (set! found true)) (set! k (+ k 3)))
+                              (do (when (= c e) (set! found true)) (set! k (+ k 1))))))
+                    (/= found other)))))))
+
+  (sig match-at (Fn [Int Int Int Int] Int))
+  (defn match-at [s start p first]
+    (let [i start j first size (length p) answer -2]
+      (do (while (and (= answer -2) (= Heap.trouble 0))
+            (cond (>= j size) (set! answer i)
+                  (and (= (char p j) 36) (= (+ j 1) size)) (set! answer (if (= i (length s)) i -1))
+                  (let [end (item-end p j) more (if (< end size) (char p end) 0) n 0 least (if (= more 43) 1 0)]
+                    (cond (/= Heap.trouble 0) ()
+                          (or (= more 42) (= more 43))                         ; as many as there are, and then less
+                            (do (while (fits? s (+ i n) p j end) (set! n (+ n 1)))
+                                (set! answer -1)
+                                (while (and (= answer -1) (>= n least)) (do (set! answer (match-at s (+ i n) p (+ end 1))) (set! n (- n 1)))))
+                          (= more 45)                                          ; as few as it can
+                            (do (set! answer (match-at s i p (+ end 1)))
+                                (while (and (= answer -1) (fits? s (+ i n) p j end))
+                                  (do (set! n (+ n 1)) (set! answer (match-at s (+ i n) p (+ end 1))))))
+                          (= more 63)
+                            (do (set! answer (if (fits? s i p j end) (match-at s (+ i 1) p (+ end 1)) -1))
+                                (when (= answer -1) (do (set! answer -2) (set! j (+ end 1)))))
+                          (fits? s i p j end) (do (set! i (+ i 1)) (set! j end))
+                          (set! answer -1)))))
+          (if (= answer -2) -1 answer))))
+
+  (def match-end 0)
+  (defn anchor [p] (if (and (> (length p) 0) (= (char p 0) 94)) 1 0))
+  (defn first-match [s from p]                 ; gives where the first one starts, or -1. match-end is where it ends
+    (let [i from first (anchor p)]
+      (do (set! match-end (match-at s i p first))
+          (while (and (= match-end -1) (and (= first 0) (and (< i (length s)) (= Heap.trouble 0))))
+            (do (set! i (+ i 1)) (set! match-end (match-at s i p first))))
+          (if (= match-end -1) -1 i))))
+
+  (defn plain-match [s from t]
+    (let [i from n (length t) found -1]
+      (do (while (and (= found -1) (<= (+ i n) (length s)))
+            (let [j 0] (do (while (and (< j n) (= (char s (+ i j)) (char t j))) (set! j (+ j 1))) (if (= j n) (set! found i) (set! i (+ i 1))))))
+          (set! match-end (+ found n))
+          found)))
+
+  (defn give-find [at n just-where]
+    (let [s (string-in (argument at n 0)) p (string-in (argument at n 1))
+          from (Int.max 0 (- (position (whole-in (argument at n 2) 1) (length s)) 1))
+          i (cond (> from (length s)) -1 (and just-where (>= (Room.kind (argument at n 3)) (True))) (plain-match s from p) (first-match s from p))]
+      (cond (< i 0) (do (put-nil! (- at 1)) 1)
+            just-where (do (put-whole! (- at 1) (+ i 1)) (put-whole! at match-end) 2)
+            (give-slice at s i match-end))))
+
+  ; What gmatch gives is a function with four cells of its own: the string, the pattern, where to go on, and where the last one ended.
+  (defn give-matcher [at n]
+    (let [s (string-in (argument at n 0)) p (string-in (argument at n 1)) f (allot 6 (new-id))]
+      (do (Room.put! (+ f 1) (- 0 (NNextMatch)))
+          (put-string! (+ f 2) s) (put-string! (+ f 3) p) (put-whole! (+ f 4) 0) (put-whole! (+ f 5) -1)
+          (Room.put-as! (- at 1) (Function) f)
+          1)))
+  (defn give-next-match [at]
+    (let [f (Room.get (- at 1)) s (Room.get (+ f 2)) p (Room.get (+ f 3)) from (Room.get (+ f 4)) i (first-match s from p)]
+      (do (when (and (>= i 0) (= match-end (Room.get (+ f 5))))                ; nothing, right after the last one
+            (set! i (if (< i (length s)) (first-match s (+ i 1) p) -1)))
+          (if (< i 0) (do (put-nil! (- at 1)) 1)
+            (do (put-whole! (+ f 4) match-end) (put-whole! (+ f 5) match-end) (give-slice at s i match-end))))))
+
+  ; What gsub makes is in memory after what a gsub makes that waits for this one.
+  (def made 0)
+  (defn made-end [] (+ (Made) (TextSize)))
+  (defn give-replaced [at n host]
+    (let [start made i 0 count 0 last -1 with (argument at n 2) most (whole-in (argument at n 3) 9223372036854775807i64) going true
+          f (+ at 4) kind (Room.kind with)]
+      (do (string-in (argument at n 0)) (string-in (argument at n 1))
+          (when (number? with) (do (string-in with) (set! kind (String))))
+          (unless (or (= kind (String)) (or (= kind (Table)) (>= kind (Native)))) (fail 12))
+          (while (and going (= Heap.trouble 0))
+            (let [s (Room.get at) p (Room.get (+ at 1)) end (if (< count most) (match-at s i p (anchor p)) -1)]
+              (do (if (and (/= end -1) (/= end last))
+                    (do (set! count (+ count 1))
+                        (if (= kind (String)) (replace-with (Room.get with) s i end)
+                          (do (Room.move! f with)
+                              (give-slice (+ f 2) s i end)                     ; in f + 1
+                              (if (= kind (Table)) (Room.move! f (find (Room.get with) (+ f 1))) (invoke f 1 host))
+                              (cond (/= Heap.trouble 0) ()
+                                    (< (Room.kind f) (True)) (copy-made (Room.get at) i end)
+                                    (or (number? f) (= (Room.kind f) (String))) (set! made (write-value f made (made-end)))
+                                    (fail 12))))
+                        (set! i end) (set! last end))
+                    (if (< i (length s)) (do (copy-made s i (+ i 1)) (set! i (+ i 1))) (set! going false)))
+                  (when (= (anchor (Room.get (+ at 1))) 1) (do (copy-made (Room.get at) i (length (Room.get at))) (set! going false))))))
+          (if (/= Heap.trouble 0) 0
+            (do (put-string! (- at 1) (string start (- made start)))
+                (put-whole! at count)
+                (set! made start)
+                2)))))
+  (defn copy-made [s from to] (let [i from] (while (< i to) (do (set! made (write-char (char s i) made (made-end))) (set! i (+ i 1))))))
+  (defn replace-with [with s from to]          ; %0 and %1 are all of what was found
+    (let [i 0]
+      (while (< i (length with))
+        (do (if (and (= (char with i) 37) (< (+ i 1) (length with)))
+              (let [c (char with (+ i 1))]
+                (do (cond (= c 37) (copy-made with i (+ i 1)) (or (= c 48) (= c 49)) (copy-made s from to) (fail 15)) (set! i (+ i 1))))
+              (copy-made with i (+ i 1)))
+            (set! i (+ i 1))))))
+
+  (defn look [s i] (if (< i (length s)) (char s i) 0))
+  ; %d %s %f %x %c %g and %%, with -, 0, a width and digits after the point.
+  (defn give-formatted [at n]
+    (let [f (string-in (argument at n 0)) i 0 to (Text) stop (text-end) next 1]
+      (do (while (and (< i (length f)) (= Heap.trouble 0))
+            (let [c (char f i)]
+              (do (set! i (+ i 1))
+                  (if (/= c 37) (set! to (write-char c to stop))
+                    (let [left false zero false width 0 digits -1 start to]
+                      (do (while (or (= (look f i) 45) (= (look f i) 48)) (do (if (= (look f i) 45) (set! left true) (set! zero true)) (set! i (+ i 1))))
+                          (while (Compiler.digit? (look f i)) (do (set! width (Int.min 100 (+ (* 10 width) (- (look f i) 48)))) (set! i (+ i 1))))
+                          (when (= (look f i) 46)
+                            (do (set! i (+ i 1)) (set! digits 0)
+                                (while (Compiler.digit? (look f i)) (do (set! digits (Int.min 100 (+ (* 10 digits) (- (look f i) 48)))) (set! i (+ i 1))))))
+                          (let [d (look f i) cell (argument at n next)]
+                            (do (set! i (+ i 1))
+                                (when (/= d 37) (do (set! next (+ next 1)) (when (>= (- next 1) n) (fail 12))))
+                                (set! to (cond (/= Heap.trouble 0) to
+                                               (= d 37) (write-char 37 to stop)
+                                               (= d 100) (write-whole (whole-in cell 0) to stop)
+                                               (= d 102) (write-fixed (real-in cell) (if (< digits 0) 6 digits) to stop)
+                                               (= d 120) (write-digits (bit-and (whole-in cell 0) 0xFFFFFFFFFFFF) 1 16 to stop)
+                                               (= d 99) (write-char (whole-in cell 0) to stop)
+                                               (= d 115) (let [end (write-value cell to stop)] (if (< digits 0) end (Int.min end (+ to digits))))
+                                               (= d 103) (write-value cell to stop)
+                                               (do (fail 15) to)))
+                                (set! to (pad start to width left (and zero (/= d 115)) stop))))))))))
+          (when (= Heap.trouble 0) (finish-text! (- at 1) to))
+          1)))
+  (defn pad [start end width left zero stop]
+    (let [n (- width (- end start)) from (+ start (if (and zero (= (Room.byte start) 45)) 1 0))]
+      (cond (<= n 0) end
+            (> (+ end n) stop) (do (fail 14) end)
+            (do (if left (Room.fill! end 32 n)
+                  (do (Room.copy! (+ from n) from (- end from)) (Room.fill! from (if zero 48 32) n)))
+                (+ end n)))))
+
+  ; ---------------------------------------------------------------- tables
+
+  (defn give-inserted [at n]
+    (let [table (table-in (argument at n 0)) size (count table) i size value (argument at n (- n 1))
+          to (if (= n 3) (whole-in (+ at 1) 0) (+ size 1))]
+      (do (when (or (< n 2) (or (< to 1) (> to (+ size 1)))) (fail 12))
+          (when (= Heap.trouble 0)
+            (do (when (>= i to) (do (set-item table (+ size 1) (item table size)) (set! i (- i 1))))
+                (while (>= i to) (do (Room.move! (item table (+ i 1)) (item table i)) (set! i (- i 1))))
+                (set-item table to value)))
+          0)))
+
+  (defn give-removed [at n]
+    (let [table (table-in (argument at n 0)) size (count table) i (whole-in (argument at n 1) size)]
+      (cond (and (= size 0) (or (< n 2) (or (= i 0) (= i 1)))) (do (put-nil! (- at 1)) 1)
+            (= i (+ size 1)) (do (put-nil! (- at 1)) 1)
+            (or (< i 1) (> i size)) (do (fail 12) 0)
+            (do (Room.move! (- at 1) (item table i))
+                (while (< i size) (do (Room.move! (item table i) (item table (+ i 1))) (set! i (+ i 1))))
+                (set-item table size 0)                                        ; cell 0 is nil
+                1))))
+
+  ; Merging: the parts of 1, then of 2, 4 and so on, from one copy on the stack to another. What is equal stays in order.
+  (defn before-by? [other x y f host]          ; as the function in cell `other` says, called in f. Without one, x < y
+    (if (= (Room.kind other) (Nil)) (less? x y)
+      (do (Room.move! f other) (Room.move! (+ f 1) x) (Room.move! (+ f 2) y)
+          (invoke f 2 host)
+          (>= (Room.kind f) (True)))))
+  (defn give-sorted [at n host]
+    (let [size (count (table-in (argument at n 0))) other (argument at n 1) from (+ at 2) to (+ from size) f (+ to size) width 1 i 0]
+      (if (> (+ f 400) (StackEnd)) (do (fail 9) 0)
+        (do (while (< i size) (do (Room.move! (+ from i) (item (Room.get at) (+ i 1))) (set! i (+ i 1))))
+            (while (and (< width size) (= Heap.trouble 0))
+              (let [start 0]
+                (do (while (and (< start size) (= Heap.trouble 0))
+                      (let [middle (Int.min size (+ start width)) end (Int.min size (+ middle width)) a start b middle k start]
+                        (do (while (< k end)
+                              (do (if (or (>= a middle) (and (< b end) (before-by? other (+ from b) (+ from a) f host)))
+                                    (do (Room.move! (+ to k) (+ from b)) (set! b (+ b 1)))
+                                    (do (Room.move! (+ to k) (+ from a)) (set! a (+ a 1))))
+                                  (set! k (+ k 1))))
+                            (set! start end))))
+                    (Room.copy-cells! from to size)
+                    (set! width (* 2 width)))))
+            (set! i 0)
+            (when (= Heap.trouble 0)
+              (while (< i (Int.min size (count (Room.get at)))) (do (Room.move! (item (Room.get at) (+ i 1)) (+ from i)) (set! i (+ i 1)))))
+            0))))
+
+  ; ---------------------------------------------------------------- all of them
+
+  (defmacro NNext [] 1) (defmacro NNextItem [] 2) (defmacro NNextMatch [] 3)
+  (defmacro Hosts [] 100)                      ; from here on they are of the host
+  (private NNext NNextItem NNextMatch Hosts)
+
+  (sig native (Fn [Int Int Int (Ref (Fn [Int Int Int] Int))] Int))
+  (defn native [f at n host]
+    (let [x (argument at n 0)]
+      (cond
+        (>= f (Hosts)) (host (- f (Hosts)) at n)
+        (= f (NNext)) (let [table (table-in x)]
+                        (cond (/= Heap.trouble 0) 0
+                              (next table (argument at n 1) (- at 1)) 2
+                              (do (put-nil! (- at 1)) 1)))
+        (= f (NNextItem)) (let [i (+ (whole-in (argument at n 1) 0) 1) value (item (table-in x) i)]
+                            (do (Room.move! at value)
+                                (if (missing? at) (put-nil! (- at 1)) (put-whole! (- at 1) i))
+                                2))
+        (= f (NNextMatch)) (give-next-match at)
+        (= f 4) (do (table-in x) (Room.put-as! (- at 1) (Native) (NNext)) (put-nil! (+ at 1)) 3)                  ; pairs
+        (= f 5) (do (table-in x) (Room.put-as! (- at 1) (Native) (NNextItem)) (put-whole! (+ at 1) 0) 3)          ; ipairs
+        (= f 6) (let [k (Room.kind x)]                                                                           ; type
+                  (do (put-string! (- at 1) (literal (cond (= k (Nil)) "nil" (<= k (True)) "boolean" (<= k (Real)) "number"
+                                                           (= k (String)) "string" (= k (Table)) "table" "function")))
+                      1))
+        (= f 7) (do (if (= (Room.kind x) (String)) (Room.move! (- at 1) x) (finish-text! (- at 1) (write-value x (Text) (text-end)))) 1)
+
+        (= f 20) (if (= (Room.kind x) (Whole)) (do (Room.move! (- at 1) x) 1) (give-floor at (floor (real-in x))))
+        (= f 21) (if (= (Room.kind x) (Whole)) (do (Room.move! (- at 1) x) 1) (give-floor at (- 0.0 (floor (- 0.0 (real-in x))))))
+        (= f 22) (if (= (Room.kind x) (Whole)) (do (put-whole! (- at 1) (Int.abs (Room.get x))) 1) (give-real at (Maths.size (real-in x))))
+        (= f 23) (give-best at n true)
+        (= f 24) (give-best at n false)
+        (= f 25) (give-real at (Maths.root (real-in x)))
+        (= f 26) (give-real at (Maths.sine (real-in x)))
+        (= f 27) (give-real at (Maths.cosine (real-in x)))
+        (= f 28) (give-real at (Maths.arctangent (real-in x) (if (< n 2) 1.0 (real-in (+ at 1)))))
+        (= f 29) (give-real at (Maths.exponent (real-in x)))
+        (= f 30) (give-real at (Maths.logarithm (real-in x)))
+        (= f 31) (give-random at n)
+        (= f 32) (do (seed! (cast Int (real-in x))) 0)
+
+        (= f 40) (let [s (string-in x) size (length s) from (Int.max 1 (position (whole-in (argument at n 1) 1) size))]
+                   (give-slice at s (- from 1) (Int.max (- from 1) (Int.min size (position (whole-in (argument at n 2) -1) size)))))
+        (= f 41) (give-changed at (string-in x) 97 122 -32)
+        (= f 42) (give-changed at (string-in x) 65 90 32)
+        (= f 43) (let [s (string-in x) i (position (whole-in (argument at n 1) 1) (length s))]
+                   (if (or (< i 1) (> i (length s))) 0 (do (put-whole! (- at 1) (char s (- i 1))) 1)))
+        (= f 44) (do (put-whole! (- at 1) (length (string-in x))) 1)
+        (= f 45) (give-find at n true)
+        (= f 46) (give-find at n false)
+        (= f 47) (give-matcher at n)
+        (= f 48) (give-replaced at n host)
+        (= f 49) (give-formatted at n)
+
+        (= f 60) (give-inserted at n)
+        (= f 61) (give-removed at n)
+        (= f 62) (give-sorted at n host)
+        (do (fail 13) 0))))
+
+  (defn put-in [table name from]               ; what is in cell `from`
+    (do (put-string! (Number) (literal name)) (Heap.set table (Number) from)))
+  (defn put-native [table name f] (do (Room.put-as! (Value) (Native) f) (put-in table name (Value))))
+  (defn define-any [name f] (Room.put-as! (Compiler.global (literal name)) (Native) f))
+  (defn define [name f] (define-any name (+ f (Hosts))))
+
+  (defn prepare []
+    (do (Heap.start)
+        (set! frames 0) (set! nested 0) (set! failed 0) (set! made (Made)) (set! patience (Patience)) (seed! 0)
+        (define-any "next" (NNext)) (define-any "pairs" 4) (define-any "ipairs" 5) (define-any "type" 6) (define-any "tostring" 7)
+        (let [maths (new-table 0 20) tables (new-table 0 4) strings (Room.get (StringsCell))]
+          (do (Room.put-as! (Compiler.global (literal "math")) (Table) maths)
+              (Room.put-as! (Compiler.global (literal "table")) (Table) tables)
+              (Room.put-as! (Compiler.global (literal "string")) (Table) strings)
+              (put-native maths "floor" 20) (put-native maths "ceil" 21) (put-native maths "abs" 22) (put-native maths "min" 23)
+              (put-native maths "max" 24) (put-native maths "sqrt" 25) (put-native maths "sin" 26) (put-native maths "cos" 27)
+              (put-native maths "atan" 28) (put-native maths "exp" 29) (put-native maths "log" 30) (put-native maths "random" 31)
+              (put-native maths "randomseed" 32)
+              (put-real! (Value) Maths.pi) (put-in maths "pi" (Value))
+              (put-real! (Value) (/ 1.0 0.0)) (put-in maths "huge" (Value))
+              (put-native strings "sub" 40) (put-native strings "upper" 41) (put-native strings "lower" 42) (put-native strings "byte" 43)
+              (put-native strings "len" 44) (put-native strings "find" 45) (put-native strings "match" 46)
+              (put-native strings "gmatch" 47) (put-native strings "gsub" 48) (put-native strings "format" 49)
+              (put-native tables "insert" 60) (put-native tables "remove" 61) (put-native tables "sort" 62)))))
+
+  (defn load [from size]
+    (do (set! program (Compiler.compile from size))
+        (Room.clear-cells! (Stack) (- (StackEnd) (Stack)))))
+
+  (defn function [name]
+    (let [known (field (Room.get (GlobalsCell)) (literal name)) cell (if (= known 0) 0 (Room.get known)) k (Room.kind cell)]
+      (if (or (= k (Function)) (= k (Native))) cell 0)))
+
+  (sig start-at-bottom (Fn [Int (Ref (Fn [Int Int Int] Int))] Unit))
+  (defn start-at-bottom [n host]
+    (do (set! patience (Patience)) (set! frames 0) (set! nested 0) (set! made (Made)) (invoke (Stack) n host)))
+  (sig main (Fn [(Ref (Fn [Int Int Int] Int))] Unit))
+  (defn main [host] (when (= Heap.trouble 0) (do (new-function (Stack) program 0 0) (start-at-bottom 0 host))))
+  (sig call (Fn [Int (Ref (Fn [Int Int Int] Int))] Unit))
+  (defn call [cell host] (do (Room.move! (Stack) cell) (start-at-bottom 0 host)))
+  (sig call-with (Fn [Int Int (Ref (Fn [Int Int Int] Int))] Unit))
+  (defn call-with [cell n host] (do (Room.move! (Stack) cell) (put-whole! (+ (Stack) 1) n) (start-at-bottom 1 host)))
+)

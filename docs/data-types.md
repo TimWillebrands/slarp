@@ -31,14 +31,14 @@ A struct has named fields. `deftype` gives you functions to make, read and chang
 | `Point.set-x!` | `(Fn [(Ref Point) Int] Unit)` | In place, [for plain data](ownership.md#change-something) |
 
 A field can be a reference. The struct then [borrows](ownership.md#hold-a-reference), and
-that field can only be changed with the version without `!`.
+only the setter without `!` can change that field.
 
-These are not values. To pass one along, wrap it: `(fn [p] @(Point.x p))`.
+These functions are not values. To pass one to another function, wrap it: `(fn [p] @(Point.x p))`.
 
 ## Sum types
 
-A sum type is one of several variants. A variant without fields is just a name, one with
-fields lists their types.
+A value of a sum type is one of several variants. A variant without fields is only a name. A
+variant with fields lists their types.
 
 ```clojure
 (include "std.slarp")
@@ -61,12 +61,12 @@ fields lists their types.
 6
 ```
 
-Make one with `(Expr.Number 1)`. A variant without fields also needs parentheses:
+Make a value with `(Expr.Number 1)`. A variant without fields also needs parentheses:
 `(Maybe.Nothing)`.
 
-A type cannot hold itself directly, or it would be infinitely large. Put an `Array` in
-between, as `Expr` does, or a `Ref`. A `Ptr` or a `Fn` works too. With an `Array` it owns the
-inner ones, with a `Ref` it borrows them. That makes a chain without allocating anything:
+A type cannot hold itself directly, because it would be infinitely large. Put an `Array`, a
+`Ref`, a `Ptr` or a `Fn` in between. With an `Array`, as in `Expr`, a value owns the inner ones.
+With a `Ref` it borrows them, so you can make a chain without allocating anything:
 
 ```clojure
 (include "std.slarp")
@@ -90,8 +90,8 @@ inner ones, with a `Ref` it borrows them. That makes a chain without allocating 
 
 ## Generic types
 
-Give a type parameters by putting its name in parentheses: lowercase names that stand for
-any type. The library does so for `(deftype (Maybe a) Nothing (Just [a]))`.
+To give a type parameters, put its name in parentheses with lowercase names after it. Each of
+those stands for any type. The library has `(deftype (Maybe a) Nothing (Just [a]))`.
 
 ```clojure
 (include "std.slarp")
@@ -120,18 +120,19 @@ hi 2
 ```
 
 In a type you write the arguments: `(Pair Int Bool)`, `(Maybe (Array Byte))`. In an
-expression you do not: `Pair.init` and `Maybe.Just` find out. If nothing decides an
-argument, say it, as you would for `[]`: `(the (Maybe Int) (Maybe.Nothing))`.
+expression you leave them out, and the compiler infers them for `Pair.init` and `Maybe.Just`.
+If nothing decides an argument, say it, as you would for `[]`: `(the (Maybe Int) (Maybe.Nothing))`.
 
 Like a [generic function](functions.md#generic-functions), a generic type is compiled once
-for every type you use it with. Each has its own layout, and is [managed](ownership.md) only
+for every type you use it with. Each copy has its own layout, and is [managed](ownership.md) only
 if its fields are: `(Maybe Int)` is plain data, `(Maybe (Array Int))` is not.
 
 So whether you can use a field twice, or change it with `Pair.set-first!`, depends on the
-arguments. In a generic function that is checked for each copy, and the error says which.
+arguments. The compiler checks this for each copy of a generic function, and the error says which
+copy it is about.
 
 A `Maybe` holds its value directly, not through a pointer. That makes it cheap, but it
-does not help a type to contain itself:
+means that a type cannot contain itself through a `Maybe` either:
 
 ```clojure
 (include "std.slarp")
@@ -143,13 +144,13 @@ does not help a type to contain itself:
 x.slarp:3: error: type must be defined earlier, or used through Array: Node
 ```
 
-Use `next (Array Node)` instead, with no elements for the last one.
+Use `next (Array Node)` instead, and give the last node an empty array.
 
 Limits:
 
 - An argument cannot be `Unit`, or a reference. `(Maybe (Ref Int))` does not work, but a
-  `Maybe` of a struct with a reference in it does.
-- A type whose fields need ever new instances of it is rejected.
+  `Maybe` of a struct that holds a reference does.
+- The compiler rejects a type whose fields need ever new instances of it.
 
 ## Match
 
@@ -163,8 +164,8 @@ Patterns are `(Type.Variant name ...)`, with `_` for a field you do not need. A 
 matches everything else. Patterns do not nest, and only sum types can be matched. For an
 `Int`, use `cond`.
 
-Forgetting a variant is an error. That is a feature: add a variant and the compiler lists,
-one by one, the places to update.
+Forgetting a variant is an error. So when you add a variant, the compiler leads you to the
+places to update, one by one.
 
 ```clojure
 (deftype Light Red Orange Green)
@@ -181,8 +182,8 @@ x.slarp:4: error: match does not cover: Orange
 
 ## Show
 
-`(show &x)` is text that says what `x` is: an `(Array Byte)`, for a value of any type. It
-leaves `x` as it was. `(println-show &x)` from the library prints that, and a newline.
+`(show &x)` gives the value of `x` as text, in an `(Array Byte)`. It works for any type, and
+leaves `x` as it was. `(println-show &x)`, from the library, prints that text and a newline.
 
 ```clojure
 (include "std.slarp")
@@ -210,28 +211,28 @@ leaves `x` as it was. `(println-show &x)` from the library prints that, and a ne
 
 | A value of | Shows as | |
 | --- | --- | --- |
-| An integer type | `42` `-7` | In decimal, without a suffix. So does a `Byte`: `\a` is `97` |
-| `Float64`, `Float32` | `0.1` `100.0` `1e-5` `1.5e300` | The shortest number that the compiler reads as the same value of that type, so nothing is lost. From `1e16` and below `0.0001` with an exponent. What has no literal is `inf`, `-inf` or `nan` |
+| An integer type | `42` `-7` | In decimal, without a suffix. A `Byte` is a number too: `\a` shows as `97` |
+| `Float64`, `Float32` | `0.1` `100.0` `1e-5` `1.5e300` | The shortest number that the compiler reads as the same value of that type, so nothing is lost. It has an exponent from `1e16` up and below `0.0001`. A value without a literal shows as `inf`, `-inf` or `nan` |
 | `Bool`, `Unit` | `true` `false` `()` | |
-| `(Array Byte)` | `"a \"b\"\n"` | With the four [escapes](syntax.md#types) there are. All other bytes are there as they are, also 0 and those above 127 |
+| `(Array Byte)` | `"a \"b\"\n"` | With the [escapes](syntax.md#types) `\n`, `\t`, `\"` and `\\`. All other bytes are written as they are, also 0, the 27 of `\e` and those above 127 |
 | Another `(Array T)` | `[1 2 3]` `[]` | |
 | A struct | `(Point 1 2)` | The type, then the fields in order |
 | A sum | `(Maybe.Just 3)` `(Maybe.Nothing)` | Only the fields of this variant |
 | `(Ref T)` | | What it refers to |
-| `(Ptr T)` | `0x9000000` | The address. Not what is there: it may be nothing, and a `(Ptr Byte)` need not be a C string |
+| `(Ptr T)` | `0x9000000` | The address, not what is there: there may be nothing, and a `(Ptr Byte)` need not be a C string |
 | `(Fn [A] B)` | `<fn>` | |
 
-- A type of a [module](modules.md) has its full name, as in `(Geo.Point 1 2)`.
-- `show` takes a reference, or a value that owns nothing: `(show 5)`. An array has to be lent,
-  as `show` would otherwise use it up.
-- It shows what is [private](modules.md#private) too. Whoever has a value can see all of what is in it,
-  and all it refers to. The exception is a type that is private in a [sealed](modules.md#sealed)
-  module: that shows as `<Door.Key>`, so keep a secret in one of those.
+- A type of a [module](modules.md) shows with its full name, as in `(Geo.Point 1 2)`.
+- `show` takes a reference, or a value that owns nothing: `(show 5)`. Lend it an array with `&`,
+  because `show` would otherwise use it up.
+- It shows what is [private](modules.md#private) too: whoever has a value can see everything in it
+  and everything it refers to. The exception is a type that is private in a [sealed](modules.md#sealed)
+  module. That shows as `<Door.Key>`, so keep a secret in such a type.
 - It needs an [allocator](c.md#your-own-allocator), as every array does, and nothing else.
 - `show` is not a function value. Write `(fn [x] (show x))`.
-- A program can have a `show` of its own: a function, a macro, one in a module or a local. That is
-  then what the name means there. One at the top level is that for the files it includes too, and
-  `println-show` uses it as well.
+- A program can define its own `show`: a function, a macro, one in a module or a local. The name
+  then means that one wherever it is in scope. One at the top level also counts for the files that the
+  program includes, so `println-show` uses it as well.
 
 ## Layout
 
@@ -239,13 +240,13 @@ leaves `x` as it was. `(println-show &x)` from the library prints that, and a ne
 - A sum is a tag, then room for its largest variant. The tag is one byte, up to 256 variants.
   Small fields use the padding after the tag. So `Light` above is 1 byte, a sum with
   only a `Byte` in it is 2, and `(Maybe Int)` is 16.
-- An array is 24 bytes: a pointer, a length and a capacity. The elements are together,
-  somewhere else. A function value is 16 bytes, a reference 8.
-- A type with a [drop function](ownership.md#run-code-when-a-value-is-dropped) also has to say that
-  there is a value, because what was moved out is all zero and a file 0 is not. A struct gets one
-  more byte for that, after its last field, which is 1. So `(deftype File [fd Int])` goes from 8
-  bytes to 16 with a drop function, and one without fields from 0 to 1. A sum counts its variants
-  from 1 instead of 0, which costs nothing up to 255 variants.
+- An array is 24 bytes: a pointer, a length and a capacity. The elements lie together in a
+  block of their own. A function value is 16 bytes, a reference 8.
+- A type with a [drop function](ownership.md#run-code-when-a-value-is-dropped) also has to record that
+  there is a value. A place that a value was moved out of is all zero, and without that mark a file with
+  descriptor 0 would look the same. So a struct gets one more byte after its last field, which is 1:
+  `(deftype File [fd Int])` goes from 8 bytes to 16 with a drop function, and a struct without fields
+  from 0 to 1. A sum counts its variants from 1 instead of 0, which costs nothing up to 255 variants.
 
-Zeroed memory, as in a `static`, holds the first variant with zeroes in its fields. Put
+Zeroed memory, as in a `static`, holds the first variant with zeroes in its fields. So put
 the variant that means "nothing" first. A type with a drop function cannot be in a `static`.

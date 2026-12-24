@@ -1,11 +1,12 @@
-; The TIC-80 fantasy console, https://tic80.com, for cartridges in WebAssembly. Safe code, on top of
-; room.slarp, wasm.slarp and font.slarp. It has no system under it: a host gives it the
+; The TIC-80 fantasy console, https://tic80.com, for cartridges in WebAssembly or Lua. Safe code, on top of
+; room.slarp, wasm.slarp, lua.slarp and font.slarp. It has no system under it: a host gives it the
 ; file and what is pressed, and shows the picture.
 ;
 ;   (Console.open size)                       the cartridge is in Room's file. Gives whether it can run
 ;   (Console.frame pads mouse keys ms date)   one frame of it, 60 in a second
 ;   (Room.word (+ Console.picture (* 4 i)))   pixel i of 240 x 136, as 0xFFRRGGBB
 ;   Console.over, (Console.why)               not 0 after the end, and what was wrong, or ""
+;   (Console.where)                           the line of the program where that was, or 0
 ;
 ; The memory of the console is the start of the memory of the module, so a cartridge can also
 ; draw by writing there: https://github.com/nesbox/TIC-80/wiki/ram.
@@ -33,16 +34,20 @@
   (def painted 0x45000)
   (def symbols 0x46000)                ; the characters that are not ASCII
   (def colors-here 0x47000)            ; the two palettes of a bank of the cartridge
+  ; Lua cannot reach what is after the memory of the console. There goes what it gives as text and as transparent colors.
+  (def words 0x18000) (def words-end 0x1FF00) (def see-through 0x1FF00)
   ; And of the cells that are for the host.
   (def depths 0x78000)                 ; how near each pixel is, as 1/z. 0 is as far as it goes
   (def corners 0x7FF80)                ; of a triangle, 8 cells each
+  (def given 0x7FFC0)                  ; what Lua calls a function with, as WebAssembly does it
 
   (def size 0)                         ; of the cartridge
   (def bank 0)                         ; which bank of video memory is in use
   (def synced 0)
   (def deep 0)                         ; whether there is something in depths
   (def started 0)
-  (def over 0)                         ; 1 it stopped, 2 it cannot run, 3 there is no WebAssembly in it
+  (def over 0)                         ; 1 it stopped, 2 it cannot run, 3 there is no program in it
+  (def in-lua false)                   ; or else it is WebAssembly
   (def now 0.0)
   (def date 0)
   (def pads-before 0)
@@ -52,10 +57,12 @@
   ; ================================================================ the cartridge
   ; Chunks with 4 bytes in front: what it is (5 bits) and its bank (3), the size (16), and nothing. What sync
   ; writes goes into the chunk where it belongs, or into a new one after all others. Each can only be new
-  ; once, so what is left of the file is always enough. The module is at the end of it.
+  ; once, so what is left of the file is always enough. The module is at the end of it. The text of a program
+  ; is larger, but nothing is written yet when that is read.
 
   (def largest 0x100000)               ; of a cartridge
   (def module 0x1C0000)
+  (def text 0x180000)
 
   (defn length-at [at]
     (let [is (bit-and (Room.file at) 31) n (bit-or (Room.file (+ at 1)) (bit-shift-left (Room.file (+ at 2)) 8))]
@@ -147,18 +154,31 @@
           (sync-part (bit-and now 128) 18 of-bank 0 16320 back)
           (set! synced (bit-or synced now)))))
 
+  ; A program can be in more chunks, the last bank first. Put them together, and give how much that is.
+  (defn gather [kind banks to]
+    (let [part (- banks 1) length 0]
+      (do (while (>= part 0)
+            (let [from (chunk kind part) i 0]
+              (do (while (< i chunk-size) (do (Room.put-file! (+ to (+ length i)) (Room.file (+ from i))) (set! i (+ i 1))))
+                  (set! length (+ length chunk-size))
+                  (set! part (- part 1)))))
+          length)))
+
+  ; A program says in a comment at the start what it is in, as in "script: js". If it does not, it is Lua.
+  (defn lua? [length]
+    (let [i 0 end (Int.min length 1024)]
+      (do (while (and (< i end) (not (Room.file-is? (+ text i) 7 "script:"))) (set! i (+ i 1)))
+          (if (>= i end) (> length 0)
+            (do (set! i (+ i 7))
+                (while (= (Room.file (+ text i)) 32) (set! i (+ i 1)))
+                (Room.file-is? (+ text i) 3 "lua"))))))
+
   (defn open [n]
-    (let [part 3 length 0]
-      (do (measure (Int.min n largest)) (set! bank 0) (set! synced 0) (set! started 0) (set! over 0)
+    (let [length 0]
+      (do (measure (Int.min n largest)) (set! bank 0) (set! synced 0) (set! started 0) (set! over 0) (set! in-lua false)
           (set! pads-before 0) (set! keys-before 0)
           (Room.fill! 0 0 0x80000)
           (clip 0 0 240 136)
-          ; One module can be in more chunks, the last bank first.
-          (while (>= part 0)
-            (let [from (chunk 19 part) i 0]
-              (do (while (< i chunk-size) (do (Room.put-file! (+ module (+ length i)) (Room.file (+ from i))) (set! i (+ i 1))))
-                  (set! length (+ length chunk-size))
-                  (set! part (- part 1)))))
           (sync-palette 0 false)
           (Room.copy! (+ background palette) palette 48)
           (Room.put-wide! mapping 0xFEDCBA9876543210)
@@ -170,23 +190,43 @@
           (Font.small small-font)
           (Font.symbols symbols)
           (sync (if (= (chunk 18 0) -1) 127 255) 0 false)
-          (if (= length 0) (set! over 3)
+          (set! deep 1)
+          (forget-depths)
+          (set! length (gather 19 4 module))
+          (if (> length 0)
             (do (Wasm.load module length &(the (Fn [Int] Int) (fn [name] (link name))))
-                (set! deep 1)
-                (forget-depths)
                 (run Wasm.start)
-                (when (and (= Wasm.trouble 0) (= (Wasm.export "TIC") -1)) (set! over 2))))
+                (when (and (= Wasm.trouble 0) (= (Wasm.export "TIC") -1)) (set! over 2)))
+            (do (set! length (gather 5 8 text))
+                (if (not (lua? length)) (set! over 3)
+                  (do (Wasm.clear)
+                      (set! in-lua true)
+                      (Lua.prepare)
+                      (define-all)
+                      (Lua.load text length)
+                      (when (/= Heap.trouble 0) (set! over 2))))))
           (= over 0))))
 
   (defn why []
-    (cond (= over 3) "there is no WebAssembly in this cartridge. This runs no other language"
+    (cond (= over 3) "there is no WebAssembly and no Lua in this cartridge. This runs no other language"
+          (and in-lua (/= Heap.trouble 0)) (Lua.why)
           (/= Wasm.trouble 0) (Wasm.why)
           (= over 2) "the cartridge has no function TIC"
           ""))
+  (defn where [] (if in-lua (Lua.line) 0))
 
+  ; A function of the cartridge, or -1. For WebAssembly the arguments are at (Wasm.stack) already.
+  (defn named [name] (if in-lua (let [cell (Lua.function name)] (if (= cell 0) -1 cell)) (Wasm.export name)))
   (defn run [f]
-    (do (Wasm.call f &(the (Fn [Int Int] Unit) (fn [f at] (serve f at))))
-        (when (/= Wasm.trouble 0) (set! over 2))))
+    (if in-lua
+      (when (>= f 0) (do (Lua.call f &(the (Fn [Int Int Int] Int) (fn [f at n] (serve-lua f at n)))) (check-lua)))
+      (do (Wasm.call f &(the (Fn [Int Int] Unit) (fn [f at] (serve f at))))
+          (when (/= Wasm.trouble 0) (set! over 2)))))
+  (defn run-with [f n]
+    (cond (< f 0) ()
+          in-lua (do (Lua.call-with f n &(the (Fn [Int Int Int] Int) (fn [f at n] (serve-lua f at n)))) (check-lua))
+          (do (Room.put! (Wasm.stack) n) (run f))))
+  (defn check-lua [] (when (/= Heap.trouble 0) (set! over 2)))
 
   ; ================================================================ pixels
 
@@ -715,21 +755,80 @@
           was)))
 
   ; ================================================================ what a cartridge can call
-  ; (functions [name f a] [cls body] ...) makes link, which knows cls as f, its place in this list, and serve,
-  ; which runs its body. a is the cell of the first argument, and of the result.
+  ; (functions [name f a at n] [cls (0) none body] ...) makes link, which knows cls as f, its place in this list, and serve,
+  ; which runs its body. a is the cell of the first argument, and of the result. That is how WebAssembly calls it.
+  ; For Lua it makes define-all and serve-lua, with what comes before the body: what it takes, and what it gives. A number is
+  ; a whole number, and that one if it is not there. If there is `no` there, Lua does not have the function.
 
   (defndynamic link-rows [name rows n]
     (if (empty? rows) '()
       (cons `(Wasm.named? %name %(str (car (car rows)))) (cons n (link-rows name (cdr rows) (+ n 1))))))
   (defndynamic serve-rows [f rows n]
     (if (empty? rows) '()
-      (cons `(= %f %n) (cons (nth (car rows) 1) (serve-rows f (cdr rows) (+ n 1))))))
+      (cons `(= %f %n) (cons (nth (car rows) 3) (serve-rows f (cdr rows) (+ n 1))))))
+  (defndynamic define-rows [rows n]
+    (cond (empty? rows) '()
+          (= (nth (car rows) 1) 'no) (define-rows (cdr rows) (+ n 1))
+          (cons `(Lua.define %(str (car (car rows))) %n) (define-rows (cdr rows) (+ n 1)))))
+  (defndynamic take-all [takes at n i]
+    (if (empty? takes) '()
+      (cons (let [take (car takes) cell `(Lua.argument %at %n %i)]
+              (cond (int? take) `(take-whole %cell %take)
+                    (= take 'depth) `(give (if (> %n %(- i 3)) 1 0))             ; are the three before it there?
+                    `(%(Symbol.concat 'take- take) %cell)))
+            (take-all (cdr takes) at n (+ i 1)))))
+  (defndynamic lua-rows [f at n rows i]
+    (cond (empty? rows) '()
+          (= (nth (car rows) 1) 'no) (lua-rows f at n (cdr rows) (+ i 1))
+          (cons `(= %f %i)
+            (cons `(do %@(take-all (nth (car rows) 1) at n 0)
+                       (serve %f given)
+                       (%(Symbol.concat 'gives- (nth (car rows) 2)) (- %at 1) (Lua.argument %at %n 0)))
+              (lua-rows f at n (cdr rows) (+ i 1))))))
   (defmacro functions [names :rest rows]
     `(do (defn link [%(nth names 0)]
            (cond %@(link-rows (nth names 0) rows 1)
                  (do (print "not here, and ignored: ") (Room.print-file (+ %(nth names 0) 1)) (println "") 255)))
          (defn serve [%(nth names 1) %(nth names 2)]
-           (cond %@(serve-rows (nth names 1) rows 1) (Room.put! %(nth names 2) 0)))))
+           (cond %@(serve-rows (nth names 1) rows 1) (Room.put! %(nth names 2) 0)))
+         (defn define-all [] (do %@(define-rows rows 1)))
+         (defn serve-lua [%(nth names 1) %(nth names 3) %(nth names 4)]
+           (do (set! taken 0)
+               (cond %@(lua-rows (nth names 1) (nth names 3) (nth names 4) rows 1) 0)))))
+
+  (def taken 0)
+  (defn give [n] (do (Room.put! (+ given taken) n) (set! taken (+ taken 1))))
+  (defn number-in [cell other]                 ; at most what 32 bits can be, as for WebAssembly
+    (let [k (Room.kind cell)]
+      (Int.max -2147483648 (Int.min 2147483647
+        (cond (= k (Heap.Whole)) (Room.get cell) (= k (Heap.Real)) (cast Int (Room.get64 cell)) (= k (Heap.Nil)) other 0)))))
+  (defn take-whole [cell other] (give (number-in cell other)))
+  (defn take-real [cell]
+    (do (Room.put32! (+ given taken) (if (Heap.number? cell) (cast Float32 (Heap.real cell)) 0.0f32)) (set! taken (+ taken 1))))
+  (defn take-flag [cell] (give (if (>= (Room.kind cell) (Heap.True)) 1 0)))
+  (defn take-word [cell]                       ; all 32 bits of it, from 0 up. -1 is that there is none
+    (give (cond (= (Room.kind cell) (Heap.Whole)) (bit-and (Room.get cell) 0xFFFFFFFF)
+                (= (Room.kind cell) (Heap.Real)) (bit-and (cast Int (Room.get64 cell)) 0xFFFFFFFF)
+                -1)))
+  (defn take-nothing [cell] (do (when (/= (Room.kind cell) (Heap.Nil)) (Heap.fail 18)) (give 0)))
+  (defn take-text [cell] (do (Room.put-byte! (Lua.write-value cell words words-end) 0) (give words)))
+  (defn take-colors [cell]                     ; one, or a table of them: where they are, and how many
+    (let [n 0 one (number-in cell -1)]
+      (do (if (= (Room.kind cell) (Heap.Table))
+            (while (and (< n 16) (< n (Heap.count (Room.get cell))))
+              (do (Room.put-byte! (+ see-through n) (number-in (Heap.item (Room.get cell) (+ n 1)) 255)) (set! n (+ n 1))))
+            (when (>= one 0) (do (Room.put-byte! see-through one) (set! n 1))))
+          (give see-through) (give n))))
+
+  (defn gives-none [to first] 0)
+  (defn gives-whole [to first] (do (Heap.put-whole! to (Room.get given)) 1))
+  (defn gives-word [to first] (do (Heap.put-whole! to (bit-and (Room.get given) 0xFFFFFFFF)) 1))
+  (defn gives-real [to first] (do (Heap.put-real! to (cast Float64 (Room.get32 given))) 1))
+  (defn gives-bool [to first] (do (Heap.put-bool! to (/= (Room.get given) 0)) 1))
+  (defn gives-button [to first]                ; without a number it is about all of them, as bits
+    (if (= (Room.kind first) (Heap.Nil)) (gives-whole to first) (gives-bool to first)))
+  (defn gives-press [to first]
+    (do (when (= (Room.kind first) (Heap.Nil)) (Room.put! given (pressed -1 -1 -1))) (gives-button to first)))
 
   (defn whole [a i] (Room.get (+ a i)))                          ; an argument
   (defn short [a i] (cast Int (cast Int8 (Room.get (+ a i)))))   ; most of them count for 8 bits only
@@ -742,87 +841,104 @@
   (defn yes [a test] (Room.put! a (if test 1 0)))
   (defn address [a i] (bit-and (Room.get (+ a i)) 0x3FFFF))
 
-  (functions [name f a]
-    [btn (let [i (whole a 0) pads (Room.word gamepads)]
-           (Room.put! a (cast Int (cast Int32 (if (< i 0) pads (bit-and pads (bit-shift-left 1 (bit-and i 31))))))))]
-    [btnp (yes a (/= (pressed (whole a 0) (whole a 1) (whole a 2)) 0))]
-    [btnr (let [i (whole a 0) gone (bit-and pads-before (bit-not (Room.word gamepads)))]
-            (Room.put! a (cast Int (cast Int32 (if (< i 0) gone (bit-and gone (bit-shift-left 1 (bit-and i 31))))))))]
-    [key (let [k (whole a 0) keys (Room.word keyboard)] (yes a (if (< k 1) (/= keys 0) (held keys k))))]
-    [keyp (yes a (key-pressed (short a 0) (whole a 1) (whole a 2)))]
-    [keyr (let [k (whole a 0) keys (Room.word keyboard)]
-            (yes a (if (< k 1) (in-one-not-other keys-before keys) (and (held keys-before k) (not (held keys k))))))]
-    [mouse (give-mouse (address a 0))]
-    [cls (do (forget-depths) (rect left top (- right left) (- bottom top) (color-of (or-else (short a 0) 0))))]
-    [pix (let [x (whole a 0) y (whole a 1) c (short a 2)]
-           (if (>= c 0) (do (pixel! x y (color-of c)) (Room.put! a 0))
-             (Room.put! a (if (and (and (>= x 0) (< x 240)) (and (>= y 0) (< y 136))) (bits-at 0 (+ (* y 240) x) 4) 0))))]
-    [line (line (real32 a 0) (real32 a 1) (real32 a 2) (real32 a 3) (color a 4))]
-    [rect (rect (whole a 0) (whole a 1) (whole a 2) (whole a 3) (color a 4))]
-    [rectb (rect-border (whole a 0) (whole a 1) (whole a 2) (whole a 3) (color a 4))]
-    [circ (ellipse (whole a 0) (whole a 1) (whole a 2) (whole a 2) (color a 3) true)]
-    [circb (ellipse (whole a 0) (whole a 1) (whole a 2) (whole a 2) (color a 3) false)]
-    [elli (ellipse (whole a 0) (whole a 1) (whole a 2) (whole a 3) (color a 4) true)]
-    [ellib (ellipse (whole a 0) (whole a 1) (whole a 2) (whole a 3) (color a 4) false)]
-    [tri (triangle (real a 0) (real a 1) (real a 2) (real a 3) (real a 4) (real a 5) (color a 6))]
-    [trib (let [x0 (real32 a 0) y0 (real32 a 1) x1 (real32 a 2) y1 (real32 a 3) x2 (real32 a 4) y2 (real32 a 5) c (color a 6)]
-            (do (line x0 y0 x1 y1 c) (line x1 y1 x2 y2 c) (line x2 y2 x0 y0 c)))]
-    [rrect (round-rect (whole a 0) (whole a 1) (whole a 2) (whole a 3) (color a 4) (whole a 5) (real a 6) true)]
-    [rrectb (round-rect (whole a 0) (whole a 1) (whole a 2) (whole a 3) (color a 4) (whole a 5) (real a 6) false)]
-    [paint (let [border (bit-and (whole a 3) 255)]
-             (paint (whole a 0) (whole a 1) (color a 2) (if (= border 255) 255 (color-of border))))]
-    [ttri (let [least 1.1920928955078125e-7 z0 (real a 15) z1 (real a 16) z2 (real a 17)
-                near (and (flag a 18) (not (or (< z0 least) (or (< z1 least) (< z2 least)))))]
-            (do (use-colors (address a 13) (list-size a 14))
-                (corner! 0 (real a 0) (real a 1) (real a 6) (real a 7) (if near z0 1.0))
-                (corner! 1 (real a 2) (real a 3) (real a 8) (real a 9) (if near z1 1.0))
-                (corner! 2 (real a 4) (real a 5) (real a 10) (real a 11) (if near z2 1.0))
-                (textured (whole a 12) near)))]
-    [spr (do (use-colors (address a 3) (list-size a 4))
-             (sprite (whole a 0) (whole a 1) (whole a 2) (or-else (whole a 8) 1) (or-else (whole a 9) 1)
-                     (or-else (whole a 5) 1) (or-else (whole a 6) 0) (or-else (whole a 7) 0)))]
-    [map (do (use-colors (address a 6) (list-size a 7))
-             (tile-map (or-else (whole a 0) 0) (or-else (whole a 1) 0) (or-else (whole a 2) 30) (or-else (whole a 3) 17)
-                       (whole a 4) (whole a 5) (or-else (short a 8) 1) (if (> (whole a 9) 0) (address a 9) 0)))]
-    [print (Room.put! a (if (= (short a 5) 0) 0
-                          (write (address a 0) (whole a 1) (whole a 2) (list-size a 3) (flag a 4) (short a 5) (flag a 6))))]
-    [font (do (use-colors (address a 3) (list-size a 4))
-              (Room.put! a (if (= (short a 8) 0) 0
-                             (write-sprites (address a 0) (whole a 1) (whole a 2) (or-else (short a 5) 8) (or-else (short a 6) 8)
-                                            (flag a 7) (or-else (short a 8) 1) (flag a 9)))))]
-    [clip (clip (or-else (whole a 0) 0) (or-else (whole a 1) 0) (or-else (whole a 2) 240) (or-else (whole a 3) 136))]
-    [fget (let [i (whole a 0) bit (short a 1)]
-            (yes a (and (and (and (>= i 0) (< i 512)) (and (>= bit 0) (< bit 8)))
-                        (/= (bit-and (Room.byte (+ flags i)) (bit-shift-left 1 bit)) 0))))]
-    [fset (let [i (whole a 0) bit (short a 1)]
-            (when (and (and (>= i 0) (< i 512)) (and (>= bit 0) (< bit 8)))
-              (put-bits! flags (+ (* 8 i) bit) 1 (if (flag a 2) 1 0))))]
-    [mget (let [x (whole a 0) y (whole a 1)]
-            (Room.put! a (if (and (and (>= x 0) (< x 240)) (and (>= y 0) (< y 136))) (Room.byte (+ map-cells (+ (* y 240) x))) 0)))]
-    [mset (let [x (whole a 0) y (whole a 1)]
-            (when (and (and (>= x 0) (< x 240)) (and (>= y 0) (< y 136))) (Room.put-byte! (+ map-cells (+ (* y 240) x)) (whole a 2))))]
-    [peek (Room.put! a (peek (whole a 0) (short a 1)))]
-    [peek4 (Room.put! a (peek (whole a 0) 4))]
-    [peek2 (Room.put! a (peek (whole a 0) 2))]
-    [peek1 (Room.put! a (peek (whole a 0) 1))]
-    [poke (poke (whole a 0) (whole a 1) (short a 2))]
-    [poke4 (poke (whole a 0) (whole a 1) 4)]
-    [poke2 (poke (whole a 0) (whole a 1) 2)]
-    [poke1 (poke (whole a 0) (whole a 1) 1)]
-    [pmem (let [i (whole a 0) v (Room.get (+ a 1)) at (+ saved (* 4 i))]
-            (if (or (< i 0) (> i 255)) (Room.put! a 0)
-              (do (Room.put! a (signed at)) (unless (= v -1) (Room.put-word! at v)))))]
-    [memcpy (let [to (whole a 0) from (whole a 1) n (whole a 2)] (when (and (inside? to n) (inside? from n)) (Room.copy! to from n)))]
-    [memset (let [to (whole a 0) n (whole a 2)] (when (inside? to n) (Room.fill! to (whole a 1) n)))]
-    [sync (let [mask (or-else (whole a 0) 0) from (or-else (short a 1) 0) back (short a 2)]
-            (when (and (>= from 0) (< from 8)) (sync mask from (not (or (= back 0) (= back -1))))))]
-    [vbank (Room.put! a (vbank (short a 0)))]
-    [time (Room.put32! a (cast Float32 now))]
-    [tstamp (Room.put! a date)]
-    [trace (do (Room.print-text (address a 0)) (println ""))]
-    [exit (set! over 1)]
-    [sfx ()]
-    [music ()])
+  (functions [name f a at n]
+    [btn (-1) button
+      (let [i (whole a 0) pads (Room.word gamepads)]
+        (Room.put! a (cast Int (cast Int32 (if (< i 0) pads (bit-and pads (bit-shift-left 1 (bit-and i 31))))))))]
+    [btnp (-1 -1 -1) press (yes a (/= (pressed (whole a 0) (whole a 1) (whole a 2)) 0))]
+    [btnr (-1) button
+      (let [i (whole a 0) gone (bit-and pads-before (bit-not (Room.word gamepads)))]
+        (Room.put! a (cast Int (cast Int32 (if (< i 0) gone (bit-and gone (bit-shift-left 1 (bit-and i 31))))))))]
+    [key (-1) bool (let [k (whole a 0) keys (Room.word keyboard)] (yes a (if (< k 1) (/= keys 0) (held keys k))))]
+    [keyp (-1 -1 -1) bool (yes a (key-pressed (short a 0) (whole a 1) (whole a 2)))]
+    [keyr (-1) bool
+      (let [k (whole a 0) keys (Room.word keyboard)]
+        (yes a (if (< k 1) (in-one-not-other keys-before keys) (and (held keys-before k) (not (held keys k))))))]
+    [mouse no none (give-mouse (address a 0))]
+    [cls (0) none (do (forget-depths) (rect left top (- right left) (- bottom top) (color-of (or-else (short a 0) 0))))]
+    [pix (0 0 -1) whole
+      (let [x (whole a 0) y (whole a 1) c (short a 2)]
+        (if (>= c 0) (do (pixel! x y (color-of c)) (Room.put! a 0))
+          (Room.put! a (if (and (and (>= x 0) (< x 240)) (and (>= y 0) (< y 136))) (bits-at 0 (+ (* y 240) x) 4) 0))))]
+    [line (real real real real 0) none (line (real32 a 0) (real32 a 1) (real32 a 2) (real32 a 3) (color a 4))]
+    [rect (0 0 0 0 0) none (rect (whole a 0) (whole a 1) (whole a 2) (whole a 3) (color a 4))]
+    [rectb (0 0 0 0 0) none (rect-border (whole a 0) (whole a 1) (whole a 2) (whole a 3) (color a 4))]
+    [circ (0 0 0 0) none (ellipse (whole a 0) (whole a 1) (whole a 2) (whole a 2) (color a 3) true)]
+    [circb (0 0 0 0) none (ellipse (whole a 0) (whole a 1) (whole a 2) (whole a 2) (color a 3) false)]
+    [elli (0 0 0 0 0) none (ellipse (whole a 0) (whole a 1) (whole a 2) (whole a 3) (color a 4) true)]
+    [ellib (0 0 0 0 0) none (ellipse (whole a 0) (whole a 1) (whole a 2) (whole a 3) (color a 4) false)]
+    [tri (real real real real real real 0) none (triangle (real a 0) (real a 1) (real a 2) (real a 3) (real a 4) (real a 5) (color a 6))]
+    [trib (real real real real real real 0) none
+      (let [x0 (real32 a 0) y0 (real32 a 1) x1 (real32 a 2) y1 (real32 a 3) x2 (real32 a 4) y2 (real32 a 5) c (color a 6)]
+        (do (line x0 y0 x1 y1 c) (line x1 y1 x2 y2 c) (line x2 y2 x0 y0 c)))]
+    [rrect (0 0 0 0 0 0 real) none (round-rect (whole a 0) (whole a 1) (whole a 2) (whole a 3) (color a 4) (whole a 5) (real a 6) true)]
+    [rrectb (0 0 0 0 0 0 real) none (round-rect (whole a 0) (whole a 1) (whole a 2) (whole a 3) (color a 4) (whole a 5) (real a 6) false)]
+    [paint (0 0 0 -1) none
+      (let [border (bit-and (whole a 3) 255)]
+        (paint (whole a 0) (whole a 1) (color a 2) (if (= border 255) 255 (color-of border))))]
+    [ttri (real real real real real real real real real real real real 0 colors real real real depth) none
+      (let [least 1.1920928955078125e-7 z0 (real a 15) z1 (real a 16) z2 (real a 17)
+            near (and (flag a 18) (not (or (< z0 least) (or (< z1 least) (< z2 least)))))]
+        (do (use-colors (address a 13) (list-size a 14))
+            (corner! 0 (real a 0) (real a 1) (real a 6) (real a 7) (if near z0 1.0))
+            (corner! 1 (real a 2) (real a 3) (real a 8) (real a 9) (if near z1 1.0))
+            (corner! 2 (real a 4) (real a 5) (real a 10) (real a 11) (if near z2 1.0))
+            (textured (whole a 12) near)))]
+    [spr (0 0 0 colors 1 0 0 1 1) none
+      (do (use-colors (address a 3) (list-size a 4))
+          (sprite (whole a 0) (whole a 1) (whole a 2) (or-else (whole a 8) 1) (or-else (whole a 9) 1)
+                  (or-else (whole a 5) 1) (or-else (whole a 6) 0) (or-else (whole a 7) 0)))]
+    [map (0 0 30 17 0 0 colors 1 nothing) none
+      (do (use-colors (address a 6) (list-size a 7))
+          (tile-map (or-else (whole a 0) 0) (or-else (whole a 1) 0) (or-else (whole a 2) 30) (or-else (whole a 3) 17)
+                    (whole a 4) (whole a 5) (or-else (short a 8) 1) (if (> (whole a 9) 0) (address a 9) 0)))]
+    [print (text 0 0 15 flag 1 flag) whole
+      (Room.put! a (if (= (short a 5) 0) 0
+                     (write (address a 0) (whole a 1) (whole a 2) (list-size a 3) (flag a 4) (short a 5) (flag a 6))))]
+    [font (text 0 0 colors 8 8 flag 1 flag) whole
+      (do (use-colors (address a 3) (list-size a 4))
+          (Room.put! a (if (= (short a 8) 0) 0
+                         (write-sprites (address a 0) (whole a 1) (whole a 2) (or-else (short a 5) 8) (or-else (short a 6) 8)
+                                        (flag a 7) (or-else (short a 8) 1) (flag a 9)))))]
+    [clip (0 0 240 136) none (clip (or-else (whole a 0) 0) (or-else (whole a 1) 0) (or-else (whole a 2) 240) (or-else (whole a 3) 136))]
+    [fget (0 0) bool
+      (let [i (whole a 0) bit (short a 1)]
+        (yes a (and (and (and (>= i 0) (< i 512)) (and (>= bit 0) (< bit 8)))
+                    (/= (bit-and (Room.byte (+ flags i)) (bit-shift-left 1 bit)) 0))))]
+    [fset (0 0 flag) none
+      (let [i (whole a 0) bit (short a 1)]
+        (when (and (and (>= i 0) (< i 512)) (and (>= bit 0) (< bit 8)))
+          (put-bits! flags (+ (* 8 i) bit) 1 (if (flag a 2) 1 0))))]
+    [mget (0 0) whole
+      (let [x (whole a 0) y (whole a 1)]
+        (Room.put! a (if (and (and (>= x 0) (< x 240)) (and (>= y 0) (< y 136))) (Room.byte (+ map-cells (+ (* y 240) x))) 0)))]
+    [mset (0 0 0) none
+      (let [x (whole a 0) y (whole a 1)]
+        (when (and (and (>= x 0) (< x 240)) (and (>= y 0) (< y 136))) (Room.put-byte! (+ map-cells (+ (* y 240) x)) (whole a 2))))]
+    [peek (0 8) whole (Room.put! a (peek (whole a 0) (short a 1)))]
+    [peek4 (0) whole (Room.put! a (peek (whole a 0) 4))]
+    [peek2 (0) whole (Room.put! a (peek (whole a 0) 2))]
+    [peek1 (0) whole (Room.put! a (peek (whole a 0) 1))]
+    [poke (0 0 8) none (poke (whole a 0) (whole a 1) (short a 2))]
+    [poke4 (0 0) none (poke (whole a 0) (whole a 1) 4)]
+    [poke2 (0 0) none (poke (whole a 0) (whole a 1) 2)]
+    [poke1 (0 0) none (poke (whole a 0) (whole a 1) 1)]
+    [pmem (0 word) word
+      (let [i (whole a 0) v (Room.get (+ a 1)) at (+ saved (* 4 i))]
+        (if (or (< i 0) (> i 255)) (Room.put! a 0)
+          (do (Room.put! a (signed at)) (unless (= v -1) (Room.put-word! at v)))))]
+    [memcpy (0 0 0) none (let [to (whole a 0) from (whole a 1) n (whole a 2)] (when (and (inside? to n) (inside? from n)) (Room.copy! to from n)))]
+    [memset (0 0 0) none (let [to (whole a 0) n (whole a 2)] (when (inside? to n) (Room.fill! to (whole a 1) n)))]
+    [sync (0 0 flag) none
+      (let [mask (or-else (whole a 0) 0) from (or-else (short a 1) 0) back (short a 2)]
+        (when (and (>= from 0) (< from 8)) (sync mask from (not (or (= back 0) (= back -1))))))]
+    [vbank (-1) whole (Room.put! a (vbank (short a 0)))]
+    [time () real (Room.put32! a (cast Float32 now))]
+    [tstamp () whole (Room.put! a date)]
+    [trace (text) none (do (Room.print-text (address a 0)) (println ""))]
+    [exit () none (set! over 1)]
+    [sfx () none ()]
+    [music () none ()])
 
   ; ================================================================ a frame
 
@@ -832,11 +948,10 @@
 
   ; Bank 1 is over bank 0, but where it has its clear color. A cartridge can change the colors on the way.
   (defn draw []
-    (let [row 0 lines (Wasm.export "SCN") edges (Wasm.export "BDR")
-          call (fn [f n] (when (>= f 0) (do (Room.put! (Wasm.stack) n) (run f))))]
+    (let [row 0 lines (named "SCN") edges (named "BDR")]
       (while (< row 144)
-        (do (call edges row)
-            (cond (= row 0) (call lines 0) (and (> row 4) (< row 140)) (call lines (- row 4)) ())
+        (do (run-with edges row)
+            (cond (= row 0) (run-with lines 0) (and (> row 4) (< row 140)) (run-with lines (- row 4)) ())
             (when (and (>= row 4) (< row 140))
               (let [a (video 0) b (video 1) i 0 clear (bit-and (Room.byte (+ b clear-color)) 15)
                     y (- row 4) xa (column-of a) xb (column-of b) la (* 240 (row-of a y)) lb (* 240 (row-of b y)) to (+ picture (* 960 y))
@@ -852,6 +967,12 @@
                         (do (Room.put-word! (+ to (* 4 i)) (Room.word (+ shown (* 4 c)))) (set! i (+ i 1))))))))
             (set! row (+ row 1))))))
 
+  (defn start-lua []
+    (do (Lua.seed! date)
+        (Lua.main &(the (Fn [Int Int Int] Int) (fn [f at n] (serve-lua f at n))))
+        (check-lua)
+        (when (and (= over 0) (= (named "TIC") -1)) (set! over 2))))
+
   ; pads: 4 of them, 8 bits each: up down left right A B X Y. mouse and keys: as in the memory of the console, for
   ; the mouse x + 8, y + 4, and its three buttons, and for the keys the numbers of up to four.
   (sig frame (Fn [Int Int Int Float64 Int] Unit))
@@ -860,8 +981,8 @@
       (do (Room.put-word! gamepads pads) (Room.put-word! mouse-state mouse) (Room.put-word! keyboard keys)
           (set! now ms) (set! date seconds) (set! synced 0)
           (count-frames)
-          (when (= started 0) (do (set! started 1) (run (Wasm.export "BOOT"))))
-          (run (Wasm.export "TIC"))
+          (when (= started 0) (do (set! started 1) (when in-lua (start-lua)) (run (named "BOOT"))))
+          (run (named "TIC"))
           (set! pads-before pads) (set! keys-before keys)
           (draw))))
 )

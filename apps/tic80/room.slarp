@@ -1,16 +1,18 @@
-; All the memory that a WebAssembly module and its host can touch. This is the only file of the
+; All the memory that a cartridge and its host can touch. This is the only file of the
 ; runner with raw pointers: every index is cut to the size of what it points into, so
 ; whatever the code that uses it does, it stays in here. It needs no allocator.
 
 (defmodule Room
   (sealed)
-  (private memory cells files at-memory)
+  (private memory cells kinds files at-memory)
 
   ; What the module sees as its memory, and from 0x40000 as much again for the host. The 8 bytes
   ; after it are for a wide access to the last one.
   (def memory (static Byte 524296))
-  ; Code, tables and the stack of the interpreter. The last 32768, from 0x78000, are for the host.
-  (def cells (static Int 524288))
+  ; Code, tables and the stack of an interpreter. The 32768 from 0x78000 are for the host, and what is after
+  ; them is only for Lua.
+  (def cells (static Int 1048576))
+  (def kinds (static Byte 1048576))    ; for Lua: what is in each cell
   ; The file that was loaded. The last byte of this and of memory is never written, and stays 0.
   (def files (static Byte 2097153))
 
@@ -85,17 +87,44 @@
   ; 64 bits each. A Float32 is in the lower half, and what is in the upper half then means nothing.
 
   (sig get (Fn [Int] Int))
-  (defn get [i] (Pointer.get cells (bit-and i 0x7FFFF)))
+  (defn get [i] (Pointer.get cells (bit-and i 0xFFFFF)))
   (sig put! (Fn [Int Int] Unit))
-  (defn put! [i v] (Pointer.set! cells (bit-and i 0x7FFFF) v))
+  (defn put! [i v] (Pointer.set! cells (bit-and i 0xFFFFF) v))
   (sig get32 (Fn [Int] Float32))
-  (defn get32 [i] (Pointer.get (Pointer.at Float32 (Pointer.address cells)) (* 2 (bit-and i 0x7FFFF))))
+  (defn get32 [i] (Pointer.get (Pointer.at Float32 (Pointer.address cells)) (* 2 (bit-and i 0xFFFFF))))
   (sig put32! (Fn [Int Float32] Unit))
-  (defn put32! [i v] (Pointer.set! (Pointer.at Float32 (Pointer.address cells)) (* 2 (bit-and i 0x7FFFF)) v))
+  (defn put32! [i v] (Pointer.set! (Pointer.at Float32 (Pointer.address cells)) (* 2 (bit-and i 0xFFFFF)) v))
   (sig get64 (Fn [Int] Float64))
-  (defn get64 [i] (Pointer.get (Pointer.at Float64 (Pointer.address cells)) (bit-and i 0x7FFFF)))
+  (defn get64 [i] (Pointer.get (Pointer.at Float64 (Pointer.address cells)) (bit-and i 0xFFFFF)))
   (sig put64! (Fn [Int Float64] Unit))
-  (defn put64! [i v] (Pointer.set! (Pointer.at Float64 (Pointer.address cells)) (bit-and i 0x7FFFF) v))
+  (defn put64! [i v] (Pointer.set! (Pointer.at Float64 (Pointer.address cells)) (bit-and i 0xFFFFF) v))
+
+  ; With its kind, a cell can hold any value of Lua.
+  (sig kind (Fn [Int] Int))
+  (defn kind [i] (cast Int (Pointer.get kinds (bit-and i 0xFFFFF))))
+  (sig put-kind! (Fn [Int Int] Unit))
+  (defn put-kind! [i k] (Pointer.set! kinds (bit-and i 0xFFFFF) (cast Byte k)))
+  (sig put-as! (Fn [Int Int Int] Unit))
+  (defn put-as! [i k v] (do (put-kind! i k) (put! i v)))
+  (sig move! (Fn [Int Int] Unit))
+  (defn move! [to from] (put-as! to (kind from) (get from)))
+
+  ; Both for n cells. They do nothing if there are not that many.
+  (sig cells? (Fn [Int Int] Bool))
+  (defn cells? [i n] (and (and (>= i 0) (<= i 1048576)) (and (>= n 0) (<= n (- 1048576 i)))))
+  (sig clear-cells! (Fn [Int Int] Unit))
+  (defn clear-cells! [to n]
+    (when (cells? to n)
+      (let [i 0]
+        (while (< i n) (do (Pointer.set! kinds (+ to i) 0u8) (Pointer.set! cells (+ to i) 0) (set! i (+ i 1)))))))
+  (sig copy-cells! (Fn [Int Int Int] Unit))
+  (defn copy-cells! [to from n]                ; from the first on, so they can overlap if to is before from
+    (when (and (cells? to n) (cells? from n))
+      (let [i 0]
+        (while (< i n)
+          (do (Pointer.set! kinds (+ to i) (Pointer.get kinds (+ from i)))
+              (Pointer.set! cells (+ to i) (Pointer.get cells (+ from i)))
+              (set! i (+ i 1)))))))
 
   ; ---------------------------------------------------------------- the file
 
@@ -112,6 +141,13 @@
                                         (= (file (+ i n)) (cast Int (Pointer.get text n)))))
             (set! n (+ n 1)))
           (and (= n length) (= (Pointer.get text n) 0u8)))))
+
+  ; Put a literal in memory, without its 0, and give its length.
+  (sig put-text! (Fn [Int (Ptr Byte)] Int))
+  (defn put-text! [to text]
+    (let [n 0]
+      (do (while (/= (Pointer.get text n) 0u8) (do (put-byte! (+ to n) (cast Int (Pointer.get text n))) (set! n (+ n 1))))
+          n)))
 
   ; ---------------------------------------------------------------- text, up to a 0
 

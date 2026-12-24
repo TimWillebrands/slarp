@@ -15,12 +15,13 @@ Language
 - [Modules](modules.md): `defmodule`, `use`, `private`, `sealed`, and what a name means
 - [Macros](macros.md): code that writes code, in the compiler
 - [Library](library.md): every function in `std/`
-- [C and raw memory](c.md): calling C, being called by it, pointers, instructions, your own allocator, code you do not trust
+- [C and raw memory](c.md): calling C, being called by it, pointers, instructions, your own allocator
+- [Safe code](safe-code.md): run code that you do not trust, such as a plugin
 - [Without an operating system](freestanding.md): what a kernel or a driver needs, and what is not there yet
 
 Plans
 
-- [An operating system](os.md): the design of the one that Slarp is meant for, what there is of it in [`slarpos/`](../slarpos), and what is open
+- [An operating system](os.md): the design of the system that Slarp is meant for, how much of it [`slarpos/`](../slarpos) has, and the open questions
 
 Look up
 

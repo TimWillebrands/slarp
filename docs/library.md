@@ -1,11 +1,15 @@
 # Library
 
-`(include "std.slarp")` gives you everything on this page, except for
-[running programs](#running-programs), which is `process.slarp`, and
-[files and programs for safe code](#files-and-programs-for-safe-code), which is `system.slarp`. It is ordinary Slarp in [`std/`](../std), thin over C. What you do not use does not end up in your program.
+`(include "std.slarp")` gives you most of this page. The library is ordinary Slarp in [`std/`](../std), a thin
+layer over C. What you do not use does not end up in your program.
 
-`std.slarp` is `malloc.slarp`, the allocator, and `core.slarp`, the rest. With
-[your own allocator](c.md#your-own-allocator), include only `core.slarp`.
+| Include | For | Needs |
+| --- | --- | --- |
+| `std.slarp` | Everything here that the rows below do not have. It is `malloc.slarp`, the allocator, and `core.slarp` | |
+| `core.slarp` | The same, without an allocator | [Your own allocator](c.md#your-own-allocator) |
+| `process.slarp` | [Running programs](#running-programs) | `std.slarp` before it |
+| `cmd.slarp` | [Running programs without allocating](#without-allocating) | Nothing |
+| `system.slarp` | [Files and programs for safe code](#files-and-programs-for-safe-code) | `std.slarp` before it |
 
 ## Arrays
 
@@ -74,12 +78,12 @@ cannot be a bare reference, because it is a variable that changes. A struct with
 ## Maybe
 
 A value that can be missing: `(deftype (Maybe a) Nothing (Just [a]))`. Look inside with
-[`match`](data-types.md#match), or use these. Both take the `Maybe`. To keep it, pass `@&m`.
+[`match`](data-types.md#match), or use these. All three take the `Maybe`. To keep it, pass `@&m`.
 
 | Function | Type | |
 | --- | --- | --- |
 | `Maybe.or` | `(Fn [(Maybe a) a] a)` | What is in it, or else the second |
-| `Maybe.map` | `(Fn [(Maybe a) (Fn [a] b)] (Maybe b))` | Applies the function to what is in it. That gets the value itself, not a reference as in `Array.map` |
+| `Maybe.map` | `(Fn [(Maybe a) (Fn [a] b)] (Maybe b))` | Applies the function to what is in it. The function gets the value itself, not a reference as in `Array.map` |
 | `Maybe.ok-or` | `(Fn [(Maybe a) e] (Result a e))` | What is in it as a [`Result`](#result), or else the second as the reason |
 
 ```clojure
@@ -100,7 +104,7 @@ A value that can be missing: `(deftype (Maybe a) Nothing (Just [a]))`. Look insi
 
 There are two kinds. A literal such as `"hi"` is a *C string*: a `(Ptr Byte)` that ends in
 a 0 byte and never changes. A *String* is an `(Array Byte)`: it has a length, can grow, and
-is freed like any array. Text is bytes, there is no notion of Unicode.
+is freed like any array. Text is bytes: the library does not know Unicode.
 
 | Function | Type | |
 | --- | --- | --- |
@@ -165,8 +169,8 @@ for a signed integer, `(print-uint (cast UInt64 x))` for an unsigned one and
 `(print-float (cast Float64 x))` for a `Float32`. All three leave the cursor on
 the same line. Add `(println "")` for a newline.
 
-The built-in `(show &x)` gives the same as an `(Array Byte)`, for a value of any type. It takes
-every width as it is, and all digits of a float that matter.
+The built-in `(show &x)` gives a value of any type as text, in an `(Array Byte)`. It takes
+every width without a cast, and writes all digits of a float that matter.
 
 Output is not buffered. Every call goes to the system, so build a String first if you
 print a lot.
@@ -178,7 +182,7 @@ For what C hands you. [C and raw memory](c.md#raw-memory) has the built-in forms
 | Function | Type | |
 | --- | --- | --- |
 | `Pointer.null?` | `(Fn [(Ptr a)] Bool)` | Is it the null of C? |
-| `Pointer.null` | `(Fn [] (Ptr a))` | That null. What it points to follows from where it goes, or from `(the (Ptr Int) (Pointer.null))` |
+| `Pointer.null` | `(Fn [] (Ptr a))` | That null. Its type follows from where you use it, or from `(the (Ptr Int) (Pointer.null))` |
 | `Pointer.eq` | `(Fn [(Ptr a) (Ptr a)] Bool)` | Do they point to the same place? |
 
 ## Input and files
@@ -190,7 +194,7 @@ For what C hands you. [C and raw memory](c.md#raw-memory) has the built-in forms
 | `read-fd` | `(Fn [Int] (Array Byte))` | From an open file descriptor |
 | `write-file` | `(Fn [(Ptr Byte) (Ref (Array Byte))] Bool)` | Creates or replaces it. False if that fails |
 
-A read error halfway looks like the end of the file. [Safe code](c.md#safe-code) cannot use these: see
+A read error halfway looks like the end of the file. [Safe code](safe-code.md) cannot use these: see
 [Files and programs for safe code](#files-and-programs-for-safe-code).
 
 ## Stopping
@@ -207,9 +211,9 @@ What was asked for, or why it could not be given: `(deftype (Result a e) (Ok [a]
 The reason is a value of a type you choose, so whoever gets it can decide what to do. Use
 `panic` for what should never happen, and a `Result` for what can.
 
-`(try [x (f) y (g x)] body)` is `body` with `x` and `y` what is in the `Ok` of `(f)` and
-`(g x)`. The first that is an `Err` is the answer instead, and nothing after it runs. So
-`body` gives a `Result` too, with the same type of reason.
+`(try [x (f) y (g x)] body)` gives `body`, where `x` and `y` are what is in the `Ok` of `(f)` and
+`(g x)`. The first of these that is an `Err` is the answer instead, and nothing after it runs. So
+`body` has to give a `Result` too, with the same type of reason.
 
 ```clojure
 (include "std.slarp")
@@ -291,7 +295,7 @@ can `set!` the locals around it, which a `fn` cannot.
 
 `(include "process.slarp")`, after `std.slarp`, runs other programs. Write a command as you
 would type it, and get a value: a `Command`. There is no shell in between. Every word is
-one argument exactly as it is, so a space or a `*` in a file name is just that.
+one argument exactly as it is, so a space or a `*` in a file name has no special meaning.
 
 ```clojure
 (include "std.slarp")
@@ -319,8 +323,8 @@ carp
 | --- | --- |
 | A name: `ls`, `-O2`, `src/x.c` | That text |
 | A whole number: `7`, `-3` | Its value in decimal. `007` and `0x7` are both `7`: write `"007"` to keep the zeroes |
-| `"a string"` | That text, for what a name cannot be: with a space, `;`, quotes or brackets, a `.` in a number, or `&`, `@`, `%`, `'` or a backtick in front |
-| Anything else | Slarp that gives a String, which becomes one word: `(Int.to-string n)`, or `@&s` to keep `s` |
+| `"a string"` | That text. For what cannot be a name: text with a space, `;`, quotes or brackets, with a `.` in a number, or with `&`, `@`, `%`, `'` or a backtick in front |
+| Anything else | An expression that gives a String, which becomes one word: `(Int.to-string n)`, or `@&s` to keep `s` |
 
 | Form | Gives | |
 | --- | --- | --- |
@@ -330,7 +334,7 @@ carp
 
 | Function | Type | |
 | --- | --- | --- |
-| `Command.run` | `(Fn [Command] Int)` | Exit code, or 128 and the signal that stopped it. Of the last program in a pipe. 127 if it could not be started, which it also says on stderr |
+| `Command.run` | `(Fn [Command] Int)` | Exit code, or 128 plus the signal that stopped it. In a pipe, that of the last program. 127 if it could not be started, which is also reported on stderr |
 | `Command.capture` | `(Fn [Command] Capture)` | The same, and what it wrote to stdout: `Capture.code` and `Capture.text` |
 | `Command.output` | `(Fn [Command] (Result (Array Byte) Int))` | What it wrote to stdout if it ended with 0, or else how it ended. For [`try`](#result) |
 | `Command.exec` | `(Fn [Command] Unit)` | Becomes the command. Only returns if that fails |
@@ -340,13 +344,13 @@ carp
 The programs get the stdin and stderr of your program, and its stdout unless you capture
 that. `cmd-timeout` stops them after a number of seconds, as below.
 
-The rest of the file supports these: `Command.start`, `Command.wait`, `Command.exec-words`
+The other functions in the file support these: `Command.start`, `Command.wait`, `Command.exec-words`
 and `Command.close`.
 
 ### Without allocating
 
-`(include "cmd.slarp")` is what `process.slarp` is built on, after
-[nob.h](https://github.com/tsoding/nob.h). It does not need `std.slarp`: it allocates
+`process.slarp` is built on `cmd.slarp`, which follows [nob.h](https://github.com/tsoding/nob.h).
+You can use it by itself, with `(include "cmd.slarp")`. It does not need `std.slarp`: it allocates
 nothing, so the compiler itself can use it. You collect the words of one command at a time
 in a buffer, then run it.
 
@@ -370,11 +374,11 @@ hi
 | `cmd-more` | `(Fn [(Ptr Byte)] Unit)` | Adds text to the end of the last argument |
 | `cmd-get` | `(Fn [Int] (Ptr Byte))` | An argument, as it is now |
 | `cmd-reset` | `(Fn [] Unit)` | Forgets them. Starting the command does too |
-| `cmd-run` | `(Fn [] Int)` | `cmd-log`, start and wait. Exit code, or 128 and the signal |
+| `cmd-run` | `(Fn [] Int)` | `cmd-log`, start and wait. Exit code, or 128 plus the signal |
 | `cmd-log` | `(Fn [] Unit)` | Shows the command on stderr |
 | `cmd-start` | `(Fn [Int Int Int] Int)` | Starts it with these file descriptors as stdin, stdout and stderr. Process id |
 | `cmd-wait` | `(Fn [Int] Int)` | Waits for a process id. Exit code, as `cmd-run` |
-| `cmd-wait-pid` | `(Fn [Int] Int)` | Same, but returns which one it was. -1 waits for any. The exit code is in `cmd-code` |
+| `cmd-wait-pid` | `(Fn [Int] Int)` | Same, but returns which process it was. -1 waits for any. The exit code is in `cmd-code` |
 | `cmd-exec` | `(Fn [] Unit)` | Becomes the command. Only returns if that fails |
 | `pipe-open` | `(Fn [] Unit)` | Makes a pipe: write to `pipe-in`, read from `pipe-out`. Neither is 0, 1 or 2 |
 | `file-open` `file-create` | `(Fn [(Ptr Byte)] Int)` | File descriptor to read, or to write a new file. -1 if that fails. Never 0, 1 or 2, also if the program was started without one of those |
@@ -385,14 +389,14 @@ hi
 Set `cmd-timeout` to a number of seconds to stop programs that take longer. [`nob.slarp`](../nob.slarp)
 is a larger example.
 
-The rest of the file supports these: `cmd-put`, `cmd-streams`, `cmd-stream`, `cmd-above`,
+The other functions in the file support these: `cmd-put`, `cmd-streams`, `cmd-stream`, `cmd-above`,
 `cmd-raise`, `cmd-int` and `pipe-fd`.
 
 ## Files and programs for safe code
 
-`(include "system.slarp")`, after `std.slarp`, has the outside world as values. [Safe code](c.md#give-it-something-to-work-with) can do nothing with
-files and programs by itself, only what a `Files` or a `Programs` that your code gave it allows. Every operation
-gives a [`Result`](#result), for `try`. Your own code can use all of it too, and it includes `process.slarp`.
+`(include "system.slarp")`, after `std.slarp`, has values that stand for a part of the outside world. [Safe code](safe-code.md#give-it-something-to-work-with) can do
+nothing with files and programs by itself. It can only do what a `Files` or a `Programs` allows that your code gave it. Every operation
+gives a [`Result`](#result), for `try`. Your own code can use all of this too. The file includes `process.slarp`.
 
 ### Files
 
@@ -406,8 +410,8 @@ A `Files` is one directory and all that is in it.
 | `Files.read` | `(Result (Array Byte) System.Problem)` | `(Files.read &files "a.txt")`: all of that file |
 | `Files.write` | `(Result Int System.Problem)` | `(Files.write &files "a.txt" &s)`: creates or replaces it, and says how many bytes |
 
-A path is a literal, or a `(Ref (Array Byte))` if you put it together. These are macros, except `Files.read-only`, so to pass one on you
-wrap it: `(fn [name] (Files.read files name))`.
+A path is a literal, or a `(Ref (Array Byte))` if your program builds it. These are macros, except `Files.read-only`, so to pass one to a
+function you wrap it: `(fn [name] (Files.read files name))`.
 
 ```clojure
 (include "std.slarp")
@@ -433,26 +437,26 @@ wrap it: `(fn [name] (Files.read files name))`.
 
 Where a `Files` ends:
 
-- A path is names with a `/` in between. One that is empty, begins or ends with `/`, or has `.` or `..` in it is `Outside`, also when it would
-  come out right.
-- No symlink is followed, wherever it leads, whoever made it and whenever: the program holds the directory open, and goes from
-  there one name at a time, asking the system each time not to follow a link. There is no moment between looking and opening.
+- A path is one or more names with a `/` in between. A path that is empty, that begins or ends with `/`, or that has `.` or `..` as a name gives
+  `Outside`, also when it would lead to a place in the directory.
+- No symlink is followed, wherever it leads, whoever made it and whenever. The program holds the directory open and opens one name at a time from
+  there, each time asking the system not to follow a link. So there is no moment between checking and opening.
   Only the path that you give to `Files.open` can have links in it.
-- It is the directory that was opened, not its path. If somebody moves that elsewhere, a `Files` goes along.
-- A hard link is no symlink but another name for the same file. If somebody puts one to a file outside in the directory, that
-  file is in there, to read and to write. The same goes for what is mounted in there, and for a device or a pipe with a name. Safe code cannot make
+- A `Files` stands for the directory that was opened, not for its path. If somebody moves that directory, the `Files` goes along.
+- A hard link is not a symlink but another name for the same file. If somebody puts a hard link to an outside file in the directory, a `Files` can
+  read and write that file. The same goes for what is mounted in there, and for a device or a pipe with a name. Safe code cannot make
   any of these with a `Files`.
-- `Files.write` empties the file first. If the disk is full halfway, it says `Denied` and part of it is gone.
-- Listing, deleting, renaming, and making directories are not there yet.
+- `Files.write` empties the file first. If the disk fills up halfway, it gives `Denied`, and part of the contents is missing.
+- A `Files` cannot list, delete or rename files, or make directories yet.
 
 A `Files` cannot be copied with `@`: it owns the open directory, and closes that when it [is dropped](ownership.md#run-code-when-a-value-is-dropped). Lend it with
-`&`. `(show &files)` is only `<Files.Files>`, and a `sig` outside the library cannot name the type, so leave that out.
+`&`. `(show &files)` is only `<Files.Files>`. A `sig` outside the library cannot name the type, so leave the `sig` out.
 
-It works on arm64 macOS and arm64 Linux, where the numbers it needs are known. On another system `Files.open` is `Denied`.
+`Files` works on arm64 macOS and arm64 Linux, where the library knows the numbers of the system. On another system `Files.open` gives `Denied`.
 
 ### Programs
 
-A `Programs` has the words that every command has to begin with.
+A `Programs` holds the words that every command has to begin with.
 
 | Function | Gives | |
 | --- | --- | --- |
@@ -479,11 +483,11 @@ A `Programs` has the words that every command has to begin with.
 ```
 
 - In a [pipe](#running-programs) every program has to be allowed. The first word is compared as it is: `/bin/echo` is not `echo`.
-- A program that you allow can do all that you can, with any arguments that come after your words. It does not know of a
-  `Files`. Many programs can start others or write files: `find -exec`, `git log --output=x`, and any shell. So choose one that cannot.
-- It gets nothing on stdin, and your environment, current directory and stderr. `cmd-timeout` stops it.
+- A program that you allow can do all that you can, with any arguments that come after your words. A `Files` does not limit
+  it. Many programs can start others or write files: `find -exec`, `git log --output=x`, and any shell. So choose one that cannot.
+- The program gets nothing on stdin. It does get your environment, current directory and stderr. `cmd-timeout` stops it.
 - If the system has no room for another process or pipe, your program stops, as with `run`.
-- A `Programs` is only words, so it can be copied with `@`. That gives nobody more than there was.
+- A `Programs` is only words, so it can be copied with `@`. The copy allows no more than the original.
 
 ### Why not
 
@@ -495,6 +499,6 @@ A `System.Problem` says why something was not done. Match on it, or pass it on.
 | `(System.Problem.Link path)` | There is a symlink in it |
 | `(System.Problem.Missing path)` | Nothing there |
 | `(System.Problem.ReadOnly path)` | This `Files` cannot write |
-| `(System.Problem.Denied path)` | The system does not do it: no permission, a directory instead of a file or the other way around, a full disk |
-| `(System.Problem.NotAllowed program)` | This `Programs` is not for that |
+| `(System.Problem.Denied path)` | The system refused: no permission, a directory instead of a file or the other way around, a full disk |
+| `(System.Problem.NotAllowed program)` | This `Programs` does not allow that program |
 | `(System.Problem.Failed code)` | The program ran, and ended with this exit code. 127 if it could not be started |

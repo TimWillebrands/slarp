@@ -2,8 +2,8 @@
 
 ## Types are inferred
 
-You can leave out every type. The compiler looks at what the body does with a parameter,
-and at what comes out.
+You can leave out every type. The compiler infers them from what the body does with each
+parameter, and from what it returns.
 
 `(defn double [x] (* x 2))` must be a `(Fn [Int] Int)`, because `2` is an `Int`
 and both operands must have the same type. With `2.0` it takes and returns a `Float64`.
@@ -21,13 +21,13 @@ it gives a better error. A `sig` is a promise: a body that does not keep it is r
 x.slarp:2: error: expected Bool, got Int
 ```
 
-Sometimes nothing decides a type, such as that of an empty array nobody uses. Then say it:
-`(the (Array Int) [])`.
+Sometimes nothing decides a type, as with an empty array that nobody uses. Then say it with
+`the`: `(the (Array Int) [])`.
 
 ## Generic functions
 
-What the body leaves open makes the function generic. In a type, a lowercase name stands
-for any type.
+If the body leaves a type open, the function is generic. In a type that you write, a
+lowercase name stands for any type.
 
 ```clojure
 (include "std.slarp")
@@ -54,13 +54,13 @@ for any type.
 yo!7
 ```
 
-`last` came out as `(Fn [(Ref (Array a))] (Ref a))` without being told. Data types can be
-[generic](data-types.md#generic-types) too. In a `sig` they get their arguments: `(Maybe a)`.
+The compiler inferred `(Fn [(Ref (Array a))] (Ref a))` for `last`. Data types can be
+[generic](data-types.md#generic-types) too. In a `sig` you write their arguments: `(Maybe a)`.
 
-Every type you use it with gets its own compiled copy, as in Rust or C++. There is no
-cost when it runs. It also means that some rules are only checked per copy: ownership, what
-can be stored in an array, and whether a type supports arithmetic or comparison. The error then
-says which copy, and who asked for it.
+The compiler makes a copy of a generic function for every type you use it with, as Rust and
+C++ do. So being generic costs nothing when the program runs. It also means that some rules are only
+checked per copy: ownership, what can be stored in an array, and whether a type supports arithmetic
+or comparison. The error then says which copy it is about, and which line asked for that copy.
 
 ```clojure
 (include "std.slarp")
@@ -78,7 +78,7 @@ Limits:
 
 - A local is not generic. `(let [id (fn [x] x)] ...)` works for one type.
 - `main`, `alloc` and `dealloc` cannot be generic.
-- A function that calls itself with ever new types is rejected.
+- The compiler rejects a function that calls itself with ever new types.
 
 ## Functions are values
 
@@ -109,7 +109,7 @@ A `fn` captures what it uses from around it:
 | What | Happens |
 | --- | --- |
 | Plain data | Copied in. A later `set!` outside does not change it inside |
-| Managed values | Moved in. The closure owns them now, and frees them |
+| Managed values | Moved in. The closure then owns them, and frees them |
 | References | Copied in. The closure [borrows](ownership.md#hold-a-reference) from the same place, so it cannot outlive that |
 
 A closure can be called many times, so its captures stay in it. Use them as `&x`, or copy
@@ -152,21 +152,21 @@ To look at something without taking it, make a reference first and capture that:
 143
 ```
 
-With `&prices` inside the `fn` instead, `prices` itself would be captured, so it would have
-moved in.
+If the `fn` used `&prices` instead, it would capture `prices` itself, and `prices` would move
+into the closure.
 
-A closure can return a reference that it captured, but not one to what it owns: that would
-be gone when the closure is. To return a reference into an array, capture a reference to it.
+A closure can return a reference that it captured, but not one to what it owns, because that
+is gone when the closure is. To return a reference into an array, capture a reference to it.
 
-A function value is [managed](ownership.md), like an array. Passing `f` moves it, calling `(f x)`
-only borrows it. Library functions such as `Array.map` take the function: to use it
-again, pass `@&f`. Only a `fn` that captures something allocates.
+A function value is [managed](ownership.md), like an array. Passing `f` moves it. Calling `(f x)`
+only borrows it. Library functions such as `Array.map` take the function, so pass `@&f` if you want
+to use it again. Only a `fn` that captures something allocates.
 
 If a `fn` inside a `fn` needs a managed capture, give it a copy of its own:
 `(let [mine @&xs] (fn [] ...))`.
 
-When inference sees a parameter being called, it assumes a function, not a reference to
-one. If you do want to pass `&f`, write a `sig`:
+When the compiler sees a call of a parameter, it infers a function, not a reference to one.
+If you do want to pass `&f`, write a `sig`:
 
 ```clojure
 (include "std.slarp")

@@ -1,16 +1,18 @@
 # SlarpOS
 
 An operating system for the Raspberry Pi 4, all of it in Slarp: the kernel, the driver of the screen, the C functions that a program
-expects, the shell, the compiler that runs on it, and the script that builds and tests it. For now the Pi is the one of QEMU.
+expects, the shell, the compiler that runs on it, and the script that builds and tests it. For now it only ran on the Pi that QEMU emulates.
+
+Make `./slarp` first, as in [Start](../docs/start.md#run-your-first-program). You also need `ld.lld` and QEMU 9 or later: `brew install lld qemu`,
+or the packages `lld-23` and `qemu-system-arm`. Run these from the root of the repository:
 
 ```sh
-brew install lld qemu            # next to the LLVM that Slarp needs
 ./slarpos/build.slarp run        # a window with the screen, and this terminal is the serial port with the keys
 ./slarpos/build.slarp serial     # without a window. Ctrl-A x stops the emulator
 ./slarpos/build.slarp test       # play the sessions in tests/
 ```
 
-What you type goes in the terminal, not in the window: there is no driver for USB.
+Type in the terminal, not in the window: there is no driver for USB.
 
 ```text
 /> ls examples
@@ -27,7 +29,7 @@ What you type goes in the terminal, not in the window: there is no driver for US
 /> off
 ```
 
-The design is in [`docs/os.md`](../docs/os.md), with what is different here and what is not there yet.
+The design is in [`docs/os.md`](../docs/os.md). That page also says where SlarpOS differs from it, and what is not there yet.
 
 ## What is where
 
@@ -36,14 +38,14 @@ The design is in [`docs/os.md`](../docs/os.md), with what is different here and 
 | `kernel.slarp` | The kernel starts here. It includes the rest, and has its allocator | Yes |
 | `calls.slarp` | The numbers that the kernel and the apps agree on | |
 | `core/` | What touches the machine: the first instructions, the table of vectors, page tables, serial port, clock, screen. In sealed modules | Yes |
-| `kernel/` | The rest of the kernel: the loop, apps and permissions, messages, files, the console, reading a program | No. It is [safe code](../docs/c.md#safe-code) |
-| `runtime.slarp` | What C is on another system: `malloc`, `write`, `open`, `gcvt` and so on, for each app | Only by its own app |
-| `lib/os.slarp` | The system for an app: a permission is a value | Only by its own app |
+| `kernel/` | The rest of the kernel: the loop, apps and permissions, messages, files, the console, reading a program | No. It is [safe code](../docs/safe-code.md) |
+| `runtime.slarp` | What the C library is on another system: `malloc`, `write`, `open`, `gcvt` and so on, for each app | Only by its own app |
+| `lib/os.slarp` | What an app can ask of the system, where a permission is a value | Only by its own app |
 | `lib/start.slarp` | The runtime alone, for programs that are made on SlarpOS | |
-| `native/` | From MLIR to a program, without LLVM: this is why Slarp can compile on SlarpOS | |
+| `native/` | Makes a program from MLIR, without LLVM. Because of this, Slarp can compile on SlarpOS | |
 | `apps/` | `init`, `shell` and the other programs. What draws the cube and most of the shell is safe code too | No |
 | `etc/` | Files for the image. `etc/gives` says which program gets more than keys, text and a folder | |
-| `tests/` | Sessions: what you type, and what it has to say | |
+| `tests/` | Sessions: what you type, and what has to come back | |
 | `build.slarp`, `test.slarp` | Build the image, and play the sessions | |
 
 ## An app
@@ -64,12 +66,12 @@ Any Slarp program is an app. `examples/fizzbuzz.slarp` runs on SlarpOS as it is.
       (Result.Err why) (do (println (because &why)) 1))))
 ```
 
-- **An app has only what it was given.** The one that starts it says what that is. There are no users and no root. `Folder.mine` is the folder that
-  you were in, and `..` goes nowhere: for the kernel there is nothing above it.
+- **An app has only what it was given.** The app that starts it says what that is. There are no users and no root. `Folder.mine` is the folder that
+  you were in when you started the app, and `..` goes nowhere: for the kernel there is nothing above it.
 - **A permission is a value with an owner.** `Folder`, `Screen`, `End` of a channel and the others are [opaque types](../docs/modules.md#opaque-types) in a sealed
-  module, and each has a drop function that gives it back to the kernel. So lending and giving away are `&` and a move, and the checker looks after it.
-- **Safe code can hold them**, and do what they allow. `apps/shell/run.slarp` starts all your programs, and is safe code.
-- **What the hardware does not allow ends the app.** The kernel says why, as each [reason to stop](../docs/freestanding.md#when-it-stops) is another
+  module, and each has a drop function that gives it back to the kernel. So you lend a permission with `&` and give it away with a move, and the checker guards both.
+- **Safe code can hold permissions**, and do what they allow. `apps/shell/run.slarp` starts all your programs, and is safe code.
+- **What the hardware does not allow ends the app.** The kernel says why, because each [reason to stop](../docs/freestanding.md#when-it-stops) has its own
   instruction.
 
 To add a program to the image, put it in `apps/`. If it needs more than keys, text and a folder, give that in `etc/gives`. Try it with
@@ -77,16 +79,16 @@ To add a program to the image, put it in `apps/`. If it needs more than keys, te
 
 ## The kernel
 
-It is one loop: run the app with the highest rank that can go on, and look at why it came back. That was the timer, a call, a key or a mistake. Nothing interrupts the
+The kernel is one loop. It runs the app with the highest rank that can go on, and looks at why that came back: the timer, a call, a key or a mistake. Nothing interrupts the
 kernel, and one value owns all that it knows.
 
-- Each app has page tables of its own. Memory comes when it is touched, up to what there is.
+- Each app has page tables of its own. An app gets memory when it touches it, up to what there is.
 - A call that has to wait stays with its app, and is tried again when something changed.
-- A message goes over when both sides are there. What goes along with it is gone at the sender.
+- A message goes over when both sides are there. The sender no longer has what it sent along.
 - Files are in memory. They come out of the image at the start, and what you change is gone when the machine stops.
-  There is room for 46 MB, in at most 4096 files and folders. They are cut in pieces of 4 KB, so an app that writes too much hears that there is no
-  room, and the kernel goes on.
-- A program that starts is loaded in one go, so it has at most 16 parts and 8 MB in its file. The compiler has 0.3 MB.
+  There is room for 46 MB, in at most 4096 files and folders. The kernel stores them in pieces of 4 KB, so it can tell an app that writes too much that
+  there is no room, and go on.
+- The kernel loads a program in one go, so the file of a program has at most 16 parts and 8 MB. That of the compiler has 0.3 MB.
 
 ## Compile on SlarpOS
 
@@ -115,19 +117,20 @@ Each is a file in `native/`, and starts with what it does:
 
 `./nob.slarp native-test` compares its programs with those of LLVM, and `./nob.slarp speed` how fast they are: they take 1 to 1.5 times as long.
 It does not know `asm`, so the kernel itself still needs LLVM.
-The tests compile most of the programs of [`tests/`](../tests) there and compare what they say, and let the compiler compile itself twice.
+The tests compile most of the programs of [`tests/`](../tests) on SlarpOS and compare what they say. They also let the compiler compile itself twice.
 
 ## Tests
 
 `./slarpos/build.slarp test`, or `./nob.slarp os-test`, starts the machine for each file in `tests/`, types what is behind the prompts and compares all that comes back.
-With a word it only plays those with that in their name. The top of `test.slarp` says what else can be in such a file.
+With a word it only plays the files with that word in their name. The top of `test.slarp` says what else can be in such a file.
 
-When the screen looks different on purpose, look at `build/slarpos/screen.ppm`, and put the number of the message in the session.
+If you change what the screen shows on purpose, look at `build/slarpos/screen.ppm`, and put the number of the message in the session.
 
 ## Not there
 
-- A real Raspberry Pi. Nobody tried. Expect trouble with caches, which the emulator does not have.
+- A real Raspberry Pi. Nobody tried SlarpOS on one. Expect trouble with caches, which the emulator does not have.
 - A disk, USB, network and sound.
 - More than one core, rings, and lists of what to draw in shared memory. The kernel copies each picture that an app makes.
 - A program can write in the folder where you start it, also in `bin` and `etc` if you start it in `/`.
-- An app that asks for more memory than there is ends. A kernel without memory would stop the machine, so what an app can make it keep has a limit.
+- A way to go on without memory. If an app asks for more than there is, the app ends. If the kernel had none left, the machine would stop, so there is a
+  limit on what an app can make the kernel keep.
