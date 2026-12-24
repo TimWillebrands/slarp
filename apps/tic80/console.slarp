@@ -1,0 +1,867 @@
+; The TIC-80 fantasy console, https://tic80.com, for cartridges in WebAssembly. Safe code, on top of
+; room.slarp, wasm.slarp and font.slarp. It has no system under it: a host gives it the
+; file and what is pressed, and shows the picture.
+;
+;   (Console.open size)                       the cartridge is in Room's file. Gives whether it can run
+;   (Console.frame pads mouse keys ms date)   one frame of it, 60 in a second
+;   (Room.word (+ Console.picture (* 4 i)))   pixel i of 240 x 136, as 0xFFRRGGBB
+;   Console.over, (Console.why)               not 0 after the end, and what was wrong, or ""
+;
+; The memory of the console is the start of the memory of the module, so a cartridge can also
+; draw by writing there: https://github.com/nesbox/TIC-80/wiki/ram.
+;
+; Not there: sound. A cartridge that uses it goes on without.
+
+(defmodule Console
+
+  ; ================================================================ where things are
+
+  (def palette 0x3FC0) (def mapping 0x3FF0) (def clear-color 0x3FF8) (def shift 0x3FF9) (def segment 0x3FFC)
+  (def tiles 0x4000) (def map-cells 0x8000) (def gamepads 0xFF80) (def mouse-state 0xFF84) (def keyboard 0xFF88)
+  (def saved 0x14004) (def flags 0x14404) (def font 0x14604) (def small-font 0x14EA4)
+  (def ram-size 0x18000)
+
+  ; The host's half of the memory, which the cartridge cannot reach.
+  (def background 0x40000)             ; the bank of video memory, 16 KB, that is not in use
+  (def picture 0x50000)
+  (def sides 0x70000)                  ; how far a round shape goes on each row, to the left and to the right
+  (def colors 0x70800)                 ; what a sprite turns each color into. 255 is nothing
+  (def shown 0x70900)                  ; the two palettes, 4 bytes a color
+  (def pad-time 0x70A00)               ; how many frames each button and key has been down
+  (def key-time 0x70B00)
+  (def ring 0x44000)                   ; for paint: what it still has to look at, and which pixels it did
+  (def painted 0x45000)
+  (def symbols 0x46000)                ; the characters that are not ASCII
+  (def colors-here 0x47000)            ; the two palettes of a bank of the cartridge
+  ; And of the cells that are for the host.
+  (def depths 0x78000)                 ; how near each pixel is, as 1/z. 0 is as far as it goes
+  (def corners 0x7FF80)                ; of a triangle, 8 cells each
+
+  (def size 0)                         ; of the cartridge
+  (def bank 0)                         ; which bank of video memory is in use
+  (def synced 0)
+  (def deep 0)                         ; whether there is something in depths
+  (def started 0)
+  (def over 0)                         ; 1 it stopped, 2 it cannot run, 3 there is no WebAssembly in it
+  (def now 0.0)
+  (def date 0)
+  (def pads-before 0)
+  (def keys-before 0)
+  (def left 0) (def top 0) (def right 240) (def bottom 136)                  ; clip
+
+  ; ================================================================ the cartridge
+  ; Chunks with 4 bytes in front: what it is (5 bits) and its bank (3), the size (16), and nothing. What sync
+  ; writes goes into the chunk where it belongs, or into a new one after all others. Each can only be new
+  ; once, so what is left of the file is always enough. The module is at the end of it.
+
+  (def largest 0x100000)               ; of a cartridge
+  (def module 0x1C0000)
+
+  (defn length-at [at]
+    (let [is (bit-and (Room.file at) 31) n (bit-or (Room.file (+ at 1)) (bit-shift-left (Room.file (+ at 2)) 8))]
+      (if (and (= n 0) (or (= is 19) (= is 5))) 65536 n)))
+  (defn put-length! [at n]
+    (do (Room.put-file! (+ at 1) n) (Room.put-file! (+ at 2) (bit-shift-right n 8))))
+
+  ; If the file was cut, make the last chunk as short as what there is of it.
+  (defn measure [n]
+    (let [at 0 end n]
+      (do (while (<= (+ at 4) end)
+            (let [rest (- end (+ at 4)) length (length-at at)]
+              (cond (<= length rest) (set! at (+ (+ at 4) length))
+                    (= rest 0) (set! end at)
+                    (do (put-length! at rest) (set! at end)))))
+          (set! size at))))
+
+  (def chunk-size 0)
+  (defn chunk [kind of-bank]                   ; where the last one of those is, or -1
+    (let [at 0 found -1]
+      (do (set! chunk-size 0)
+          (while (< at size)
+            (do (when (= (Room.file at) (bit-or kind (bit-shift-left of-bank 5)))
+                  (do (set! found (+ at 4)) (set! chunk-size (length-at at))))
+                (set! at (+ at (+ 4 (length-at at))))))
+          found)))
+
+  (defn copy-chunk [kind of-bank to room]
+    (let [from (chunk kind of-bank) i 0]
+      (do (Room.fill! to 0 room)
+          (while (and (< i chunk-size) (< i room))
+            (do (Room.put-byte! (+ to i) (Room.file (+ from i))) (set! i (+ i 1)))))))
+
+  (defn store-chunk [kind of-bank from room]
+    (let [to (chunk kind of-bank) i 0]
+      (do (when (< chunk-size room)
+            (do (Room.put-file! size (bit-or kind (bit-shift-left of-bank 5)))
+                (put-length! size room)
+                (Room.put-file! (+ size 3) 0)
+                (set! to (+ size 4))
+                (set! size (+ to room))))
+          (while (< i room) (do (Room.put-file! (+ to i) (Room.byte (+ from i))) (set! i (+ i 1)))))))
+
+  (defndynamic color-bytes [to all]
+    (if (empty? all) '()
+      (cons `(Room.put-half! %to (bit-or (bit-shift-right %(car all) 16) (bit-and %(car all) 0xFF00)))
+            (cons `(Room.put-byte! (+ %to 2) %(car all)) (color-bytes `(+ %to 3) (cdr all))))))
+  (defmacro put-colors [to :rest all] `(do %@(color-bytes to all)))
+
+  ; The palette of a bank is for both banks of video memory, unless it says something about the second.
+  (defn sync-palette [of-bank back]
+    (let [first (+ (video 0) palette) second (+ (video 1) palette) i 48 both false]
+      (do (copy-chunk 12 of-bank colors-here 96)
+          (when (= (chunk 12 of-bank) -1)
+            (cond (/= (chunk 17 of-bank) -1)
+                    (put-colors colors-here
+                      0x1a1c2c 0x5d275d 0xb13e53 0xef7d57 0xffcd75 0xa7f070 0x38b764 0x257179
+                      0x29366f 0x3b5dc9 0x41a6f6 0x73eff7 0xf4f4f4 0x94b0c2 0x566c86 0x333c57)
+                  (= of-bank 0)                                             ; from before cartridges had one
+                    (put-colors colors-here
+                      0x140c1c 0x442434 0x30346d 0x4e4a4e 0x854c30 0x346524 0xd04648 0x757161
+                      0x597dce 0xd27d2c 0x8595a1 0x6daa2c 0xd2aa99 0x6dc2ca 0xdad45e 0xdeeed6)
+                  ()))
+          (while (< i 96) (do (when (/= (Room.byte (+ colors-here i)) 0) (set! both true)) (set! i (+ i 1))))
+          (if back
+            (do (Room.copy! colors-here first 48)
+                (when both (Room.copy! (+ colors-here 48) second 48))
+                (store-chunk 12 of-bank colors-here 96))
+            (do (Room.copy! first colors-here 48)
+                (when both (Room.copy! second (+ colors-here 48) 48)))))))
+
+  (defn video [which] (if (= which bank) 0 background))
+
+  (defn sync-part [wanted kind of-bank at room back]
+    (cond (= wanted 0) () back (store-chunk kind of-bank at room) (copy-chunk kind of-bank at room)))
+
+  ; From a bank of the cartridge to memory, or back. Each part once in a frame.
+  (defn sync [mask of-bank back]
+    (let [now (bit-and (if (= mask 0) 255 mask) (bit-not synced))]
+      (do (sync-part (bit-and now 1) 1 of-bank tiles 8192 back)
+          (sync-part (bit-and now 2) 2 of-bank (+ tiles 8192) 8192 back)
+          (sync-part (bit-and now 4) 4 of-bank map-cells 32640 back)
+          (sync-part (bit-and now 8) 10 of-bank 0xFFE4 256 back)            ; sounds: waves, and what is made of them
+          (sync-part (bit-and now 8) 9 of-bank 0x100E4 4224 back)
+          (sync-part (bit-and now 16) 15 of-bank 0x11164 11520 back)        ; music: patterns and tracks
+          (sync-part (bit-and now 16) 14 of-bank 0x13E64 408 back)
+          (when (/= (bit-and now 32) 0) (sync-palette of-bank back))
+          (sync-part (bit-and now 64) 6 of-bank flags 512 back)
+          (sync-part (bit-and now 128) 18 of-bank 0 16320 back)
+          (set! synced (bit-or synced now)))))
+
+  (defn open [n]
+    (let [part 3 length 0]
+      (do (measure (Int.min n largest)) (set! bank 0) (set! synced 0) (set! started 0) (set! over 0)
+          (set! pads-before 0) (set! keys-before 0)
+          (Room.fill! 0 0 0x80000)
+          (clip 0 0 240 136)
+          ; One module can be in more chunks, the last bank first.
+          (while (>= part 0)
+            (let [from (chunk 19 part) i 0]
+              (do (while (< i chunk-size) (do (Room.put-file! (+ module (+ length i)) (Room.file (+ from i))) (set! i (+ i 1))))
+                  (set! length (+ length chunk-size))
+                  (set! part (- part 1)))))
+          (sync-palette 0 false)
+          (Room.copy! (+ background palette) palette 48)
+          (Room.put-wide! mapping 0xFEDCBA9876543210)
+          (Room.put-wide! (+ background mapping) 0xFEDCBA9876543210)
+          (Room.put-byte! 0x3FFB 0x80)                                      ; the cursor of the system
+          (Room.put-byte! segment 2)
+          (Room.put-byte! (+ background segment) 2)
+          (Font.regular font)
+          (Font.small small-font)
+          (Font.symbols symbols)
+          (sync (if (= (chunk 18 0) -1) 127 255) 0 false)
+          (if (= length 0) (set! over 3)
+            (do (Wasm.load module length &(the (Fn [Int] Int) (fn [name] (link name))))
+                (set! deep 1)
+                (forget-depths)
+                (run Wasm.start)
+                (when (and (= Wasm.trouble 0) (= (Wasm.export "TIC") -1)) (set! over 2))))
+          (= over 0))))
+
+  (defn why []
+    (cond (= over 3) "there is no WebAssembly in this cartridge. This runs no other language"
+          (/= Wasm.trouble 0) (Wasm.why)
+          (= over 2) "the cartridge has no function TIC"
+          ""))
+
+  (defn run [f]
+    (do (Wasm.call f &(the (Fn [Int Int] Unit) (fn [f at] (serve f at))))
+        (when (/= Wasm.trouble 0) (set! over 2))))
+
+  ; ================================================================ pixels
+
+  ; Number i of those of 1, 2 or 4 bits from `base` on.
+  (defn bits-at [base i bits]
+    (bit-and (bit-shift-right (Room.byte (+ base (bit-shift-right (* i bits) 3))) (bit-and (* i bits) 7))
+             (- (bit-shift-left 1 bits) 1)))
+  (defn put-bits! [base i bits v]
+    (let [at (+ base (bit-shift-right (* i bits) 3)) by (bit-and (* i bits) 7)
+          mask (bit-shift-left (- (bit-shift-left 1 bits) 1) by)]
+      (Room.put-byte! at (bit-or (bit-and (Room.byte at) (bit-not mask)) (bit-and (bit-shift-left v by) mask)))))
+
+  (defn color-of [c] (bits-at mapping (bit-and c 15) 4))
+  (defn signed [i] (cast Int (cast Int32 (Room.word i))))
+
+  ; What a shape is drawn with: a color, or two of them (8 bits each) and then a pattern of 16 bits, for 4 by 4
+  ; pixels. Where that is 0 comes the second color, and 255 is nothing.
+  (defn ink-of [c]
+    (let [pattern (bit-and (bit-shift-right c 16) 0xFFFF) second (bit-and (bit-shift-right c 8) 255)]
+      (if (= pattern 0) (color-of c)
+        (bit-or (color-of c) (bit-or (bit-shift-left (if (= second 255) 255 (color-of second)) 8) (bit-shift-left pattern 16))))))
+
+  (defn clip [x y w h]
+    (do (set! left (Int.max x 0)) (set! top (Int.max y 0))
+        (set! right (Int.min (+ x w) 240)) (set! bottom (Int.min (+ y h) 136))))
+
+  (defn pixel! [x y ink]
+    (when (and (and (>= x left) (< x right)) (and (>= y top) (< y bottom)))
+      (let [c (cond (< ink 0x10000) ink
+                    (/= (bit-and (bit-shift-right ink (+ 16 (+ (* 4 (bit-and y 3)) (bit-and x 3)))) 1) 0) (bit-and ink 255)
+                    (bit-and (bit-shift-right ink 8) 255))]
+        (unless (= c 255) (put-bits! 0 (+ (* y 240) x) 4 c)))))
+
+  (defn rect [x y w h ink]
+    (let [x1 (Int.max x left) x2 (Int.min (+ x w) right) row (Int.max y top) y2 (Int.min (+ y h) bottom)]
+      (while (< row y2)
+        (let [i (+ (* row 240) x1) end (+ (* row 240) x2) column x1]
+          (do (if (>= ink 0x10000)
+                (while (< column x2) (do (pixel! column row ink) (set! column (+ column 1))))
+                (do (when (and (< i end) (= (bit-and i 1) 1)) (do (put-bits! 0 i 4 ink) (set! i (+ i 1))))
+                    (while (< (+ i 1) end) (do (Room.put-byte! (bit-shift-right i 1) (* 17 (bit-and ink 15))) (set! i (+ i 2))))
+                    (when (< i end) (put-bits! 0 i 4 ink))))
+              (set! row (+ row 1)))))))
+
+  (defn forget-depths []                       ; of what can be drawn on
+    (let [row top i 0]
+      (unless (= deep 0)
+        (do (while (< row bottom)
+              (do (set! i left)
+                  (while (< i right) (do (Room.put64! (+ depths (+ (* row 240) i)) 0.0) (set! i (+ i 1))))
+                  (set! row (+ row 1))))
+            (when (and (and (= left 0) (= top 0)) (and (= right 240) (= bottom 136))) (set! deep 0))))))
+
+  (defn rect-border [x y w h c]
+    (do (rect x y w 1 c) (rect x (- (+ y h) 1) w 1 c)
+        (rect x y 1 h c) (rect (- (+ x w) 1) y 1 h c)))
+
+  ; ================================================================ tiles
+  ; The segment says how to read the tiles: 0 and 1 are the fonts, 2 and 3 have 4 bits a pixel, 4 to 7
+  ; have 2, on two pages, and 8 to 15 have 1, on four.
+
+  (def tile-base 0) (def tile-first 0) (def tile-wide 8) (def tile-bits 4)
+
+  ; Look up tile i of a segment. In a bank, i goes no further than that bank and page.
+  (defn find-tile [part i in-bank]
+    (let [text (< part 2) pages (cond (< part 4) 1 (< part 8) 2 4) bits (if text 1 (/ 4 pages))
+          bank0 (cond text 0 (< part 4) (bit-and part 1) (< part 8) (bit-and (/ part 2) 1) (bit-and (/ part 4) 1))
+          page0 (if (< part 4) 0 (bit-and part (- pages 1)))
+          j (if in-bank (bit-and i 255) (mod i (* 256 pages)))
+          across (if in-bank (mod j 16) (mod j (* 16 pages)))
+          row (mod (if in-bank (/ j 16) (/ j (* 16 pages))) 16)
+          of-bank (if in-bank bank0 (mod (+ (/ i (* 256 pages)) bank0) 2))
+          page (if in-bank page0 (mod (+ (/ across 16) page0) pages))
+          column (mod across 16)
+          cell (+ (* (+ (* of-bank 16) row) 16) (+ (/ (* page 16) pages) (/ column pages)))]
+      (do (set! tile-bits bits)
+          (set! tile-wide (* 8 pages))
+          (set! tile-first (* 8 (mod column pages)))
+          (set! tile-base (+ (cond (= part 0) font (= part 1) small-font tiles) (* cell (if text 8 32)))))))
+
+  (defn tile-pixel [x y] (Room.byte (+ colors (bits-at tile-base (+ tile-first (+ x (* y tile-wide))) tile-bits))))
+
+  ; How to draw a tile that is mirrored, and then turned: 1 mirrors x, 2 mirrors y, and 4 then swaps the two.
+  (defn way-of [flip rotate]
+    (let [r (bit-and rotate 3)]
+      (bit-or (bit-xor (bit-and flip 3) (cond (= r 1) 1 (= r 2) 3 (= r 3) 2 0)) (* 4 (bit-and r 1)))))
+  (defn draw-tile [x y scale way]
+    (unless (or (or (>= x right) (>= y bottom)) (or (< (+ x (* 8 scale)) left) (< (+ y (* 8 scale)) top)))
+      (let [row 0 i 0]
+        (while (< row 8)
+          (do (set! i 0)
+              (while (< i 8)
+                (let [a (if (= (bit-and way 1) 0) i (- 7 i)) b (if (= (bit-and way 2) 0) row (- 7 row))
+                      c (if (= (bit-and way 4) 0) (tile-pixel a b) (tile-pixel b a))]
+                  (do (when (/= c 255)
+                        (if (= scale 1) (pixel! (+ x i) (+ y row) c)
+                          (rect (+ x (* i scale)) (+ y (* row scale)) scale scale c)))
+                      (set! i (+ i 1)))))
+              (set! row (+ row 1)))))))
+
+  ; The colors that a sprite is drawn with, without the n of them at `list`.
+  (defn use-colors [list n]
+    (let [i 0]
+      (do (while (< i 16) (do (Room.put-byte! (+ colors i) (color-of i)) (set! i (+ i 1))))
+          (set! i 0)
+          (unless (= list 0)
+            (while (< i n)
+              (let [c (Room.byte (+ list i))] (do (when (< c 16) (Room.put-byte! (+ colors c) 255)) (set! i (+ i 1)))))))))
+
+  (defn sprite [index x y w h scale flip rotate]
+    (let [part (bit-and (Room.byte segment) 15) f (bit-and flip 3) r (bit-and rotate 3) i 0 j 0
+          wide (cond (< part 4) 16 (< part 8) 32 64) step (* 8 scale)
+          columns (Int.min w 1024) rows (Int.min h 1024)
+          way (way-of f r)
+          both (or (= f 0) (= f 3))]
+      ; TIC-80 does not draw what would be off the screen without the turn, so this does not either.
+      (unless (or (or (< index 0) (< scale 1))
+                  (or (or (>= x right) (>= y bottom)) (or (<= (+ x (* w step)) left) (<= (+ y (* h step)) top))))
+        (while (< i columns)
+          (do (set! j 0)
+              (while (< j rows)
+                (let [turn-x (or (= r 2) (or (and (= r 1) (not both)) (and (= r 3) both)))
+                      turn-y (or (= r 2) (or (and (= r 1) both) (and (= r 3) (not both))))
+                      a (if (= (= (bit-and f 1) 1) turn-x) i (- (- w 1) i))
+                      b (if (= (= (bit-and f 2) 2) turn-y) j (- (- h 1) j))]
+                  (do (find-tile part (+ index (+ a (* b wide))) false)
+                      (if (= (bit-and r 1) 0) (draw-tile (+ x (* i step)) (+ y (* j step)) scale way)
+                        (draw-tile (+ x (* j step)) (+ y (* i step)) scale way))
+                      (set! j (+ j 1)))))
+              (set! i (+ i 1)))))))
+
+  (defn around [a n] (let [r (mod a n)] (if (< r 0) (+ r n) r)))
+
+  ; Let function f of the cartridge say what is at x y of the map. It gets `extra`, and puts at `answer` a tile, its
+  ; mirroring and its turn, 4 bytes each.
+  (defn remapped [f extra answer tile x y]
+    (let [at (Wasm.stack)]
+      (do (Room.put-word! answer tile) (Room.put-word! (+ answer 4) 0) (Room.put-word! (+ answer 8) 0)
+          (Room.put! at extra) (Room.put! (+ at 1) x) (Room.put! (+ at 2) y) (Room.put! (+ at 3) answer)
+          (run f))))
+
+  ; `remap` is where the cartridge has the function to ask, what that gets, and where it answers. Or it is 0.
+  (defn tile-map [x y w h to-x to-y scale remap]
+    (let [part (bit-and (Room.byte segment) 15) step (* 8 scale) all (/= remap 0)
+          f (if all (Wasm.callback (Room.word remap) 4) -1) extra (signed (+ remap 4))
+          answer (Int.min (bit-and (Room.word (+ remap 8)) 0x3FFFF) 0x3FFF4)]
+      (unless (and (< scale 1) (not all))
+        (let [j (if all 0 (Int.max 0 (/ (- top to-y) step)))                ; only what can be seen
+              last-j (cond (< w 1) 0 all h (Int.min h (+ (/ (- bottom to-y) step) 1)))
+              last-i (if all w (Int.min w (+ (/ (- right to-x) step) 1)))]
+          (while (and (< j last-j) (= Wasm.trouble 0))
+            (let [i (if all 0 (Int.max 0 (/ (- left to-x) step)))]
+              (do (while (and (< i last-i) (= Wasm.trouble 0))
+                    (let [column (around (+ x i) 240) row (around (+ y j) 136) tile (Room.byte (+ map-cells (+ column (* 240 row))))]
+                      (do (when all (remapped f extra answer tile column row))
+                          (find-tile part (if all (Room.byte answer) tile) true)
+                          (draw-tile (+ to-x (* i step)) (+ to-y (* j step)) scale
+                                     (if all (way-of (Room.word (+ answer 4)) (Room.word (+ answer 8))) 0))
+                          (set! i (+ i 1)))))
+                  (set! j (+ j 1)))))))))
+
+  ; ================================================================ text
+
+  ; Draw a character without the empty columns next to it, and give how wide it is.
+  (defn glyph [x y scale fixed]
+    (let [first 0 end 8
+          empty (fn [i] (let [n 0] (do (while (and (< n 8) (= (tile-pixel i n) 255)) (set! n (+ n 1))) (= n 8))))]
+      (do (unless fixed
+            (do (while (and (< first 8) (empty first)) (set! first (+ first 1)))
+                (while (and (> end first) (empty (- end 1))) (set! end (- end 1)))))
+          (draw-tile (- x (* first scale)) y scale 0)
+          (- end first))))
+
+  ; The character at `at` in UTF-8, or -1 if it is none. After that comes the next one.
+  (def after 0)
+  (defn character [at]
+    (let [b (Room.byte at) i 1 c b
+          n (cond (< b 0x80) 0 (< b 0xC2) -1 (< b 0xE0) 1 (< b 0xF0) 2 (< b 0xF5) 3 -1)]    ; how many bytes more
+      (do (when (> n 0) (set! c (bit-and b (- (bit-shift-right 0x40 n) 1))))
+          (while (<= i n)
+            (let [more (Room.byte (+ at i))]
+              (do (if (= (bit-and more 0xC0) 0x80) (set! c (bit-or (bit-shift-left c 6) (bit-and more 63))) (set! n -1))
+                  (set! i (+ i 1)))))
+          (when (or (or (and (= n 2) (< c 0x800)) (and (= n 3) (< c 0x10000))) (or (> c 0x10FFFF) (= (bit-shift-right c 11) 27)))
+            (set! n -1))
+          (set! after (+ at (Int.max 1 (+ n 1))))
+          (if (< n 0) -1 c))))
+
+  (defn letter-of [c]                          ; its place in the font. A question mark, if it has none
+    (let [i 0]
+      (if (and (>= c 32) (< c 127)) c
+        (do (while (and (< i 160) (/= (Room.word (+ symbols (* 4 i))) c)) (set! i (+ i 1)))
+            (cond (< i 32) i (< i 160) (+ i 95) 63)))))
+
+  ; The text ends at a 0. If plain, it is UTF-8. If not, each byte is the number of a tile.
+  (defn draw-text [part first text x y w h fixed scale plain]
+    (let [at text to x down y widest x]
+      (do (while (/= (Room.byte at) 0)
+            (let [c (if plain (character at) (Room.byte at))]
+              (do (cond (= c 10) (do (set! widest (Int.max widest to)) (set! to x) (set! down (+ down (* h scale))))
+                        (and plain (= c 9)) (set! to (+ to (* w scale)))
+                        (and plain (or (and (>= c 0) (< c 32)) (or (= c 127) (or (= c 0xFE0E) (= c 0xFE0F))))) ()
+                        (do (find-tile part (+ first (if plain (letter-of c) c)) true)
+                            (let [n (glyph to down scale fixed)]
+                              (set! to (+ to (* scale (if (or fixed (= n 0)) w (+ n 1))))))))
+                  (set! at (if plain after (+ at 1))))))
+          (- (Int.max widest to) x))))
+
+  (defn write [text x y color fixed scale small]
+    (let [face (if small small-font font)]
+      (do (Room.put-byte! colors 255) (Room.put-byte! (+ colors 1) color)
+          (draw-text (if small 1 0) 0 text x y (- (Room.byte (+ face 2040)) (if fixed 0 2)) (Room.byte (+ face 2041))
+                     fixed scale true))))
+
+  (defn write-sprites [text x y w h fixed scale small]      ; from the page of sprites that spr does not use
+    (let [part (bit-and (Room.byte segment) 15) page (bit-xor part (cond (< part 4) 1 (< part 8) 2 4))]
+      (if (< page 2) (draw-text (if small 1 0) 0 text x y w h fixed scale false)
+        (draw-text page (if small 128 0) text x y w h fixed scale false))))
+
+  ; ================================================================ shapes
+
+  (defn side! [x y]
+    (when (and (>= y 0) (< y 136))
+      (let [at (+ sides (* y 8))]
+        (do (when (< x (signed at)) (Room.put-word! at x))
+            (when (> x (signed (+ at 4))) (Room.put-word! (+ at 4) x))))))
+
+  (defn no-sides []
+    (let [row 0]
+      (while (< row 136)
+        (do (Room.put-word! (+ sides (* row 8)) 240) (Room.put-word! (+ sides (+ (* row 8) 4)) -1) (set! row (+ row 1))))))
+  (defn between-sides [from to color]
+    (let [row (Int.max from 0) end (Int.min to 136)]
+      (while (< row end)
+        (let [l (signed (+ sides (* row 8))) r (signed (+ sides (+ (* row 8) 4)))]
+          (do (rect l row (- (+ r 1) l) 1 color) (set! row (+ row 1)))))))
+
+  (defn dot [x y color] (if (< color 0) (side! x y) (pixel! x y color)))
+
+  ; Bresenham's, for the box from x0 y0 to x1 y1. Color -1 only finds the sides.
+  (defn outline [x0 y0 x1 y1 color]
+    (let [a (- x1 x0) b (- y1 y0) odd (bit-and b 1) l x0 r x1
+          dx (* (* 4 (- 1 a)) (* b b)) dy (* (* 4 (+ odd 1)) (* a a)) err (+ dx (+ dy (* odd (* a a))))
+          low (+ y0 (/ (+ b 1) 2)) high (- low odd) ax (* 8 (* a a)) bx (* 8 (* b b))]
+      (do (while (<= l r)
+            (do (dot r low color) (dot l low color) (dot l high color) (dot r high color)
+                (let [twice (* 2 err)]
+                  (do (when (<= twice dy)
+                        (do (set! low (+ low 1)) (set! high (- high 1)) (set! dy (+ dy ax)) (set! err (+ err dy))))
+                      (when (or (>= twice dx) (> (* 2 err) dy))
+                        (do (set! l (+ l 1)) (set! r (- r 1)) (set! dx (+ dx bx)) (set! err (+ err dx))))))))
+          (while (< (- low high) b)
+            (do (dot (- l 1) low color) (dot (+ r 1) low color) (dot (- l 1) high color) (dot (+ r 1) high color)
+                (set! low (+ low 1)) (set! high (- high 1)))))))
+
+  (defn ellipse [x y a b color filled]
+    (when (and (and (>= a 0) (>= b 0)) (and (< a 10000) (< b 10000)))
+      (if (not filled) (outline (- x a) (- y b) (+ x a) (+ y b) color)
+        (do (no-sides) (outline (- x a) (- y b) (+ x a) (+ y b) -1) (between-sides 0 136 color)))))
+
+  ; n to the power e, for a whole n from 0 and e from 0.3 to 8: 2^(e * log2 n), in parts that a short series can do.
+  (defn power [n e]
+    (cond (<= n 0.0) 0.0
+          (= e 2.0) (* n n)
+          (let [m n twos 0.0 i 0 log2 0.6931471805599453 sum 0.0]
+            (do (while (>= m 1.5) (do (set! m (/ m 2.0)) (set! twos (+ twos 1.0))))
+                (let [s (/ (- m 1.0) (+ m 1.0)) term s]                      ; the logarithm of m
+                  (while (< i 14)
+                    (do (set! sum (+ sum (/ (* 2.0 term) (cast Float64 (+ (* 2 i) 1))))) (set! term (* term (* s s))) (set! i (+ i 1)))))
+                (let [x (* e (+ sum (* twos log2))) k (cast Int (/ x log2)) f (- x (* (cast Float64 k) log2)) term 1.0]
+                  (do (set! sum 1.0) (set! i 1)
+                      (while (< i 20) (do (set! term (/ (* term f) (cast Float64 i))) (set! sum (+ sum term)) (set! i (+ i 1))))
+                      (while (> k 0) (do (set! sum (* sum 2.0)) (set! k (- k 1))))
+                      sum))))))
+  (defn power32 [n e] (cast Float32 (power (cast Float64 n) e)))
+
+  ; The border of a rectangle with round corners, one pixel larger than w and h. A corner has the shape
+  ; x^e + y^e = r^e, so 2 is a circle. Color -1 only finds the sides.
+  (defn round-border [x0 y0 w h color radius exponent]
+    (when (and (and (>= w 0) (>= h 0)) (and (< w 20000) (< h 20000)))
+      (let [most (/ (Int.min w h) 2) r (if (or (<= radius 0) (> radius most)) most radius)
+            e (cond (<= exponent 0.0) 2.0 (< exponent 0.3) (cast Float64 0.3f32) (> exponent 8.0) 8.0 exponent)
+            goal (power32 r e) x 0 y r l (+ x0 r) right (- (+ x0 w) r) t (+ y0 r) b (- (+ y0 h) r)
+            row (Int.max 0 t) end (Int.min 136 b)]
+        (do (while (< row end) (do (dot x0 row color) (dot (+ x0 w) row color) (set! row (+ row 1))))
+            (while (<= x y)
+              (do (dot (- l x) (- t y) color) (dot (- l x) (+ b y) color) (dot (+ right x) (- t y) color) (dot (+ right x) (+ b y) color)
+                  (dot (- l y) (- t x) color) (dot (- l y) (+ b x) color) (dot (+ right y) (- t x) color) (dot (+ right y) (+ b x) color)
+                  (let [a (power32 x e) a1 (power32 (+ x 1) e) c (power32 y e) c1 (power32 (- y 1) e)
+                        across (size-of (- (+ a1 c) goal)) both (size-of (- (+ a1 c1) goal)) down (size-of (- (+ a c1) goal))]
+                    (cond (and (< x (- y 1)) (and (<= across both) (<= across down))) (set! x (+ x 1))
+                          (and (< x (- y 1)) (<= down both)) (set! y (- y 1))
+                          (do (set! x (+ x 1)) (set! y (- y 1)))))))))))
+
+  (defn round-rect [x y w h color radius exponent filled]
+    (cond (= radius 0) (if filled (rect x y w h color) (rect-border x y w h color))
+          (do (no-sides)
+              (round-border x y w h -1 radius exponent)
+              (if filled (between-sides 0 136 color)
+                (do (between-sides y (+ y 1) color)
+                    (between-sides (+ y h) (+ (+ y h) 1) color)
+                    (round-border x y w h color radius exponent))))))
+
+  (defn along [a b color turned]
+    (if turned (pixel! (cast Int b) (cast Int a) color) (pixel! (cast Int a) (cast Int b) color)))
+  ; From x y to end-x end-y with steps of one along the first, which is the longest. turned: the first is y.
+  (defn line-along [x y end-x end-y color turned]
+    (let [ahead (<= x end-x) x0 (if ahead x end-x) y0 (if ahead y end-y) x1 (if ahead end-x x) y1 (if ahead end-y y)
+          slope (/ (- y1 y0) (- x1 x0))]
+      (do (when (< x0 0.0f32) (do (set! y0 (- y0 (* x0 slope))) (set! x0 0.0f32)))
+          (when (> x1 240.0f32) (do (set! y1 (+ y1 (* (- 240.0f32 x0) slope))) (set! x1 240.0f32)))
+          (while (< x0 x1) (do (along x0 y0 color turned) (set! x0 (+ x0 1.0f32)) (set! y0 (+ y0 slope))))
+          (along x1 y1 color turned))))
+  (defn size-of [x] (if (< x 0.0f32) (* -1.0f32 x) x))
+  (defn line [x0 y0 x1 y1 color]
+    (if (< (size-of (- x0 x1)) (size-of (- y0 y1))) (line-along y0 x0 y1 x1 color true) (line-along x0 y0 x1 y1 color false)))
+
+  (defn floor-of [x] (let [i (cast Int x)] (if (> (cast Float64 i) x) (- i 1) i)))
+  (defn ceiling-of [x] (let [i (cast Int x)] (if (< (cast Float64 i) x) (+ i 1) i)))
+
+  (def span-from 0.0) (def span-to 0.0)
+  ; Where a side of a triangle crosses the height y.
+  (defn crossing [x0 y0 x1 y1 y]
+    (let [t (/ (- y y0) (- y1 y0)) x (+ x0 (* t (- x1 x0)))]
+      (when (and (/= y0 y1) (and (>= t 0.0) (<= t 1.0)))
+        (do (when (< x span-from) (set! span-from x)) (when (> x span-to) (set! span-to x))))))
+
+  (defn triangle [x0 y0 x1 y1 x2 y2 color]
+    (let [area (- (* (- x1 x0) (- y2 y0)) (* (- y1 y0) (- x2 x0)))
+          least (fn [a b] (if (< a b) a b)) most (fn [a b] (if (> a b) a b))
+          row (Int.max top (floor-of (least y0 (least y1 y2)))) end (Int.min bottom (ceiling-of (most y0 (most y1 y2))))
+          center 0.49999988079071045]                          ; a hair above and left of the middle of a pixel
+      (unless (= (floor-of area) 0)
+        (while (< row end)
+          (let [y (+ (cast Float64 row) center)]
+            (do (set! span-from 1.0e30) (set! span-to -1.0e30)
+                (crossing x0 y0 x1 y1 y) (crossing x1 y1 x2 y2 y) (crossing x2 y2 x0 y0 y)
+                (when (<= span-from span-to)
+                  (let [from (Int.max left (ceiling-of (- span-from center)))
+                        to (Int.min right (+ (floor-of (- span-to center)) 1))]
+                    (when (< from to) (rect from row (- to from) 1 color))))
+                (set! row (+ row 1))))))))
+
+  ; ================================================================ triangles with a picture in them
+  ; A pixel has three weights, one for each corner, that are 1 together. Outside the triangle one of them is below 0.
+  ; Where a pixel is in the picture and how near it is, is that of the corners by weight.
+
+  (defmacro X [] 0) (defmacro Y [] 1)
+  (defmacro U [] 2) (defmacro V [] 3)          ; where it is in the picture
+  (defmacro Near [] 4)                         ; 1/z. Then U and V are also divided by z
+  (defmacro First [] 5)                        ; the weight at the first pixel of a row
+  (defmacro Across [] 6) (defmacro Down [] 7)  ; how much more it is one pixel further
+
+  (defn of [corner field] (Room.get64 (+ corners (+ (* 8 (mod corner 3)) field))))
+  (defn set-of! [corner field v] (Room.put64! (+ corners (+ (* 8 corner) field)) v))
+  (defn mix [a b c field] (+ (+ (* a (of 0 field)) (* b (of 1 field))) (* c (of 2 field))))
+
+  (defn corner! [i x y u v z]
+    (do (set-of! i (X) x) (set-of! i (Y) y) (set-of! i (U) (/ u z)) (set-of! i (V) (/ v z)) (set-of! i (Near) (/ 1.0 z))))
+
+  ; The color at u v of the tiles (0), the map (1), or the bank of video memory that is not in use (2).
+  (defn texel [source part u v]
+    (let [x (floor-of u) y (floor-of v)]
+      (cond (= source 0)
+              (let [pages (cond (< part 4) 1 (< part 8) 2 4)]
+                (do (find-tile part (+ (/ (bit-and x (- (* 128 pages) 1)) 8) (* (/ (bit-and y 255) 8) (* 16 pages))) false)
+                    (tile-pixel (bit-and x 7) (bit-and y 7))))
+            (= source 1)
+              (let [i (around x 1920) j (around y 1088)]
+                (do (find-tile part (Room.byte (+ map-cells (+ (/ i 8) (* 240 (/ j 8))))) true)
+                    (tile-pixel (bit-and i 7) (bit-and j 7))))
+            (Room.byte (+ colors (bits-at background (+ (around x 240) (* 240 (around y 136))) 4))))))
+
+  ; The triangle of the corners. If near, a pixel is only drawn if it is nearer than what is there.
+  (defn textured [source near]
+    (let [part (bit-and (Room.byte segment) 15) i 0
+          area (- (* (- (of 1 (X)) (of 0 (X))) (- (of 2 (Y)) (of 0 (Y)))) (* (- (of 1 (Y)) (of 0 (Y))) (- (of 2 (X)) (of 0 (X)))))
+          least (fn [a b] (if (< a b) a b)) most (fn [a b] (if (> a b) a b))
+          from (Int.max left (floor-of (least (of 0 (X)) (least (of 1 (X)) (of 2 (X))))))
+          to (Int.min right (ceiling-of (most (of 0 (X)) (most (of 1 (X)) (of 2 (X))))))
+          row (Int.max top (floor-of (least (of 0 (Y)) (least (of 1 (Y)) (of 2 (Y))))))
+          end (Int.min bottom (ceiling-of (most (of 0 (Y)) (most (of 1 (Y)) (of 2 (Y))))))
+          px (+ (cast Float64 from) 0.49999988079071045) py (+ (cast Float64 row) 0.49999988079071045)]
+      (unless (or (= (floor-of area) 0) (or (< source 0) (> source 2)))
+        (do (when (< area 0.0)                                              ; the other way round
+              (do (set! area (- 0.0 area))
+                  (while (< i 5) (let [a (of 1 i)] (do (set-of! 1 i (of 2 i)) (set-of! 2 i a) (set! i (+ i 1)))))))
+            (when near (set! deep 1))
+            (set! i 0)
+            (while (< i 3)
+              (let [ax (of (+ i 1) (X)) ay (of (+ i 1) (Y)) bx (of (+ i 2) (X)) by (of (+ i 2) (Y))]
+                (do (set-of! i (First) (/ (- (* (- bx ax) (- py ay)) (* (- by ay) (- px ax))) area))
+                    (set-of! i (Across) (/ (- ay by) area))
+                    (set-of! i (Down) (/ (- bx ax) area))
+                    (set! i (+ i 1)))))
+            (while (< row end)
+              (let [a (of 0 (First)) b (of 1 (First)) c (of 2 (First)) x from e -2.220446049250313e-16]
+                (do (while (< x to)
+                      (do (when (and (> a e) (and (> b e) (> c e)))
+                            (let [z (mix a b c (Near)) at (+ depths (+ (* row 240) x))]
+                              (when (or (not near) (< (Room.get64 at) z))
+                                (let [color (if near (texel source part (/ (mix a b c (U)) z) (/ (mix a b c (V)) z))
+                                              (texel source part (mix a b c (U)) (mix a b c (V))))]
+                                  (when (/= color 255)
+                                    (do (when near (Room.put64! at z)) (pixel! x row color)))))))
+                          (set! a (+ a (of 0 (Across)))) (set! b (+ b (of 1 (Across)))) (set! c (+ c (of 2 (Across))))
+                          (set! x (+ x 1))))
+                    (set! i 0)
+                    (while (< i 3) (do (set-of! i (First) (+ (of i (First)) (of i (Down)))) (set! i (+ i 1))))
+                    (set! row (+ row 1)))))))))
+
+  ; ================================================================ filling what is enclosed
+  ; "A Seed Fill Algorithm" by Paul Heckbert, in Graphics Gems. A stretch of a row that was painted waits in a ring
+  ; until the row after it, or before it, has been looked at. TIC-80 forgets what does not fit there, and so does this.
+
+  (def next-in 0) (def next-out 0)
+  (defmacro Ring [] 400)
+
+  (defn wait [y from to way]
+    (let [next (mod (+ next-in 1) (Ring))]
+      (unless (or (= next next-out) (or (< (+ y way) top) (>= (+ y way) bottom)))
+        (do (Room.put-word! (+ ring (* 4 next-in))
+              (bit-or (bit-or y (bit-shift-left from 8)) (bit-or (bit-shift-left to 16) (bit-shift-left (+ way 1) 24))))
+            (set! next-in next)))))
+
+  (defn fills? [x y ink border was]            ; border 255: only what has the color that was at the start
+    (let [i (+ (* y 240) x) c (bits-at 0 i 4)]
+      (and (= (bits-at painted i 1) 0)
+           (if (= border 255) (= c was) (and (/= c border) (/= c ink))))))
+  (defn fill [x y ink] (do (pixel! x y ink) (put-bits! painted (+ (* y 240) x) 1 1)))
+
+  (defn paint [start-x start-y ink border]
+    (when (and (and (>= start-x left) (< start-x right)) (and (>= start-y top) (< start-y bottom)))
+      (let [was (bits-at 0 (+ (* start-y 240) start-x) 4)]
+        (unless (or (= was ink) (= was border))
+          (do (Room.fill! painted 0 4080)
+              (set! next-in 0) (set! next-out 0)
+              (wait start-y start-x start-x 1)
+              (wait (+ start-y 1) start-x start-x -1)
+              (while (/= next-in next-out)
+                (let [s (Room.word (+ ring (* 4 next-out))) way (- (bit-shift-right s 24) 1) y (+ (bit-and s 255) way)
+                      from (bit-and (bit-shift-right s 8) 255) to (bit-and (bit-shift-right s 16) 255) x from start from going true]
+                  (do (set! next-out (mod (+ next-out 1) (Ring)))
+                      (while (and (>= x left) (fills? x y ink border was)) (do (fill x y ink) (set! x (- x 1))))
+                      (let [inside (< x from)]
+                        (do (when inside
+                              (do (set! start (+ x 1))
+                                  (when (< start from) (wait y start (- from 1) (- 0 way)))))   ; it goes further to the left
+                            (set! x (if inside (+ from 1) from))
+                            (while going
+                              (do (when inside
+                                    (do (while (and (< x right) (fills? x y ink border was)) (do (fill x y ink) (set! x (+ x 1))))
+                                        (wait y start (- x 1) way)
+                                        (when (> x (+ to 1)) (wait y (+ to 1) (- x 1) (- 0 way)))))
+                                  (set! inside true)
+                                  (set! x (+ x 1))
+                                  (while (and (<= x to) (not (fills? x y ink border was))) (set! x (+ x 1)))
+                                  (set! start x)
+                                  (set! going (<= x to))))))))))))))
+
+  ; ================================================================ buttons, keys and the mouse
+
+  ; Down now and not before, or down for `hold` frames, and then again each `period`.
+  (defn again? [frames hold period]
+    (and (and (>= hold 0) (>= period 0)) (and (>= frames hold) (or (= period 0) (= (mod frames period) 0)))))
+
+  (defn pressed [i hold period]
+    (let [fresh (bit-and (bit-not pads-before) (Room.word gamepads))]
+      (if (< i 0) fresh
+        (bit-and (if (again? (Room.word (+ pad-time (* 4 (bit-and i 31)))) hold period) (Room.word gamepads) fresh)
+                 (bit-shift-left 1 (bit-and i 31))))))
+
+  (defn held [keys key]                        ; there is room for 4 at once
+    (or (or (= (bit-and keys 255) key) (= (bit-and (bit-shift-right keys 8) 255) key))
+        (or (= (bit-and (bit-shift-right keys 16) 255) key) (= (bit-and (bit-shift-right keys 24) 255) key))))
+
+  (defn in-one-not-other [a b]
+    (let [i 0 found false]
+      (do (while (< i 4)
+            (let [key (bit-and (bit-shift-right a (* 8 i)) 255)]
+              (do (when (and (/= key 0) (not (held b key))) (set! found true)) (set! i (+ i 1)))))
+          found)))
+
+  (defn key-pressed [key hold period]
+    (let [keys (Room.word keyboard)]
+      (if (< key 1) (in-one-not-other keys keys-before)
+        (and (held keys key)
+             (or (not (held keys-before key)) (again? (Room.word (+ key-time (* 4 (bit-and key 127)))) hold period))))))
+
+  (defn count-frames []
+    (let [i 0 pads (Room.word gamepads) keys (Room.word keyboard)
+          more (fn [at down] (Room.put-word! at (if down (+ (Room.word at) 1) 0)))]
+      (do (while (< i 32)
+            (do (more (+ pad-time (* 4 i)) (/= (bit-and (bit-and pads pads-before) (bit-shift-left 1 i)) 0)) (set! i (+ i 1))))
+          (set! i 1)
+          (while (< i 128)
+            (do (more (+ key-time (* 4 i)) (and (held keys i) (held keys-before i))) (set! i (+ i 1)))))))
+
+  (defn give-mouse [to]
+    (let [m (Room.word mouse-state) signed (fn [n] (if (> n 31) (- n 64) n))]
+      (do (Room.put-half! to (- (bit-and m 255) 8))
+          (Room.put-half! (+ to 2) (- (bit-and (bit-shift-right m 8) 255) 4))
+          (Room.put-byte! (+ to 4) (signed (bit-and (bit-shift-right m 19) 63)))
+          (Room.put-byte! (+ to 5) (signed (bit-and (bit-shift-right m 25) 63)))
+          (Room.put-byte! (+ to 6) (bit-and (bit-shift-right m 16) 1))
+          (Room.put-byte! (+ to 7) (bit-and (bit-shift-right m 17) 1))
+          (Room.put-byte! (+ to 8) (bit-and (bit-shift-right m 18) 1)))))
+
+  ; ================================================================ memory
+
+  (defn peek [i bits]
+    (if (or (< i 0) (>= (* i bits) (* 8 ram-size))) 0
+      (cond (= bits 8) (Room.byte i) (or (= bits 1) (or (= bits 2) (= bits 4))) (bits-at 0 i bits) 0)))
+  (defn poke [i v bits]
+    (unless (or (< i 0) (>= (* i bits) (* 8 ram-size)))
+      (cond (= bits 8) (Room.put-byte! i v) (or (= bits 1) (or (= bits 2) (= bits 4))) (put-bits! 0 i bits v) ())))
+  (defn inside? [i n] (and (and (>= i 0) (>= n 0)) (<= (+ i n) ram-size)))
+
+  (defn vbank [to]
+    (let [was bank i 0]
+      (do (when (and (/= to bank) (or (= to 0) (= to 1)))
+            (do (while (< i 0x4000)
+                  (let [a (Room.wide i)]
+                    (do (Room.put-wide! i (Room.wide (+ background i))) (Room.put-wide! (+ background i) a) (set! i (+ i 8)))))
+                (set! bank to)))
+          was)))
+
+  ; ================================================================ what a cartridge can call
+  ; (functions [name f a] [cls body] ...) makes link, which knows cls as f, its place in this list, and serve,
+  ; which runs its body. a is the cell of the first argument, and of the result.
+
+  (defndynamic link-rows [name rows n]
+    (if (empty? rows) '()
+      (cons `(Wasm.named? %name %(str (car (car rows)))) (cons n (link-rows name (cdr rows) (+ n 1))))))
+  (defndynamic serve-rows [f rows n]
+    (if (empty? rows) '()
+      (cons `(= %f %n) (cons (nth (car rows) 1) (serve-rows f (cdr rows) (+ n 1))))))
+  (defmacro functions [names :rest rows]
+    `(do (defn link [%(nth names 0)]
+           (cond %@(link-rows (nth names 0) rows 1)
+                 (do (print "not here, and ignored: ") (Room.print-file (+ %(nth names 0) 1)) (println "") 255)))
+         (defn serve [%(nth names 1) %(nth names 2)]
+           (cond %@(serve-rows (nth names 1) rows 1) (Room.put! %(nth names 2) 0)))))
+
+  (defn whole [a i] (Room.get (+ a i)))                          ; an argument
+  (defn short [a i] (cast Int (cast Int8 (Room.get (+ a i)))))   ; most of them count for 8 bits only
+  (defn real32 [a i] (Room.get32 (+ a i)))
+  (defn real [a i] (cast Float64 (real32 a i)))
+  (defn or-else [n other] (if (= n -1) other n))
+  (defn flag [a i] (/= (bit-and (Room.get (+ a i)) 255) 0))
+  (defn list-size [a i] (bit-and (Room.get (+ a i)) 255))
+  (defn color [a i] (ink-of (whole a i)))
+  (defn yes [a test] (Room.put! a (if test 1 0)))
+  (defn address [a i] (bit-and (Room.get (+ a i)) 0x3FFFF))
+
+  (functions [name f a]
+    [btn (let [i (whole a 0) pads (Room.word gamepads)]
+           (Room.put! a (cast Int (cast Int32 (if (< i 0) pads (bit-and pads (bit-shift-left 1 (bit-and i 31))))))))]
+    [btnp (yes a (/= (pressed (whole a 0) (whole a 1) (whole a 2)) 0))]
+    [btnr (let [i (whole a 0) gone (bit-and pads-before (bit-not (Room.word gamepads)))]
+            (Room.put! a (cast Int (cast Int32 (if (< i 0) gone (bit-and gone (bit-shift-left 1 (bit-and i 31))))))))]
+    [key (let [k (whole a 0) keys (Room.word keyboard)] (yes a (if (< k 1) (/= keys 0) (held keys k))))]
+    [keyp (yes a (key-pressed (short a 0) (whole a 1) (whole a 2)))]
+    [keyr (let [k (whole a 0) keys (Room.word keyboard)]
+            (yes a (if (< k 1) (in-one-not-other keys-before keys) (and (held keys-before k) (not (held keys k))))))]
+    [mouse (give-mouse (address a 0))]
+    [cls (do (forget-depths) (rect left top (- right left) (- bottom top) (color-of (or-else (short a 0) 0))))]
+    [pix (let [x (whole a 0) y (whole a 1) c (short a 2)]
+           (if (>= c 0) (do (pixel! x y (color-of c)) (Room.put! a 0))
+             (Room.put! a (if (and (and (>= x 0) (< x 240)) (and (>= y 0) (< y 136))) (bits-at 0 (+ (* y 240) x) 4) 0))))]
+    [line (line (real32 a 0) (real32 a 1) (real32 a 2) (real32 a 3) (color a 4))]
+    [rect (rect (whole a 0) (whole a 1) (whole a 2) (whole a 3) (color a 4))]
+    [rectb (rect-border (whole a 0) (whole a 1) (whole a 2) (whole a 3) (color a 4))]
+    [circ (ellipse (whole a 0) (whole a 1) (whole a 2) (whole a 2) (color a 3) true)]
+    [circb (ellipse (whole a 0) (whole a 1) (whole a 2) (whole a 2) (color a 3) false)]
+    [elli (ellipse (whole a 0) (whole a 1) (whole a 2) (whole a 3) (color a 4) true)]
+    [ellib (ellipse (whole a 0) (whole a 1) (whole a 2) (whole a 3) (color a 4) false)]
+    [tri (triangle (real a 0) (real a 1) (real a 2) (real a 3) (real a 4) (real a 5) (color a 6))]
+    [trib (let [x0 (real32 a 0) y0 (real32 a 1) x1 (real32 a 2) y1 (real32 a 3) x2 (real32 a 4) y2 (real32 a 5) c (color a 6)]
+            (do (line x0 y0 x1 y1 c) (line x1 y1 x2 y2 c) (line x2 y2 x0 y0 c)))]
+    [rrect (round-rect (whole a 0) (whole a 1) (whole a 2) (whole a 3) (color a 4) (whole a 5) (real a 6) true)]
+    [rrectb (round-rect (whole a 0) (whole a 1) (whole a 2) (whole a 3) (color a 4) (whole a 5) (real a 6) false)]
+    [paint (let [border (bit-and (whole a 3) 255)]
+             (paint (whole a 0) (whole a 1) (color a 2) (if (= border 255) 255 (color-of border))))]
+    [ttri (let [least 1.1920928955078125e-7 z0 (real a 15) z1 (real a 16) z2 (real a 17)
+                near (and (flag a 18) (not (or (< z0 least) (or (< z1 least) (< z2 least)))))]
+            (do (use-colors (address a 13) (list-size a 14))
+                (corner! 0 (real a 0) (real a 1) (real a 6) (real a 7) (if near z0 1.0))
+                (corner! 1 (real a 2) (real a 3) (real a 8) (real a 9) (if near z1 1.0))
+                (corner! 2 (real a 4) (real a 5) (real a 10) (real a 11) (if near z2 1.0))
+                (textured (whole a 12) near)))]
+    [spr (do (use-colors (address a 3) (list-size a 4))
+             (sprite (whole a 0) (whole a 1) (whole a 2) (or-else (whole a 8) 1) (or-else (whole a 9) 1)
+                     (or-else (whole a 5) 1) (or-else (whole a 6) 0) (or-else (whole a 7) 0)))]
+    [map (do (use-colors (address a 6) (list-size a 7))
+             (tile-map (or-else (whole a 0) 0) (or-else (whole a 1) 0) (or-else (whole a 2) 30) (or-else (whole a 3) 17)
+                       (whole a 4) (whole a 5) (or-else (short a 8) 1) (if (> (whole a 9) 0) (address a 9) 0)))]
+    [print (Room.put! a (if (= (short a 5) 0) 0
+                          (write (address a 0) (whole a 1) (whole a 2) (list-size a 3) (flag a 4) (short a 5) (flag a 6))))]
+    [font (do (use-colors (address a 3) (list-size a 4))
+              (Room.put! a (if (= (short a 8) 0) 0
+                             (write-sprites (address a 0) (whole a 1) (whole a 2) (or-else (short a 5) 8) (or-else (short a 6) 8)
+                                            (flag a 7) (or-else (short a 8) 1) (flag a 9)))))]
+    [clip (clip (or-else (whole a 0) 0) (or-else (whole a 1) 0) (or-else (whole a 2) 240) (or-else (whole a 3) 136))]
+    [fget (let [i (whole a 0) bit (short a 1)]
+            (yes a (and (and (and (>= i 0) (< i 512)) (and (>= bit 0) (< bit 8)))
+                        (/= (bit-and (Room.byte (+ flags i)) (bit-shift-left 1 bit)) 0))))]
+    [fset (let [i (whole a 0) bit (short a 1)]
+            (when (and (and (>= i 0) (< i 512)) (and (>= bit 0) (< bit 8)))
+              (put-bits! flags (+ (* 8 i) bit) 1 (if (flag a 2) 1 0))))]
+    [mget (let [x (whole a 0) y (whole a 1)]
+            (Room.put! a (if (and (and (>= x 0) (< x 240)) (and (>= y 0) (< y 136))) (Room.byte (+ map-cells (+ (* y 240) x))) 0)))]
+    [mset (let [x (whole a 0) y (whole a 1)]
+            (when (and (and (>= x 0) (< x 240)) (and (>= y 0) (< y 136))) (Room.put-byte! (+ map-cells (+ (* y 240) x)) (whole a 2))))]
+    [peek (Room.put! a (peek (whole a 0) (short a 1)))]
+    [peek4 (Room.put! a (peek (whole a 0) 4))]
+    [peek2 (Room.put! a (peek (whole a 0) 2))]
+    [peek1 (Room.put! a (peek (whole a 0) 1))]
+    [poke (poke (whole a 0) (whole a 1) (short a 2))]
+    [poke4 (poke (whole a 0) (whole a 1) 4)]
+    [poke2 (poke (whole a 0) (whole a 1) 2)]
+    [poke1 (poke (whole a 0) (whole a 1) 1)]
+    [pmem (let [i (whole a 0) v (Room.get (+ a 1)) at (+ saved (* 4 i))]
+            (if (or (< i 0) (> i 255)) (Room.put! a 0)
+              (do (Room.put! a (signed at)) (unless (= v -1) (Room.put-word! at v)))))]
+    [memcpy (let [to (whole a 0) from (whole a 1) n (whole a 2)] (when (and (inside? to n) (inside? from n)) (Room.copy! to from n)))]
+    [memset (let [to (whole a 0) n (whole a 2)] (when (inside? to n) (Room.fill! to (whole a 1) n)))]
+    [sync (let [mask (or-else (whole a 0) 0) from (or-else (short a 1) 0) back (short a 2)]
+            (when (and (>= from 0) (< from 8)) (sync mask from (not (or (= back 0) (= back -1))))))]
+    [vbank (Room.put! a (vbank (short a 0)))]
+    [time (Room.put32! a (cast Float32 now))]
+    [tstamp (Room.put! a date)]
+    [trace (do (Room.print-text (address a 0)) (println ""))]
+    [exit (set! over 1)]
+    [sfx ()]
+    [music ()])
+
+  ; ================================================================ a frame
+
+  ; Where column 0 of the picture is in a bank, and row `row` of it: a cartridge can shift them.
+  (defn column-of [video] (around (cast Int (cast Int8 (Room.byte (+ video shift)))) 240))
+  (defn row-of [video row] (around (+ row (cast Int (cast Int8 (Room.byte (+ video (+ shift 1)))))) 136))
+
+  ; Bank 1 is over bank 0, but where it has its clear color. A cartridge can change the colors on the way.
+  (defn draw []
+    (let [row 0 lines (Wasm.export "SCN") edges (Wasm.export "BDR")
+          call (fn [f n] (when (>= f 0) (do (Room.put! (Wasm.stack) n) (run f))))]
+      (while (< row 144)
+        (do (call edges row)
+            (cond (= row 0) (call lines 0) (and (> row 4) (< row 140)) (call lines (- row 4)) ())
+            (when (and (>= row 4) (< row 140))
+              (let [a (video 0) b (video 1) i 0 clear (bit-and (Room.byte (+ b clear-color)) 15)
+                    y (- row 4) xa (column-of a) xb (column-of b) la (* 240 (row-of a y)) lb (* 240 (row-of b y)) to (+ picture (* 960 y))
+                    show (fn [i from] (Room.put-word! (+ shown (* 4 i))
+                           (bit-or (bit-or 0xFF000000 (bit-shift-left (Room.byte from) 16))
+                                   (bit-or (bit-shift-left (Room.byte (+ from 1)) 8) (Room.byte (+ from 2))))))]
+                (do (while (< i 16)
+                      (do (show i (+ a (+ palette (* 3 i)))) (show (+ i 16) (+ b (+ palette (* 3 i)))) (set! i (+ i 1))))
+                    (set! i 0)
+                    (while (< i 240)
+                      (let [over (bits-at b (+ lb (mod (+ i xb) 240)) 4)
+                            c (if (= over clear) (bits-at a (+ la (mod (+ i xa) 240)) 4) (+ over 16))]
+                        (do (Room.put-word! (+ to (* 4 i)) (Room.word (+ shown (* 4 c)))) (set! i (+ i 1))))))))
+            (set! row (+ row 1))))))
+
+  ; pads: 4 of them, 8 bits each: up down left right A B X Y. mouse and keys: as in the memory of the console, for
+  ; the mouse x + 8, y + 4, and its three buttons, and for the keys the numbers of up to four.
+  (sig frame (Fn [Int Int Int Float64 Int] Unit))
+  (defn frame [pads mouse keys ms seconds]
+    (when (= over 0)
+      (do (Room.put-word! gamepads pads) (Room.put-word! mouse-state mouse) (Room.put-word! keyboard keys)
+          (set! now ms) (set! date seconds) (set! synced 0)
+          (count-frames)
+          (when (= started 0) (do (set! started 1) (run (Wasm.export "BOOT"))))
+          (run (Wasm.export "TIC"))
+          (set! pads-before pads) (set! keys-before keys)
+          (draw))))
+)

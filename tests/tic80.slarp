@@ -1,0 +1,179 @@
+; The interpreter on a module that is written here byte by byte, and two cartridges without a screen.
+; The checksums are of pictures that were the same in TIC-80 itself, pixel for pixel. The cartridge that is made here was
+; compared without its call of a function that is not there: for that, TIC-80 leaves out all of BOOT.
+
+(include "../apps/tic80/host.slarp")
+
+(defn join [parts] (Array.reduce parts (the (Array Int) []) (fn [all part] (Array.reduce part all (fn [all n] (Array.push-back all @n))))))
+(defn sized [bytes] (let [n (Array.length &bytes)] (join &[(if (< n 128) [n] [(bit-or (bit-and n 127) 128) (/ n 128)]) bytes])))
+(defn section [id bytes] (join &[[id] (sized bytes)]))
+(defn name [text] (sized (Array.map &(String.from-cstr text) (fn [c] (cast Int @c)))))
+(defn body [bytes] (sized (join &[[1 1 0x7E] bytes])))          ; with one local, an i64
+(defn module [sections] (join &[[0 0x61 0x73 0x6D 1 0 0 0] sections]))
+
+; Every function takes an i64 and gives one. 0 is the import, so factorial is 1.
+(defn all-kinds []
+  (module (join
+    &[(section 1 [2 0x60 1 0x7E 1 0x7E 0x60 0 0])                                       ; types
+      (section 2 (join &[[1] (name "env") (name "twice") [0 0]]))
+      (section 3 [11 0 0 0 0 0 0 0 0 0 0 0])
+      (section 4 [1 0x70 0 4])                                                         ; a table with room for 4
+      (section 5 [1 1 1 2])                                                            ; memory: 1 page, and at most 2
+      (section 7 (join &[[11] (name "factorial") [0 1] (name "sum") [0 2] (name "pick") [0 3] (name "apply") [0 4]
+                         (name "store") [0 5] (name "divide") [0 6] (name "root") [0 7] (name "deep") [0 8]
+                         (name "give-up") [0 9] (name "host") [0 10] (name "grow") [0 11]]))
+      (section 9 [1 0 0x41 0 0x0B 3 1 2 0])                                            ; factorial, sum and twice in it
+      (section 10 (join
+        &[[11]
+          (body [0x20 0 0x50 0x04 0x7E 0x42 1 0x05 0x20 0 0x20 0 0x42 1 0x7D 0x10 1 0x7E 0x0B 0x0B])
+          (body [0x02 0x40 0x03 0x40 0x20 0 0x50 0x0D 1 0x20 1 0x20 0 0x7C 0x21 1                     ; a loop in a block
+                 0x20 0 0x42 1 0x7D 0x21 0 0x0C 0 0x0B 0x0B 0x20 1 0x0B])
+          (body [0x02 0x40 0x02 0x40 0x02 0x40 0x20 0 0xA7 0x0E 2 0 1 2 0x0B 0x42 10 0x0F 0x0B 0x42 20 0x0F 0x0B 0x42 30 0x0B])
+          (body [0x20 0 0x20 0 0xA7 0x11 0 0 0x0B])                                    ; call what is in the table
+          (body [0x20 0 0xA7 0x20 0 0x37 3 0 0x20 0 0xA7 0x31 0 1 0x0B])                ; write 8 bytes, read the second
+          (body [0x42 0xE4 0 0x20 0 0x7F 0x0B])
+          (body [0x20 0 0xB9 0x9F 0xBD 0x0B])                                          ; the bits of the root
+          (body [0x20 0 0x10 8 0x0B])
+          (body [0x00 0x0B])
+          (body [0x20 0 0x10 0 0x0B])
+          (body [0x20 0 0xA7 0x40 0 0xAC 0x0B])]))])))
+
+(defn load [bytes]
+  (do (for [i 0 (Array.length &bytes)] (Room.put-file! i @(Array.nth &bytes i)))
+      (Wasm.load 0 (Array.length &bytes) &(the (Fn [Int] Int) (fn [at] (if (Wasm.named? at "twice") 7 0))))))
+
+(defn call [function n]
+  (do (print function) (print " ") (print-int n) (print ": ")
+      (Room.put! (Wasm.stack) n)
+      (Wasm.call (Wasm.export function) &(the (Fn [Int Int] Unit) (fn [f at] (when (= f 7) (Room.put! at (* 2 (Room.get at)))))))
+      (if (= Wasm.trouble 0) (print-int (Room.get (Wasm.stack))) (print (Wasm.why)))
+      (println "")
+      (Wasm.clear)))
+
+(defn broken [what bytes]
+  (do (load bytes) (print what) (print ": ") (println (Wasm.why)) (Wasm.clear)))
+
+(defn one [code] (module (join &[(section 1 [1 0x60 1 0x7E 1 0x7E]) (section 3 [1 0]) (section 10 (join &[[1] (body code)]))])))
+
+(defn show-frames [name frames]
+  (let [sum 0]
+    (do (for [i 0 frames] (Console.frame (cond (< i 20) 1 (< i 50) 8 (< i 55) 2 0) 0 0 (/ (* 1000.0 (cast Float64 i)) 60.0) 0))
+        (for [i 0 32640] (set! sum (bit-and (+ (* sum 31) (Room.word (+ Console.picture (* 4 i)))) 0xFFFFFFFFFFFF)))
+        (print name) (print " ")
+        (if (= Console.over 0) (print-int sum) (print (Console.why)))
+        (println ""))))
+(defn play [path frames] (when (Host.load path) (show-frames path frames)))
+
+; ---------------------------------------------------------------- a cartridge
+; Its module has what it imports first, then BOOT, TIC, and two functions that map can ask what to draw. The second
+; calls map again, that asks it, and so on.
+
+(defn low-bytes [n count] (Array.map &(Array.range 0 count) (fn [i] (bit-and (bit-shift-right n (* 8 @i)) 255))))
+(defn chunk [kind bytes] (join &[[(bit-or kind 0)] (low-bytes (Array.length &bytes) 2) [0] bytes]))
+
+(deftype Import [name (Ptr Byte) takes (Array Int) gives (Array Int)])
+(defn imports []
+  (let [i 0x7F f 0x7D]
+    [(Import.init "cls" [i] []) (Import.init "rect" [i i i i i] []) (Import.init "rrect" [i i i i i i f] [])
+     (Import.init "rrectb" [i i i i i i f] []) (Import.init "paint" [i i i i] [])
+     (Import.init "ttri" [f f f f f f f f f f f f i i i f f f i] []) (Import.init "map" [i i i i i i i i i i] [])
+     (Import.init "print" [i i i i i i i] [i]) (Import.init "sync" [i i i] []) (Import.init "vbank" [i] [i])
+     (Import.init "memset" [i i i] []) (Import.init "elli" [i i i i i] []) (Import.init "not-there" [] [])]))
+
+(defn whole [n]                            ; push an i32
+  (let [bytes [0x41] rest n]
+    (do (while (or (< rest -64) (> rest 63))
+          (do (set! bytes (Array.push-back bytes (bit-or (bit-and rest 127) 128))) (set! rest (bit-shift-right rest 7))))
+        (Array.push-back bytes (bit-and rest 127)))))
+(defn real [x] (do (Room.put32! 0 (cast Float32 x)) (join &[[0x43] (low-bytes (Room.get 0) 4)])))     ; and an f32
+(defn wholes [all] (Array.reduce all [] (fn [bytes n] (join &[bytes (whole @n)]))))
+(defn reals [all] (Array.reduce all [] (fn [bytes x] (join &[bytes (real @x)]))))
+
+(defn call-of [function arguments]
+  (let [all (imports) found -1]
+    (do (for [i 0 (Array.length &all)]
+          (when (String.= &(String.from-cstr @(Import.name (Array.nth &all i))) &(String.from-cstr function)) (set! found i)))
+        (join &[arguments [0x10 found] (if (= (Array.length (Import.gives (Array.nth &all found))) 0) [] [0x1A])]))))
+(defn call-ints [function all] (call-of function (wholes all)))
+
+(defn textured [at source colors near]     ; the 12 numbers of ttri, and what comes after them
+  (call-of "ttri" (join &[(reals at) (wholes &[source 0x18000 colors]) (reals near) (whole 1)])))
+
+(defn ink [c d pattern] (bit-or c (bit-or (bit-shift-left d 8) (bit-shift-left pattern 16))))   ; two colors
+
+(defn code [bytes] (sized (join &[[0] bytes [0x0B]])))
+
+(defn cartridge [asked]                    ; asked: which place of the table has the function that map asks
+  (let [all (imports) n (Array.length &all)
+        types (Array.reduce &all [] (fn [bytes f] (join &[bytes [0x60] (sized @(Import.takes f)) (sized @(Import.gives f))])))
+        names (Array.reduce &(Array.range 0 n) []
+                (fn [bytes f] (join &[bytes (name "env") (name @(Import.name (Array.nth &(imports) @f))) [0 @f]])))
+        module (module (join
+          &[(section 1 (join &[[(+ n 2)] types [0x60 0 0 0x60 4 0x7F 0x7F 0x7F 0x7F 0]]))
+            (section 2 (join &[[(+ n 1)] names (name "env") (name "memory") [2 0 4]]))
+            (section 3 [4 n n (+ n 1) (+ n 1)])
+            (section 4 [1 0x70 0 3])
+            (section 7 (join &[[2] (name "BOOT") [0 n] (name "TIC") [0 (+ n 1)]]))
+            (section 9 [1 0 0x41 1 0x0B 2 (+ n 2) (+ n 3)])
+            (section 10 (join
+              &[[4]
+                (code (join &[(call-ints "sync" &[4 2 1])                              ; the map to bank 2 of the cartridge
+                              (call-ints "memset" &[0x8000 0 32640])                   ; and now it is gone
+                              (call-of "not-there" [])]))
+                (code (join
+                  &[(call-ints "sync" &[4 2 0])                                        ; there it is again, from the second frame on
+                    (call-ints "vbank" &[1]) (call-ints "cls" &[0]) (call-ints "elli" &[40 40 30 20 (ink 9 4 0xA5A5)]) (call-ints "vbank" &[0])
+                    (call-ints "cls" &[1])
+                    (call-ints "map" &[-2 3 12 8 4 4 0x18000 1 1 0x18010])
+                    (call-ints "rect" &[100 2 40 30 (ink 2 255 0x8421)])
+                    (call-of "rrect" (join &[(wholes &[104 40 50 30 5 12]) (real 2.0)]))
+                    (call-of "rrectb" (join &[(wholes &[104 76 50 40 6 -1]) (real 4.5)]))
+                    (call-ints "paint" &[120 90 (ink 3 7 0x1248) 6])
+                    (call-ints "paint" &[0 0 10 -1])
+                    (textured &[160.0 4.0 230.5 10.0 170.0 60.0 0.0 0.0 64.0 0.0 0.0 64.0] 0 1 &[0.0 0.0 0.0])
+                    (textured &[230.0 12.0 235.0 66.0 172.0 62.0 0.0 0.0 200.0 -30.0 9.0 90.5] 1 0 &[0.0 0.0 0.0])
+                    (textured &[160.0 70.0 235.0 70.0 160.0 130.0 0.0 0.0 80.0 0.0 0.0 80.0] 2 1 &[1.0 4.0 2.0])
+                    (textured &[235.0 72.0 235.0 130.0 165.0 75.0 0.0 0.0 64.0 0.0 0.0 64.0] 0 0 &[3.0 1.0 2.0])
+                    (call-ints "print" &[0x18020 4 80 12 0 2 0]) (call-ints "print" &[0x18020 4 110 13 1 1 1])]))
+                (code [0x20 3 0x20 1 0x20 2 0x73 0x3A 0 0                              ; tile x xor y
+                       0x20 3 0x20 1 0x36 2 4 0x20 3 0x20 2 0x36 2 8])                 ; mirrored by x, and turned by y
+                (code (call-ints "map" &[0 0 1 1 0 0 0x18000 1 1 0x18010]))]))
+            (section 11 (join &[[3] [0 0x41 0x80 0x80 6 0x0B 1 0]                      ; at 0x18000: color 0 is nothing
+                                [0 0x41 0x90 0x80 6 0x0B] (sized (join &[(low-bytes asked 4) [0 0 0 0] (low-bytes 0x18040 4)]))
+                                [0 0x41 0xA0 0x80 6 0x0B] (sized (join &[(Array.map &(String.from-cstr "é→♥ 🔥\t½ok") (fn [c] (cast Int @c))) [0xE2 0]]))]))]))]
+    (join &[(chunk 5 (Array.map &(String.from-cstr "-- script: wasm") (fn [c] (cast Int @c))))
+            (chunk 1 (Array.map &(Array.range 0 8192) (fn [i] (bit-and (+ (* @i 7) (/ @i 32)) (if (= (mod (/ @i 32) 3) 0) 0xF0 0x73)))))
+            (chunk 4 (Array.map &(Array.range 0 32640) (fn [i] (bit-and (+ @i (/ @i 240)) 63))))
+            (chunk 17 [])
+            (chunk 19 module)])))
+
+(defn insert [bytes size]
+  (do (for [i 0 size] (Room.put-file! i @(Array.nth &bytes i))) (Console.open size)))
+
+(defn main []
+  (do (load (all-kinds))
+      (println (Wasm.why))
+      (call "factorial" 20) (call "sum" 1000000)
+      (call "pick" 0) (call "pick" 1) (call "pick" 9)
+      (call "apply" 0) (call "apply" 1) (call "apply" 2) (call "apply" 3) (call "apply" 4)
+      (call "store" 0x3000) (call "store" 65528) (call "store" 65529) (call "store" -1)
+      (call "divide" -7) (call "divide" 0)
+      (call "root" 2) (call "root" -1) (call "root" 9007199254740993)
+      (call "deep" 0) (call "give-up" 0) (call "host" 21)
+      (call "grow" 1) (call "grow" 1) (call "grow" 0)
+      (broken "nothing" [])
+      (broken "a damaged one" (Array.map &(all-kinds) (fn [n] (if (= @n 0x0B) 0x20 @n))))
+      (broken "too little on the stack" (one [0x7C 0x0B]))
+      (broken "too much on the stack" (one [0x20 0 0x20 0 0x0B]))
+      (broken "a jump to nowhere" (one [0x0C 3 0x0B]))
+      (broken "a local too many" (one [0x20 2 0x0B]))
+      (broken "a vector" (one [0xFD 0 0x0B]))
+      (broken "fine" (one [0x20 0 0x0B]))
+      (play "apps/tic80/carts/wasmdemo.tic" 60)
+      (play "apps/tic80/carts/wasmmark.tic" 60)
+      (for [frames 1 4] (do (let [bytes (cartridge 1) size (Array.length &bytes)] (insert bytes size)) (show-frames "made here" frames)))
+      (let [bytes (cartridge 0) size (Array.length &bytes)] (insert bytes size)) (show-frames "asks what is not there" 1)
+      (let [bytes (cartridge 2) size (Array.length &bytes)] (insert bytes size)) (show-frames "asks itself without end" 1)
+      (insert (cartridge 1) 41000) (println (Console.why))
+      (println (if (Host.load "tests/tic80.out") "that runs" "that does not"))
+      0))
