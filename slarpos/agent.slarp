@@ -1,0 +1,764 @@
+#!./slarp
+; Work on a machine with SlarpOS from another computer: ./slarpos/agent.slarp COMMAND, from the root of the repository.
+; For agents and for people. What it says to the machine is in remote/protocol.slarp.
+(include "std.slarp")
+(include "process.slarp")
+(include "apps/shell/path.slarp")
+(include "remote/hash.slarp")
+(include "remote/protocol.slarp")
+
+(defn str [c] (String.from-cstr c))
+(sig join (Fn [(Ref (Array (Array Byte)))] (Array Byte)))
+(defn join [parts] (Array.reduce parts (str "") (fn [all p] (String.append all p))))
+(sig c-text (Fn [(Ref (Array Byte))] (Array Byte)))
+(defn c-text [s] (Array.push-back @s 0u8))
+(sig is (Fn [(Ref (Array Byte)) (Ptr Byte)] Bool))
+(defn is [a b] (String.= a &(str b)))
+(sig starts (Fn [(Ref (Array Byte)) (Ptr Byte)] Bool))
+(defn starts [a b] (String.at a 0 &(str b)))
+(sig after (Fn [(Ref (Array Byte)) Int] (Array Byte)))
+(defn after [s from] (String.slice s (Int.min from (Array.length s)) (Array.length s)))
+(sig rest (Fn [(Ref (Array (Array Byte))) Int] (Array (Array Byte))))
+(defn rest [words from] (Array.map &(Array.range from (Int.max from (Array.length words))) (fn [i] @(Array.nth words @i))))
+
+; ------------------------------------------------------------ what it ends with
+
+(def ok 0)
+(def failed 1)                         ; it was not done, and the text says why
+(def bad-usage 2)
+(def lost 125)                         ; there is no connection, or no longer
+(def wrong-key 126)
+(def no-program 127)
+
+(sig say (Fn [(Ref (Array Byte))] Unit))
+(defn say [s] (let [line (join &[(str "agent: ") @s (str "\n")])] (do (write-bytes 2 (Array.unsafe-raw &line) (Array.length &line)) ())))
+(sig out (Fn [Int (Ref (Array Byte))] Unit))
+(defn out [fd s]
+  (when (not (write-bytes fd (Array.unsafe-raw s) (Array.length s)))
+    (exit 141)))                       ; nobody reads this any more. The machine sees the end of the connection, and stops what runs
+
+; Something runs there, or is changed there, and this side does not know yet how that ends.
+(def busy false)
+(sig lose (Fn [(Ptr Byte)] Unit))
+(defn lose [why]
+  (do (say &(join &[(str "the connection was lost: ") (str why)
+                    (str (if busy ". It is not known whether what you asked for was done or finished. It is not tried again" ""))]))
+      (exit lost)))
+
+; ------------------------------------------------------------ the system
+
+(defmodule Net
+  (register c-uname (Fn [(Ptr Byte)] Int32) "uname")
+  (register c-socket (Fn [Int32 Int32 Int32] Int32) "socket")
+  (register c-connect (Fn [Int32 (Ptr Byte) UInt32] Int32) "connect")
+  (register c-bind (Fn [Int32 (Ptr Byte) UInt32] Int32) "bind")
+  (register c-setsockopt (Fn [Int32 Int32 Int32 (Ptr Int32) UInt32] Int32) "setsockopt")
+  (register c-recvfrom (Fn [Int32 (Ptr Byte) Int Int32 (Ptr Byte) (Ptr Int32)] Int) "recvfrom")
+  (register c-getaddrinfo (Fn [(Ptr Byte) (Ptr Byte) (Ptr Int32) (Ptr Int)] Int32) "getaddrinfo")
+  (register c-freeaddrinfo (Fn [(Ptr Int)] Unit) "freeaddrinfo")
+  (register c-poll (Fn [(Ptr Int32) Int Int32] Int32) "poll")
+  (register c-read (Fn [Int (Ptr Byte) Int] Int) "read")
+  (register c-isatty (Fn [Int32] Int32) "isatty")
+  (register c-signal (Fn [Int32 (Ptr Byte)] (Ptr Byte)) "signal")
+  (register c-gettimeofday (Fn [(Ptr Int) (Ptr Byte)] Int32) "gettimeofday")
+  (register c-usleep (Fn [UInt32] Int32) "usleep")
+  (register c-getcwd (Fn [(Ptr Byte) Int] (Ptr Byte)) "getcwd")
+
+  (def names (static Byte 4096))
+  (sig is-mac (Fn [] Bool))
+  (defn is-mac [] (do (c-uname names) (= (Pointer.get names 0) \D)))
+
+  (def room (static Byte 65536))
+  (sig copied (Fn [Int] (Array Byte)))
+  (defn copied [n] (let [s (the (Array Byte) [])] (do (for [i 0 n] (set! s (Array.push-back s (Pointer.get room i)))) s)))
+
+  (def clock (static Int 2))
+  (sig now (Fn [] Int))                ; milliseconds
+  (defn now [] (do (Pointer.set! clock 1 0) (c-gettimeofday clock (Pointer.null))
+                   (+ (* 1000 (Pointer.get clock 0)) (/ (cast Int (cast Int32 (Pointer.get clock 1))) 1000))))
+
+  ; Wait until there is something to read, for at most so many milliseconds. 0 for nothing, 1 for a, 2 for b and 3 for both.
+  ; -1 for b is none. An end or an error counts too: reading says what it is.
+  (def polls (static Int32 4))
+  (sig wait (Fn [Int Int Int] Int))
+  (defn wait [a b ms]
+    (do (Pointer.set! polls 0 (cast Int32 a)) (Pointer.set! polls 1 1i32)
+        (Pointer.set! polls 2 (cast Int32 b)) (Pointer.set! polls 3 1i32)
+        (if (<= (c-poll polls (if (< b 0) 1 2) (cast Int32 (Int.max ms 0))) 0i32)
+          0
+          (+ (if (> (bit-shift-right (cast UInt32 (Pointer.get polls 1)) 16u32) 0u32) 1 0)
+             (if (and (>= b 0) (> (bit-shift-right (cast UInt32 (Pointer.get polls 3)) 16u32) 0u32)) 2 0)))))
+
+  ; [] at the end, and also if it cannot be read.
+  (sig read (Fn [Int Int] (Array Byte)))
+  (defn read [fd most] (copied (Int.max 0 (c-read fd room (Int.min most 65536)))))
+
+  (sig random (Fn [Int] (Array Byte)))
+  (defn random [n]
+    (let [fd (file-open "/dev/urandom") got (if (< fd 0) -1 (c-read fd room n))]
+      (do (os-close fd)
+          (when (/= got n) (panic "agent: cannot read /dev/urandom"))
+          (copied n))))
+
+  (def option (static Int32 4))
+  (sig set-option (Fn [Int32 Int32 Int32 Int32] Unit))
+  (defn set-option [fd level name value]
+    (do (Pointer.set! option 0 value) (c-setsockopt fd level name option 4u32) ()))
+
+  ; Do not wait longer than this for somebody to answer. macOS counts that in seconds, and Linux takes the limit for sending.
+  (sig limit-connect (Fn [Int32 Int] Unit))
+  (defn limit-connect [fd seconds]
+    (if (is-mac)
+      (set-option fd 6i32 32i32 (cast Int32 seconds))
+      (do (for [i 0 4] (Pointer.set! option i 0i32))
+          (Pointer.set! option 0 (cast Int32 seconds))
+          (c-setsockopt fd 1i32 21i32 option 16u32)
+          ())))
+
+  ; Where the last connection went, as four numbers.
+  (def peer (static Int 4))
+  (sig address (Fn [] (Array Byte)))
+  (defn address []
+    (join &(Array.map &(Array.range 0 4)
+             (fn [i] (String.append (str (if (= @i 0) "" ".")) &(Int.to-string (Pointer.get peer @i)))))))
+
+  (def hints (static Int32 12))
+  (def found (static Int 1))
+  ; A connection, or why not.
+  (sig connect (Fn [(Ref (Array Byte)) Int Int] (Result Int (Array Byte))))
+  (defn connect [host port seconds]
+    (do (Pointer.set! hints 1 2i32)                                    ; IPv4
+        (Pointer.set! hints 2 1i32)                                    ; and TCP
+        (if (/= (c-getaddrinfo (Array.unsafe-raw &(c-text host)) (Array.unsafe-raw &(c-text &(Int.to-string port))) hints found) 0i32)
+          (Result.Err (join &[(str "nobody knows where ") @host (str " is")]))
+          ; The flags, family, kind and protocol, how long the address is, and then its place: Linux and macOS differ there.
+          (let [info (Pointer.at Int (Pointer.get found 0)) to (Pointer.at Byte (Pointer.get info (if (is-mac) 4 3)))
+                fd (c-socket 2i32 1i32 0i32)]
+            (do (for [i 0 4] (Pointer.set! peer i (Byte.to-int (Pointer.get to (+ 4 i)))))
+                (limit-connect fd seconds)
+                (let [done (c-connect fd to 16u32)]
+                  (do (c-freeaddrinfo info)
+                      (if (/= done 0i32)
+                        (do (os-close (cast Int fd))
+                            (Result.Err (join &[(str "there is no answer from ") @host (str " (") (address) (str ") at port ")
+                                                (Int.to-string port)])))
+                        (do (set-option fd 6i32 1i32 1i32)             ; send at once
+                            (Result.Ok (cast Int fd)))))))))))
+
+  ; Listen for what is said to everybody. -1 if that cannot be done.
+  (sig listen (Fn [Int] Int))
+  (defn listen [port]
+    (let [fd (c-socket 2i32 2i32 0i32) level (if (is-mac) 65535i32 1i32) to room]
+      (do (set-option fd level (if (is-mac) 4i32 2i32) 1i32)           ; others may listen too
+          (set-option fd level (if (is-mac) 512i32 15i32) 1i32)
+          (for [i 0 16] (Pointer.set! to i 0u8))
+          (if (is-mac) (do (Pointer.set! to 0 16u8) (Pointer.set! to 1 2u8)) (Pointer.set! to 0 2u8))
+          (Pointer.set! to 2 (cast Byte (/ port 256)))
+          (Pointer.set! to 3 (cast Byte (mod port 256)))
+          (if (= (c-bind fd to 16u32) 0i32) (cast Int fd) -1)))))
+
+; ------------------------------------------------------------ the connection
+
+(deftype Conn [fd Int link Link])
+; Why there is none: nobody answers, or it is somebody with another key.
+(deftype Trouble (Away [(Array Byte)]) (Wrong [(Array Byte)]))
+
+(sig send-all (Fn [Int (Ref (Array Byte))] Bool))
+(defn send-all [fd s] (write-bytes fd (Array.unsafe-raw s) (Array.length s)))
+
+; What the other side starts with: n bytes, or fewer if it ends before that or says something else.
+(sig first-words (Fn [Int Int] (Array Byte)))
+(defn first-words [fd n]
+  (let [s (str "") until (+ (Net.now) 10000) going true]
+    (do (while (and going (< (Array.length &s) n))
+          (if (= (Net.wait fd -1 (- until (Net.now))) 0)
+            (set! going false)
+            (let [part (Net.read fd (- n (Array.length &s)))]
+              (do (set! s (String.append s &part))
+                  (when (or (= (Array.length &part) 0)
+                            (or (not (Hello.fits &s)) (and (>= (Hello.version-of &s) 0) (/= (Hello.version-of &s) Proto.version))))
+                    (set! going false))))))
+        s)))
+
+(sig open (Fn [(Ref (Array Byte)) Int (Ref (Array Byte)) Int] (Result Conn Trouble)))
+(defn open [host port key seconds]
+  (match (Net.connect host port seconds)
+    (Result.Err why) (Result.Err (Trouble.Away why))
+    (Result.Ok fd)
+    (let [a (Net.random Hello.nonce-size) s (if (send-all fd &(Hello.agent &a)) (first-words fd Hello.from-session) (str ""))
+          version (Hello.version-of &s) n (Array.length &s)]
+      (if (and (= n Hello.from-session) (Hello.session-is-right key &a &s))
+        (let [b (Hello.nonce &s)]
+          (if (send-all fd &(Hello.agent-proof key &a &b))
+            (Result.Ok (Conn.init fd (Hello.agent-link key &a &b)))
+            (do (os-close fd) (Result.Err (Trouble.Away (str "it closed the connection"))))))
+        (do (os-close fd)
+            (Result.Err
+              (cond (= n 0) (Trouble.Away (str "it closed the connection and said nothing. Has its image a key, and is there room for one more?"))
+                    (not (Hello.fits &s)) (Trouble.Away (str "what answers there is not SlarpOS"))
+                    (and (>= version 0) (/= version Proto.version))
+                    (Trouble.Away (join &[(str "it speaks version ") (Int.to-string version) (str " of the protocol, and this one version ")
+                                          (Int.to-string Proto.version)]))
+                    (< n Hello.from-session) (Trouble.Away (str "it did not finish its first message"))
+                    (Trouble.Wrong (str "refused: it does not have the same key")))))))))
+
+(deftype Place [host (Array Byte) port Int key (Array Byte)])
+
+; A connection to there, or stop.
+(sig reach (Fn [(Ref Place)] Conn))
+(defn reach [place]
+  (match (open (Place.host place) @(Place.port place) (Place.key place) 5)
+    (Result.Ok c) c
+    (Result.Err why)
+    (do (match why
+          (Trouble.Away text) (do (say &text) (exit lost))
+          (Trouble.Wrong text) (do (say &text) (exit wrong-key)))
+        (Conn.init -1 (Link.make (str "") (str ""))))))
+
+(sig tell (Fn [(Ref Conn) Byte (Ref (Array Byte))] Unit))
+(defn tell [c type payload]
+  (when (not (send-all @(Conn.fd c) &(Link.frame (Conn.link c) type payload))) (lose "it does not take what is sent")))
+
+(sig tell-data (Fn [(Ref Conn) (Ref (Array Byte))] Unit))
+(defn tell-data [c s]
+  (let [at 0 n (Array.length s)]
+    (while (< at n) (let [end (Int.min n (+ at 32768))] (do (tell c Proto.data &(String.slice s at end)) (set! at end))))))
+
+; What came: a frame. It is `here` now and then, so silence says that nobody is there.
+(deftype Got (Got [Conn Byte (Array Byte)]))
+(def silence 20000)                    ; milliseconds
+(sig hear (Fn [Conn] Got))
+(defn hear [c0]
+  (let [c c0 type Proto.here payload (str "") going true]
+    (do (while going
+          (match (Link.next (Conn.link &c))
+            (Heard.Frame t p) (when (/= t Proto.here) (do (set! type t) (set! payload p) (set! going false)))
+            (Heard.Broken) (lose "something in between changed what was sent")
+            (Heard.More) (set! c (take-in c silence))))
+        (Got.Got c type payload))))
+; Take what comes within this time.
+(sig take-in (Fn [Conn Int] Conn))
+(defn take-in [c0 ms]
+  (let [c c0]
+    (do (when (= (Net.wait @(Conn.fd &c) -1 ms) 0) (lose "nothing came for too long"))
+        (let [s (Net.read @(Conn.fd &c) 65536) link (replace! (Conn.link &c) (Link.make (str "") (str "")))]
+          (do (when (= (Array.length &s) 0) (lose "it ended"))
+              (replace! (Conn.link &c) (Link.feed link &s))
+              c)))))
+
+; The end of a request: all data that came, and how it went.
+(deftype Reply (Reply [Conn (Array Byte) (Result Int (Array Byte))]))
+(sig reply (Fn [Conn] Reply))
+(defn reply [c0]
+  (let [c c0 data (str "") end (the (Result Int (Array Byte)) (Result.Ok -1)) going true]
+    (do (while going
+          (match (hear c)
+            (Got.Got next type payload)
+            (do (set! c next)
+                (cond (= type Proto.data) (set! data (String.append data &payload))
+                      (or (= type Proto.done) (= type Proto.refused)) (do (set! end (ending type &payload)) (set! going false))
+                      ()))))
+        (set! busy false)
+        (Reply.Reply c data end))))
+(sig ending (Fn [Byte (Ref (Array Byte))] (Result Int (Array Byte))))
+(defn ending [type payload]
+  (let [texts (Proto.read-texts payload) first (if (> (Array.length &texts) 0) @(Array.nth &texts 0) (str ""))]
+    (if (= type Proto.done) (Result.Ok (Maybe.or (String.to-int &first) 0)) (Result.Err first))))
+
+; Ask one thing with these texts, and hear how it went.
+(sig request (Fn [Conn Byte (Ref (Array (Array Byte)))] Reply))
+(defn request [c type texts] (do (set! busy true) (tell &c type &(Proto.texts texts)) (reply c)))
+
+; The same for what is all that a command does. What it gives goes to stdout.
+(sig only (Fn [(Ref Place) Byte (Ref (Array (Array Byte)))] Int))
+(defn only [place type texts]
+  (match (request (reach place) type texts)
+    (Reply.Reply _ data end)
+    (match end
+      (Result.Err why) (do (say &why) failed)
+      (Result.Ok _) (do (out 1 &data) ok))))
+
+; ------------------------------------------------------------ run
+
+; What a program ended with, as this side says it: its own code, or 128 and the signal that comes closest.
+(sig code-of (Fn [Int] Int))
+(defn code-of [status]
+  (cond (< status 256) status
+        (= status 272) 139
+        (= status 273) 137
+        (= status 274) 132
+        (= status 275) 143
+        133))
+
+(deftype Ran (Ran [Conn Int]))
+; Run it, and pass everything on meanwhile. `input` says whether the program gets the stdin of this one.
+(sig run-in (Fn [Conn (Ref (Array Byte)) (Ref (Array (Array Byte))) Bool] Ran))
+(defn run-in [c0 folder words input]
+  (let [c c0 wants false code -1 open (and input (= (Net.c-isatty 0i32) 0i32))]
+    (do (set! busy true)
+        (tell &c Proto.run &(String.append (Proto.texts &[@folder]) &(Proto.texts words)))
+        (while (< code 0)
+          (match (Link.next (Conn.link &c))
+            (Heard.Broken) (lose "something in between changed what was sent")
+            (Heard.More)
+            (let [there (Net.wait @(Conn.fd &c) (if wants 0 -1) silence)]
+              (do (when (= there 0) (lose "nothing came for too long"))
+                  (when (>= there 2)
+                    (let [s (Net.read 0 32768)]
+                      (do (when (= (Array.length &s) 0) (set! open false)) (tell &c Proto.input &s) (set! wants false))))
+                  (when (/= there 2) (set! c (take-in c silence)))))
+            (Heard.Frame type payload)
+            (cond (= type Proto.out) (out 1 &payload)
+                  (= type Proto.err) (out 2 &payload)
+                  ; Nothing is read from stdin before the program wants that, so what it leaves is for others.
+                  (= type Proto.wants) (if open (set! wants true) (tell &c Proto.input &(str "")))
+                  (= type Proto.done)
+                  (let [texts (Proto.read-texts &payload) status (Maybe.or (String.to-int (Array.nth &texts 0)) 0)]
+                    (do (when (> status 255) (say &(String.append (str "the program was stopped: ") (Array.nth &texts 1))))
+                        (set! code (code-of status))))
+                  (= type Proto.refused) (do (say (Array.nth &(Proto.read-texts &payload) 0)) (set! code no-program))
+                  ())))
+        (set! busy false)
+        (Ran.Ran c code))))
+
+(sig run-command (Fn [(Ref Place) (Ref (Array (Array Byte)))] Int))
+(defn run-command [place words]
+  (let [in (and (> (Array.length words) 2) (is (Array.nth words 0) "--in"))
+        folder (if in @(Array.nth words 1) (str "")) all (if in (rest words 2) @words)]
+    (match (run-in (reach place) &folder &all true) (Ran.Ran _ code) code)))
+
+; ------------------------------------------------------------ files
+
+(sig contents (Fn [(Ref (Array Byte))] (Array Byte)))
+(defn contents [file]
+  (if (is file "-")
+    (read-stdin)
+    (match (read-file (Array.unsafe-raw &(c-text file)))
+      (Maybe.Just s) s
+      (Maybe.Nothing) (do (say &(String.append (str "cannot read ") file)) (exit failed) (str "")))))
+
+(sig is-folder (Fn [(Ref (Array Byte))] Bool))
+(defn is-folder [path] (= (run test -d @path) 0))
+
+(sig put-one (Fn [Conn (Ref (Array Byte)) (Ref (Array Byte))] Conn))
+(defn put-one [c to data]
+  (do (set! busy true)
+      (tell &c Proto.put &(Proto.texts &[(Int.to-string (Array.length data)) @to]))
+      (tell-data &c data)
+      (well (reply c))))
+; What follows cannot go on if this went wrong.
+(sig well (Fn [Reply] Conn))
+(defn well [r]
+  (match r (Reply.Reply c _ end) (match end (Result.Ok _) c (Result.Err why) (do (say &why) (exit failed) c))))
+
+(sig last-name (Fn [(Ref (Array Byte))] (Array Byte)))
+(defn last-name [path]
+  (let [parts (String.split &(Path.clean &(str "") path) \/)] @(Array.nth &parts (- (Array.length &parts) 1))))
+; b/ is that folder, so what goes there keeps its name.
+(sig target (Fn [(Ref (Array Byte)) (Ref (Array Byte))] (Array Byte)))
+(defn target [from to]
+  (if (and (> (Array.length to) 0) (= @(Array.nth to (- (Array.length to) 1)) \/)) (String.append @to &(last-name from)) @to))
+
+; What `find` says is in this folder: paths that start with that of the folder.
+(sig inside (Fn [(Ref (Array Byte)) (Ptr Byte)] (Array (Array Byte))))
+(defn inside [folder kind]
+  (match (Command.output (sh find -L @folder -type (str kind) -print0))
+    (Result.Ok s) (Array.filter &(String.split &s 0u8) (fn [p] (> (Array.length p) 0)))
+    (Result.Err _) (do (say &(String.append (str "cannot read all of ") folder)) (exit failed) (the (Array (Array Byte)) []))))
+
+(sig count-line (Fn [Int Int] Unit))
+(defn count-line [files bytes]
+  (let [line (join &[(Int.to-string files) (str (if (= files 1) " file, " " files, ")) (Int.to-string bytes) (str " bytes\n")])]
+    (out 1 &line)))
+
+(sig put (Fn [(Ref Place) (Ref (Array Byte)) (Ref (Array Byte))] Int))
+(defn put [place from to0]
+  (let [to (target from to0) total 0]
+    (if (or (is from "-") (not (is-folder from)))
+      (let [data (contents from)]
+        (do (put-one (reach place) &to &data) (count-line 1 (Array.length &data)) ok))
+      (let [folders (inside from "d") files (inside from "f") c (reach place) n (Array.length from)]
+        (do (foreach [f &folders] (set! c (well (request c Proto.make &[(String.append (Array.push-back @&to \/) &(after f n))]))))
+            (foreach [f &files]
+              (let [data (contents f)]
+                (do (set! total (+ total (Array.length &data)))
+                    (set! c (put-one c &(String.append (Array.push-back @&to \/) &(after f n)) &data)))))
+            (count-line (Array.length &files) total)
+            ok)))))
+
+(sig save (Fn [(Ref (Array Byte)) (Ref (Array Byte))] Unit))
+(defn save [file data]
+  (cond (is file "-") (out 1 data)
+        (write-file (Array.unsafe-raw &(c-text file)) data) ()
+        (do (say &(String.append (str "cannot write ") file)) (exit failed))))
+
+(deftype Taken (Taken [Conn Int Int]))
+; A file, or a folder with all that is in it.
+(sig get-all (Fn [Conn (Ref (Array Byte)) (Ref (Array Byte)) Int Int] Taken))
+(defn get-all [c0 from to files0 bytes0]
+  (match (request c0 Proto.get &[@from])
+    (Reply.Reply c1 data end)
+    (match end
+      (Result.Err why) (do (say &why) (exit failed) (Taken.Taken c1 0 0))
+      (Result.Ok status)
+      (if (= status 0)
+        (do (save to &data) (Taken.Taken c1 (+ files0 1) (+ bytes0 (Array.length &data))))
+        (match (request c1 Proto.list &[@from])
+          (Reply.Reply c2 text _)
+          (let [c c2 files files0 bytes bytes0]
+            (do (when (or (is to "-") (/= (run mkdir -p @to) 0)) (do (say &(String.append (str "cannot make the folder ") to)) (exit failed)))
+                (foreach [line &(String.split &text \newline)]
+                  (let [tab (String.find line &[\tab] 0) n (Array.length line)
+                        name (String.slice line 0 (if (< tab 0) (Int.max 0 (- n 1)) tab))]
+                    ; The machine says these names, and they are only names.
+                    (when (and (> (Array.length &name) 0) (and (< (String.find &name &[\/] 0) 0) (and (not (is &name "..")) (not (is &name ".")))))
+                      (match (get-all c &(String.append (Array.push-back @from \/) &name) &(String.append (Array.push-back @to \/) &name) files bytes)
+                        (Taken.Taken next f b) (do (set! c next) (set! files f) (set! bytes b))))))
+                (Taken.Taken c files bytes))))))))
+
+(sig get (Fn [(Ref Place) (Ref (Array Byte)) (Ref (Array Byte))] Int))
+(defn get [place from to]
+  (match (get-all (reach place) from &(target from to) 0 0)
+    (Taken.Taken _ files bytes) (do (when (not (is to "-")) (count-line files bytes)) ok)))
+
+; ------------------------------------------------------------ eval, with what a file includes
+
+; A file of a program: where it is, without the / in front, and what is in it.
+(deftype Source [path (Array Byte) text (Array Byte)])
+
+(sig here (Fn [] (Array Byte)))
+(defn here [] (do (Net.c-getcwd Net.room 4096) (Path.clean &(str "") &(String.from-cstr Net.room))))
+
+; The names between the quotes of each (include "...") and (include-safe "...").
+(sig included (Fn [(Ref (Array Byte))] (Array (Array Byte))))
+(defn included [text]
+  (let [all (the (Array (Array Byte)) []) at 0 mark (str "(include") n (Array.length text)]
+    (do (while (>= at 0)
+          (do (set! at (String.find text &mark at))
+              (when (>= at 0)
+                (let [i (+ at 8)]
+                  (do (when (String.at text i &(str "-safe")) (set! i (+ i 5)))
+                      (while (and (< i n) (Byte.is-space @(Array.nth text i))) (set! i (+ i 1)))
+                      (when (and (< i n) (= @(Array.nth text i) \"))
+                        (let [end (String.find text &[\"] (+ i 1))]
+                          (when (> end 0) (set! all (Array.push-back all (String.slice text (+ i 1) end))))))
+                      (set! at i))))))
+        all)))
+
+(sig folder-of (Fn [(Ref (Array Byte))] (Array Byte)))
+(defn folder-of [path]
+  (let [parts (String.split path \/)]
+    (Array.reduce &(Array.range 0 (- (Array.length &parts) 1)) (str "")
+      (let [p &parts] (fn [all i] (String.append (if (= @i 0) all (Array.push-back all \/)) (Array.nth p @i)))))))
+
+; This file and all that it includes from this computer. What is not next to a file is in the library, and that is there.
+(sig gather (Fn [(Array Source) Source] (Array Source)))
+(defn gather [all0 one]
+  (let [folder (folder-of (Source.path &one)) names (included (Source.text &one)) all (Array.push-back all0 one)]
+    (do (foreach [name &names]
+          (let [path (Path.clean &folder name)]
+            (when (not (Array.reduce &all false (let [p &path] (fn [yes s] (or yes (String.= (Source.path s) p))))))
+              (match (read-file (Array.unsafe-raw &(c-text &(String.append (str "/") &path))))
+                (Maybe.Just text) (set! all (gather all (Source.init path text)))
+                (Maybe.Nothing) ()))))
+        all)))
+
+; The folder that all of them are in: this one if that is so, as messages then have the names that you know.
+(sig common (Fn [(Ref (Array Source))] (Array Byte)))
+(defn common [all]
+  (let [root (here)]
+    (do (while (not (Array.reduce all true (let [r &root] (fn [yes s] (and yes (or (= (Array.length r) 0)
+                                                                                    (String.at (Source.path s) 0 &(Array.push-back @r \/))))))))
+          (set! root (folder-of &root)))
+        root)))
+
+(sig below (Fn [(Ref (Array Byte)) (Ref (Array Byte))] (Array Byte)))
+(defn below [root path] (if (= (Array.length root) 0) @path (after path (+ (Array.length root) 1))))
+
+; A folder there that goes when this connection ends.
+(deftype Scratch (Scratch [Conn (Array Byte)]))
+(sig scratch (Fn [Conn] Scratch))
+(defn scratch [c]
+  (match (request c Proto.scratch &(the (Array (Array Byte)) []))
+    (Reply.Reply c path end) (match end (Result.Ok _) (Scratch.Scratch c path) (Result.Err why) (do (say &why) (exit failed) (Scratch.Scratch c path)))))
+
+; Send these to that folder. The connection, and the name that the first one has in there.
+(sig send-sources (Fn [Conn (Ref (Array Byte)) (Ref (Array Source))] Scratch))
+(defn send-sources [c0 folder all]
+  (let [c c0 root (common all)]
+    (do (foreach [s all]
+          (set! c (put-one c &(String.append (Array.push-back @folder \/) &(below &root (Source.path s))) (Source.text s))))
+        (Scratch.Scratch c (below &root (Source.path (Array.nth all 0)))))))
+
+(sig eval (Fn [(Ref Place) (Ref (Array Byte)) (Ref (Array (Array Byte)))] Int))
+(defn eval [place file expressions]
+  (let [all (gather (the (Array Source) []) (Source.init (Path.clean &(here) file) (contents file)))]
+    (match (scratch (reach place))
+      (Scratch.Scratch c folder)
+      (match (send-sources c &folder &all)
+        (Scratch.Scratch c name)
+        (match (run-in c &folder &(Array.reduce expressions [(str "slarp") (str "eval") name] (fn [all e] (Array.push-back all @e))) true)
+          (Ran.Ran _ code) code)))))
+
+; ------------------------------------------------------------ repl
+
+(defmodule Form
+  ; Skip what is between forms.
+  (sig blank (Fn [(Ref (Array Byte)) Int] Int))
+  (defn blank [s from]
+    (let [i from n (Array.length s) going true]
+      (do (while (and going (< i n))
+            (let [c @(Array.nth s i)]
+              (cond (Byte.is-space c) (set! i (+ i 1))
+                    (= c \;) (let [end (String.find s &[\newline] i)] (set! i (if (< end 0) n (+ end 1))))
+                    (set! going false))))
+          i)))
+
+  ; Where the form ends that starts at `from`. -1 if it is not whole yet, -2 if there is a bracket too many. A word that
+  ; nothing comes after can still go on.
+  (sig end (Fn [(Ref (Array Byte)) Int] Int))
+  (defn end [s from]
+    (let [i from n (Array.length s) depth 0 found -1 inside false]
+      (do (while (and (= found -1) (< i n))
+            (let [c @(Array.nth s i)]
+              (cond (= c \;) (let [e (String.find s &[\newline] i)] (set! i (if (< e 0) n (+ e 1))))
+                    (= c \") (let [j (+ i 1) going true]
+                               (do (while (and going (< j n))
+                                     (cond (= @(Array.nth s j) \\) (set! j (+ j 2))
+                                           (= @(Array.nth s j) \") (set! going false)
+                                           (set! j (+ j 1))))
+                                   (set! i (if going n (+ j 1)))
+                                   (when (and (= depth 0) (not going)) (set! found i))))
+                    (= c \\) (do (set! i (+ i 2)) (set! inside true))       ; a letter such as \( is no bracket
+                    (or (= c \() (= c \[)) (do (set! depth (+ depth 1)) (set! i (+ i 1)))
+                    (or (= c \)) (= c \]))
+                    (do (set! depth (- depth 1)) (set! i (+ i 1))
+                        (cond (< depth 0) (set! found (if inside (- i 1) -2)) (= depth 0) (set! found i) ()))
+                    (Byte.is-space c) (if (and inside (= depth 0)) (set! found i) (set! i (+ i 1)))
+                    (do (set! inside (or inside (= depth 0))) (set! i (+ i 1))
+                        ; `(f) and &(f) are one form
+                        (when (and (= depth 0) (or (or (= c \&) (= c \@)) (or (= c \') (or (= c \`) (= c \%))))) (set! inside false))))))
+          found)))
+
+  ; The first words of a form: (defn f ...) gives defn and f.
+  (sig words (Fn [(Ref (Array Byte))] (Array (Array Byte))))
+  (defn words [form]
+    (let [all (the (Array (Array Byte)) []) word (str "") start (blank form 0)]
+      (do (when (and (< start (Array.length form)) (= @(Array.nth form start) \())
+            (for [i (+ start 1) (Array.length form)]
+              (let [c @(Array.nth form i)]
+                (when (< (Array.length &all) 2)
+                  (if (or (Byte.is-space c) (or (= c \() (= c \))))
+                    (when (> (Array.length &word) 0) (do (set! all (Array.push-back all word)) (set! word (str ""))))
+                    (set! word (Array.push-back word c)))))))
+          all)))
+
+  (sig one-of (Fn [(Ref (Array Byte)) (Ptr Byte)] Bool))
+  (defn one-of [word all]
+    (Array.reduce &(String.split &(String.from-cstr all) \space) false (fn [yes w] (or yes (String.= w word)))))
+
+  ; Does it belong to a program, or is it something to work out?
+  (sig defines (Fn [(Ref (Array Byte))] Bool))
+  (defn defines [form]
+    (let [w (words form)]
+      (and (> (Array.length &w) 0)
+           (one-of (Array.nth &w 0) "defn def deftype defmodule defmacro defndynamic sig register implement include include-safe use offer export"))))
+
+  ; Is the second one a new version of the first?
+  (sig replaces (Fn [(Ref (Array Byte)) (Ref (Array Byte))] Bool))
+  (defn replaces [old new]
+    (let [a (words old) b (words new) group (str "defn def register")]
+      (and (and (= (Array.length &a) 2) (= (Array.length &b) 2))
+           (and (String.= (Array.nth &a 1) (Array.nth &b 1))
+                (or (and (String.= (Array.nth &a 0) (Array.nth &b 0)) (one-of (Array.nth &a 0) "deftype defmacro defndynamic defmodule sig"))
+                    (and (one-of (Array.nth &a 0) "defn def register") (one-of (Array.nth &b 0) "defn def register")))))))
+
+  ; All forms of a text, each with what stands before it, so that together they are that text.
+  (sig all (Fn [(Ref (Array Byte))] (Array (Array Byte))))
+  (defn all [text]
+    (let [forms (the (Array (Array Byte)) []) at 0 going true]
+      (do (while going
+            (let [e (end text (blank text at))]
+              (if (< e 0)
+                (do (when (< at (Array.length text)) (set! forms (Array.push-back forms (String.slice text at (Array.length text)))))
+                    (set! going false))
+                (do (set! forms (Array.push-back forms (String.slice text at e))) (set! at e)))))
+          forms))))
+
+; The definitions with this one: in the place of the one that it replaces, or behind them.
+(sig with-form (Fn [(Ref (Array (Array Byte))) (Ref (Array Byte))] (Array (Array Byte))))
+(defn with-form [forms new]
+  (let [done false all (the (Array (Array Byte)) [])]
+    (do (foreach [f forms]
+          (if (and (not done) (Form.replaces f new))
+            (do (set! all (Array.push-back all (String.append (String.slice f 0 (Form.blank f 0)) new))) (set! done true))
+            (set! all (Array.push-back all @f))))
+        (if done all (Array.push-back all (String.append (str "\n") new))))))
+
+(sig repl (Fn [(Ref Place) (Ref (Array Byte))] Int))
+(defn repl [place file]
+  (let [named (> (Array.length file) 0) path (Path.clean &(here) &(if named @file (str "session.slarp")))
+        forms (Form.all &(if named (contents file) (str "(include \"std.slarp\")")))
+        person (/= (Net.c-isatty 0i32) 0i32) text (str "") at 0 going true more true bad 0
+        c0 (reach place)]
+    (match (scratch c0)
+      (Scratch.Scratch c1 folder)
+      (match (send-sources c1 &folder &(gather (the (Array Source) []) (Source.init @&path (join &forms))))
+        (Scratch.Scratch c2 name0)
+        (let [c c2 name name0
+              ; A signature waits for what it is about: alone it is a mistake.
+              waits (str "")]
+          (do (while going
+                (let [from (Form.blank &text at) end (if (= from (Array.length &text)) -1 (Form.end &text from))]
+                  (cond (= end -2) (do (say &(str "there is a bracket too many")) (set! bad (+ bad 1)) (set! at (+ from 1)))
+                        (and (= end -1) (not more))
+                        (do (when (< from (Array.length &text)) (do (say &(str "the last form is not whole")) (set! bad (+ bad 1)))) (set! going false))
+                        (= end -1)
+                        (do (when person (out 1 &(str (if (= from (Array.length &text)) "> " "  "))))
+                            (set! text (after &text from))
+                            (set! at 0)
+                            (let [part (Net.read 0 65536)]
+                              (do (when (= (Array.length &part) 0) (do (set! more false) (set! part (str "\n"))))
+                                  (set! text (String.append text &part)))))
+                        (let [form (String.slice &text from end)]
+                          (do (set! at end)
+                              (if (Form.defines &form)
+                                (if (is (Array.nth &(Form.words &form) 0) "sig")
+                                  (set! waits (join &[waits form (str "\n")]))
+                                  (let [next (with-form &(with-sig &forms &waits) &form)
+                                        sources (gather (the (Array Source) []) (Source.init @&path (join &next)))]
+                                    (do (set! waits (str ""))
+                                        (match (send-sources c &folder &sources)
+                                          (Scratch.Scratch c3 n)
+                                          (match (run-in c3 &folder &[(str "slarp") (str "check") @&n] false)
+                                            (Ran.Ran c4 code)
+                                            (do (set! c c4)
+                                                (if (= code 0)
+                                                  (do (set! forms next) (set! name n))
+                                                  (do (say &(str "that is not kept"))
+                                                      (set! bad (+ bad 1))
+                                                      (match (send-sources c &folder &(gather (the (Array Source) []) (Source.init @&path (join &forms))))
+                                                        (Scratch.Scratch c5 n5) (do (set! c c5) (set! name n5)))))))))))
+                                (match (run-in c &folder &[(str "slarp") (str "eval") @&name form] false)
+                                  (Ran.Ran c3 code) (do (set! c c3) (when (/= code 0) (set! bad (+ bad 1)))))))))))
+              (when person (out 1 &(str "\n")))
+              (if (and (> bad 0) (not person)) failed ok)))))))
+
+; The signature that waited goes in the place of the older one.
+(sig with-sig (Fn [(Ref (Array (Array Byte))) (Ref (Array Byte))] (Array (Array Byte))))
+(defn with-sig [forms waits]
+  (Array.reduce &(Form.all waits) @forms (fn [all s] (if (= (Form.blank s 0) (Array.length s)) all (with-form &all s)))))
+
+; ------------------------------------------------------------ the rest
+
+(sig info (Fn [(Ref Place)] Int))
+(defn info [place]
+  (let [code (only place Proto.info &(the (Array (Array Byte)) []))]
+    (do (when (= code ok) (out 1 &(join &[(str "address ") (Net.address) (str ":") (Int.to-string @(Place.port place)) (str "\n")])))
+        code)))
+
+(sig ps (Fn [(Ref Place)] Int))
+(defn ps [place]
+  (match (request (reach place) Proto.apps &(the (Array (Array Byte)) []))
+    (Reply.Reply _ data end)
+    (match end
+      (Result.Err why) (do (say &why) failed)
+      (Result.Ok _) (do (out 1 &(String.append (str "id\trank\tMB\tms\tnow\tname\n") &data)) ok))))
+
+; Until it answers. With another key it never will.
+(sig wait (Fn [(Ref Place) Int] Int))
+(defn wait [place seconds]
+  (let [until (+ (Net.now) (* 1000 seconds)) code -1]
+    (do (while (< code 0)
+          (match (open (Place.host place) @(Place.port place) (Place.key place) 2)
+            (Result.Ok _) (set! code ok)
+            (Result.Err trouble)
+            (match trouble
+              (Trouble.Wrong why) (do (say &why) (set! code wrong-key))
+              (Trouble.Away why) (if (>= (Net.now) until)
+                                   (do (say &why) (set! code lost))
+                                   (do (Net.c-usleep 300000u32) ())))))
+        code)))
+
+; What others say on the network goes to a terminal, so only letters that are harmless.
+(sig harmless (Fn [(Ref (Array Byte))] (Array Byte)))
+(defn harmless [s] (Array.map s (fn [c] (if (and (>= @c \space) (< @c 127u8)) @c \space))))
+
+(sig find (Fn [Int] Int))
+(defn find [seconds]
+  (let [fd (Net.listen 5514) until (+ (Net.now) (* 1000 seconds)) seen (the (Array (Array Byte)) [])]
+    (if (< fd 0)
+      (do (say &(str "cannot listen at UDP port 5514")) failed)
+      (do (while (< (Net.now) until)
+            (when (> (Net.wait fd -1 (- until (Net.now))) 0)
+              (let [text (harmless &(Net.read fd 1500)) up (String.find &text &(str " up ") 0) who (if (< up 0) @&text (String.slice &text 0 up))]
+                (when (and (starts &text "slarpos ")
+                           (not (Array.reduce &seen false (let [w &who] (fn [yes s] (or yes (String.= s w)))))))
+                  (do (out 1 &(Array.push-back text \newline)) (set! seen (Array.push-back seen who)))))))
+          (if (> (Array.length &seen) 0) ok (do (say &(str "no machine said that it is there")) failed))))))
+
+(defn usage []
+  (do (eprint "usage: ./slarpos/agent.slarp [--at HOST[:PORT]] COMMAND
+  find [SECONDS]               the machines that say they are there
+  put LOCAL REMOTE             a file or a whole folder. To b/ it keeps its name. - is stdin
+  get REMOTE LOCAL             the same back. - is stdout
+  run [--in FOLDER] WORD ...   run a program there, with stdin, stdout, stderr and the exit code of here
+  eval FILE EXPR ...           print what each expression is, with all that FILE defines. FILE is one of here
+  repl [FILE]                  definitions stay, and of an expression it prints what it is
+  ls [REMOTE]                  NAME/ for a folder, and NAME tab SIZE for a file
+  rm [-r] REMOTE               a file or an empty folder. With -r all that is in it too
+  ps                           the apps that run there
+  stop ID                      stop one of those
+  wait [SECONDS]               until the machine answers, for after a restart. 60 if you say nothing
+  info                         what runs there
+The machine is --at, or else SLARPOS_AT, or else slarpos.local, at port 7117. The key is in the file SLARPOS_KEY, or else
+in ~/.slarpos/key. Paths there start at the top, with or without a /.
+Exit codes: 0 done, 1 not done, 2 not a command, 125 no connection or lost it, 126 refused as the key is another one,
+127 there is no such program. From run also what the program ended with, and if it was stopped 128 and a signal.
+")
+      bad-usage))
+
+(sig variable (Fn [(Ptr Byte)] (Array Byte)))
+(defn variable [name] (str (env-get name)))
+
+(sig read-key (Fn [] (Array Byte)))
+(defn read-key []
+  (let [set (variable "SLARPOS_KEY") file (if (= (Array.length &set) 0) (String.append (variable "HOME") &(str "/.slarpos/key")) set)]
+    (match (read-file (Array.unsafe-raw &(c-text &file)))
+      (Maybe.Nothing) (do (say &(String.append (str "there is no key at ") &file)) (exit wrong-key) (str ""))
+      (Maybe.Just text) (match (Hello.key &text)
+                          (Maybe.Just key) key
+                          (Maybe.Nothing) (do (say &(String.append (str "this is no key of 64 hexadecimal digits: ") &file)) (exit wrong-key) (str ""))))))
+
+(sig place-of (Fn [(Ref (Array Byte))] Place))
+(defn place-of [at]
+  (let [colon (String.find at &[\:] 0) port (if (< colon 0) Proto.port (Maybe.or (String.to-int &(after at (+ colon 1))) -1))]
+    (do (when (or (< port 1) (> port 65535)) (do (say &(String.append (str "this has no port that can be: ") at)) (exit bad-usage)))
+        (Place.init (if (< colon 0) @at (String.slice at 0 colon)) port (read-key)))))
+
+(sig number-or (Fn [(Ref (Array (Array Byte))) Int Int] Int))
+(defn number-or [words i other] (if (< i (Array.length words)) (Maybe.or (String.to-int (Array.nth words i)) -1) other))
+
+(sig main (Fn [Int (Ptr (Ptr Byte))] Int))
+(defn main [argc argv]
+  (let [all (Array.map &(Array.range 1 (Int.from-c-int argc)) (fn [i] (str (Pointer.get argv @i))))
+        given (and (> (Array.length &all) 1) (is (Array.nth &all 0) "--at"))
+        set (variable "SLARPOS_AT")
+        at (cond given @(Array.nth &all 1) (> (Array.length &set) 0) set (str "slarpos.local"))
+        words (if given (rest &all 2) all) n (Array.length &words) command (if (> n 0) @(Array.nth &words 0) (str ""))
+        word (let [w &words] (fn [i] (Array.nth w i))) place (let [a &at] (fn [] (place-of a)))]
+    (do (Net.c-signal 13i32 (Pointer.at Byte 1))                       ; a write to nobody fails, and is no end by itself
+        (cond (and (is &command "find") (<= n 2)) (let [s (number-or &words 1 6)] (if (< s 1) (usage) (find s)))
+              (and (is &command "put") (= n 3)) (put &(place) (word 1) (word 2))
+              (and (is &command "get") (= n 3)) (get &(place) (word 1) (word 2))
+              (and (is &command "run") (and (> n 1) (not (and (is (word 1) "--in") (< n 4))))) (run-command &(place) &(rest &words 1))
+              (and (is &command "eval") (> n 2)) (eval &(place) (word 1) &(rest &words 2))
+              (and (is &command "repl") (<= n 2)) (repl &(place) &(if (= n 2) @(word 1) (str "")))
+              (and (is &command "ls") (<= n 2)) (only &(place) Proto.list &[(if (= n 2) @(word 1) (str ""))])
+              (and (is &command "rm") (= n 2)) (only &(place) Proto.remove &[@(word 1)])
+              (and (is &command "rm") (and (= n 3) (is (word 1) "-r"))) (only &(place) Proto.clear &[@(word 2)])
+              (and (is &command "ps") (= n 1)) (ps &(place))
+              (and (is &command "stop") (= n 2)) (only &(place) Proto.kill &[@(word 1)])
+              (and (is &command "wait") (<= n 2)) (let [s (number-or &words 1 60)] (if (< s 0) (usage) (wait &(place) s)))
+              (and (is &command "info") (= n 1)) (info &(place))
+              (usage)))))

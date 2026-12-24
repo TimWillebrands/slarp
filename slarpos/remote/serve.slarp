@@ -113,7 +113,8 @@
           (do (push-all &out &(Hello.other-version) until) (Maybe.Nothing))
           (let [a (Hello.nonce &hello)
                 b (Array.reduce &(Array.range 0 4) (the (Array Byte) []) (fn [all i] (String.append all &(Proto.number (random) 8))))]
-            (if (not (push-all &out &(Hello.session key &a &b) until))
+            ; Without random numbers somebody could play an old connection again.
+            (if (or (String.= &(String.slice &b 0 8) &(String.slice &b 8 16)) (not (push-all &out &(Hello.session key &a &b) until)))
               (Maybe.Nothing)
               (match (take-proof &in until)
                 (Maybe.Nothing) (Maybe.Nothing)
@@ -213,7 +214,8 @@
   (sig do-scratch (Fn [Line (Ref Folder.Folder)] Line))
   (defn do-scratch [line0 all]
     (let [line line0 path (if (= (Array.length (Line.scratch &line)) 0)
-                            (String.append (str "tmp/agent-") &(Int.to-string (random)))
+                            (String.append (String.append-cstr (String.append (str "tmp/agent-") &(Int.to-string (Clock.now))) "-")
+                                           &(Int.to-string (mod (random) 1000000)))
                             @(Line.scratch &line))]
       (do (parents all &path)
           (Folder.make all &path)
@@ -277,7 +279,7 @@
     (if (< (Array.length texts) 2)
       (do (refused &line (str "there is no program in this")) line)
       (match (start rights texts)
-        (Result.Err why) (do (deny &line (Array.nth texts 1) &why) line)
+        (Result.Err why) (do (refused &line (String.append-cstr (String.append-cstr @(Array.nth texts 1) ": ") (because &why))) line)
         (Result.Ok started) (match started (Started.Started app flow) (running line app flow)))))
 
   (def from-agent 0) (def to-agent 1) (def to-program 2) (def from-out 3) (def from-err 4) (def the-end 5)
@@ -289,32 +291,45 @@
   ; getting here. What the program writes is only taken when the agent has the piece before it: so the program waits
   ; for a slow agent. What it reads is only asked for when it wants to read: so what the agent sends never has to wait here,
   ; and the `stop` behind it does not either.
+  ;
+  ; Many programs write a few bytes at a time. What comes within 5 ms after a frame goes together in the next one.
   (sig running (Fn [Line App.App Flow] Line))
   (defn running [line0 app flow0]
     (let [line line0 flow flow0
           waiting (the (Array Byte) []) at 0             ; frames on their way to the agent, and how much of that is gone
+          said (the (Array Byte) []) kind Proto.out      ; what the program wrote that is in no frame yet, and where it wrote that
+          soon 0                                         ; when that goes, unless it is a lot
           input (the (Array Byte) [])                    ; for the program
           asked false                                    ; the agent knows that the program wants to read
           code -1                                        ; what the program ended with
           last 0                                         ; from then on, when to give up on what others still have open
           going true]
       (do (while going
-            (let [list [(End.watch (Line.in &line))] tags [from-agent] full (< at (Array.length &waiting))]
-              (do (when full
+            (let [list [(End.watch (Line.in &line))] tags [from-agent] some (> (Array.length &said) 0)]
+              (do (when (and (and some (= at (Array.length &waiting)))
+                             (or (or (>= code 0) (>= (Array.length &said) 8192)) (>= (Clock.now) soon)))
+                    (let [n (Int.min (Array.length &said) 32768)]
+                      (do (set! waiting (Link.frame (Line.link &line) kind &(String.slice &said 0 n)))
+                          (set! at 0)
+                          (set! said (String.slice &said n (Array.length &said)))
+                          (set! soon (+ (Clock.now) 5000))
+                          (set! some (> (Array.length &said) 0)))))
+                  (when (< at (Array.length &waiting))
                     (do (set! list (Array.push-back list (End.watch-send (Line.out &line)))) (set! tags (Array.push-back tags to-agent))))
                   (when (or (> (Array.length &input) 0) (not asked))
                     (match-ref (Flow.in &flow)
                       (Maybe.Just e) (do (set! list (Array.push-back list (End.watch-send e))) (set! tags (Array.push-back tags to-program)))
                       (Maybe.Nothing) ()))
-                  (when (not full)
-                    (do (match-ref (Flow.out &flow)
-                          (Maybe.Just e) (do (set! list (Array.push-back list (End.watch e))) (set! tags (Array.push-back tags from-out)))
-                          (Maybe.Nothing) ())
-                        (match-ref (Flow.err &flow)
-                          (Maybe.Just e) (do (set! list (Array.push-back list (End.watch e))) (set! tags (Array.push-back tags from-err)))
-                          (Maybe.Nothing) ())))
+                  ; Both, in turns. But one frame has only one of them in it, so that they stay in order.
+                  (for [turn 0 2]
+                    (let [is-out (= (= turn 0) (/= kind Proto.out)) type (if is-out Proto.out Proto.err)]
+                      (when (or (not some) (and (= type kind) (< (Array.length &said) 32768)))
+                        (match-ref (if is-out (Flow.out &flow) (Flow.err &flow))
+                          (Maybe.Just e) (do (set! list (Array.push-back list (End.watch e)))
+                                             (set! tags (Array.push-back tags (if is-out from-out from-err))))
+                          (Maybe.Nothing) ()))))
                   (when (< code 0) (do (set! list (Array.push-back list (App.watch &app))) (set! tags (Array.push-back tags the-end))))
-                  (let [until (if (>= code 0) last (+ @(Line.spoke &line) Proto.quiet))
+                  (let [until (cond (and some (= at (Array.length &waiting))) soon (>= code 0) last (+ @(Line.spoke &line) Proto.quiet))
                         i (Maybe.or (Watch.any &list (Int.max until 1)) -1) what (if (< i 0) -1 @(Array.nth &tags i))]
                     (cond
                       (= what from-agent) (set! line (pull-in line))
@@ -335,27 +350,25 @@
                           (Result.Err why)
                           (when (not (is-late &why)) (do (set! input (the (Array Byte) [])) (replace! (Flow.in &flow) (Maybe.Nothing)) ()))))
                       (or (= what from-out) (= what from-err))
-                      (let [part (match-ref (if (= what from-out) (Flow.out &flow) (Flow.err &flow))
-                                   (Maybe.Just e) (match (End.pull e (+ (Clock.now) 100000))
-                                                    (Result.Ok s) (Maybe.Just s)
-                                                    (Result.Err why) (if (is-late &why) (Maybe.Nothing) (Maybe.Just (the (Array Byte) []))))
-                                   (Maybe.Nothing) (Maybe.Nothing))]
-                        (match part
-                          (Maybe.Nothing) ()
-                          (Maybe.Just s)
-                          (cond (> (Array.length &s) 0)
-                                (do (set! waiting (Link.frame (Line.link &line) (if (= what from-out) Proto.out Proto.err) &s))
-                                    (when (>= code 0) (set! last (+ (Clock.now) 500000))))
-                                (= what from-out) (do (replace! (Flow.out &flow) (Maybe.Nothing)) ())
-                                (do (replace! (Flow.err &flow) (Maybe.Nothing)) ()))))
+                      (match (gathered (if (= what from-out) (Flow.out &flow) (Flow.err &flow)) soon)
+                        (Pulled.Pulled s open)
+                        (do (when (> (Array.length &s) 0)
+                              (do (set! said (String.append said &s))
+                                  (set! kind (if (= what from-out) Proto.out Proto.err))
+                                  (when (>= code 0) (set! last (+ (Clock.now) 500000)))))
+                            (when (not open)
+                              (if (= what from-out)
+                                (do (replace! (Flow.out &flow) (Maybe.Nothing)) ())
+                                (do (replace! (Flow.err &flow) (Maybe.Nothing)) ())))))
                       (= what the-end)
                       ; All that was started for it is gone too. Only who got an end in another way can still have one.
                       (do (set! code (Result.or (App.wait &app 0) Call.stopped))
                           (replace! (Flow.in &flow) (Maybe.Nothing))
                           (set! last (+ (Clock.now) 500000)))
-                      ; Nothing happened.
-                      (>= code 0) (when (not full) (set! going false))
-                      (when (not full) (set! waiting (Link.frame (Line.link &line) Proto.here &(str ""))))))
+                      ; Nothing happened. If there is something to send, that goes first.
+                      (or some (< at (Array.length &waiting))) ()
+                      (>= code 0) (set! going false)
+                      (do (set! waiting (Link.frame (Line.link &line) Proto.here &(str ""))) (set! at 0))))
                   ; What did the agent say?
                   (let [more true]
                     (while (and more @(Line.open &line))
@@ -370,11 +383,29 @@
                                 (set! input (String.append input &payload)))
                               (Line.set-open! &line false)))))
                   (when (not @(Line.open &line)) (do (App.stop &app) (set! going false)))
-                  (when (and (and (>= code 0) (= at (Array.length &waiting)))
+                  (when (and (and (>= code 0) (and (= at (Array.length &waiting)) (= (Array.length &said) 0)))
                              (and (is-none (Flow.out &flow)) (is-none (Flow.err &flow))))
                     (set! going false)))))
           (done &line code (str (App.reason code)))
           line)))
+  ; What comes out of this end now, and what else comes until this moment, up to a few KB: that is quicker than to look
+  ; around after each piece. And whether there can be more after that.
+  (deftype Pulled (Pulled [(Array Byte) Bool]))
+  (sig gathered (Fn [(Ref (Maybe End.End)) Int] Pulled))
+  (defn gathered [from soon]
+    (match-ref from
+      (Maybe.Nothing) (Pulled.Pulled (the (Array Byte) []) false)
+      (Maybe.Just e)
+      (let [all (the (Array Byte) []) open true until (+ (Clock.now) 100000) going true]
+        (do (while going
+              (do (match (End.pull e until)
+                    (Result.Ok s) (if (= (Array.length &s) 0) (do (set! open false) (set! going false)) (set! all (String.append all &s)))
+                    (Result.Err why) (do (set! going false) (when (not (is-late &why)) (set! open false))))
+                  (set! until soon)
+                  (when (or (>= (Array.length &all) 8192) (>= (Clock.now) soon)) (set! going false))))
+            (Pulled.Pulled all open)))))
+  (private Pulled gathered)
+
   (sig is-none (Fn [(Ref (Maybe End.End))] Bool))
   (defn is-none [m] (match-ref m (Maybe.Nothing) true (Maybe.Just _) false))
   (private is-none)
