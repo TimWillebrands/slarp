@@ -10,10 +10,23 @@ before you plan something big.
 
 ## Run your first program
 
-You need an LLVM that includes MLIR. On macOS that is `brew install llvm`.
+You need git, and LLVM 23 with MLIR. The tests run on macOS with Apple silicon and on Linux on a 64-bit ARM processor. No test runs
+on another system.
 
-1. Make a first `./slarp` from the compiled copy in the repository, and let that build the
-   real one from source. This takes a few seconds.
+| System | Install | `LLVM` is then |
+| --- | --- | --- |
+| macOS | `brew install llvm` | `$(brew --prefix llvm)` |
+| Debian or Ubuntu | `clang-23`, `mlir-23-tools` and `llvm-23-runtime`, from [apt.llvm.org](https://apt.llvm.org) | `/usr/lib/llvm-23` |
+
+1. Get the source. The commands on this page run in that directory.
+
+   ```sh
+   git clone https://github.com/TimWillebrands/slarp.git
+   cd slarp
+   ```
+
+2. Make a first `./slarp` from the compiled copy in the repository, and let that build the
+   real one from source. This takes a few seconds. It worked if the last command ends with exit code 0.
 
    ```sh
    LLVM=$(brew --prefix llvm)    # or /usr/lib/llvm-23, for example
@@ -24,9 +37,7 @@ You need an LLVM that includes MLIR. On macOS that is `brew install llvm`.
    ./nob.slarp
    ```
 
-   `slarp` finds LLVM in the usual places. If yours is somewhere else, keep `LLVM` set to it.
-
-2. Save this as `hello.slarp`:
+3. Save this as `hello.slarp`:
 
 ```clojure
 (include "std.slarp")
@@ -40,7 +51,7 @@ You need an LLVM that includes MLIR. On macOS that is `brew install llvm`.
 hello, pond
 ```
 
-3. Run it:
+4. Run it:
 
    ```sh
    ./slarp hello.slarp
@@ -48,54 +59,65 @@ hello, pond
 
 The number that `main` returns is the exit code.
 
-## Scripts and executables
+If you see `slarp: no LLVM with MLIR found`, your LLVM is not in one of the usual places. Tell `slarp` where it is, with
+`export LLVM=/the/directory`: the one that has `bin/mlir-opt` in it.
 
-| Command | Does |
-| --- | --- |
-| `slarp x.slarp a b` | Compiles in memory and runs, with arguments `a` and `b` |
-| `slarp com x.slarp -o x` | Makes an executable. That takes longer, but it is optimised |
-| `slarp com x.slarp --target pi4` | Makes [an image](freestanding.md#an-image) for a Raspberry Pi 4 without a system. `slarpos` makes a program for [SlarpOS](os.md) |
-| `slarp mlir x.slarp` | Prints the MLIR. Without a file it reads stdin |
-| `slarp check x.slarp` | Only looks for errors, and says how to fix them |
-| `slarp sigs x.slarp` | Prints what the file defines, with the types |
-| `slarp eval x.slarp '(f 1)'` | Prints the value of an expression |
-| `slarp test x.slarp` | Runs the tests in the file |
+### Put it in your PATH
 
-The last four are for [while you write](#the-loop). `slarp ./check` runs a file that is called `check`.
+The rest of these pages write `slarp`, without `./`. For that, make a symlink in a directory that is in your `PATH`, such as:
 
-When you run a script a second time without a change, `slarp` compiles it in the background,
-as `slarp com` would. From the third time on it runs that executable, which starts in a few
-milliseconds and is optimised. If you change the script, what it includes or the compiler,
-this starts over.
+```sh
+ln -s "$PWD/slarp" ~/.local/bin/slarp
+```
 
-The executables are in `~/.cache/slarp`, or in `$XDG_CACHE_HOME/slarp`. Next to each is the
-MLIR it was made of, and it only runs for exactly that MLIR. `slarp` cleans up when it makes
-the next executable: it deletes those that were not used for 30 days. A program that clang
-could not compile keeps running as a script. The note of that failure goes after a day, in the
-same cleanup, and then clang gets another try.
+Do not copy the file. `slarp` looks for the library in `std/` next to itself, so a copy says `error: include not found: std.slarp`.
 
-`SLARP_CACHE=/directory` picks another place. That directory has to be yours alone, because
-what is in it runs as you. `SLARP_CACHE=off` keeps everything in memory.
+## The tour
 
-To run a program by its own name, put `slarp` in your `PATH`, as a symlink if you like, and
-start the file with a line for the system:
+Types are inferred, functions are values, and nothing here leaks.
 
 ```clojure
-#!/usr/bin/env slarp
 (include "std.slarp")
 
-(defn main [] (do (println "a script") 0))
+(deftype Fish (Carp [Int]) (Herring [Int]) Boot)
+
+; What is it worth? Looks at the fish without taking it.
+(defn price [fish]
+  (match-ref fish
+    (Fish.Carp grams) (* 3 @grams)
+    (Fish.Herring grams) @grams
+    (Fish.Boot) 0))
+
+; Returns a function that remembers `limit`.
+(defn above [limit] (fn [fish] (> (price fish) limit)))
+
+(defn main []
+  (let [bucket [(Fish.Carp 700) (Fish.Boot) (Fish.Herring 90) (Fish.Carp 20)]
+        keep (Array.filter &bucket (above 50))
+        total (Array.reduce &keep 0 (fn [sum fish] (+ sum (price fish))))]
+    (do (print-int (Array.length &keep)) (print " fish, worth ")
+        (print-int total) (println "")
+        0)))
 ```
 
 ```text
-a script
+3 fish, worth 2250
 ```
 
-Then `chmod +x hello.slarp` and `./hello.slarp`.
+- `deftype` makes a [data type](data-types.md). `match-ref` has to cover every variant.
+- `&bucket` lends the array out, `@grams` copies a number out of a reference.
+  That is most of [ownership](ownership.md).
+- Types can have parameters. `(Maybe Int)` is an `Int` that can be missing, and the
+  library's [`Maybe`](library.md#maybe) is an ordinary [generic type](data-types.md#generic-types).
+- `price` and `above` have no type annotations. They are [inferred](functions.md).
+- `bucket`, `keep` and the closure are freed at the end of `let`.
+
+More programs are in [`examples/`](../examples). The tests run them.
 
 ## The loop
 
-Write, check, look at the types, try a function, test, run. Each step is one command.
+Write, check, look at the types, try a function, test, run. Each step is one command. To try them, save this as
+`shop.slarp`. One of its tests is wrong on purpose:
 
 ```clojure
 ; shop.slarp
@@ -179,66 +201,55 @@ a test failed, and also if there are no tests.
   for a program that registers one of these with another type, or that has an `alloc` that gives no memory.
 - If a function has such a name and no parameters but gives something else than a `Bool`, stderr says that it is not run.
 
-## The tour
+## Scripts and executables
 
-Types are inferred, functions are values, and nothing here leaks.
+| Command | Does |
+| --- | --- |
+| `slarp x.slarp a b` | Compiles in memory and runs, with arguments `a` and `b` |
+| `slarp com x.slarp -o x` | Makes an executable. That takes longer, but it is optimised. Without `-o` it gets the name of the file without `.slarp` |
+| `slarp com x.slarp --target pi4` | Makes [an image](freestanding.md#an-image) for a Raspberry Pi 4 without a system. `slarpos` makes a program for [SlarpOS](os.md) |
+| `slarp mlir x.slarp` | Prints the MLIR. Without a file it reads stdin |
+| `slarp check x.slarp` | Only looks for errors, and says how to fix them |
+| `slarp sigs x.slarp` | Prints what the file defines, with the types |
+| `slarp eval x.slarp '(f 1)'` | Prints the value of an expression |
+| `slarp test x.slarp` | Runs the tests in the file |
+
+The last four are for [while you write](#the-loop). `slarp ./check` runs a file that is called `check`.
+
+When you run a script a second time without a change, `slarp` compiles it in the background,
+as `slarp com` would. From the third time on it runs that executable, which starts in a few
+milliseconds and is optimised. If you change the script, what it includes or the compiler,
+this starts over.
+
+The executables are in `~/.cache/slarp`, or in `$XDG_CACHE_HOME/slarp`. Next to each is the
+MLIR it was made of, and it only runs for exactly that MLIR. `slarp` cleans up when it makes
+the next executable: it deletes those that were not used for 30 days. A program that clang
+could not compile keeps running as a script. The note of that failure goes after a day, in the
+same cleanup, and then clang gets another try.
+
+`SLARP_CACHE=/directory` picks another place. That directory has to be yours alone, because
+what is in it runs as you. `SLARP_CACHE=off` keeps everything in memory.
+
+To run a program by its own name, [put `slarp` in your `PATH`](#put-it-in-your-path), and
+start the file with a line for the system:
 
 ```clojure
+#!/usr/bin/env slarp
 (include "std.slarp")
 
-(deftype Fish (Carp [Int]) (Herring [Int]) Boot)
-
-; What is it worth? Looks at the fish without taking it.
-(defn price [fish]
-  (match-ref fish
-    (Fish.Carp grams) (* 3 @grams)
-    (Fish.Herring grams) @grams
-    (Fish.Boot) 0))
-
-; Returns a function that remembers `limit`.
-(defn above [limit] (fn [fish] (> (price fish) limit)))
-
-(defn main []
-  (let [bucket [(Fish.Carp 700) (Fish.Boot) (Fish.Herring 90) (Fish.Carp 20)]
-        keep (Array.filter &bucket (above 50))
-        total (Array.reduce &keep 0 (fn [sum fish] (+ sum (price fish))))]
-    (do (print-int (Array.length &keep)) (print " fish, worth ")
-        (print-int total) (println "")
-        0)))
+(defn main [] (do (println "a script") 0))
 ```
 
 ```text
-3 fish, worth 2250
+a script
 ```
 
-- `deftype` makes a [data type](data-types.md). `match-ref` has to cover every variant.
-- `&bucket` lends the array out, `@grams` copies a number out of a reference.
-  That is most of [ownership](ownership.md).
-- Types can have parameters. `(Maybe Int)` is an `Int` that can be missing, and the
-  library's [`Maybe`](library.md#maybe) is an ordinary [generic type](data-types.md#generic-types).
-- `price` and `above` have no type annotations. They are [inferred](functions.md).
-- `bucket`, `keep` and the closure are freed at the end of `let`.
-
-More programs are in [`examples/`](../examples). The tests run them.
+Then `chmod +x hello.slarp` and `./hello.slarp`.
 
 ## Where to go next
 
 - Writing Slarp: keep the [cheat sheet](cheatsheet.md) open.
 - Stuck on a message: look it up in [Errors](errors.md).
-- Changing the language: read [Compiler](compiler.md).
-
-## Add or change a page
-
-1. Write `docs/<topic>.md`, starting with a `# Title`.
-2. Add it to [the topic list](README.md) with a one-line description.
-3. Run `./nob.slarp docs-test`.
-
-A `clojure` block has to be a whole program, because the tests compile it. Put a
-`text` block after it with what it prints, or with the error you want to show. Use
-inline code for anything smaller.
-
-The tests also run a `sh` block that starts with `$ slarp`. It has to show what a terminal would: commands after `$ `, with
-their output. The commands can use a program of the same page that starts with its file name, as `; shop.slarp` does. Other
-`sh` blocks do not run.
-
-Link to other topics by file name, like `[Start](start.md)`.
+- Running code that you do not trust: read [Safe code](safe-code.md).
+- Writing a kernel or a driver: read [Without an operating system](freestanding.md).
+- Changing the language or these pages: read [Compiler](compiler.md).

@@ -1,12 +1,15 @@
 # Library
 
-`(include "std.slarp")` gives you everything on this page, except for
-[running programs](#running-programs), which is in `process.slarp`, and
-[files and programs for safe code](#files-and-programs-for-safe-code), which is in `system.slarp`. The library is ordinary Slarp in [`std/`](../std), a thin
+`(include "std.slarp")` gives you most of this page. The library is ordinary Slarp in [`std/`](../std), a thin
 layer over C. What you do not use does not end up in your program.
 
-`std.slarp` is `malloc.slarp`, the allocator, and `core.slarp`, the rest. With
-[your own allocator](c.md#your-own-allocator), include only `core.slarp`.
+| Include | For | Needs |
+| --- | --- | --- |
+| `std.slarp` | Everything here that the rows below do not have. It is `malloc.slarp`, the allocator, and `core.slarp` | |
+| `core.slarp` | The same, without an allocator | [Your own allocator](c.md#your-own-allocator) |
+| `process.slarp` | [Running programs](#running-programs) | `std.slarp` before it |
+| `cmd.slarp` | [Running programs without allocating](#without-allocating) | Nothing |
+| `system.slarp` | [Files and programs for safe code](#files-and-programs-for-safe-code) | `std.slarp` before it |
 
 ## Arrays
 
@@ -191,7 +194,7 @@ For what C hands you. [C and raw memory](c.md#raw-memory) has the built-in forms
 | `read-fd` | `(Fn [Int] (Array Byte))` | From an open file descriptor |
 | `write-file` | `(Fn [(Ptr Byte) (Ref (Array Byte))] Bool)` | Creates or replaces it. False if that fails |
 
-A read error halfway looks like the end of the file. [Safe code](c.md#safe-code) cannot use these: see
+A read error halfway looks like the end of the file. [Safe code](safe-code.md) cannot use these: see
 [Files and programs for safe code](#files-and-programs-for-safe-code).
 
 ## Stopping
@@ -391,7 +394,7 @@ The other functions in the file support these: `cmd-put`, `cmd-streams`, `cmd-st
 
 ## Files and programs for safe code
 
-`(include "system.slarp")`, after `std.slarp`, has values that stand for a part of the outside world. [Safe code](c.md#give-it-something-to-work-with) can do
+`(include "system.slarp")`, after `std.slarp`, has values that stand for a part of the outside world. [Safe code](safe-code.md#give-it-something-to-work-with) can do
 nothing with files and programs by itself. It can only do what a `Files` or a `Programs` allows that your code gave it. Every operation
 gives a [`Result`](#result), for `try`. Your own code can use all of this too. The file includes `process.slarp`.
 

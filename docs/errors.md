@@ -112,10 +112,10 @@ wrong type gives `expected (Fn [(Ref T)] Unit), got`.
 | `sealed outside a module` | `(sealed)` at the top level | Put it in the `defmodule` |
 | `macro would get names of a sealed module` | A macro of a sealed module calls what you give it with names of its own, and you gave it a macro | [Give it a function](modules.md#sealed) |
 | `form would get names of a sealed module` | A macro of a sealed module calls what you give it with names of its own, and you gave it `set!` or `export`, which take a name and not a value | [Give it a function](modules.md#sealed). Only the module changes what is private in it |
-| `not allowed in safe code` | A file that was read by `include-safe` uses something that [safe code](c.md#safe-code) cannot. Or a function that [reaches the outside world](c.md#what-it-can-call), somewhere down the line | Give it a [`Files` or `Programs`](library.md#files-and-programs-for-safe-code), `offer` a function for it, or trust the file: `include` |
+| `not allowed in safe code` | A file that was read by `include-safe` uses something that [safe code](safe-code.md) cannot. Or a function that [reaches the outside world](safe-code.md#what-it-can-call), somewhere down the line | Give it a [`Files` or `Programs`](library.md#files-and-programs-for-safe-code), `offer` a function for it, or trust the file: `include` |
 | `module of trusted code` | Safe code puts something in a module that trusted code, or the language, has a part in | Give it a module of its own |
 | `safe code cannot set! what is of trusted code` | Only trusted code changes its globals. Also when safe code gives the `set!` to a macro of trusted code | Let trusted code offer a function |
-| `trusted code cannot call a macro of safe code` | It would write code in trusted code. Also when a trusted macro calls the macro it was given | [Use a function](c.md#safe-code) |
+| `trusted code cannot call a macro of safe code` | It would write code in trusted code. Also when a trusted macro calls the macro it was given | [Use a function](safe-code.md) |
 | `unknown module` | `use` of a module that no `defmodule` or type makes | A typo, or a missing `include` |
 | `ambiguous, in more than one used module` | Two modules [in use](modules.md#use) have this name | Write the prefix |
 | `bad argument in macro` | The code of a macro got a form it cannot work with, such as `car` of a number, or made a number of more than 18 digits. It says which function | Test first, with `list?` or `empty?` |
@@ -198,7 +198,7 @@ neither of those nor a file and a line comes from LLVM or the linker:
 
 A program that dies from a signal, exit code above 128, hit one of these: an index
 outside an array, no memory left, a bad raw pointer, a stack that ran out by recursion, or a
-division by zero in [safe code](c.md#safe-code).
+division by zero in [safe code](safe-code.md).
 There is no message, though a script shows a stack dump of `lli`. Use `assert` to find out where.
 
 If a test does not get to its end, [`slarp test`](start.md#the-loop) says how it ended: `test-x: stopped with exit code 1`, as

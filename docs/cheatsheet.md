@@ -81,7 +81,7 @@ Clojure and thinks like Carp, but it is neither: habits from both will mislead y
 [Modules](modules.md) and [Macros](macros.md) have the rules.
 
 `(include-safe "plugin.slarp")` includes a file you do not trust. That code cannot use C or raw pointers, cannot get into your
-modules, and can reach [nothing of the outside world](c.md#safe-code), except that it can print. What it may use, it gets as a value:
+modules, and can reach [nothing of the outside world](safe-code.md), except that it can print. What it may use, it gets as a value:
 
 ```clojure
 (include "std.slarp")

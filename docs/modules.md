@@ -222,7 +222,7 @@ x.slarp:3: error: sealed: Door
   there. So inside a sealed module, call only macros you trust.
 
 Sealing does not stop code that goes around the names: a [raw pointer](c.md#raw-memory) reaches
-all memory. For code that you do not trust, use [`include-safe`](c.md#safe-code) as well, which refuses to make or follow a raw pointer.
+all memory. For code that you do not trust, use [`include-safe`](safe-code.md) as well, which refuses to make or follow a raw pointer.
 
 [`show`](data-types.md#show) respects this: a type that is private in a sealed module shows as
 `<Door.Key>`, to the module itself as well. Without `(sealed)`, private is about names only, and
@@ -230,7 +230,7 @@ all memory. For code that you do not trust, use [`include-safe`](c.md#safe-code)
 
 ## Offer
 
-`(offer name ...)` lets [safe code](c.md#what-it-can-call), the code of an `include-safe`, call functions that it could not call otherwise. Those are the
+`(offer name ...)` lets [safe code](safe-code.md#what-it-can-call), the code of an `include-safe`, call functions that it could not call otherwise. Those are the
 functions that reach the outside world, and those that make a value of a type that is private in a sealed module, with `init`, a variant or a setter such as `set-level`.
 The `offer` stands in the module of the function, or at the top level, where the name is written in full. For all other code it means nothing.
 

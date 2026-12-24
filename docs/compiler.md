@@ -1,5 +1,8 @@
 # Compiler
 
+This page is for changing Slarp itself. To add a form, a rule or a function, go to
+[Add something to the language](#add-something-to-the-language). To change these pages, go to [Add or change a page](#add-or-change-a-page).
+
 The compiler is written in Slarp, in [`src/`](../src). [`src/slarpc.slarp`](../src/slarpc.slarp)
 reads Slarp on stdin and writes MLIR to stdout. [`src/slarp.slarp`](../src/slarp.slarp) is the
 command around it, which connects these steps with pipes:
@@ -23,6 +26,7 @@ from there.
 | `SLARP_STD` | The standard library | `std/` next to `slarp` |
 | `SLARP_FILE` | The path of a program on stdin, for errors and to find what it includes | `<stdin>`, and the current directory |
 | `SLARP_CACHE` | Where scripts that run again are kept as executables. `off` for nowhere | `$XDG_CACHE_HOME/slarp`, or `~/.cache/slarp` |
+| `TMPDIR` | Where temporary files go | `/tmp` |
 
 A script only pays for LLVM when it is new. `slarp` makes a key from the MLIR, so the key
 changes with the program, with what it includes and with the compiler. The first run notes the key.
@@ -275,7 +279,7 @@ that it needs.
    `ns-walk-list` in `Expand.Walk` as well. A new built-in type that is not a number goes
    in `ns-is-type-word` in `Expand.Names`.
    Does it make or follow a raw pointer, call C, or skip a check? Then add it to `unsafe-form`, `unsafe-top` or
-   `unsafe-function`, at the top of `Expand.Guard`, and to the table in [Safe code](c.md#safe-code). The same goes for
+   `unsafe-function`, at the top of `Expand.Guard`, and to the table in [Safe code](safe-code.md). The same goes for
    a function in `std/` that believes what it is told about memory. The compiler finds one that reaches the outside world by
    itself, and refuses it. If safe code should have it after all, `offer` it, and give the reason in
    [`tests/authority.slarp`](../tests/authority.slarp).
@@ -297,11 +301,32 @@ that it needs.
 `./nob.slarp mutants borrow` only those mutants. How to run a part, and how to judge a
 failure, is in [the verify skill](../.agents/skills/verify-slarp/SKILL.md).
 
+## Add or change a page
+
+1. Write `docs/<topic>.md`, starting with a `# Title`.
+2. Add it to [the topic list](README.md) with a one-line description.
+3. Run `./nob.slarp docs-test`.
+
+A `clojure` block has to be a whole program, because the tests compile it. Put a
+`text` block after it with what it prints, or with the error you want to show. Use
+inline code for anything smaller.
+
+A program with its output after it runs from another directory. So it can include the library, but not a file of the repository
+such as `examples/plugin.slarp`. Leave the `text` block out for such a program: then the tests only compile it.
+
+The tests also run a `sh` block that starts with `$ slarp`. It has to show what a terminal would: commands after `$ `, with
+their output. The commands can use a program of the same page that starts with its file name, as `; shop.slarp` does. Other
+`sh` blocks do not run.
+
+Link to other topics by file name, like `[Start](start.md)`.
+
 ## Limits
 
 The compiler allocates nothing. All its tables have a fixed size, and
-`check-room` stops the compiler when one is full. To raise a limit, change both the size of the
-table and the limit that `check-room` gets.
+`check-room` stops the compiler when one is full. A limit is a `def` whose name starts with `max-`, right above its tables.
+To raise it, change both that number and the size of each table below it.
+
+These are the main ones. The source has the others.
 
 | What | At most |
 | --- | --- |

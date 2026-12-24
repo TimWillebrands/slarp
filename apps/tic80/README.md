@@ -3,6 +3,9 @@
 This app plays `.tic` cartridges of the [TIC-80](https://tic80.com) fantasy console that are written in Lua or WebAssembly. All of the app is
 Slarp. It has [a part of Lua](#lua) that is enough for a large game. It runs none of the other languages of TIC-80.
 
+Make `./slarp` first, as in [Start](../../docs/start.md#run-your-first-program), and run these from the root of the repository. The window
+is only for macOS. On another system, use `headless.slarp`, which writes a picture to a file:
+
 ```sh
 ./slarp apps/tic80/macos.slarp apps/tic80/carts/wasmdemo.tic                    # in a window
 ./slarp apps/tic80/headless.slarp apps/tic80/carts/wasmmark.tic 60 out.bmp 1-40:1   # 60 frames, up held in 1 to 40
@@ -25,7 +28,7 @@ The keys are the arrows, and Z X A S for the buttons A B X Y. Escape stops. In `
 
 `./nob.slarp test tic80` runs [`tests/tic80.slarp`](../../tests/tic80.slarp), with [`tests/tic80.lua`](../../tests/tic80.lua) for Lua.
 
-What is not trusted is [safe code](../../docs/c.md#safe-code): it has no pointers, no C and no way to a file.
+What is not trusted is [safe code](../../docs/safe-code.md): it has no pointers, no C and no way to a file.
 
 ## Another system
 

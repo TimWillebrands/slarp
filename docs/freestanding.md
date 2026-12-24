@@ -88,6 +88,9 @@ _start:
 
 ## An image
 
+You need `ld.lld`, which is not a part of LLVM everywhere, and QEMU 9 or later: `brew install lld qemu`, or the packages `lld-23` and
+`qemu-system-arm`. Save the kernel above as `hello.slarp`, then make an image of it and start that:
+
 ```sh
 slarp com hello.slarp -o hello.img --target pi4
 qemu-system-aarch64 -M raspi4b -kernel hello.img -display none -serial stdio
@@ -95,7 +98,9 @@ qemu-system-aarch64 -M raspi4b -kernel hello.img -display none -serial stdio
 # panic: nothing to do
 ```
 
-This needs `ld.lld`, which is not a part of LLVM everywhere: `brew install lld`. On a real Pi the image is `kernel8.img` on
+The machine keeps running after the last line, because `halt` waits forever. Stop QEMU with Ctrl-C.
+
+On a real Pi the image is `kernel8.img` on
 the first partition of the card, next to the files of the firmware.
 
 - The firmware puts the image at `0x80000` and jumps to its first byte. That is the section `.text.boot`, if there is one.
@@ -164,7 +169,7 @@ Slarp stops a program with an instruction, and without a message. Each reason ha
 | --- | --- |
 | `brk #0x5501` | An index outside an array |
 | `brk #0x5502` | No memory: `alloc` gave a null pointer |
-| `brk #0x5503` | A division by 0, or of the smallest number by -1, in [safe code](c.md#safe-code) |
+| `brk #0x5503` | A division by 0, or of the smallest number by -1, in [safe code](safe-code.md) |
 | `brk #0x5504` | A place that the program should never reach, according to the compiler |
 | `brk #1` | Something that LLVM takes to be impossible, such as following a pointer that is always null. LLVM left out the code after it |
 

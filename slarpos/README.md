@@ -3,8 +3,10 @@
 An operating system for the Raspberry Pi 4, all of it in Slarp: the kernel, the driver of the screen, the C functions that a program
 expects, the shell, the compiler that runs on it, and the script that builds and tests it. For now it only ran on the Pi that QEMU emulates.
 
+Make `./slarp` first, as in [Start](../docs/start.md#run-your-first-program). You also need `ld.lld` and QEMU 9 or later: `brew install lld qemu`,
+or the packages `lld-23` and `qemu-system-arm`. Run these from the root of the repository:
+
 ```sh
-brew install lld qemu            # next to the LLVM that Slarp needs
 ./slarpos/build.slarp run        # a window with the screen, and this terminal is the serial port with the keys
 ./slarpos/build.slarp serial     # without a window. Ctrl-A x stops the emulator
 ./slarpos/build.slarp test       # play the sessions in tests/
@@ -36,7 +38,7 @@ The design is in [`docs/os.md`](../docs/os.md). That page also says where SlarpO
 | `kernel.slarp` | The kernel starts here. It includes the rest, and has its allocator | Yes |
 | `calls.slarp` | The numbers that the kernel and the apps agree on | |
 | `core/` | What touches the machine: the first instructions, the table of vectors, page tables, serial port, clock, screen. In sealed modules | Yes |
-| `kernel/` | The rest of the kernel: the loop, apps and permissions, messages, files, the console, reading a program | No. It is [safe code](../docs/c.md#safe-code) |
+| `kernel/` | The rest of the kernel: the loop, apps and permissions, messages, files, the console, reading a program | No. It is [safe code](../docs/safe-code.md) |
 | `runtime.slarp` | What the C library is on another system: `malloc`, `write`, `open`, `gcvt` and so on, for each app | Only by its own app |
 | `lib/os.slarp` | What an app can ask of the system, where a permission is a value | Only by its own app |
 | `lib/start.slarp` | The runtime alone, for programs that are made on SlarpOS | |

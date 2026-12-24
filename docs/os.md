@@ -33,7 +33,7 @@ firmware of the Pi is then Slarp.
 | Part | Kept in its place by | You have to trust it |
 | --- | --- | --- |
 | Trusted core: `asm`, page tables, raw memory, rings | Nothing. It is in [sealed modules](modules.md#sealed) | Yes |
-| The rest of the kernel, with the small drivers | The compiler, as [safe code](c.md#safe-code) | Not with memory. It can still stop or hang the system |
+| The rest of the kernel, with the small drivers | The compiler, as [safe code](safe-code.md) | Not with memory. It can still stop or hang the system |
 | Apps | Page tables | No |
 
 The compiler can only vouch for what it compiled. So the hardware keeps an app in, whatever language the app is written in.
@@ -302,7 +302,7 @@ These numbers come from the emulator, on a fast computer. They do not say how lo
 | | |
 | --- | --- |
 | From nothing to a shell | Less than 0.2 seconds |
-| The image, with 19 programs and all sources in it | 2.2 MB |
+| The image, with 19 programs and all sources in it | 2.5 MB |
 | The cube, 320 by 240 with textures | 4 ms for a frame |
 | The compiler and its back end compile themselves, twice | 2 seconds for the four |
 
