@@ -3,7 +3,8 @@
 ; keeps a list of who waits for what.
 (defmodule Answers
   (private later text-at from-text from-file read-keys newest-reader sender take! read receive write-text write-file write send
-           open valid make start wait stop picture remove simple seek size close channel path less gift numbers-at)
+           open valid make start wait stop picture remove simple seek size close channel path less gift numbers-at
+           other-side reader ready any read-wire write-wire write-machine power)
 
   (deftype Answer (Give [Kernel Int]))
   (def later -1000)                    ; not yet
@@ -80,6 +81,70 @@
   (sig valid (Fn [(Ref Kernel) (Ref Thing)] Bool))
   (defn valid [k t] (= @(File.id (Array.nth (Kernel.files k) @(Thing.what t))) @(Thing.side t)))
 
+  ; ------------------------------------------------------------ the wire
+
+  ; One frame. An app without room for the largest one would lose what does not fit.
+  (sig read-wire (Fn [(Ref Kernel) Int Int Int] Int))
+  (defn read-wire [k who address len]
+    (cond (not (Ethernet.present)) Call.missing
+          (or (< len Ethernet.most) (not (reach! (Kernel.space k who) address Ethernet.most))) Call.wrong
+          (not (Ethernet.waiting)) later
+          (let [frame (Ethernet.receive) n (Array.length &frame)]
+            (if (= n 0) later (do (Space.put! (Kernel.space k who) address &frame 0 n) n)))))
+
+  (sig write-wire (Fn [(Ref Kernel) Int Int Int] Int))
+  (defn write-wire [k who address len]
+    (match (text-at k who address len Ethernet.most)
+      (Maybe.Nothing) Call.wrong
+      (Maybe.Just frame) (if (Ethernet.send &frame) len Call.no-room)))
+
+  ; ------------------------------------------------------------ channels
+
+  ; Are these the two ends of one channel?
+  (sig other-side (Fn [(Ref Thing) (Ref Thing)] Bool))
+  (defn other-side [a b]
+    (and (and (Kernel.is-kind a Call.end false) (Kernel.is-kind b Call.end false))
+         (and (= @(Thing.what a) @(Thing.what b)) (/= @(Thing.side a) @(Thing.side b)))))
+
+  ; Does an app wait for what is sent to this end of a channel?
+  (sig reader (Fn [(Ref Kernel) (Ref Thing)] Bool))
+  (defn reader [k t]
+    (let [who 0 found false]
+      (do (while (and (not found) (< who (Array.length (Kernel.slots k))))
+            (do (when (Kernel.busy k who)
+                  (let [call @(App.waits (Kernel.app k who))]
+                    (cond (or (= call Call.read) (= call Call.receive))
+                          (set! found (other-side t &(Kernel.thing k who (Kernel.argument k who 0))))
+                          (= call Call.any)
+                          (match (numbers-at k who (Kernel.argument k who 0) (Kernel.argument k who 1))
+                            (Maybe.Nothing) ()
+                            (Maybe.Just hs) (foreach [h &hs]
+                                              (when (other-side t &(Kernel.thing k who @h)) (set! found true))))
+                          ())))
+                (set! who (+ who 1))))
+          found)))
+
+  ; Is there something for who has this, or will there never be? With + 256: can it send there without a wait?
+  (sig ready (Fn [(Ref Kernel) Int Int] Bool))
+  (defn ready [k who h]
+    (let [t (Kernel.thing k who (if (>= h 256) (- h 256) h))]
+      (match-ref (Thing.kind &t)
+        (Kind.End) (or (not (Kernel.has-end k @(Thing.what &t) (- 1 @(Thing.side &t))))
+                       (if (>= h 256) (reader k &t) (>= (sender k &t) 0)))
+        (Kind.Keys) (> (Queue.waiting (Kernel.keys k)) 0)
+        (Kind.App) false
+        (Kind.Wire) (or (>= h 256) (or (Ethernet.waiting) (not (Ethernet.present))))
+        _ true)))
+
+  (sig any (Fn [(Ref Kernel) Int] Int))
+  (defn any [k who]
+    (match (numbers-at k who (Kernel.argument k who 0) (Kernel.argument k who 1))
+      (Maybe.Nothing) Call.wrong
+      (Maybe.Just hs)
+      (let [i 0 n (Array.length &hs)]
+        (do (while (and (< i n) (not (ready k who @(Array.nth &hs i)))) (set! i (+ i 1)))
+            (if (= i n) later i)))))
+
   ; The app that waits until somebody takes what it sends to this end of a channel, or -1.
   (sig sender (Fn [(Ref Kernel) (Ref Thing)] Int))
   (defn sender [k t]
@@ -88,10 +153,7 @@
             (do (when (Kernel.busy k who)
                   (let [call @(App.waits (Kernel.app k who))]
                     (when (or (= call Call.write) (= call Call.send))
-                      (let [other (Kernel.thing k who (Kernel.argument k who 0))]
-                        (when (and (Kernel.is-kind &other Call.end false)
-                                   (and (= @(Thing.what &other) @(Thing.what t)) (/= @(Thing.side &other) @(Thing.side t))))
-                          (set! found who))))))
+                      (when (other-side t &(Kernel.thing k who (Kernel.argument k who 0))) (set! found who)))))
                 (set! who (+ who 1))))
           found)))
 
@@ -123,6 +185,7 @@
                           (from-text k who h &(Files.list (Kernel.files k) @(Thing.what &t)) address len)
                           Call.missing)
           (Kind.Apps) (from-text k who h &(Apps.list k) address len)
+          (Kind.Wire) (read-wire k who address len)
           (Kind.End) (let [from (sender k &t)]
                        (cond (>= from 0) (take! k who from address len)
                              (Kernel.has-end k @(Thing.what &t) (- 1 @(Thing.side &t))) later
@@ -168,6 +231,13 @@
                     (Thing.set-place! (Array.nth (Kernel.things &k who) h) (+ @(Thing.place t) n))
                     (Answer.Give k n)))))))
 
+  ; A part of the image of another kernel, for its place in that.
+  (sig write-machine (Fn [(Ref Kernel) Int Int Int] Int))
+  (defn write-machine [k who address len]
+    (match (text-at k who address (Int.min len 65536) 65536)
+      (Maybe.Nothing) Call.wrong
+      (Maybe.Just part) (if (Next.put (Kernel.argument k who 3) &part) (Array.length &part) Call.no-room)))
+
   (sig write (Fn [Kernel Int] Answer))
   (defn write [k who]
     (let [h (Kernel.argument &k who 0) address (Kernel.argument &k who 1) len (Kernel.argument &k who 2)
@@ -177,6 +247,8 @@
         (match-ref (Thing.kind &t)
           (Kind.Text) (let [n (write-text &k who address len)] (Answer.Give k n))
           (Kind.File) (write-file k who h &t)
+          (Kind.Wire) (let [n (write-wire &k who address len)] (Answer.Give k n))
+          (Kind.Machine) (let [n (write-machine &k who address len)] (Answer.Give k n))
           (Kind.End) (let [n (send &k who &t)] (Answer.Give k n))
           _ (Answer.Give k Call.not-yours)))))
 
@@ -291,7 +363,9 @@
               file (if (< end 0) Call.wrong
                      (Files.locate (Kernel.files &k) @(Thing.what (Path.folder &p)) &(String.slice words 0 end)))
               room (Kernel.give! &k who (Thing.none))
-              rank (Int.max 0 (Int.min (Kernel.argument &k who 5) @(App.rank (Kernel.app &k who))))]
+              asked (Int.max 0 (Kernel.argument &k who 5)) job (>= asked 256)
+              rank (Int.min (if job (- asked 256) asked) @(App.rank (Kernel.app &k who)))
+              root (let [a (Kernel.app &k who)] (if @(App.job a) @(App.id a) @(App.root a)))]
           (cond (< file 0) (Answer.Give k file)
                 (< room 0) (Answer.Give k room)
                 (match (numbers-at &k who (Kernel.argument &k who 3) (Kernel.argument &k who 4))
@@ -300,7 +374,7 @@
                   (let [things (Array.map &(Array.range 0 Kernel.most-things)
                                  (let [all &k list &gifts]
                                    (fn [i] (if (< @i (Array.length list)) (gift all who @(Array.nth list @i)) (Thing.none)))))]
-                    (match (Apps.start k file @words things rank)
+                    (match (Apps.start k file @words things rank root job)
                       (Apps.Started.Now after id)
                       (if (< id 0)
                         (Answer.Give after id)
@@ -370,9 +444,16 @@
 
   (sig size (Fn [(Ref Kernel) (Ref Thing)] Int))
   (defn size [k t]
-    (if (and (Kernel.is-kind t Call.file false) (valid k t))
-      @(File.size (Array.nth (Kernel.files k) @(Thing.what t)))
-      Call.not-yours))
+    (cond (and (Kernel.is-kind t Call.file false) (valid k t)) @(File.size (Array.nth (Kernel.files k) @(Thing.what t)))
+          (Kernel.is-kind t Call.wire false) (if (Ethernet.present) (Ethernet.address) Call.missing)
+          Call.not-yours))
+
+  (sig power (Fn [(Ref Kernel) Int Int] Int))
+  (defn power [k how n]
+    (cond (or (= how 0) (= how 1)) (do (Loop.finish k) (Firmware.restart (= how 0)) 0)
+          (= how 2) (do (Loop.finish k) (Next.start n) Call.wrong)
+          (= how 3) (do (Kernel.set-leave! k (Int.max n 0)) (Kernel.set-changed! k true) 0)
+          Call.wrong))
 
   ; What does not change who owns what.
   (sig simple (Fn [(Ref Kernel) Int Int] Int))
@@ -392,8 +473,10 @@
             (= call Call.copy) (let [new (gift k who a)]
                                  (if (= (Thing.number &new) Call.nothing) Call.not-yours (Kernel.give! k who new)))
             (= call Call.picture) (picture k who)
+            (= call Call.any) (any k who)
+            (= call Call.random) (bit-and (Random.next) 0x7FFFFFFFFFFFFFFF)
             (= call Call.power) (if (Kernel.is-kind &t Call.machine false)
-                                  (do (Firmware.restart (= (Kernel.argument k who 1) 0)) 0)
+                                  (power k (Kernel.argument k who 1) (Kernel.argument k who 2))
                                   Call.not-yours)
             Call.wrong)))
 
@@ -401,7 +484,9 @@
   (sig until-of (Fn [(Ref Kernel) Int] Int))
   (defn until-of [k who]
     (let [call @(App.waits (Kernel.app k who))
-          until (cond (or (= call Call.read) (= call Call.receive)) (Kernel.argument k who 3)
+          until (cond (or (= call Call.read) (or (= call Call.receive) (= call Call.write))) (Kernel.argument k who 3)
+                      (= call Call.send) (Kernel.argument k who 4)
+                      (= call Call.any) (Kernel.argument k who 2)
                       (= call Call.wait) (Kernel.argument k who 1)
                       (= call Call.sleep) (Kernel.argument k who 0)
                       0)]

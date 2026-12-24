@@ -1,17 +1,100 @@
-; The first app. The kernel gives it everything there is, and it gives that to the shell. When the shell
-; ends, for whatever reason, it starts another one.
+; The first app. The kernel gives it everything there is, and it gives that to the ones below. It waits until one of them
+; ends, for whatever reason, and then starts that one again:
+;   shell          for who sits at the machine
+;   net, remote    for who comes over the network. Only net reads what strangers send, and all that it has is the wire and
+;                  a channel to remote. They go together: one is of no use without the other
 (include "std.slarp")
 (include "../lib/os.slarp")
 (use OS)
 
+(deftype Running No (Yes [App.App]))
+; What init has, as others can get it.
+(deftype All [folder Folder.Folder keys Keys.Keys text Text.Text screen Screen.Screen apps Apps.Apps machine Machine.Machine wire Wire.Wire])
+
+(defn str [c] (String.from-cstr c))
+
+(sig text-gift (Fn [(Ref All)] Gift.Gift))
+(defn text-gift [all] (Text.gift (All.text all)))
+
+; What this start gave. Says why if that is nothing.
+(sig running (Fn [(Ptr Byte) (Result App.App Problem)] Running))
+(defn running [name started]
+  (match started
+    (Result.Ok app) (Running.Yes app)
+    (Result.Err why) (do (print name) (print " does not start: ") (println (because &why)) (Running.No))))
+
+(sig start-shell (Fn [(Ref All)] Running))
+(defn start-shell [all]
+  (running "the shell"
+    (App.start (All.folder all) &[(str "bin/shell")]
+      &[(Keys.gift (All.keys all)) (text-gift all) (text-gift all) (Folder.gift (All.folder all)) (Folder.gift (All.folder all))
+        (Screen.gift (All.screen all)) (Apps.gift (All.apps all)) (Machine.gift (All.machine all))] 8)))
+
+(sig start-net (Fn [(Ref All) (Ref End.End)] Running))
+(defn start-net [all end]
+  (running "net"
+    (App.start (All.folder all) &[(str "bin/net")]
+      &[(Gift.none) (text-gift all) (text-gift all) (Gift.none) (Gift.none) (Gift.none) (Gift.none) (Gift.none)
+        (Wire.gift (All.wire all)) (End.gift end)] 9)))
+
+(sig start-remote (Fn [(Ref All) (Ref End.End)] Running))
+(defn start-remote [all end]
+  (running "remote"
+    (App.start-job (All.folder all) &[(str "bin/remote")]
+      &[(Gift.none) (text-gift all) (text-gift all) (Folder.gift (All.folder all)) (Folder.gift (All.folder all))
+        (Screen.gift (All.screen all)) (Apps.gift (All.apps all)) (Machine.gift (All.machine all)) (Gift.none) (End.gift end)] 9)))
+
+(deftype Pair (Of [Running Running]))
+(sig start-pair (Fn [(Ref All)] Pair))
+(defn start-pair [all]
+  (match (End.channel)
+    (Result.Err _) (Pair.Of (Running.No) (Running.No))
+    (Result.Ok ends) (match-ref &ends
+                       (End.Ends.Both a b) (let [net (start-net all a) remote (start-remote all b)] (Pair.Of net remote)))))
+
+(sig goes-on (Fn [(Ref Running)] Bool))
+(defn goes-on [r]
+  (match-ref r
+    (Running.No) false
+    (Running.Yes app) (match (App.wait app 1) (Result.Ok _) false (Result.Err _) true)))
+
+; Say how it ended, if it did.
+(sig report (Fn [(Ptr Byte) (Ref Running)] Unit))
+(defn report [name r]
+  (match-ref r
+    (Running.No) ()
+    (Running.Yes app) (match (App.wait app 1)
+                        (Result.Err _) ()
+                        (Result.Ok code) (do (print name) (print " ended: ")
+                                             (if (= (cstr-length (App.reason code)) 0) (print-int code) (print (App.reason code)))
+                                             (println "")))))
+
+(sig stop (Fn [(Ref Running)] Unit))
+(defn stop [r] (match-ref r (Running.Yes app) (do (App.stop app) ()) (Running.No) ()))
+
+(sig watches (Fn [(Ref Running)] (Array Watch.Watch)))
+(defn watches [r] (match-ref r (Running.Yes app) [(App.watch app)] (Running.No) (the (Array Watch.Watch) [])))
+
+(sig joined (Fn [(Array Watch.Watch) (Array Watch.Watch)] (Array Watch.Watch)))
+(defn joined [a b] (Array.reduce &b a (fn [all w] (Array.push-back all @w))))
+
 (defn main []
-  (let [all (Folder.mine) words [(String.from-cstr "bin/shell")] going true]
-    (do (while going
-          (let [gifts [(Keys.gift &(Keys.mine)) (Text.gift &(Text.mine)) (Text.gift &(Text.mine)) (Folder.gift &all)
-                       (Folder.gift &all) (Screen.gift &(Screen.mine)) (Apps.gift &(Apps.mine)) (Machine.gift &(Machine.mine))]]
-            (match (try [shell (App.start &all &words &gifts 8)] (App.wait &shell 0))
-              (Result.Ok code) (do (print "the shell ended: ")
-                                   (if (= (cstr-length (App.reason code)) 0) (print-int code) (print (App.reason code)))
-                                   (println ""))
-              (Result.Err why) (do (print "the shell does not start: ") (println (because &why)) (set! going false)))))
+  (let [all (All.init (Folder.mine) (Keys.mine) (Text.mine) (Screen.mine) (Apps.mine) (Machine.mine) (Wire.mine))
+        wired (>= (Wire.address (All.wire &all)) 0) shell (Running.No) net (Running.No) remote (Running.No)
+        again 0]                        ; the pair does not start before this moment: it could end at once each time
+    (do (while true
+      (do (when (not (goes-on &shell))
+            (do (report "the shell" &shell) (set! shell (start-shell &all))))
+          (when (and wired (not (and (goes-on &net) (goes-on &remote))))
+            (do (report "net" &net)
+                (report "remote" &remote)
+                (stop &net)
+                (stop &remote)
+                (set! net (Running.No))
+                (set! remote (Running.No))
+                (when (>= (Clock.now) again)
+                  (match (start-pair &all)
+                    (Pair.Of n r) (do (set! net n) (set! remote r) (set! again (+ (Clock.now) 2000000)))))))
+          (Watch.any &(joined (watches &shell) (joined (watches &net) (watches &remote)))
+                     (if (and (goes-on &shell) (or (not wired) (goes-on &net))) 0 (+ (Clock.now) 500000)))))
         1)))

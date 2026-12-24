@@ -1,7 +1,7 @@
 ; The loop: run an app until something happens, do something about that, and choose who goes on. It is all that the
 ; kernel does, and nothing ever interrupts it.
 (defmodule Loop
-  (private turn-time rank-of choose interrupt keys drain settle next-moment fault step events idle)
+  (private turn-time rank-of choose interrupt keys drain settle next-moment fault step events idle leave-in-time)
 
   (def turn-time 20000)                ; microseconds that an app goes on when others of its rank can run
 
@@ -62,11 +62,13 @@
       (do (Serial.put (Int.to-byte (Queue.take! (Kernel.out k))))
           (Kernel.set-changed! k true))))
 
-  ; The first moment that an app waits for.
+  ; The first moment that an app waits for, or that the kernel has something to do. It is never far away: the
+  ; watchdog has to see that the loop goes on.
   (sig next-moment (Fn [(Ref Kernel)] Int))
   (defn next-moment [k]
-    (let [who 0 first Kernel.never]
-      (do (while (< who (Array.length (Kernel.slots k)))
+    (let [who 0 first (+ (Clock.now) 5000000)]
+      (do (when (> @(Kernel.leave k) 0) (set! first (Int.min first @(Kernel.leave k))))
+          (while (< who (Array.length (Kernel.slots k)))
             (do (when (and (Kernel.busy k who) (< (rank-of k who) 0)) (set! first (Int.min first (Answers.until-of k who))))
                 (set! who (+ who 1))))
           (if (> (Queue.waiting (Kernel.out k)) 0) (Int.min first (+ (Clock.now) 1000)) first))))
@@ -94,6 +96,7 @@
     (let [k k0 what (Interrupts.next)]
       (do (while (/= what 0)
             (do (when (= what 2) (set! k (keys k)))
+                (when (= what 3) (do (Ethernet.quiet) (Kernel.set-changed! &k true)))
                 (set! what (Interrupts.next))))
           k)))
 
@@ -129,11 +132,21 @@
   (sig finish (Fn [(Ref Kernel)] Unit))
   (defn finish [k] (while (> (Queue.waiting (Kernel.out k)) 0) (drain k)))
 
+  ; Nobody said in time that this machine is of use, so it starts again. That can bring back another system.
+  (sig leave-in-time (Fn [(Ref Kernel)] Unit))
+  (defn leave-in-time [k]
+    (when (and (> @(Kernel.leave k) 0) (>= (Clock.now) @(Kernel.leave k)))
+      (do (Kernel.tell! k &(String.from-cstr "\nnobody came in time, so this machine starts again\n"))
+          (finish k)
+          (Firmware.restart false))))
+
   (sig run (Fn [Kernel] Unit))
   (defn run [k0]
     (let [k k0 last 0 over 0 moment 0 apps true]
       (do (while apps
-        (do (set! k (settle k moment))
+        (do (Watchdog.pet)
+            (leave-in-time &k)
+            (set! k (settle k moment))
             (set! moment (next-moment &k))
             (let [now (Clock.now) who (choose &k last (>= now over))]
               (cond (>= who 0) (do (when (or (/= who last) (>= now over)) (set! over (+ now turn-time)))
@@ -149,15 +162,15 @@
   (sig begin (Fn [] Unit))
   (defn begin []
     (let [k (Kernel.init (Array.map &(Array.range 0 63) (fn [i] (Slot.Free))) (Files.from-image)
-                         (Console.make) (Queue.make 1024) (Queue.make 16384) true 0)
+                         (Console.make) (Queue.make 1024) (Queue.make 16384) true 0 0)
           name (String.from-cstr "init") file (Files.find (Kernel.files &k) &name)
-          kinds [(Kind.Keys) (Kind.Text) (Kind.Text) (Kind.Folder) (Kind.Folder) (Kind.Screen) (Kind.Apps) (Kind.Machine)]
+          kinds [(Kind.Keys) (Kind.Text) (Kind.Text) (Kind.Folder) (Kind.Folder) (Kind.Screen) (Kind.Apps) (Kind.Machine) (Kind.Wire)]
           things (Array.map &(Array.range 0 Kernel.most-things)
                    (let [all &kinds]
                      (fn [i] (if (< @i (Array.length all)) (Thing.init @(Array.nth all @i) 0 1 0 true) (Thing.none)))))]
       (do (Kernel.tell! &k &(String.from-cstr "SlarpOS\n"))
           (if (< file 0)
             (do (Kernel.tell! &k &(String.from-cstr "there is no init\n")) (finish &k))
-            (match (Apps.start k file (Array.push-back name 0u8) things 10)
+            (match (Apps.start k file (Array.push-back name 0u8) things 10 0 false)
               (Apps.Started.Now after id)
               (if (< id 0) (println "init does not start") (run after))))))))
