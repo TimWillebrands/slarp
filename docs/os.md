@@ -2,7 +2,8 @@
 
 This is the design of the operating system that Slarp is meant for. It is a plan: nothing of it is in
 this repository yet. A prototype showed that the main ideas work, and [what was tried](#what-was-tried) says how far that goes.
-What a program without a system under it needs from the language is in [Without an operating system](freestanding.md).
+What a program without a system under it needs from the language is in [Without an operating system](freestanding.md). The diagrams
+are in [`os.drawio`](os.drawio), a page for each. After a change there, export the image again.
 
 It should run several apps at once on a Raspberry Pi 4, and one of them should be a fantasy console. For
 now that is a Pi in an emulator. It does not have to run programs made for Linux.
