@@ -54,6 +54,7 @@ The number that `main` returns is the exit code.
 | --- | --- |
 | `slarp x.slarp a b` | Compiles in memory and runs, with arguments `a` and `b` |
 | `slarp com x.slarp -o x` | Makes an executable. That takes longer, but it is optimised |
+| `slarp com x.slarp --target pi4` | Makes [an image](freestanding.md#an-image) for a Raspberry Pi 4 without a system. `slarpos` makes a program for [SlarpOS](os.md) |
 | `slarp mlir x.slarp` | Prints the MLIR. Reads stdin without a file |
 | `slarp check x.slarp` | Only looks for errors, and says how to fix them |
 | `slarp sigs x.slarp` | Prints what the file defines, with the types |

@@ -227,6 +227,7 @@ memory was copied.
 | A local | `(set! x value)` | Everything, if not borrowed |
 | An array you own | `(set! xs (Array.aset xs i value))` | Every element |
 | A struct you own | `(set! p (Point.set-x p value))` | Every field |
+| A local, but only a part of it | `(replace! (Point.x &p) value)` | Everything, if not borrowed. [It gives you the old one](#take-something-out) |
 | A reference to an array | `(Array.aset! r i value)` | Plain elements, without a sum that has fields or a reference in them |
 | A reference to a struct | `(Point.set-x! r value)` | Plain fields, same |
 
@@ -238,6 +239,35 @@ into a pointer under someone's eyes.
 For the same reason, `set!` of a local that holds such a sum, or a reference, counts as
 replacing it.
 A reference to other plain data just sees the new value.
+
+### Take something out
+
+A value that owns memory is always somewhere, so you cannot move it out of a struct or an array and leave a hole.
+`(replace! place value)` puts another one there, and gives you what was there. Nothing is copied, and nothing is dropped
+unless you drop it:
+
+```clojure
+(include "std.slarp")
+
+(deftype Player [name (Array Byte) deck (Array Int)])
+
+(defn main []
+  (let [players [(Player.init (String.from-cstr "Ann") [3 1 2]) (Player.init (String.from-cstr "Bo") [])]
+        deck (replace! (Player.deck (Array.nth &players 0)) [])]  ; Ann has an empty one now
+    (do (replace! (Player.deck (Array.nth &players 1)) (Array.push-back deck 4))
+        (println-show &players)
+        0)))
+```
+
+```text
+[(Player "Ann" []) (Player "Bo" [3 1 2 4])]
+```
+
+- The place is a field or an element of a local, as deep as you like. Only the getter of a field and `Array.nth` count:
+  with `&` in front of the local, and no other function in between.
+- It is `set!` for a part of that local, so the same goes: nobody may be [looking into it](#borrow), a parameter or a captured
+  value does not change, and a new reference has to be to something older.
+- A place that may be empty is a `Maybe`, or a sum of your own with a variant for that.
 
 ## Run code when a value is dropped
 
@@ -277,7 +307,7 @@ The function gets a `(Ref T)` and returns `Unit`. It runs exactly once for every
 value is dropped:
 
 - At the end of its scope. The newest variable goes first.
-- When `set!`, `Array.aset` or a setter such as `Pair.set-first` replaces it.
+- When `set!`, `Array.aset` or a setter such as `Pair.set-first` replaces it. After a `replace!` it is yours, and dropped when you are done with it.
 - With the array, struct, sum or closure that it is in. The outside goes first: the function of
   a value runs before its fields are dropped. Fields, elements and captures go in order.
 - At the end of its step in a `do`, if nobody keeps it.
@@ -362,7 +392,7 @@ A drop function that makes a new value of its own type drops that one too, and s
 | | Was it a `set!`? | Declare what you borrow from before the variable |
 | | Of an array of closures, by a function that got it? | [Copy them in a loop](#filter-an-array-of-closures) |
 | `cannot move out of a closure` | Can it be called again? | `@&x`, so the closure keeps its own |
-| `cannot be replaced in place` | | Use the version without `!` on the owner |
+| `cannot be replaced in place` | | Use the version without `!` on the owner, or `replace!` if that is a local |
 | `cannot copy` | Do both need to own it? | Lend it with `&`, or move it. [It has a drop function](#run-code-when-a-value-is-dropped) |
 | `cannot take apart what has a drop function` | | `match-ref` |
 

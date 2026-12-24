@@ -125,6 +125,7 @@ Use `(+ (cast Float64 n) 0.5)` to add half to an integer.
 
 ```clojure
 (def device (static UInt32 4))             ; or (Pointer.at UInt32 0x09000000)
+(def page (static Byte 4096 4096))         ; the last is what its address is a multiple of
 
 (defn tick [] (Pointer.get-volatile device 0)) ; happens each time
 (export tick "timer_tick")                 ; C can call this one
@@ -159,6 +160,7 @@ Use `(+ (cast Float64 n) 0.5)` to add half to an integer.
 | `(sig f (Fn [Maybe] Int))` | `(sig f (Fn [(Maybe a)] Int))` | A generic type needs its arguments |
 | `(return (Result.Err e))`, or an exception | `(try [x (f)] body)` | Nothing returns early. `try` writes the `match` that passes an `Err` on |
 | `(println s)` with a `String` | `(String.print &s)` | A literal is a C string, a `String` is an `(Array Byte)` |
+| `(set! ys (Point.ys p))`, to take it out of a local | `(set! ys (replace! (Point.ys &p) []))` | Something has to be there. [`replace!`](ownership.md#take-something-out) gives the old one, without a copy |
 | `(set! a 1)` with `a` a parameter | `(let [b a] ...)`, then `set!` `b` | Parameters do not change |
 | `"%d"` or `(str n)` | `(show n)`, `(println-show &x)` | There is no formatting. [`show`](data-types.md#show) gives a `String` that says what a value of any type is |
 | `(show xs)` | `(show &xs)` | It would use up an array. Only what owns nothing can go without the `&`, as in `(show 5)` |

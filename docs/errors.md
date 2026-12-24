@@ -86,6 +86,7 @@ wrong type gives `expected (Fn [(Ref T)] Unit), got`.
 | `already defined` | Two things with one name. A macro and a function count. Or the name of a form of the language, such as `mod`, `not` or `Pointer.at`: a call would never reach your definition. Or a macro with a name that is [taken](macros.md#when-it-goes-wrong) | Included files share your names. A [module](modules.md) keeps them apart |
 | `cannot set!` | A parameter, reference, captured value, function or `static` | Bind a new local with `let` |
 | `wrong number of arguments` | Often a body with two expressions, or `(+ 1 2 3)`. Also for a macro | `do`, or nest |
+| `replace! needs a field or an element of a local` | A whole local, a parameter that is a reference, a temporary, or a function of your own in between | `set!` for a whole local. Else [write out the way to the place](ownership.md#take-something-out): `(Array.nth (Point.ys &p) 0)` |
 | `asm needs its text in quotes` | Not a string after `asm` | A macro can make the string |
 | `bad asm constraints` | The second string is empty, or not [one output, then inputs, then clobbers](c.md#instructions), with commas and no spaces. `*` and `!` cannot be in it | |
 | `cond needs a default` | An even number of parts | Add a last expression |
@@ -106,6 +107,8 @@ wrong type gives `expected (Fn [(Ref T)] Unit), got`.
 | `private` | Named outside the [module](modules.md#private) that keeps it to itself. Also a name in code that a `defndynamic` of a [sealed module](modules.md#sealed) gave to a macro outside it | Use what the module offers. For that code: make the `defndynamic` a macro |
 | `private outside a module` | `(private ...)` at the top level | Put it in the `defmodule` |
 | `sealed` | A `defmodule`, a definition or a type puts something in a [sealed module](modules.md#sealed), from outside its brackets | Put it in the module, or choose another name |
+| `opaque outside a module` | `(opaque ...)` at the top level | Put it in the `defmodule` |
+| `opaque is for a type` | The name after `opaque` is a function, a global or a macro | `private` for those. [Opaque](modules.md#opaque-types) is for a type |
 | `sealed outside a module` | `(sealed)` at the top level | Put it in the `defmodule` |
 | `macro would get names of a sealed module` | A macro of a sealed module calls what you give it with names of its own, and you gave it a macro | [Give it a function](modules.md#sealed) |
 | `form would get names of a sealed module` | The same, and you gave it `set!` or `export`, which take a name and not a value | Give it a function. Only the module changes what is private in it |
@@ -129,7 +132,7 @@ A message of your own, from [`macro-error`](macros.md#deciding), has no fixed te
 | `sig without defn` | Or a typo in one of the two | |
 | `expected (Fn [args] ret)` | A `sig` or `register` needs a function type | |
 | `def needs a literal or (static T n)` | A global cannot be computed | Set it in `main` |
-| `bad static` | The size must be a number above 0 | |
+| `bad static` | The size must be a number above 0, and what may come after it a power of two up to 4294967296 | |
 | `bad deftype` | See [Data types](data-types.md) | |
 | `type must be defined earlier, or used through Array` | Contains itself, or a later type. Also as an argument, as in `(Maybe Node)` in `Node` | Move it up, or use an array |
 | `Array needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)`<br>`capturing needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)` | No allocator | `(include "std.slarp")`, or [write one](c.md#your-own-allocator) |
@@ -159,7 +162,7 @@ A message of your own, from [`macro-error`](macros.md#deciding), has no fixed te
 | `integer literal too large` | More than 18 digits without a suffix. Use `i64` or `u64` |
 | `integer literal out of range for` | The integer does not fit its suffix, or an unsigned literal has a minus sign |
 | `unknown character name` | Only `\space`, `\newline`, `\tab`, `\return` and single characters |
-| `unknown string escape` | Only `\n`, `\t`, `\"` and `\\` |
+| `unknown string escape` | Only `\n`, `\t`, `\e`, `\"` and `\\` |
 | `nested too deeply` | More than 1000 brackets inside each other, also in what a macro builds. Or a macro that evaluates more than 2000 forms inside each other. A `defndynamic` that calls itself in an `if` gets about 1000 deep, and about 660 if the call is also in another form, as in `(+ 1 (f x))` |
 
 ## Without a line
@@ -173,6 +176,9 @@ A message of your own, from [`macro-error`](macros.md#deciding), has no fixed te
 | `no LLVM with MLIR found. Install one, or set LLVM=/prefix` | See [`LLVM`](compiler.md) |
 | `cannot fork` | The system is out of processes or memory |
 | `use -o, this is not a .slarp or .mlir file` | Without a known extension to take off, the executable would replace the source |
+| `the targets are pi4 and slarpos, not` with a name | `slarp com --target` makes [an image for a Raspberry Pi 4](freestanding.md#an-image), or an app for [SlarpOS](os.md) |
+| `cannot find slarpos/runtime.slarp` | An app for SlarpOS gets it from the directory where `slarp` is |
+| `with assembler at the top level this does not run as a script, use slarp com` | `lli`, which runs scripts, does not know the names in [that text](c.md#outside-a-function) |
 | `this is MLIR, only Slarp can be asked about` with a file | `slarp check`, `sigs`, `eval` and `test` read the source |
 | `this crashed` with a program | A bug in Slarp or LLVM: please keep the program |
 | `cmd: cannot run` with a program | Not there, or not executable. If it is one of LLVM, `LLVM` is not the prefix of an [LLVM with MLIR](compiler.md) |
@@ -182,7 +188,7 @@ A message of your own, from [`macro-error`](macros.md#deciding), has no fixed te
 These start with `slarp:`, or with `cmd:` if starting another program went wrong. An error that has
 neither of those nor a file and a line comes from LLVM or the linker. From the linker, or from
 `lli` if you run a script, it is usually a missing `main` or a registered function that does not
-exist. If it says `<inline asm>`, or something about a constraint, it is about the text of an
+exist. `Segment alignment greater than page size` is a `static` that a script cannot have: use `slarp com`. If it says `<inline asm>`, or something about a constraint, it is about the text of an
 [`asm`](c.md#instructions). From `mlir-opt` it is a bug in Slarp: please keep the program.
 
 ## When it runs

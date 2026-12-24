@@ -13,16 +13,19 @@ come before the types that contain them.
 | `(sig name (Fn [Int Int] Int))` | Gives its type. [Optional](functions.md#types-are-inferred) |
 | `(def name 0)` | Mutable global. Starts with a number, character or `Bool` literal |
 | `(def name (static T n))` | Room for `n` values of `T`, zeroed. `name` is a `(Ptr T)` |
+| `(def name (static T n 4096))` | The same, at an address that is a multiple of 4096. Any power of two, but the linker of macOS warns above 16384, and uses that |
 | `(deftype Name ...)` | [Struct or sum type](data-types.md) |
 | `(deftype (Name a b) ...)` | [Generic](data-types.md#generic-types) struct or sum type |
 | `(implement drop Name function)` | Calls the function when a value of that type [is dropped](ownership.md#run-code-when-a-value-is-dropped) |
 | `(register name (Fn [Int] Int) "c_name")` | [C function](c.md). Without a string it has the same name, [without the module](modules.md#c-functions) |
+| `(asm "text")` | [Assembler outside any function](c.md#outside-a-function) |
 | `(export name "c_name")` | [Lets C call](c.md#export-a-function) the function. Without a string by the same name, without the module |
 | `(include "file.slarp")` | Reads that file here |
 | `(include-safe "file.slarp")` | The same, for a file you do not trust: [it cannot reach memory, files or programs](c.md#safe-code) |
 | `(defmodule Name ...)` | [Module](modules.md): puts `Name.` in front of what is defined inside |
 | `(use Name)` | Lets you leave that prefix out, in this file or this module |
 | `(private name)` | In a module: only the module can name it |
+| `(opaque Name)` | In a module: others can name this type, and [only the module can make one or look inside](modules.md#opaque-types) |
 | `(sealed)` | In a module: [nothing outside its brackets adds to it](modules.md#sealed) |
 | `(offer name)` | Lets [safe code](c.md#what-it-can-call) call that function, though it reaches the outside world |
 | `(defmacro name [a b] body)` | [Macro](macros.md): a function that runs in the compiler, on code |
@@ -49,7 +52,7 @@ says which [module](modules.md) it is in.
 | `(Fn [A B] R)` | `(fn [a b] ...)`, or the name of a function |
 | `(Ptr T)` | [Raw memory](c.md#raw-memory). `"text\n"` is a `(Ptr Byte)` that ends in a 0 byte |
 
-In a string, `\n`, `\t`, `\"` and `\\` are escapes.
+In a string, `\n`, `\t`, `\"` and `\\` are escapes. So is `\e`, the byte 27 that starts the codes of a terminal, as in `"\e[31mred\e[0m"`.
 
 ## Numbers
 
@@ -72,6 +75,7 @@ Everything is an expression, and every body is one expression.
 | `(when test body)` | `()` |
 | `(while test body)` | `()` |
 | `(set! name value)` | `()`. Changes a local from `let`, or a global |
+| `(replace! place value)` | What was in that [field or element of a local](ownership.md#take-something-out). Now `value` is there |
 | `(and a b)` `(or a b)` | `Bool`. `b` is only evaluated if needed |
 | `(match x ...)` `(match-ref r ...)` | [The case that fits](data-types.md#match) |
 | `(the T x)` | `x`, which must be a `T` |

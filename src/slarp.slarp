@@ -29,7 +29,10 @@
 (sig usage (Fn [] Unit))
 (defn usage []
   (fatal "usage: slarp FILE [ARGUMENT ...]    run a program
-       slarp com FILE [-o OUT]     compile it to an executable
+       slarp com FILE [-o OUT] [--target TARGET]
+                                   compile it to an executable, for this computer or for
+                                   pi4      a Raspberry Pi 4 without a system: a kernel image
+                                   slarpos  an app of SlarpOS
        slarp mlir [FILE]           print the MLIR it compiles to, FILE or stdin
        slarp check FILE            only look for errors, with the cause and the fix
        slarp sigs FILE             print what it defines, with the types
@@ -492,6 +495,15 @@ SLARP_CACHE=/directory is where programs that run again are kept, off for nowher
 
 ; ------------------------------------------------------------ commands
 
+; Does the program have assembler outside its functions? Then lli refuses it: it does not
+; know the names that are made there. The compiler begins with those, see emit-module-start.
+(sig has-assembler (Fn [Int] Bool))
+(defn has-assembler [mlir]
+  (let [start "module attributes {llvm.module_asm" len (str-len start)]
+    (and (>= (sys-lseek mlir 0 1) 0) ; what comes from a pipe cannot be read twice
+         (let [n (sys-read mlir key-buffer len)]
+           (do (sys-lseek mlir 0 0) (and (= n len) (Nodes.same-bytes key-buffer start len)))))))
+
 ; Become the program that this MLIR of `path` is: the one in the cache if it is
 ; there, or else lli compiles it in memory. It gets the arguments from `first` on, and
 ; stdin is still that of the user. Argument 0 is the script from the cache, and what
@@ -499,7 +511,9 @@ SLARP_CACHE=/directory is where programs that run again are kept, off for nowher
 (sig run-mlir (Fn [Int (Ptr Byte) Int (Ptr (Ptr Byte)) Int] Unit))
 (defn run-mlir [mlir path argc argv first]
   (let [again false i first]
-    (do (when (cache-entry mlir)
+    (do (when (has-assembler mlir)
+          (fatal-name "slarp: with assembler at the top level this does not run as a script, use slarp com: " path))
+        (when (cache-entry mlir)
           (if (is-program cache-path)
             (when (is-cached mlir) (run-cached path argc argv first)) ; or it is of another program
             (do (copy-text cache-busy 0 (cache-other ".busy") (+ cache-key-end 5))
@@ -530,6 +544,138 @@ SLARP_CACHE=/directory is where programs that run again are kept, off for nowher
         (cmd "-O2 -Wno-override-module -x ir - -o")
         (cmd-arg out)
         (check-step (cmd-wait (cmd-start ir 1 2)) "clang"))))
+
+; ---- For another machine than this one: a Raspberry Pi 4, with nothing on it or with
+; SlarpOS. There is no libc and no linker for those, so clang stops at an object
+; file and ld.lld does the rest. Where everything goes is in a linker script, and those are here:
+; docs/freestanding.md#an-image says what a program can count on.
+
+; The firmware loads the image at 0x80000 and jumps to its first byte. Everything up to
+; __bss_start is in the image. What comes after is only memory, with anything in it.
+(sig pi4-script (Fn [] (Ptr Byte)))
+(defn pi4-script [] "ENTRY(_start)
+SECTIONS {
+  . = 0x80000;
+  .text : { KEEP(*(.text.boot)) *(.text .text.*) }
+  .rodata : ALIGN(4096) { *(.rodata .rodata.*) }
+  .data : ALIGN(4096) { *(.data .data.* .got .got.*) }
+  .bss : ALIGN(4096) { __bss_start = .; *(.bss .bss.* COMMON) . = ALIGN(4096); __bss_end = .; }
+  __image_end = .;
+  /DISCARD/ : { *(.comment .note* .eh_frame* .ARM.*) }
+}
+")
+
+; An app has its own addresses. Those of its code and of its data are not in the same
+; 2 MB, as the kernel gives out memory in pieces of that size, and one of the two is read-only.
+(sig slarpos-script (Fn [] (Ptr Byte)))
+(defn slarpos-script [] "ENTRY(_start)
+PHDRS { code PT_LOAD FLAGS(5); data PT_LOAD FLAGS(6); }
+SECTIONS {
+  . = 0x1000000000;
+  .text : { *(.text .text.*) } :code
+  .rodata : { *(.rodata .rodata.*) } :code
+  . = ALIGN(0x200000);
+  .data : { *(.data .data.* .got .got.*) . = ALIGN(16); } :data
+  .bss : { *(.bss .bss.* COMMON) . = ALIGN(16); __bss_end = .; } :data
+  /DISCARD/ : { *(.comment .note* .eh_frame* .ARM.*) }
+}
+")
+
+(def object-path (static Byte 5000))
+(def runtime-path (static Byte 5000))
+(def script-path (static Byte 5000))
+
+; Make a temporary file and put its name in `to`. The file stays: see unlink-parts.
+(sig name-temp (Fn [(Ptr Byte)] Int))
+(defn name-temp [to]
+  (let [fd (make-temp)] (do (copy-text to 0 temp-path (str-len temp-path)) fd)))
+
+(sig unlink-part (Fn [(Ptr Byte)] Unit))
+(defn unlink-part [path] (when (not (is-empty path)) (do (sys-unlink path) ())))
+
+; Once more for whatever comes after a step of which temporary files are the input.
+(sig check-parts (Fn [Int (Ptr Byte)] Unit))
+(defn check-parts [code name]
+  (do (when (/= code 0)
+        (do (unlink-part object-path) (unlink-part runtime-path) (unlink-part script-path)))
+      (check-step code name)))
+
+; Compile a program to an object file, whose name comes in `to`. A kernel has no
+; floating-point registers: they belong to the apps.
+(sig compile-object (Fn [(Ptr Byte) (Ptr Byte) Bool] Unit))
+(defn compile-object [path to kernel]
+  (let [ir (to-llvm (to-mlir path) false)]
+    (do (sys-close (name-temp to))
+        (llvm "clang")
+        (cmd "--target=aarch64-none-elf -mcpu=cortex-a72 -O2 -Wno-override-module -x ir -c -")
+        (when kernel (cmd "-mstrict-align -mgeneral-regs-only"))
+        (cmd "-o")
+        (cmd-arg to)
+        (check-parts (cmd-wait (cmd-start ir 1 2)) "clang"))))
+
+; ld.lld is a package of its own in Homebrew.
+(sig linker (Fn [] Unit))
+(defn linker []
+  (do (cmd-arg (llvm-prefix))
+      (cmd-more "/bin/ld.lld")
+      (let [found (is-program (cmd-get 0))]
+        (do (cmd-reset)
+            (cmd-arg (cond found (llvm-prefix)
+                           (is-program "/opt/homebrew/opt/lld/bin/ld.lld") "/opt/homebrew/opt/lld"
+                           (is-program "/usr/local/opt/lld/bin/ld.lld") "/usr/local/opt/lld"
+                           ""))
+            (cmd-more (if (is-empty (cmd-get 0)) "ld.lld" "/bin/ld.lld"))))))
+
+(sig link-objects (Fn [(Ptr Byte) (Ptr Byte) Bool] Unit))
+(defn link-objects [script out kernel]
+  (let [fd (name-temp script-path)]
+    (do (sys-write fd script (str-len script))
+        (sys-close fd)
+        (linker)
+        (cmd "-nostdlib -static --no-eh-frame-hdr -z max-page-size=4096 -T")
+        (cmd-arg script-path)
+        (when kernel (cmd "--oformat=binary"))
+        (cmd "-o")
+        (cmd-arg out)
+        (cmd-arg object-path)
+        (when (not (is-empty runtime-path)) (cmd-arg runtime-path))
+        (check-parts (cmd-wait (cmd-start 0 1 2)) "ld.lld")
+        (unlink-part object-path)
+        (unlink-part runtime-path)
+        (unlink-part script-path))))
+
+; An app of SlarpOS is any program, with what C has in other systems beside it: that is
+; slarpos/runtime.slarp, next to this program.
+(sig compile-for (Fn [(Ptr Byte) (Ptr Byte) (Ptr Byte) (Ptr Byte)] Unit))
+(defn compile-for [self target path out]
+  (cond (cstr= target "pi4")
+        (do (compile-object path object-path true) (link-objects (pi4-script) out true))
+        (cstr= target "slarpos")
+        (do (compile-object path object-path false)
+            (when (not (path-beside-self self "slarpos/runtime.slarp"))
+              (fatal "slarp: cannot find slarpos/runtime.slarp\n"))
+            (compile-object std-path runtime-path false)
+            (link-objects (slarpos-script) out false))
+        (fatal-name "slarp: the targets are pi4 and slarpos, not " target)))
+
+; slarp com FILE [-o OUT] [--target TARGET], in any order.
+(sig com (Fn [Int (Ptr (Ptr Byte))] Unit))
+(defn com [argc argv]
+  (let [path "" out "" target "" i 2]
+    (do (while (< i argc)
+          (let [word (Pointer.get argv i) more (< (+ i 1) argc)]
+            (cond (and more (cstr= word "-o"))
+                  (do (set! out (Pointer.get argv (+ i 1))) (set! i (+ i 2)))
+                  (and more (cstr= word "--target"))
+                  (do (set! target (Pointer.get argv (+ i 1))) (set! i (+ i 2)))
+                  (is-empty path)
+                  (do (set! path word) (set! i (+ i 1)))
+                  (usage))))
+        (when (is-empty path) (usage))
+        (when (is-empty out) (set! out (default-out path)))
+        (if (is-empty target)
+          (compile-program path out)
+          (compile-for (Pointer.get argv 0) target path out)))))
 
 ; ---- The commands that ask something about a program: see Ask and Sigs. What the
 ; compiler says goes through here, to put the cause and the fix below it.
@@ -614,11 +760,7 @@ SLARP_CACHE=/directory is where programs that run again are kept, off for nowher
         (cond (or (cstr= command "--help") (cstr= command "-h"))
               (usage)
               (cstr= command "com")
-              (cond (= argc 3)
-                    (compile-program (Pointer.get argv 2) (default-out (Pointer.get argv 2)))
-                    (and (= argc 5) (cstr= (Pointer.get argv 3) "-o"))
-                    (compile-program (Pointer.get argv 2) (Pointer.get argv 4))
-                    (usage))
+              (com argc argv)
               (cstr= command "mlir")
               (do (when (> argc 3) (usage))
                   (when (= argc 3)

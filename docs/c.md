@@ -89,7 +89,7 @@ the other name, so it can be exported once.
 - The compiler believes what C passes. A `(Ref T)` has to point to a `T` that stays
   as long as the call, and nobody else may change it meanwhile.
 
-C cannot link with a `.slarp` file yet. [Make an object file](freestanding.md#make-an-object-file) for
+C cannot link with a `.slarp` file yet. [Make an object file](freestanding.md#another-machine) for
 that. In a script, the only thing that is not Slarp is [assembler](#instructions) and what the libraries of the system
 look up by name.
 
@@ -259,6 +259,37 @@ In the text `$0` is the first operand, with the result in front if there is one,
 The compiler checks the number of operands. Mistakes in the text are for LLVM to find, which names a line of the text and
 not of your program, and does not look for registers you forgot. It is as unsafe as it looks.
 
+### Outside a function
+
+At the top level `(asm "text")` is assembler of its own, in front of all code of the program. There is no function around it, so nothing is
+saved or returned, and there are no operands. It is for what cannot be a function: the first instruction of a kernel, a table that the processor
+reads, or data in a section of your choice.
+
+```clojure
+(asm "
+    .section .text.boot
+    .globl _start
+_start:
+    adrp x0, stack_top
+    add  x0, x0, :lo12:stack_top
+    mov  sp, x0
+    b    kernel_main
+
+    .bss
+    .balign 16
+    .skip 65536
+stack_top:
+")
+
+(sig kernel-main (Fn [] Unit))
+(defn kernel-main [] (while true (asm "wfi")))
+(export kernel-main "kernel_main")
+```
+
+- The other side is `export` and `register`: it calls what you export, and what it defines with `.globl` you can `register`.
+- More than one is fine. They come in the order of the program, and a file in a module counts too.
+- Such a program does not run as a script, only after `slarp com`: `lli` does not know the names in the text.
+
 ## Your own allocator
 
 Arrays and closures get memory from two functions with these types. Define or register
@@ -343,7 +374,7 @@ What is not in this table is allowed, and what is new in the language belongs in
 | `Pointer.get`, `Pointer.set!` | They follow a pointer without looking at bounds or lifetime |
 | `Pointer.at`, `Pointer.add` | They make a pointer to anywhere, and any function that takes a pointer, such as `print`, follows it |
 | `Array.unsafe-raw` | That pointer stays when the array is gone |
-| `Pointer.get-volatile`, `Pointer.set-volatile!`, `asm` | They reach a device or the processor itself: any instruction, any register |
+| `Pointer.get-volatile`, `Pointer.set-volatile!`, `asm`, also outside a function | They reach a device or the processor itself: any instruction, any register |
 | `export` | It gives a function a name for the linker, which may be one that C or your code already calls |
 | `(def x (static T n))` | Its value is a raw pointer to `n` elements, and nothing remembers `n` |
 | `register`, and calling a C function | The compiler takes your word for the type, and C can do anything |
@@ -364,9 +395,9 @@ What is not in this table is allowed, and what is new in the language belongs in
 | `Array.nth`, `Array.aset`, `Array.aset!`, `Array.push-back`, `Array.length` | They check the index, and own what they hold |
 | `/` and `mod` | In safe code they stop the program when they divide by 0, or the smallest number of a signed type by -1. LLVM would do anything at all there, such as skip a check that comes later |
 | Other arithmetic, comparing, `cast`, the `bit-` operators | Numbers only. Every result is defined |
-| `let`, `if`, `match`, `while`, `fn`, `set!` and the rest | [Ownership](ownership.md) is checked as everywhere |
+| `let`, `if`, `match`, `while`, `fn`, `set!`, `replace!` and the rest | [Ownership](ownership.md) is checked as everywhere |
 | `the` | Says a type, and does not change one |
-| `defn`, `def` of a number, `sig`, `deftype`, `defmodule`, `use`, `private`, `sealed` | In modules of its own |
+| `defn`, `def` of a number, `sig`, `deftype`, `defmodule`, `use`, `private`, `opaque`, `sealed` | In modules of its own |
 | `implement drop` | Only for a type of its own, as for everyone. That code is safe code too, and runs wherever such a value is dropped, also in your code |
 | `show` | Text of what it holds. A type that is private in a [sealed](modules.md#sealed) module shows as its name only |
 | `defmacro`, `defndynamic` | They run in the compiler, and only make code |

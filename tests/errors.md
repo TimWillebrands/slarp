@@ -33,6 +33,16 @@ ___
 | `(nope)` | `unknown top-level form: nope` |
 | `(def x (f))` | `def needs a literal or (static T n)` |
 | `(def x (static Int 0))` | `bad static` |
+| `(def x (static Int 4 4096))` | accepted |
+| `(def x (static Int 4 1))` | accepted |
+| `(def x (static Int 4 4294967296))` | accepted |
+| `(def x (static Int 4 8589934592))` | `bad static` |
+| `(def x (static Int 4 24))` | `bad static` |
+| `(def x (static Int 4 0))` | `bad static` |
+| `(def x (static Int 4 -8))` | `bad static` |
+| `(def x (static Int 4 8 8))` | `def needs a literal or (static T n)` |
+| `(def n 8) (def x (static Int 4 n))` | `def needs a literal or (static T n)` |
+| `(defmacro page [] 4096) (def x (static Int 4 (page)))` | accepted |
 | `(sig f Int)` | `expected (Fn [args] ret)` |
 | `(sig f (Fn [Unit] Int))` | `bad type` |
 | `(sig f (Fn [] (Ptr Unit)))` | `bad type` |
@@ -53,6 +63,7 @@ ___
 | `(sig f (Fn [] Int)) (defn f [x] 1)` | `parameters do not match sig` |
 | `(sig f (Fn [] Int)) (defn f [] 1) (defn f [] 1)` | `already defined: f` |
 | `(sig f (Fn [] (Ptr Byte))) (defn f [] "\q")` | `unknown string escape` |
+| `(sig f (Fn [] (Ptr Byte))) (defn f [] "\n\t\e\"\\")` | accepted |
 
 ```clojure
 
@@ -378,6 +389,62 @@ points inside, even when it owns nothing.
 | `(let [w (W.init 1 (Q.I 1)) q (W.q &w)] (do (W.set-n! &w 2) @q))` | accepted |
 | `(let [es [(E.Lo)] e (Array.nth &es 0)] (do (Array.aset! &es 0 (E.Hi)) @e))` | accepted |
 | `(let [x 1 r &x] (do (set! x 2) @r))` | accepted |
+
+## Replace
+
+`(replace! place value)` is `set!` for a part of a local, and gives what was there. So for that local
+the same rules hold.
+
+```clojure
+(include "std/std.slarp")
+(deftype Point [x Int ys (Array Int)])
+(deftype View [r (Ref Int)])
+(deftype Box [s (Maybe Int)])
+(defn first [xs] (Array.nth xs 0))
+(defmodule Point (defn pick [p] (Array.nth (Point.ys p) 0)))
+(defn main [] ___)
+```
+
+| Program | Error |
+| --- | --- |
+| `(let [p (Point.init 1 [2])] (replace! (Point.x &p) 5))` | accepted |
+| `(let [p (Point.init 1 [2])] (replace! (Point.pick &p) 5))` | `replace! needs a field or an element of a local` |
+| `(let [mine [1] r &mine Point.ys (fn [p] r) p (Point.init 1 [2])] (replace! (Point.ys &p) [3]))` | `replace! needs a field or an element of a local` |
+| `(let [Point.y 5 p (Point.init 1 [2])] (do (replace! (Point.ys &p) [3]) Point.y))` | accepted |
+| `(let [a 1 b 2 v (View.init &a) w (View.r &v)] (do (replace! (View.r &v) &b) @@w))` | `still borrowed: v` |
+| `(let [b (Box.init (Maybe.Just 1))] (match-ref (Box.s &b) (Maybe.Just n) (do (replace! (Box.s &b) (Maybe.Nothing)) @n) (Maybe.Nothing) 0))` | `still borrowed: b` |
+| `(let [a [1] old (let [v (View.init (first &a))] (replace! (View.r &v) (first &a)))] (do (set! a []) @old))` | `still borrowed: a` |
+| `(let [p (Point.init 1 [2]) old (replace! (Point.ys &p) [3])] (Array.length &old))` | accepted |
+| `(let [p (Point.init 1 [2])] (replace! (Array.nth (Point.ys &p) 0) 5))` | accepted |
+| `(let [xs [[1]] ys (replace! (Array.nth &xs 0) [2 3])] (do (set! xs (Array.push-back xs ys)) (Array.length &xs)))` | accepted |
+| `(let [p (Point.init 1 [2]) r (Point.ys &p)] (do (Array.length r) (replace! (Point.x &p) 3)))` | accepted |
+| `(let [p (Point.init 1 [2]) r (Point.ys &p)] (do (replace! (Point.ys &p) [3]) (Array.length r)))` | `still borrowed: p` |
+| `(let [p (Point.init 1 [2])] (Array.length &(replace! (Point.ys &p) (do (set! p (Point.init 1 [])) [3]))))` | `still borrowed: p` |
+| `(let [a 1 b 2 v (View.init &a)] @(replace! (View.r &v) &b))` | accepted |
+| `(let [a 1 v (View.init &a) b 2] @(replace! (View.r &v) &b))` | `reference outlives the value it borrows` |
+| `(let [a 1 v (View.init &a)] (let [b 2] @(replace! (View.r &v) &b)))` | `reference outlives the value it borrows` |
+| `(let [a [1] b [2] v (View.init (first &a))] (do (replace! (View.r &v) (first &b)) (set! b []) @(View.r &v)))` | `still borrowed: b` |
+| `(let [x 1] (replace! &x 5))` | `replace! needs a field or an element of a local` |
+| `(let [xs [1]] (replace! (first &xs) 5))` | `replace! needs a field or an element of a local` |
+| `(replace! (Point.x &(Point.init 1 [2])) 5)` | `replace! needs a field or an element of a local` |
+| `(let [p (Point.init 1 [2]) f (fn [] (replace! (Point.x &p) 5))] 0)` | `cannot set!: p` |
+| `(let [p (Point.init 1 [2]) q p] (replace! (Point.x &p) 5))` | `used after move: p` |
+| `(let [p (Point.init 1 [2])] (replace! (Point.x &p) true))` | `expected Int, got Bool` |
+| `(let [p (Point.init 1 [2])] (replace! (Point.x &p)))` | `wrong number of arguments: replace!` |
+| `(replace! 1 5)` | `expected a reference, got Int` |
+
+A parameter is not a place of its own.
+
+```clojure
+(deftype Point [x Int y Int])
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(sig f (Fn [(Ref Point)] Int)) (defn f [p] (replace! (Point.x p) 5))` | `replace! needs a field or an element of a local` |
+| `(sig f (Fn [Point] Int)) (defn f [p] (replace! (Point.x &p) 5))` | `cannot set!: p` |
+| `(defn f [p] (let [q p] (do (replace! (Point.x &q) 5) q)))` | accepted |
 
 ## Closures
 
@@ -1943,6 +2010,83 @@ ___
 | `(defmodule M (deftype a [x Int]) (deftype (Box a) [v a]))` | `bad deftype` |
 | `(defmodule M (deftype b [x Int]) (deftype (Box a) [v a]))` | accepted |
 
+## Opaque types
+
+An opaque type is private, but everybody can name it where a type is wanted. So others can hold one, and nothing else.
+
+```clojure
+(include "std/std.slarp")
+(defmodule Door (opaque Key) (deftype Key [number Int])
+  (defn cut [n] (Key.init n)) (defn fits [key n] (= @(Key.number key) n)))
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(sig f (Fn [Door.Key] Door.Key)) (defn f [k] k) (defn main [] (do (f (Door.cut 1)) 0))` | accepted |
+| `(sig f (Fn [(Ref Door.Key)] Bool)) (defn f [k] (Door.fits k 1))` | accepted |
+| `(deftype Ring [keys (Array Door.Key) spare (Maybe Door.Key)])` | accepted |
+| `(use Door) (sig f (Fn [Key] Key)) (defn f [k] k)` | accepted |
+| `(defn f [] (the (Array Door.Key) []))` | accepted |
+| `(defn f [] (Door.Key.init 1))` | `private: Door.Key` |
+| `(use Door) (defn f [] (Key.init 1))` | `private: Door.Key` |
+| `(defn f [k] @(Door.Key.number k))` | `private: Door.Key` |
+| `(defn f [k] (Door.Key.set-number k 2))` | `private: Door.Key` |
+| `(defn f [k] (Door.Key.set-number! k 2))` | `private: Door.Key` |
+| `(defn f [] (let [k (Door.cut 1)] (replace! (Door.Key.number &k) 2)))` | `private: Door.Key` |
+| `(use Door.Key) (defn f [] (init 1))` | `private: Door.Key` |
+| `(defn f [] Door.Key)` | `private: Door.Key` |
+| `(defmodule Door (defn copy-of [k] (Key.init @(Key.number k))))` | accepted |
+
+A sum is one too: nobody else sees which variant it is.
+
+```clojure
+(defmodule Door (opaque State) (deftype State Open (Shut [Int])) (defn shut [] (State.Shut 1)))
+(defn main [] ___)
+```
+
+| Program | Error |
+| --- | --- |
+| `(let [s (Door.shut)] 0)` | accepted |
+| `(match (Door.shut) (Door.State.Open) 0 (Door.State.Shut n) n)` | `private: Door.State` |
+| `(let [s (Door.State.Open)] 0)` | `private: Door.State` |
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(opaque Key)` | `opaque outside a module` |
+| `(defmodule Door (opaque Key))` | `unbound symbol: Door.Key` |
+| `(defmodule Door (opaque cut) (defn cut [] 1))` | `opaque is for a type: Door.cut` |
+| `(defmodule Door (opaque Key) (deftype Key Red Blue)) (sig f (Fn [Door.Key] Int)) (defn f [k] 1)` | accepted |
+| `(defmodule Door (private Key) (deftype Key Red Blue)) (sig f (Fn [Door.Key] Int)) (defn f [k] 1)` | `private: Door.Key` |
+| `(defmodule Door (sealed) (opaque Key) (deftype Key Red Blue)) (sig f (Fn [Door.Key] Int)) (defn f [k] 1)` | accepted |
+| `(defmodule Door (sealed) (opaque Key) (deftype Key Red Blue)) (defmodule Door (defn f [] (Key.Red)))` | `sealed: Door` |
+| `(defmodule House (opaque Door.Key) (defmodule Door (sealed) (private Key) (deftype Key Red Blue)))` | `sealed: House.Door` |
+| `(defmodule House (opaque Door.Key) (defmodule Door (private Key) (deftype Key Red Blue)))` | accepted |
+| `(defmodule House (private Door.Key) (defmodule Door (sealed) (deftype Key Red Blue)))` | accepted |
+
+Safe code can hold what trusted code gives it, and has no way to make one.
+
+```clojure
+(include "std/std.slarp")
+(defmodule Door (sealed) (opaque Key) (deftype Key [number Int]) (offer cut)
+  (defn cut [n] (Key.init n)) (defn master [] (Key.init 0)) (defn fits [key n] (= @(Key.number key) n)))
+(include-safe "plugin.slarp")
+(defn main [] 0)
+; plugin.slarp
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(sig f (Fn [] Door.Key)) (defn f [] (Door.cut 1))` | accepted |
+| `(sig f (Fn [(Ref Door.Key)] Bool)) (defn f [k] (Door.fits k 1))` | accepted |
+| `(defn f [] (Door.Key.init 1))` | `private: Door.Key` |
+| `(defn f [] (Door.master))` | `not allowed in safe code: Door.master` |
+
 ## Sealed modules
 
 A sealed module is what stands between the brackets of its `defmodule`. Nothing outside adds to it, before or after, whatever
@@ -2139,6 +2283,11 @@ ___
 | `(defn alloc [n] n)` | `not allowed in safe code: alloc` |
 | `(defn dealloc [n] n)` | `not allowed in safe code: dealloc` |
 | `(defn f [] (asm "nop"))` | `not allowed in safe code: asm` |
+| `(asm "nop")` | `not allowed in safe code: asm` |
+| `(defmodule Mine (asm "nop"))` | `not allowed in safe code: asm` |
+| `(defmacro m [] '(asm "nop")) (m)` | `not allowed in safe code: asm` |
+| `(def mine (static Byte 8 4096))` | `not allowed in safe code: static` |
+| `(deftype Mine [n Int]) (defn f [] (let [p (Mine.init 1)] (replace! (Mine.n &p) 2)))` | accepted |
 | `(defn f [] (Pointer.get-volatile "abc" 0))` | `not allowed in safe code: Pointer.get-volatile` |
 | `(defn f [] (Pointer.set-volatile! "abc" 0 \a))` | `not allowed in safe code: Pointer.set-volatile!` |
 | `(sig f (Fn [] Int)) (defn f [] 1) (export f)` | `not allowed in safe code: export` |
@@ -3774,6 +3923,22 @@ The compiler counts the operands. Whether the instructions exist is for LLVM to 
 | `(do (asm "x" "~{x1},r" 1) 0)` | `bad asm constraints` |
 | `(do (asm "x" "*m" 1) 0)` | `bad asm constraints` |
 | `(do (asm "x" "!i" 1) 0)` | `bad asm constraints` |
+
+At the top level it is not in a function. It has no operands there.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(asm ".globl x\nx: nop")` | accepted |
+| `(asm ".globl x") (asm "x: nop") (defn main [] 0)` | accepted |
+| `(defmodule M (asm "nop"))` | accepted |
+| `(asm)` | `wrong number of arguments: asm` |
+| `(asm "nop" "~{x1}")` | `wrong number of arguments: asm` |
+| `(asm nop)` | `asm needs its text in quotes` |
+| `(asm "\q")` | `unknown string escape` |
 
 With a `sig`, making the code comes first.
 

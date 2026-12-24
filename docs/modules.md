@@ -126,6 +126,42 @@ inside the module can use them. So can what a macro of the module
 On its own this guards against accidents, not against intent: whoever opens
 `(defmodule Bank ...)` again is inside. [Seal](#sealed) the module to rule that out.
 
+### Opaque types
+
+A private type cannot be named outside the module. So nobody else can give it a place in a `sig` or in a type of their own.
+`(opaque Key)` is `private` for all that a type provides, its constructor, variants, getters and setters, but not for its name
+where a type is wanted:
+
+```clojure
+(include "std.slarp")
+
+(defmodule Door
+  (sealed)
+  (opaque Key)
+  (deftype Key [number Int])
+  (defn cut [number] (Key.init number))
+  (defn opens [key number] (= @(Key.number key) number)))
+
+(deftype Ring [house Door.Key bike Door.Key])           ; somebody else can hold keys
+
+(sig find (Fn [(Ref Ring) Int] Bool))
+(defn find [ring number] (or (Door.opens (Ring.house ring) number) (Door.opens (Ring.bike ring) number)))
+
+(defn main []
+  (let [ring (Ring.init (Door.cut 7) (Door.cut 9))]
+    (do (println-show (find &ring 9))
+        (println-show &ring)
+        0)))
+```
+
+```text
+true
+(Ring <Door.Key> <Door.Key>)
+```
+
+It is for one type or more, and stands in the module where the `deftype` is. With [`(sealed)`](#sealed) it also holds for who opens the module again. The permissions
+of an app in [SlarpOS](os.md) are such types.
+
 ## Sealed
 
 `(sealed)` in a `defmodule` closes that module: it is what stands between those brackets,

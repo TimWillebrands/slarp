@@ -187,19 +187,45 @@ int main(void) {
 (defn clear [p c n] (let [i 0] (do (while (< i n) (do (Pointer.set! p i (cast Byte c)) (set! i (+ i 1)))) p)))
 (export clear \"memset\")"])
 
+; ------------------------------------------------------------ how it stops
+
+; Each reason to stop is an instruction of its own, that the handler of a kernel can tell from the others. And
+; instructions outside any function: an entry point, that is not in the way of the rest.
+(defn stops [bin base]
+  (let [safe (join base "-safe.slarp") object (join base ".o")]
+    (do (write-text &safe &(str "(sig divide (Fn [Int Int] Int)) (defn divide [a b] (/ a b))"))
+        (translate bin base (Array.unsafe-raw &(terminated &(Array.reduce &[(str "
+(asm \".globl entry\\nentry:\\n\\tmov x0, sp\\n\\tb index\")
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [size] (Pointer.at Byte 0))
+(sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig index (Fn [(Ref (Array Int)) Int] Int)) (defn index [xs i] @(Array.nth xs i)) (export index)
+(sig grow (Fn [Int] Int)) (defn grow [n] (Array.length &(Array.push-back [n] n))) (export grow)
+(include-safe \"") (String.slice &safe 6 (Array.length &safe)) (str "\") (export divide)
+(asm \".globl last\\nlast: ret\")")] (str "") (fn [all s] (String.append all s))))))
+        (let [bare (output-of (sh (join bin "clang") --target=aarch64-none-elf -O2 -Wno-override-module -S -o - (join base ".ll")))]
+          (do (report "an index" (if (has &bare "#0x5501") 1 0) "brk #0x5501")
+              (report "no memory" (if (has &bare "#0x5502") 1 0) "brk #0x5502")
+              (report "a division" (if (has &bare "#0x5503") 1 0) "brk #0x5503")
+              (report "another" (count-in &bare "" "nothing" "\tbrk\t#0x1") "brk #1")))
+        (must (run @&(join bin "clang") --target=aarch64-none-elf -O2 -Wno-override-module -c -o @&object (join base ".ll")))
+        (foreach [line &(String.split &(output-of (sh nm -g @&object)) \newline)]
+          (when (or (has line " entry") (has line " last"))
+            (do (String.print &(String.slice line 17 (Array.length line))) (println "")))))))
+
 ; Every part runs LLVM a few times, so they run at once, each in a process of its
 ; own that writes to a file. What they wrote is printed in order.
 (defn part [bin base i]
   (let [names (want-names) codes (want-codes)]
     (cond (= i 0) (optimised bin base)
           (= i 1) (called bin base)
+          (= i (+ 2 (Array.length &names))) (stops bin base)
           (wants bin base @(Array.nth &names (- i 2)) @(Array.nth &codes (- i 2))))))
 
 (defn part-base [base i] (String.append (join base "-") &(Int.to-string i)))
 
 (defn main []
   (let [base (String.append (str "build/outside-") &(Int.to-string (cast Int (c-getpid)))) bin (llvm)
-        count (+ 2 (Array.length &(want-names))) pids [] i 0]
+        count (+ 3 (Array.length &(want-names))) pids [] i 0]
     (do (while (< i count)
           (let [mine (part-base &base i) pid (cmd-int (os-fork))]
             (do (assert (>= pid 0) "cannot fork")
