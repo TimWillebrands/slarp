@@ -12,7 +12,7 @@
 
 (defmodule Serial
   (sealed)
-  (private data flags)
+  (private data flags stuck stuck-since keep said-room)
   (offer get put ready)
   (def data 0xFE201000)
   (def flags 0xFE201018)
@@ -23,6 +23,9 @@
     (do (Register.write 0xFE201030 0)                  ; off while it changes
         (Register.write 0xFE200004                     ; pins 14 and 15 belong to this port
                         (bit-or (bit-and (Register.read 0xFE200004) (bit-not 0x3F000)) 0x24000))
+        ; With nothing in pin 15 it has to read as silence. It starts with a resistor that says the opposite.
+        (Register.write 0xFE2000E4
+                        (bit-or (bit-and (Register.read 0xFE2000E4) (bit-not 0xF0000000)) 0x40000000))
         (Register.write 0xFE201044 0x7FF)              ; forget old interrupts
         (Register.write 0xFE201024 26)                 ; 48 MHz / (16 * 115200) is 26 and 3/64
         (Register.write 0xFE201028 3)
@@ -30,21 +33,50 @@
         (Register.write 0xFE201038 0x50)               ; an interrupt when something came in
         (Register.write 0xFE201030 0x301)))
 
-  ; Is there room for a byte? What it sends goes slowly, some 11 bytes in a millisecond.
+  ; Is there room for a byte? What it sends goes slowly, some 11 bytes in a millisecond. If there is none for a whole second,
+  ; its clock does not run. Then what is written goes nowhere, as nobody may have to wait for a cable that nobody has.
+  (def stuck-since 0)
   (sig ready (Fn [] Bool))
-  (defn ready [] (= (bit-and (Register.read flags) 0x20) 0))
+  (defn ready []
+    (if (= (bit-and (Register.read flags) 0x20) 0)
+      (do (set! stuck-since 0) true)
+      (do (when (= stuck-since 0) (set! stuck-since (Clock.now)))
+          (stuck))))
+  (sig stuck (Fn [] Bool))
+  (defn stuck [] (and (> (Clock.now) (+ stuck-since 1000000)) (not (Firmware.emulated))))
 
   (sig put (Fn [Byte] Unit))
   (defn put [b]
     (do (while (not (ready)) (asm "yield"))
         (Register.write data (Byte.to-int b))))
 
-  ; What came in, or -1.
+  ; What came in, or -1. A byte that did not come in well is noise, and nobody typed that.
   (sig get (Fn [] Int))
   (defn get []
-    (if (/= (bit-and (Register.read flags) 0x10) 0)
-      -1
-      (bit-and (Register.read data) 0xFF)))
+    (let [b -2]
+      (do (while (= b -2)
+            (if (/= (bit-and (Register.read flags) 0x10) 0)
+              (set! b -1)
+              (let [got (Register.read data)] (when (= (bit-and got 0x700) 0) (set! b (bit-and got 0xFF))))))
+          b)))
+
+  ; Wait until all of it is on the wire, but not long. For who takes the port away.
+  (sig finish (Fn [] Unit))
+  (defn finish []
+    (let [limit (+ (Clock.now) 100000)]
+      (while (and (/= (bit-and (Register.read flags) 8) 0) (< (Clock.now) limit)) (asm "yield"))))
+
+  ; The last things that the kernel itself printed, for somebody who cannot see the serial port.
+  (def said-room 400)
+  (def said (static Byte 400))
+  (def said-len 0)
+  (sig keep (Fn [Byte] Unit))
+  (defn keep [b]
+    (do (when (= said-len said-room)
+          (do (set! said-len (/ said-room 2))
+              (Bytes.copy said (Pointer.add said said-len) said-len)))
+        (Pointer.set! said said-len b)
+        (set! said-len (+ said-len 1))))
 
   ; What print and the messages of panic end up in.
   (sig write (Fn [Int (Ptr Byte) Int] Int))
@@ -54,6 +86,7 @@
             (let [b (Pointer.get text i)]
               (do (when (= b \newline) (put \return))
                   (put b)
+                  (keep b)
                   (set! i (+ i 1)))))
           len)))
   (export write "write"))
@@ -79,11 +112,15 @@
   (defn alarm [at]
     (let [f (frequency) ticks (+ (* (/ at 1000000) f) (/ (* (mod at 1000000) f) 1000000))]
       (do (asm "msr cntp_cval_el0, $0" "r" ticks)
-          (asm "msr cntp_ctl_el0, $0\n\tisb" "r" 1)))))
+          (asm "msr cntp_ctl_el0, $0\n\tisb" "r" 1))))
+
+  ; No alarm any more.
+  (sig quiet (Fn [] Unit))
+  (defn quiet [] (asm "msr cntp_ctl_el0, $0\n\tisb" "r" 0)))
 
 (defmodule Interrupts
   (sealed)
-  (private gate cpu timer serial wire enable)
+  (private gate cpu timer serial wire enable all)
   (offer next sleep)
   (def gate 0xFF841000)                ; the GIC-400, that collects them
   (def cpu 0xFF842000)                 ; and its side for this core
@@ -98,9 +135,25 @@
           (Pointer.set-volatile! p (+ 0x800 n) 1u8)                    ; for the first core
           (Register.write (+ (+ gate 0x100) (* 4 (/ n 32))) (bit-shift-left 1 (mod n 32))))))
 
+  ; Write ones in all eight registers from this one on: for each of 256 interrupts.
+  (sig all (Fn [Int] Unit))
+  (defn all [from] (let [i 0] (while (< i 8) (do (Register.write (+ (+ gate from) (* 4 i)) 0xFFFFFFFF) (set! i (+ i 1))))))
+
+  ; None at all. Also forget what waits and what somebody was busy with, as this may not be the first kernel since the
+  ; machine started.
+  (sig close (Fn [] Unit))
+  (defn close []
+    (do (Register.write cpu 0)
+        (Register.write gate 0)
+        (all 0x180)
+        (all 0x280)
+        (all 0x380)))
+
+  ; The firmware put all interrupts in the group for who is not secure, which this kernel is on a Pi 4. There the lowest bit
+  ; turns that group on, and the next one means nothing. For who is secure those two are for each of the two groups.
   (sig open (Fn [] Unit))
   (defn open []
-    (do (Register.write gate 0)
+    (do (close)
         (enable timer)
         (enable serial)
         (Register.write gate 3)
@@ -128,13 +181,15 @@
 ; ------------------------------------------------------------ the firmware
 
 ; A message to the video core, which runs the firmware: a list of questions in memory, where the
-; answers come in the same place. All of it is asked before the caches are on.
+; answers come in the same place. All of it is asked before the caches are on: the video core sees the memory, and not those. The
+; address goes as it is, https://github.com/raspberrypi/firmware/wiki/Accessing-mailboxes says so for these questions.
 (defmodule Firmware
   (sealed)
-  (private message len ask-one ask put start-message)
+  (private message len broken wait-for full empty ask-one ask put start-message answered answer revision)
   (offer restart emulated)
-  (def message (static UInt32 64 16))
+  (def message (static UInt32 64 64))
   (def len 0)
+  (def broken false)                   ; it did not answer in time, so an answer could come at any moment
 
   (sig put (Fn [Int] Unit))
   (defn put [n] (do (Pointer.set-volatile! message len (cast UInt32 n)) (set! len (+ len 1))))
@@ -147,82 +202,194 @@
   (defn ask-one [tag a b]
     (do (put tag) (put 8) (put 0) (put a) (put b) (- len 2)))
 
+  (sig full (Fn [] Bool))
+  (defn full [] (/= (bit-and (Register.read 0xFE00B898) 0x80000000) 0))
+  (sig empty (Fn [] Bool))
+  (defn empty [] (/= (bit-and (Register.read 0xFE00B898) 0x40000000) 0))
+
+  ; Wait while this is so, at most 3 seconds. After that nothing is asked any more.
+  (sig wait-for (Fn [(Fn [] Bool)] Unit))
+  (defn wait-for [busy]
+    (let [limit (+ (Clock.now) 3000000)]
+      (while (and (not broken) (busy)) (if (> (Clock.now) limit) (set! broken true) (asm "yield")))))
+
   (sig ask (Fn [] Bool))
   (defn ask []
     (do (put 0)
         (Pointer.set-volatile! message 0 (cast UInt32 (* 4 len)))
         (asm "dsb sy")
-        (while (/= (bit-and (Register.read 0xFE00B898) 0x80000000) 0) (asm "yield"))
-        (Register.write 0xFE00B8A0 (bit-or (Pointer.address message) 8))
-        (while (or (/= (bit-and (Register.read 0xFE00B898) 0x40000000) 0)
-                   (/= (bit-and (Register.read 0xFE00B880) 0xF) 8))
-          (asm "yield"))
+        (wait-for full)
+        (when (not broken) (Register.write 0xFE00B8A0 (bit-or (Pointer.address message) 8)))
+        (wait-for (fn [] (or (empty) (/= (bit-and (Register.read 0xFE00B880) 0xF) 8))))
         (asm "dsb sy")
-        (= (Pointer.get-volatile message 1) 2147483648u32)))
+        (and (not broken) (= (Pointer.get-volatile message 1) 2147483648u32))))
 
   (sig answer (Fn [Int] Int))
   (defn answer [at] (cast Int (Pointer.get-volatile message at)))
+  ; Did it know this question?
+  (sig answered (Fn [Int] Bool))
+  (defn answered [at] (/= (bit-and (answer (- at 1)) 0x80000000) 0))
 
-  ; Where the memory of the processor ends. What comes after is for the video core.
-  (sig memory-end (Fn [] Int))
-  (defn memory-end []
+  ; Which firmware this is. That of a Pi gives the moment when it was made, in seconds since 1970: Linux shows it as that date. QEMU
+  ; always gives 346337, which would be the fifth of January 1970. So no Pi can say that. What does not answer is a Pi: then
+  ; the emulator would start again and again, and a test sees that. The other mistake would leave a Pi without a way back.
+  (def revision 0)
+  (sig open (Fn [] Unit))
+  (defn open []
     (do (start-message)
-        (let [at (ask-one 0x10005 0 0)]
-          (if (ask) (+ (answer at) (answer (+ at 1))) 0x10000000))))
-
-  ; The address of this machine on a wire: 48 bits, the first byte the highest. 0 if it does not say.
-  (sig mac (Fn [] Int))
-  (defn mac [] 0)
+        (let [at (ask-one 1 0 0)] (when (and (ask) (answered at)) (set! revision (answer at))))))
 
   ; Is this the emulator? Some of what a real one does is not in there.
   (sig emulated (Fn [] Bool))
-  (defn emulated [] true)
+  (defn emulated [] (= revision 346337))
 
-  ; Ask for a screen of this size with 32 bits for each pixel. Returns its address, or 0. The bytes
-  ; from one line to the next are in `pitch`.
+  ; The clock of the serial port, 48 MHz. Without a cable nobody asked the firmware to start it.
+  (sig start-serial-clock (Fn [] Unit))
+  (defn start-serial-clock []
+    (do (start-message)
+        (put 0x38002) (put 12) (put 0) (put 2) (put 48000000) (put 0)
+        (ask)
+        ()))
+
+  ; Where the memory of the processor ends. What comes after is for the video core. No more than the first GB: Space has
+  ; no more in its tables, and it is all that the older devices of the chip reach.
+  (sig memory-end (Fn [] Int))
+  (defn memory-end []
+    (do (start-message)
+        (let [at (ask-one 0x10005 0 0) end (if (ask) (+ (answer at) (answer (+ at 1))) 0)]
+          (if (< end 0x10000000) 0x10000000 (Int.min end 0x40000000)))))
+
+  ; The address of this machine on a wire: 48 bits, the first byte the highest. 0 if it does not say.
+  (sig mac (Fn [] Int))
+  (defn mac []
+    (do (start-message)
+        (let [at (ask-one 0x10003 0 0)]
+          (if (and (ask) (answered at))
+            (let [i 0 all 0]
+              (do (while (< i 6)
+                    (do (set! all (bit-or (* 256 all)
+                                          (bit-and (bit-shift-right (answer (+ at (/ i 4))) (* 8 (mod i 4))) 0xFF)))
+                        (set! i (+ i 1))))
+                  all))
+            0))))
+
+  ; Ask for a screen of this size with 32 bits for each pixel. Returns its address, or 0 if there is none of that
+  ; size. The bytes from one line to the next are in `pitch`.
   (def pitch 0)
   (sig screen (Fn [Int Int] Int))
   (defn screen [width height]
     (do (start-message)
-        (ask-one 0x48003 width height)
-        (ask-one 0x48004 width height)
-        (ask-one 0x48009 0 0)
-        (ask-one 0x48005 32 0)
-        (ask-one 0x48006 0 0)                          ; blue in the lowest byte
-        (let [place (ask-one 0x40001 4096 0) line (ask-one 0x40008 0 0)]
-          (if (ask)
+        (let [size (ask-one 0x48003 width height)
+              _ (ask-one 0x48004 width height)
+              _ (ask-one 0x48009 0 0)
+              depth (ask-one 0x48005 32 0)
+              _ (ask-one 0x48006 0 0)                  ; blue in the lowest byte
+              place (ask-one 0x40001 4096 0)
+              line (ask-one 0x40008 0 0)]
+          (if (and (ask) (and (and (= (answer size) width) (= (answer (+ size 1)) height))
+                              (and (= (answer depth) 32) (>= (answer line) (* 4 width)))))
             (do (set! pitch (answer line)) (bit-and (answer place) 0x3FFFFFFF))
             0))))
 
-  ; Stop, or start again. The firmware looks at the partition that it should start from: 63 means
-  ; none at all.
+  ; Stop, or start again. The firmware looks at the partition that it should start from: 63 means none at all, and 0 the
+  ; one that it would take after the plug was out. That is also how Linux restarts a Pi.
   (sig restart (Fn [Bool] Unit))
   (defn restart [halt]
-    (do (when halt
-          (Register.write 0xFE100020 (bit-or 0x5A000000 (bit-or (bit-and (Register.read 0xFE100020) 0xFFFFFAAA) 0x555))))
+    (do (Register.write 0xFE100020 (bit-or 0x5A000000 (bit-or (bit-and (Register.read 0xFE100020) 0xFFFAAA) (if halt 0x555 0))))
         (Register.write 0xFE100024 0x5A00000A)
-        (Register.write 0xFE10001C (bit-or 0x5A000000 (bit-or (bit-and (Register.read 0xFE10001C) 0xFFFFFFCF) 0x20)))
+        (Register.write 0xFE10001C (bit-or 0x5A000000 (bit-or (bit-and (Register.read 0xFE10001C) 0xFFFFCF) 0x20)))
         (while true (asm "wfe")))))
 
 ; ------------------------------------------------------------ what a machine that nobody sits at needs
 
-; It starts the machine again if nobody comes by for some 15 seconds. The emulator has none, and there nothing happens.
+; It starts the machine again if nobody comes by for 15 seconds, as Firmware.restart does. It goes on when another kernel
+; takes over. Not in the emulator: the QEMU before 11.2 does not wait those 15 seconds.
 (defmodule Watchdog
   (sealed)
   (offer pet)
   (sig pet (Fn [] Unit))
-  (defn pet [] ()))
+  (defn pet []
+    (when (not (Firmware.emulated))
+      (do (Register.write 0xFE100020 (bit-or 0x5A000000 (bit-and (Register.read 0xFE100020) 0xFFFAAA)))
+          (Register.write 0xFE100024 0x5A0F0000)       ; 65536 of these are a second, and 16 seconds do not fit
+          (Register.write 0xFE10001C (bit-or 0x5A000000 (bit-or (bit-and (Register.read 0xFE10001C) 0xFFFFCF) 0x20)))))))
 
-; Numbers that nobody can guess.
+; Numbers that nobody can guess. The chip makes them from noise, and says itself when it thinks that they are not good.
+;
+; Each goes through `mix` together with the clock and with all that came before. If the chip has none, that is all there is: then
+; no two are the same, but who knows when the machine started could try them all. So it says that, once.
 (defmodule Random
   (sealed)
+  (private base state last silent told enable word mix)
   (offer next)
-  (sig next (Fn [] Int))               ; 63 bits
-  (defn next [] 0))
+  (def base 0xFE104000)
+  (def state 0x2545F4914F6CDD1D)
+  (def last 0)
+  (def silent false)
+  (def told false)
 
-; The green light on the board.
+  (sig enable (Fn [] Unit))
+  (defn enable []
+    (do (Register.write (+ base 0x10) 0x40000)         ; the first numbers are less random, so it leaves out this many bits
+        (Register.write (+ base 0x24) 0x200)
+        (Register.write base 0x7FFF)))
+
+  ; It needs about a quarter of a second before the first one.
+  (sig open (Fn [Int] Unit))
+  (defn open [mac]
+    (do (set! state (bit-xor state mac))
+        (when (= (bit-and (Register.read base) 0x1FFF) 0) (enable))))
+
+  ; 32 bits of the chip, or -1 if it does not have them in time. That is a second, but only once: when it was silent
+  ; before, it does not wait.
+  (sig word (Fn [] Int))
+  (defn word []
+    (let [n -1 limit (+ (Clock.now) (if silent 0 1000000)) going true again true]
+      (do (while going
+            (let [bad (/= (bit-and (Register.read (+ base 0x18)) 0x80000020) 0)]
+              (do (cond (and bad again)                ; it does not trust itself: start it once more
+                        (do (set! again false)
+                            (Register.write base 0)
+                            (Register.write (+ base 0x18) 0xFFFFFFFF)
+                            (Register.write (+ base 8) 1)
+                            (Register.write (+ base 4) 1)
+                            (Register.write (+ base 4) 0)
+                            (Register.write (+ base 8) 0)
+                            (enable))
+                        (and (not bad) (and (> (Register.read (+ base 0xC)) 16)
+                                            (/= (bit-and (Register.read (+ base 0x24)) 0xFF) 0)))
+                        (let [got (Register.read (+ base 0x20))]
+                          ; The same twice is what a broken one does.
+                          (do (when (/= got last) (do (set! n got) (set! going false)))
+                              (set! last got)))
+                        ())
+                  (when (> (Clock.now) limit) (set! going false)))))
+          (set! silent (< n 0))
+          n)))
+
+  (sig mix (Fn [Int] Unit))
+  (defn mix [n]
+    (let [x (bit-xor (bit-xor state n) (asm "isb\n\tmrs $0, cntpct_el0" "=r"))]
+      (do (when (= x 0) (set! x 0x2545F4914F6CDD1D))
+          (set! x (bit-xor x (bit-shift-left x 13)))
+          (set! x (bit-xor x (bit-and (bit-shift-right x 7) 0x1FFFFFFFFFFFFFF)))
+          (set! x (bit-xor x (bit-shift-left x 17)))
+          (set! state x))))
+
+  (sig next (Fn [] Int))               ; 63 bits
+  (defn next []
+    (let [a (word) b (word) n (bit-xor (bit-shift-left a 32) b)]
+      (do (mix n)
+          (when (and silent (not told))
+            (do (set! told true)
+                (println "the random numbers of the chip do not work. Now they come from the clock, and can be guessed")))
+          (bit-and (bit-xor state n) 0x7FFFFFFFFFFFFFFF)))))
+
+; The green light on the board: pin 42 of the chip.
 (defmodule Light
   (sealed)
   (offer set)
   (sig set (Fn [Bool] Unit))
-  (defn set [on] ()))
+  (defn set [on]
+    (do (Register.write 0xFE200010 (bit-or (bit-and (Register.read 0xFE200010) (bit-not 0x1C0)) 0x40))
+        (Register.write (if on 0xFE200020 0xFE20002C) 0x400))))

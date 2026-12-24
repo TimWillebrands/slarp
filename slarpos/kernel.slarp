@@ -21,24 +21,45 @@
 
 (defmodule System
   (sealed)
-  (private stop fail)
+  (private stop fail give-up failing)
+
+  ; There is no way to go on. Nobody may be there to see it or to pull the plug, so everybody on the wire hears the last things that
+  ; the kernel said, three times as a packet can get lost, and then the machine starts again as after the plug. The
+  ; emulator stops, so that a test ends.
+  ; What goes wrong in here does not come here again, and if it hangs the watchdog is still there.
+  (def failing false)
+  (sig give-up (Fn [] Unit))
+  (defn give-up []
+    (let [halt (Firmware.emulated) times 0]
+      (do (when failing (Firmware.restart halt))
+          (set! failing true)
+          (Watchdog.pet)
+          (Light.set false)
+          (while (< times 3)
+            (let [until (+ (Clock.now) (if halt 0 1500000))]
+              (do (when (Ethernet.present) (Ethernet.shout Serial.said Serial.said-len))
+                  (while (< (Clock.now) until) (asm "yield"))
+                  (set! times (+ times 1)))))
+          (Serial.finish)
+          (Firmware.restart halt))))
 
   ; What panic and a failed assert in the kernel end in. There is nobody to go on.
   (sig stop (Fn [Int] Unit))
-  (defn stop [code] (Firmware.restart true))
+  (defn stop [code] (give-up))
   (export stop "exit")
 
   ; The kernel did something that it cannot do.
   (sig fail (Fn [Int Int Int] Unit))
   (defn fail [why pc address]
-    (do (print "\nthe kernel stopped: ")
+    (do (when failing (give-up))
+        (print "\nthe kernel stopped: ")
         (println (cond (= why 0xF2005501) "index out of bounds"
                        (= why 0xF2005502) "no memory left"
                        (= why 0xF2005503) "division by 0"
                        "an exception"))
         (print "why ") (print-int why) (print ", at ") (print-int pc) (print ", address ") (print-int address)
         (println "")
-        (Firmware.restart true)))
+        (give-up)))
   (export fail "kernel_fault")
 
   ; Memory is, from low to high: the image, the heap of the kernel, room for the image of another kernel, 2 MB for the
@@ -47,20 +68,26 @@
   (def wire-size 0x200000)
   (sig main (Fn [] Unit))
   (defn main []
-    (do (Serial.open)
+    (do (Firmware.open)
+        (Watchdog.pet)                                 ; from here on, a kernel that hangs starts again
+        (Light.set true)
+        (Firmware.start-serial-clock)
+        (Serial.open)
         (let [end (Firmware.memory-end) mac (Firmware.mac) heap (* 0x200000 (/ (+ (Image.end) 0x1FFFFF) 0x200000))
               next (+ heap heap-size) wire (+ next Next.room) apps (+ wire wire-size)]
           (do (Heap.open heap next)
-              (Next.open next)
+              (Next.open next end)
               (Screen.open)
               (Space.open heap wire apps end)
               (Space.add-frames apps end)
               (Interrupts.open)
+              (Random.open mac)
               (when (Ethernet.open wire mac) (Interrupts.add-wire))
-              (Image.open)
               (Screen.blank 0x101820)
+              (when (not (Image.open)) (panic "there are no files behind this kernel, or they are damaged"))
               (Loop.begin)
-              (Firmware.restart true)))))
+              (when (not (Firmware.emulated)) (println "nothing is left to run, so the machine starts again"))
+              (give-up)))))
   (export main "kernel_main"))
 
 (include "calls.slarp")
