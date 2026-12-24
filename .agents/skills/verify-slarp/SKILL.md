@@ -16,16 +16,17 @@ A new worktree has no `./slarp` yet: make it with the command in `README.md`.
 | 4 | `./nob.slarp lean` (25 s, `elan`) | `ok: N programs, 0 differences` |
 | 5 | `./nob.slarp docs-test` | `ok: N programs in N pages` |
 | 6 | `./nob.slarp os-test` (20 s, `lld` and `qemu`) | `ok: SlarpOS does what it should` |
-| 7 | `./slarp x.slarp; echo $?` | The output and exit code you expect from a program that uses your change |
+| 7 | `./nob.slarp native-test` (1 min) | `ok: N programs, 2000 random ones and itself, 0 failed` |
+| 8 | `./slarp x.slarp; echo $?` | The output and exit code you expect from a program that uses your change |
 
-CI runs `./nob.slarp` with `test`, `mutants`, `lean`, `docs-test`, `check-bootstrap` and `os-test` on arm64 Linux.
-Step 6 is for changes to `slarpos/`, to the code that the compiler generates, and to `std/`. Its back end in `slarpos/native/` reads that code as text:
-an instruction that is new there has to be added in `lines.slarp`.
+CI runs `./nob.slarp` with `test`, `mutants`, `lean`, `docs-test`, `check-bootstrap`, `os-test` and `native-test` on arm64 Linux.
+Steps 6 and 7 are for changes to `slarpos/`, to the code that the compiler generates, and to `std/`. Its back end in `slarpos/native/` reads that code as text:
+an instruction that is new there has to be added in `reader.slarp`.
 Steps 3 and 4 are for changes to types, moves, borrows, scopes, drops, their tests or `formal/`.
 
 ## Run a part
 
-While you work on one thing, run only what is about it. Run all seven steps before you say it works.
+While you work on one thing, run only what is about it. Run all eight steps before you say it works.
 
 | Run | Runs only |
 | --- | --- |
@@ -43,6 +44,9 @@ Nothing is made twice, so a second run is quicker than the first.
 - `./nob.slarp mutants` remembers in `build/mutant-memory/` which case noticed each mutant, and tries that one first. All cases only run for a mutant that it no longer notices. The control, which runs all cases on the unchanged compiler, only runs again after the compiler, the library or a test changed.
 - `./nob.slarp clean` forgets all of this. Do that after you install another LLVM.
 
+`./nob.slarp speed` shows how fast the programs of that back end are next to those of LLVM. Run it before and after a change to `slarpos/native/`, with nothing
+else running, and keep a new step only if it helps each time.
+
 `JOBS=3` sets how many programs run at once. Without it that is half the processors.
 
 ## Add a case
@@ -57,6 +61,7 @@ The tests are programs in `tests/`, and what they check is mostly data.
 - What safe code can do with a `Files` or `Programs`: `tests/safe/agent.slarp`, which `tests/capabilities.slarp` runs.
 - Something about the `slarp` command: `special-checks` in `tests/run.slarp`. About `check`, `sigs`, `eval` or `test`: `tests/commands.slarp`, whose output has to be `tests/commands.out`.
 
+- Something that the back end of `slarpos/native/` got wrong: a line in `tests/machine.slarp`. The numbers have to come out of memory, or they are worked out while compiling.
 - Something about SlarpOS: a session in `slarpos/tests/`, exactly as you would see it. The top of `slarpos/test.slarp` says how.
 
 A new checker rule also needs an entry in `tests/mutants.md` that removes the rule. If the model covers that part of the language, change `check` in `formal/Slarp/Model.lean` and repair the proof.
@@ -72,6 +77,8 @@ A new checker rule also needs an entry in `tests/mutants.md` that removes the ru
 - `timed out after 60 s`, or `timed out` for a compiler under `mutants`. The program hangs. That never counts as `trapped`, and neither does `killed by signal N`. `TIMEOUT=5 ./nob.slarp test` sets another limit in seconds. A computer that goes to sleep halfway also causes it.
 - `FAILED: N mistakes in tests/errors.md`, or in a page of `docs/`, before any test runs. The lines above it look like a case but do not have the exact form, so they would not be tested. Write them as the top of `tests/errors.md` says.
 - A failure in `./nob.slarp docs-test`. The page and the compiler disagree. Find out which one is right before you change the page.
+- A random program that `./nob.slarp native-test` says is wrong. Run that one alone with the command that it gives. The program is in `build/run-native/`, with what it
+  said in the `.txt` files. Make it smaller by hand, or with a script that tries each expression without what is around it, as long as the two still differ.
 - `no LLVM with MLIR found`, or `cannot run` with a program of LLVM. LLVM is missing or has no MLIR. This is not a compiler bug.
 - `./slarp` crashes or is missing. Make it again with the command in `README.md`.
 
@@ -95,6 +102,7 @@ Nothing covers these.
 - the example of a kernel in `docs/freestanding.md` is only compiled. Boot it by hand after a change to it
 - integer division by zero in trusted code. In safe code it stops the program, and `tests/safe.slarp` covers that
 - a real Raspberry Pi 4. SlarpOS only ran in the emulator, which shows no mistakes with caches
-- `asm` for another processor than aarch64
+- `asm` for another processor than aarch64, and any `asm` in what `slarpos/native/` compiles
+- what is too large for the tables of `slarpos/native/`: it stops and says so
 - 64-bit overflow
 - platforms other than arm64 macOS and arm64 Linux
