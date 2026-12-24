@@ -1,0 +1,110 @@
+; The text on the screen: what the apps write appears in a grid of letters. It knows a few of the codes that
+; terminals have, for colours and to clear the screen, so the same text also works at the other end of the
+; serial port.
+(defmodule Console
+  (private blank-cell at new-line! clear-line! finish! colors)
+
+  ; A cell is a letter + 256 times its colour. `rows` are in a circle that starts at `top`, so the text goes up
+  ; without moving any. `shown` is what is on the screen now.
+  (deftype Console [cells (Array Int) shown (Array Int) top Int column Int row Int color Int
+                    code Int number Int hidden Bool dirty Bool])
+
+  (def paper 0x101820)
+  (def blank-cell 1824)                                ; a space in color 7
+
+  (sig colors (Fn [] (Array Int)))
+  (defn colors [] [0x5C6B78 0xFF6B6B 0x7BD88F 0xFFD866 0x6CB6FF 0xD8A0FF 0x66D9E8 0xE6EDF3])
+
+  (sig make (Fn [] Console))
+  (defn make []
+    (let [size (* Screen.columns Screen.rows)]
+      (Console.init (Array.map &(Array.range 0 size) (fn [i] blank-cell))
+                    (Array.map &(Array.range 0 size) (fn [i] blank-cell))
+                    0 0 0 7 0 0 false true)))
+
+  ; Where a cell is in the circle.
+  (sig at (Fn [(Ref Console) Int Int] Int))
+  (defn at [c column row]
+    (+ (* (mod (+ @(Console.top c) row) Screen.rows) Screen.columns) column))
+
+  (sig clear-line! (Fn [(Ref Console) Int] Unit))
+  (defn clear-line! [c from]
+    (let [column from]
+      (while (< column Screen.columns)
+        (do (Array.aset! (Console.cells c) (at c column @(Console.row c)) blank-cell)
+            (set! column (+ column 1))))))
+
+  (sig new-line! (Fn [(Ref Console)] Unit))
+  (defn new-line! [c]
+    (do (Console.set-column! c 0)
+        (if (< @(Console.row c) (- Screen.rows 1))
+          (Console.set-row! c (+ @(Console.row c) 1))
+          (do (Console.set-top! c (mod (+ @(Console.top c) 1) Screen.rows))
+              (clear-line! c 0)))))
+
+  ; The end of a code, such as the m of ESC[31m.
+  (sig finish! (Fn [(Ref Console) Byte Int] Unit))
+  (defn finish! [c letter n]
+    (cond (= letter \m) (Console.set-color! c (cond (and (>= n 30) (<= n 37)) (- n 30)
+                                                    (and (>= n 90) (<= n 97)) (- n 90)
+                                                    7))
+          (= letter \J) (let [row 0]
+                          (do (while (< row Screen.rows)
+                                (do (Console.set-row! c row) (clear-line! c 0) (set! row (+ row 1))))
+                              (Console.set-row! c 0)
+                              (Console.set-column! c 0)))
+          (= letter \K) (clear-line! c @(Console.column c))
+          (= letter \H) (do (Console.set-row! c 0) (Console.set-column! c 0))
+          ()))
+
+  ; One byte. `code` is 1 after ESC and 2 after the [ that follows it.
+  (sig put! (Fn [(Ref Console) Byte] Unit))
+  (defn put! [c b]
+    (let [n (Byte.to-int b) code @(Console.code c)]
+      (do (Console.set-dirty! c true)
+          (cond (= code 1) (do (Console.set-code! c (if (= b \[) 2 0)) (Console.set-number! c 0))
+                (= code 2) (cond (Byte.is-digit b)
+                                 (Console.set-number! c (mod (+ (* 10 @(Console.number c)) (- n 48)) 1000))
+                                 (= b \;) (Console.set-number! c 0)
+                                 (do (Console.set-code! c 0) (finish! c b @(Console.number c))))
+                (= n 27) (Console.set-code! c 1)
+                (= b \newline) (new-line! c)
+                (= b \return) (Console.set-column! c 0)
+                (= n 8) (Console.set-column! c (Int.max 0 (- @(Console.column c) 1)))
+                (= b \tab) (Console.set-column! c (Int.min (- Screen.columns 1) (* 8 (+ (/ @(Console.column c) 8) 1))))
+                (>= n 32) (do (when (>= @(Console.column c) Screen.columns) (new-line! c))
+                              (Array.aset! (Console.cells c) (at c @(Console.column c) @(Console.row c))
+                                           (+ (* 256 @(Console.color c)) n))
+                              (Console.set-column! c (+ @(Console.column c) 1)))
+                ()))))
+
+  ; Draw what changed since the last time. The cursor is a cell in the opposite colours.
+  (sig show! (Fn [(Ref Console)] Unit))
+  (defn show! [c]
+    (when (and @(Console.dirty c) (not @(Console.hidden c)))
+      (let [inks (colors) row 0 cursor (+ (* @(Console.row c) Screen.columns) @(Console.column c)) place 0]
+        (do (while (< row Screen.rows)
+              (let [from (at c 0 row) column 0]
+                (do (while (< column Screen.columns)
+                      (let [cell (+ @(Array.nth (Console.cells c) (+ from column)) (if (= place cursor) 65536 0))]
+                        (do (when (/= cell @(Array.nth (Console.shown c) place))
+                              (let [ink @(Array.nth &inks (mod (/ cell 256) 8)) letter (Int.to-byte (mod cell 256))]
+                                (do (if (= place cursor)
+                                      (Screen.letter column row letter paper ink)
+                                      (Screen.letter column row letter ink paper))
+                                    (Array.aset! (Console.shown c) place cell))))
+                            (set! place (+ place 1))
+                            (set! column (+ column 1)))))
+                    (set! row (+ row 1)))))
+            (Console.set-dirty! c false)))))
+
+  ; An app takes the whole screen for its pictures, or that ends.
+  (sig hide! (Fn [(Ref Console) Bool] Unit))
+  (defn hide! [c hidden]
+    (when (/= hidden @(Console.hidden c))
+      (let [i 0]
+        (do (Screen.blank (if hidden 0 paper))
+            (while (< i (Array.length (Console.shown c)))
+              (do (Array.aset! (Console.shown c) i blank-cell) (set! i (+ i 1))))
+            (Console.set-hidden! c hidden)
+            (Console.set-dirty! c true))))))

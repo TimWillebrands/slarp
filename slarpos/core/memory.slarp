@@ -1,0 +1,93 @@
+; What the compiler and the library count on, and what C has in other systems: an allocator,
+; and the four functions that LLVM may call from any code. The kernel and the runtime of the apps
+; both include this. They say where the memory is, with Heap.open.
+
+(defmodule Heap
+  (private place end free class-of size-of)
+
+  ; Blocks come in classes: 32, 40, 48, 56, 64, 80, 96, 112, 128 and so on, four for each time that
+  ; the size doubles. A block that is given back waits in the list of its class. In front of a
+  ; block are 16 bytes that say its class.
+  (def place 0)                       ; the first address that was never given out
+  (def end 0)
+  (def free (static Int 256))         ; the first free block of each class, or 0
+
+  (sig size-of (Fn [Int] Int))
+  (defn size-of [class] (bit-shift-left (+ 4 (bit-and class 3)) (+ 3 (bit-shift-right class 2))))
+
+  (sig class-of (Fn [Int] Int))
+  (defn class-of [size]
+    (let [class 0]
+      (do (while (< (size-of class) size) (set! class (+ class 1))) class)))
+
+  (sig open (Fn [Int Int] Unit))
+  (defn open [from to] (do (set! place (* 16 (/ (+ from 15) 16))) (set! end to)))
+
+  (sig take (Fn [Int] (Ptr Byte)))
+  (defn take [wanted]
+    (if (or (< wanted 0) (> wanted 0x40000000))
+      (Pointer.at Byte 0)
+      (let [class (class-of (+ wanted 16)) size (* 16 (/ (+ (size-of class) 15) 16)) block (Pointer.get free class)]
+        (do (cond (/= block 0) (Pointer.set! free class (Pointer.get (Pointer.at Int block) 1))
+                  (<= (+ place size) end) (do (set! block place) (set! place (+ place size)))
+                  ())
+            (if (= block 0)
+              (Pointer.at Byte 0)
+              (do (Pointer.set! (Pointer.at Int block) 0 class)
+                  (Pointer.at Byte (+ block 16))))))))
+
+  (sig give (Fn [(Ptr Byte)] Unit))
+  (defn give [p]
+    (when (/= (Pointer.address p) 0)
+      (let [block (Pointer.at Int (- (Pointer.address p) 16)) class (Pointer.get block 0)]
+        (do (Pointer.set! block 1 (Pointer.get free class))
+            (Pointer.set! free class (Pointer.address block))))))
+
+  ; How much was never given out.
+  (sig left (Fn [] Int))
+  (defn left [] (- end place)))
+
+(defmodule Bytes
+  ; Eight bytes at a time where both addresses allow it. Without page tables there is no other way
+  ; to do more than one, and that is also when the kernel first needs these.
+  (sig copy (Fn [(Ptr Byte) (Ptr Byte) Int] (Ptr Byte)))
+  (defn copy [to from len]
+    (let [i 0 a (Pointer.address to) b (Pointer.address from)]
+      (do (when (= (bit-and (bit-or a b) 7) 0)
+            (while (<= (+ i 8) len)
+              (do (Pointer.set! (Pointer.at Int (+ a i)) 0 (Pointer.get (Pointer.at Int (+ b i)) 0))
+                  (set! i (+ i 8)))))
+          (while (< i len)
+            (do (Pointer.set! to i (Pointer.get from i)) (set! i (+ i 1))))
+          to)))
+  (export copy "memcpy")
+
+  (sig move (Fn [(Ptr Byte) (Ptr Byte) Int] (Ptr Byte)))
+  (defn move [to from len]
+    (let [i 0]
+      (do (if (<= (Pointer.address to) (Pointer.address from))
+            (while (< i len)
+              (do (Pointer.set! to i (Pointer.get from i)) (set! i (+ i 1))))
+            (do (set! i len)
+                (while (> i 0)
+                  (do (set! i (- i 1)) (Pointer.set! to i (Pointer.get from i))))))
+          to)))
+  (export move "memmove")
+
+  (sig fill (Fn [(Ptr Byte) Int32 Int] (Ptr Byte)))
+  (defn fill [to value len]
+    (let [i 0 a (Pointer.address to) b (cast Byte value) word (* (cast Int b) 0x0101010101010101)]
+      (do (when (= (bit-and a 7) 0)
+            (while (<= (+ i 8) len)
+              (do (Pointer.set! (Pointer.at Int (+ a i)) 0 word) (set! i (+ i 8)))))
+          (while (< i len)
+            (do (Pointer.set! to i b) (set! i (+ i 1))))
+          to)))
+  (export fill "memset")
+
+  (sig measure (Fn [(Ptr Byte)] Int))
+  (defn measure [s]
+    (let [n 0]
+      (do (while (/= (Pointer.get s n) 0u8) (set! n (+ n 1)))
+          n)))
+  (export measure "strlen"))

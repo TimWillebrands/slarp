@@ -1,0 +1,329 @@
+; What C is on other systems: the functions that a Slarp program registers from outside, made of the calls of the
+; kernel. `slarp com --target slarpos` puts this next to every app. So a program that only includes std.slarp is
+; an app as it is.
+;
+; An app starts with some things already in its table, by agreement with who starts it:
+; 0 is what it reads, 1 and 2 are where it writes, 3 is the folder that it works in, and 4 is the one that
+; everything is in. Not every app gets all of them.
+(include "core/memory.slarp")
+(include "calls.slarp")
+
+(asm "
+    .text
+    .globl _start
+_start:                               // x0 and x1: the words that it was started with
+    mov   x29, xzr
+    mov   x30, xzr
+    bl    os_begin
+    ldr   x2, [x0]
+    add   x1, x0, #8
+    mov   x0, x2
+    bl    main
+    bl    exit
+    brk   #1
+")
+
+(defmodule Runtime
+  (sig call (Fn [Int Int Int Int Int Int Int] Int))
+  (defn call [n a b c d e f]
+    (asm "svc #0" "={x0},{x8},{x0},{x1},{x2},{x3},{x4},{x5}" n a b c d e f))
+  (export call "os_call")
+
+  ; Count the words, that each end in a 0 byte, and list where they start: what main gets as argc and
+  ; argv. An app has 1 GB of addresses: the program, the heap behind it up to the half, then room for a program that
+  ; was made on SlarpOS (see native/), and at the top 64 MB for the stack.
+  (sig begin (Fn [(Ptr Byte) Int] (Ptr Int)))
+  (defn begin [words len]
+    (let [end (asm "adrp $0, __bss_end\n\tadd $0, $0, :lo12:__bss_end" "=r")
+          top (bit-and (Pointer.address words) (bit-not 0x3FFFFFFF))]
+      (do (Heap.open end (+ top 0x20000000))
+          (let [list (Pointer.at Int (Pointer.address (Heap.take (* 8 (+ len 2))))) count 0 i 0 new true]
+            (do (while (< i len)
+                  (do (when new
+                        (do (set! count (+ count 1))
+                            (Pointer.set! list count (+ (Pointer.address words) i))))
+                      (set! new (= (Pointer.get words i) 0u8))
+                      (set! i (+ i 1))))
+                (Pointer.set! list 0 count)
+                (Pointer.set! list (+ count 1) 0)
+                list)))))
+  (export begin "os_begin")
+
+  (sig exit (Fn [Int] Unit))
+  (defn exit [code] (while true (call Call.exit code 0 0 0 0 0)))
+  (export exit "exit")
+
+  (sig take (Fn [Int] (Ptr Byte)))
+  (defn take [size] (Heap.take size))
+  (export take "malloc")
+  (sig give (Fn [(Ptr Byte)] Unit))
+  (defn give [p] (Heap.give p))
+  (export give "free")
+
+  ; ------------------------------------------------------------ files
+
+  (sig write (Fn [Int (Ptr Byte) Int] Int))
+  (defn write [h from len] (call Call.write h (Pointer.address from) len 0 0 0))
+  (export write "write")
+
+  ; A path that starts with a / is in the folder that everything is in, for who has that.
+  (sig open-as (Fn [(Ptr Byte) Int] Int))
+  (defn open-as [path how]
+    (let [h (call Call.open (if (= (Pointer.get path 0) \/) 4 3) (Pointer.address path) (Bytes.measure path) how 0 0)]
+      (if (< h 0) -1 h)))                              ; as C has it
+
+  (sig open (Fn [(Ptr Byte) Int] Int))
+  (defn open [path flags] (if (= flags 0) (open-as path Call.to-read) -1))
+  (export open "open")
+
+  (sig creat (Fn [(Ptr Byte) Int] Int))
+  (defn creat [path mode] (open-as path Call.to-write))
+  (export creat "creat")
+
+  (sig close (Fn [Int] Int))
+  (defn close [h] (call Call.close h 0 0 0 0 0))
+  (export close "close")
+
+  ; ------------------------------------------------------------ reading keys
+
+  ; Who reads from a keyboard expects lines, that were corrected before they come. The kernel only has keys, so
+  ; that is done here. ctrl-d on an empty line is the end.
+  (def line (static Byte 1024))
+  (def line-end 0)
+  (def line-at 0)
+  (def key (static Byte 8))
+
+  (sig echo (Fn [(Ptr Byte) Int] Unit))
+  (defn echo [text len] (do (write 2 text len) ()))
+
+  (sig read-line (Fn [Int] Unit))
+  (defn read-line [h]
+    (let [more true code 0]
+      (do (set! line-end 0)
+          (set! line-at 0)
+          (while more
+            (if (<= (call Call.read h (Pointer.address key) 1 0 0 0) 0)
+              (set! more false)
+              (let [c (Pointer.get key 0)]
+                (cond (= code 1) (set! code (if (= c \[) 2 0))         ; an arrow or something like it: skip
+                      (= code 2) (when (>= c \@) (set! code 0))
+                      (= c 27u8) (set! code 1)
+                      (or (= c \return) (= c \newline))
+                      (do (Pointer.set! line line-end \newline)
+                          (set! line-end (+ line-end 1))
+                          (echo "\n" 1)
+                          (set! more false))
+                      (= c 4u8) (set! more false)
+                      (or (= c 127u8) (= c 8u8))
+                      (when (> line-end 0) (do (set! line-end (- line-end 1)) (echo (rub-out) 3)))
+                      (and (>= c \space) (< line-end 1000))
+                      (do (Pointer.set! line line-end c) (set! line-end (+ line-end 1)) (echo key 1))
+                      ())))))))
+
+  (def rub (static Byte 4))
+  (sig rub-out (Fn [] (Ptr Byte)))
+  (defn rub-out [] (do (Pointer.set! rub 0 8u8) (Pointer.set! rub 1 \space) (Pointer.set! rub 2 8u8) rub))
+
+  (sig read (Fn [Int (Ptr Byte) Int] Int))
+  (defn read [h to len]
+    (if (/= (call Call.kind h 0 0 0 0 0) Call.keys)
+      (call Call.read h (Pointer.address to) len 0 0 0)
+      (do (when (= line-at line-end) (read-line h))
+          (let [n (if (< len (- line-end line-at)) len (- line-end line-at))]
+            (do (Bytes.copy to (Pointer.add line line-at) n)
+                (set! line-at (+ line-at n))
+                n)))))
+  (export read "read")
+
+  (sig puts (Fn [(Ptr Byte)] Int))
+  (defn puts [text] (do (write 1 text (Bytes.measure text)) (write 1 "\n" 1)))
+  (export puts "puts")
+  (sig putchar (Fn [Int] Int))
+  (defn putchar [c] (do (Pointer.set! key 1 (cast Byte c)) (write 1 (Pointer.add key 1) 1) c))
+  (export putchar "putchar")
+
+  (sig labs (Fn [Int] Int))
+  (defn labs [n] (if (< n 0) (- 0 n) n))
+  (export labs "labs")
+  (sig abs (Fn [Int32] Int32))
+  (defn abs [n] (if (< n 0i32) (- 0i32 n) n))
+  (export abs "abs")
+
+  ; ------------------------------------------------------------ the environment: only what the app puts there
+
+  (def names (static Int 64))
+  (def values (static Int 64))
+  (def name-count 0)
+
+  (sig same (Fn [(Ptr Byte) (Ptr Byte)] Bool))
+  (defn same [a b]
+    (let [i 0]
+      (do (while (and (= (Pointer.get a i) (Pointer.get b i)) (/= (Pointer.get a i) 0u8)) (set! i (+ i 1)))
+          (= (Pointer.get a i) (Pointer.get b i)))))
+
+  (sig keep (Fn [(Ptr Byte)] Int))
+  (defn keep [s]
+    (let [len (+ (Bytes.measure s) 1)] (Pointer.address (Bytes.copy (Heap.take len) s len))))
+
+  (sig place-of (Fn [(Ptr Byte)] Int))
+  (defn place-of [name]
+    (let [i 0]
+      (do (while (and (< i name-count) (not (same name (Pointer.at Byte (Pointer.get names i))))) (set! i (+ i 1))) i)))
+
+  (sig getenv (Fn [(Ptr Byte)] (Ptr Byte)))
+  (defn getenv [name]
+    (let [i (place-of name)] (Pointer.at Byte (if (< i name-count) (Pointer.get values i) 0))))
+  (export getenv "getenv")
+
+  (sig setenv (Fn [(Ptr Byte) (Ptr Byte) Int] Int))
+  (defn setenv [name value again]
+    (let [i (place-of name)]
+      (cond (and (< i name-count) (= again 0)) 0
+            (= i 64) -1
+            (do (when (= i name-count) (do (Pointer.set! names i (keep name)) (set! name-count (+ i 1))))
+                (Pointer.set! values i (keep value))
+                0))))
+  (export setenv "setenv")
+
+  ; ------------------------------------------------------------ numbers of 1152 bits
+
+  ; What `show` of a float counts in. LLVM knows those, and native/ calls this: 36 parts of 32 bits, the lowest first.
+  ; op is 0 to add, 1 to subtract, 2 to multiply, 3 to shift to the left, and 4 to compare: that gives 0, 1 or 2.
+  (sig wide (Fn [Int (Ptr UInt32) (Ptr UInt32) (Ptr UInt32)] Int))
+  (defn wide [op to a b]
+    (let [i 0 carry 0 part (fn [p i] (cast Int (Pointer.get p i))) answer 1]
+      (do (cond (= op 4) (while (< i 36)
+                           (do (cond (< (part a i) (part b i)) (set! answer 0) (> (part a i) (part b i)) (set! answer 2) ())
+                               (set! i (+ i 1))))
+                (= op 3) (let [n (part b 0) parts (/ n 32) bits (mod n 32)]
+                           (while (< i 36)
+                             (let [high (if (>= (- i parts) 0) (part a (- i parts)) 0)
+                                   low (if (>= (- i (+ parts 1)) 0) (part a (- i (+ parts 1))) 0)]
+                               (do (Pointer.set! to i (cast UInt32 (bit-shift-right (bit-or (bit-shift-left high 32) low) (- 32 bits))))
+                                   (set! i (+ i 1))))))
+                (= op 2) (do (while (< i 36) (do (Pointer.set! to i 0u32) (set! i (+ i 1))))
+                             (set! i 0)
+                             (while (< i 36)
+                               (let [j 0]
+                                 (do (set! carry 0)
+                                     (when (/= (part a i) 0)
+                                       (while (< (+ i j) 36)
+                                         (let [x (+ (cast UInt64 (part to (+ i j))) (+ (* (cast UInt64 (part a i)) (cast UInt64 (part b j)))
+                                                                                       (cast UInt64 carry)))]
+                                           (do (Pointer.set! to (+ i j) (cast UInt32 x))
+                                               (set! carry (cast Int (bit-shift-right x 32u64)))
+                                               (set! j (+ j 1))))))
+                                     (set! i (+ i 1))))))
+                (while (< i 36)
+                  (let [x (if (= op 0) (+ (+ (part a i) (part b i)) carry) (+ (- (part a i) (part b i)) carry))]
+                    (do (Pointer.set! to i (cast UInt32 x))
+                        (set! carry (bit-shift-right x 32))            ; with its sign
+                        (set! i (+ i 1))))))
+          answer)))
+  (export wide "os_wide")
+
+  ; ------------------------------------------------------------ text of a float
+
+  ; Every Float64 is a whole number times a power of 2, so it has an end in decimal too. This makes all of those
+  ; digits, and only then rounds: nothing is lost on the way. `digits` has nine of them in each number, the
+  ; lowest first.
+  (def digits (static Int 100))
+  (def digit-count 0)
+
+  (sig times (Fn [Int] Unit))
+  (defn times [n]
+    (let [i 0 carry 0]
+      (do (while (< i digit-count)
+            (let [x (+ (* (Pointer.get digits i) n) carry)]
+              (do (Pointer.set! digits i (mod x 1000000000))
+                  (set! carry (/ x 1000000000))
+                  (set! i (+ i 1)))))
+          (while (> carry 0)
+            (do (Pointer.set! digits digit-count (mod carry 1000000000))
+                (set! digit-count (+ digit-count 1))
+                (set! carry (/ carry 1000000000)))))))
+
+  ; Digit i of the number, 0 the lowest.
+  (sig digit (Fn [Int] Int))
+  (defn digit [i]
+    (let [x (if (or (< i 0) (>= i (* 9 digit-count))) 0 (Pointer.get digits (/ i 9))) n (mod i 9)]
+      (do (while (> n 0) (do (set! x (/ x 10)) (set! n (- n 1)))) (mod x 10))))
+
+  (def text (static Byte 32))          ; the digits that stay
+  (def bits (static Float64 1))
+  (def out-at 0)
+
+  (sig put (Fn [(Ptr Byte) Byte] Unit))
+  (defn put [to c] (do (Pointer.set! to out-at c) (Pointer.set! to (+ out-at 1) 0u8) (set! out-at (+ out-at 1))))
+  (sig put-all (Fn [(Ptr Byte) (Ptr Byte)] Unit))
+  (defn put-all [to s] (let [i 0] (while (/= (Pointer.get s i) 0u8) (do (put to (Pointer.get s i)) (set! i (+ i 1))))))
+
+  ; As %.*g in C: the shortest of 0.001 and 1e-03 that has at most so many digits.
+  (sig gcvt (Fn [Float64 Int32 (Ptr Byte)] (Ptr Byte)))
+  (defn gcvt [value count32 to]
+    (let [n (do (Pointer.set! bits 0 value) (Pointer.get (Pointer.at Int (Pointer.address bits)) 0))
+          power (bit-and (bit-shift-right n 52) 2047) part (bit-and n 0xFFFFFFFFFFFFF) want (cast Int count32)]
+      (do (set! out-at 0)
+          (when (< n 0) (put to \-))
+          (cond (= power 2047) (put-all to (if (= part 0) "inf" "nan"))
+                (and (= power 0) (= part 0)) (put to \0)
+                (write-digits to want (if (= power 0) part (bit-or part 0x10000000000000)) (- (Int-max power 1) 1075)))
+          to)))
+  (export gcvt "gcvt")
+
+  (sig Int-max (Fn [Int Int] Int))
+  (defn Int-max [a b] (if (> a b) a b))
+
+  (sig write-digits (Fn [(Ptr Byte) Int Int Int] Unit))
+  (defn write-digits [to want part power]
+    (let [i 0 top 0 exponent 0]
+      (do (set! digit-count 0)
+          (Pointer.set! digits 0 0)
+          (set! digit-count 1)
+          (Pointer.set! digits 0 (mod part 1000000000))
+          (when (>= part 1000000000)
+            (do (Pointer.set! digits 1 (/ part 1000000000)) (set! digit-count 2) (times 1)))
+          (while (< i (if (< power 0) (- 0 power) power))              ; 1/2 is 5/10
+            (do (times (if (< power 0) 5 2)) (set! i (+ i 1))))
+          (set! top (- (* 9 digit-count) 1))
+          (while (= (digit top) 0) (set! top (- top 1)))
+          (set! exponent (if (< power 0) (+ top power) top))
+          (set! i 0)
+          (while (< i want) (do (Pointer.set! text i (cast Byte (digit (- top i)))) (set! i (+ i 1))))
+          (when (rounds-up (- top want))
+            (do (set! i (- want 1))
+                (while (and (>= i 0) (= (Pointer.get text i) 9u8)) (do (Pointer.set! text i 0u8) (set! i (- i 1))))
+                (if (< i 0)
+                  (do (Pointer.set! text 0 1u8) (set! exponent (+ exponent 1)))
+                  (Pointer.set! text i (+ (Pointer.get text i) 1u8)))))
+          (let [last (- want 1)]
+            (do (while (and (> last 0) (= (Pointer.get text last) 0u8)) (set! last (- last 1)))
+                (if (or (< exponent -4) (>= exponent want))
+                  (do (put-digits to 0 0)
+                      (when (> last 0) (do (put to \.) (put-digits to 1 last)))
+                      (put to \e)
+                      (put to (if (< exponent 0) \- \+))
+                      (let [e (if (< exponent 0) (- 0 exponent) exponent)]
+                        (do (when (>= e 100) (put to (cast Byte (+ 48 (/ e 100)))))
+                            (put to (cast Byte (+ 48 (mod (/ e 10) 10))))
+                            (put to (cast Byte (+ 48 (mod e 10)))))))
+                  (do (when (< exponent 0)
+                        (do (put-all to "0.")
+                            (set! i -1)
+                            (while (> i exponent) (do (put to \0) (set! i (- i 1))))))
+                      (put-digits to 0 (if (< exponent 0) last (if (< last exponent) last exponent)))
+                      (set! i last)
+                      (while (< i exponent) (do (put to \0) (set! i (+ i 1))))
+                      (when (and (>= exponent 0) (> last exponent))
+                        (do (put to \.) (put-digits to (+ exponent 1) last))))))))))
+
+  (sig put-digits (Fn [(Ptr Byte) Int Int] Unit))
+  (defn put-digits [to from last]
+    (let [i from] (while (<= i last) (do (put to (+ (Pointer.get text i) 48u8)) (set! i (+ i 1))))))
+
+  ; Is what comes after the last digit that stays more than half? If it is exactly half, the last one gets even.
+  (sig rounds-up (Fn [Int] Bool))
+  (defn rounds-up [next]
+    (let [first (digit next) i (- next 1) rest false]
+      (do (while (and (not rest) (>= i 0)) (do (set! rest (/= (digit i) 0)) (set! i (- i 1))))
+          (or (> first 5) (and (= first 5) (or rest (= (mod (digit (+ next 1)) 2) 1))))))))

@@ -1,0 +1,50 @@
+; Put a program in the memory of a new app. It is an ELF file, as `slarp com --target slarpos` makes it. Everything
+; in it can be wrong, so nothing is believed: what is outside the file reads as 0, and Space
+; only takes addresses that an app can have.
+(defmodule Program
+  (private number most-parts most)
+
+  ; Nothing interrupts the kernel, so loading a program has to be short. The headers of a file can ask for the same bytes
+  ; again and again, and for memory everywhere.
+  (def most-parts 16)
+  (def most 8000000)                   ; bytes, of all parts together
+
+  ; A number of `size` bytes, the lowest first.
+  (sig number (Fn [(Ref File) Int Int] Int))
+  (defn number [file at size]
+    (let [value 0 i (- size 1)]
+      (do (when (and (>= at 0) (<= at (- @(File.size file) size)))
+            (while (>= i 0)
+              (do (set! value (bit-or (bit-shift-left value 8) (Byte.to-int (Files.byte file (+ at i)))))
+                  (set! i (- i 1)))))
+          value)))
+
+  ; Is this a program for this processor, with no more parts than one can need?
+  (sig is-one (Fn [(Ref File)] Bool))
+  (defn is-one [file]
+    (and (and (= (number file 0 4) 0x464C457F) (<= (number file 56 2) most-parts))
+         (and (= (number file 4 2) 0x0102) (= (number file 16 4) 0xB70002))))
+
+  ; Load it, with the words that it was started with at the top of its memory, and the stack below
+  ; those. False if there is no room.
+  (sig load! (Fn [(Ref Space.Space) (Ref File) (Ref (Array Byte))] Bool))
+  (defn load! [space file words]
+    (let [table (number file 32 8) count (number file 56 2) i 0 left most ok true
+          text (- (+ Space.first Space.size) (+ 16 (* 16 (/ (+ (Array.length words) 15) 16))))]
+      (do (while (and ok (< i count))
+            (let [p (+ table (* i 56)) from (number file (+ p 8) 8) to (number file (+ p 16) 8)
+                  len (number file (+ p 32) 8) code (= (bit-and (number file (+ p 4) 4) 1) 1) at to]
+              (do (when (and (= (number file p 4) 1) (> len 0))
+                    (do (set! ok (<= len left))
+                        (set! left (- left len))
+                        (while (and ok (< at (+ to len)))
+                          (do (set! ok (Space.map! space at code))
+                              (set! at (* (+ (/ at (Space.piece-size)) 1) (Space.piece-size)))))
+                        (set! ok (and ok (Files.put! space to file from len)))))
+                  (set! i (+ i 1)))))
+          (set! ok (and ok (and (Space.map! space text false) (Space.put! space text words 0 (Array.length words)))))
+          (Space.set-register! space 0 text)
+          (Space.set-register! space 1 (Array.length words))
+          (Space.set-register! space 31 text)
+          (Space.set-register! space 32 (number file 24 8))
+          ok))))

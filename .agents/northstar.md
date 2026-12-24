@@ -32,10 +32,11 @@ The console is the test of the rest. It needs an app that starts another, permis
 
 | | |
 | --- | --- |
-| Tried in the emulator | The loop, turns and ranks, faults, a screen, a renderer in safe Slarp that ran in the kernel |
-| Only on paper | Permissions, messages, rings, page tables, the renderer as an app, more cores |
+| Works in the emulator, in `slarpos/` | The loop, turns and ranks, faults, page tables, permissions, messages, apps as files, a screen, a shell, the compiler on top of it |
+| Only on paper | Shared memory: rings, and lists for a renderer that is an app. More cores |
 | Never seen | A real Raspberry Pi. No number in the design is a time on one |
 | Open | `docs/os.md#open-questions` |
 
-No kernel is in this repository yet, and the prototypes are not in it either. What comes next is in `docs/os.md#the-order`. It starts with the
-compiler: assembler at the top level, alignment for a `static`, and a target for the Pi.
+SlarpOS is in `slarpos/`, and `slarpos/README.md` says how to run, test and change it. `docs/os.md#what-there-is` has where it is not like the
+design: above all, an app draws its own picture and the kernel copies it. What comes next is in `docs/os.md#the-order`: a renderer that is an app, with shared
+memory, and a first game for the console.

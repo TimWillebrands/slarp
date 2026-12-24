@@ -1,0 +1,84 @@
+; crash HOW: do something that an app cannot do. Only this app ends.
+(include "std.slarp")
+(include "../lib/os.slarp")
+(use OS)
+
+; What comes after the inner call needs its own place on the stack.
+(sig deep (Fn [Int] Int))
+(defn deep [n] (bit-xor (* 3 (deep (+ n (asm "mov $0, #1" "=r")))) n))
+
+; Write until there is no room, in one file or each time in another, and take it all away again. The kernel
+; has the files in its own memory, so this is how an app could use that up.
+(sig fill (Fn [(Ref Folder.Folder) Bool Int] Unit))
+(defn fill [here one size]
+  (let [block (Array.map &(Array.range 0 size) (fn [i] \x)) n 0 going true
+        name (fn [i] (String.append (String.from-cstr "tmp/crash") &(Int.to-string (if one 0 i))))]
+    (do (while going
+          (match (Folder.add here &(name n) &block)
+            (Result.Ok _) (set! n (+ n 1))
+            (Result.Err why) (do (println (because &why)) (set! going false))))
+        (for [i 0 (if one 1 (+ n 1))] (do (Folder.remove here &(name i)) ())))))
+
+; ---- calls that make no sense, without the library that would not do them
+
+(register call (Fn [Int Int Int Int Int Int Int] Int) "os_call")
+(def text (static Byte 16))
+(defn say [what n] (do (print what) (print " ") (print-int n) (println "")))
+
+; A file that says it is a program with so many parts, that are each the same `size` bytes at the same address.
+(sig parts (Fn [Int Int] (Array Byte)))
+(defn parts [count size]
+  (let [file (the (Array Byte) [])
+        add (fn [all n bytes] (Array.reduce &(Array.range 0 bytes) all
+                                (fn [all i] (Array.push-back all (Int.to-byte (bit-and (bit-shift-right n (* 8 @i)) 255))))))]
+    (do (set! file (add (add (add (add file 0x00010102464C457F 8) 0 8) 0x0000000100B70002 8) 0x1000000000 8))
+        (set! file (add (add (add (add file 64 8) 0 8) 0x0038004000000000 8) count 8))
+        (for [i 0 count]
+          (do (set! file (add (add (add file 0x700000001 8) 0 8) 0x1000000000 8))
+              (set! file (add (add (add (add file 0 8) size 8) size 8) 4096 8))))
+        (while (< (Array.length &file) size) (set! file (Array.push-back file 0u8)))
+        file)))
+
+(sig start-parts (Fn [(Ref Folder.Folder) Int Int] Int))
+(defn start-parts [here count size]
+  (do (Folder.write here "tmp/parts" &(parts count size))
+      (let [n (call Call.start 3 (Pointer.address "tmp/parts") 10 0 0 0)]
+        (do (Folder.remove here "tmp/parts") n))))
+
+(sig calls (Fn [(Ref Folder.Folder)] Unit))
+(defn calls [here]
+  (do (say "a program of 17 parts:" (start-parts here 17 1000))
+      (say "a program of 16 large parts:" (start-parts here 16 600000))
+      (say "a rank below 0 is 0, so it runs:" (call Call.wait (call Call.start 3 (Pointer.address "bin/echo") 9 0 0 -1) 0x7FFFFFFFFFFFFFFF 0 0 0 0))
+      (Folder.make here "tmp/own")
+      (say "remove the folder that it has:"
+           (call Call.remove (call Call.open 3 (Pointer.address "tmp/own") 7 Call.to-read 0 0) (Pointer.address ".") 1 0 0 0))
+      (say "and by its name:" (call Call.remove 3 (Pointer.address "tmp/own") 7 0 0 0))
+      (let [ends (call Call.channel 0 0 0 0 0 0) one (mod ends 256)]
+        (do (say "send what it does not have:" (call Call.send one 8 10 -1 0 0))
+            (say "send less than nothing:" (call Call.send one (Pointer.address text) -1 -1 0 0))))))
+
+; What the other side sent is still there after a mistake on this one.
+(sig from-channel (Fn [] Unit))
+(defn from-channel []
+  (do (say "read to where there is nothing:" (call Call.read 0 8 10 0 0 0))
+      (say "read:" (call Call.read 0 (Pointer.address text) 10 0 0 0))
+      (println text)))
+
+(sig main (Fn [Int (Ptr (Ptr Byte))] Int))
+(defn main [argc argv]
+  (let [how (String.from-cstr (if (> argc 1) (Pointer.get argv 1) "")) is (let [h &how] (fn [s] (String.= h &(String.from-cstr s))))]
+    (cond (is "index") (let [xs [1 2 3]] @(Array.nth &xs (+ argc 1)))
+          (is "kernel") (Pointer.get-volatile (Pointer.at Int 0x80000) 0)
+          (is "null") (Pointer.get-volatile (Pointer.at Int 0) 0)
+          (is "code") (do (Pointer.set-volatile! (Pointer.at Int 0x1000000000) 0 0) 0)
+          (is "stack") (deep 0)
+          (is "memory") (let [xs (the (Array Int) [])] (do (while true (set! xs (Array.push-back xs 1))) 0))
+          (is "instruction") (do (asm "msr daifset, #15") 0)
+          (is "loop") (do (while true (asm "")) 0)
+          (is "files") (let [here (Folder.mine)]
+                         (do (fill &here true 60000) (fill &here false 60000) (fill &here false 5000) (fill &here false 1)
+                             (fill &here true 60000) 0))
+          (is "calls") (do (calls &(Folder.mine)) 0)
+          (is "channel") (do (from-channel) 0)
+          (do (println "crash index | kernel | null | code | stack | memory | instruction | loop | files | calls | channel") 2))))

@@ -1,0 +1,431 @@
+; What the kernel does for each call of calls.slarp. An app has the registers of its call until there is an answer. So a
+; call that has to wait is asked again whenever something happened, from the start, and nobody
+; keeps a list of who waits for what.
+(defmodule Answers
+  (private later text-at from-text from-file read-keys newest-reader sender take! read receive write-text write-file write send
+           open valid make start wait stop picture remove simple seek size close channel path less gift numbers-at)
+
+  (deftype Answer (Give [Kernel Int]))
+  (def later -1000)                    ; not yet
+
+  ; An app gets memory where it first touches it, up to this many pieces of 2 MB.
+  (def most-pieces 160)
+  (sig grow! (Fn [(Ref Space.Space) Int] Bool))
+  (defn grow! [space address]
+    (or (Space.has space address)
+        (and (< (Space.pieces space) most-pieces) (Space.map! space address false))))
+
+  ; Is this memory of the app? What it did not touch yet counts, as for the app itself.
+  (sig reach! (Fn [(Ref Space.Space) Int Int] Bool))
+  (defn reach! [space address len]
+    (let [at address end (+ address len) ok (and (>= len 0) (and (>= address 0) (<= len Space.size)))]
+      (do (while (and ok (< at end))
+            (do (set! ok (grow! space at))
+                (set! at (* (+ (/ at (Space.piece-size)) 1) (Space.piece-size)))))
+          ok)))
+
+  ; What the app has at this address, or nothing if that is not memory of it, or too much.
+  (sig text-at (Fn [(Ref Kernel) Int Int Int Int] (Maybe (Array Byte))))
+  (defn text-at [k who address len most]
+    (let [space (Kernel.space k who)]
+      (if (and (<= len most) (reach! space address len)) (Space.read space address len) (Maybe.Nothing))))
+
+  ; ------------------------------------------------------------ read and write
+
+  ; Give the app what is in `text` from the place of its thing on, and move that place.
+  (sig from-text (Fn [(Ref Kernel) Int Int (Ref (Array Byte)) Int Int] Int))
+  (defn from-text [k who h text address len]
+    (let [t (Array.nth (Kernel.things k who) h) place @(Thing.place t)
+          n (Int.min (Int.min len 65536) (- (Array.length text) place))]
+      (cond (<= n 0) 0
+            (not (reach! (Kernel.space k who) address n)) Call.wrong
+            (do (Space.put! (Kernel.space k who) address text place n)
+                (Thing.set-place! t (+ place n))
+                n))))
+
+  ; The same from a file.
+  (sig from-file (Fn [(Ref Kernel) Int Int (Ref File) Int Int] Int))
+  (defn from-file [k who h f address len]
+    (let [t (Array.nth (Kernel.things k who) h) place @(Thing.place t) n (Int.min (Int.min len 65536) (- @(File.size f) place))]
+      (cond (<= n 0) 0
+            (not (reach! (Kernel.space k who) address n)) Call.wrong
+            (do (Files.put! (Kernel.space k who) address f place n)
+                (Thing.set-place! t (+ place n))
+                n))))
+
+  ; When more than one app waits for a key, it is for the one that started last.
+  (sig newest-reader (Fn [(Ref Kernel) Int] Bool))
+  (defn newest-reader [k who]
+    (let [mine @(App.id (Kernel.app k who)) other 0 newest true]
+      (do (while (< other (Array.length (Kernel.slots k)))
+            (do (when (and (Kernel.busy k other)
+                           (and (= @(App.waits (Kernel.app k other)) Call.read) (> @(App.id (Kernel.app k other)) mine)))
+                  (when (Kernel.is-kind &(Kernel.thing k other (Kernel.argument k other 0)) Call.keys false)
+                    (set! newest false)))
+                (set! other (+ other 1))))
+          newest)))
+
+  (sig read-keys (Fn [(Ref Kernel) Int Int Int] Int))
+  (defn read-keys [k who address len]
+    (let [keys (Kernel.keys k) text (the (Array Byte) [])]
+      (cond (or (= (Queue.waiting keys) 0) (not (newest-reader k who))) later
+            (not (reach! (Kernel.space k who) address (Int.min len (Queue.waiting keys)))) Call.wrong
+            (do (while (and (> (Queue.waiting keys) 0) (< (Array.length &text) len))
+                  (set! text (Array.push-back text (Int.to-byte (Queue.take! keys)))))
+                (Space.put! (Kernel.space k who) address &text 0 (Array.length &text))
+                (Kernel.set-changed! k true)             ; there is room for more keys
+                (Array.length &text)))))
+
+  ; The file or folder of a thing, if that is still there.
+  (sig valid (Fn [(Ref Kernel) (Ref Thing)] Bool))
+  (defn valid [k t] (= @(File.id (Array.nth (Kernel.files k) @(Thing.what t))) @(Thing.side t)))
+
+  ; The app that waits until somebody takes what it sends to this end of a channel, or -1.
+  (sig sender (Fn [(Ref Kernel) (Ref Thing)] Int))
+  (defn sender [k t]
+    (let [who 0 found -1]
+      (do (while (and (< found 0) (< who (Array.length (Kernel.slots k))))
+            (do (when (Kernel.busy k who)
+                  (let [call @(App.waits (Kernel.app k who))]
+                    (when (or (= call Call.write) (= call Call.send))
+                      (let [other (Kernel.thing k who (Kernel.argument k who 0))]
+                        (when (and (Kernel.is-kind &other Call.end false)
+                                   (and (= @(Thing.what &other) @(Thing.what t)) (/= @(Thing.side &other) @(Thing.side t))))
+                          (set! found who))))))
+                (set! who (+ who 1))))
+          found)))
+
+  ; Take what waits at the other end. The one who sent it can go on, and hears how much was taken. What is wrong
+  ; with the memory of this one is not for the other to hear, who then waits on.
+  (sig take! (Fn [(Ref Kernel) Int Int Int Int] Int))
+  (defn take! [k who from address len]
+    (let [there (Kernel.space k from) here (Kernel.space k who)
+          n (Int.min (Int.min len (Space.register there 2)) 65536)]
+      (match (if (reach! here address n) (text-at k from (Space.register there 1) n 65536) (Maybe.Nothing))
+        (Maybe.Nothing) Call.wrong
+        (Maybe.Just text) (do (Space.put! here address &text 0 n)
+                              (Space.set-register! there 0 n)
+                              (App.set-waits! (Kernel.app k from) -1)
+                              n))))
+
+  (sig read (Fn [(Ref Kernel) Int] Int))
+  (defn read [k who]
+    (let [h (Kernel.argument k who 0) address (Kernel.argument k who 1) len (Kernel.argument k who 2)
+          t (Kernel.thing k who h)]
+      (if (<= len 0)
+        (if (= len 0) 0 Call.wrong)
+        (match-ref (Thing.kind &t)
+          (Kind.Keys) (read-keys k who address len)
+          (Kind.File) (if (valid k &t)
+                        (from-file k who h (Array.nth (Kernel.files k) @(Thing.what &t)) address len)
+                        Call.missing)
+          (Kind.Folder) (if (valid k &t)
+                          (from-text k who h &(Files.list (Kernel.files k) @(Thing.what &t)) address len)
+                          Call.missing)
+          (Kind.Apps) (from-text k who h &(Apps.list k) address len)
+          (Kind.End) (let [from (sender k &t)]
+                       (cond (>= from 0) (take! k who from address len)
+                             (Kernel.has-end k @(Thing.what &t) (- 1 @(Thing.side &t))) later
+                             0))
+          _ Call.not-yours))))
+
+  ; The same for a message, that can bring a thing with it.
+  (sig receive (Fn [(Ref Kernel) Int] Int))
+  (defn receive [k who]
+    (let [t (Kernel.thing k who (Kernel.argument k who 0)) from (sender k &t)]
+      (cond (not (Kernel.is-kind &t Call.end false)) Call.not-yours
+            (< from 0) (if (Kernel.has-end k @(Thing.what &t) (- 1 @(Thing.side &t))) later Call.closed)
+            (let [h (if (= @(App.waits (Kernel.app k from)) Call.send) (Kernel.argument k from 3) -1)
+                  gift (Kernel.thing k from h)
+                  got (if (= (Thing.number &gift) Call.nothing) -1 (Kernel.give! k who @&gift))]
+              (if (and (< got 0) (/= (Thing.number &gift) Call.nothing))
+                Call.no-room
+                (let [n (take! k who from (Kernel.argument k who 1) (Int.max 0 (Kernel.argument k who 2)))]
+                  (cond (< got 0) n
+                        (< n 0) (do (Array.aset! (Kernel.things k who) got (Thing.none)) n)
+                        (do (Array.aset! (Kernel.things k from) h (Thing.none)) ; what you send you do not have
+                            (+ n (bit-shift-left (+ got 1) 32))))))))))
+
+  (sig write-text (Fn [(Ref Kernel) Int Int Int] Int))
+  (defn write-text [k who address len]
+    (let [n (Int.min (Int.min len 1024) (/ (Queue.room (Kernel.out k)) 2))]
+      (if (<= n 0)
+        later
+        (match (text-at k who address n n)
+          (Maybe.Nothing) Call.wrong
+          (Maybe.Just text) (do (Kernel.tell! k &text) n)))))
+
+  (sig write-file (Fn [Kernel Int Int (Ref Thing)] Answer))
+  (defn write-file [k0 who h t]
+    (let [k k0 n (Int.min (Kernel.argument &k who 2) 65536)]
+      (cond (not (and @(Thing.full t) (valid &k t))) (Answer.Give k Call.not-yours)
+            (not (Files.has-room (Array.nth (Kernel.files &k) @(Thing.what t)) @(Thing.place t) n)) (Answer.Give k Call.no-room)
+            (match (text-at &k who (Kernel.argument &k who 1) n n)
+              (Maybe.Nothing) (Answer.Give k Call.wrong)
+              (Maybe.Just text)
+              (let [files (replace! (Kernel.files &k) (the (Array File) []))]
+                (do (replace! (Kernel.files &k) (Files.write files @(Thing.what t) @(Thing.place t) &text))
+                    (Thing.set-place! (Array.nth (Kernel.things &k who) h) (+ @(Thing.place t) n))
+                    (Answer.Give k n)))))))
+
+  (sig write (Fn [Kernel Int] Answer))
+  (defn write [k who]
+    (let [h (Kernel.argument &k who 0) address (Kernel.argument &k who 1) len (Kernel.argument &k who 2)
+          t (Kernel.thing &k who h)]
+      (if (<= len 0)
+        (Answer.Give k (if (= len 0) 0 Call.wrong))
+        (match-ref (Thing.kind &t)
+          (Kind.Text) (let [n (write-text &k who address len)] (Answer.Give k n))
+          (Kind.File) (write-file k who h &t)
+          (Kind.End) (let [n (send &k who &t)] (Answer.Give k n))
+          _ (Answer.Give k Call.not-yours)))))
+
+  ; The other end takes it, see take!. Here it only waits for that, with memory that is there.
+  (sig send (Fn [(Ref Kernel) Int (Ref Thing)] Int))
+  (defn send [k who t]
+    (cond (not (Kernel.is-kind t Call.end false)) Call.not-yours
+          (not (reach! (Kernel.space k who) (Kernel.argument k who 1) (Int.min (Kernel.argument k who 2) 65536))) Call.wrong
+          (Kernel.has-end k @(Thing.what t) (- 1 @(Thing.side t))) later
+          Call.closed))
+
+  ; ------------------------------------------------------------ files
+
+  ; The folder and the path that are the first arguments of a call.
+  (deftype Path [folder Thing name (Array Byte)])
+  (sig path (Fn [(Ref Kernel) Int] (Result Path Int)))
+  (defn path [k who]
+    (let [t (Kernel.thing k who (Kernel.argument k who 0))]
+      (if (not (and (Kernel.is-kind &t Call.folder-kind false) (valid k &t)))
+        (Result.Err Call.not-yours)
+        (match (text-at k who (Kernel.argument k who 1) (Kernel.argument k who 2) 1024)
+          (Maybe.Nothing) (Result.Err Call.wrong)
+          (Maybe.Just name) (Result.Ok (Path.init t name))))))
+
+  (sig open (Fn [Kernel Int] Answer))
+  (defn open [k0 who]
+    (let [k k0 how (Kernel.argument &k who 3)]
+      (match (path &k who)
+        (Result.Err why) (Answer.Give k why)
+        (Result.Ok p)
+        (let [full @(Thing.full (Path.folder &p)) folder @(Thing.what (Path.folder &p))
+              place (Files.locate (Kernel.files &k) folder (Path.name &p))]
+          (do (when (and full (and (= place Call.missing) (/= how Call.to-read)))
+                (let [made (Files.make (replace! (Kernel.files &k) (the (Array File) [])) folder (Path.name &p) false)]
+                  (match made
+                    (Files.Made.At files at) (do (replace! (Kernel.files &k) files) (set! place at)))))
+              (cond (< place 0) (Answer.Give k place)
+                    @(File.folder (Array.nth (Kernel.files &k) place))
+                    (let [h (if (= how Call.to-read)
+                              (Kernel.give! &k who (Thing.init (Kind.Folder) place @(File.id (Array.nth (Kernel.files &k) place)) 0 full))
+                              Call.wrong)]
+                      (Answer.Give k h))
+                    (and (/= how Call.to-read) (not full)) (Answer.Give k Call.not-yours)
+                    (do (when (= how Call.to-write)
+                          (let [files (replace! (Kernel.files &k) (the (Array File) []))]
+                            (do (replace! (Kernel.files &k) (Files.empty files place)) ())))
+                        (let [h (let [f (Array.nth (Kernel.files &k) place)
+                                      start (if (= how Call.to-add) @(File.size f) 0)]
+                                  (Kernel.give! &k who (Thing.init (Kind.File) place @(File.id f) start (/= how Call.to-read))))]
+                          (Answer.Give k h)))))))))
+
+  ; Make a folder.
+  (sig make (Fn [Kernel Int] Answer))
+  (defn make [k0 who]
+    (let [k k0]
+      (match (path &k who)
+        (Result.Err why) (Answer.Give k why)
+        (Result.Ok p)
+        (if (not @(Thing.full (Path.folder &p)))
+          (Answer.Give k Call.not-yours)
+          (match (Files.make (replace! (Kernel.files &k) (the (Array File) [])) @(Thing.what (Path.folder &p)) (Path.name &p) true)
+            (Files.Made.At files at) (do (replace! (Kernel.files &k) files)
+                                         (Answer.Give k (Int.min at 0))))))))
+
+  (sig remove (Fn [Kernel Int] Answer))
+  (defn remove [k0 who]
+    (let [k k0]
+      (match (path &k who)
+        (Result.Err why) (Answer.Give k why)
+        (Result.Ok p)
+        (let [place (Files.locate (Kernel.files &k) @(Thing.what (Path.folder &p)) (Path.name &p))]
+          (cond (not @(Thing.full (Path.folder &p))) (Answer.Give k Call.not-yours)
+                (< place 0) (Answer.Give k place)
+                ; Not that folder itself: it is a name in the one above, which this app may not have.
+                (or (= place 0) (= place @(Thing.what (Path.folder &p)))) (Answer.Give k Call.wrong)
+                (and @(File.folder (Array.nth (Kernel.files &k) place)) (not (Files.is-empty (Kernel.files &k) place)))
+                (Answer.Give k Call.not-empty)
+                (let [files (replace! (Kernel.files &k) (the (Array File) []))]
+                  (do (replace! (Kernel.files &k) (Files.remove files place))
+                      (Answer.Give k 0))))))))
+
+  ; ------------------------------------------------------------ apps
+
+  ; A list of numbers in the memory of the app, of 8 bytes each.
+  (sig numbers-at (Fn [(Ref Kernel) Int Int Int] (Maybe (Array Int))))
+  (defn numbers-at [k who address count]
+    (match (if (and (>= count 0) (<= count Kernel.most-things)) (text-at k who address (* 8 count) 1024) (Maybe.Nothing))
+      (Maybe.Nothing) (Maybe.Nothing)
+      (Maybe.Just text)
+      (Maybe.Just (Array.map &(Array.range 0 count)
+                    (let [bytes &text]
+                      (fn [i] (Array.reduce &(Array.range 0 8) 0
+                                (fn [n j] (bit-or n (bit-shift-left (Byte.to-int @(Array.nth bytes (+ (* 8 @i) @j)))
+                                                                    (* 8 @j)))))))))))
+
+  ; One that may do less. For what has no less, that is the same.
+  (sig less (Fn [Thing] Thing))
+  (defn less [t] (do (Thing.set-full! &t false) t))
+
+  ; What an app gives with a number, that can be + 256.
+  (sig gift (Fn [(Ref Kernel) Int Int] Thing))
+  (defn gift [k who h]
+    (if (>= h 256) (less (Kernel.thing k who (- h 256))) (Kernel.thing k who h)))
+
+  (sig start (Fn [Kernel Int] Answer))
+  (defn start [k0 who]
+    (let [k k0]
+      (match (path &k who)
+        (Result.Err why) (Answer.Give k why)
+        (Result.Ok p)
+        (let [words (Path.name &p) end (String.find words &[0u8] 0)
+              file (if (< end 0) Call.wrong
+                     (Files.locate (Kernel.files &k) @(Thing.what (Path.folder &p)) &(String.slice words 0 end)))
+              room (Kernel.give! &k who (Thing.none))
+              rank (Int.max 0 (Int.min (Kernel.argument &k who 5) @(App.rank (Kernel.app &k who))))]
+          (cond (< file 0) (Answer.Give k file)
+                (< room 0) (Answer.Give k room)
+                (match (numbers-at &k who (Kernel.argument &k who 3) (Kernel.argument &k who 4))
+                  (Maybe.Nothing) (Answer.Give k Call.wrong)
+                  (Maybe.Just gifts)
+                  (let [things (Array.map &(Array.range 0 Kernel.most-things)
+                                 (let [all &k list &gifts]
+                                   (fn [i] (if (< @i (Array.length list)) (gift all who @(Array.nth list @i)) (Thing.none)))))]
+                    (match (Apps.start k file @words things rank)
+                      (Apps.Started.Now after id)
+                      (if (< id 0)
+                        (Answer.Give after id)
+                        (let [h (Kernel.give! &after who (Thing.init (Kind.App) id 0 0 true))]
+                          (Answer.Give after h)))))))))))
+
+  (sig wait (Fn [(Ref Kernel) Int] Int))
+  (defn wait [k who]
+    (let [t (Kernel.thing k who (Kernel.argument k who 0))]
+      (cond (Kernel.is-kind &t Call.ended false) @(Thing.what &t)
+            (Kernel.is-kind &t Call.app false) later
+            Call.not-yours)))
+
+  (sig stop (Fn [Kernel Int] Answer))
+  (defn stop [k who]
+    (let [t (Kernel.thing &k who (Kernel.argument &k who 0))
+          id (cond (Kernel.is-kind &t Call.app true) @(Thing.what &t)
+                   (Kernel.is-kind &t Call.apps true) (Kernel.argument &k who 1)
+                   -1)
+          other (Kernel.find &k id)]
+      (cond (= id -1) (Answer.Give k (if (Kernel.is-kind &t Call.ended false) 0 Call.not-yours))
+            (< other 0) (Answer.Give k Call.missing)
+            ; What is above it has to go on: the first app starts the shell again.
+            (> @(App.rank (Kernel.app &k other)) @(App.rank (Kernel.app &k who))) (Answer.Give k Call.not-yours)
+            (Answer.Give (Apps.end k other Call.stopped) 0))))
+
+  ; ------------------------------------------------------------ the rest
+
+  ; Two ends of a new channel. Those are only two things with the same number: when nobody has
+  ; one of them any more, that is what the other one sees.
+  (def last-channel 0)
+  (sig channel (Fn [(Ref Kernel) Int] Int))
+  (defn channel [k who]
+    (do (set! last-channel (+ last-channel 1))
+        (let [a (Kernel.give! k who (Thing.init (Kind.End) last-channel 0 0 true))
+              b (if (< a 0) a (Kernel.give! k who (Thing.init (Kind.End) last-channel 1 0 true)))]
+          (cond (< a 0) a
+                (< b 0) (do (Array.aset! (Kernel.things k who) a (Thing.none)) b)
+                (+ a (* 256 b))))))
+
+  (sig picture (Fn [(Ref Kernel) Int] Int))
+  (defn picture [k who]
+    (let [t (Kernel.thing k who (Kernel.argument k who 0)) address (Kernel.argument k who 1)
+          w (Kernel.argument k who 2) h (Kernel.argument k who 3) space (Kernel.space k who)]
+      (cond (not (Kernel.is-kind &t Call.screen false)) Call.not-yours
+            (= (Screen.picture-room w h) 0) Call.wrong
+            (not (reach! space address (* 4 (* w h)))) Call.wrong
+            (do (Console.hide! (Kernel.console k) true)
+                (Kernel.set-painter! k @(App.id (Kernel.app k who)))
+                (Space.picture space address w h)
+                0))))
+
+  (sig close (Fn [(Ref Kernel) Int Int] Int))
+  (defn close [k who h]
+    (if (Kernel.has-thing k who h)
+      (do (Array.aset! (Kernel.things k who) h (Thing.none))
+          (Kernel.set-changed! k true)                 ; maybe that was the last one of a channel
+          0)
+      Call.not-yours))
+
+  (sig seek (Fn [(Ref Kernel) Int Int Int] Int))
+  (defn seek [k who h place]
+    (let [t (Kernel.thing k who h)]
+      (cond (not (and (Kernel.is-kind &t Call.file false) (valid k &t))) Call.not-yours
+            (or (< place 0) (> place @(File.size (Array.nth (Kernel.files k) @(Thing.what &t))))) Call.wrong
+            (do (Thing.set-place! (Array.nth (Kernel.things k who) h) place) place))))
+
+  (sig size (Fn [(Ref Kernel) (Ref Thing)] Int))
+  (defn size [k t]
+    (if (and (Kernel.is-kind t Call.file false) (valid k t))
+      @(File.size (Array.nth (Kernel.files k) @(Thing.what t)))
+      Call.not-yours))
+
+  ; What does not change who owns what.
+  (sig simple (Fn [(Ref Kernel) Int Int] Int))
+  (defn simple [k who call]
+    (let [a (Kernel.argument k who 0) t (Kernel.thing k who a)]
+      (cond (= call Call.read) (read k who)
+            (= call Call.close) (close k who a)
+            (= call Call.wait) (wait k who)
+            (= call Call.channel) (channel k who)
+            (= call Call.send) (send k who &t)
+            (= call Call.receive) (receive k who)
+            (= call Call.sleep) (if (>= (Clock.now) a) 0 later)
+            (= call Call.clock) (Clock.now)
+            (= call Call.kind) (Thing.number &t)
+            (= call Call.size) (size k &t)
+            (= call Call.seek) (seek k who a (Kernel.argument k who 1))
+            (= call Call.copy) (let [new (gift k who a)]
+                                 (if (= (Thing.number &new) Call.nothing) Call.not-yours (Kernel.give! k who new)))
+            (= call Call.picture) (picture k who)
+            (= call Call.power) (if (Kernel.is-kind &t Call.machine false)
+                                  (do (Firmware.restart (= (Kernel.argument k who 1) 0)) 0)
+                                  Call.not-yours)
+            Call.wrong)))
+
+  ; Until when this call waits: at that moment it is over, whatever happened.
+  (sig until-of (Fn [(Ref Kernel) Int] Int))
+  (defn until-of [k who]
+    (let [call @(App.waits (Kernel.app k who))
+          until (cond (or (= call Call.read) (= call Call.receive)) (Kernel.argument k who 3)
+                      (= call Call.wait) (Kernel.argument k who 1)
+                      (= call Call.sleep) (Kernel.argument k who 0)
+                      0)]
+      (if (= until 0) Kernel.never until)))
+
+  ; Do what an app asks, or let it wait. This is also for one that waits already.
+  (sig answer (Fn [Kernel Int Int] Kernel))
+  (defn answer [k0 who call]
+    (match (cond (= call Call.exit) (let [code (bit-and (Kernel.argument &k0 who 0) 255)]
+                                      (Answer.Give (Apps.end k0 who code) 0))
+                 (= call Call.write) (write k0 who)
+                 (= call Call.open) (open k0 who)
+                 (= call Call.start) (start k0 who)
+                 (= call Call.stop) (stop k0 who)
+                 (= call Call.remove) (remove k0 who)
+                 (= call Call.folder) (make k0 who)
+                 (let [value (simple &k0 who call)] (Answer.Give k0 value)))
+      (Answer.Give k value)
+      (do (when (Kernel.busy &k who)
+            (let [app (Kernel.app &k who) waited (>= @(App.waits app) 0)]
+              (do (App.set-waits! app call)
+                  (if (and (= value later) (< (Clock.now) (until-of &k who)))
+                    (when (not waited) (Kernel.set-changed! &k true)) ; it may be what another one waits for
+                    (do (App.set-waits! app -1)
+                        (Space.set-register! (App.space app) 0
+                                             (cond (/= value later) value (= call Call.sleep) 0 Call.late)))))))
+          k))))

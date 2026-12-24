@@ -1,0 +1,163 @@
+; The loop: run an app until something happens, do something about that, and choose who goes on. It is all that the
+; kernel does, and nothing ever interrupts it.
+(defmodule Loop
+  (private turn-time rank-of choose interrupt keys drain settle next-moment fault step events idle)
+
+  (def turn-time 20000)                ; microseconds that an app goes on when others of its rank can run
+
+  ; The rank of an app that can run, or -1.
+  (sig rank-of (Fn [(Ref Kernel) Int] Int))
+  (defn rank-of [k who]
+    (match-ref (Array.nth (Kernel.slots k) who)
+      (Slot.Busy a) (if (< @(App.waits a) 0) @(App.rank a) -1)
+      (Slot.Free) -1))
+
+  ; The app with the highest rank, or -1 if they all wait. Of the same rank it is the first one
+  ; after `last`, and that one itself while its turn is not over.
+  (sig choose (Fn [(Ref Kernel) Int Bool] Int))
+  (defn choose [k last over]
+    (let [n (Array.length (Kernel.slots k)) best -1 rank -1 i (if over 1 0)]
+      (do (while (< i (if over (+ n 1) n))
+            (let [who (mod (+ last i) n) r (rank-of k who)]
+              (do (when (> r rank) (do (set! best who) (set! rank r)))
+                  (set! i (+ i 1)))))
+          best)))
+
+  ; Somebody pressed ctrl-c. That ends the app that got the keys last, if it got them with less than all of it.
+  ; Else it is a key like the others.
+  (sig interrupt (Fn [Kernel] Kernel))
+  (defn interrupt [k0]
+    (let [k k0 who 0 last -1 newest 0 full true]
+      (do (while (< who (Array.length (Kernel.slots &k)))
+            (do (when (Kernel.busy &k who)
+                  (let [id @(App.id (Kernel.app &k who)) things (Kernel.things &k who) i 0]
+                    (while (< i (Array.length things))
+                      (let [t (Array.nth things i)]
+                        (do (when (and (Kernel.is-kind t Call.keys false) (> id newest))
+                              (do (set! newest id) (set! last who) (set! full @(Thing.full t))))
+                            (set! i (+ i 1)))))))
+                (set! who (+ who 1))))
+          (if full
+            (Queue.put! (Kernel.keys &k) 3)
+            (do (Queue.clear! (Kernel.keys &k))
+                (set! k (Apps.end k last Call.stopped))))
+          k)))
+
+  ; Take what was typed. What there is no room for stays in the serial port.
+  (sig keys (Fn [Kernel] Kernel))
+  (defn keys [k0]
+    (let [k k0 b 0]
+      (do (while (and (>= b 0) (> (Queue.room (Kernel.keys &k)) 0))
+            (do (set! b (Serial.get))
+                (cond (= b 3) (set! k (interrupt k))
+                      (>= b 0) (Queue.put! (Kernel.keys &k) b)
+                      ())
+                (when (>= b 0) (Kernel.set-changed! &k true))))
+          k)))
+
+  ; Send text that waits, as far as the serial port takes it now.
+  (sig drain (Fn [(Ref Kernel)] Unit))
+  (defn drain [k]
+    (while (and (> (Queue.waiting (Kernel.out k)) 0) (Serial.ready))
+      (do (Serial.put (Int.to-byte (Queue.take! (Kernel.out k))))
+          (Kernel.set-changed! k true))))
+
+  ; The first moment that an app waits for.
+  (sig next-moment (Fn [(Ref Kernel)] Int))
+  (defn next-moment [k]
+    (let [who 0 first Kernel.never]
+      (do (while (< who (Array.length (Kernel.slots k)))
+            (do (when (and (Kernel.busy k who) (< (rank-of k who) 0)) (set! first (Int.min first (Answers.until-of k who))))
+                (set! who (+ who 1))))
+          (if (> (Queue.waiting (Kernel.out k)) 0) (Int.min first (+ (Clock.now) 1000)) first))))
+
+  ; Ask again for all that wait, until that changes nothing any more.
+  (sig settle (Fn [Kernel Int] Kernel))
+  (defn settle [k0 moment]
+    (let [k k0]
+      (do (drain &k)
+          (when (>= (Clock.now) moment) (Kernel.set-changed! &k true))
+          (while @(Kernel.changed &k)
+            (let [who 0]
+              (do (Kernel.set-changed! &k false)
+                  (set! k (keys k))
+                  (while (< who (Array.length (Kernel.slots &k)))
+                    (do (when (and (Kernel.busy &k who) (< (rank-of &k who) 0))
+                          (let [call @(App.waits (Kernel.app &k who))]
+                            (set! k (Answers.answer k who call))))
+                        (set! who (+ who 1))))
+                  (drain &k))))
+          k)))
+
+  (sig events (Fn [Kernel] Kernel))
+  (defn events [k0]
+    (let [k k0 what (Interrupts.next)]
+      (do (while (/= what 0)
+            (do (when (= what 2) (set! k (keys k)))
+                (set! what (Interrupts.next))))
+          k)))
+
+  ; The app did something that it cannot do, and the processor says what. Returns the code that it ends with, or -1
+  ; if it goes on: memory that it did not touch before is no mistake.
+  (sig fault (Fn [(Ref Space.Space) Int] Int))
+  (defn fault [space why]
+    (let [class (bit-and (bit-shift-right why 26) 63) memory (or (= class 0x24) (= class 0x20))
+          untouched (and memory (= (bit-and why 0x3C) 4))]
+      (cond (= class 1) (do (Space.set-register! space 32 (+ (Space.register space 32) 4)) -1) ; wfe or wfi: a pause
+            (and untouched (Answers.grow! space (Space.fault-address))) -1
+            (and untouched (>= (Space.pieces space) Answers.most-pieces)) Call.no-memory
+            (or memory (or (= class 0x22) (= class 0x26))) Call.bad-address
+            (and (= class 0x3C) (= (bit-and why 0xFF00) 0x5500)) (+ Call.trap (bit-and why 0xFF))
+            Call.bad-instruction)))
+
+  ; Run this app until something happens, at the latest at this moment.
+  (sig step (Fn [Kernel Int Int] Kernel))
+  (defn step [k who until]
+    (let [start (Clock.now) why (do (Clock.alarm until) (Space.enter (Kernel.space &k who)))]
+      (do (let [app (Kernel.app &k who)] (App.set-ran! app (+ @(App.ran app) (- (Clock.now) start))))
+          (cond (= why 0) (events k)
+                (= (bit-and (bit-shift-right why 26) 63) 0x15)
+                (let [call (Space.register (Kernel.space &k who) 8)] (Answers.answer k who call))
+                (let [code (fault (Kernel.space &k who) why)]
+                  (if (< code 0) k (Apps.end k who code)))))))
+
+  ; Everybody waits, so the processor does too.
+  (sig idle (Fn [Kernel Int] Kernel))
+  (defn idle [k until] (do (Clock.alarm until) (Interrupts.sleep) (events k)))
+
+  ; Before the machine stops: wait until all text is out.
+  (sig finish (Fn [(Ref Kernel)] Unit))
+  (defn finish [k] (while (> (Queue.waiting (Kernel.out k)) 0) (drain k)))
+
+  (sig run (Fn [Kernel] Unit))
+  (defn run [k0]
+    (let [k k0 last 0 over 0 moment 0 apps true]
+      (do (while apps
+        (do (set! k (settle k moment))
+            (set! moment (next-moment &k))
+            (let [now (Clock.now) who (choose &k last (>= now over))]
+              (cond (>= who 0) (do (when (or (/= who last) (>= now over)) (set! over (+ now turn-time)))
+                                   (set! last who)
+                                   (set! k (step k who (Int.min over moment))))
+                    (Array.reduce (Kernel.slots &k) false (fn [yes s] (or yes (match-ref s (Slot.Busy _) true (Slot.Free) false))))
+                    (set! k (idle k moment))
+                    (set! apps false)))))
+          (Kernel.tell! &k &(String.from-cstr "nothing left to run\n"))
+          (finish &k))))
+
+  ; Start the first app, with everything that there is. What the others have comes from that one.
+  (sig begin (Fn [] Unit))
+  (defn begin []
+    (let [k (Kernel.init (Array.map &(Array.range 0 63) (fn [i] (Slot.Free))) (Files.from-image)
+                         (Console.make) (Queue.make 1024) (Queue.make 16384) true 0)
+          name (String.from-cstr "init") file (Files.find (Kernel.files &k) &name)
+          kinds [(Kind.Keys) (Kind.Text) (Kind.Text) (Kind.Folder) (Kind.Folder) (Kind.Screen) (Kind.Apps) (Kind.Machine)]
+          things (Array.map &(Array.range 0 Kernel.most-things)
+                   (let [all &kinds]
+                     (fn [i] (if (< @i (Array.length all)) (Thing.init @(Array.nth all @i) 0 1 0 true) (Thing.none)))))]
+      (do (Kernel.tell! &k &(String.from-cstr "SlarpOS\n"))
+          (if (< file 0)
+            (do (Kernel.tell! &k &(String.from-cstr "there is no init\n")) (finish &k))
+            (match (Apps.start k file (Array.push-back name 0u8) things 10)
+              (Apps.Started.Now after id)
+              (if (< id 0) (println "init does not start") (run after))))))))

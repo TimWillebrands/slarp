@@ -1,0 +1,133 @@
+; This is safe code. All it can reach is the screen that main lends it.
+(use OS)
+
+(deftype Point [x Float64 y Float64 z Float64])
+(deftype Corner [x Int y Int u Int v Int])
+
+(defmodule Cube
+  (private pi sine cosine turn corner edge triangle texel faces points clear scene still turning)
+  (def width 320)
+  (def height 240)
+  (def pi 3.141592653589793)
+
+  ; There is no C library here to ask.
+  (sig sine (Fn [Float64] Float64))
+  (defn sine [angle]
+    (let [x angle]
+      (do (while (> x pi) (set! x (- x (* 2.0 pi))))
+          (while (< x (- 0.0 pi)) (set! x (+ x (* 2.0 pi))))
+          (let [term x sum x n 1.0]
+            (do (while (< n 20.0)
+                  (do (set! term (/ (* term (- 0.0 (* x x))) (* (+ n 1.0) (+ n 2.0))))
+                      (set! sum (+ sum term))
+                      (set! n (+ n 2.0))))
+                sum)))))
+  (sig cosine (Fn [Float64] Float64))
+  (defn cosine [x] (sine (+ x (/ pi 2.0))))
+
+  (sig points (Fn [] (Array Point)))
+  (defn points []
+    (Array.map &(Array.range 0 8)
+      (fn [i] (let [side (fn [bit] (if (= (bit-and (bit-shift-right @i bit) 1) 0) -1.0 1.0))]
+                (Point.init (side 0) (side 1) (side 2))))))
+
+  ; Four corners for each side, around it, so that a side that faces away goes the other way around.
+  (sig faces (Fn [] (Array Int)))
+  (defn faces [] [0 2 3 1  4 5 7 6  0 1 5 4  2 6 7 3  0 4 6 2  1 3 7 5])
+
+  (sig turn (Fn [(Ref Point) Float64 Float64] Point))
+  (defn turn [p a b]
+    (let [x (- (* @(Point.x p) (cosine a)) (* @(Point.z p) (sine a)))
+          z (+ (* @(Point.x p) (sine a)) (* @(Point.z p) (cosine a)))
+          y (- (* @(Point.y p) (cosine b)) (* z (sine b)))]
+      (Point.init x y (+ (* @(Point.y p) (sine b)) (* z (cosine b))))))
+
+  (sig corner (Fn [(Ref Point) Int Int] Corner))
+  (defn corner [p u v]
+    (let [depth (+ @(Point.z p) 4.0)]
+      (Corner.init (+ 160 (cast Int (/ (* @(Point.x p) 210.0) depth)))
+                   (+ 120 (cast Int (/ (* @(Point.y p) 210.0) depth))) u v)))
+
+  (sig edge (Fn [Int Int (Ref Corner) (Ref Corner)] Int))
+  (defn edge [x y a b]
+    (- (* (- @(Corner.x b) @(Corner.x a)) (- y @(Corner.y a))) (* (- @(Corner.y b) @(Corner.y a)) (- x @(Corner.x a)))))
+
+  ; The texture: tiles with a border, in the colour of its side. 15 bits for a colour, as there.
+  (sig texel (Fn [Int Int Int Int] Int))
+  (defn texel [u v color light]
+    (let [border (or (< (mod u 16) 2) (< (mod v 16) 2)) tile (= (mod (+ (/ u 16) (/ v 16)) 2) 0)
+          part (fn [shift] (let [c (bit-and (bit-shift-right color shift) 255)
+                                 lit (/ (* (cond border (/ c 3) tile c (/ (* c 3) 4)) light) 256)]
+                             (bit-shift-left (bit-and lit 0xF8) shift)))]
+      (bit-or (part 0) (bit-or (part 8) (part 16)))))
+
+  (sig triangle (Fn [(Ref (Array UInt32)) (Ref Corner) (Ref Corner) (Ref Corner) Int Int] Unit))
+  (defn triangle [picture a b c color light]
+    (let [area (edge @(Corner.x c) @(Corner.y c) a b)
+          least (fn [p q r] (Int.min p (Int.min q r))) most (fn [p q r] (Int.max p (Int.max q r)))
+          y (Int.max 0 (least @(Corner.y a) @(Corner.y b) @(Corner.y c)))
+          y-end (Int.min (- height 1) (most @(Corner.y a) @(Corner.y b) @(Corner.y c)))
+          x-start (Int.max 0 (least @(Corner.x a) @(Corner.x b) @(Corner.x c)))
+          x-end (Int.min (- width 1) (most @(Corner.x a) @(Corner.x b) @(Corner.x c)))]
+      (when (> area 0)
+        (while (<= y y-end)
+          (let [x x-start]
+            (do (while (<= x x-end)
+                  (let [wa (edge x y b c) wb (edge x y c a) wc (edge x y a b)]
+                    (do (when (and (>= wa 0) (and (>= wb 0) (>= wc 0)))
+                          (let [u (/ (+ (* wa @(Corner.u a)) (+ (* wb @(Corner.u b)) (* wc @(Corner.u c)))) area)
+                                v (/ (+ (* wa @(Corner.v a)) (+ (* wb @(Corner.v b)) (* wc @(Corner.v c)))) area)]
+                            (Array.aset! picture (+ (* y width) x) (cast UInt32 (texel u v color light)))))
+                        (set! x (+ x 1)))))
+                (set! y (+ y 1))))))))
+
+  (sig clear (Fn [(Ref (Array UInt32))] Unit))
+  (defn clear [picture]
+    (for [i 0 (Array.length picture)]
+      (Array.aset! picture i (cast UInt32 (+ 0x101018 (bit-and (/ i 5120) 0xF8))))))
+
+  (sig scene (Fn [(Ref (Array UInt32)) Float64] Unit))
+  (defn scene [picture time]
+    (let [all (Array.map &(points) (fn [p] (turn p time (* time 0.7)))) sides (faces)
+          colors [0xE05050 0x50B0E0 0xE0C050 0x60D080 0xB070E0 0xE08840]
+          depths (Array.map &(Array.range 0 6)
+                   (let [all &all sides &sides]
+                     (fn [f] (Array.reduce &(Array.range 0 4) 0.0
+                               (fn [sum i] (+ sum @(Point.z (Array.nth all @(Array.nth sides (+ (* 4 @f) @i))))))))))
+          order (Array.sort &(Array.range 0 6) (let [d &depths] (fn [a b] (> @(Array.nth d @a) @(Array.nth d @b)))))]
+      (do (clear picture)
+          (foreach [f &order]
+            (let [at (let [all &all sides &sides] (fn [i] (Array.nth all @(Array.nth sides (+ (* 4 @f) i)))))
+                  a (corner (at 0) 0 0) b (corner (at 1) 63 0) c (corner (at 2) 63 63) d (corner (at 3) 0 63)
+                  light (Int.min 256 (Int.max 60 (cast Int (- 90.0 (* 45.0 @(Array.nth &depths @f))))))
+                  color @(Array.nth &colors @f)]
+              (do (triangle picture &a &c &b color light) (triangle picture &a &d &c color light)))))))
+
+  ; Only this frame. It stays until the app is stopped.
+  (sig still (Fn [(Ref Screen.Screen) Int] (Result Int Problem)))
+  (defn still [screen n]
+    (let [picture (Array.map &(Array.range 0 (* width height)) (fn [i] 0u32))]
+      (do (scene &picture (* (cast Float64 n) 0.04))
+          (try [_ (Screen.show screen &picture width height)]
+            (do (while true (Clock.sleep (+ (Clock.now) 1000000))) (Result.Ok 0))))))
+
+  ; Draw this many frames, 30 in each second. Returns how long one took.
+  (sig run (Fn [(Ref Screen.Screen) Int] (Result Int Problem)))
+  (defn run [screen frames]
+    (if (< frames 0) (still screen (- 0 frames)) (turning screen frames)))
+
+  (sig turning (Fn [(Ref Screen.Screen) Int] (Result Int Problem)))
+  (defn turning [screen frames]
+    (let [picture (Array.map &(Array.range 0 (* width height)) (fn [i] 0u32)) n 0 busy 0 going true
+          next (Clock.now) wrong (the (Result Int Problem) (Result.Ok 0))]
+      (do (while (and going (< n frames))
+            (let [start (Clock.now)]
+              (do (scene &picture (* (cast Float64 n) 0.04))
+                  (match (Screen.show screen &picture width height)
+                    (Result.Ok _) ()
+                    (Result.Err why) (do (set! wrong (Result.Err why)) (set! going false)))
+                  (set! n (+ n 1))
+                  (set! busy (+ busy (- (Clock.now) start)))
+                  (set! next (Int.max (+ next 33333) (Clock.now)))
+                  (Clock.sleep next))))
+          (match wrong (Result.Ok _) (Result.Ok (/ busy (* 1000 (Int.max n 1)))) (Result.Err why) (Result.Err why))))))

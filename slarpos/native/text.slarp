@@ -1,0 +1,122 @@
+; The MLIR that the compiler wrote, and how to read it. This is not a reader of all MLIR: it knows the lines that
+; src/ writes, one operation on each, and stops at anything else.
+(register out-exit (Fn [Int] Unit) "exit")
+(register out-write (Fn [Int (Ptr Byte) Int] Int) "write")
+(register in-read (Fn [Int (Ptr Byte) Int] Int) "read")
+
+(defmodule Text
+  (def most 50000000)
+  (def text (static Byte 50000100))
+  (def len 0)
+  (def tail 0)                         ; behind the text: names that the back end itself brings
+  (def at 0)                           ; where we are
+
+  (sig size-of (Fn [(Ptr Byte)] Int))
+  (defn size-of [s] (let [n 0] (do (while (/= (Pointer.get s n) 0u8) (set! n (+ n 1))) n)))
+
+  (sig say (Fn [(Ptr Byte)] Unit))
+  (defn say [s] (do (out-write 2 s (size-of s)) ()))
+
+  ; Stop, with the line that we are in.
+  (sig stop (Fn [(Ptr Byte)] Unit))
+  (defn stop [why]
+    (let [from at end at]
+      (do (while (and (> from 0) (/= (Pointer.get text (- from 1)) \newline)) (set! from (- from 1)))
+          (while (and (< end len) (/= (Pointer.get text end) \newline)) (set! end (+ end 1)))
+          (say "native: ") (say why) (say ": ")
+          (out-write 2 (Pointer.add text from) (- end from))
+          (say "\n")
+          (out-exit 1))))
+
+  (sig check-room (Fn [Int Int] Unit))
+  (defn check-room [n limit] (when (>= n limit) (stop "too much of something in this program")))
+
+  (sig read-all (Fn [Int (Ptr Byte) Int] Int))
+  (defn read-all [fd to room]
+    (let [n 1 total 0]
+      (do (while (> n 0)
+            (do (set! n (in-read fd (Pointer.add to total) (- room total)))
+                (when (> n 0) (set! total (+ total n)))))
+          (when (< n 0) (stop "cannot read"))
+          (check-room total room)
+          total)))
+
+  (sig now (Fn [] Byte))
+  (defn now [] (Pointer.get text at))
+
+  (sig spaces (Fn [] Unit))
+  (defn spaces [] (while (= (now) \space) (set! at (+ at 1))))
+
+  (sig next-line (Fn [] Unit))
+  (defn next-line []
+    (do (while (and (< at len) (/= (now) \newline)) (set! at (+ at 1)))
+        (set! at (+ at 1))))
+
+  (sig sees (Fn [(Ptr Byte)] Bool))
+  (defn sees [s]
+    (let [i 0]
+      (do (while (and (/= (Pointer.get s i) 0u8) (= (Pointer.get s i) (Pointer.get text (+ at i)))) (set! i (+ i 1)))
+          (= (Pointer.get s i) 0u8))))
+
+  ; Skip this text, if it is here.
+  (sig take (Fn [(Ptr Byte)] Bool))
+  (defn take [s] (if (sees s) (do (set! at (+ at (size-of s))) true) false))
+
+  (sig must (Fn [(Ptr Byte)] Unit))
+  (defn must [s] (do (spaces) (when (not (take s)) (stop s)) (spaces)))
+
+  (sig is-digit (Fn [Byte] Bool))
+  (defn is-digit [c] (and (>= c \0) (<= c \9)))
+
+  ; A number in decimal, with a sign.
+  (sig integer (Fn [] Int))
+  (defn integer []
+    (let [minus (take "-") n 0]
+      (do (when (not (is-digit (now))) (stop "no number"))
+          (while (is-digit (now)) (do (set! n (+ (* n 10) (- (cast Int (now)) 48))) (set! at (+ at 1))))
+          (if minus (- 0 n) n))))
+
+  (sig hex-digit (Fn [Byte] Int))
+  (defn hex-digit [c]
+    (cond (is-digit c) (- (cast Int c) 48)
+          (and (>= c \A) (<= c \F)) (- (cast Int c) 55)
+          (and (>= c \a) (<= c \f)) (- (cast Int c) 87)
+          -1))
+
+  ; A name starts with % and goes on until something that cannot be in one. Skips it, and leaves where it was.
+  (def name-at 0)
+  (def name-len 0)
+  (sig is-name (Fn [Byte] Bool))
+  (defn is-name [c]
+    (or (or (is-digit c) (or (and (>= c \a) (<= c \z)) (and (>= c \A) (<= c \Z)))) (or (= c \_) (or (= c \.) (or (= c \$) (= c \-))))))
+  (sig name (Fn [] Unit))
+  (defn name []
+    (do (spaces)
+        (when (/= (now) \%) (stop "no value"))
+        (set! at (+ at 1))
+        (set! name-at at)
+        (while (is-name (now)) (set! at (+ at 1)))
+        (set! name-len (- at name-at))))
+
+  ; The same for @"a symbol", without its quotes.
+  (sig symbol (Fn [] Unit))
+  (defn symbol []
+    (do (spaces)
+        (when (not (take "@\"")) (stop "no symbol"))
+        (set! name-at at)
+        (while (/= (now) \") (set! at (+ at 1)))
+        (set! name-len (- at name-at))
+        (set! at (+ at 1))))
+
+  (sig hash (Fn [Int Int] Int))
+  (defn hash [from size]
+    (let [h 5381 i 0]
+      (do (while (< i size)
+            (do (set! h (+ (* h 33) (cast Int (Pointer.get text (+ from i))))) (set! i (+ i 1))))
+          (bit-and (bit-xor h (bit-shift-right h 17)) 0x7FFFFFFFFFFFFFF))))
+
+  (sig same (Fn [Int Int Int] Bool))
+  (defn same [a b size]
+    (let [i 0]
+      (do (while (and (< i size) (= (Pointer.get text (+ a i)) (Pointer.get text (+ b i)))) (set! i (+ i 1)))
+          (= i size)))))

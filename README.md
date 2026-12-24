@@ -1,7 +1,7 @@
 # Slarp
 
 A [Carp](https://github.com/carp-lang/Carp)-inspired Lisp that compiles to
-[MLIR](https://mlir.llvm.org/), meant to eventually boot as an OS. Right now it
+[MLIR](https://mlir.llvm.org/), and [boots as an OS](slarpos/README.md) that compiles itself. It
 is small, self-hosted and statically typed, with Carp's central idea in place:
 memory is managed at compile time through ownership and borrowing, without a
 garbage collector.
@@ -15,6 +15,7 @@ garbage collector.
 | `std/` | The standard library, also in Slarp |
 | `docs/` | The documentation |
 | `examples/` | Small programs that use it |
+| `slarpos/` | [SlarpOS](slarpos/README.md): an operating system for the Raspberry Pi 4, kernel and apps in Slarp |
 
 Needs only an LLVM with MLIR (`brew install llvm`). Make the first `./slarp` once per clone:
 
@@ -35,6 +36,7 @@ From there Slarp builds itself, with [`nob.slarp`](nob.slarp) after
 ./nob.slarp mutants    # check that the tests notice broken checker rules
 ./nob.slarp docs-test  # check the examples in the documentation
 ./nob.slarp lean       # check the proof, compare compiler and model (needs elan)
+./nob.slarp os-test    # build SlarpOS and try it in the emulator (needs lld and qemu)
 ```
 
 And runs programs:
@@ -42,6 +44,7 @@ And runs programs:
 ```sh
 ./slarp examples/primes.slarp 60                # as a script
 ./slarp com examples/primes.slarp -o primes     # or as an executable
+./slarpos/build.slarp run                       # or a whole system, in QEMU
 ```
 
 Start a program with `#!/usr/bin/env slarp` and it is a script of its own, if `slarp` is in

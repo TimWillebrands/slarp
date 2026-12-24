@@ -1,0 +1,144 @@
+; The types: how large a value is, and where its fields are.
+(defmodule Type
+  (use Text)
+  (def most 20000)
+  (def kind (static Int 20000))
+  (def size (static Int 20000))
+  (def align (static Int 20000))
+  (def first (static Int 20000))       ; of a struct: its first field in `field`. Of an array: what is in it
+  (def count (static Int 20000))
+  (def field (static Int 100000))      ; the type of each field
+  (def place (static Int 100000))      ; and where it starts
+  (def types 0)
+  (def fields 0)
+
+  (def integer-kind 1)                 ; also a pointer: size is what it is in memory, 1 for i1
+  (def float-kind 2)
+  (def struct-kind 3)
+  (def array-kind 4)
+  (def wide-kind 5)                    ; i1152: show of a float counts in those
+  (def unit-kind 6)
+
+  (def unit 0) (def i1 1) (def i8 2) (def i16 3) (def i32 4) (def i64 5) (def f32 6) (def f64 7) (def ptr 8) (def wide 9)
+
+  ; The types that were read already, by their text.
+  (def table-size 65536)
+  (def known (static Int 65536))
+  (def known-at (static Int 65536))
+  (def known-len (static Int 65536))
+
+  (sig add (Fn [Int Int Int] Int))
+  (defn add [k s a]
+    (do (check-room types most)
+        (Pointer.set! kind types k)
+        (Pointer.set! size types s)
+        (Pointer.set! align types a)
+        (set! types (+ types 1))
+        (- types 1)))
+
+  (sig open (Fn [] Unit))
+  (defn open []
+    (do (add unit-kind 0 1)
+        (add integer-kind 1 1) (add integer-kind 1 1) (add integer-kind 2 2) (add integer-kind 4 4) (add integer-kind 8 8)
+        (add float-kind 4 4) (add float-kind 8 8) (add integer-kind 8 8) (add wide-kind 144 8)
+        ()))
+
+  (sig round (Fn [Int Int] Int))
+  (defn round [n a] (* a (/ (+ n (- a 1)) a)))
+
+  ; Is it a value that fits in a register?
+  (sig is-scalar (Fn [Int] Bool))
+  (defn is-scalar [t] (<= (Pointer.get kind t) float-kind))
+
+  ; Where the type that starts here ends.
+  (sig end (Fn [] Int))
+  (defn end []
+    (let [i at depth 0 going true]
+      (do (while going
+            (let [c (Pointer.get text i)]
+              (do (cond (or (= c \<) (= c \()) (set! depth (+ depth 1))
+                        (or (= c \>) (= c \))) (set! depth (- depth 1))
+                        ())
+                  (if (or (< depth 0) (and (= depth 0) (or (= c \,) (or (= c \space) (or (= c \:) (or (= c \newline) (= c \{)))))))
+                    (set! going false)
+                    (set! i (+ i 1))))))
+          i)))
+
+  ; Read a type. Inside < > the !llvm. in front can be left out.
+  (sig read (Fn [] Int))
+  (defn read []
+    (do (spaces)
+        (let [from at size (- (end) at) h (mod (hash from size) table-size)]
+          (do (while (and (/= (Pointer.get known-len h) 0)
+                          (not (and (= (Pointer.get known-len h) size) (same (Pointer.get known-at h) from size))))
+                (set! h (mod (+ h 1) table-size)))
+              (when (= (Pointer.get known-len h) 0)
+                (let [t (make)]
+                  (do (while (/= (Pointer.get known-len h) 0) (set! h (mod (+ h 1) table-size))) ; a part may have come here
+                      (Pointer.set! known h t)
+                      (Pointer.set! known-at h from)
+                      (Pointer.set! known-len h size))))
+              (set! at (+ from size))
+              (Pointer.get known h)))))
+
+  (sig make (Fn [] Int))
+  (defn make []
+    (do (take "!llvm.")
+        (cond (take "ptr") ptr
+              (take "i64") i64
+              (take "i1152") wide
+              (take "i16") i16
+              (take "i1") i1
+              (take "i8") i8
+              (take "i32") i32
+              (take "f32") f32
+              (take "f64") f64
+              (take "()") unit
+              (take "array<")
+              (let [n (integer) element (do (must "x") (read)) t (add array-kind (* n (Pointer.get size element)) (Pointer.get align element))]
+                (do (Pointer.set! first t element) (Pointer.set! count t n) t))
+              (take "struct<(")
+              (let [part (static-fields) n 0]
+                (do (while (not (take ")>"))
+                      (do (check-room n 200)
+                          (Pointer.set! part n (read))
+                          (set! n (+ n 1))
+                          (take ", ")))
+                    (set! open-parts (- open-parts 1))
+                    (struct part n)))
+              (do (stop "a type that is not known") 0))))
+
+  ; The fields of the structs that are being read: one can be in another.
+  (def parts (static Int 6400))
+  (def open-parts 0)
+  (sig static-fields (Fn [] (Ptr Int)))
+  (defn static-fields []
+    (do (check-room open-parts 32) (set! open-parts (+ open-parts 1)) (Pointer.add parts (* 200 (- open-parts 1)))))
+
+  (sig struct (Fn [(Ptr Int) Int] Int))
+  (defn struct [part n]
+    (let [t (add struct-kind 0 1) i 0 to 0 most-align 1]
+      (do (Pointer.set! first t fields)
+          (Pointer.set! count t n)
+          (while (< i n)
+            (let [f (Pointer.get part i) a (Pointer.get align f)]
+              (do (check-room fields 100000)
+                  (set! to (round to a))
+                  (Pointer.set! field fields f)
+                  (Pointer.set! place fields to)
+                  (set! fields (+ fields 1))
+                  (set! to (+ to (Pointer.get size f)))
+                  (when (> a most-align) (set! most-align a))
+                  (set! i (+ i 1)))))
+          (Pointer.set! align t most-align)
+          (Pointer.set! size t (round to most-align))
+          t)))
+
+  ; The type of part i of a struct or an array, and where it starts.
+  (sig part-type (Fn [Int Int] Int))
+  (defn part-type [t i] (if (= (Pointer.get kind t) struct-kind) (Pointer.get field (+ (Pointer.get first t) i)) (Pointer.get first t)))
+  (sig part-place (Fn [Int Int] Int))
+  (defn part-place [t i]
+    (if (= (Pointer.get kind t) struct-kind)
+      (Pointer.get place (+ (Pointer.get first t) i))
+      (* i (Pointer.get size (Pointer.get first t))))))
