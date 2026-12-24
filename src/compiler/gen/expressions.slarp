@@ -1,8 +1,8 @@
 ; Code for expressions: checks types and ownership, and writes MLIR.
 (defmodule Gen.Expressions
   (use Tables Output Diagnostics Nodes Numbers Types Infer.Errors Infer.Expressions Instructions
-       Scope Ownership Arrays Forms Closures Instances)
-  (private gen-string gen-symbol gen-copy gen-discard gen-loop)
+       Scope Ownership Drops Arrays Forms Closures Instances)
+  (private gen-string gen-symbol gen-copy gen-discard gen-loop shift-count)
 
   ; gen returns a value id. Arguments `a` are the first argument node.
 
@@ -94,6 +94,7 @@
     (let [r (gen x)]
       (do (when (not (is-ref (type-of r)))
             (die-type (line-of n) "expected a reference, got " (type-of r)))
+          (note-copy (ty-arg (type-of r)) (line-of n))
           (let [v (emit-copy r (ty-arg (type-of r)))] (do (absorb-inner v r) v)))))
 
   (sig gen-the (Fn [Int Int] Int))
@@ -242,6 +243,7 @@
                     (widen-local e v)
                     (emit-drop (Pointer.get env-val e) (type-of v))
                     (emit-store v (Pointer.get env-val e))
+                    (Pointer.set! env-kept e false)
                     (Pointer.set! env-moved e false))
                 (and (< e 0) (= (Pointer.get sym-kind s) g-var))
                 (do (expect v t (line-of n))
@@ -259,6 +261,34 @@
           (or (known-term x) (known-term y)) t-int
           x))
 
+  ; The operators on the bits of an integer that take two of them.
+  (sig bit-op (Fn [Int] Bool))
+  (defn bit-op [s]
+    (or (or (sym-is s "bit-and") (or (sym-is s "bit-or") (sym-is s "bit-xor")))
+        (or (sym-is s "bit-shift-left") (sym-is s "bit-shift-right"))))
+
+  ; How far to shift: y modulo the width of t, which is a power of two. LLVM
+  ; leaves a shift by the width or more open, and then anything may happen.
+  (sig shift-count (Fn [Int Int] Int))
+  (defn shift-count [t y]
+    (emit-binary t "arith.andi" "" y (emit-const t (- (Pointer.get num-bits t) 1))))
+
+  ; LLVM leaves it open what happens when the divisor y is 0, or when the smallest
+  ; number of a signed type is divided by -1, and then anything may. Safe code
+  ; stops there, as it does at an index outside an array.
+  (sig emit-divisible (Fn [Int Int Int] Unit))
+  (defn emit-divisible [t x y]
+    (let [bad (emit-binary t-bool "arith.cmpi " "eq," y (emit-const t 0))]
+      (do (when (signed-int t)
+            (let [least (emit-binary t "arith.shli" "" (emit-const t 1)
+                                     (emit-const t (- (Pointer.get num-bits t) 1)))
+                  over (emit-binary t-bool "arith.andi" ""
+                                    (emit-binary t-bool "arith.cmpi " "eq," x least)
+                                    (emit-binary t-bool "arith.cmpi " "eq," y (emit-const t -1)))]
+              (set! bad (emit-binary t-bool "arith.ori" "" bad over))))
+          (emit-if bad)
+          (emit "    \"llvm.intr.trap\"() : () -> ()\n  }\n"))))
+
   (sig gen-arith (Fn [Int Int Int] Int))
   (defn gen-arith [n a h]
     (do (arity n 2)
@@ -266,16 +296,35 @@
           (do (expect x t (line-of n))
               (expect y t (line-of n))
               (when (and (sym-is h "mod") (floating t)) (die (line-of n) "mod needs integers"))
+              (when (and (bit-op h) (floating t)) (die (line-of n) "bit operations need integers"))
+              (when (and (and (Pointer.get node-safe (value n)) (not (floating t)))
+                         (or (sym-is h "/") (sym-is h "mod")))
+                (emit-divisible t x y))
               (emit-binary t
                 (cond (sym-is h "+") "arith.add"
                       (sym-is h "-") "arith.sub"
                       (sym-is h "*") "arith.mul"
                       (sym-is h "/") "arith.div"
-                      "arith.rem")
+                      (sym-is h "mod") "arith.rem"
+                      (sym-is h "bit-and") "arith.and"
+                      (sym-is h "bit-or") "arith.or"
+                      (sym-is h "bit-xor") "arith.xor"
+                      (sym-is h "bit-shift-left") "arith.shl"
+                      "arith.shr")
                 (cond (floating t) "f"
-                      (or (sym-is h "/") (sym-is h "mod")) (if (signed-int t) "si" "ui")
+                      (or (or (sym-is h "/") (sym-is h "mod")) (sym-is h "bit-shift-right"))
+                      (if (signed-int t) "si" "ui")
                       "i")
-                x y)))))
+                x
+                (if (or (sym-is h "bit-shift-left") (sym-is h "bit-shift-right")) (shift-count t y) y))))))
+
+  ; Every bit the other way round.
+  (sig gen-bit-not (Fn [Int Int] Int))
+  (defn gen-bit-not [n a]
+    (let [x (gen a) t (arithmetic-type (type-of x) (type-of x))]
+      (do (expect x t (line-of n))
+          (when (floating t) (die (line-of n) "bit operations need integers"))
+          (emit-binary t "arith.xori" "" x (emit-const t -1)))))
 
   ; IEEE comparisons are ordered except for /=, which is true for NaN.
   (sig gen-compare (Fn [Int Int (Ptr Byte) Bool] Int))
@@ -330,6 +379,24 @@
           (expect i t-int (line-of n))
           (emit-element p i (ty-arg t) t))))
 
+  ; The address in a pointer, as a number.
+  (sig gen-address (Fn [Int Int] Int))
+  (defn gen-address [n a]
+    (let [p (gen a) v 0]
+      (do (when (/= (ty-kind (type-of p)) ty-ptr)
+            (die-type (line-of n) "expected a pointer, got " (type-of p)))
+          (set! v (fresh t-int))
+          (emit "llvm.ptrtoint ") (emit-val p) (emit " : !llvm.ptr to i64\n")
+          v)))
+
+  ; a = what is there, address. A pointer to that address, whatever is there.
+  (sig gen-pointer-at (Fn [Int Int] Int))
+  (defn gen-pointer-at [n a]
+    (let [t (make-type ty-ptr (parse-pointee a)) i (gen-as (next a) t-int (line-of n))
+          v (fresh t)]
+      (do (emit "llvm.inttoptr ") (emit-val i) (emit " : i64 to !llvm.ptr\n")
+          v)))
+
   ; Raw memory has no owner, so managed values cannot go through it. Nor can what
   ; borrows, as nobody would know from where.
   (sig check-raw (Fn [Int Int] Unit))
@@ -337,14 +404,15 @@
     (do (when (managed t) (die-type (line-of n) "needs an owner, cannot be used here: " t))
         (when (borrows t) (die-type (line-of n) "holds a reference, cannot be used here: " t))))
 
-  (sig gen-pointer-get (Fn [Int Int] Int))
-  (defn gen-pointer-get [n a]
+  (sig gen-pointer-get (Fn [Int Int Bool] Int))
+  (defn gen-pointer-get [n a volatile]
     (let [p (gen-offset n a) t (ty-arg (type-of p))]
-      (do (check-raw n t) (emit-load p t))))
+      (do (check-raw n t) (if volatile (emit-load-volatile p t) (emit-load p t)))))
 
-  (sig gen-pointer-set (Fn [Int Int] Int))
-  (defn gen-pointer-set [n a]
+  (sig gen-pointer-set (Fn [Int Int Bool] Int))
+  (defn gen-pointer-set [n a volatile]
     (let [p (gen-offset n a) t (ty-arg (type-of p))]
       (do (check-raw n t)
-          (emit-store (gen-as (next (next a)) t (line-of n)) p)
+          (let [v (gen-as (next (next a)) t (line-of n))]
+            (if volatile (emit-store-volatile v p) (emit-store v p)))
           0))))

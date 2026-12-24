@@ -1,0 +1,96 @@
+; A host that gives safe code a directory and a program, and what that code can do
+; with them. It is tests/safe/agent.slarp, which tries to get out.
+(include "../std/std.slarp") ; tests/std.slarp is something else
+(include "../std/system.slarp")
+(include-safe "safe/agent.slarp")
+
+(register c-getpid (Fn [] Int32) "getpid")
+
+(defn str [c] (String.from-cstr c))
+(defn title [name] (do (print "-- ") (println name)))
+
+(defn read-in [base name]
+  (match (read-file (Array.unsafe-raw &(Array.push-back (String.append-cstr @base name) 0u8)))
+    (Maybe.Just text) text
+    (Maybe.Nothing) (str "nothing")))
+
+; The last number that the system gives when a lot is opened: higher if anything still was.
+(defn free-handle []
+  (let [handles (Array.map &(Array.range 0 40) (fn [i] (Int.from-c-int (c-open "tests" 0))))]
+    (do (foreach [fd &handles] (c-close @fd)) @(Array.nth &handles 39))))
+
+(defn go [base work]
+  (do (title "what it is for")
+      (println-show &(Agent.summarise work))
+      (println-show &(read-in base "/work/summary.txt"))
+      (println-show work) ; nobody looks inside
+
+      (title "paths")
+      (Agent.wander work)
+      (println-show &(read-in base "/new.txt"))
+
+      (title "links")
+      (Agent.follow work)
+      (println-show &(read-in base "/secret.txt")) ; still what it was
+
+      (title "narrower")
+      (Agent.narrow work)
+
+      (title "read only")
+      (println-show &(try [r (Files.read-only work)] (Agent.summarise &r)))
+
+      (title "a link that is put there afterwards")
+      ; It was opened when `in` was a directory. Then that name becomes a link to the outside.
+      (match (Files.under work "in")
+        (Result.Ok in)
+        (do (run mv (String.append-cstr @base "/work/in") (String.append-cstr @base "/moved"))
+            (run ln -s ".." (String.append-cstr @base "/work/in"))
+            (println-show &(Agent.length work &(str "in/secret.txt")))
+            ; What it was given is a directory and not a path: it is still that one, elsewhere.
+            (println-show &(Agent.length &in &(str "deep.txt")))
+            (println-show &(Agent.length &in &(str "../secret.txt"))))
+        (Result.Err why) (println-show &why))
+
+      (title "what it does not stop")
+      ; A hard link is not a link to something else: it is that file, under another name.
+      (run ln (String.append-cstr @base "/secret.txt") (String.append-cstr @base "/work/hard.txt"))
+      (println-show &(Files.read work "hard.txt"))))
+
+(defn programs []
+  (let [any (Programs.any)]
+    (do (title "programs")
+        (match (Programs.only &any (sh echo))
+          (Result.Ok echo) (do (println-show &echo) (Agent.start &echo))
+          (Result.Err why) (println-show &why))
+        (println-show &(Agent.fail-with &any))
+        (println-show &(Agent.stdin-of &any)) ; it gets none, and does not wait for ours
+        (println-show &(Agent.missing &any)))))
+
+(defn main []
+  (let [base (String.append (str "build/capabilities-") &(Int.to-string (cast Int (c-getpid))))]
+    (do (run sh -c "set -e; mkdir -p $0/work/in; cd $0; printf 'some notes, and more\n' > work/notes.txt
+printf secret > secret.txt; printf deep > work/in/deep.txt; ln -s ../secret.txt work/link.txt
+ln -s .. work/linked; ln -s ../.. work/in/up; ln -s loop work/loop" @&base)
+        (match (Files.open &(String.append-cstr @&base "/work"))
+          (Result.Ok work) (go &base &work)
+          (Result.Err why) (println-show &why))
+        (programs)
+        (title "opening")
+        (println-show &(try [f (Files.open "build/no-such-directory")] (Files.read &f "x")))
+        (println-show &(try [f (Files.open "tests/capabilities.slarp")] (Files.read &f "x")))
+        (println-show &(try [f (Files.open "")] (Files.read &f "x")))
+        ; Every handle was closed again: the next ones have the same numbers as before.
+        (let [before (free-handle)]
+          (do (for [i 0 10]
+                (match (try [w (Files.open &(String.append-cstr @&base "/work")) _ (Files.write &w "again.txt" &(str "x"))
+                             d (Files.open "tests")
+                             e (Files.under &d "safe") r (Files.read-only &e)]
+                         (do (Files.read &r "helper.slarp") (Files.read &r "no") (Files.under &r "no") (Files.read &r "no/no")))
+                  (Result.Ok _) (println "?")
+                  (Result.Err _) ()))
+              (Programs.output &(Programs.any) (sh true))
+              (println (if (= (free-handle) before) "all closed" "something is still open"))))
+        (println-show &(try [d (Files.open "tests") e (Files.under &d "safe") t (Files.read &e "helper.slarp")]
+                         (Result.Ok (> (Array.length &t) 0))))
+        (run rm -rf @&base)
+        0)))

@@ -1,7 +1,7 @@
 ; The values that macros work with: the nodes of the reader.
 (defmodule Expand.Values
-  (use Tables Output Diagnostics Nodes Reader Numbers Source State Names Eval Infer.Terms)
-  (private mx-down dy-print-char dy-print-text dy-is-decimal dy-print emit-text)
+  (use Tables Output Diagnostics Nodes Reader Numbers Source State Names Guard Eval Infer.Terms)
+  (private dy-print-char dy-print-text dy-is-decimal dy-print emit-text)
 
   ; A copy of node n alone, with nothing after it.
   (sig mx-cell (Fn [Int] Int))
@@ -11,6 +11,8 @@
           (Pointer.set! node-type c (Pointer.get node-type n)) ; of a number
           (Pointer.set! node-ctx c (Pointer.get node-ctx n))
           (Pointer.set! node-mark c (Pointer.get node-mark n))
+          (Pointer.set! node-lent c (Pointer.get node-lent n))
+          (when (Pointer.get node-safe n) (Pointer.set! node-safe c true))
           c)))
 
   ; A value can be deeper than any source: a macro builds it in a loop. Going
@@ -19,6 +21,12 @@
   (defn mx-down [n]
     (do (set! mx-depth (+ mx-depth 1))
         (when (> mx-depth max-nesting) (die (line-of n) "nested too deeply"))))
+
+  ; One more form is looked at, in a value that can hold the same list many times.
+  (sig dy-step (Fn [] Unit))
+  (defn dy-step []
+    (do (set! dy-steps (+ dy-steps 1))
+        (check-room dy-steps max-dy-steps)))
 
   ; A copy of n and all that is in it, as part of what the expansion at hand
   ; makes. On this line, unless that is negative. A name of the macro is from
@@ -154,8 +162,7 @@
   (defn dy-equal [a b]
     (let [k (kind a) same true]
       (do (mx-down a)
-          (set! dy-steps (+ dy-steps 1))
-          (check-room dy-steps max-dy-steps)
+          (dy-step)
           (set! same
                 (cond (/= k (kind b)) false
                       (or (= k k-str) (= k k-number))
@@ -239,15 +246,19 @@
       (do (dy-print x)
           (text-end)
           (let [s (new-node k-str off mx-line)]
-            (do (Pointer.set! node-len s (- src-len off)) s)))))
+            (do (Pointer.set! node-len s (- src-len off))
+                (when (any-safe x) (Pointer.set! node-safe s true))
+                s)))))
 
   ; (Symbol.concat a b ...): one symbol from the names, numbers and strings.
   (sig dy-concat (Fn [Int Int Int] Int))
   (defn dy-concat [n base argc]
-    (let [off (text-begin) i 0 first (Pointer.get dy-stack base)]
+    (let [off (text-begin) i 0 first (Pointer.get dy-stack base) safe false lent 0]
       (do (while (< i argc)
             (let [v (Pointer.get dy-stack (+ base i)) k (kind v)]
-              (do (cond (= k k-sym) (text-sym (value v))
+              (do (when (Pointer.get node-safe v) (set! safe true)) ; it has a say in the name
+                  (when (> (Pointer.get node-lent v) 0) (set! lent (Pointer.get node-lent v)))
+                  (cond (= k k-sym) (text-sym (value v))
                         (= k k-int) (text-int (value v))
                         (= k k-str) (text-source (value v) (Pointer.get node-len v))
                         (dy-bad n))
@@ -255,6 +266,8 @@
           (when (= src-len off) (dy-bad n))
           (let [s (new-node k-sym (intern-text off) mx-line)]
             (do (Pointer.set! node-mark s 1)
+                (Pointer.set! node-lent s lent) ; a piece of a lent name does not make a name that is not
+                (when safe (Pointer.set! node-safe s true))
                 (when (= (kind first) k-sym)
                   (do (Pointer.set! node-ctx s (Pointer.get node-ctx first))
                       (Pointer.set! node-mark s (Pointer.get node-mark first))))

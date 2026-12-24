@@ -1,9 +1,9 @@
 ; First round over the program: what is defined, and where.
 (defmodule Expand.Survey
-  (use Tables Output Diagnostics Nodes Reader Types State Names Values Eval Infer.Expressions
+  (use Tables Output Diagnostics Nodes Reader Types State Names Values Guard Eval Infer.Expressions
        Gen.Scope Gen.Data Linker)
-  (private ns-word ns-is-definition ns-name-node ns-keep-link ns-survey-module ns-survey-use
-           ns-survey-private ns-survey-macro ns-define)
+  (private ns-is-definition ns-name-node ns-keep-link ns-survey-module ns-survey-use
+           ns-name-exists ns-survey-private ns-survey-offer ns-survey-sealed ns-survey-macro ns-define)
 
   ; The last part of name q: what it is called inside its module.
   (sig ns-word (Fn [Int] Int))
@@ -17,11 +17,12 @@
   ; any module.
   (sig ns-is-top (Fn [Int] Bool))
   (defn ns-is-top [s]
-    (or (or (or (sym-is s "defn") (sym-is s "def")) (or (sym-is s "sig") (sym-is s "register")))
+    (or (or (or (or (sym-is s "export") (sym-is s "defn")) (sym-is s "def")) (or (sym-is s "sig") (sym-is s "register")))
         (or (or (or (sym-is s "deftype") (sym-is s "include"))
                 (or (sym-is s "defmodule") (sym-is s "use")))
-            (or (or (sym-is s "private") (sym-is s "do"))
-                (or (or (sym-is s "defmacro") (sym-is s "defndynamic")) (sym-is s "static"))))))
+            (or (or (or (sym-is s "private") (sym-is s "sealed")) (or (sym-is s "do") (sym-is s "include-safe")))
+                (or (or (sym-is s "defmacro") (sym-is s "defndynamic"))
+                    (or (or (sym-is s "static") (sym-is s "offer")) (sym-is s "implement")))))))
 
   (sig ns-is-definition (Fn [Int] Bool))
   (defn ns-is-definition [head]
@@ -36,6 +37,11 @@
       (cond (= (kind name) k-sym) name
             (and (= (kind name) k-list) (= (kind (value name)) k-sym)) (value name)
             0)))
+
+  ; The node with the name that top-level form f defines, or 0 if it defines nothing.
+  (sig ns-defined-name (Fn [Int] Int))
+  (defn ns-defined-name [f]
+    (if (and (= (kind f) k-list) (and (/= (value f) 0) (ns-is-definition (value f)))) (ns-name-node f) 0))
 
   ; (register name type) without a linker name: the C function is called `name`,
   ; without the module, whether that is around it or in front.
@@ -54,6 +60,10 @@
                 m (new-ctx (Pointer.get sym-off q) (Pointer.get sym-len q) c)
                 child (next name)]
             (do (Pointer.set! node-ctx f m)
+                (Pointer.set! ctx-line m (line-of f))
+                (Pointer.set! ctx-safe m (Pointer.get ctx-safe c))
+                (when (not (Pointer.get ctx-safe m))
+                  (note-trusted-module (Pointer.get sym-off q) (Pointer.get sym-len q)))
                 (ns-note-module (Pointer.get sym-off q) (Pointer.get sym-len q))
                 (ns-note-opened q (Pointer.get sym-len q) c (Pointer.get node-mark name))
                 (while (/= child 0) (do (ns-survey child m) (set! child (next child)))))))))
@@ -79,6 +89,14 @@
                 (Pointer.set! ctx-last-use c use-count)
                 (set! name (next name)))))))
 
+  ; Form f says something about q, so there has to be one: ns-check-privates.
+  (sig ns-name-exists (Fn [Int Int] Unit))
+  (defn ns-name-exists [f q]
+    (do (check-room private-count max-uses)
+        (Pointer.set! private-sym private-count q)
+        (Pointer.set! private-line private-count (line-of f))
+        (set! private-count (+ private-count 1))))
+
   ; (private name...)
   (sig ns-survey-private (Fn [Int Int] Unit))
   (defn ns-survey-private [f c]
@@ -88,13 +106,31 @@
           (while (/= name 0)
             (let [q (if (= (kind name) k-sym) (ns-qualify c (value name)) 0)]
               (do (expect-name name (line-of f))
-                  (check-room private-count max-uses)
                   (when (> (Pointer.get ctx-len c) (Pointer.get ns-private q))
                     (Pointer.set! ns-private q (Pointer.get ctx-len c)))
-                  (Pointer.set! private-sym private-count q)
-                  (Pointer.set! private-line private-count (line-of f))
-                  (set! private-count (+ private-count 1))
+                  (ns-name-exists f q)
                   (set! name (next name))))))))
+
+  ; (offer name...)
+  (sig ns-survey-offer (Fn [Int Int] Unit))
+  (defn ns-survey-offer [f c]
+    (let [name (next (value f))]
+      (do (when (= name 0) (die (line-of f) "bad top-level form"))
+          (when (Pointer.get ctx-safe c) (not-safe (line-of f) (value (value f))))
+          (while (/= name 0)
+            (do (expect-name name (line-of f))
+                (let [q (ns-qualify c (value name))]
+                  (do (Pointer.set! ns-offered q true) (ns-name-exists f q)))
+                (set! name (next name)))))))
+
+  ; (sealed)
+  (sig ns-survey-sealed (Fn [Int Int] Unit))
+  (defn ns-survey-sealed [f c]
+    (do (when (/= (next (value f)) 0) (die (line-of f) "bad top-level form"))
+        (when (= (Pointer.get ctx-len c) 0) (die (line-of f) "sealed outside a module"))
+        (check-room sealed-count max-ctx)
+        (Pointer.set! sealed-ctx sealed-count c)
+        (set! sealed-count (+ sealed-count 1))))
 
   ; (defmacro name [params] body), (defndynamic name [params] body)
   (sig ns-survey-macro (Fn [Int Int] Unit))
@@ -122,6 +158,7 @@
                 (Pointer.set! node-ctx f c)
                 (ns-note-defined q c name)
                 (Pointer.set! ns-dynamic q (node-is (value f) "defndynamic"))
+                (Pointer.set! node-safe f (any-safe f))
                 (let [own (Pointer.get node-mark (value f)) other 0]
                   (do (when (/= own 0)
                         (do (set! mx-serial (+ mx-serial 1)) (set! other (- -1 mx-serial))))
@@ -133,6 +170,10 @@
   (defn ns-define [f c name]
     (let [q (ns-qualify c (value name))]
       (do (when (/= (Pointer.get ns-macro q) 0) (die-sym (line-of f) "already defined" q))
+          (when (ns-is-own (value name)) (die-sym (line-of f) "a name cannot start with a dot" (value name)))
+          ; a form of the language keeps its name: a call would never reach this definition
+          (when (and (not (node-is (value f) "deftype")) (/= (ns-classify q) f-call))
+            (die-sym (line-of f) "already defined" q))
           (when (and (node-is (value f) "register") (/= q (ns-word (value name)))) (ns-keep-link f name))
           (if (node-is (value f) "deftype")
             (Pointer.set! ns-typeform q f)
@@ -151,6 +192,8 @@
                 (while (/= child 0) (do (ns-survey child c) (set! child (next child)))))
               (node-is head "use") (ns-survey-use f c)
               (node-is head "private") (ns-survey-private f c)
+              (node-is head "offer") (ns-survey-offer f c)
+              (node-is head "sealed") (ns-survey-sealed f c)
               (or (node-is head "defmacro") (node-is head "defndynamic")) (ns-survey-macro f c)
               (and (ns-is-definition head) (/= (ns-name-node f) 0)) (ns-define f c (ns-name-node f))
               ())))))

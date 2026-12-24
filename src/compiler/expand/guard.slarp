@@ -1,0 +1,517 @@
+; What a sealed module keeps out, and what safe code cannot do.
+(defmodule Expand.Guard
+  (use Tables Output Diagnostics Nodes Source State Names Values Survey
+       Macros Walk Infer.Expressions Gen.Closures)
+  (private unsafe-machine unsafe-form unsafe-top unsafe-function speaks ctx-within in-sealed sealed-from keep-sealed keep-made older
+           gets-sealed sealed-in writes-sealed lend is-literal has-trusted check-value definer is-trusted-module
+           check-owner note-raw check-nodes is-maker reaches-outside used-by)
+
+  ; ---------------------------------------------------------- what is not safe
+  ;
+  ; Safe code is a file read by include-safe. It cannot reach memory that it was not
+  ; given. A new form that makes or follows a raw pointer, calls C or skips a check
+  ; goes in one of the first three lists. docs/c.md says for every form why it is in here
+  ; or not.
+
+  ; Built-in forms that reach the machine itself: a device, or any instruction.
+  (sig unsafe-machine (Fn [Int] Bool))
+  (defn unsafe-machine [s]
+    (or (or (sym-is s "Pointer.get-volatile") (sym-is s "Pointer.set-volatile!")) (sym-is s "asm")))
+
+  ; Built-in forms, by their full name.
+  (sig unsafe-form (Fn [Int] Bool))
+  (defn unsafe-form [s]
+    (or (unsafe-machine s)
+    (or (or (or (sym-is s "Pointer.at") (sym-is s "Pointer.add"))
+            (or (sym-is s "Pointer.get") (sym-is s "Pointer.set!")))
+        (sym-is s "Array.unsafe-raw"))))
+
+  ; Words that begin a top-level form, or the value of a def.
+  (sig unsafe-top (Fn [Int] Bool))
+  (defn unsafe-top [s]
+    (or (sym-is s "export") (or (sym-is s "register") (sym-is s "static"))))
+
+  ; Functions of trusted code that believe what their caller says about memory. The
+  ; library has these, and an allocator. And cmd-reset, which throws away a command that
+  ; trusted code is putting together. C functions and raw memory need no place
+  ; here, see ns-raw, nor does what reaches the outside world, see check-outside. Any
+  ; other trusted code makes such a function private.
+  (sig unsafe-function (Fn [Int] Bool))
+  (defn unsafe-function [s]
+    (or (or (sym-is s "alloc") (sym-is s "dealloc"))
+        (or (or (sym-is s "write-bytes") (sym-is s "Pointer.null"))
+            (or (or (sym-is s "cmd-get") (sym-is s "cmd-more")) (or (sym-is s "pipe-fd") (sym-is s "cmd-reset"))))))
+
+  ; What safe code may do outside the program without being given anything: say something
+  ; on stdout and stderr, and stop with a message. These are functions of the library. They
+  ; are here and not in an (offer ...) there, as that would give other numbers to the
+  ; symbols of every program. All else that calls C is refused, see check-outside.
+  (sig speaks (Fn [Int] Bool))
+  (defn speaks [s]
+    (or (or (or (sym-is s "print") (sym-is s "eprint")) (or (sym-is s "print-int") (sym-is s "print-uint")))
+        (or (or (sym-is s "print-float") (sym-is s "String.print")) (sym-is s "panic"))))
+
+  ; ---------------------------------------------------------- sealed modules
+
+  ; Is context c the one of defmodule m, or inside it?
+  (sig ctx-within (Fn [Int Int] Bool))
+  (defn ctx-within [c m]
+    (let [at c]
+      (do (while (and (/= at 0) (/= at m)) (set! at (Pointer.get ctx-parent at)))
+          (= at m))))
+
+  (sig in-sealed (Fn [Int] Bool))
+  (defn in-sealed [c]
+    (let [i 0 found false]
+      (do (while (and (not found) (< i sealed-count))
+            (do (set! found (ctx-within c (Pointer.get sealed-ctx i))) (set! i (+ i 1))))
+          found)))
+
+  ; Is the name from off, of len characters, in the module of context m? `own`
+  ; says whether the name of the module itself counts.
+  (sig in-module (Fn [Int Int Bool Int] Bool))
+  (defn in-module [off len own m]
+    (let [mlen (Pointer.get ctx-len m)]
+      (and (>= len mlen)
+           (and (same-bytes (Pointer.add src off) (Pointer.add src (Pointer.get ctx-off m)) mlen)
+                (if (= len mlen) own (= (Pointer.get src (+ off mlen)) \.))))))
+
+  ; The sealed defmodule that this name belongs in while context c is outside of
+  ; it, or 0. Where a defmodule stands decides, not its name: another one with
+  ; the same name is outside.
+  (sig sealed-from (Fn [Int Int Bool Int] Int))
+  (defn sealed-from [off len own c]
+    (let [i 0 found 0]
+      (do (while (and (= found 0) (< i sealed-count))
+            (let [m (Pointer.get sealed-ctx i)]
+              (do (when (and (in-module off len own m) (not (ctx-within c m))) (set! found m))
+                  (set! i (+ i 1)))))
+          found)))
+
+  (sig keep-sealed (Fn [Int Int Bool Int Int] Unit))
+  (defn keep-sealed [off len own c line]
+    (let [m (sealed-from off len own c)]
+      (when (/= m 0)
+        (die-source line "sealed" (Pointer.get ctx-off m) (Pointer.get ctx-len m)))))
+
+  ; Definition q is in the module of context c. Only the macro that made a name like
+  ; count#1 can mean it, so in a sealed module it is private without saying so.
+  (sig keep-made (Fn [Int Int] Unit))
+  (defn keep-made [q c]
+    (when (/= (Pointer.get sym-serial (ns-word q)) 0)
+      (Pointer.set! ns-private q (Pointer.get ctx-len c))))
+
+  ; A sealed module is what stands between the brackets of its defmodule. This
+  ; looks at all that the program defines, once that is known, so it does not
+  ; matter what comes first. A type is a module too: it brings its functions.
+  (sig check-sealed (Fn [] Unit))
+  (defn check-sealed []
+    (when (> sealed-count 0)
+      (let [c 1 f top-first s 0]
+        (do (while (< c ctx-count)
+              (do (keep-sealed (Pointer.get ctx-off c) (Pointer.get ctx-len c) true c (Pointer.get ctx-line c))
+                  (set! c (+ c 1))))
+            (while (/= f 0)
+              (let [name (ns-defined-name f) q (value name)]
+                (do (when (/= name 0)
+                      (do (keep-sealed (Pointer.get sym-off q) (Pointer.get sym-len q)
+                                       (node-is (value f) "deftype") (Pointer.get node-ctx f) (line-of f))
+                          (when (in-sealed (Pointer.get node-ctx f)) (keep-made q (Pointer.get node-ctx f)))))
+                    (set! f (next f)))))
+            (while (< s sym-count)
+              (let [m (Pointer.get ns-macro s)]
+                (do (when (/= m 0)
+                      (keep-sealed (Pointer.get sym-off s) (Pointer.get sym-len s)
+                                   false (Pointer.get node-ctx m) (line-of m)))
+                    (set! s (+ s 1)))))))))
+
+  ; Was the name h there before the macro that wrote the name x ran? Then it was
+  ; given to that macro, or to one it calls.
+  (sig older (Fn [Int Int] Bool))
+  (defn older [h x]
+    (let [hm (Pointer.get node-mark h) xm (Pointer.get node-mark x)]
+      (not (or (= hm 1) (and (> hm 1) (and (> xm 1) (> hm xm)))))))
+
+  ; Is there a name in n that a macro of sealed module m wrote, while h was given to it?
+  (sig gets-sealed (Fn [Int Int Int] Bool))
+  (defn gets-sealed [n m h]
+    (let [k (kind n) found false]
+      (do (mx-down n)
+          (dy-step)
+          (cond (= k k-sym)
+                (set! found (and (/= (Pointer.get node-mark n) 0)
+                                 (and (ctx-within (Pointer.get node-ctx n) m) (older h n))))
+                (or (= k k-ref) (= k k-copy)) (set! found (gets-sealed (value n) m h))
+                (or (= k k-list) (= k k-arr))
+                (let [child (value n)]
+                  (while (and (/= child 0) (not found))
+                    (do (set! found (gets-sealed child m h)) (set! child (next child)))))
+                ())
+          (set! mx-depth (- mx-depth 1))
+          found)))
+
+  ; Value n goes to macro q, which is called by the name in node h.
+  ;
+  ; A macro of a sealed module can call what its caller gives it, as `(%f secret)
+  ; does. If that is a macro, it would get the name `secret` itself, and could do
+  ; anything with it that the module can. A function only gets the value.
+  ;
+  ; Trusted code does not call a macro of safe code at all: that would write in it. Nor can
+  ; such a macro get anything that trusted code wrote, which it could take apart.
+  (sig check-value (Fn [Int Int Int Int] Unit))
+  (defn check-value [n h q line]
+    (let [i 0]
+      (do (when (and (Pointer.get node-safe (Pointer.get ns-macro q)) (has-trusted n))
+            (die-sym line "trusted code cannot call a macro of safe code" q))
+          (while (< i sealed-count)
+            (let [m (Pointer.get sealed-ctx i)]
+              (do (when (and (not (ctx-within (ctx-at h) m)) (gets-sealed n m h))
+                    (die-sym line "macro would get names of a sealed module" q))
+                  (set! i (+ i 1))))))))
+
+  ; Call h of macro q, with the forms from `first` on.
+  (sig check-given (Fn [Int Int Int Int] Unit))
+  (defn check-given [h first q line]
+    (let [n first]
+      (do (check-value h h q line)
+          (while (/= n 0) (do (check-value n h q line) (set! n (next n)))))))
+
+  ; Built-in form h takes the name in node a, and not its value: set! and export. A macro of
+  ; a sealed module that puts its names after what it was given, as `(%f secret 1) does,
+  ; would hand that name to whoever wrote h.
+  (sig check-named (Fn [Int Int Int] Unit))
+  (defn check-named [h a line]
+    (let [i 0]
+      (while (and (/= a 0) (< i sealed-count))
+        (let [m (Pointer.get sealed-ctx i)]
+          (do (when (and (not (ctx-within (ctx-at h) m)) (gets-sealed a m h))
+                (die-sym line "form would get names of a sealed module" (value h)))
+              (set! i (+ i 1)))))))
+
+  ; Is a name in the form of defndynamic q written in a sealed module? Looked at once.
+  (sig sealed-in (Fn [Int] Bool))
+  (defn sealed-in [n]
+    (let [k (kind n) found false]
+      (do (cond (= k k-sym) (set! found (and (/= (Pointer.get node-ctx n) 0) (in-sealed (Pointer.get node-ctx n))))
+                (or (= k k-ref) (= k k-copy)) (set! found (sealed-in (value n)))
+                (or (= k k-list) (= k k-arr))
+                (let [child (value n)]
+                  (while (and (/= child 0) (not found))
+                    (do (set! found (sealed-in child)) (set! child (next child)))))
+                ())
+          found)))
+
+  (sig writes-sealed (Fn [Int] Bool))
+  (defn writes-sealed [q]
+    (do (when (= (Pointer.get ns-sealed-body q) 0)
+          (Pointer.set! ns-sealed-body q (if (sealed-in (Pointer.get ns-macro q)) 2 1)))
+        (= (Pointer.get ns-sealed-body q) 2)))
+
+  ; The names in n that were written in sealed module m are lent to context c.
+  (sig lend (Fn [Int Int Int] Unit))
+  (defn lend [n m c]
+    (let [k (kind n)]
+      (do (mx-down n)
+          (dy-step)
+          (cond (= k k-sym)
+                (when (ctx-within (Pointer.get node-ctx n) m) (Pointer.set! node-lent n (+ c 1)))
+                (or (= k k-ref) (= k k-copy)) (lend (value n) m c)
+                (or (= k k-list) (= k k-arr))
+                (let [child (value n)]
+                  (while (/= child 0) (do (lend child m c) (set! child (next child)))))
+                ())
+          (set! mx-depth (- mx-depth 1)))))
+
+  ; Function of the compiler q gives v back to the code that called it by the name in node h.
+  ; That code can take v apart, and put a name from it where it likes. A name that a
+  ; sealed module wrote means what it means in there. So outside the module it is lent:
+  ; see ns-meaning. A macro of the module needs none of this: what that makes goes to the
+  ; compiler, and to nobody else. Only a function with such a name in it can give one that
+  ; is not lent yet.
+  (sig check-returned (Fn [Int Int Int] Unit))
+  (defn check-returned [v h q]
+    (when (and (> sealed-count 0) (writes-sealed q))
+      (let [i 0 c (ctx-at h)]
+        (while (< i sealed-count)
+          (let [m (Pointer.get sealed-ctx i)]
+            (do (when (not (ctx-within c m)) (lend v m c))
+                (set! i (+ i 1))))))))
+
+  ; Call h of a function of the compiler, with the values on the stack from base on.
+  (sig check-given-values (Fn [Int Int Int Int] Unit))
+  (defn check-given-values [h base q line]
+    (let [i base]
+      (do (check-value h h q line)
+          (while (< i dy-top) (do (check-value (Pointer.get dy-stack i) h q line) (set! i (+ i 1)))))))
+
+  ; ---------------------------------------------------------- safe code
+  ;
+  ; Every node knows whether safe code wrote it: node-safe. What a macro makes was
+  ; written by whoever wrote that part of the macro, and what it was given stays its
+  ; caller's. So a macro of trusted code can bring an unsafe form along, and safe
+  ; code cannot make one by giving it the pieces.
+
+  (sig not-safe (Fn [Int Int] Unit))
+  (defn not-safe [line s] (die-sym line "not allowed in safe code" s))
+
+  ; The value of node n is made as whoever wrote n. In between, safe code stays
+  ; safe code. Returns what it was.
+  (sig written-as (Fn [Int] Bool))
+  (defn written-as [n]
+    (let [outer now-safe]
+      (do (when (Pointer.get node-safe n) (set! now-safe true)) outer)))
+
+  ; true and false are not names.
+  (sig is-literal (Fn [Int] Bool))
+  (defn is-literal [n] (or (node-is n "true") (node-is n "false")))
+
+  ; Did trusted code write a name in n?
+  (sig has-trusted (Fn [Int] Bool))
+  (defn has-trusted [n]
+    (let [k (kind n) found false]
+      (do (mx-down n)
+          (dy-step)
+          (cond (= k k-sym) (set! found (not (or (Pointer.get node-safe n) (is-literal n))))
+                (or (= k k-ref) (= k k-copy)) (set! found (has-trusted (value n)))
+                (or (= k k-list) (= k k-arr))
+                (let [child (value n)]
+                  (while (and (/= child 0) (not found))
+                    (do (set! found (has-trusted child)) (set! child (next child)))))
+                ())
+          (set! mx-depth (- mx-depth 1))
+          found)))
+
+  ; Did safe code write any of n?
+  (sig any-safe (Fn [Int] Bool))
+  (defn any-safe [n]
+    (let [k (kind n) found (Pointer.get node-safe n)]
+      (do (mx-down n)
+          (cond (or found (not safe-code)) ()
+                (or (= k k-ref) (= k k-copy)) (set! found (any-safe (value n)))
+                (or (= k k-list) (= k k-arr))
+                (let [child (value n)]
+                  (while (and (/= child 0) (not found))
+                    (do (set! found (any-safe child)) (set! child (next child)))))
+                ())
+          (set! mx-depth (- mx-depth 1))
+          found)))
+
+  ; Trusted code put something in the module with this name, and so in those around it.
+  (sig note-trusted-module (Fn [Int Int] Unit))
+  (defn note-trusted-module [off len]
+    (let [n len]
+      (while (> n 0)
+        (do (Pointer.set! ns-trusted-module (intern off n) true)
+            (set! n (ns-outer off n))))))
+
+  ; Something defines q in context c. What a macro of trusted code defines where
+  ; safe code calls it is safe code's.
+  (sig note-owner (Fn [Int Int] Unit))
+  (defn note-owner [q c]
+    (if (Pointer.get ctx-safe c)
+      (Pointer.set! ns-of-safe q true)
+      (do (Pointer.set! ns-of-trusted q true)
+          (note-trusted-module (Pointer.get sym-off q)
+                               (ns-outer (Pointer.get sym-off q) (Pointer.get sym-len q))))))
+
+  ; The name that defines q: itself, or the type that provides it. -1 for what is built in.
+  (sig definer (Fn [Int] Int))
+  (defn definer [q]
+    (if (or (Pointer.get ns-of-safe q) (Pointer.get ns-of-trusted q)) q (ns-member-of q)))
+
+  ; Is q there because of safe code alone?
+  (sig only-safe (Fn [Int] Bool))
+  (defn only-safe [q]
+    (let [d (definer q)]
+      (and (>= d 0) (and (Pointer.get ns-of-safe d) (not (Pointer.get ns-of-trusted d))))))
+
+  ; Safe code means r by a name in a body. It cannot define alloc and dealloc, so these are
+  ; never its own: also not where nobody has defined them yet, as for slarp eval, see Ask.
+  (sig check-name (Fn [Int Int] Unit))
+  (defn check-name [r line]
+    (when (or (or (Pointer.get ns-raw r) (and (Pointer.get ns-of-trusted r) (unsafe-function r)))
+              (and (not (Pointer.get ns-of-trusted r)) (or (sym-is r "alloc") (sym-is r "dealloc"))))
+      (not-safe line r)))
+
+  ; A list stands where a function goes, as in ((pick) x 1). If a macro makes a name there,
+  ; that is a value as anywhere, and not set! or another form: nothing looked at the list as
+  ; that, and who gave it the word is not known any more.
+  (sig check-made (Fn [Int] Unit))
+  (defn check-made [head]
+    (do (mx-expand head in-code)
+        (when (and (= (kind head) k-sym) (/= (ns-classify (value head)) f-call))
+          (die-sym (line-of head) "unbound symbol" (value head)))))
+
+  ; (set! a ...), with head h: the globals of trusted code are for trusted code to change.
+  ; Safe code wrote the name, or it gave the set! to a macro of trusted code that wrote the
+  ; name after it.
+  (sig check-set (Fn [Int Int] Unit))
+  (defn check-set [h a]
+    (when (and (/= a 0) (do (mx-expand a in-code) (= (kind a) k-sym))) ; a macro can make the name
+      (do (check-named h a (line-of a))
+          (when (and (or (Pointer.get node-safe a) (Pointer.get node-safe h)) (< (ns-bound-at a) 0))
+            (let [r (ns-resolve a as-value (line-of a))]
+              (when (Pointer.get ns-of-trusted r)
+                (die-sym (line-of a) "safe code cannot set! what is of trusted code" r)))))))
+
+  (sig is-trusted-module (Fn [Int] Bool))
+  (defn is-trusted-module [m]
+    (or (Pointer.get ns-trusted-module m)
+        (or (and (Pointer.get ns-of-trusted m) (/= (Pointer.get ns-typeform m) 0))
+            (or (or (sym-is m "Array") (sym-is m "Pointer")) (or (sym-is m "Int") (sym-is m "Byte"))))))
+
+  ; Safe code puts something in the module with the first len characters from off as its
+  ; name. That cannot be one of trusted code, nor inside one.
+  (sig check-owner (Fn [Int Int Int] Unit))
+  (defn check-owner [off len line]
+    (let [n len]
+      (while (> n 0)
+        (let [m (intern off n)]
+          (do (when (is-trusted-module m) (die-sym line "module of trusted code" m))
+              (set! n (ns-outer off n)))))))
+
+  ; Top-level form f defines q. Is that a C function, or raw memory? A macro can make the
+  ; value of a def.
+  (sig note-raw (Fn [Int Int] Unit))
+  (defn note-raw [f q]
+    (let [v (next (next (value f)))]
+      (do (set! cur-ctx (Pointer.get node-ctx f))
+          (set! bound-count 0)
+          (when (and (node-is (value f) "def") (/= v 0)) (mx-expand v in-code))
+          (when (or (node-is (value f) "register")
+                    (and (node-is (value f) "def") (and (= (kind v) k-list) (node-is (value v) "static"))))
+            (Pointer.set! ns-raw q true))
+          ; what is behind Array is memory, and nothing else
+          (when (and (node-is (value f) "register") (not (or (sym-is q "alloc") (sym-is q "dealloc"))))
+            (Pointer.set! ns-outside q true)))))
+
+  ; What safe code defines is new, and in modules of its own.
+  (sig check-owners (Fn [] Unit))
+  (defn check-owners []
+    (when safe-code
+      (let [c 1 f top-first s 0]
+        (do (while (< c ctx-count)
+              (do (when (Pointer.get ctx-safe c)
+                    (check-owner (Pointer.get ctx-off c) (Pointer.get ctx-len c) (Pointer.get ctx-line c)))
+                  (set! c (+ c 1))))
+            (while (/= f 0)
+              (let [name (ns-defined-name f) q (value name)]
+                (do (when (/= name 0)
+                      (do (note-raw f q)
+                          (when (Pointer.get ctx-safe (Pointer.get node-ctx f))
+                            (do (when (or (sym-is q "main") (or (sym-is q "alloc") (sym-is q "dealloc")))
+                                  (not-safe (line-of f) q))
+                                ; a show at the top level takes the place of the built-in one, in trusted code too
+                                (when (sym-is q "show") (not-safe (line-of f) q))
+                                (when (Pointer.get ns-of-trusted q) (die-sym (line-of f) "already defined" q))
+                                (check-owner (Pointer.get sym-off q)
+                                             (if (node-is (value f) "deftype")
+                                               (Pointer.get sym-len q)
+                                               (ns-outer (Pointer.get sym-off q) (Pointer.get sym-len q)))
+                                             (line-of f))))))
+                    (set! f (next f)))))
+            (while (< s sym-count)
+              (let [m (Pointer.get ns-macro s)]
+                (do (when (and (/= m 0) (Pointer.get ns-of-safe s))
+                      (check-owner (Pointer.get sym-off s)
+                                   (ns-outer (Pointer.get sym-off s) (Pointer.get sym-len s)) (line-of m)))
+                    (set! s (+ s 1)))))))))
+
+  ; No name of an unsafe form in n is written by safe code.
+  (sig check-nodes (Fn [Int] Unit))
+  (defn check-nodes [n]
+    (let [k (kind n)]
+      (cond (= k k-sym)
+            (when (and (Pointer.get node-safe n) (unsafe-form (value n))) (not-safe (line-of n) (value n)))
+            (or (= k k-ref) (= k k-copy)) (check-nodes (value n))
+            (or (= k k-list) (= k k-arr))
+            (let [child (value n)]
+              (while (/= child 0) (do (check-nodes child) (set! child (next child)))))
+            ())))
+
+  ; The last look at the program, when every macro is gone and every name is in full.
+  (sig check-forms (Fn [] Unit))
+  (defn check-forms []
+    (when safe-code
+      (let [f top-first]
+        (while (/= f 0)
+          (let [head (if (= (kind f) k-list) (value f) 0)
+                v (if (node-is head "def") (next (next head)) 0)
+                word (if (= (kind v) k-list) (value v) 0)]
+            (do (when (and (= (kind head) k-sym) (and (Pointer.get node-safe head) (unsafe-top (value head))))
+                  (not-safe (line-of f) (value head)))
+                (when (and (= (kind word) k-sym) (and (Pointer.get node-safe word) (unsafe-top (value word))))
+                  (not-safe (line-of f) (value word)))
+                (check-nodes f)
+                (set! f (next f))))))))
+
+  ; ---------------------------------------------------------- the outside world
+  ;
+  ; Safe code has no authority of its own: what it can do outside the program, it
+  ; does with a value that trusted code gave it. So three things are for trusted
+  ; code only: C, the machine itself, and making a value that only a sealed module
+  ; can make. What does one of these, or calls something that does, cannot be in
+  ; safe code either, however far down it is. It is not a list of names: what is
+  ; new in the library starts out as refused.
+  ;
+  ; (offer name) is where that ends: trusted code says that this function may be
+  ; called by code that it does not trust.
+
+  ; Node n is a name in the form at hand that is no local.
+  (sig note-used (Fn [Int] Unit))
+  (defn note-used [n]
+    (when safe-code
+      (do (check-room used-count max-used)
+          (Pointer.set! used-node used-count n)
+          (Pointer.set! used-in used-count cur-form)
+          (set! used-count (+ used-count 1)))))
+
+  ; Does r make a value of type t, which is private in a sealed module? A sum is made
+  ; by its variants, a struct by init, and by a setter out of another one.
+  (sig is-maker (Fn [Int Int] Bool))
+  (defn is-maker [r t]
+    (and (and (> (Pointer.get ns-private t) 0)
+              (/= (sealed-from (Pointer.get sym-off t) (Pointer.get sym-len t) false 0) 0))
+         (or (or (/= (kind (next (next (value (Pointer.get ns-typeform t))))) k-arr)
+             (sym-is (ns-word r) "init"))
+             (and (> (Pointer.get sym-len (ns-word r)) 4)
+                  (source-is (Pointer.get sym-off (ns-word r)) 4 "set-")))))
+
+  ; Is r one of the three, or known to call one? What a type with a drop function
+  ; provides counts as calling that.
+  (sig reaches-outside (Fn [Int] Bool))
+  (defn reaches-outside [r]
+    (cond (or (Pointer.get ns-offered r) (speaks r)) false
+          (or (Pointer.get ns-outside r) (unsafe-machine r)) true
+          (let [t (ns-member-of r)]
+            (and (>= t 0) (or (Pointer.get ns-outside t) (is-maker r t))))))
+
+  ; What form f of trusted code defines, or the type that it gives a drop function. -1 if
+  ; that is nothing, or if it is safe code, which has to answer for itself.
+  (sig used-by (Fn [Int] Int))
+  (defn used-by [f]
+    (cond (Pointer.get ctx-safe (Pointer.get node-ctx f)) -1
+          (node-is (value f) "implement") (value (next (next (value f))))
+          (/= (ns-defined-name f) 0) (value (ns-defined-name f))
+          -1))
+
+  ; Whoever wrote a name in safe code, a macro of trusted code too, it cannot reach outside.
+  (sig check-outside (Fn [] Unit))
+  (defn check-outside []
+    (let [i 0 more safe-code]
+      (do (while more
+            (do (set! more false)
+                (set! i 0)
+                (while (< i used-count)
+                  (let [q (used-by (Pointer.get used-in i))]
+                    (do (when (and (and (>= q 0) (not (Pointer.get ns-outside q)))
+                                   (reaches-outside (value (Pointer.get used-node i))))
+                          (do (Pointer.set! ns-outside q true) (set! more true)))
+                        (set! i (+ i 1)))))))
+          (set! i 0)
+          (while (< i used-count)
+            (let [n (Pointer.get used-node i)]
+              (do (when (and (Pointer.get ctx-safe (Pointer.get node-ctx (Pointer.get used-in i)))
+                             (reaches-outside (value n)))
+                    (not-safe (line-of n) (value n)))
+                  (set! i (+ i 1)))))))))

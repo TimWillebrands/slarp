@@ -1,0 +1,516 @@
+; Code for show: the text of a value, as the program would write it.
+(defmodule Gen.Show
+  (use Tables Output Nodes Numbers Types Instructions Layout Expressions Helpers Expand.State Expand.Guard Ask)
+  (private max-shows show-count show-type show-asked ask-show emit-show emit-show-byte is-closed
+           emit-show-text emit-show-number emit-show-float emit-show-array emit-show-variant
+           emit-show-data emit-show-fn emit-show-names emit-show-support emit-float-support)
+
+  ; Every type t that is shown gets .show<t>, which takes a pointer to the value
+  ; and one to an (Array Byte), and adds the text to that. It asks for those of
+  ; the types inside t. None of it is there in a program that shows nothing.
+
+  (def max-shows 10000)
+  (def show-count 0)
+  (def show-type (static Int 10000)) ; the types that are shown, in the order they were asked for
+  (def show-asked (static Bool 10000))
+
+  (sig ask-show (Fn [Int] Unit))
+  (defn ask-show [t]
+    (when (not (Pointer.get show-asked t))
+      (do (check-room show-count max-shows)
+          (Pointer.set! show-asked t true)
+          (Pointer.set! show-type show-count t)
+          (set! show-count (+ show-count 1)))))
+
+  ; Add the text of the value of type t at p to the array at `to`.
+  (sig emit-show (Fn [Int Int Int] Unit))
+  (defn emit-show [p t to]
+    (do (ask-show t)
+        (emit "  func.call @\".show") (emit-int t) (emit "\"(") (emit-val p) (emit ", ")
+        (emit-val to) (emit ") : (!llvm.ptr, !llvm.ptr) -> ()\n")))
+
+  ; (show x): what x is, or what it refers to if it is a reference. That does not
+  ; use x up, so what owns memory has to be lent. Only (.show x) takes it, for who
+  ; cannot know the type of x: see add-expressions. Then it is dropped here.
+  (sig gen-show (Fn [Int Int] Int))
+  (defn gen-show [n a]
+    (let [v (gen a) t (type-of v) text (make-type ty-array t-byte) to (new-slot text)]
+      (do (when (and (managed t) (not (node-is (value n) ".show")))
+            (die-type (line-of n) "show needs a reference, got " t))
+          (emit-store (emit-zero text) to)
+          (cond (is-ref t) (emit-show v (ty-arg t) to)
+                (= t t-unit) (emit-show to t to) ; there is nothing to point at
+                (let [p (spill v)] (do (emit-show p t to) (emit-drop p t))))
+          (emit-load to text))))
+
+  ; The functions below write the body of a .show<t>: %v1 is the value, %v2 the text.
+
+  (sig emit-show-byte (Fn [Byte] Unit))
+  (defn emit-show-byte [c]
+    (let [v (emit-const t-byte (Byte.to-int c))]
+      (do (emit "  func.call @\".show.byte\"(%v2, ") (emit-val v)
+          (emit ") : (!llvm.ptr, i8) -> ()\n"))))
+
+  ; Add the constant @"name" of len bytes, or @"name<id>" if there is an id.
+  (sig emit-show-text (Fn [(Ptr Byte) Int Int] Unit))
+  (defn emit-show-text [name id len]
+    (let [size (emit-const t-int len) p (fresh (make-type ty-ptr t-byte))]
+      (do (emit "llvm.mlir.addressof @\"") (emit name) (when (>= id 0) (emit-int id))
+          (emit "\" : !llvm.ptr\n")
+          (emit "  func.call @\".show.text\"(%v2, ") (emit-val p) (emit ", ") (emit-val size)
+          (emit ") : (!llvm.ptr, !llvm.ptr, i64) -> ()\n"))))
+
+  ; In decimal, without the suffix that says how wide it is.
+  (sig emit-show-number (Fn [Int Int] Unit))
+  (defn emit-show-number [p t]
+    (let [x (convert (emit-load p t) t-int)]
+      (do (emit (if (signed-int t) "  func.call @\".show.int\"(%v2, " "  func.call @\".show.uint\"(%v2, "))
+          (emit-val x) (emit ") : (!llvm.ptr, i64) -> ()\n"))))
+
+  ; The bits of a float, with how many are for the fraction and the largest exponent.
+  (sig emit-show-float (Fn [Int Int] Unit))
+  (defn emit-show-float [p t]
+    (let [x (emit-load p t) single (= (Pointer.get num-bits t) 32)]
+      (do (emit "  %cell = arith.bitcast ") (emit-val x)
+          (emit (if single " : f32 to i32\n  %bits = arith.extui %cell : i32 to i64\n"
+                           " : f64 to i64\n  %bits = arith.bitcast %cell : i64 to i64\n"))
+          (let [width (emit-const t-int (if single 23 52)) top (emit-const t-int (if single 255 2047))]
+            (do (emit "  func.call @\".show.float\"(%v2, %bits, ") (emit-val width) (emit ", ")
+                (emit-val top) (emit ") : (!llvm.ptr, i64, i64, i64) -> ()\n"))))))
+
+  ; An (Array Byte) is text. Any other array is its elements.
+  (sig emit-show-array (Fn [Int Int] Unit))
+  (defn emit-show-array [p t]
+    (let [et (ty-arg t)]
+      (if (= et t-byte)
+        (emit "  func.call @\".show.string\"(%v2, %v1) : (!llvm.ptr, !llvm.ptr) -> ()\n")
+        (let [ptr (make-type ty-ptr et) array (emit-load p t) data (emit-extract array 0 ptr)
+              zero (emit-const t-int 0)]
+          (do (emit-show-byte \[)
+              (let [i (emit-for-elements (emit-extract array 1 t-int))]
+                (do (emit-if (emit-binary t-bool "arith.cmpi " "ne," i zero))
+                    (emit-show-byte \space)
+                    (emit "  }\n")
+                    (emit-show (emit-element data i et ptr) et 2)
+                    (emit "  }\n")))
+              (emit-show-byte \]))))))
+
+  ; "(Type field...)" or "(Type.Variant field...)". The first part is a constant.
+  (sig emit-show-variant (Fn [Int Int Int] Unit))
+  (defn emit-show-variant [p t variant]
+    (let [f (Pointer.get variant-field variant) end (+ f (Pointer.get variant-fields variant))
+          len (+ (Pointer.get sym-len (ty-arg t)) 1)]
+      (do (emit-show-text ".show.name" variant
+                          (if (= (ty-kind t) ty-sum)
+                            (+ len (+ (Pointer.get sym-len (Pointer.get variant-sym variant)) 1))
+                            len))
+          (while (< f end)
+            (do (emit-show-byte \space)
+                (emit-show (emit-field p t variant f) (Pointer.get field-type f) 2)
+                (set! f (+ f 1))))
+          (emit-show-byte \)))))
+
+  ; Nobody outside a sealed module can look inside a type that is private there,
+  ; and show would be a way around that. Such a type shows as <Its.Name>.
+  (sig is-closed (Fn [Int] Bool))
+  (defn is-closed [t]
+    (let [s (ty-arg t) i 0 found false]
+      (do (when (> (Pointer.get ns-private s) 0)
+            (while (and (not found) (< i sealed-count))
+              (do (set! found (in-module (Pointer.get sym-off s) (Pointer.get sym-len s) false
+                                         (Pointer.get sealed-ctx i)))
+                  (set! i (+ i 1)))))
+          found)))
+
+  (sig emit-show-data (Fn [Int Int] Unit))
+  (defn emit-show-data [p t]
+    (let [v (Pointer.get type-variant t) end (+ v (Pointer.get type-variants t))]
+      (if (= (ty-kind t) ty-struct)
+        (emit-show-variant p t v)
+        (let [tag (emit-load p (tag-type t))]
+          (while (< v end)
+            (do (emit-if-variant tag t v)
+                (emit-show-variant p t v)
+                (emit "  }\n")
+                (set! v (+ v 1))))))))
+
+  ; This decides how a value of type t looks, wherever it is inside another. If a
+  ; type is ever to bring its own show, call that here, in place of the cond.
+  (sig emit-show-fn (Fn [Int] Unit))
+  (defn emit-show-fn [t]
+    (let [p (begin-helper)]
+      (do
+        (new-val (make-type ty-ptr t-byte))
+        (emit "func.func private @\".show") (emit-int t) (emit "\"(%v1: !llvm.ptr, %v2: !llvm.ptr)")
+        (emit-internal)
+        (cond (= t t-unit) (emit-show-text ".show.unit" -1 2)
+              (= t t-bool)
+              (do (emit-if (emit-load p t))
+                  (emit-show-text ".show.true" -1 4)
+                  (emit "  } else {\n")
+                  (emit-show-text ".show.false" -1 5)
+                  (emit "  }\n"))
+              (floating t) (emit-show-float p t)
+              (numeric t) (emit-show-number p t)
+              (= (ty-kind t) ty-array) (emit-show-array p t)
+              (= (ty-kind t) ty-fn) (emit-show-text ".show.fn" -1 4)
+              (and (is-data t) (is-closed t))
+              (do (emit-show-byte \<)
+                  (emit-show-text ".show.closed" t (Pointer.get sym-len (ty-arg t)))
+                  (emit-show-byte \>))
+              (is-data t) (emit-show-data p t)
+              (is-ref t) (emit-show (emit-load p t) (ty-arg t) 2)
+              (let [x (emit-load p t)] ; a raw pointer, of which only the address is known
+                (do (emit "  %address = llvm.ptrtoint ") (emit-val x) (emit " : !llvm.ptr to i64\n")
+                    (emit "  func.call @\".show.address\"(%v2, %address) : (!llvm.ptr, i64) -> ()\n"))))
+        (emit "  func.return\n}\n"))))
+
+  ; The constants that emit-show-variant adds for type t.
+  (sig emit-show-names (Fn [Int] Unit))
+  (defn emit-show-names [t]
+    (when (is-data t)
+      (let [v (Pointer.get type-variant t) end (+ v (Pointer.get type-variants t))]
+        (do
+          (when (is-closed t)
+            (do (emit "llvm.mlir.global internal constant @\".show.closed") (emit-int t) (emit "\"(\"")
+                (emit-escaped-source (Pointer.get sym-off (ty-arg t)) (Pointer.get sym-len (ty-arg t)))
+                (emit "\")\n")
+                (set! v end)))
+          (while (< v end)
+            (do (emit "llvm.mlir.global internal constant @\".show.name") (emit-int v) (emit "\"(\"(")
+                (emit-escaped-source (Pointer.get sym-off (ty-arg t)) (Pointer.get sym-len (ty-arg t)))
+                (when (= (ty-kind t) ty-sum)
+                  (let [s (Pointer.get variant-sym v)]
+                    (do (put \.)
+                        (emit-escaped-source (Pointer.get sym-off s) (Pointer.get sym-len s)))))
+                (emit "\")\n")
+                (set! v (+ v 1))))))))
+
+  (sig emit-show-support (Fn [] Unit))
+  (defn emit-show-support []
+    (do
+      (emit "llvm.mlir.global internal constant @\".show.unit\"(\"()\")
+llvm.mlir.global internal constant @\".show.true\"(\"true\")
+llvm.mlir.global internal constant @\".show.false\"(\"false\")
+llvm.mlir.global internal constant @\".show.fn\"(\"<fn>\")
+")
+      (emit "func.func private @\".show.byte\"(%to: !llvm.ptr, %c: i8)") (emit-internal)
+      (emit "  %one = arith.constant 1 : i64
+  %a = llvm.load %to : !llvm.ptr -> !llvm.struct<(ptr, i64, i64)>
+  %b = func.call @\".grow\"(%a, %one) : (!llvm.struct<(ptr, i64, i64)>, i64) -> !llvm.struct<(ptr, i64, i64)>
+  %data = llvm.extractvalue %b[0] : !llvm.struct<(ptr, i64, i64)>
+  %len = llvm.extractvalue %b[1] : !llvm.struct<(ptr, i64, i64)>
+  %p = llvm.getelementptr %data[%len] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+  llvm.store %c, %p : i8, !llvm.ptr
+  %more = arith.addi %len, %one : i64
+  %r = llvm.insertvalue %more, %b[1] : !llvm.struct<(ptr, i64, i64)>
+  llvm.store %r, %to : !llvm.struct<(ptr, i64, i64)>, !llvm.ptr
+  func.return
+}
+")
+      (emit "func.func private @\".show.text\"(%to: !llvm.ptr, %text: !llvm.ptr, %len: i64)")
+      (emit-internal)
+      (emit "  %zero = arith.constant 0 : i64
+  %one = arith.constant 1 : i64
+  scf.for %i = %zero to %len step %one : i64 {
+    %p = llvm.getelementptr %text[%i] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+    %c = llvm.load %p : !llvm.ptr -> i8
+    func.call @\".show.byte\"(%to, %c) : (!llvm.ptr, i8) -> ()
+  }
+  func.return
+}
+")
+      ; In quotes, with the escapes that the reader knows. It takes any other byte as it is.
+      (emit "func.func private @\".show.string\"(%to: !llvm.ptr, %from: !llvm.ptr)") (emit-internal)
+      (emit "  %zero = arith.constant 0 : i64
+  %one = arith.constant 1 : i64
+  %quote = arith.constant 34 : i8
+  %slash = arith.constant 92 : i8
+  %newline = arith.constant 10 : i8
+  %tab = arith.constant 9 : i8
+  %n = arith.constant 110 : i8
+  %t = arith.constant 116 : i8
+  %a = llvm.load %from : !llvm.ptr -> !llvm.struct<(ptr, i64, i64)>
+  %text = llvm.extractvalue %a[0] : !llvm.struct<(ptr, i64, i64)>
+  %len = llvm.extractvalue %a[1] : !llvm.struct<(ptr, i64, i64)>
+  func.call @\".show.byte\"(%to, %quote) : (!llvm.ptr, i8) -> ()
+  scf.for %i = %zero to %len step %one : i64 {
+    %p = llvm.getelementptr %text[%i] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+    %c = llvm.load %p : !llvm.ptr -> i8
+    %is_quote = arith.cmpi eq, %c, %quote : i8
+    %is_slash = arith.cmpi eq, %c, %slash : i8
+    %is_newline = arith.cmpi eq, %c, %newline : i8
+    %is_tab = arith.cmpi eq, %c, %tab : i8
+    %itself = arith.ori %is_quote, %is_slash : i1
+    %letter = arith.ori %is_newline, %is_tab : i1
+    %escape = arith.ori %itself, %letter : i1
+    scf.if %escape {
+      func.call @\".show.byte\"(%to, %slash) : (!llvm.ptr, i8) -> ()
+    }
+    %c1 = arith.select %is_newline, %n, %c : i8
+    %c2 = arith.select %is_tab, %t, %c1 : i8
+    func.call @\".show.byte\"(%to, %c2) : (!llvm.ptr, i8) -> ()
+  }
+  func.call @\".show.byte\"(%to, %quote) : (!llvm.ptr, i8) -> ()
+  func.return
+}
+")
+      (emit "func.func private @\".show.digits\"(%to: !llvm.ptr, %x: i64, %base: i64)") (emit-internal)
+      (emit "  %more = arith.cmpi uge, %x, %base : i64
+  scf.if %more {
+    %rest = arith.divui %x, %base : i64
+    func.call @\".show.digits\"(%to, %rest, %base) : (!llvm.ptr, i64, i64) -> ()
+  }
+  %digit = arith.remui %x, %base : i64
+  %ten = arith.constant 10 : i64
+  %figure = arith.constant 48 : i64
+  %letter = arith.constant 87 : i64
+  %small = arith.cmpi ult, %digit, %ten : i64
+  %first = arith.select %small, %figure, %letter : i64
+  %char = arith.addi %digit, %first : i64
+  %c = arith.trunci %char : i64 to i8
+  func.call @\".show.byte\"(%to, %c) : (!llvm.ptr, i8) -> ()
+  func.return
+}
+")
+      (emit "func.func private @\".show.uint\"(%to: !llvm.ptr, %x: i64)") (emit-internal)
+      (emit "  %ten = arith.constant 10 : i64
+  func.call @\".show.digits\"(%to, %x, %ten) : (!llvm.ptr, i64, i64) -> ()
+  func.return
+}
+")
+      ; Without its sign the smallest Int still fits, as digits are unsigned.
+      (emit "func.func private @\".show.int\"(%to: !llvm.ptr, %x: i64)") (emit-internal)
+      (emit "  %zero = arith.constant 0 : i64
+  %minus = arith.constant 45 : i8
+  %negative = arith.cmpi slt, %x, %zero : i64
+  scf.if %negative {
+    func.call @\".show.byte\"(%to, %minus) : (!llvm.ptr, i8) -> ()
+  }
+  %opposite = arith.subi %zero, %x : i64
+  %size = arith.select %negative, %opposite, %x : i64
+  func.call @\".show.uint\"(%to, %size) : (!llvm.ptr, i64) -> ()
+  func.return
+}
+")
+      (emit "func.func private @\".show.address\"(%to: !llvm.ptr, %x: i64)") (emit-internal)
+      (emit "  %zero = arith.constant 48 : i8
+  %mark = arith.constant 120 : i8
+  %base = arith.constant 16 : i64
+  func.call @\".show.byte\"(%to, %zero) : (!llvm.ptr, i8) -> ()
+  func.call @\".show.byte\"(%to, %mark) : (!llvm.ptr, i8) -> ()
+  func.call @\".show.digits\"(%to, %x, %base) : (!llvm.ptr, i64, i64) -> ()
+  func.return
+}
+")))
+
+  ; The shortest decimal that the reader takes for the same float, by Steele and
+  ; White: r / s is the value, and low / s and high / s are how far below and above
+  ; it a number still rounds to it. All are whole numbers of at most 1080 bits: 2 to
+  ; the power 1076 for the smallest float, times ten and what a sum adds.
+  (sig emit-float-support (Fn [] Unit))
+  (defn emit-float-support []
+    (do
+      (emit "llvm.mlir.global internal constant @\".show.inf\"(\"inf\")
+llvm.mlir.global internal constant @\".show.nan\"(\"nan\")
+llvm.mlir.global internal constant @\".show.zero\"(\"0.0\")
+")
+      (emit "func.func private @\".show.float\"(%to: !llvm.ptr, %bits: i64, %width: i64, %top: i64)")
+      (emit-internal)
+      (emit "  %zero = arith.constant 0 : i64
+  %one = arith.constant 1 : i64
+  %three = arith.constant 3 : i64
+  %minus = arith.constant 45 : i8
+  %upper = arith.shrui %bits, %width : i64
+  %negative = arith.cmpi ugt, %upper, %top : i64
+  %exponent = arith.andi %upper, %top : i64
+  %hidden = arith.shli %one, %width : i64
+  %mask = arith.subi %hidden, %one : i64
+  %fraction = arith.andi %bits, %mask : i64
+  %special = arith.cmpi eq, %exponent, %top : i64
+  %round = arith.cmpi eq, %fraction, %zero : i64
+  %uneven = arith.cmpi ne, %fraction, %zero : i64
+  %is_nan = arith.andi %special, %uneven : i1
+  %true = arith.constant true
+  %a_number = arith.xori %is_nan, %true : i1
+  %sign = arith.andi %negative, %a_number : i1
+  scf.if %sign {
+    func.call @\".show.byte\"(%to, %minus) : (!llvm.ptr, i8) -> ()
+  }
+  scf.if %special {
+    %inf = llvm.mlir.addressof @\".show.inf\" : !llvm.ptr
+    %nan = llvm.mlir.addressof @\".show.nan\" : !llvm.ptr
+    %word = arith.select %is_nan, %nan, %inf : !llvm.ptr
+    func.call @\".show.text\"(%to, %word, %three) : (!llvm.ptr, !llvm.ptr, i64) -> ()
+  } else {
+    %small = arith.cmpi eq, %exponent, %zero : i64
+    %none = arith.andi %small, %round : i1
+    scf.if %none {
+      %text = llvm.mlir.addressof @\".show.zero\" : !llvm.ptr
+      func.call @\".show.text\"(%to, %text, %three) : (!llvm.ptr, !llvm.ptr, i64) -> ()
+    } else {
+      %whole = arith.addi %fraction, %hidden : i64
+      %m = arith.select %small, %fraction, %whole : i64
+      %from = arith.maxui %exponent, %one : i64
+      %half = arith.shrui %top, %one : i64
+      %bias = arith.addi %half, %width : i64
+      %e = arith.subi %from, %bias : i64
+      %above_least = arith.cmpi ugt, %exponent, %one : i64
+      %edge = arith.andi %round, %above_least : i1
+      func.call @\".show.decimal\"(%to, %m, %e, %edge) : (!llvm.ptr, i64, i64, i1) -> ()
+    }
+  }
+  func.return
+}
+")
+      ; m times 2 to the power e. At an edge, a power of two, the next float below
+      ; is only half as far as the one above.
+      (emit "func.func private @\".show.decimal\"(%to: !llvm.ptr, %m: i64, %e: i64, %edge: i1)")
+      (emit-internal)
+      (emit "  %zero = arith.constant 0 : i64
+  %one = arith.constant 1 : i64
+  %two = arith.constant 2 : i64
+  %w1 = arith.constant 1 : i1152
+  %w2 = arith.constant 2 : i1152
+  %w10 = arith.constant 10 : i1152
+  %extra = arith.select %edge, %w2, %w1 : i1152
+  %down = arith.subi %zero, %e : i64
+  %up = arith.maxsi %e, %zero : i64
+  %up_wide = arith.extui %up : i64 to i1152
+  %below = arith.maxsi %down, %zero : i64
+  %below_wide = arith.extui %below : i64 to i1152
+  %m_wide = arith.extui %m : i64 to i1152
+  %m_scaled = arith.shli %m_wide, %extra : i1152
+  %r0 = arith.shli %m_scaled, %up_wide : i1152
+  %low0 = arith.shli %w1, %up_wide : i1152
+  %high0 = arith.shli %extra, %up_wide : i1152
+  %s_scaled = arith.shli %w1, %extra : i1152
+  %s0 = arith.shli %s_scaled, %below_wide : i1152
+  %bit = arith.andi %m, %one : i64
+  %even = arith.cmpi eq, %bit, %zero : i64
+  // 10 to the power k is the first above all that rounds to the value.
+  %s, %k0 = scf.while (%s = %s0, %k = %zero) : (i1152, i64) -> (i1152, i64) {
+    %sum = arith.addi %r0, %high0 : i1152
+    %over = arith.cmpi ugt, %sum, %s : i1152
+    %reach = arith.cmpi uge, %sum, %s : i1152
+    %again = arith.select %even, %reach, %over : i1
+    scf.condition(%again) %s, %k : i1152, i64
+  } do {
+  ^bb0(%s: i1152, %k: i64):
+    %s1 = arith.muli %s, %w10 : i1152
+    %k1 = arith.addi %k, %one : i64
+    scf.yield %s1, %k1 : i1152, i64
+  }
+  %r, %low, %high, %k = scf.while (%q = %r0, %lo = %low0, %hi = %high0, %j = %k0) : (i1152, i1152, i1152, i64) -> (i1152, i1152, i1152, i64) {
+    %sum = arith.addi %q, %hi : i1152
+    %sum10 = arith.muli %sum, %w10 : i1152
+    %under = arith.cmpi ult, %sum10, %s : i1152
+    %within = arith.cmpi ule, %sum10, %s : i1152
+    %again = arith.select %even, %under, %within : i1
+    scf.condition(%again) %q, %lo, %hi, %j : i1152, i1152, i1152, i64
+  } do {
+  ^bb0(%q: i1152, %lo: i1152, %hi: i1152, %j: i64):
+    %r1 = arith.muli %q, %w10 : i1152
+    %low1 = arith.muli %lo, %w10 : i1152
+    %high1 = arith.muli %hi, %w10 : i1152
+    %k1 = arith.subi %j, %one : i64
+    scf.yield %r1, %low1, %high1, %k1 : i1152, i1152, i1152, i64
+  }
+  // One digit a round, until what is left does not matter. At most 17.
+  %room = arith.constant 32 : i64
+  %digits = llvm.alloca %room x i8 : (i64) -> !llvm.ptr
+  %left, %low_left, %high_left, %n = scf.while (%q = %r, %lo = %low, %hi = %high, %at = %zero) : (i1152, i1152, i1152, i64) -> (i1152, i1152, i1152, i64) {
+    %r10 = arith.muli %q, %w10 : i1152
+    %low10 = arith.muli %lo, %w10 : i1152
+    %high10 = arith.muli %hi, %w10 : i1152
+    %rest, %d = scf.while (%x = %r10, %d = %zero) : (i1152, i64) -> (i1152, i64) {
+      %again = arith.cmpi uge, %x, %s : i1152
+      scf.condition(%again) %x, %d : i1152, i64
+    } do {
+    ^bb0(%x: i1152, %d: i64):
+      %x1 = arith.subi %x, %s : i1152
+      %d1 = arith.addi %d, %one : i64
+      scf.yield %x1, %d1 : i1152, i64
+    }
+    %under = arith.cmpi ult, %rest, %low10 : i1152
+    %upto = arith.cmpi ule, %rest, %low10 : i1152
+    %enough = arith.select %even, %upto, %under : i1
+    %sum = arith.addi %rest, %high10 : i1152
+    %over = arith.cmpi ugt, %sum, %s : i1152
+    %reach = arith.cmpi uge, %sum, %s : i1152
+    %next = arith.select %even, %reach, %over : i1
+    %twice = arith.addi %rest, %rest : i1152
+    %past_half = arith.cmpi ugt, %twice, %s : i1152
+    %halfway = arith.cmpi eq, %twice, %s : i1152
+    %odd = arith.trunci %d : i64 to i1
+    %to_even = arith.andi %halfway, %odd : i1
+    %nearer = arith.ori %past_half, %to_even : i1
+    %up_only = arith.select %enough, %nearer, %next : i1
+    %round_up = arith.andi %next, %up_only : i1
+    %carry = arith.extui %round_up : i1 to i64
+    %digit = arith.addi %d, %carry : i64
+    %char = arith.trunci %digit : i64 to i8
+    %p = llvm.getelementptr %digits[%at] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+    llvm.store %char, %p : i8, !llvm.ptr
+    %n1 = arith.addi %at, %one : i64
+    %done = arith.ori %enough, %next : i1
+    %true = arith.constant true
+    %again = arith.xori %done, %true : i1
+    scf.condition(%again) %rest, %low10, %high10, %n1 : i1152, i1152, i1152, i64
+  } do {
+  ^bb0(%q: i1152, %lo: i1152, %hi: i1152, %at: i64):
+    scf.yield %q, %lo, %hi, %at : i1152, i1152, i1152, i64
+  }
+")
+      ; From 0.0001 up to 1e16 without an exponent.
+      (emit "  %least = arith.constant -3 : i64
+  %most = arith.constant 16 : i64
+  %too_small = arith.cmpi slt, %k, %least : i64
+  %too_large = arith.cmpi sgt, %k, %most : i64
+  %scientific = arith.ori %too_small, %too_large : i1
+  %point = arith.select %scientific, %one, %k : i64
+  %ahead = arith.subi %point, %one : i64
+  %start = arith.minsi %ahead, %zero : i64
+  %after = arith.addi %point, %one : i64
+  %full = arith.maxsi %n, %after : i64
+  %end = arith.select %scientific, %n, %full : i64
+  %dot = arith.constant 46 : i8
+  %nought = arith.constant 48 : i8
+  scf.for %i = %start to %end step %one : i64 {
+    %at_point = arith.cmpi eq, %i, %point : i64
+    scf.if %at_point {
+      func.call @\".show.byte\"(%to, %dot) : (!llvm.ptr, i8) -> ()
+    }
+    %there = arith.cmpi ult, %i, %n : i64
+    scf.if %there {
+      %p = llvm.getelementptr %digits[%i] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+      %d = llvm.load %p : !llvm.ptr -> i8
+      %c = arith.addi %d, %nought : i8
+      func.call @\".show.byte\"(%to, %c) : (!llvm.ptr, i8) -> ()
+    } else {
+      func.call @\".show.byte\"(%to, %nought) : (!llvm.ptr, i8) -> ()
+    }
+  }
+  scf.if %scientific {
+    %e_mark = arith.constant 101 : i8
+    func.call @\".show.byte\"(%to, %e_mark) : (!llvm.ptr, i8) -> ()
+    %power = arith.subi %k, %one : i64
+    func.call @\".show.int\"(%to, %power) : (!llvm.ptr, i64) -> ()
+  }
+  func.return
+}
+")))
+
+  ; Writing one can ask for more of them.
+  (sig emit-show-functions (Fn [] Unit))
+  (defn emit-show-functions []
+    (let [i 0 floats false]
+      (when (> show-count 0)
+        (do (while (< i show-count)
+              (let [t (Pointer.get show-type i)]
+                (do (emit-show-fn t)
+                    (emit-show-names t)
+                    (when (floating t) (set! floats true))
+                    (set! i (+ i 1)))))
+            (emit-show-support)
+            (when floats (emit-float-support)))))))

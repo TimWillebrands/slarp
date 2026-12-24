@@ -1,8 +1,8 @@
 ; Give every type that is used its fields and layout, and generate each function.
 (defmodule Settle
   (use Tables Output Diagnostics Nodes Types Infer.Terms Infer.Errors Infer.Functions
-       Gen.Instructions Gen.Scope Gen.Ownership Gen.Expressions Gen.Layout Gen.Closures
-       Gen.Instances Gen.Helpers)
+       Gen.Instructions Gen.Scope Gen.Ownership Gen.Drops Gen.Expressions Gen.Layout Gen.Closures
+       Gen.Instances Gen.Helpers Ask)
   (private settled settle copy-variants settle-fields define check-main)
 
   ; A deftype only says what the fields are. Settling a type also finds out whether
@@ -30,6 +30,7 @@
             (set! inf-line (Pointer.get type-line t))
             (when (/= (def-of t) t) (copy-variants (def-of t) t))
             (settle-fields t)
+            (when (has-drop t) (Pointer.set! type-managed t true))
             (layout-type t)
             (Pointer.set! type-done t true)
             (set! settling outer)
@@ -86,13 +87,14 @@
   (sig define (Fn [Int] Unit))
   (defn define [f]
     (let [name (next (value f)) s (value name) params (next name)
-          ft (defining-type s) ret (ty-arg ft)]
+          ft (defining-type s) ret (ty-arg ft)
+          exported (/= (Pointer.get sym-link s) 0) visible (or exported (is-main s))]
       (do
         (set! env-count 0)
         (set! arg-count 0)
         (set! val-count 1)
         (set! body-len 0)
-        (emit (if (sym-is s "main") "func.func " "func.func private "))
+        (emit (if visible "func.func " "func.func private "))
         (emit-defining-link s) (put \()
         (let [p (value params) i 0]
           (while (/= p 0)
@@ -102,8 +104,8 @@
                 (set! p (next p))
                 (set! i (+ i 1))
                 (when (/= p 0) (emit ", ")))))
-        (emit ") -> ") (emit-type ret)
-        (if (sym-is s "main") (emit " {\n") (emit-internal))
+        (emit ") -> ") (if exported (emit-c-result ret) (emit-type ret))
+        (if visible (emit " {\n") (emit-internal))
         (emit "  %one = arith.constant 1 : i64\n")
         (set! to-body true)
         (let [p (value params) v 1]
@@ -138,16 +140,17 @@
         (check-params f i (next name))
         (when (= (Pointer.get fn-state i) 0) (infer-scheme i))
         (if (Pointer.get fn-generic i)
-          (do (when (sym-is s "main") (die (line-of f) "cannot infer type, use the"))
+          (do (when (is-main s) (die (line-of f) "cannot infer type, use the"))
               (when (Pointer.get fn-sigged i) (infer-check i)))
           (do (infer-instance i (Pointer.get sym-type s))
               (define f)
               (report-deferred))))))
 
-  ; Generating an instance can ask for more of them.
+  ; Generating an instance can ask for more of them, and so do drop functions.
   (sig define-instances (Fn [] Unit))
   (defn define-instances []
-    (do (while (< cur-inst (- inst-count 1))
+    (do (while (do (when (= cur-inst (- inst-count 1)) (ask-drops))
+                   (< cur-inst (- inst-count 1)))
           (do (set! cur-inst (+ cur-inst 1))
               (infer-instance (Pointer.get inst-fn cur-inst) (Pointer.get inst-type cur-inst))
               (define (Pointer.get fn-node (Pointer.get inst-fn cur-inst)))
@@ -161,7 +164,7 @@
         (let [s (Pointer.get global-sym i)]
           (do (when (not (Pointer.get sym-defined s))
                 (die-sym (Pointer.get sym-line s) "sig without defn" s))
-              (when (and (= (Pointer.get sym-kind s) g-fn) (sym-is s "main")) (check-main s))
+              (when (and (= (Pointer.get sym-kind s) g-fn) (is-main s)) (check-main s))
               (set! i (+ i 1)))))))
 
   ; The system calls main, so its type, given or inferred, has to be what C allows:

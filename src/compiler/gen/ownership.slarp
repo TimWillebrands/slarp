@@ -1,6 +1,6 @@
 ; Moves and borrows: who owns a value, and what a reference may outlive.
 (defmodule Gen.Ownership
-  (use Tables Output Diagnostics Types Instructions)
+  (use Tables Output Diagnostics Types Instructions Drops)
   (private walk seen-by part-walk part-seen-by find-borrow is-part absorb)
 
   ; Which types were seen in the walk at hand. Walks can be inside each other.
@@ -124,12 +124,15 @@
         (when (> (Pointer.get val-in-hi v) (Pointer.get env-in-hi e))
           (Pointer.set! env-in-hi e (Pointer.get val-in-hi v)))))
 
-  ; Changes whenever widen-local widened a local, as ranges only grow.
+  ; Changes whenever widen-local widened a local, as ranges only grow, and when a
+  ; loop fills a local again that was moved out before it: from its second round on
+  ; there is something to drop.
   (sig borrow-sum (Fn [] Int))
   (defn borrow-sum []
     (let [i 0 sum 0]
       (do (while (< i env-count)
-            (do (set! sum (+ sum (+ (- (Pointer.get env-hi i) (Pointer.get env-lo i))
+            (do (when (Pointer.get env-kept i) (set! sum (+ sum 1)))
+                (set! sum (+ sum (+ (- (Pointer.get env-hi i) (Pointer.get env-lo i))
                                     (- (Pointer.get env-in-hi i) (Pointer.get env-in-lo i)))))
                 (set! i (+ i 1))))
           sum)))
@@ -137,12 +140,13 @@
   ; Local e is about to lose its value: no live reference may point into it. What
   ; was moved out of a local is no longer its concern. What a reference points to
   ; borrows only from what is still in another local, so that needs no check here.
+  ; If it was moved in one branch only, the other still drops it, see env-kept.
   (sig check-unborrowed (Fn [Int Int] Unit))
   (defn check-unborrowed [e line]
     (let [i 0]
       (do
         (while (< i env-count)
-          (do (when (and (not (Pointer.get env-moved i))
+          (do (when (and (or (not (Pointer.get env-moved i)) (Pointer.get env-kept i))
                          (and (<= (Pointer.get env-lo i) e) (>= (Pointer.get env-hi i) e)))
                 (die-sym line "still borrowed" (Pointer.get env-sym e)))
               (set! i (+ i 1))))
@@ -175,6 +179,7 @@
       (do (check-room (+ snap-top env-count) max-snap)
           (while (< i env-count)
             (do (Pointer.set! snap (+ snap-top i) (Pointer.get env-moved i))
+                (Pointer.set! snap-kept (+ snap-top i) (Pointer.get env-kept i))
                 (set! i (+ i 1))))
           (set! snap-top (+ snap-top env-count)))))
 
@@ -182,8 +187,10 @@
   (defn moves-swap []
     (let [i 0 base (- snap-top env-count)]
       (while (< i env-count)
-        (let [saved (Pointer.get snap (+ base i))]
+        (let [saved (Pointer.get snap (+ base i)) kept (Pointer.get snap-kept (+ base i))]
           (do (Pointer.set! snap (+ base i) (Pointer.get env-moved i))
+              (Pointer.set! snap-kept (+ base i) (Pointer.get env-kept i))
+              (Pointer.set! env-kept i kept)
               (Pointer.set! env-moved i saved)
               (set! i (+ i 1)))))))
 
@@ -192,7 +199,11 @@
     (let [i 0]
       (do (set! snap-top (- snap-top env-count))
           (while (< i env-count)
-            (do (when (Pointer.get snap (+ snap-top i)) (Pointer.set! env-moved i true))
+            (do (when (or (Pointer.get snap-kept (+ snap-top i))
+                          (and (/= (Pointer.get snap (+ snap-top i)) (Pointer.get env-moved i))
+                               (/= (find-owned (Pointer.get env-type i) a-look) 0)))
+                  (Pointer.set! env-kept i true))
+                (when (Pointer.get snap (+ snap-top i)) (Pointer.set! env-moved i true))
                 (set! i (+ i 1)))))))
 
   ; A loop runs again, so it cannot leave an outer local moved.

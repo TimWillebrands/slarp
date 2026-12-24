@@ -75,8 +75,9 @@ your `PATH`. A symlink will do.
 ```
 
 Inferred types, generic functions and data types, closures, references in data without
-lifetime annotations, compact sums, modules, macros, and a small standard library. No
-garbage collector, no runtime.
+lifetime annotations, compact sums, modules, macros, bits and raw addresses, and a small
+standard library that [runs other programs](docs/library.md#running-programs) without a
+shell. No garbage collector, no runtime.
 
 ## Documentation
 

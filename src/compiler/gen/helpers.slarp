@@ -1,7 +1,7 @@
 ; The functions that the compiler writes itself: drop, copy, and the strings.
 (defmodule Gen.Helpers
-  (use Tables Output Diagnostics Nodes Types Instructions Layout Closures)
-  (private emit-for-elements emit-drop-fn emit-copy-array emit-copy-fn unescape)
+  (use Tables Output Diagnostics Nodes Types Instructions Layout Drops Closures)
+  (private emit-drop-fn emit-copy-array emit-copy-fn unescape)
 
   ; Every managed type t gets .drop<t> and .copy<t>, which take a pointer to the
   ; value. For a sum both look at the tag: only the fields of that variant exist.
@@ -35,7 +35,7 @@
                 (let [i (emit-for-elements (emit-extract array 1 t-int))]
                   (do (emit-drop (emit-element data i et ptr) et) (emit "  }\n"))))
               (emit "  func.call @\".free\"(") (emit-val data) (emit ") : (!llvm.ptr) -> ()\n")))
-          (emit-drop-data p t))
+          (if (has-drop t) (emit-run-drop p t) (emit-drop-data p t)))
         (emit "  func.return\n}\n"))))
 
   (sig emit-copy-array (Fn [Int Int] Int))
@@ -155,7 +155,8 @@
         (when (/= first-array-line 0) (emit-array-support))
         (while (< t type-count)
           (do (when (and (managed t) (/= (ty-kind t) ty-fn))
-                (do (emit-drop-fn t) (emit-copy-fn t)))
+                (do (emit-drop-fn t)
+                    (when (= (find-owned t a-drop) 0) (emit-copy-fn t))))
               (set! t (+ t 1))))
         (emit-fn-support))))
 
@@ -166,14 +167,19 @@
           (or (= c \") (= c \\)) c
           (do (die line "unknown string escape") c)))
 
+  ; What string node n says, inside an MLIR string literal.
+  (sig emit-text (Fn [Int] Unit))
+  (defn emit-text [n]
+    (let [i (value n) end (+ i (Pointer.get node-len n))]
+      (while (< i end)
+        (do (if (= (Pointer.get src i) \\)
+              (do (set! i (+ i 1))
+                  (emit-escaped (unescape (Pointer.get src i) (line-of n))))
+              (emit-escaped (Pointer.get src i)))
+            (set! i (+ i 1))))))
+
   (sig emit-string-global (Fn [Int Int] Unit))
   (defn emit-string-global [id n]
-    (let [i (value n) end (+ i (Pointer.get node-len n))]
-      (do (emit "llvm.mlir.global internal constant @\".str") (emit-int id) (emit "\"(\"")
-          (while (< i end)
-            (do (if (= (Pointer.get src i) \\)
-                  (do (set! i (+ i 1))
-                      (emit-escaped (unescape (Pointer.get src i) (line-of n))))
-                  (emit-escaped (Pointer.get src i)))
-                (set! i (+ i 1))))
-          (emit "\\00\")\n")))))
+    (do (emit "llvm.mlir.global internal constant @\".str") (emit-int id) (emit "\"(\"")
+        (emit-text n)
+        (emit "\\00\")\n"))))

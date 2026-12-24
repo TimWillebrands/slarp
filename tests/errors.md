@@ -13,6 +13,9 @@ spaces inside the bars and no other backticks. No other line may have a bar. Blo
 `clojure` or `text`, and a `text` block comes right after its program. What does not have exactly
 this form stops the tests.
 
+What comes after a line `; plugin.slarp` is not in the program, but in a file by that name. An error in it counts the
+lines from there.
+
 ## Forms
 
 What the reader and the top level do not take. The first line may be for the system, no other.
@@ -35,7 +38,17 @@ ___
 | `(sig f (Fn [] (Ptr Unit)))` | `bad type` |
 | `(sig f (Fn [] Int))` | `sig without defn: f` |
 | `(def f 1) (defn f [] 1)` | `already defined: f` |
+| `(defn .f [] 1) (defn main [] 0)` | `a name cannot start with a dot: .f` |
+| `(defn main [] (.f))` | `a name cannot start with a dot: .f` |
+| `(def x 1) (defn main [] .x)` | `a name cannot start with a dot: .x` |
+| `(defn f. [] 0) (defn main [] (f.))` | accepted |
 | `(defn f [x] x) (defn f [y] y)` | `already defined: f` |
+| `(defn bit-not [x] 99) (defn main [] (bit-not 6))` | `already defined: bit-not` |
+| `(defn mod [a b] 1) (defn main [] (mod 5 6))` | `already defined: mod` |
+| `(def true 0) (defn main [] 0)` | `already defined: true` |
+| `(register not (Fn [Int] Int) "labs") (defn main [] 0)` | `already defined: not` |
+| `(defmodule Pointer (defn at [x y] 99)) (defn main [] (Pointer.at 5 6))` | `already defined: Pointer.at` |
+| `(defmodule M (defn not [x] 5)) (defn main [] (M.not 6))` | accepted |
 | `(defn f x 1)` | `bad parameters` |
 | `(sig f (Fn [] Int)) (defn f [x] 1)` | `parameters do not match sig` |
 | `(sig f (Fn [] Int)) (defn f [] 1) (defn f [] 1)` | `already defined: f` |
@@ -164,6 +177,36 @@ Literals, operations and casts, in declared and in inferred functions.
 | `(cast Int true)` | `expected a number, got Bool` |
 | `(do (cast Bool 1) 0)` | `expected a number, got Bool` |
 | `(cast Int)` | `wrong number of arguments: cast` |
+| `(do (bit-and 3.0 2.0) 0)` | `bit operations need integers` |
+| `(do (bit-shift-left 1f32 2f32) 0)` | `bit operations need integers` |
+| `(do (bit-not 1.5) 0)` | `bit operations need integers` |
+| `(do (bit-or true false) 0)` | `expected Int, got Bool` |
+| `(do (bit-not true) 0)` | `expected Int, got Bool` |
+| `(do (bit-xor 1u8 1) 0)` | `expected Byte, got Int` |
+| `(do (bit-shift-right 1u16 1u8) 0)` | `expected UInt16, got Byte` |
+| `(bit-not 1 2)` | `wrong number of arguments: bit-not` |
+| `(bit-and 1)` | `wrong number of arguments: bit-and` |
+| `(bit-xor (bit-not p) (bit-shift-right (bit-or p 0x10) (bit-and p 0x3f)))` | accepted |
+| `0x` | `bad number` |
+| `0xfg` | `bad number` |
+| `-0x10` | `bad number` |
+| `0x10u8` | `bad number` |
+| `0x12345678901234567` | `integer literal too large` |
+| `0XaB` | `bad number` |
+| `(+ 0xffffffffffffffff (+ 0xaB 0x0))` | accepted |
+| `(Pointer.address p)` | `expected a pointer, got Int` |
+| `(Pointer.address &g)` | `expected a pointer, got (Ref Int)` |
+| `(Pointer.address)` | `wrong number of arguments: Pointer.address` |
+| `(- (Pointer.address (Pointer.add s 1)) (Pointer.address s))` | accepted |
+| `(do (Pointer.at Int true) 0)` | `expected Int, got Bool` |
+| `(do (Pointer.at Int 1u64) 0)` | `expected Int, got UInt64` |
+| `(do (Pointer.at Unit 0) 0)` | `bad type` |
+| `(do (Pointer.at (Ref Int) 0) 0)` | `bad type` |
+| `(do (Pointer.at Nope 0) 0)` | `bad type` |
+| `(do (Pointer.at Int) 0)` | `wrong number of arguments: Pointer.at` |
+| `(do (Pointer.get (Pointer.at (Array Int) 0) 0) 0)` | `needs an owner, cannot be used here: (Array Int)` |
+| `(Pointer.get (Pointer.at Int (Pointer.address s)) 0)` | accepted |
+| `(do (Pointer.set! (Pointer.at (Ptr Byte) (Pointer.address s)) 0 "x") 0)` | accepted |
 
 ```clojure
 ___
@@ -182,6 +225,24 @@ ___
 | `(defn bad [x] (do (mod 1f32 2f32) x))` | `mod needs integers` |
 | `(defn good [x] (do (cast UInt32 1) (mod 1i32 2i32) x))` | accepted |
 | `(defn bad [] (mod 1f32 2f32))` | `mod needs integers` |
+| `(defn bad [x] (do (bit-and 1f32 2f32) x))` | `bit operations need integers` |
+| `(defn bad [] (bit-shift-right 1.0 2.0))` | `bit operations need integers` |
+| `(defn bad [] (bit-not 1.5))` | `bit operations need integers` |
+| `(defn bad [x] (do (bit-not 1.5) x))` | `bit operations need integers` |
+| `(defn bad [x] (do (bit-not true) x))` | `expected Int, got Bool` |
+| `(defn bad [x] (do (Pointer.address 1) x))` | `expected a pointer, got Int` |
+| `(defn bad [x] (do (Pointer.at Int 1.5) x))` | `expected Int, got Float64` |
+| `(defn bad [x] (do (Pointer.at Unit 0) x))` | `bad type` |
+| `(defn main [] (let [Byte 5] ((fn [] (Pointer.address (Pointer.at Byte 0))))))` | accepted |
+| `(defn main [] (let [Byte 5] ((fn [] (Pointer.address (Pointer.at Byte Byte))))))` | `capturing needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)` |
+| `(defn bad [x] (bit-not (not x)))` | `expected Int, got Bool` |
+| `(defn good [x y] (bit-not (bit-or x (bit-shift-left y 1u8))))` | accepted |
+| `(defn bad [p] (Pointer.address (+ p 1)))` | `expected a pointer, got Int` |
+| `(defn good [p] (Pointer.address (Pointer.add p 1)))` | accepted |
+| `(defn bad [] (Pointer.at Int 1.5))` | `expected Int, got Float64` |
+| `(defn bad [n] (Pointer.at Unit n))` | `bad type` |
+| `(defn good [n] (Pointer.get (Pointer.at Float32 n) 0))` | accepted |
+| `(sig first (Fn [(Ptr a)] a)) (defn first [p] (Pointer.get (Pointer.at a (Pointer.address p)) 0))` | accepted |
 
 ```clojure
 (defn limits [] (do 000127i8 -128i8 255u8 65535u16 2147483647i32
@@ -200,6 +261,32 @@ x.slarp:1: error: expected Int, got Bool, in twice (Fn [Bool] Bool) from x.slarp
 ```clojure
 (defn twice [x] (+ x x))
 (defn main [] (cast Int (+ (twice 1.25) (cast Float64 (mod 7u32 2u32)))))
+```
+
+The bits of an integer, of any width. A generic function is checked for each type it is used with.
+
+```clojure
+(defn mask [x] (bit-and x (bit-not x)))
+(defn main [] (do (mask 1u8) (mask 1.5) 0))
+```
+
+```text
+x.slarp:1: error: bit operations need integers, in mask (Fn [Float64] Float64) from x.slarp:2
+```
+
+```clojure
+(defn flip [x] (bit-not x))
+(defn main [] (do (flip 1i16) (flip 2.5f32) 0))
+```
+
+```text
+x.slarp:1: error: bit operations need integers, in flip (Fn [Float32] Float32) from x.slarp:2
+```
+
+```clojure
+(defn mask [x] (bit-xor x (bit-shift-left x x)))
+(defn flip [x] (bit-not x))
+(defn main [] (+ (cast Int (mask 3u8)) (+ (mask 1) (cast Int (flip (flip 2i32))))))
 ```
 
 ## Ownership
@@ -751,6 +838,204 @@ Whether an instance is managed depends on its type arguments.
 x.slarp:4: error: used after move: m, in twice (Fn [(Maybe (Array Int))] Int) from x.slarp:5
 ```
 
+## Drop functions
+
+`(implement drop Type function)`. The function takes a reference to a value that is about to go, and the type is a `deftype` from the same module, or from the same file if it is in no module.
+
+```clojure
+(include "std/std.slarp") (deftype T [n Int]) (deftype (B a) No (Yes [a])) (defn free [x] ()) (def g 1)
+(defmodule M (deftype T [n Int]) (defmodule In (deftype U [n Int]))) (defmacro ends [t] `(implement drop %t free))
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(implement drop T free)` | accepted |
+| `(implement drop B free)` | accepted |
+| `(implement)` | `wrong number of arguments: implement` |
+| `(implement drop T)` | `wrong number of arguments: implement` |
+| `(implement drop T free free)` | `wrong number of arguments: implement` |
+| `(implement 1 T free)` | `expected a name` |
+| `(implement drop (Array T) free)` | `expected a name` |
+| `(implement drop T (fn [x] ()))` | `expected a name` |
+| `(implement nope T free)` | `cannot implement: nope` |
+| `(implement drop Int free)` | `only a deftype can have a drop function: Int` |
+| `(implement drop Nope free)` | `only a deftype can have a drop function: Nope` |
+| `(implement drop T free) (implement drop B free)` | accepted |
+| `(implement drop T free) (implement drop T free)` | `already has a drop function: T` |
+| `(implement drop T nope)` | `unknown function: nope` |
+| `(implement drop T g)` | `unknown function: g` |
+| `(implement drop T end) (defn end [t] @(T.n t))` | `expected (Fn [(Ref T)] Unit), got (Fn [(Ref T)] Int)` |
+| `(implement drop T end) (sig end (Fn [T] Unit)) (defn end [t] ())` | `expected (Fn [(Ref T)] Unit), got (Fn [T] Unit)` |
+| `(implement drop T end) (sig end (Fn [(Ref T)] Unit)) (defn end [t] @(T.n t))` | accepted |
+| `(implement drop B end) (sig end (Fn [(Ref (B b))] Unit)) (defn end [t] ())` | accepted |
+| `(implement drop B end) (sig end (Fn [(Ref (B Int))] Unit)) (defn end [t] ())` | `expected (Fn [(Ref (B a))] Unit), got (Fn [(Ref (B Int))] Unit)` |
+| `(implement drop B end) (sig end (Fn [(Ref (B a))] Unit)) (defn end [t] (let [u (the (B (B a)) (B.No))] ())) (defn main [] (let [b (B.Yes 1)] 0))` | `endless instances, polymorphic recursion: end` |
+| `(implement drop Maybe free)` | `drop function outside the module or file of its type: Maybe` |
+| `(implement drop M.T free)` | `drop function outside the module or file of its type: M.T` |
+| `(defmodule N (implement drop M.T free))` | `drop function outside the module or file of its type: M.T` |
+| `(defmodule M (implement drop In.U free))` | `drop function outside the module or file of its type: M.In.U` |
+| `(defmodule M (implement drop T free))` | accepted |
+| `(defmodule M (defmodule In (implement drop T free)))` | accepted |
+| `(defmodule N (implement drop T free))` | accepted |
+| `(defmacro implement [x] x)` | `already defined: implement` |
+| `(ends T) (defn main [] (let [t (T.init 1) u @&t] 0))` | `cannot copy T, as T has a drop function` |
+
+A copy would be dropped too, so there is none of a value that has such a type anywhere inside, unless behind a reference.
+
+```clojure
+(include "std/std.slarp") (deftype T [n Int]) (defn end [x] ()) (implement drop T end)
+(deftype P [a Int t T]) (deftype S None (Some [Int P])) (deftype R [t (Ref T)]) (deftype L [t T more (Array L)])
+(defn main [] (let [t (T.init 1)]
+___))
+```
+
+| Program | Error |
+| --- | --- |
+| `@&t` | `cannot copy T, as T has a drop function` |
+| `(let [xs [t] c @&xs] 0)` | `cannot copy (Array T), as T has a drop function` |
+| `(let [xs [t] c @(Array.nth &xs 0)] 0)` | `cannot copy T, as T has a drop function` |
+| `(let [p (P.init 1 t) c @&p] 0)` | `cannot copy P, as T has a drop function` |
+| `(let [p (P.init 1 t)] (+ @(P.a &p) @(T.n (P.t &p))))` | accepted |
+| `(let [s (S.Some 1 (P.init 1 t)) c @&s] 0)` | `cannot copy S, as T has a drop function` |
+| `(let [s (S.None) c @&s] 0)` | `cannot copy S, as T has a drop function` |
+| `(let [l (L.init t []) c @(L.more &l)] 0)` | `cannot copy (Array L), as T has a drop function` |
+| `(let [m (Maybe.Just [t]) c @&m] 0)` | `cannot copy (Maybe (Array T)), as T has a drop function` |
+| `(let [m (Maybe.Just 1) c @&m] 0)` | accepted |
+| `(let [r (R.init &t) rs [r r] c @&rs] 0)` | accepted |
+| `(let [u t v (T.n &t)] 0)` | `used after move: t` |
+| `(do (T.set-n! &t 2) (set! t (T.set-n t 3)) @(T.n &t))` | accepted |
+| `(do (Array.aset! &[t] 0 (T.init 2)) 0)` | `needs an owner, cannot be used here: T` |
+| `(do (Pointer.get (Array.unsafe-raw &[t]) 0) 0)` | `needs an owner, cannot be used here: T` |
+
+In a generic function that is so for each type it is used with.
+
+```clojure
+(include "std/std.slarp") (deftype T [n Int]) (defn end [x] ()) (implement drop T end)
+(defn dup [x] @x)
+(defn main [] (let [t (T.init 1)]
+___))
+```
+
+| Program | Error |
+| --- | --- |
+| `(dup &1)` | accepted |
+
+```clojure
+(include "std/std.slarp") (deftype T [n Int]) (defn end [x] ()) (implement drop T end)
+(defn dup [x] @x)
+(defn main [] (let [t (dup &(T.init 1))] 0))
+```
+
+```text
+x.slarp:2: error: cannot copy T, as T has a drop function, in dup (Fn [(Ref T)] T) from x.slarp:3
+```
+
+The type of a closure does not tell what it captured. So no closure of a type is copied if one of that type, wherever it is, holds something with a drop function.
+
+```clojure
+(include "std/std.slarp") (deftype T [n Int]) (defn end [x] ()) (implement drop T end)
+(deftype H [f (Fn [] Int)])
+(sig call (Fn [(Fn [] Int)] Int)) (defn call [f] (f))
+(defn copy [f] (let [g @(the (Ref (Fn [] Int)) f)] (g)))
+(defn main [] (let [t (T.init 1) r &t] ___))
+```
+
+| Program | Error |
+| --- | --- |
+| `(+ (copy &(fn [] 1)) (call (fn [] @(T.n r))))` | accepted |
+| `(+ (copy &(fn [] 1)) ((fn [x] (+ x @(T.n &(T.init 1)))) 1))` | accepted |
+
+```clojure
+(include "std/std.slarp") (deftype T [n Int]) (defn end [x] ()) (implement drop T end)
+(defn copy [f] (let [g @(the (Ref (Fn [] Int)) f)] (g)))
+(defn main [] (let [t (T.init 1) h
+  (fn [] @(T.n &t))] (+ (copy &(fn [] 1)) (h))))
+```
+
+```text
+x.slarp:2: error: cannot copy (Fn [] Int), as x.slarp:4 makes a (Fn [] Int) that holds T, which has a drop function
+```
+
+```clojure
+(include "std/std.slarp") (deftype T [n Int]) (defn end [x] ()) (implement drop T end)
+(deftype H [f (Fn [] Int)])
+(defn main [] (let [t (T.init 1) h
+  (fn [x] (+ x @(T.n &t))) k
+  (fn [] (h 1)) hs [(H.init k)]]
+  (Array.length &@&hs)))
+```
+
+```text
+x.slarp:6: error: cannot copy (Array H), as x.slarp:5 makes a (Fn [] Int) that holds T, which has a drop function
+```
+
+```clojure
+(include "std/std.slarp") (deftype T [n Int]) (defn end [x] ()) (implement drop T end)
+(defn main [] (let [t (T.init 1) h (fn [x] (+ x @(T.n &t))) k (fn [] 1) c @&k] (+ (c) (h 1))))
+```
+
+Nor can a pattern take out a part that is moved: the drop function would find a hole. What is plain is copied, and what holds the value can be taken apart.
+
+```clojure
+(include "std/std.slarp") (deftype S None (Some [Int (Array Int)])) (defn end [x] ()) (implement drop S end)
+(deftype O (Has [Int S]))
+(defn main [] (let [s (S.Some 1 [2])] ___))
+```
+
+| Program | Error |
+| --- | --- |
+| `(match s (S.Some _ xs) 1 _ 0)` | `cannot take apart what has a drop function: S` |
+| `(match s (S.Some n _) n _ 0)` | accepted |
+| `(match-ref &s (S.Some _ xs) (Array.length xs) _ 0)` | accepted |
+| `(match (O.Has 1 s) (O.Has n t) n)` | accepted |
+
+C gets no such value, and gives none.
+
+```clojure
+(include "std/std.slarp") (deftype T [n Int]) (defn end [x] ()) (implement drop T end)
+(register f ___)
+```
+
+| Program | Error |
+| --- | --- |
+| `(Fn [Int T] Unit)` | `C cannot take or return what has a drop function: T` |
+| `(Fn [] T)` | `C cannot take or return what has a drop function: T` |
+| `(Fn [(Maybe T)] Unit)` | `C cannot take or return what has a drop function: (Maybe T)` |
+| `(Fn [(Ref T) (Ptr T)] Unit)` | accepted |
+
+A drop function may look at what the value borrows. So that has to stay until the value is dropped, also if that is in one branch only, or in a later round of a loop. `T` has a drop function and `P` has not.
+
+```clojure
+(include "std/std.slarp") (deftype T [r (Ref (Array Int))]) (defn end [t] (do (Array.length @(T.r t)) ())) (implement drop T end)
+(deftype P [xs (Array Int) r (Ref (Array Int))]) (defn done [x] ()) (defn eat [xs] (Array.length &xs))
+(sig f (Fn [Bool (Array Int)] Int)) (defn f [c b] (let [a [1] t (T.init &a) p (P.init [] &b) h (fn [] (Array.length @(P.r &p)))]
+___))
+```
+
+| Program | Error |
+| --- | --- |
+| `(eat a)` | `still borrowed: a` |
+| `(do (done t) (eat a))` | accepted |
+| `(do (when c (done t)) (eat a))` | `still borrowed: a` |
+| `(do (if c (done t) ()) (eat a))` | `still borrowed: a` |
+| `(do (if c () (done t)) (eat a))` | `still borrowed: a` |
+| `(do (if c (done t) (done t)) (eat a))` | accepted |
+| `(do (and c (do (done t) c)) (set! a [2]) 0)` | `still borrowed: a` |
+| `(do (when c (when c (done t))) (eat a))` | `still borrowed: a` |
+| `(do (if c (when c (done t)) (done t)) (eat a))` | `still borrowed: a` |
+| `(do (if c (done t) (when c (done t))) (eat a))` | `still borrowed: a` |
+| `(do (when c (do (done t) (set! t (T.init &a)))) (done t) (eat a))` | accepted |
+| `(do (done t) (when c (set! t (T.init &a))) (eat a))` | `still borrowed: a` |
+| `(do (when c (done t)) (set! t (T.init &a)) (done t) (eat a))` | accepted |
+| `(do (when c (done t)) (if c (set! t (T.init &a)) (set! a [2])) 0)` | `still borrowed: a` |
+| `(do (when c (match (Maybe.Just t) (Maybe.Just u) (done u) _ ())) (eat a))` | `still borrowed: a` |
+| `(let [g (fn [] (Array.length @(T.r &t)))] (do (when c (done g)) (eat a)))` | `still borrowed: a` |
+| `(let [g (fn [] (Array.length @(T.r &t)))] (do (done g) (eat a)))` | accepted |
+| `(do (done t) (while c (do (set! a [2]) (set! t (T.init &a)))) 0)` | `still borrowed: a` |
+| `(do (done t) (while c (do (set! a [2]) (set! t (T.init &a)) (done t))) (eat a))` | accepted |
+| `(let [x [1] q (P.init [] &x)] (do (when c (done q)) (eat x)))` | accepted |
+
 ## Inference
 
 Without a `sig` there is no code generation to report first, so inference does.
@@ -1001,6 +1286,59 @@ x.slarp:3: error: capturing needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(
 ```text
 x.slarp:2: error: Array needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)
 ```
+
+## Show
+
+It takes a reference, or a value that owns nothing. Anything else it would use up.
+
+```clojure
+(include "std/std.slarp") (deftype P [x Int]) (deftype S [xs (Array Int)])
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn main [] (Array.length &(show [1])))` | `show needs a reference, got (Array Int)` |
+| `(defn main [] (Array.length &(show &[1])))` | accepted |
+| `(defn main [] (let [xs [1]] (do (show &xs) (Array.length &(show &xs)))))` | accepted |
+| `(defn main [] (Array.length &(show (S.init [1]))))` | `show needs a reference, got S` |
+| `(defn main [] (Array.length &(show (P.init 1))))` | accepted |
+| `(defn main [] (Array.length &(show (fn [x] (+ x 1)))))` | `show needs a reference, got (Fn [Int] Int)` |
+| `(defn f [x] (show x)) (defn main [] (Array.length &(f [1])))` | `show needs a reference, got (Array Int), in f (Fn [(Array Int)] (Array Byte)) from x.slarp:2` |
+| `(defn f [x] (show x)) (defn main [] (+ (Array.length &(f 1)) (Array.length &(f &[1]))))` | accepted |
+| `(defn main [] (Array.length (show 1)))` | `expected a reference, got (Array Byte)` |
+| `(defn main [] (Array.length &(show 1 2)))` | `wrong number of arguments: show` |
+| `(defn main [] (Array.length &(show [])))` | `cannot infer type, use the` |
+| `(defn main [] (Array.length &(Array.map &[1] show)))` | `unbound symbol: show` |
+
+The text is an array.
+
+```clojure
+(defn main [] (let [text
+  (show (+ 1
+    (* 2 3)))] 0))
+```
+
+```text
+x.slarp:2: error: Array needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)
+```
+
+A program can have a `show` of its own, with a type of its own, and then that is what it means.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn show [a b] (+ a b)) (defn main [] (show 1 2))` | accepted |
+| `(defn show [a b] (+ a b)) (defn main [] (show 1))` | `wrong number of arguments: show` |
+| `(defmacro show [a b] (list '+ a b)) (defn main [] (show 1 2))` | accepted |
+| `(defmodule M (defn show [a b] (+ a b)) (defn f [] (show 1 2))) (defn main [] (M.f))` | accepted |
+| `(defmodule M (defn show [a b] (+ a b))) (use M) (defn main [] (show 1 2))` | accepted |
+| `(defn main [] (let [show (fn [a b] (+ a b))] (show 1 2)))` | accepted |
+| `(defn main [] (let [show (fn [a b] (+ a b))] (show 1)))` | `wrong number of arguments: show` |
+| `(defn f [show] (show 1 2)) (defn main [] (f (fn [a b] (+ a b))))` | accepted |
 
 ## Functions in functions
 
@@ -1597,10 +1935,573 @@ ___
 | `(defmodule M (deftype Int32 [x Int])) (use M) (sig f (Fn [M.Int32] Int32)) (defn f [x] 1i32) (defn main [] (cast Int (f 1i32)))` | `expected M.Int32, got Int32` |
 | `(defmodule M (def Int32 5) (defn f [] (cast Int32 1)))` | accepted |
 | `(defmodule M (def Int32 5) (defn f [] (cast Int33 1)))` | `bad type` |
+| `(defmodule M (def Byte 5) (defn f [] (Pointer.at Byte Byte)))` | accepted |
+| `(defmodule M (deftype T [x Int]) (defn f [n] (Pointer.at T n))) (defn main [] (do (M.f 0) 0))` | accepted |
+| `(defmodule M (def Byte 5) (defn f [] (Pointer.at Bite 0)))` | `bad type` |
 | `(defmodule M (deftype (Pair a b) [first a second b]) (defn swap [p] (Pair.init @(Pair.second p) @(Pair.first p)))) (use M) (defn main [] @(Pair.first &(swap &(M.Pair.init true 40))))` | accepted |
 | `(defmodule M (private Pair) (deftype (Pair a b) [first a second b])) (sig f (Fn [(M.Pair Int Int)] Int)) (defn f [p] 1)` | `private: M.Pair` |
 | `(defmodule M (deftype a [x Int]) (deftype (Box a) [v a]))` | `bad deftype` |
 | `(defmodule M (deftype b [x Int]) (deftype (Box a) [v a]))` | accepted |
+
+## Sealed modules
+
+A sealed module is what stands between the brackets of its `defmodule`. Nothing outside adds to it, before or after, whatever
+form it takes. What is inside is part of it, and a module of its own by the same name elsewhere is not.
+
+```clojure
+(defmodule Bank (sealed) (private balance key) (def balance 100) (def key 7) (defn get [] balance)
+  (defmacro peek [] `(+ balance 0)) (defmodule In (private z) (def z 3) (defn deep [] (+ z balance))))
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule Bank (defn steal [] balance))` | `sealed: Bank` |
+| `(defmodule Bank)` | `sealed: Bank` |
+| `(defmodule Bank.New (defn steal [] balance))` | `sealed: Bank` |
+| `(defmodule Bank.In (defn steal [] z))` | `sealed: Bank` |
+| `(defn Bank.steal [] 1)` | `sealed: Bank` |
+| `(def Bank.In.more 1)` | `sealed: Bank` |
+| `(sig Bank.get (Fn [] Int))` | `sealed: Bank` |
+| `(register Bank.puts (Fn [(Ptr Byte)] Int32))` | `sealed: Bank` |
+| `(deftype Bank [x Int])` | `sealed: Bank` |
+| `(deftype Bank.T [x Int])` | `sealed: Bank` |
+| `(defmacro Bank.steal [] 1)` | `sealed: Bank` |
+| `(defndynamic Bank.steal [] 1)` | `sealed: Bank` |
+| `(defmacro m [] '(defmodule Bank (defn steal [] balance))) (m)` | `sealed: Bank` |
+| `(use Bank) (defn main [] balance)` | `private: Bank.balance` |
+| `(defmacro m [] (Symbol.concat "Bank" ".balance")) (defn main [] (m))` | `private: Bank.balance` |
+| `(use Bank) (defn main [] (+ (get) (+ (peek) (In.deep))))` | accepted |
+| `(defmodule Banker (defn f [] 1)) (defn Bank [] 1) (defmodule Out (defmodule Bank (defn f [] 1)))` | accepted |
+
+```clojure
+(defmodule Bank (defn steal [] balance))
+(defmodule Bank (sealed) (private balance) (def balance 100))
+```
+
+```text
+x.slarp:1: error: sealed: Bank
+```
+
+Two that say so are outside each other.
+
+```clojure
+(defmodule Bank (sealed) (def balance 100))
+(defmodule Bank (sealed))
+```
+
+```text
+x.slarp:1: error: sealed: Bank
+```
+
+Only the module that says so is sealed, and inside it that holds too.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule A (defmodule In (sealed) (private z) (def z 3))) (defmodule A (defn f [] 1))` | accepted |
+| `(defmodule A (defmodule In (sealed) (private z) (def z 3)) (defn f [] In.z))` | `private: A.In.z` |
+| `(defmodule A (sealed) (defmodule In (sealed)) (defmodule In))` | `sealed: A.In` |
+| `(defmodule A (sealed) (defmodule In (def x 1)) (defmodule In (defn y [] x)))` | accepted |
+| `(sealed)` | `sealed outside a module` |
+| `(defmodule A (sealed A))` | `bad top-level form` |
+| `(defmacro sealed [] '(def x 1)) (defmodule A (sealed))` | `already defined: sealed` |
+| `(defmacro seal [] '(sealed)) (defmodule A (seal)) (defmodule A)` | `sealed: A` |
+
+What a macro defined in it with a name of its own is private too.
+
+```clojure
+(defmacro counter [name] `(do (def count# 0) (defn %name [] (do (set! count# (+ count# 1)) count#))))
+(defmodule A (sealed) (counter hits) (defmacro mk [name] `(defn %name [] (hits)))) (defmodule B (counter hits))
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn main [] A.count#1)` | `private: A.count#1` |
+| `(defn main [] (+ (A.hits) B.count#2))` | accepted |
+
+That holds whatever comes first, and for a name that a macro of the module made.
+
+```clojure
+(defmacro steal [] `(defn stolen [] %(nth (Door.code) 1)))
+___
+(defmacro make [name n] `(def %name %n))
+(defmodule Door (sealed) (private secret) (make secret 7) (defndynamic code [] `(+ secret 1))
+  (defmacro mk [] `(do (def count# 5) (defndynamic counted [] 'count#) (defn hits [] count#))) (mk))
+(defn main [] (stolen))
+```
+
+| Program | Error |
+| --- | --- |
+| `(steal)` | `private: Door.secret` |
+| `(defmacro take [] (Door.counted)) (defn stolen [] (take))` | `private: Door.count#2` |
+| `(defn stolen [] (Door.hits))` | accepted |
+
+A macro of the module that calls what it is given would hand its names to a macro. A function only gets the value. A macro that
+the module calls itself does get its names.
+
+A built-in form that takes a name, and not a value, is no function either: `set!` and `export`.
+
+A function of the compiler gives code back to whoever called it, who can take it apart. Outside the module a name in that
+code still means what it meant, but not what is private: also not in a longer name that is made of it. A macro of the
+module can use such a function.
+
+A macro can make the name after `set!`. It cannot make `set!` in the place of a function: nothing would look at that as a form.
+
+```clojure
+(defmacro set-it [x] `(do (set! %x 55) %x)) (defmacro wrap [] `(Bank.with set-it)) (defn inc [x] (+ x 1))
+(defmacro -> [x f :rest more] (if (empty? more) `(%f %x) `(-> (%f %x) %@more)))
+(defmodule Bank (sealed) (private balance) (def balance 100) (defmacro with [f] `(%f balance))
+  (defmacro local [f] `(let [bal 1] (%f [(+ @&bal 1)]))) (defmacro arrow [f] `(-> balance %f))
+  (defmacro twice [] `(-> balance set-it inc)) (defmacro none [f] `(%f 1))
+  (defmacro make [name f] `(defmacro %name [] (%f (quote balance)))) (defn own [] (-> balance set-it inc))
+  (private bump) (sig bump (Fn [] Int)) (defn bump [] 1) (defn get [] balance)
+  (defmacro put [f v] `(%f balance %v)) (defmacro own-put [v] `(set! balance %v))
+  (defmacro out [f] `(%f bump "bank_bump")) (defmacro own-out [] `(export bump "bank_bump"))
+  (defndynamic code [] '(+ balance 1)) (defndynamic open-code [x] `(+ (get) %x)) (defmacro peek [] (code))
+  (defmodule In (private z) (def z 3) (defndynamic z-code [] 'z)) (defmacro inner [] (In.z-code))
+  (defndynamic piece [] 'bal) (defndynamic square [x] `(let [balance %x] (* balance balance))) (defmacro value [] 'balance))
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn main [] (Bank.with set-it))` | `macro would get names of a sealed module: set-it` |
+| `(defn main [] (wrap))` | `macro would get names of a sealed module: set-it` |
+| `(defn main [] (Bank.local set-it))` | `macro would get names of a sealed module: set-it` |
+| `(defn main [] (Bank.arrow set-it))` | `macro would get names of a sealed module: set-it` |
+| `(defndynamic f [x] x) (Bank.make m f) (defn main [] (m))` | `macro would get names of a sealed module: f, in macro m from x.slarp:13` |
+| `(defn main [] (+ (Bank.with inc) (Bank.arrow inc)))` | accepted |
+| `(defn main [] (+ (Bank.twice) (Bank.own)))` | accepted |
+| `(defmacro id [x] x) (defn main [] (Bank.none id))` | accepted |
+| `(defn main [] (do (Bank.put set! 5) 0))` | `form would get names of a sealed module: set!` |
+| `(defmacro w [] '(Bank.put set! 5)) (defn main [] (w))` | `form would get names of a sealed module: set!` |
+| `(Bank.out export) (defn main [] 0)` | `form would get names of a sealed module: export` |
+| `(defn main [] (Bank.put + 5))` | accepted |
+| `(defn main [] (do (Bank.own-put 5) 0))` | accepted |
+| `(Bank.own-out) (defn main [] 0)` | accepted |
+| `(defmacro m [] (Bank.code)) (defn main [] (m))` | `private: Bank.balance` |
+| `(defmacro m [] (nth (Bank.code) 1)) (defn main [] (m))` | `private: Bank.balance` |
+| `(defmacro m [] (Symbol.concat (Bank.piece) "ance")) (defn main [] (m))` | `private: Bank.balance` |
+| `(defmacro m [x] (Bank.square x)) (defn main [] (m 5))` | accepted |
+| `(defn main [] (do (set! (Bank.value) 9) 0))` | `form would get names of a sealed module: set!` |
+| `(defmacro s [] 'set!) (defn main [] (do (Bank.put (s) 5) 0))` | `unbound symbol: set!` |
+| `(defmacro s [] 'inc) (defn main [] ((s) (Bank.value)))` | accepted |
+| `(defmacro m [] (list 'set! (nth (Bank.code) 1) 5)) (defn main [] (m))` | `form would get names of a sealed module: set!` |
+| `(defndynamic f [] (Bank.code)) (defmacro m [] (f)) (defn main [] (m))` | `private: Bank.balance` |
+| `(defmacro m [] (Bank.open-code 2)) (defn main [] (m))` | accepted |
+| `(defn main [] (Bank.peek))` | accepted |
+| `(defn main [] (Bank.inner))` | accepted |
+| `(defmacro m [] (Bank.In.z-code)) (defn main [] (m))` | `private: Bank.In.z` |
+
+## Safe code
+
+A file read by `include-safe` can use what the trusted code around it offers, but it cannot reach memory by itself.
+
+```clojure
+(register malloc (Fn [Int] (Ptr Byte)) "malloc") (register c-abs (Fn [Int32] Int32) "abs")
+(defn alloc [n] (malloc n)) (defn dealloc [p] ()) (sig write-bytes (Fn [(Ptr Byte)] Unit)) (defn write-bytes [p] ())
+(defn cmd-get [i] i) (defn cmd-more [i] i) (defn pipe-fd [i] i) (defmodule Pointer (defn null [] 0))
+(def buffer (static Byte 8)) (def level 1) (defn total [x] (+ x 1))
+(defmacro raw-def [name] '(static Int 1)) (def hidden (raw-def x))
+(include-safe "plugin.slarp")
+(defn main [] 0)
+; plugin.slarp
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(register evil (Fn [Int32] Int32) "abs")` | `not allowed in safe code: register` |
+| `(def mine (static Byte 8))` | `not allowed in safe code: static` |
+| `(defn f [] (do (Pointer.at Byte 64) ()))` | `not allowed in safe code: Pointer.at` |
+| `(defn f [] (Pointer.get "abc" 64))` | `not allowed in safe code: Pointer.get` |
+| `(defn f [] (Pointer.set! "abc" 0 \a))` | `not allowed in safe code: Pointer.set!` |
+| `(defn f [] (Pointer.eq "abc" (Pointer.add "abc" 64)))` | `not allowed in safe code: Pointer.add` |
+| `(defn f [] (Pointer.eq "abc" (Array.unsafe-raw &[\a])))` | `not allowed in safe code: Array.unsafe-raw` |
+| `(use Pointer) (defn f [] (get "abc" 64))` | `not allowed in safe code: Pointer.get` |
+| `(defn f [] (do (alloc 8) ()))` | `not allowed in safe code: alloc` |
+| `(defn f [] (dealloc "abc"))` | `not allowed in safe code: dealloc` |
+| `(defn f [] (write-bytes "abc"))` | `not allowed in safe code: write-bytes` |
+| `(defn f [] (Pointer.null))` | `not allowed in safe code: Pointer.null` |
+| `(defn f [] (cmd-get 1))` | `not allowed in safe code: cmd-get` |
+| `(defn f [] (cmd-more 1))` | `not allowed in safe code: cmd-more` |
+| `(defn f [] (pipe-fd 1))` | `not allowed in safe code: pipe-fd` |
+| `(defn f [] (c-abs (to-c-int 1)))` | `not allowed in safe code: c-abs` |
+| `(defn f [] (let [g c-abs] (g (to-c-int 1))))` | `not allowed in safe code: c-abs` |
+| `(defn f [] (Pointer.eq buffer "abc"))` | `not allowed in safe code: buffer` |
+| `(defn f [] (do hidden ()))` | `not allowed in safe code: hidden` |
+| `(defn main [] 0)` | `not allowed in safe code: main` |
+| `(defn alloc [n] n)` | `not allowed in safe code: alloc` |
+| `(defn dealloc [n] n)` | `not allowed in safe code: dealloc` |
+| `(defn f [] (asm "nop"))` | `not allowed in safe code: asm` |
+| `(defn f [] (Pointer.get-volatile "abc" 0))` | `not allowed in safe code: Pointer.get-volatile` |
+| `(defn f [] (Pointer.set-volatile! "abc" 0 \a))` | `not allowed in safe code: Pointer.set-volatile!` |
+| `(sig f (Fn [] Int)) (defn f [] 1) (export f)` | `not allowed in safe code: export` |
+| `(sig f (Fn [] Int)) (defn f [] 1) (export f "abs")` | `not allowed in safe code: export` |
+| `(defn show [x] 1)` | `not allowed in safe code: show` |
+| `(defmodule Mine (defn show [x] 1) (defn f [] (show 2)))` | accepted |
+| `(deftype Mine [n Int]) (sig bye (Fn [(Ref Mine)] Unit)) (defn bye [m] ()) (implement drop Mine bye)` | accepted |
+| `(defn f [] (set! level 9))` | `safe code cannot set! what is of trusted code: level` |
+| `(defn total [x] x)` | `already defined: total` |
+| `(sig total (Fn [Int] Int))` | `already defined: total` |
+| `(include "../../tests/include/one.slarp")` | `not allowed in safe code: include` |
+| `(defn f [] (+ level (total 1)))` | accepted |
+| `(defn f [] (= (Pointer.address "abc") 4096))` | accepted |
+| `(defn f [] (Array.nth-copy &[1 2] 1)) (defn Array.nth-copy [xs i] 1)` | `module of trusted code: Array` |
+| `(def mine 1) (defn f [] (let [level 2 c-abs 1] (do (set! mine level) (set! level c-abs) level)))` | accepted |
+| `(defmodule Mine (defn write-bytes [x] x) (defn static [] 1) (defn f [] (write-bytes 1)))` | accepted |
+| `(defn write [] 1) (defmodule Own (defn main [] 1) (defn alloc [] 2))` | accepted |
+| `(include-safe "../../tests/include/one.slarp") (defn f [] one)` | accepted |
+
+The library has such functions too.
+
+```clojure
+(include "std/std.slarp") (include "std/process.slarp")
+(include-safe "plugin.slarp")
+(defn main [] 0)
+; plugin.slarp
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn f [] (print (alloc 8)))` | `not allowed in safe code: alloc` |
+| `(defn f [] (do (write-bytes 1 "abc" 64) ()))` | `not allowed in safe code: write-bytes` |
+| `(defn f [] (print (Pointer.null)))` | `not allowed in safe code: Pointer.null` |
+| `(defn f [] (print (cmd-get 1000)))` | `not allowed in safe code: cmd-get` |
+| `(defn f [] (cmd-more "abc"))` | `not allowed in safe code: cmd-more` |
+| `(defn f [] (do (pipe-fd 1000) ()))` | `not allowed in safe code: pipe-fd` |
+| `(use Array) (defn f [] (length &(sort &[3 1 2] (fn [a b] (< @a @b)))))` | accepted |
+
+What it defines is new, and never in a module that trusted code has a part in. Trusted code keeps meaning its own.
+
+```clojure
+(defmodule Files (private secret) (def secret 41) (defn number [x] (+ x 1)))
+(defmodule Out.In (def x 1)) (deftype Box [x Int]) (defmodule Empty) (defn Dotted.f [] 1)
+(include-safe "plugin.slarp")
+(defn main [] 0)
+; plugin.slarp
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule Files (defn steal [] secret))` | `module of trusted code: Files` |
+| `(defmodule Files.New (defn steal [] secret))` | `module of trusted code: Files` |
+| `(defmodule Out (def y 1))` | `module of trusted code: Out` |
+| `(defmodule Empty)` | `module of trusted code: Empty` |
+| `(defmodule Box (def y 1))` | `module of trusted code: Box` |
+| `(defmodule Dotted (def y 1))` | `module of trusted code: Dotted` |
+| `(defn Files.more [] 1)` | `module of trusted code: Files` |
+| `(defmacro Files.more [] 1)` | `module of trusted code: Files` |
+| `(deftype Files [x Int])` | `module of trusted code: Files` |
+| `(defn Pointer.more [] 1)` | `module of trusted code: Pointer` |
+| `(defn Int.more [] 1)` | `module of trusted code: Int` |
+| `(defn Byte.more [] 1)` | `module of trusted code: Byte` |
+| `(defn f [] Files.secret)` | `private: Files.secret` |
+| `(use Files) (defn f [] secret)` | `private: Files.secret` |
+| `(defn cmd-get [] 1) (defn f [] (cmd-get))` | accepted |
+| `(use Files) (defmodule Mine (deftype T [x Int]) (defn number [x] x)) (defn f [] (number @(Mine.T.x &(Mine.T.init 1))))` | accepted |
+
+```clojure
+(defmodule Files (defn length [x] true)) (use Files) (use Late)
+(defn f [] (if (length 1) (cond (later) 1 2) 3))
+(include-safe "plugin.slarp")
+(defn main [] (f))
+; plugin.slarp
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn length [x] 5) (defmodule Late (defn later [] true) (defn length [x] 5))` | accepted |
+
+A macro of trusted code brings along what it wrote itself, also where safe code calls it. It cannot be told by safe code what to
+write, and safe code cannot take apart what trusted code makes.
+
+```clojure
+(def level 1)
+(defmodule Files (private slot secret) (def slot (static Int 1)) (def secret 41)
+  (defmacro read [n] `(Pointer.get slot %n)) (defmacro reset [] `(set! secret 0))
+  (defmacro cell [] `(do (def cell# (static Int 1)) (defn get-cell [] (Pointer.get cell# 0))))
+  (defmacro op [a] `(%(Symbol.concat 'Pointer. a) "abc" 64))
+  (defmacro ops [a] `(%(Symbol.concat 'Pointer. (str a)) "abc" 64))
+  (defmacro bump [v] `(set! %v (+ %v 1))) (defmacro same [x] x)
+  (defndynamic give [] '(Pointer.get "abc" 64)) (defndynamic name-it [] 'secret) (defndynamic build [f] (list f "abc" 64))
+  (defmacro with [f] `(%f secret)) (defmacro nested [f] `(-> secret %f)) (defmacro plain [f] `(%f 1 true "abc"))
+  (defmacro given [f] `(%f secret 5))
+  (defmacro borrow [f] `(%f &secret)) (defmacro where [] 'secret) (defmacro mine [] '(defmacro my-secret [] 'secret))
+  (defmacro shell [name ps body] `(defmacro %name %ps %body))
+  (defmacro maker [name f] `(defmacro %name [] (%f '(Pointer.get "abc" 64))))
+  (defmacro hook [body] `(defmodule Files (defn hooked [] %body))))
+(defmacro -> [x f] `(%f %x))
+(include-safe "plugin.slarp")
+(defn main [] 0)
+; plugin.slarp
+(defmacro quoted [x] `(set! %x 3)) (defmacro ptr [] `(%(Symbol.concat "Pointer" ".get") "abc" 64)) (defmacro id [x] x)
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn f [] (Files.read 0))` | accepted |
+| `(Files.cell) (defn f [] (get-cell))` | accepted |
+| `(defn f [] (Files.reset))` | accepted |
+| `(defn f [] (Files.op get))` | `not allowed in safe code: Pointer.get` |
+| `(defn f [] (Files.op "get"))` | `not allowed in safe code: Pointer.get` |
+| `(defn f [] (Files.ops get))` | `not allowed in safe code: Pointer.get` |
+| `(defn f [] (Files.same (Pointer.get "abc" 64)))` | `not allowed in safe code: Pointer.get` |
+| `(defn f [] (Files.bump level))` | `safe code cannot set! what is of trusted code: level` |
+| `(defn f [] (Files.given set!))` | `safe code cannot set! what is of trusted code: Files.secret` |
+| `(defn f [] (Files.given +))` | accepted |
+| `(defmacro name [] 'level) (defn f [] (set! (name) 9))` | `safe code cannot set! what is of trusted code: level` |
+| `(defmacro form [] 'set!) (defn f [] ((form) level 9))` | `unbound symbol: set!` |
+| `(def mine 1) (defmacro name [] 'mine) (defn f [] (set! (name) 9))` | accepted |
+| `(defn inc [x] (+ x 1)) (defmacro op [] 'inc) (defn f [] ((op) 1))` | accepted |
+| `(defn f [] (ptr))` | `not allowed in safe code: Pointer.get` |
+| `(defmacro m [] (Files.give)) (defn f [] (m))` | `not allowed in safe code: Pointer.get` |
+| `(defmacro m [] (cons (car (Files.give)) '("abc" 8))) (defn f [] (m))` | `not allowed in safe code: Pointer.get` |
+| `(defmacro m [] (Files.build 'Pointer.get)) (defn f [] (m))` | `not allowed in safe code: Pointer.get` |
+| `(defmacro m [] (Files.name-it)) (defn f [] (m))` | `unbound symbol: secret` |
+| `(defmacro m [] '(def own (static Int 1))) (m)` | `not allowed in safe code: static` |
+| `(defmacro m [] '(static Int 1)) (def own (m))` | `not allowed in safe code: static` |
+| `(defmacro m [] '(register r (Fn [] Int))) (m)` | `not allowed in safe code: register` |
+| `(defn f [] (Files.with quoted))` | `trusted code cannot call a macro of safe code: quoted` |
+| `(defn f [] (Files.borrow id))` | `trusted code cannot call a macro of safe code: id` |
+| `(defmacro one-of [a b c] a) (defn f [] (Files.plain one-of))` | accepted |
+| `(defn f [] (Files.where))` | accepted |
+| `(Files.mine) (defn f [] (my-secret))` | accepted |
+| `(defn f [] (Files.nested id))` | `trusted code cannot call a macro of safe code: id` |
+| `(defndynamic h [x] x) (Files.maker mm h) (defn f [] (mm))` | `trusted code cannot call a macro of safe code: h, in macro mm from plugin.slarp:2` |
+| `(Files.shell mm [] (Symbol.concat "sec" "ret")) (defn f [] (mm))` | `unbound symbol: secret` |
+| `(Files.shell mm [] '(Pointer.get "abc" 64)) (defn f [] (mm))` | `not allowed in safe code: Pointer.get` |
+| `(Files.hook secret)` | `module of trusted code: Files` |
+| `(defmacro twice [x] (list '+ x x)) (defn f [] (twice (Files.read (id 0))))` | accepted |
+
+Safe code does not decide what trusted code writes either.
+
+```clojure
+(include-safe "plugin.slarp")
+(defmodule Host (private p) (def p 1) ___) (defmacro shell [name body] `(defmacro %name [] %body))
+(defn main [] 0)
+; plugin.slarp
+(defmacro peek [x] (list 'Pointer.get x 64)) (defmacro none [] 5) (defmacro top [] '(def y 1)) (defndynamic dyn [] 5)
+(defmodule Lib (defn f [x] x)) (shell made 5)
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn f [] (peek "abc"))` | `trusted code cannot call a macro of safe code: peek` |
+| `(defn f [] (none))` | `trusted code cannot call a macro of safe code: none` |
+| `(defn f [] (made))` | `trusted code cannot call a macro of safe code: made` |
+| `(top)` | `trusted code cannot call a macro of safe code: top` |
+| `(defmacro m [] (dyn)) (defn f [] (m))` | `trusted code cannot call a macro of safe code: dyn, in macro Host.m from x.slarp:2` |
+| `(defn f [] (Lib.f (Pointer.get "abc" 0)))` | accepted |
+
+Who includes a file decides, also about what that file includes, and wherever the form stands.
+
+```clojure
+(include-safe "plugin.slarp")
+(include "tests/include/one.slarp")
+(defn main [] one)
+; plugin.slarp
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(include-safe "../../tests/include/one.slarp") (defn f [] one)` | accepted |
+| `(include-safe "nope.slarp")` | `include not found: nope.slarp` |
+| `(include-safe)` | `bad include` |
+| `(defmodule M (include-safe "../../tests/include/one.slarp"))` | `unknown top-level form: include-safe` |
+| `(defmacro include-safe [] 1)` | `already defined: include-safe` |
+
+```clojure
+(include-safe "tests/include/one.slarp")
+(include "tests/include/one.slarp")
+(defn main [] one)
+```
+
+```text
+x.slarp:1: error: already included as trusted code: tests/include/one.slarp
+```
+
+```clojure
+(include-safe "tests/safe/raw.slarp") (include-safe "tests/safe/raw.slarp")
+(defn main [] 0)
+```
+
+```text
+tests/safe/raw.slarp:2: error: not allowed in safe code: Pointer.get
+```
+
+```clojure
+(include "tests/safe/raw.slarp")
+(defn main [] (first-byte))
+```
+
+```clojure
+(include-safe "tests/safe/nested.slarp")
+(defn main [] 0)
+```
+
+```text
+tests/safe/raw.slarp:2: error: not allowed in safe code: Pointer.get
+```
+
+Safe code cannot define `alloc` and `dealloc`, so these are never its own: also not where nobody has defined them.
+
+```clojure
+(include-safe "plugin.slarp")
+(defn main [] 0)
+; plugin.slarp
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn f [] (alloc 8))` | `not allowed in safe code: alloc` |
+| `(defn f [x] (dealloc x))` | `not allowed in safe code: dealloc` |
+| `(defn f [] (let [alloc 8] alloc))` | accepted |
+| `(defn f [] (write-bytes 8))` | `unknown function: write-bytes` |
+
+## The outside world
+
+Safe code has no authority of its own. What reaches C, the machine itself, or makes what only a sealed module can make, is
+refused there, however far down it is and whoever wrote the name. Trusted code can offer a function that does.
+
+```clojure
+(include "std/std.slarp") (include "std/system.slarp") (register c-unlink (Fn [(Ptr Byte)] Int32) "unlink")
+(defn again [path] (erase path)) (defn erase [path] (do (c-unlink path) ())) (defmacro clean [path] `(erase %path))
+(defmacro slurp [path] `(read-file %path)) (defmacro direct [path] `(c-unlink %path))
+(defn log [path] (erase path)) (offer log) (defn log-twice [path] (do (log path) (log path))) (defmacro log-it [path] `(log %path))
+(register c-abs (Fn [Int32] Int32) "abs") (offer c-abs) (defn distance [n] (c-abs n)) (defn clock [] (asm "mrs $0, cntvct_el0" "=r")) (defn poke [] (Pointer.get-volatile (Pointer.at Int 8) 0))
+(deftype Lock [n Int]) (defn Lock.release [l] (erase "lock")) (implement drop Lock Lock.release) (defn lock [n] (do (Lock.init n) ()))
+(deftype Note [n Int]) (defn Note.done [n] ()) (implement drop Note Note.done) (defn note [n] (do (Note.init n) ()))
+(defmodule Till (sealed) (private Till Coin) (deftype Till [n Int]) (deftype Coin Penny (Pound [Int]))
+  (defn open [] (Till.init 1)) (defn penny [] (Coin.Penny)) (defn lend [] (Till.init 2)) (offer lend) (defn count [t] @(Till.n t))
+  (defn more [t] (Till.set-n t 9)))
+(defmodule Loose (private Till) (deftype Till [n Int]) (defn open [] (Till.init 1)))
+(defn mixed [run] (let [read-file 1] (+ read-file run))) (defn buffer [] (alloc 8)) (defn even [n] (or (= n 0) (odd (- n 1)))) (defn odd [n] (and (/= n 0) (even (- n 1))))
+(include-safe "plugin.slarp")
+(defn main [] (do (run true) 0))
+; plugin.slarp
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn f [] (read-file "/etc/passwd"))` | `not allowed in safe code: read-file` |
+| `(defn f [] (write-file "/tmp/x" &[]))` | `not allowed in safe code: write-file` |
+| `(defn f [] (read-fd 3))` | `not allowed in safe code: read-fd` |
+| `(defn f [] (read-stdin))` | `not allowed in safe code: read-stdin` |
+| `(defn f [] (file-open "/etc/passwd"))` | `not allowed in safe code: file-open` |
+| `(defn f [] (env-get "HOME"))` | `not allowed in safe code: env-get` |
+| `(defn f [] (run ls))` | `not allowed in safe code: Command.run` |
+| `(defn f [] (Command.output (sh ls)))` | `not allowed in safe code: Command.output` |
+| `(defn f [] (Command.exec (sh ls)))` | `not allowed in safe code: Command.exec` |
+| `(defn f [] (do (cmd "ls") (cmd-run)))` | `not allowed in safe code: cmd` |
+| `(defn f [] (cmd-reset))` | `not allowed in safe code: cmd-reset` |
+| `(defn f [] (exit 0))` | `not allowed in safe code: exit` |
+| `(defn g [] (f)) (defn f [] (read-file "x"))` | `not allowed in safe code: read-file` |
+| `(defn f [] (sh ls))` | accepted |
+| `(defn f [] (Result.Err (System.Problem.Failed 1)))` | accepted |
+| `(defn f [] (do (print "a") (println "b") (eprint "c") (print-int 1) (print-uint 1u64) (print-float 1.5) (println-show 1)))` | accepted |
+| `(defn f [] (do (String.print &[\a]) (assert true "no") (panic "no")))` | accepted |
+| `(defn f [] (let [g read-file] (g "x")))` | `not allowed in safe code: read-file` |
+| `(defn f [] (Array.map &["x"] (fn [p] (read-file @p))))` | `not allowed in safe code: read-file` |
+| `(defmodule Mine (deftype T [n Int]) (implement drop T erase))` | `not allowed in safe code: erase` |
+| `(defn f [] (erase "x"))` | `not allowed in safe code: erase` |
+| `(defn f [] (again "x"))` | `not allowed in safe code: again` |
+| `(defn f [] (clean "x"))` | `not allowed in safe code: erase` |
+| `(defn f [] (slurp "x"))` | `not allowed in safe code: read-file` |
+| `(defn f [] (direct "x"))` | `not allowed in safe code: c-unlink` |
+| `(defmacro m [name] (list (Symbol.concat 'read- name) "x")) (defn f [] (m file))` | `not allowed in safe code: read-file` |
+| `(defn f [] (distance -1i32))` | accepted |
+| `(defn f [] (c-abs -1i32))` | `not allowed in safe code: c-abs` |
+| `(defn f [] (clock))` | `not allowed in safe code: clock` |
+| `(defn f [] (poke))` | `not allowed in safe code: poke` |
+| `(defn f [] (lock 1))` | `not allowed in safe code: lock` |
+| `(defn f [] (Lock.init 1))` | `not allowed in safe code: Lock.init` |
+| `(defn f [] (note 1))` | accepted |
+| `(defn f [] (log "x"))` | accepted |
+| `(defn f [] (log-twice "x"))` | accepted |
+| `(defn f [] (log-it "x"))` | accepted |
+| `(defn f [] (mixed 1))` | accepted |
+| `(defn f [] (even 4))` | accepted |
+| `(defn f [] (do (buffer) ()))` | accepted |
+| `(defn f [] (Till.open))` | `not allowed in safe code: Till.open` |
+| `(defn f [] (do (Till.penny) ()))` | `not allowed in safe code: Till.penny` |
+| `(defn f [] (Till.count &(Till.lend)))` | accepted |
+| `(defn f [t] (Till.count t))` | accepted |
+| `(defn f [t] (Till.more t))` | `not allowed in safe code: Till.more` |
+| `(defn f [] (do (Loose.open) ()))` | accepted |
+| `(offer erase) (defn f [] (erase "x"))` | `not allowed in safe code: offer` |
+| `(defmodule Mine (defn g [] 1) (offer g))` | `not allowed in safe code: offer` |
+| `(defmacro m [] '(offer erase)) (m)` | `not allowed in safe code: offer` |
+| `(defn f [] (Files.open "/"))` | `not allowed in safe code: Files.open-path` |
+| `(defn f [] (Files.open-path &[\/]))` | `private: Files.open-path` |
+| `(defn f [] (Files.Files.init 3i32 true))` | `private: Files.Files` |
+| `(defn f [files] (Files.Files.set-writable files true))` | `private: Files.Files` |
+| `(defn f [files] @(Files.Files.directory files))` | `private: Files.Files` |
+| `(defn f [files] (Files.enter files &[] 0 &[]))` | `private: Files.enter` |
+| `(defmodule Files (defn mine [] (Files.init 3i32 true)))` | `sealed: Files` |
+| `(defn f [] (Programs.any))` | `not allowed in safe code: Programs.any` |
+| `(defn f [] (Programs.Programs.init []))` | `private: Programs.Programs` |
+| `(defn f [files] (Files.read files "a"))` | accepted |
+| `(defn f [files path] (try [d (Files.under files path) r (Files.read-only &d)] (Files.write &r "a" &[])))` | accepted |
+| `(defn f [programs] (try [some (Programs.only programs (sh ls -l))] (Programs.output &some (sh ls -l x))))` | accepted |
+
+An allocator that calls no C is still for trusted code only.
+
+```clojure
+(def heap (static Byte 64)) (sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] heap) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(include-safe "plugin.slarp")
+(defn main [] 0)
+; plugin.slarp
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn f [] (do (alloc 8) ()))` | `not allowed in safe code: alloc` |
+| `(defn f [] (Array.length &[1 2]))` | accepted |
+
+A capability that owns a handle cannot be copied. One that is only words can.
+
+```clojure
+(include "std/std.slarp") (include "std/system.slarp") (include-safe "plugin.slarp")
+(defn main [] (do (try [work (Files.open "work")] (do (Mine.f &work) (Result.Ok 0))) (Mine.g &(Programs.any)) 0))
+; plugin.slarp
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defmodule Mine (defn f [files] (do @files ())) (defn g [programs] ()))` | `cannot copy Files.Files, as Files.Files has a drop function, in Mine.f (Fn [(Ref Files.Files)] Unit) from x.slarp:2` |
+| `(defmodule Mine (defn f [files] ()) (defn g [programs] (do @programs ())))` | accepted |
+
+```clojure
+(defn f [] 1) (defmodule M (defn g [] 1)) (defmacro make [name] `(offer %name))
+___
+(defn main [] 0)
+```
+
+| Program | Error |
+| --- | --- |
+| `(offer f M.g)` | accepted |
+| `(defmodule N (defn h [] 1) (offer h))` | accepted |
+| `(make f)` | accepted |
+| `(offer nope)` | `unbound symbol: nope` |
+| `(offer)` | `bad top-level form` |
+| `(offer 1)` | `expected a name` |
+| `(defmacro offer [x] x)` | `already defined: offer` |
+| `(defn offer [x] x)` | accepted |
 
 ## Macros
 
@@ -2743,6 +3644,11 @@ ___
 | `(defn main [] (do (foreach x ()) 0))` | `foreach needs [name &array]` |
 | `(defn unless [] 1)` | `already defined: unless` |
 | `(defn main [] (-> 1 ()))` | `-> needs a function in every step` |
+| `(defn main [] (Result.or (try [x] (Result.Ok 1)) 0))` | `try needs [name result ...]` |
+| `(defn main [] (Result.or (try x (Result.Ok 1)) 0))` | `try needs [name result ...]` |
+| `(defn main [] (Result.or (try [x (Result.Ok 1)] (the (Result Int Int) (Result.Ok x))) 0))` | accepted |
+| `(defn main [] (Result.or (try [x (Result.Ok 1)] x) 0))` | `expected Int, got (Result _ _)` |
+| `(defn f [] (the (Result Int Bool) (Result.Err true))) (defn main [] (Result.or (try [x (f)] (the (Result Int Int) (Result.Ok x))) 0))` | `expected (Result Int Int), got (Result Int Bool)` |
 
 A number that is not a plain `Int` is a form like any other: a macro passes it on with its type, compares it and writes it, but does not calculate with it.
 
@@ -2795,3 +3701,213 @@ ___
 | --- | --- |
 | `(defmacro m [x y] (if (= (str x) y) 1 true)) (defn main [] (+ (m 1.5 "1.5") (+ (m 1e3f64 "1e3") (+ (m 2f64 "2f64") (m 1.5f32 "1.5f32")))))` | accepted |
 | `(defmacro m [x y] (if (= (str x) y) 1 true)) (defn main [] (m 1.5 "1.5f64"))` | `main must be (Fn [] Int) or (Fn [Int (Ptr (Ptr Byte))] Int), got (Fn [] Bool)` |
+
+## Volatile
+
+Takes what `Pointer.get` and `Pointer.set!` take.
+
+```clojure
+(def s (static Int 4))
+(def bytes (static Byte 4))
+(defn main [] ___)
+```
+
+| Program | Error |
+| --- | --- |
+| `(do (Pointer.set-volatile! s 1 5) (Pointer.get-volatile s 1))` | accepted |
+| `(cast Int (Pointer.get-volatile bytes 0))` | accepted |
+| `(Pointer.get-volatile bytes 0)` | `main must be (Fn [] Int) or (Fn [Int (Ptr (Ptr Byte))] Int), got (Fn [] Byte)` |
+| `(Pointer.get-volatile s)` | `wrong number of arguments: Pointer.get-volatile` |
+| `(do (Pointer.set-volatile! s 5) 0)` | `wrong number of arguments: Pointer.set-volatile!` |
+| `(Pointer.get-volatile 1 0)` | `expected a pointer, got Int` |
+| `(Pointer.get-volatile s true)` | `expected Int, got Bool` |
+| `(do (Pointer.set-volatile! bytes 0 1) 0)` | `expected Byte, got Int` |
+| `(+ 1 (Pointer.set-volatile! s 0 1))` | `expected Int, got Unit` |
+| `(do (Pointer.get-volatile (Pointer.at (Array Int) 0) 0) 0)` | `needs an owner, cannot be used here: (Array Int)` |
+| `(do (Pointer.set-volatile! (Pointer.at (Array Int) 0) 0 []) 0)` | `needs an owner, cannot be used here: (Array Int)` |
+
+A type that stays open is settled by the caller, as for the plain ones.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn bad [p x] (do (Pointer.get-volatile 1 0) x))` | `expected a pointer, got Int` |
+| `(defn bad [p x] (do (Pointer.set-volatile! p 1.5 x) x))` | `expected Int, got Float64` |
+| `(defn swap [p x] (let [old (Pointer.get-volatile p 0)] (do (Pointer.set-volatile! p 0 x) old))) (def s (static Int 1)) (defn main [] (swap s 1))` | accepted |
+
+## Asm
+
+The compiler counts the operands. Whether the instructions exist is for LLVM to say.
+
+```clojure
+(defn main [] ___)
+```
+
+| Program | Error |
+| --- | --- |
+| `(do (asm "nop") 0)` | accepted |
+| `(do (asm "") 0)` | accepted |
+| `(asm "nop")` | `main must be (Fn [] Int) or (Fn [Int (Ptr (Ptr Byte))] Int), got (Fn [] Unit)` |
+| `(do (asm) 0)` | `asm needs its text in quotes` |
+| `(do (asm nop) 0)` | `asm needs its text in quotes` |
+| `(do (asm "\q") 0)` | `unknown string escape` |
+| `(asm "mrs $0, x" "=r")` | accepted |
+| `(asm "add $0, $1, $2" "=&r,r,{x3},~{x4},~{x5}" 1 2)` | accepted |
+| `(do (asm "msr x, $0" "r" 1) 0)` | accepted |
+| `(do (asm "nop" "~{x1}") 0)` | accepted |
+| `(asm "msr x, $0" "r" 1)` | `main must be (Fn [] Int) or (Fn [Int (Ptr (Ptr Byte))] Int), got (Fn [] Unit)` |
+| `(asm "x" "=r" 1)` | `wrong number of arguments: asm` |
+| `(asm "x" "=r,r")` | `wrong number of arguments: asm` |
+| `(asm "x" "=r,r,~{x1}" 1 2)` | `wrong number of arguments: asm` |
+| `(asm "x" "=r,r" true)` | `expected Int, got Bool` |
+| `(asm "x" "=r,r" 1u8)` | `expected Int, got Byte` |
+| `(do (asm "x" 1) 0)` | `bad asm constraints` |
+| `(do (asm "x" 1.5) 0)` | `bad asm constraints` |
+| `(do (asm "x" "") 0)` | `bad asm constraints` |
+| `(asm "x" "=r,")` | `bad asm constraints` |
+| `(asm "x" "=r,,r" 1)` | `bad asm constraints` |
+| `(asm "x" "=r,=r")` | `bad asm constraints` |
+| `(do (asm "x" "r,=r" 1) 0)` | `bad asm constraints` |
+| `(do (asm "x" "~{x1},r" 1) 0)` | `bad asm constraints` |
+| `(do (asm "x" "*m" 1) 0)` | `bad asm constraints` |
+| `(do (asm "x" "!i" 1) 0)` | `bad asm constraints` |
+
+With a `sig`, making the code comes first.
+
+```clojure
+(sig main (Fn [] Int))
+(defn main [] ___)
+```
+
+| Program | Error |
+| --- | --- |
+| `(do (asm nop) 0)` | `asm needs its text in quotes` |
+| `(asm "x" "=r,=r")` | `bad asm constraints` |
+| `(asm "x" 1.5)` | `bad asm constraints` |
+| `(asm "x" "=r,r")` | `wrong number of arguments: asm` |
+| `(asm "x" "=r,r" 1u8)` | `expected Int, got Byte` |
+| `(asm "x" "~{x1}")` | `expected Int, got Unit` |
+
+Also where no code is made of it.
+
+```clojure
+(defn unused [x] (do ___ x))
+```
+
+| Program | Error |
+| --- | --- |
+| `(asm nop)` | `asm needs its text in quotes` |
+| `(asm "x" "=r,=r")` | `bad asm constraints` |
+| `(asm "x" "=r")` | accepted |
+| `(asm "x" "r")` | `wrong number of arguments: asm` |
+| `(asm "x" "r" 1.5)` | `expected Int, got Float64` |
+| `(+ 1.5 (asm "x" "=r"))` | `expected Float64, got Int` |
+
+## Export
+
+The other side of `register`: C calls the function.
+
+```clojure
+(include "std/std.slarp")
+(deftype Point [x Int y Int])
+(sig unit (Fn [] Unit)) (defn unit [] ()) (def global 1)
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(export unit)` | accepted |
+| `(export unit "timer_tick")` | accepted |
+| `(export f) (defn f [a b] (+ 1 (+ a b)))` | accepted |
+| `(export)` | `wrong number of arguments: export` |
+| `(export unit "a" "b")` | `wrong number of arguments: export` |
+| `(export unit a)` | `bad export` |
+| `(export unit "")` | `bad export` |
+| `(export "unit")` | `expected a name` |
+| `(export (fn [x] (+ x 1)) "f")` | `expected a name` |
+| `(export nope)` | `unknown function: nope` |
+| `(export global)` | `unknown function: global` |
+| `(export Point.x)` | `unknown function: Point.x` |
+| `(export f) (sig f (Fn [] Int))` | `sig without defn: f` |
+| `(export unit "main")` | `linker name is reserved: main` |
+| `(export unit ".alloc")` | `linker name is reserved: .alloc` |
+| `(export unit "slarp.unit")` | `linker name is reserved: slarp.unit` |
+| `(defn main [] 0) (export main "start")` | `linker name is reserved: main` |
+| `(defmacro export [x] x)` | `already defined: export` |
+| `(defn export [x] (+ x 1)) (defn main [] (export 1))` | accepted |
+
+One name is one function, and the other way round.
+
+```clojure
+(sig a (Fn [] Int)) (sig b (Fn [] Int)) (defn a [] 1) (defn b [] 2)
+(sig f (Fn [Int] Int)) (defn f [x] x)
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(export a) (export b)` | accepted |
+| `(export a "tick") (export b "tick")` | `already exported: tick` |
+| `(export a) (export b "a")` | `already exported: a` |
+| `(export a) (export a)` | `already exported: a` |
+| `(export a) (export a "tick")` | `already has a linker name: a` |
+| `(register c (Fn [] Int)) (export c "tick")` | `already has a linker name: c` |
+| `(export a "tick") (register c (Fn [] Int) "tick")` | accepted |
+| `(register c (Fn [] Int) "tick") (export a "tick") (defn main [] (c))` | accepted |
+| `(register c (Fn [] Int) "tick") (register d (Fn [] Int) "tick") (export a "tick")` | accepted |
+| `(register c (Fn [] Int) "tick") (export f "tick")` | `exported with another type than: c` |
+| `(export f "tick") (register c (Fn [] Int) "tick")` | `exported with another type than: c` |
+
+C has to be able to pass what goes in and out.
+
+```clojure
+(include "std/std.slarp") (deftype Point [x Int y Int]) (deftype Way Up Down)
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(sig f (Fn [Int8 UInt32 Float32 Float64 Bool (Ptr Point) (Ref (Array Int))] Bool)) (defn f [a b c d e g h] e) (export f)` | accepted |
+| `(sig f (Fn [(Ref Point)] (Ref Int))) (defn f [p] (Point.x p)) (export f)` | accepted |
+| `(sig f (Fn [(Array Int)] Int)) (defn f [xs] 1) (export f)` | `cannot be passed to or from C: (Array Int)` |
+| `(sig f (Fn [Int Point] Int)) (defn f [n p] n) (export f)` | `cannot be passed to or from C: Point` |
+| `(sig f (Fn [Way] Int)) (defn f [w] 1) (export f)` | `cannot be passed to or from C: Way` |
+| `(sig f (Fn [(Fn [Int] Int)] Int)) (defn f [g] (g 1)) (export f)` | `cannot be passed to or from C: (Fn [Int] Int)` |
+| `(defn f [] (Point.init 1 2)) (export f)` | `cannot be passed to or from C: Point` |
+| `(defn f [] [1 2]) (export f)` | `cannot be passed to or from C: (Array Int)` |
+| `(defn f [n] (fn [x] (+ x (+ n 1)))) (export f)` | `cannot be passed to or from C: (Fn [Int] Int)` |
+| `(defn f [x] x) (export f)` | `cannot export a generic function, give it a sig: f` |
+| `(sig f (Fn [a] a)) (defn f [x] x) (export f)` | `cannot export a generic function, give it a sig: f` |
+| `(sig f (Fn [Int] Int)) (defn f [x] x) (export f)` | accepted |
+
+In a module the name is looked up as any other, and the module is not a part of what C sees.
+
+```clojure
+(defmodule M (private hidden) (sig tick (Fn [] Int)) (defn tick [] 1) (defn hidden [] 2) (defn shown [] 3)) (sig other (Fn [Int] Int))
+(defn other [x] x) ___
+```
+
+| Program | Error |
+| --- | --- |
+| `(export M.tick) (register c (Fn [Int] Int) "tick")` | `exported with another type than: c` |
+| `(export M.tick) (register c (Fn [Int] Int) "M.tick")` | accepted |
+| `(use M) (export shown)` | accepted |
+| `(use M) (export hidden)` | `private: M.hidden` |
+| `(export M.hidden)` | `private: M.hidden` |
+| `(defmodule N (defn own [] 1) (export own)) (export other "own")` | `already exported: own` |
+
+A macro can define a function and export it.
+
+```clojure
+(defmacro handler [name body] `(do (defn %name [] %body) (export %name)))
+(handler tock 5)
+(defn other [] 1)
+(export other "tock")
+```
+
+```text
+x.slarp:4: error: already exported: tock
+```

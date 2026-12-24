@@ -1,9 +1,9 @@
 ; The files of a program: the one on stdin, and what it includes.
 (defmodule Source
-  (use Tables Output Diagnostics Nodes Reader Linker)
-  (private sys-open sys-getenv max-files file-count file-path file-path-len text-read dir-len
+  (use Tables Output Diagnostics Nodes Reader Linker Expand.Guard)
+  (private sys-open sys-getenv text-read dir-len
            is-absolute parent-len path-beside path-in-std find-file include-file include-path
-           include read-top)
+           include read-top read-safe-files)
 
   (sig read-source (Fn [] Unit))
   (defn read-source []
@@ -28,6 +28,8 @@
   (def file-count 1)
   (def file-path (static Int 1000)) ; offset in src
   (def file-path-len (static Int 1000))
+  (def file-safe (static Bool 1000))    ; read by include-safe
+  (def safe-code false)                 ; there is such a file
   (def src-end 0) ; end of the file being read
   ; Top-level forms of all files, in the order of textual inclusion.
   (def top-first 0)
@@ -164,6 +166,8 @@
           (check-room file max-files)
           (Pointer.set! file-path file path)
           (Pointer.set! file-path-len file len)
+          (Pointer.set! file-safe file now-safe)
+          (when now-safe (set! safe-code true))
           (set! file-count (+ file 1))
           (set! pos start)
           (set! line (+ (* file line-base) 1))
@@ -174,13 +178,18 @@
           (set! src-end saved-end))))
 
   ; Include the file whose path was just written at off. False if there is none.
-  ; A file that was included before is not read again, so cycles end.
+  ; A file that was included before is not read again, so cycles end. If trusted
+  ; code has it both ways, the file is not safe, while one of the two thinks so.
   (sig include-path (Fn [Int Int] Bool))
   (defn include-path [form off]
     (let [len (- src-len off)]
       (do (text-end)
           (if (>= (find-file off len) 0)
-            (do (text-drop off) true)
+            (do (when (and (and now-safe (not (Pointer.get node-safe form)))
+                           (not (Pointer.get file-safe (find-file off len))))
+                  (die-source (line-of form) "already included as trusted code" off len))
+                (text-drop off)
+                true)
             (let [fd (from-c-int (sys-open (Pointer.add src off) 0))]
               (if (< fd 0)
                 (do (text-drop off) false)
@@ -207,12 +216,31 @@
         (while (not (at-end))
           (let [form (read-form)]
             (do (if (and (= (kind form) k-list) (node-is (value form) "include"))
-                  (include form)
+                  (do (when now-safe (not-safe (line-of form) (value (value form)))) (include form))
                   (do (if (= top-last 0)
                         (set! top-first form)
                         (Pointer.set! node-next top-last form))
                       (set! top-last form)))
                 (skip-blank))))))
+
+  ; (include-safe "file") reads the file as safe code, with all that it includes in
+  ; turn. That waits until all trusted code has been read, and then takes the place
+  ; of the form: so what trusted code includes is trusted, whatever comes first.
+  (sig read-safe-files (Fn [] Unit))
+  (defn read-safe-files []
+    (let [before 0 f top-first]
+      (while (/= f 0)
+        (if (and (= (kind f) k-list) (node-is (value f) "include-safe"))
+          (let [after (next f)]
+            (do (if (= before 0) (set! top-first 0) (Pointer.set! node-next before 0))
+                (set! top-last before)
+                (set! now-safe true)
+                (include f)
+                (set! now-safe false)
+                (if (= top-last 0) (set! top-first after) (Pointer.set! node-next top-last after))
+                ; what was read may have such forms too
+                (set! f (if (= before 0) top-first (next before)))))
+          (do (set! before f) (set! f (next f)))))))
 
   ; Read the forms of the program, which is in src. The driver says where it came
   ; from and where the standard library is; without, both are the current directory.
@@ -227,4 +255,5 @@
         (text-cstr (sys-getenv "SLARP_FILE"))
         (Pointer.set! file-path-len 0 (- src-len (Pointer.get file-path 0)))
         (text-end)
-        (read-top))))
+        (read-top)
+        (read-safe-files))))

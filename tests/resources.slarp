@@ -1,0 +1,278 @@
+; Drop functions: each value of a type that has one is dropped once, and not if it
+; was moved out. A File writes its number when it is dropped, so a line of output is
+; what was dropped, in order. As in ownership.slarp the allocator poisons what is
+; freed: a drop function that comes too late would see that.
+(include "../std/core.slarp")
+
+(def heap (static Byte 4096000)) ; 1000 blocks of 4096, byte 0 is 1 while in use
+(def allocs 0)
+(def live 0)
+(def last-size 0)
+
+(sig alloc (Fn [Int] (Ptr Byte)))
+(defn alloc [size]
+  (let [block (Pointer.add heap (* allocs 4096))]
+    (do (when (or (> size 4000) (>= allocs 1000)) (print "TEST HEAP FULL\n"))
+        (set! allocs (+ allocs 1))
+        (set! live (+ live 1))
+        (set! last-size size)
+        (Pointer.set! block 0 (Int.to-byte 1))
+        (Pointer.add block 16))))
+
+(sig dealloc (Fn [(Ptr Byte)] Unit))
+(defn dealloc [p]
+  (let [i 0]
+    (do (when (/= (Pointer.get p -16) (Int.to-byte 1)) (print "BAD FREE\n"))
+        (Pointer.set! p -16 (Int.to-byte 0))
+        (set! live (- live 1))
+        (while (< i 4000) (do (Pointer.set! p i (Int.to-byte 119)) (set! i (+ i 1)))))))
+
+(def opened 0)
+(def closed 0)
+
+(deftype File [fd Int])
+(sig File.close (Fn [(Ref File)] Unit))
+(defn File.close [f] (do (set! closed (+ closed 1)) (print-int @(File.fd f)) (print " ")))
+(implement drop File File.close)
+
+(defn open [fd] (do (set! opened (+ opened 1)) (File.init fd)))
+(defn files [from to] (Array.map &(Array.range from to) (fn [i] (open @i))))
+(defn fd [f] @(File.fd f))
+
+; What was dropped so far is on this line. Everything has to be gone by now.
+(defn report [name]
+  (do (print name)
+      (when (/= opened closed) (do (print " OPEN ") (print-int (- opened closed))))
+      (when (/= live 0) (do (print " LIVE ") (print-int live)))
+      (println "")))
+
+(defn here [] (print "| "))
+(sig close-now (Fn [File] Unit))
+(defn close-now [f] ())
+(defn same [f] f)
+
+; ------------------------------------------------------------ where a value ends
+
+(defn scopes []
+  (let [a (open 1) b (open 0)]                  ; 0 is a file like any other
+    (do (let [c (open 3)] (here)) (here))))     ; | 3 | 0 1
+
+(defn replaced []
+  (let [a (open 1) i 2]
+    (do (set! a (open 2))
+        (here)
+        (while (< i 4) (do (set! i (+ i 1)) (set! a (open (* 10 i)))))
+        (here))))
+
+(defn temporaries []
+  (do (open 1)                                  ; at the end of its step
+      (here)
+      (fd &(open 2))
+      (here)
+      (when (= (fd &(open 3)) 3) (here))        ; the test is not a scope of its own
+      (here)))
+
+(defn loops []
+  (let [i 0]
+    (while (< i (fd &(open 2)))                 ; one more test than rounds
+      (let [f (open (+ 10 i))] (set! i (+ i 1))))))
+
+(defn arrays []
+  (let [xs (files 1 4)]
+    (do (set! xs (Array.push-back xs (open 4)))
+        (set! xs (Array.push-back xs (open 5))) ; moves the elements to more room
+        (here)
+        (set! xs (Array.aset xs 1 (open 20)))
+        (here))))
+
+; ------------------------------------------------------------ inside something else
+
+(deftype Pair-of-files [name (Array Byte) left File size Int right File])
+(deftype Slot Empty (Full [File]) (Two [Int File File]))
+(deftype (Box a) [x a])
+
+(defn structs []
+  (let [p (Pair-of-files.init (String.from-cstr "p") (open 1) 7 (open 2))]
+    (do (set! p (Pair-of-files.set-left p (open 3)))
+        (here)
+        (Pair-of-files.set-size! &p 8)
+        (here))))
+
+(defn sums []
+  (let [a (Slot.Empty) b (Slot.Full (open 1)) c [(Slot.Two 9 (open 2) (open 3)) (Slot.Empty)]
+        d (Maybe.Just (Box.init (open 4)))]
+    (here)))
+
+; What a pattern takes out is dropped on its own, the rest with what it was in.
+(defn matched []
+  (match (Slot.Two 9 (open 1) (open 2))
+    (Slot.Two _ f _) (do (close-now f) (here))
+    _ ()))
+
+(sig twice (Fn [(Fn [] Int)] Int))
+(defn twice [f] (+ (f) (f)))
+
+(defn closures []
+  (let [a (open 1) b (open 2) both (fn [] (+ (fd &a) (fd &b)))
+        c (open 3) outer (fn [] (+ (both) (fd &c)))]
+    (do (when (/= (outer) 6) (print "WRONG "))
+        (here)
+        (let [d (open 4)] (twice (fn [] (fd &d))))  ; dropped by twice
+        (here))))
+
+; ------------------------------------------------------------ moved out
+
+(sig maybe-close (Fn [Bool] Unit))
+(defn maybe-close [yes]
+  (let [f (open 0)]                             ; all of it is zero, moved or not
+    (do (when yes (close-now f)) (here))))
+
+(defn moved []
+  (let [a (open 1) b a c (same b)]
+    (do (set! a (open 2))
+        (here)
+        (close-now c)
+        (set! c (open 3))
+        (here))))
+
+(defn returned [] (let [a (open 1) b (open 2)] a))
+
+(defn chosen [yes] (let [a (open 1) b (open 2)] (if yes a b)))
+
+(defn moved-in-loop []
+  (let [i 0 f (open 0)]
+    (do (while (< i 3) (do (set! i (+ i 1)) (close-now f) (set! f (open i))))
+        (here))))
+
+; ------------------------------------------------------------ order: outside first
+
+(deftype Dir [name (Array Byte) files (Array File) dirs (Array Dir)])
+(defn Dir.close [d] (do (print "(") (String.print (Dir.name d)) (print " ")))
+(implement drop Dir Dir.close)
+
+(defn dir [name files dirs] (Dir.init (String.from-cstr name) files dirs))
+(defn trees []
+  (let [d (dir "top" (files 1 3) [(dir "a" (files 3 4) []) (dir "b" [] [])])]
+    (here)))
+
+; A sum with a drop function. A variant without fields is a value too.
+(deftype Conn Closed (Local [File]) (Remote [Int (Array Byte)]))
+(sig Conn.end (Fn [(Ref Conn)] Unit))
+(defn Conn.end [c]
+  (match-ref c
+    (Conn.Closed) (print "closed ")
+    (Conn.Local f) (do (print "local:") (print-int (fd f)) (print " "))
+    (Conn.Remote n host) (do (String.print host) (print ":") (print-int @n) (print " "))))
+(implement drop Conn Conn.end)
+
+(defn remote [n] (Conn.Remote n (String.from-cstr "host")))
+(defn port [c] (match c (Conn.Remote n _) (do (here) n) _ 0)) ; n is plain, c is still whole
+
+(defn conns []
+  (let [a (Conn.Closed) b (Conn.Local (open 1)) c (remote 80) d [(Conn.Closed) (remote 81)]]
+    (do (when (/= (port c) 80) (print "WRONG "))
+        (set! a (remote 82))
+        (here))))
+
+; One for every type that the generic one is used with, also in its own code.
+(deftype (Guard a) [name (Ptr Byte) value a])
+(def depth 0)
+(sig Guard.end (Fn [(Ref (Guard a))] Unit))
+(defn Guard.end [g]
+  (do (print @(Guard.name g))
+      (when (= depth 0)
+        (do (set! depth 1)
+            (let [inner (Guard.init "inner " (Maybe.Just 1))] ())
+            (set! depth 0)))))
+(implement drop Guard Guard.end)
+
+(defn generics []
+  (let [a (Guard.init "int " 1) b (Guard.init "files " (files 1 3))
+        c (Guard.init "outer " (Guard.init "guard " true))]
+    (here)))
+
+; No fields at all, so its mark is all there is.
+(deftype Token [])
+(sig Token.end (Fn [(Ref Token)] Unit))
+(defn Token.end [t] (print "token "))
+(implement drop Token Token.end)
+(sig use-up (Fn [Token] Unit))
+(defn use-up [t] ())
+(defn tokens []
+  (let [a (Token.init) b [(Token.init) (Token.init)]]
+    (do (use-up a) (here))))
+
+; ------------------------------------------------------------ what it borrows
+
+; It looks at a text that has to be there still.
+(deftype Lock [text (Ref (Array Byte))])
+(sig Lock.end (Fn [(Ref Lock)] Unit))
+(defn Lock.end [l] (do (String.print @(Lock.text l)) (print " ")))
+(implement drop Lock Lock.end)
+(sig unlock (Fn [Lock] Unit))
+(defn unlock [l] ())
+
+(defn borrowed []
+  (let [a (String.from-cstr "a") b (String.from-cstr "b") l (Lock.init &a)
+        held (fn [] (Array.length @(Lock.text &l)))]
+    (do (Lock.init &(String.from-cstr "temporary"))
+        (let [k (Lock.init &b)] (unlock k))
+        (set! b (String.from-cstr "c"))         ; k is gone
+        (here)
+        (held)
+        ())))
+
+; ------------------------------------------------------------ layout
+
+(deftype Small [n Int32])
+(implement drop Small Small.end)
+(defn Small.end [s] ())
+(deftype Plain (A [Byte]) (B [Byte Byte]))
+(deftype Marked (A [Byte]) (B [Byte Byte]))
+(implement drop Marked Marked.end)
+(defn Marked.end [s] ())
+
+; 256 variants, so a tag from 1 on does not fit in a byte.
+(defndynamic names [n] (if (= n 0) '((Last [Byte])) (cons (gensym) (names (- n 1)))))
+(defmacro many [] `(deftype Many First %@(names 254)))
+(many)
+(sig Many.end (Fn [(Ref Many)] Unit))
+(defn Many.end [m]
+  (match-ref m (Many.First) (print "first ") (Many.Last n) (print-int (Byte.to-int @n)) _ (print "WRONG ")))
+(implement drop Many Many.end)
+
+(defn size [name] (do (print name) (print " ") (print-int last-size) (print ", ")))
+(defn sizes []
+  (do (let [a [(File.init 1)]] (size "File"))
+      (let [a [(Token.init)]] (size "Token"))
+      (let [a [(Small.init 1i32)]] (size "Small"))
+      (let [a [(Plain.A \a)]] (size "Plain"))
+      (let [a [(Marked.A \a)]] (size "Marked"))
+      (let [a [(Many.First) (Many.Last \a)]] (size "Many"))
+      (set! closed 0)
+      (set! opened 0)))
+
+(defn main []
+  (do (scopes) (report "scopes")
+      (replaced) (report "replaced")
+      (temporaries) (report "temporaries")
+      (loops) (report "loops")
+      (arrays) (report "arrays")
+      (structs) (report "structs")
+      (sums) (report "sums")
+      (matched) (report "matched")
+      (closures) (report "closures")
+      (maybe-close true) (maybe-close false) (report "maybe")
+      (moved) (report "moved")
+      (let [f (returned)] (here)) (report "returned")
+      (chosen true) (here) (chosen false) (report "chosen")
+      (moved-in-loop) (report "moved in a loop")
+      (trees) (report "trees")
+      (conns) (report "conns")
+      (generics) (report "generics")
+      (tokens) (report "tokens")
+      (borrowed) (report "borrowed")
+      (sizes) (report "sizes")
+      ; An exit does not wait for anyone.
+      (let [f (open 99)] (exit 3))
+      0))

@@ -1,0 +1,147 @@
+; Run other programs, with a command as a value: (include "process.slarp"), after
+; std.slarp. There is no shell in between: every word is one argument as it is,
+; nothing is split, expanded or matched against file names.
+;
+;   (run clang -O2 -o @&out "my file.c")               ; its exit code
+;   (Command.capture (pipe (sh ls src) (sh wc -l)))    ; and what it wrote
+;
+; The calls to the system are those of cmd.slarp, which builds one command at a
+; time in a buffer of its own and allocates nothing. This is for everything else.
+(include "cmd.slarp")
+
+; The programs of a pipeline in order, each as its words. One program is a
+; pipeline of one.
+(deftype Command [stages (Array (Array (Array Byte)))])
+
+; How it ended, as cmd-wait has it, and all that it wrote to stdout.
+(deftype Capture [code Int text (Array Byte)])
+
+; ------------------------------------------------------------ commands
+
+; The program that these words name, with the rest as its arguments.
+(sig Command.of (Fn [(Array (Array Byte))] Command))
+(defn Command.of [words] (Command.init [words]))
+
+; What the first writes to stdout is what the second reads from stdin.
+(sig Command.pipe (Fn [Command Command] Command))
+(defn Command.pipe [first second]
+  (Command.init
+    (Array.reduce (Command.stages &second) @(Command.stages &first)
+      (fn [all stage] (Array.push-back all @stage)))))
+
+; Become the program of these words. Only returns if that fails, after it said so.
+(sig Command.exec-words (Fn [(Ref (Array (Array Byte)))] Unit))
+(defn Command.exec-words [words]
+  (let [texts (Array.map words (fn [word] (Array.push-back @word (Int.to-byte 0))))
+        argv (Array.push-back (Array.map &texts (fn [text] (Array.unsafe-raw text)))
+                              (Pointer.null))]
+    (do (when (> (Array.length words) 0)
+          (do (os-execvp @(Array.nth &argv 0) (Array.unsafe-raw &argv)) ()))
+        (eprint "cannot run ")
+        (when (> (Array.length words) 0) (eprint @(Array.nth &argv 0)))
+        (eprint "\n"))))
+
+; Become the command. Only returns if that fails. A pipeline cannot be one
+; process: that fails too.
+(sig Command.exec (Fn [Command] Unit))
+(defn Command.exec [c]
+  (if (= (Array.length (Command.stages &c)) 1)
+    (Command.exec-words (Array.nth (Command.stages &c) 0))
+    (eprint "cannot become a pipeline\n")))
+
+; Close a file descriptor that this file opened: never stdin, stdout or stderr.
+; A pipe is never one of those, see cmd-above.
+(sig Command.close (Fn [Int] Unit))
+(defn Command.close [fd] (when (> fd 2) (do (os-close fd) ())))
+
+; Start every program of c: the first reads `in`, the last writes `out`, and each
+; one in between reads what the one before it writes. `other` is a file
+; descriptor that the programs should not have, or -1. Returns their process
+; ids, in order.
+(sig Command.start (Fn [(Ref Command) Int Int Int] (Array Int)))
+(defn Command.start [c in out other]
+  (let [stages (Command.stages c) n (Array.length stages) pids [] from in i 0]
+    (do (while (< i n)
+          (let [last (= i (- n 1)) to out next -1]
+            (do (when (not last)
+                  (do (pipe-open) (set! to pipe-in) (set! next pipe-out)))
+                (let [pid (cmd-int (os-fork))]
+                  (do (when (< pid 0) (panic "cannot fork"))
+                      (when (= pid 0)
+                        (do (os-dup2 from 0)
+                            (os-dup2 to 1)
+                            (Command.close from)
+                            (Command.close to)
+                            (Command.close next)
+                            (Command.close other)
+                            (when (not last) (Command.close out))
+                            (os-alarm cmd-timeout)
+                            (Command.exec-words (Array.nth stages i))
+                            (os-exit 127)))
+                      (set! pids (Array.push-back pids pid))))
+                (when (> i 0) (Command.close from))
+                (when (not last) (Command.close to))
+                (set! from next)
+                (set! i (+ i 1)))))
+        pids)))
+
+; Wait for all of them. Returns how the last one ended.
+(sig Command.wait (Fn [(Ref (Array Int))] Int))
+(defn Command.wait [pids]
+  (Array.reduce pids 127 (fn [code pid] (cmd-wait @pid))))
+
+; Run the command and wait for it. Returns its exit code, or 128 and the signal
+; that stopped it: of the last program, if it is a pipeline. 127 means that the
+; program could not be started.
+(sig Command.run (Fn [Command] Int))
+(defn Command.run [c] (Command.wait &(Command.start &c 0 1 -1)))
+
+; The same, and all that it wrote to stdout. What it writes to stderr is not kept.
+(sig Command.capture (Fn [Command] Capture))
+(defn Command.capture [c]
+  (do (pipe-open)
+      (let [read pipe-out write pipe-in pids (Command.start &c 0 write read)]
+        (do (os-close write)
+            (let [text (read-fd read)]
+              (do (os-close read)
+                  (Capture.init (Command.wait &pids) text)))))))
+
+; What it wrote to stdout if it ended with 0, or else how it ended: for `try`.
+(sig Command.output (Fn [Command] (Result (Array Byte) Int)))
+(defn Command.output [c]
+  (let [out (Command.capture c)]
+    (if (= @(Capture.code &out) 0)
+      (Result.Ok @(Capture.text &out))
+      (Result.Err @(Capture.code &out)))))
+
+; ------------------------------------------------------------ as you would type it
+
+; One word of a command, from how it is written. A name is its own text and a
+; "string" is what it says. A whole number is its value in decimal: 007 and 0x7
+; are both 7, so write "007" to keep the zeroes. Anything else is Slarp that gives a
+; String, which becomes one word: (Int.to-string n), or @&s to keep s.
+(defndynamic sh-word [word]
+  (cond (string? word) `(String.from-cstr %word)
+        (or (symbol? word) (int? word)) `(String.from-cstr %(str word))
+        word))
+
+(defndynamic sh-words [words]
+  (if (empty? words)
+    '()
+    (cons (sh-word (car words)) (sh-words (cdr words)))))
+
+; (sh ls -l src): the Command for that.
+(defmacro sh [:rest words]
+  (if (empty? words)
+    (macro-error "sh needs a program")
+    `(Command.of [%@(sh-words words)])))
+
+; (run ls -l src): run it, for its exit code.
+(defmacro run [:rest words] `(Command.run (sh %@words)))
+
+; (pipe (sh ls) (sh sort) (sh head -3)): one Command of several, each reading
+; what the one before it writes.
+(defmacro pipe [first :rest more]
+  (if (empty? more)
+    first
+    `(Command.pipe %first (pipe %@more))))

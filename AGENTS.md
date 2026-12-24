@@ -5,6 +5,7 @@ Before you change the compiler, read `docs/compiler.md`. Other topics are listed
 
 ## Check your work
 
+- Use the loop of `docs/start.md#the-loop` while you write: `./slarp check`, `sigs`, `eval`, `test` on one file.
 - Run a program that uses what you changed. Look at its output and exit code.
 - Follow `.agents/skills/verify-slarp/SKILL.md` to run the checks, add cases or judge a failure. CI runs all of them on every push.
 

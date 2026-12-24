@@ -15,11 +15,16 @@ come before the types that contain them.
 | `(def name (static T n))` | Room for `n` values of `T`, zeroed. `name` is a `(Ptr T)` |
 | `(deftype Name ...)` | [Struct or sum type](data-types.md) |
 | `(deftype (Name a b) ...)` | [Generic](data-types.md#generic-types) struct or sum type |
+| `(implement drop Name function)` | Calls the function when a value of that type [is dropped](ownership.md#run-code-when-a-value-is-dropped) |
 | `(register name (Fn [Int] Int) "c_name")` | [C function](c.md). Without a string it has the same name, [without the module](modules.md#c-functions) |
+| `(export name "c_name")` | [Lets C call](c.md#export-a-function) the function. Without a string by the same name, without the module |
 | `(include "file.slarp")` | Reads that file here |
+| `(include-safe "file.slarp")` | The same, for a file you do not trust: [it cannot reach memory, files or programs](c.md#safe-code) |
 | `(defmodule Name ...)` | [Module](modules.md): puts `Name.` in front of what is defined inside |
 | `(use Name)` | Lets you leave that prefix out, in this file or this module |
 | `(private name)` | In a module: only the module can name it |
+| `(sealed)` | In a module: [nothing outside its brackets adds to it](modules.md#sealed) |
+| `(offer name)` | Lets [safe code](c.md#what-it-can-call) call that function, though it reaches the outside world |
 | `(defmacro name [a b] body)` | [Macro](macros.md): a function that runs in the compiler, on code |
 | `(defndynamic name [a b] body)` | A function that macros can call |
 | `(do ...)` | The top-level forms inside it. [For macros](macros.md#at-the-top-level) |
@@ -70,6 +75,7 @@ Everything is an expression, and every body is one expression.
 | `(and a b)` `(or a b)` | `Bool`. `b` is only evaluated if needed |
 | `(match x ...)` `(match-ref r ...)` | [The case that fits](data-types.md#match) |
 | `(the T x)` | `x`, which must be a `T` |
+| `(show &x)` | [Text that says what `x` is](data-types.md#show), an `(Array Byte)` |
 | `(cast T x)` | The number `x` [converted to numeric type `T`](numbers.md#limits-and-conversions) |
 
 ```clojure
@@ -91,19 +97,47 @@ Everything is an expression, and every body is one expression.
 
 ## Operators
 
-All take two arguments, except `not`.
+All take two arguments, except `not` and `bit-not`.
 
 | Operators | On |
 | --- | --- |
 | `+` `-` `*` `/` | Two numbers of the same type |
 | `mod` | Two integers of the same type |
+| `bit-and` `bit-or` `bit-xor` `bit-shift-left` `bit-shift-right` | Two integers of the same type |
+| `bit-not` | One integer |
 | `=` `/=` `<` `<=` `>` `>=` | Two numbers of the same type or two `Bool` values |
 | `and` `or` `not` | `Bool` |
 
 Arithmetic keeps the operand type. Integer addition, subtraction and multiplication
 wrap at its width. Integer division rounds towards zero, so `(/ -7 2)` is `-3` and
 `(mod -7 2)` is `-1`. Avoid a zero divisor and dividing the smallest signed integer
-by `-1`. The compiler does not check these cases.
+by `-1`. The compiler does not check these cases, except in [safe code](c.md#safe-code).
+
+The `bit-` operators work on the bits of an integer of any width, and keep its type.
+`bit-shift-right` copies the sign of a signed integer into the bits that come free, and
+puts zeroes there for an unsigned one. The number of places is counted modulo the width:
+shifting an `Int` by 64 shifts it by 0, by -1 by 63. Masks read best in
+[hexadecimal](numbers.md#choose-a-type).
+
+```clojure
+(include "std.slarp")
+
+(def readable 0x4)
+(def writable 0x2)
+
+(defn main []
+  (let [mode (bit-or readable writable) color 0xFF8800]
+    (do (print-int (bit-and mode writable)) (print " ")              ; is that bit set?
+        (print-int (bit-and mode (bit-not writable))) (print " ")    ; without it
+        (print-int (bit-and (bit-shift-right color 8) 0xFF)) (print " ") ; the middle byte
+        (print-int (bit-shift-left 1 10))
+        (println "")
+        0)))
+```
+
+```text
+2 4 136 1024
+```
 
 Floats use IEEE 754 single or double precision. `(/ 3.0 2.0)` gives `1.5`,
 `(/ 1.0 0.0)` gives infinity and `(/ 0.0 0.0)` gives NaN. Of the comparisons,
@@ -113,8 +147,10 @@ only `/=` is true when either operand is NaN.
 
 A name is anything without whitespace, brackets, quotes or `;`. The names of built-in
 forms and operators are taken: if you define `mod`, `(mod a b)` still means the built-in.
-Other names can be shadowed by a local.
+Other names can be shadowed by a local. The exception is [`show`](data-types.md#show): if you
+define it, or a local has that name, it is yours.
 
 A name cannot start with `'`, `` ` `` or `%`: in front of a form these are
-[for macros](macros.md#templates). What a name with or without a dot refers to is in
+[for macros](macros.md#templates). Nor with a dot, unless it is a word of a command, as in `(sh ls .git)`:
+`slarp eval` and `slarp test` have such names for what they add to a program. What a name with or without a dot refers to is in
 [Modules](modules.md#what-a-name-means).

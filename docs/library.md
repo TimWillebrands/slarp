@@ -1,7 +1,8 @@
 # Library
 
 `(include "std.slarp")` gives you everything on this page, except for
-[running programs](#running-programs). It is ordinary Slarp in [`std/`](../std), thin over C. What you do not use does not end up in your program.
+[running programs](#running-programs), which is `process.slarp`, and
+[files and programs for safe code](#files-and-programs-for-safe-code), which is `system.slarp`. It is ordinary Slarp in [`std/`](../std), thin over C. What you do not use does not end up in your program.
 
 `std.slarp` is `malloc.slarp`, the allocator, and `core.slarp`, the rest. With
 [your own allocator](c.md#your-own-allocator), include only `core.slarp`.
@@ -79,6 +80,7 @@ A value that can be missing: `(deftype (Maybe a) Nothing (Just [a]))`. Look insi
 | --- | --- | --- |
 | `Maybe.or` | `(Fn [(Maybe a) a] a)` | What is in it, or else the second |
 | `Maybe.map` | `(Fn [(Maybe a) (Fn [a] b)] (Maybe b))` | Applies the function to what is in it. That gets the value itself, not a reference as in `Array.map` |
+| `Maybe.ok-or` | `(Fn [(Maybe a) e] (Result a e))` | What is in it as a [`Result`](#result), or else the second as the reason |
 
 ```clojure
 (include "std.slarp")
@@ -153,6 +155,7 @@ The functions below work on `Int`. See [Output](#output) for printing other widt
 | `print-int` | `(Fn [Int] Unit)` | Signed decimal |
 | `print-uint` | `(Fn [UInt64] Unit)` | Unsigned decimal |
 | `print-float` | `(Fn [Float64] Unit)` | Up to 15 significant digits using C `gcvt` |
+| `println-show` | [Macro](macros.md) | `(println-show &x)` prints [what `x` is](data-types.md#show), of any type, and a newline |
 | `String.print` | `(Fn [(Ref (Array Byte))] Unit)` | |
 | `eprint` | `(Fn [(Ptr Byte)] Unit)` | C string to stderr |
 | `write-bytes` | `(Fn [Int (Ptr Byte) Int] Bool)` | File descriptor, bytes, how many. False if it fails |
@@ -162,8 +165,21 @@ for a signed integer, `(print-uint (cast UInt64 x))` for an unsigned one and
 `(print-float (cast Float64 x))` for a `Float32`. All three leave the cursor on
 the same line. Add `(println "")` for a newline.
 
+The built-in `(show &x)` gives the same as an `(Array Byte)`, for a value of any type. It takes
+every width as it is, and all digits of a float that matter.
+
 Output is not buffered. Every call goes to the system, so build a String first if you
 print a lot.
+
+## Pointers
+
+For what C hands you. [C and raw memory](c.md#raw-memory) has the built-in forms.
+
+| Function | Type | |
+| --- | --- | --- |
+| `Pointer.null?` | `(Fn [(Ptr a)] Bool)` | Is it the null of C? |
+| `Pointer.null` | `(Fn [] (Ptr a))` | That null. What it points to follows from where it goes, or from `(the (Ptr Int) (Pointer.null))` |
+| `Pointer.eq` | `(Fn [(Ptr a) (Ptr a)] Bool)` | Do they point to the same place? |
 
 ## Input and files
 
@@ -174,7 +190,8 @@ print a lot.
 | `read-fd` | `(Fn [Int] (Array Byte))` | From an open file descriptor |
 | `write-file` | `(Fn [(Ptr Byte) (Ref (Array Byte))] Bool)` | Creates or replaces it. False if that fails |
 
-A read error halfway looks like the end of the file.
+A read error halfway looks like the end of the file. [Safe code](c.md#safe-code) cannot use these: see
+[Files and programs for safe code](#files-and-programs-for-safe-code).
 
 ## Stopping
 
@@ -183,6 +200,60 @@ A read error halfway looks like the end of the file.
 | `exit` | `(Fn [Int] Unit)` | With this exit code |
 | `panic` | `(Fn [(Ptr Byte)] Unit)` | Prints the message to stderr, exit code 1 |
 | `assert` | `(Fn [Bool (Ptr Byte)] Unit)` | Panics if the first is false |
+
+## Result
+
+What was asked for, or why it could not be given: `(deftype (Result a e) (Ok [a]) (Err [e]))`.
+The reason is a value of a type you choose, so whoever gets it can decide what to do. Use
+`panic` for what should never happen, and a `Result` for what can.
+
+`(try [x (f) y (g x)] body)` is `body` with `x` and `y` what is in the `Ok` of `(f)` and
+`(g x)`. The first that is an `Err` is the answer instead, and nothing after it runs. So
+`body` gives a `Result` too, with the same type of reason.
+
+```clojure
+(include "std.slarp")
+
+(deftype Problem (NotANumber [(Array Byte)]) TooBig)
+
+(defn number [text]
+  (Maybe.ok-or (String.to-int &(String.from-cstr text)) (Problem.NotANumber (String.from-cstr text))))
+
+(defn small [n] (if (< n 100) (Result.Ok n) (Result.Err (Problem.TooBig))))
+
+(defn sum [a b]
+  (try [x (number a)
+        x (small x)
+        y (number b)]
+    (Result.Ok (+ x y))))
+
+(defn say [r]
+  (match r
+    (Result.Ok n) (do (print-int n) (println ""))
+    (Result.Err why)
+    (match why
+      (Problem.NotANumber text) (do (print "not a number: ") (String.print &text) (println ""))
+      (Problem.TooBig) (println "too big"))))
+
+(defn main []
+  (do (say (sum "40" "2")) (say (sum "40" "two")) (say (sum "400" "two")) 0))
+```
+
+```text
+42
+not a number: two
+too big
+```
+
+| Function | Type | |
+| --- | --- | --- |
+| `Result.or` | `(Fn [(Result a e) a] a)` | What is in the `Ok`, or else the second |
+| `Result.map` | `(Fn [(Result a e) (Fn [a] b)] (Result b e))` | Applies the function to what is in the `Ok` |
+| `Result.map-err` | `(Fn [(Result a e) (Fn [e] f)] (Result a f))` | Applies the function to the reason |
+| `Result.ok` | `(Fn [(Result a e)] (Maybe a))` | Forgets the reason |
+
+All take the `Result`, as those of [`Maybe`](#maybe) do. There is no early return in Slarp:
+`try` is a [macro](macros.md) that writes the `match` for every step.
 
 The compiler does not know that `panic` never returns. Where a value is needed, add one:
 `(do (panic "no way") 0)`.
@@ -198,6 +269,7 @@ can `set!` the locals around it, which a `fn` cannot.
 | `(foreach [x &xs] body)` | `body` for every element of an array, with `x` a reference to it |
 | `(unless test body)` | `body` if `test` is false |
 | `(-> x (f a) g)` | `(g (f x a))`: every step gets what came before it as its first argument |
+| `(try [x (f)] body)` | `body` with what is in the `Ok` of `(f)`, or its `Err`: see [Result](#result) |
 
 ```clojure
 (include "std.slarp")
@@ -217,9 +289,66 @@ can `set!` the locals around it, which a `fn` cannot.
 
 ## Running programs
 
-`(include "cmd.slarp")` is for scripts, after [nob.h](https://github.com/tsoding/nob.h). It does
-not come with `std.slarp` and does not need it: it allocates nothing. You collect the words
-of one command at a time, then run it.
+`(include "process.slarp")`, after `std.slarp`, runs other programs. Write a command as you
+would type it, and get a value: a `Command`. There is no shell in between. Every word is
+one argument exactly as it is, so a space or a `*` in a file name is just that.
+
+```clojure
+(include "std.slarp")
+(include "process.slarp")
+
+(defn main []
+  (let [name (String.from-cstr "two words") year 2026]
+    (do (run echo hello "to you" @&name (Int.to-string year))     ; its exit code
+        (print-int (run sh -c "exit 3")) (println "")
+        (let [sorted (Command.capture (pipe (sh printf "carp\neel\nbream\n") (sh sort) (sh head -2)))]
+          (do (String.print (Capture.text &sorted))
+              (print-int @(Capture.code &sorted)) (println "")))
+        0)))
+```
+
+```text
+hello to you two words 2026
+3
+bream
+carp
+0
+```
+
+| In `(sh ...)` and `(run ...)` | Is |
+| --- | --- |
+| A name: `ls`, `-O2`, `src/x.c` | That text |
+| A whole number: `7`, `-3` | Its value in decimal. `007` and `0x7` are both `7`: write `"007"` to keep the zeroes |
+| `"a string"` | That text, for what a name cannot be: with a space, `;`, quotes or brackets, a `.` in a number, or `&`, `@`, `%`, `'` or a backtick in front |
+| Anything else | Slarp that gives a String, which becomes one word: `(Int.to-string n)`, or `@&s` to keep `s` |
+
+| Form | Gives | |
+| --- | --- | --- |
+| `(sh ls -l src)` | `Command` | Nothing runs yet. It is a value: keep it, pass it, copy it with `@&` |
+| `(run ls -l src)` | `Int` | Runs it and waits. `(Command.run (sh ls -l src))` |
+| `(pipe a b c)` | `Command` | Of `Command`s: each reads what the one before it writes |
+
+| Function | Type | |
+| --- | --- | --- |
+| `Command.run` | `(Fn [Command] Int)` | Exit code, or 128 and the signal that stopped it. Of the last program in a pipe. 127 if it could not be started, which it also says on stderr |
+| `Command.capture` | `(Fn [Command] Capture)` | The same, and what it wrote to stdout: `Capture.code` and `Capture.text` |
+| `Command.output` | `(Fn [Command] (Result (Array Byte) Int))` | What it wrote to stdout if it ended with 0, or else how it ended. For [`try`](#result) |
+| `Command.exec` | `(Fn [Command] Unit)` | Becomes the command. Only returns if that fails |
+| `Command.of` | `(Fn [(Array (Array Byte))] Command)` | From words you already have. `sh` makes this |
+| `Command.pipe` | `(Fn [Command Command] Command)` | `pipe` makes this |
+
+The programs get the stdin and stderr of your program, and its stdout unless you capture
+that. `cmd-timeout` stops them after a number of seconds, as below.
+
+The rest of the file supports these: `Command.start`, `Command.wait`, `Command.exec-words`
+and `Command.close`.
+
+### Without allocating
+
+`(include "cmd.slarp")` is what `process.slarp` is built on, after
+[nob.h](https://github.com/tsoding/nob.h). It does not need `std.slarp`: it allocates
+nothing, so the compiler itself can use it. You collect the words of one command at a time
+in a buffer, then run it.
 
 ```clojure
 (include "cmd.slarp")
@@ -247,8 +376,8 @@ hi
 | `cmd-wait` | `(Fn [Int] Int)` | Waits for a process id. Exit code, as `cmd-run` |
 | `cmd-wait-pid` | `(Fn [Int] Int)` | Same, but returns which one it was. -1 waits for any. The exit code is in `cmd-code` |
 | `cmd-exec` | `(Fn [] Unit)` | Becomes the command. Only returns if that fails |
-| `pipe-open` | `(Fn [] Unit)` | Makes a pipe: write to `pipe-in`, read from `pipe-out` |
-| `file-open` `file-create` | `(Fn [(Ptr Byte)] Int)` | File descriptor to read, or to write a new file. -1 if that fails |
+| `pipe-open` | `(Fn [] Unit)` | Makes a pipe: write to `pipe-in`, read from `pipe-out`. Neither is 0, 1 or 2 |
+| `file-open` `file-create` | `(Fn [(Ptr Byte)] Int)` | File descriptor to read, or to write a new file. -1 if that fails. Never 0, 1 or 2, also if the program was started without one of those |
 | `env-get` | `(Fn [(Ptr Byte)] (Ptr Byte))` | Environment variable, or `""` |
 | `cstr=` | `(Fn [(Ptr Byte) (Ptr Byte)] Bool)` | |
 | `cstr-len` | `(Fn [(Ptr Byte)] Int)` | |
@@ -256,4 +385,116 @@ hi
 Set `cmd-timeout` to a number of seconds to stop programs that take longer. [`nob.slarp`](../nob.slarp)
 is a larger example.
 
-The rest of the file supports these: `cmd-put`, `cmd-streams`, `cmd-int` and `pipe-fd`.
+The rest of the file supports these: `cmd-put`, `cmd-streams`, `cmd-stream`, `cmd-above`,
+`cmd-raise`, `cmd-int` and `pipe-fd`.
+
+## Files and programs for safe code
+
+`(include "system.slarp")`, after `std.slarp`, has the outside world as values. [Safe code](c.md#give-it-something-to-work-with) can do nothing with
+files and programs by itself, only what a `Files` or a `Programs` that your code gave it allows. Every operation
+gives a [`Result`](#result), for `try`. Your own code can use all of it too, and it includes `process.slarp`.
+
+### Files
+
+A `Files` is one directory and all that is in it.
+
+| Call | Gives | |
+| --- | --- | --- |
+| `Files.open` | `(Result Files System.Problem)` | `(Files.open "work")`: that directory, by any path your program can use. Not in safe code |
+| `Files.under` | `(Result Files System.Problem)` | `(Files.under &files "a/b")`: only that directory in it |
+| `Files.read-only` | `(Result Files System.Problem)` | `(Files.read-only &files)`: the same directory, without writing |
+| `Files.read` | `(Result (Array Byte) System.Problem)` | `(Files.read &files "a.txt")`: all of that file |
+| `Files.write` | `(Result Int System.Problem)` | `(Files.write &files "a.txt" &s)`: creates or replaces it, and says how many bytes |
+
+A path is a literal, or a `(Ref (Array Byte))` if you put it together. These are macros, except `Files.read-only`, so to pass one on you
+wrap it: `(fn [name] (Files.read files name))`.
+
+```clojure
+(include "std.slarp")
+(include "system.slarp")
+
+(defn main []
+  (match (Files.open "examples")
+    (Result.Ok all)
+    (do (println-show &(try [notes (Files.under &all "notes")] (Files.read &notes "today.txt")))
+        (println-show &(Files.read &all "notes/tomorrow.txt"))
+        (println-show &(Files.read &all "../README.md"))
+        (println-show &(try [looking (Files.read-only &all)] (Files.write &looking "x" &(String.from-cstr "y"))))
+        0)
+    (Result.Err why) (do (println-show &why) 1)))
+```
+
+```text
+(Result.Ok "Carp is on the menu today.\nThe eel got away.\n")
+(Result.Err (System.Problem.Missing "notes/tomorrow.txt"))
+(Result.Err (System.Problem.Outside "../README.md"))
+(Result.Err (System.Problem.ReadOnly "x"))
+```
+
+Where a `Files` ends:
+
+- A path is names with a `/` in between. One that is empty, begins or ends with `/`, or has `.` or `..` in it is `Outside`, also when it would
+  come out right.
+- No symlink is followed, wherever it leads, whoever made it and whenever: the program holds the directory open, and goes from
+  there one name at a time, asking the system each time not to follow a link. There is no moment between looking and opening.
+  Only the path that you give to `Files.open` can have links in it.
+- It is the directory that was opened, not its path. If somebody moves that elsewhere, a `Files` goes along.
+- A hard link is no symlink but another name for the same file. If somebody puts one to a file outside in the directory, that
+  file is in there, to read and to write. The same goes for what is mounted in there, and for a device or a pipe with a name. Safe code cannot make
+  any of these with a `Files`.
+- `Files.write` empties the file first. If the disk is full halfway, it says `Denied` and part of it is gone.
+- Listing, deleting, renaming, and making directories are not there yet.
+
+A `Files` cannot be copied with `@`: it owns the open directory, and closes that when it [is dropped](ownership.md#run-code-when-a-value-is-dropped). Lend it with
+`&`. `(show &files)` is only `<Files.Files>`, and a `sig` outside the library cannot name the type, so leave that out.
+
+It works on arm64 macOS and arm64 Linux, where the numbers it needs are known. On another system `Files.open` is `Denied`.
+
+### Programs
+
+A `Programs` has the words that every command has to begin with.
+
+| Function | Gives | |
+| --- | --- | --- |
+| `Programs.any` | `Programs` | Any command. Not in safe code |
+| `Programs.only` | `(Result Programs System.Problem)` | `(Programs.only &programs (sh git log))`: only commands that begin like that |
+| `Programs.output` | `(Result (Array Byte) System.Problem)` | `(Programs.output &programs (sh git log -3))`: runs it, and gives what it wrote to stdout |
+
+```clojure
+(include "std.slarp")
+(include "system.slarp")
+
+(defn main []
+  (let [any (Programs.any)]
+    (do (println-show &(try [echo (Programs.only &any (sh echo))] (Programs.output &echo (sh echo hello "to you"))))
+        (println-show &(try [echo (Programs.only &any (sh echo))] (Programs.output &echo (pipe (sh echo hello) (sh sh)))))
+        (println-show &(Programs.output &any (sh sh -c "exit 3")))
+        0)))
+```
+
+```text
+(Result.Ok "hello to you\n")
+(Result.Err (System.Problem.NotAllowed "sh"))
+(Result.Err (System.Problem.Failed 3))
+```
+
+- In a [pipe](#running-programs) every program has to be allowed. The first word is compared as it is: `/bin/echo` is not `echo`.
+- A program that you allow can do all that you can, with any arguments that come after your words. It does not know of a
+  `Files`. Many programs can start others or write files: `find -exec`, `git log --output=x`, and any shell. So choose one that cannot.
+- It gets nothing on stdin, and your environment, current directory and stderr. `cmd-timeout` stops it.
+- If the system has no room for another process or pipe, your program stops, as with `run`.
+- A `Programs` is only words, so it can be copied with `@`. That gives nobody more than there was.
+
+### Why not
+
+A `System.Problem` says why something was not done. Match on it, or pass it on.
+
+| Reason | |
+| --- | --- |
+| `(System.Problem.Outside path)` | Not a path that stays inside |
+| `(System.Problem.Link path)` | There is a symlink in it |
+| `(System.Problem.Missing path)` | Nothing there |
+| `(System.Problem.ReadOnly path)` | This `Files` cannot write |
+| `(System.Problem.Denied path)` | The system does not do it: no permission, a directory instead of a file or the other way around, a full disk |
+| `(System.Problem.NotAllowed program)` | This `Programs` is not for that |
+| `(System.Problem.Failed code)` | The program ran, and ended with this exit code. 127 if it could not be started |

@@ -4,6 +4,8 @@ The compiler stops at the first error and prints one line to stderr, with exit c
 
 `x.slarp:12: error: used after move: xs`
 
+[`slarp check`](start.md#the-loop) prints the cause and the fix from this page below it.
+
 Editors know this format and jump to the place. The line is that of the enclosing form, which
 can start a bit above the culprit. If the error is in one copy of a
 [generic function](functions.md#generic-functions), it ends in which copy and who asked for it:
@@ -32,6 +34,9 @@ macro made, or one that had the name of something a macro meant.
 | `holds a reference, cannot be used here` | `!` setter, `static` or raw pointer with something that borrows | Use the version without `!` |
 | `cannot be replaced in place` | `!` setter with a sum that has fields | Use the version without `!` |
 | `cannot store in an array` | `()` as element | |
+| `cannot copy` | `@` on a value that has a [drop function](ownership.md#run-code-when-a-value-is-dropped), or has something in it that does. For a function type: a closure of that type captured such a value, at the line it names | Lend it with `&`, or move it |
+| `cannot take apart what has a drop function` | `match` moves a managed field out of a value that its drop function wants whole | `match-ref`, or `_` for that field |
+| `C cannot take or return what has a drop function` | A `register` with such a value, not a reference to it | `(Ref T)` or `(Ptr T)` |
 
 ## Types
 
@@ -39,13 +44,15 @@ macro made, or one that had the name of something a macro meant.
 | --- | --- | --- |
 | `expected X, got Y` | Two types do not fit. With `expected (Ref T), got T` you forgot `&`, the other way round `@` | For numbers, [match the operands](numbers.md#match-the-operands) |
 | `cannot infer type, use the` | Nothing decides the type, or `main` came out generic | `(the (Array Int) [])`, `(the (Maybe Int) (Maybe.Nothing))`, or a `sig` |
-| `expected _, got (Array _)` | A type would contain itself, as in `(f [f])` | |
+| `expected _, got X`, `expected X, got _` | A type would contain itself, as in `(f [f])` | |
 | `cannot compare` | Only numbers and booleans compare | Compare fields, or `String.=` |
 | `expected a number, got` | A cast uses a non-numeric type | Use a [numeric type](numbers.md#choose-a-type) for both the input and result |
 | `mod needs integers` | Floating-point remainder | Use integer operands |
+| `bit operations need integers` | A [`bit-` operator](syntax.md#operators) on a float | `cast` to an integer type first |
 | `expected a reference, got` | `@`, or a function that wants `&` | |
+| `show needs a reference, got` | `show` with a value that owns memory, which it would use up | `(show &x)` |
 | `expected an array, got` | | |
-| `expected a pointer, got` | `Pointer.` functions work on a `(Ptr T)` | |
+| `expected a pointer, got` | `Pointer.` functions work on a `(Ptr T)`. A reference is not one | |
 | `expected a function, got`, `cannot call this` | The head of a list is not a function | |
 | `parameters do not match` | A `fn` has another number of parameters than its type | |
 | `parameters do not match sig` | Same, for `defn` and `sig` | |
@@ -57,15 +64,30 @@ macro made, or one that had the name of something a macro meant.
 | `calls nest too deeply to infer, add a sig` | Thousands of functions without a `sig` call each other in a chain | |
 | `type too large` | A type that doubles over and over | Add a data type in between |
 
+## Drop functions
+
+What [`implement`](ownership.md#run-code-when-a-value-is-dropped) does not take. A function of the
+wrong type gives `expected (Fn [(Ref T)] Unit), got`.
+
+| Message | Cause | Fix |
+| --- | --- | --- |
+| `cannot implement` | Only `drop` can be implemented | |
+| `only a deftype can have a drop function` | A built-in type, or no type at all | Put it in a struct of your own |
+| `already has a drop function` | There is one for each type | |
+| `drop function outside the module or file of its type` | Who defines a type decides how it ends | Put your own struct around it |
+
 ## Names and forms
 
 | Message | Cause | Fix |
 | --- | --- | --- |
 | `unbound symbol` | No variable with this name. In the code of a macro: not a parameter or a local of the macro. In what a macro made: a template and its caller [do not see each other's locals](macros.md#where-a-name-comes-from). In `private`: the module has no such name | In a template, `%x` |
 | `unknown function` | No function with this name. Also for a field or variant that does not exist. `quote` or `unquote`: a `'` or `%` outside a macro | See [Library](library.md) |
-| `already defined` | Two things with one name. A macro and a function count. Or a macro with a name that is [taken](macros.md#when-it-goes-wrong) | Included files share your names. A [module](modules.md) keeps them apart |
+| `a name cannot start with a dot` | `.name` is defined or used. Such names are for what `slarp eval` and `slarp test` [add to a program](start.md#the-loop) | Another name. As a word of a [command](library.md) it is fine: `(sh ls .git)` |
+| `already defined` | Two things with one name. A macro and a function count. Or the name of a form of the language, such as `mod`, `not` or `Pointer.at`: a call would never reach your definition. Or a macro with a name that is [taken](macros.md#when-it-goes-wrong) | Included files share your names. A [module](modules.md) keeps them apart |
 | `cannot set!` | A parameter, reference, captured value, function or `static` | Bind a new local with `let` |
 | `wrong number of arguments` | Often a body with two expressions, or `(+ 1 2 3)`. Also for a macro | `do`, or nest |
+| `asm needs its text in quotes` | Not a string after `asm` | A macro can make the string |
+| `bad asm constraints` | The second string is empty, or not [one output, then inputs, then clobbers](c.md#instructions), with commas and no spaces. `*` and `!` cannot be in it | |
 | `cond needs a default` | An even number of parts | Add a last expression |
 | `bad let bindings` | Not `[name value ...]` | |
 | `expected a name` | Something else where a name belongs | |
@@ -81,8 +103,16 @@ macro made, or one that had the name of something a macro meant.
 
 | Message | Cause | Fix |
 | --- | --- | --- |
-| `private` | Named outside the [module](modules.md#private) that keeps it to itself | Use what the module offers |
+| `private` | Named outside the [module](modules.md#private) that keeps it to itself. Also a name in code that a `defndynamic` of a [sealed module](modules.md#sealed) gave to a macro outside it | Use what the module offers. For that code: make the `defndynamic` a macro |
 | `private outside a module` | `(private ...)` at the top level | Put it in the `defmodule` |
+| `sealed` | A `defmodule`, a definition or a type puts something in a [sealed module](modules.md#sealed), from outside its brackets | Put it in the module, or choose another name |
+| `sealed outside a module` | `(sealed)` at the top level | Put it in the `defmodule` |
+| `macro would get names of a sealed module` | A macro of a sealed module calls what you give it with names of its own, and you gave it a macro | [Give it a function](modules.md#sealed) |
+| `form would get names of a sealed module` | The same, and you gave it `set!` or `export`, which take a name and not a value | Give it a function. Only the module changes what is private in it |
+| `not allowed in safe code` | A file that was read by `include-safe` uses something that [safe code](c.md#safe-code) cannot. Or a function that [reaches the outside world](c.md#what-it-can-call), somewhere down the line | Give it a [`Files` or `Programs`](library.md#files-and-programs-for-safe-code), `offer` a function for it, or trust the file: `include` |
+| `module of trusted code` | Safe code puts something in a module that trusted code, or the language, has a part in | Give it a module of its own |
+| `safe code cannot set! what is of trusted code` | Only trusted code changes its globals. Also when safe code gives the `set!` to a macro of trusted code | Let trusted code offer a function |
+| `trusted code cannot call a macro of safe code` | It would write code in trusted code. Also when a trusted macro calls the macro it was given | [Use a function](c.md#safe-code) |
 | `unknown module` | `use` of a module that no `defmodule` or type makes | A typo, or a missing `include` |
 | `ambiguous, in more than one used module` | Two modules [in use](modules.md#use) have this name | Write the prefix |
 | `bad argument in macro` | The code of a macro got a form it cannot work with, such as `car` of a number, or made a number of more than 18 digits. It says which function | Test first, with `list?` or `empty?` |
@@ -95,7 +125,7 @@ A message of your own, from [`macro-error`](macros.md#deciding), has no fixed te
 
 | Message | Cause | Fix |
 | --- | --- | --- |
-| `bad top-level form`, `unknown top-level form` | Only [these](syntax.md#top-level) can be there. Or a `defmodule`, `use`, `private` or `defmacro` without a name | Put code in a function |
+| `bad top-level form`, `unknown top-level form` | Only [these](syntax.md#top-level) can be there. Or a `defmodule`, `use`, `private`, `offer` or `defmacro` without a name, or `sealed` with one | Put code in a function |
 | `sig without defn` | Or a typo in one of the two | |
 | `expected (Fn [args] ret)` | A `sig` or `register` needs a function type | |
 | `def needs a literal or (static T n)` | A global cannot be computed | Set it in `main` |
@@ -105,17 +135,26 @@ A message of your own, from [`macro-error`](macros.md#deciding), has no fixed te
 | `Array needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)`<br>`capturing needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)` | No allocator | `(include "std.slarp")`, or [write one](c.md#your-own-allocator) |
 | `bad register` | The linker name is not a string, or empty | |
 | `registered with another type than` | One C function, two types | |
+| `bad export` | The linker name is not a string, or empty | |
+| `cannot export a generic function, give it a sig` | C needs one type, and nothing in the function decides it | `(sig f (Fn [Int] Int))` |
+| `cannot be passed to or from C` | An array, a struct, a sum or a closure in the type of an [exported](c.md#export-a-function) function | A `(Ptr T)` or a `(Ref T)` |
+| `already exported` | Two functions with one linker name | |
+| `already has a linker name` | A function that is exported twice, or that comes from C | Define another function that calls it |
+| `exported with another type than` | It takes the place of a C function that is registered with another type | Give both the same `sig` |
 | `result of a C function cannot point into` | It returns a reference, or something that holds one, and takes a reference to a type that has no such thing in it. Slarp could not tell what the result borrows | Use a `(Ptr T)` for one of the two, see [C](c.md#call-a-c-function) |
-| `linker name is reserved` | `main`, or a name that starts with `.` or `slarp.` | |
-| `bad include` | Needs one file name in quotes | |
+| `linker name is reserved` | `main`, or a name that starts with `.` or `slarp.`. Or an `export` of `main`, which C can call as it is | |
+| `bad include` | `include` and `include-safe` need one file name in quotes | |
+| `already included as trusted code` | Trusted code has the same file in an `include` and in an `include-safe`. One of the two is a mistake | Choose one |
 | `include not found`, `cannot read` | Looked next to the file, then in `std/` | |
+| `no tests` | [`slarp test`](start.md#the-loop) found nothing to run. A test is in the file itself, has a name that starts with `test-`, no parameters, and gives a `Bool` | |
 
 ## Text
 
 | Message | Cause |
 | --- | --- |
 | `unclosed bracket`, `unclosed string` | The line is where it was opened |
-| `unexpected character`, `unexpected end of input` | A bracket too many, or `&` and `@` with nothing after it |
+| `unexpected character`, `unexpected end of input` | A bracket too many, or `&` and `@` with nothing after it. Or an expression for [`slarp eval`](start.md#the-loop) without anything in it |
+| `more than one expression` | Each argument of [`slarp eval`](start.md#the-loop) is one form. Give the next one in quotes of its own, or put both in a `do` |
 | `bad number` | A malformed decimal, exponent or suffix, such as `1.`, `1e+`, `12ab` or `1.0i8` |
 | `integer literal too large` | More than 18 digits without a suffix. Use `i64` or `u64` |
 | `integer literal out of range for` | The integer does not fit its suffix, or an unsigned literal has a minus sign |
@@ -128,12 +167,13 @@ A message of your own, from [`macro-error`](macros.md#deciding), has no fixed te
 | Message | Cause |
 | --- | --- |
 | `input too large, a compiler table is full` | See [limits](compiler.md#limits) |
-| `cannot read input` | The compiler could not read stdin |
+| `cannot read input` | The compiler could not read stdin, or it was given a directory |
 | `cannot read` with a file | It does not exist, or is not yours to read |
 | `cannot write to` with a directory | There has to be room for a temporary file in `TMPDIR` or `/tmp` |
 | `no LLVM with MLIR found. Install one, or set LLVM=/prefix` | See [`LLVM`](compiler.md) |
 | `cannot fork` | The system is out of processes or memory |
 | `use -o, this is not a .slarp or .mlir file` | Without a known extension to take off, the executable would replace the source |
+| `this is MLIR, only Slarp can be asked about` with a file | `slarp check`, `sigs`, `eval` and `test` read the source |
 | `this crashed` with a program | A bug in Slarp or LLVM: please keep the program |
 | `cmd: cannot run` with a program | Not there, or not executable. If it is one of LLVM, `LLVM` is not the prefix of an [LLVM with MLIR](compiler.md) |
 | `cmd: command too long`, `cmd: too many arguments` | More than 1 MB of arguments, or 10,000 of them |
@@ -142,10 +182,16 @@ A message of your own, from [`macro-error`](macros.md#deciding), has no fixed te
 These start with `slarp:`, or with `cmd:` if starting another program went wrong. An error that has
 neither of those nor a file and a line comes from LLVM or the linker. From the linker, or from
 `lli` if you run a script, it is usually a missing `main` or a registered function that does not
-exist. From `mlir-opt` it is a bug in Slarp: please keep the program.
+exist. If it says `<inline asm>`, or something about a constraint, it is about the text of an
+[`asm`](c.md#instructions). From `mlir-opt` it is a bug in Slarp: please keep the program.
 
 ## When it runs
 
 A program that dies from a signal, exit code above 128, hit one of these: an index
-outside an array, no memory left, a bad raw pointer, or a stack that ran out by recursion.
+outside an array, no memory left, a bad raw pointer, a stack that ran out by recursion, or a
+division by zero in [safe code](c.md#safe-code).
 There is no message, though a script shows a stack dump of `lli`. Use `assert` to find out where.
+
+[`slarp test`](start.md#the-loop) says how a test ended that did not get to its end: `test-x: stopped with exit code 1`, as
+after `panic`, or `test-x: killed by signal 5`, which is one of the above. With `cannot start a process` the system is
+out of processes or memory.

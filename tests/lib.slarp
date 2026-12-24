@@ -1,6 +1,6 @@
 ; What the test programs share: text, running programs, and doing that in parallel.
 (include "../std/std.slarp") ; tests/std.slarp is something else
-(include "../std/cmd.slarp")
+(include "../std/process.slarp") ; and cmd.slarp, which that is built on
 
 (register os-mkdir (Fn [(Ptr Byte) Int] Int) "mkdir")
 (register os-access (Fn [(Ptr Byte) Int] Int) "access")
@@ -70,16 +70,12 @@
           (do (os-close in) (os-close out) (os-close nothing)
               (Output.init code (read-text output)))))))
 
-; The output of a command that should not fail.
-(defn output-of [words]
-  (let [path (join &[(str "build/output-") (Int.to-string (cmd-int (os-getpid)))])]
-    (do (cmd words)
-        (let [out (capture &(str "/dev/null") &path only-stdout)]
-          (do (assert (= @(Output.code &out) 0) words)
-              (remove &path)
-              @(Output.text &out))))))
+; The output of a command that should not fail: (output-of (sh ls docs)).
+(defn output-of [command]
+  (let [out (Command.capture command)]
+    (do (assert (= @(Capture.code &out) 0) "a command of the tests failed")
+        @(Capture.text &out))))
 
-(register os-getpid (Fn [] Int) "getpid")
 (register os-unlink (Fn [(Ptr Byte)] Int) "unlink")
 (defn remove [path] (do (os-unlink (Array.unsafe-raw &(terminated path))) ()))
 
@@ -101,13 +97,15 @@
                   (Maybe.Just n) n
                   (Maybe.Nothing) (do (say (str "TIMEOUT is not a number of seconds")) (exit 1) 0))))
         (os-setenv "SLARP_FILE" "x.slarp" 1)
+        ; A script is to run as one every time, and to leave nothing behind.
+        (os-setenv "SLARP_CACHE" "off" 1)
         ())))
 
 ; How many programs to run at once: JOBS, or half the number of processors.
 (defn job-count []
   (let [jobs (str (env-get "JOBS"))]
     (if (is &jobs "")
-      (Int.max 1 (/ (count-of &(until &(output-of "getconf _NPROCESSORS_ONLN") 0 "\n")) 2))
+      (Int.max 1 (/ (count-of &(until &(output-of (sh getconf _NPROCESSORS_ONLN)) 0 "\n")) 2))
       (count-of &jobs))))
 
 ; Call (f 0) up to (f (n - 1)), each in a process of its own, and return what
@@ -204,16 +202,36 @@
 ; not be tested without anyone noticing: every line with ``` or, where a table can
 ; only be one of rows, with |.
 ;
+; In tests/errors.md, a program can end in a file that it includes: what comes after
+; the line "; plugin.slarp" is in there. An error in it says plugin.slarp, and its line
+; in that file.
+;
 ; The compiler is told that a program is called x.slarp, see main-setup.
 
 (sig is-error (Fn [(Ref (Array Byte))] Bool))
 (defn is-error [expected] (has &(until expected 0 "\n") ": error: "))
 
-(defn error-at [line message]
-  (join &[(str "x.slarp:") (Int.to-string line) (str ": error: ") @message (str "\n")]))
+(defn error-at [file line message]
+  (join &[(str file) (str ":") (Int.to-string line) (str ": error: ") @message (str "\n")]))
 
+(defn plugin-line [] (str "\n; plugin.slarp\n"))
+(def plugin-count 0)
+
+; Every program has a plugin.slarp of its own, or two at once would share it.
+; Who uses this makes the directory build/plugins first.
 (sig program-check (Fn [(Array Byte) (Array Byte) (Array Byte)] Check))
 (defn program-check [name source expected]
+  (let [mark (plugin-line) at (String.find &source &mark 0) file (str "plugin.slarp")
+        path (join &[(str "build/plugins/") (Int.to-string plugin-count) (str ".slarp")])]
+    (if (< at 0)
+      (simple-check name source expected)
+      (do (set! plugin-count (+ plugin-count 1))
+          (write-text &path &(String.slice &source (+ at (Array.length &mark)) (Array.length &source)))
+          (simple-check name (String.replace &(String.slice &source 0 (+ at 1)) &file &path)
+                             (String.replace &expected &file &path))))))
+
+(sig simple-check (Fn [(Array Byte) (Array Byte) (Array Byte)] Check))
+(defn simple-check [name source expected]
   (cond (is &expected "")
         (Check.init name (str "./slarp mlir") source (str "exit 0\n") only-stderr)
         (is-error &expected)
@@ -237,9 +255,14 @@
 
 (sig row-check (Fn [(Array Byte) (Ref (Array Byte)) (Ref (Array (Array Byte)))] Check))
 (defn row-check [name frame parts]
-  (let [hole (str "___") line (+ 1 (lines-before frame (String.find frame &hole 0)))]
+  (let [hole (str "___") at (String.find frame &hole 0) line (+ 1 (lines-before frame at))
+        plugin (String.find frame &(plugin-line) 0)
+        inside (and (>= plugin 0) (> at plugin))]
     (program-check name (String.replace frame &hole (Array.nth parts 1))
-      (if (= (Array.length parts) 3) (str "") (error-at line (Array.nth parts 3))))))
+      (if (= (Array.length parts) 3) (str "")
+        (if inside
+          (error-at "plugin.slarp" (- line (lines-before frame (+ plugin (Array.length &(plugin-line))))) (Array.nth parts 3))
+          (error-at "x.slarp" line (Array.nth parts 3)))))))
 
 (defn unindented [line]
   (let [i 0 len (Array.length line)]

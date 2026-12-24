@@ -1,0 +1,297 @@
+; Usage: authority [FILE ...], from the root of the repository.
+; What reaches the outside world in std/, and in these files, is not for safe code, except
+; for what is in the list below, with a reason.
+;
+; This does not take the word of the compiler. It reads the library itself, as text: which
+; names are in which definition, and so which C functions each can end up calling. A local with
+; the name of a function counts as that function: give it another name. Then
+; it asks the compiler to compile safe code that uses it, and that has to be refused. So a
+; new function in std/ that calls C is noticed when the compiler lets it through, for
+; whatever reason, and when somebody offers it.
+(include "lib.slarp")
+
+; ------------------------------------------------------------ the exceptions
+
+; Safe code may call this one. `calls` is every C function that it can end up in, by the
+; name the linker knows. That has to be all of them: another one is another decision.
+(deftype Exception [name (Ptr Byte) calls (Ptr Byte) reason (Ptr Byte)])
+
+(defn exceptions []
+  [(Exception.init "print" "write" "says something on stdout")
+   (Exception.init "eprint" "write" "says something on stderr")
+   (Exception.init "print-int" "write" "says something on stdout")
+   (Exception.init "print-uint" "write" "says something on stdout")
+   (Exception.init "print-float" "gcvt write" "says something on stdout, and gcvt only makes the text")
+   (Exception.init "String.print" "write" "says something on stdout")
+   (Exception.init "panic" "exit write" "stops the program and says why, as an index outside an array also stops it")
+   (Exception.init "Files.under-path" "close faccessat openat readlinkat uname" "a directory in the one it was given")
+   (Exception.init "Files.read-only" "close faccessat openat readlinkat uname" "the directory it was given, with less")
+   (Exception.init "Files.read-path" "close faccessat openat read readlinkat uname" "a file in the directory it was given")
+   (Exception.init "Files.write-path" "close faccessat openat readlinkat uname write" "the same, if that can be written")
+   (Exception.init "Programs.only" "" "fewer programs than it was given")
+   (Exception.init "Programs.output"
+                   "_exit alarm close dup dup2 execvp exit fork open pipe read waitpid write"
+                   "a program that it was given")])
+
+; C functions that are about memory, or that stand for the array itself.
+(defn about-memory [link] (or (is link "malloc") (is link "free")))
+
+; ------------------------------------------------------------ reading Slarp
+
+; The words of a source: names, brackets, and strings with their first quote.
+(defn is-end [c]
+  (or (or (Byte.is-space c) (or (= c \") (= c \;)))
+      (or (or (= c \() (= c \))) (or (= c \[) (= c \])))))
+
+(defn words-of [s]
+  (let [words (the (Array (Array Byte)) []) i 0 len (Array.length s)]
+    (do (while (< i len)
+          (let [c @(Array.nth s i) start i]
+            (cond (Byte.is-space c) (set! i (+ i 1))
+                  (= c \;) (while (and (< i len) (/= @(Array.nth s i) \newline)) (set! i (+ i 1)))
+                  (= c \")
+                  (do (set! i (+ i 1))
+                      (while (and (< i len) (/= @(Array.nth s i) \"))
+                        (set! i (+ i (if (= @(Array.nth s i) \\) 2 1))))
+                      (set! words (Array.push-back words (String.slice s start i)))
+                      (set! i (+ i 1)))
+                  (= c \\) ; a character, that may be a bracket or have a name
+                  (do (set! i (+ i 2))
+                      (while (and (< i len) (not (is-end @(Array.nth s i)))) (set! i (+ i 1))))
+                  ; what stands in front of a form is no part of its name
+                  (or (or (= c \&) (= c \@)) (or (= c \') (or (= c \`) (= c \%)))) (set! i (+ i 1))
+                  (is-end c)
+                  (do (set! words (Array.push-back words [c])) (set! i (+ i 1)))
+                  (do (while (and (< i len) (not (is-end @(Array.nth s i)))) (set! i (+ i 1)))
+                      (set! words (Array.push-back words (String.slice s start i)))))))
+        words)))
+
+; Something with a name: `uses` is every word in its definition. That is more than it calls,
+; as a local can have the name of a function too, and never less.
+(deftype Definition
+  [name (Array Byte)
+   module (Array Byte)       ; with a dot at the end, or empty
+   form (Array Byte)         ; defn, defmacro, register ...
+   uses (Array (Array Byte))])
+
+(defn is-definition [w]
+  (or (or (or (is w "defn") (is w "def")) (or (is w "defmacro") (is w "defndynamic")))
+      (or (is w "register") (is w "implement"))))
+
+; Everything that a source defines, and the names that it offers. A defmodule can hold others.
+(defn definitions [before source]
+  (let [all before words (words-of source) i 0 depth 0 n (Array.length &words)
+        module (str "") modules (the (Array Int) [])] ; the depth that each open one is at
+    (do (while (< i n)
+          (let [w (Array.nth &words i)]
+            (cond (and (is w "(") (< (+ i 2) n))
+                  (let [head (Array.nth &words (+ i 1))]
+                    (cond (is head "defmodule")
+                          (do (set! module (join &[@&module @(Array.nth &words (+ i 2)) (str ".")]))
+                              (set! modules (Array.push-back modules depth))
+                              (set! depth (+ depth 1))
+                              (set! i (+ i 3)))
+                          (is head "offer") ; each name in it
+                          (do (set! i (+ i 2))
+                              (while (and (< i n) (not (is (Array.nth &words i) ")")))
+                                (do (set! all (Array.push-back all
+                                      (Definition.init (join &[@&module @(Array.nth &words i)]) @&module (str "offer") [])))
+                                    (set! i (+ i 1))))
+                              (set! i (+ i 1)))
+                          (is-definition head)
+                          (let [implement (is head "implement")
+                                name (join &[@&module @(Array.nth &words (+ i (if implement 3 2)))])
+                                uses (the (Array (Array Byte)) []) inside 1 at (+ i 3)]
+                            (do (while (and (< at n) (> inside 0))
+                                  (let [u (Array.nth &words at)]
+                                    (do (cond (or (is u "(") (is u "[")) (set! inside (+ inside 1))
+                                              (or (is u ")") (is u "]")) (set! inside (- inside 1))
+                                              (set! uses (Array.push-back uses @u)))
+                                        (set! at (+ at 1)))))
+                                (set! all (Array.push-back all (Definition.init name @&module @head uses)))
+                                (set! i at)))
+                          (do (set! depth (+ depth 1)) (set! i (+ i 1)))))
+                  (is w "(") (do (set! depth (+ depth 1)) (set! i (+ i 1)))
+                  (is w ")")
+                  (do (set! depth (- depth 1))
+                      (when (and (> (Array.length &modules) 0)
+                                 (= @(Array.nth &modules (- (Array.length &modules) 1)) depth))
+                        (do (set! modules (Array.map &(Array.range 0 (- (Array.length &modules) 1))
+                                            (let [open @&modules] (fn [k] @(Array.nth &open @k)))))
+                            (set! module (outer &module))))
+                      (set! i (+ i 1)))
+                  (set! i (+ i 1)))))
+        all)))
+
+; "A.B." without its last part: "A.".
+(defn outer [module]
+  (let [i (- (Array.length module) 1)]
+    (do (while (and (> i 0) (/= @(Array.nth module (- i 1)) \.)) (set! i (- i 1)))
+        (String.slice module 0 (Int.max i 0)))))
+
+; ------------------------------------------------------------ what reaches what
+
+; Does this word, in a definition of that module, name d? From the inside out, as names are
+; looked up, but every module that fits counts. A name that a type provides, such as
+; File.init, also means the type: that may have a drop function.
+(defn names [word module d]
+  (let [m @module found false going true]
+    (do (while going
+          (do (when (and (>= (Array.length (Definition.name d)) (Array.length &m))
+                         (String.at (Definition.name d) 0 &m))
+                (let [rest (String.slice (Definition.name d) (Array.length &m) (Array.length (Definition.name d)))]
+                  (when (or (String.= &rest word)
+                            (and (is (Definition.form d) "implement")
+                                 (and (> (Array.length word) (Array.length &rest))
+                                      (and (String.at word 0 &rest) (= @(Array.nth word (Array.length &rest)) \.)))))
+                    (set! found true))))
+              (if (= (Array.length &m) 0) (set! going false) (set! m (outer &m)))))
+        found)))
+
+; For each definition, the others that it names.
+(defn edges [all]
+  (Array.map all
+    (let [mine @all]
+      (fn [d]
+        (let [out (the (Array Int) []) words (sorted-set (Definition.uses d))]
+          (do (for [j 0 (Array.length &mine)]
+                (let [other (Array.nth &mine j) hit false]
+                  (do (foreach [w &words]
+                        (when (and (not hit) (names w (Definition.module d) other)) (set! hit true)))
+                      (when hit (set! out (Array.push-back out j))))))
+              out))))))
+
+(defn before [a b]
+  (let [i 0 n (Int.min (Array.length a) (Array.length b))]
+    (do (while (and (< i n) (= @(Array.nth a i) @(Array.nth b i))) (set! i (+ i 1)))
+        (if (= i n) (< (Array.length a) (Array.length b)) (< @(Array.nth a i) @(Array.nth b i))))))
+
+(defn sorted-set [words]
+  (Array.reduce &(Array.sort words before) (the (Array (Array Byte)) [])
+    (fn [all w]
+      (if (and (> (Array.length &all) 0) (String.= w (Array.nth &all (- (Array.length &all) 1))))
+        all
+        (Array.push-back all @w)))))
+
+; The C function that a definition is, or an instruction of the machine in it. "" if neither.
+(defn outside-of [d]
+  (if (is (Definition.form d) "register")
+    (Array.reduce (Definition.uses d) @(Definition.name d)
+      (fn [link u] (if (= @(Array.nth u 0) \") (String.slice u 1 (Array.length u)) link)))
+    (Array.reduce (Definition.uses d) (str "")
+      (fn [found u]
+        (if (or (is u "asm") (or (is u "Pointer.get-volatile") (is u "Pointer.set-volatile!"))) @u found)))))
+
+(defn find-exception [name]
+  (let [all (exceptions) found -1]
+    (do (for [i 0 (Array.length &all)] (when (is name @(Exception.name (Array.nth &all i))) (set! found i)))
+        found)))
+
+; The C functions that definition i can end up in, sorted, with a space in between. With
+; `stop`, not by way of an exception.
+(defn calls [i all out stop]
+  (let [seen (Array.map all (fn [d] false)) todo [i] found (the (Array (Array Byte)) [])]
+    (do (while (> (Array.length &todo) 0)
+          (let [at @(Array.nth &todo (- (Array.length &todo) 1)) d (Array.nth all at)]
+            (do (set! todo (Array.reduce &(Array.range 0 (- (Array.length &todo) 1)) []
+                             (let [old @&todo] (fn [r k] (Array.push-back r @(Array.nth &old @k))))))
+                (when (not @(Array.nth &seen at))
+                  (do (set! seen (Array.aset seen at true))
+                      (let [c (outside-of d)]
+                        (when (not (or (= (Array.length &c) 0) (about-memory &c)))
+                          (set! found (Array.push-back found c))))
+                      (foreach [next (Array.nth out at)]
+                        (unless (and stop (>= (find-exception (Definition.name (Array.nth all @next))) 0))
+                          (set! todo (Array.push-back todo @next)))))))))
+        (Array.reduce &(sorted-set &found) (str "")
+          (fn [text c] (if (= (Array.length &text) 0) @c (join &[text (str " ") @c])))))))
+
+; ------------------------------------------------------------ what the compiler says
+
+(defn repeated [text n]
+  (let [all (str "")] (do (for [i 0 n] (set! all (String.append-cstr all text))) all)))
+
+; What the compiler says about safe code that uses definition d. A macro is called with
+; so many strings. The number i is for the files.
+(defn answer [directory files d parameters i]
+  (let [base (join &[@directory (str "/") (Int.to-string i) (str "-") (Int.to-string parameters)])
+        plugin (String.append-cstr @&base "-safe.slarp") input (String.append-cstr @&base ".slarp")]
+    (do (write-text &plugin
+          &(if (is (Definition.form d) "defmacro")
+             (join &[(str "(defn try-it [] (") @(Definition.name d) (repeated " \"x\"" parameters) (str "))\n")])
+             (join &[(str "(defn try-it [] (do ") @(Definition.name d) (str " ()))\n")])))
+        (write-text &input &(join &[@files (str "(include-safe \"") plugin (str "\")\n(defn main [] 0)\n")]))
+        (cmd "./slarp mlir")
+        @(Output.text &(capture &input &(String.append-cstr base ".txt") only-stderr)))))
+
+(defn refused [text]
+  (or (has text "error: not allowed in safe code: ") (has text "error: private: ")))
+
+; 0 if safe code cannot use definition i, or else 1, after saying so. How many parameters
+; a macro has is found out by trying.
+(defn ask [directory files all i reached]
+  (let [d (Array.nth all i) last (str "") ok false p 0]
+    (do (while (and (not ok) (< p (if (is (Definition.form d) "defmacro") 5 1)))
+          (do (set! last (answer directory files d p i))
+              (set! ok (refused &last))
+              (set! p (+ p 1))))
+        (if ok 0
+          (do (say (join &[(str "FAIL safe code can use ") @(Definition.name d) (str ", which reaches: ") @reached
+                           (if (= (Array.length &last) 0) (str "") (str "\n  ")) (until &last 0 "\n")]))
+              1)))))
+
+; ------------------------------------------------------------
+
+(sig main (Fn [Int (Ptr (Ptr Byte))] Int))
+(defn main [argc argv]
+  (let [paths (Array.map &(Array.filter &(String.split &(output-of (sh ls std)) \newline)
+                             (fn [name] (> (Array.length name) 0)))
+                         (fn [name] (String.append (str "std/") name)))
+        i 1 failed 0
+        ; the tests run this twice at once, with and without files
+        directory (str (if (> (cmd-int argc) 1) "build/authority-with" "build/authority"))
+        found (the (Array Definition) []) files (str "")]
+    (do (main-setup)
+        (while (< i (cmd-int argc))
+          (do (set! paths (Array.push-back paths (str (Pointer.get argv i)))) (set! i (+ i 1))))
+        (fresh-directory (Array.unsafe-raw &(terminated &directory)))
+        (foreach [path &paths]
+          (let [source (read-text path)]
+            (do (set! found (definitions found &source))
+                (set! files (join &[files (str "(include \"") @path (str "\") ")])))))
+        (let [all (Array.filter &found (fn [d] (not (is (Definition.form d) "offer"))))
+              offers (Array.filter &found (fn [d] (is (Definition.form d) "offer")))
+              out (edges &all)
+              reached (Array.map &(Array.range 0 (Array.length &all))
+                        (let [a @&all o @&out] (fn [k] (calls @k &a &o true))))
+              listed (exceptions)]
+          (do ; every offer has a reason, and every reason is for something that is there
+              (foreach [offer &offers]
+                (when (< (find-exception (Definition.name offer)) 0)
+                  (do (say (join &[(str "FAIL offered to safe code, without a reason in tests/authority.slarp: ")
+                                   @(Definition.name offer)]))
+                      (set! failed (+ failed 1)))))
+              (foreach [e &listed]
+                (let [name (str @(Exception.name e)) at -1]
+                  (do (for [k 0 (Array.length &all)] (when (String.= (Definition.name (Array.nth &all k)) &name) (set! at k)))
+                      (if (< at 0)
+                        (do (say (join &[(str "FAIL an exception that is not there: ") name])) (set! failed (+ failed 1)))
+                        (let [now (calls at &all &out false)]
+                          (when (not (is &now @(Exception.calls e)))
+                            (do (say (join &[(str "FAIL ") name (str " is an exception for: ") (str @(Exception.calls e))
+                                             (str "\n  but it reaches: ") now]))
+                                (set! failed (+ failed 1)))))))))
+              ; and all else that reaches outside is refused
+              (let [mine @&all them @&reached f @&files where @&directory
+                    asked (Array.filter &(Array.range 0 (Array.length &all))
+                            (let [r @&reached a @&all]
+                              (fn [k] (and (> (Array.length (Array.nth &r @k)) 0)
+                                           (and (not (is (Definition.form (Array.nth &a @k)) "implement"))
+                                                (< (find-exception (Definition.name (Array.nth &a @k))) 0))))))
+                    n (Array.length &asked)]
+                (do (assert (> n 50) "this read the library wrong: it calls far more than that")
+                    (set! failed (+ failed (count-failures
+                      &(fork-map n (job-count)
+                         (fn [k] (let [at @(Array.nth &asked k)] (ask &where &f &mine at (Array.nth &them at))))))))))
+              (println (if (= failed 0) "ok: only what has a reason" "FAILED"))
+              (if (= failed 0) 0 1))))))

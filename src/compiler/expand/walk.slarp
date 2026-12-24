@@ -1,6 +1,6 @@
 ; Third round: write every name in a body in full.
 (defmodule Expand.Walk
-  (use Tables Nodes Reader Source State Names Macros Flatten Infer.Expressions Gen.Closures)
+  (use Tables Nodes Reader Source State Names Macros Guard Flatten Infer.Expressions Gen.Closures)
   (private ns-walk-all ns-bound-mark ns-bound-as ns-bound-node ns-bound-uses ns-use-next ns-in-scope
            rename-count ns-new-name ns-keep-made ns-bind ns-rename ns-use ns-is-literal ns-keep-free
            ns-bind-all ns-walk-type ns-walk-let ns-walk-cases ns-walk-list ns-walk ns-walk-fields
@@ -165,16 +165,18 @@
   (defn ns-walk-list [head]
     (let [a (next head) depth bound-count
           form (if (= (kind head) k-sym) (ns-classify (value head)) f-call)]
-      (do (cond (= form f-let) (ns-walk-let a)
+      (do (when (= (kind head) k-list) (check-made head))
+          (when (= form f-set) (check-set head a))
+          (cond (= form f-let) (ns-walk-let a)
                 (= form f-fn)
                 (do (when (= (kind a) k-arr) (ns-bind-all (value a)))
                     (ns-walk-all (next a)))
                 (or (= form f-match) (= form f-match-ref))
                 (when (/= a 0) (do (ns-walk a) (ns-walk-cases (next a))))
-                (or (= form f-the) (= form f-cast))
+                (or (or (= form f-the) (= form f-cast)) (= form f-pointer-at))
                 (when (/= a 0) (do (ns-walk-type a) (ns-walk-all (next a))))
                 ; a built-in form is that also where a local has its name
-                (/= form f-call) (ns-walk-all a)
+                (/= form f-call) (do (note-used head) (ns-walk-all a))
                 (ns-walk-all head))
           (set! bound-count depth))))
 
@@ -190,7 +192,8 @@
                     (ns-use n local)
                     (let [r (ns-resolve n as-value (line-of n))]
                       (do (ns-keep-free r)
-                          (Pointer.set! node-val n r)))))
+                          (Pointer.set! node-val n r)
+                          (note-used n)))))
                 (or (= k k-ref) (= k k-copy)) (ns-walk (value n))
                 (= k k-arr) (ns-walk-all (value n))
                 (and (= k k-list) (/= (value n) 0)) (ns-walk-list (value n))
@@ -221,8 +224,13 @@
   (defn ns-walk-top [f]
     (let [head (if (= (kind f) k-list) (value f) 0) name (next head) rest (next name)]
       (do (set! cur-ctx (Pointer.get node-ctx f))
+          (set! cur-form f)
           (set! bound-count 0)
-          (cond (= rest 0) ()
+          (cond (node-is head "export") ; the name of a function, and maybe one for the linker
+                (when (= (kind name) k-sym)
+                  (do (check-named head name (line-of f))
+                      (Pointer.set! node-val name (ns-resolve name as-value (line-of f)))))
+                (= rest 0) ()
                 (node-is head "defn")
                 (do (when (= (kind rest) k-arr) (ns-bind-all (value rest)))
                     (ns-walk-all (next rest)))
@@ -233,6 +241,7 @@
                       (let [t (next (value rest))]
                         (do (ns-walk-type t)
                             (when (/= (next t) 0) (mx-expand (next t) in-code))))))
+                (node-is head "implement") (do (ns-walk-type rest) (ns-walk-all (next rest)))
                 ; its parameters too: none can have the name of a type
                 (node-is head "deftype") (ns-walk-deftype (if (= (kind name) k-list) name rest))
                 ())

@@ -6,7 +6,8 @@ follows one rule: **memory has one owner**.
 
 ## Who owns what
 
-Arrays, function values, and types that contain them are *managed*: they own memory.
+Arrays, function values, and types that contain them are *managed*: they own memory. So is
+a type with a [drop function](#run-code-when-a-value-is-dropped), which owns something else.
 Everything else is plain data, such as an `Int` or a struct of two of them. Plain data
 is copied when you use it, and none of the rules on moving apply. For a
 [generic type](data-types.md#generic-types) it depends on the arguments: `(Maybe Int)` is
@@ -238,6 +239,117 @@ For the same reason, `set!` of a local that holds such a sum, or a reference, co
 replacing it.
 A reference to other plain data just sees the new value.
 
+## Run code when a value is dropped
+
+A value can own something that is not memory: an open file, a lock, a page. Give its type a
+drop function, and the compiler calls that where it would free the value.
+
+```clojure
+(include "std.slarp")
+
+(deftype File [fd Int])
+(sig File.close (Fn [(Ref File)] Unit))
+(defn File.close [f] (do (print "close ") (print-int @(File.fd f)) (println "")))
+(implement drop File File.close)
+
+(sig send (Fn [File] Unit))
+(defn send [f] (println "sent"))                 ; owns f, so f ends here
+
+(defn main []
+  (let [log (File.init 0) files [(File.init 1) (File.init 2)] f (File.init 3)]
+    (do (send f)
+        (set! log (File.init 4))                 ; drops the old one
+        (println "done")
+        0)))                                     ; f was moved, the others are dropped
+```
+
+```text
+sent
+close 3
+close 0
+done
+close 1
+close 2
+close 4
+```
+
+The function gets a `(Ref T)` and returns `Unit`. It runs exactly once for every value, where the
+value is dropped:
+
+- At the end of its scope. The newest variable goes first.
+- When `set!`, `Array.aset` or a setter such as `Pair.set-first` replaces it.
+- With the array, struct, sum or closure that it is in. The outside goes first: the function of
+  a value runs before its fields are dropped. Fields, elements and captures go in order.
+- At the end of its step in a `do`, if nobody keeps it.
+
+It does not run for what was moved out: the new owner does that. To drop something early, give
+it to a function that does nothing with it, as `send` does.
+
+What the compiler asks for in return:
+
+- A value with a type like this in it cannot be copied with `@`, because both copies would be
+  dropped. Lend it, or move it. A `(Ref File)` can be copied as before.
+- `match` cannot take a managed field out of a sum that has a drop function: use `match-ref`. A
+  `match` that names plain fields only is fine, and drops the value when it is done.
+- `implement` stands in the [module](modules.md) of the `deftype`, or in one inside it. If the
+  type is in no module, in the same file. There is one for a type.
+- The type is one that you made with `deftype`. For a [generic type](data-types.md#generic-types)
+  the function has to take all of them, a `(Ref (Box a))`. It is compiled for each type that `Box` is
+  used with.
+- [C](c.md#call-a-c-function) cannot take or return such a value. A reference to it is fine.
+
+The value may hold a reference, and its drop function may look at that. So what it refers
+to stays borrowed until the value is certainly gone. Moving it in one branch is not enough:
+
+```clojure
+(include "std.slarp")
+
+(deftype Lock [name (Ref (Array Byte))])
+(defn Lock.release [l] (do (print "release ") (String.print @(Lock.name l)) (println "")))
+(implement drop Lock Lock.release)
+
+(defn early [lock] ())
+
+(sig main (Fn [Int (Ptr (Ptr Byte))] Int))
+(defn main [argc argv]
+  (let [name (String.from-cstr "disk") lock (Lock.init &name)]
+    (do (when (> argc 5) (early lock))
+        (set! name (String.from-cstr "tape"))        ; the lock may still be there
+        0)))
+```
+
+```text
+x.slarp:13: error: still borrowed: name
+```
+
+The type of a closure does not say what it captured, so the compiler looks at all closures of
+that type. If one of them, anywhere in the program, holds a `File`, then no closure of the type
+can be copied. The error says which one it is:
+
+```clojure
+(include "std.slarp")
+
+(deftype File [fd Int])
+(defn File.close [f] ())
+(implement drop File File.close)
+
+(defn main []
+  (let [f (File.init 1)
+        get (fn [] @(File.fd &f))
+        again @&get]
+    (again)))
+```
+
+```text
+x.slarp:10: error: cannot copy (Fn [] Int), as x.slarp:9 makes a (Fn [] Int) that holds File, which has a drop function
+```
+
+A program that stops halfway drops nothing. Slarp does not unwind: after `exit`, a `panic`, a
+failed `assert` or a trap such as an index outside an array, no drop function runs. The
+system takes back memory and files. What it does not know of, such as a temporary file, stays.
+
+A drop function that makes a new value of its own type drops that one too, and so never ends.
+
 ## When the compiler says no
 
 | Message | Ask yourself | Usual fix |
@@ -251,6 +363,8 @@ A reference to other plain data just sees the new value.
 | | Of an array of closures, by a function that got it? | [Copy them in a loop](#filter-an-array-of-closures) |
 | `cannot move out of a closure` | Can it be called again? | `@&x`, so the closure keeps its own |
 | `cannot be replaced in place` | | Use the version without `!` on the owner |
+| `cannot copy` | Do both need to own it? | Lend it with `&`, or move it. [It has a drop function](#run-code-when-a-value-is-dropped) |
+| `cannot take apart what has a drop function` | | `match-ref` |
 
 ## Is it true?
 
@@ -260,4 +374,5 @@ the checks never uses freed memory or frees twice. `./nob.slarp lean` compares t
 that model on thousands of random programs.
 
 Data types, closures, references inside them, generic functions and raw pointers are not in
-the model. Those rest on tests.
+the model. Those rest on tests. Neither are drop functions: that each runs exactly once, and
+never looks at what is gone, is outside the proof.

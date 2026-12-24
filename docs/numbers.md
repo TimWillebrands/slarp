@@ -41,6 +41,9 @@ A whole number such as `42` is an `Int`. A decimal point or exponent gives
 use `Int` and `Byte`. For [C functions](c.md#call-a-c-function), use `Int32`
 for a C `int`, `Float32` for `float` and `Float64` for `double`.
 
+- `0xFF` is an `Int` written in hexadecimal: `0x`, then 1 to 16 digits in either case. It is
+  those bits, so `0xffffffffffffffff` is `-1`. It takes no minus sign and no suffix: write
+  `(cast UInt16 0xB800)` for another width.
 - An unsuffixed integer has at most 18 digits. With a suffix you can write
   `-9223372036854775808i64`, `9223372036854775807i64` or `18446744073709551615u64`.
 - A `Float32` or `Float64` literal is the nearest value of its type, however many digits
