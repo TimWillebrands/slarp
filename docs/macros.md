@@ -67,7 +67,7 @@ it to a local if it should run once:
 ## Deciding
 
 The body of a macro is code, in a small language of its own. It can look at its arguments
-and choose what to make. `:rest` collects the arguments that are left in a list.
+and choose what to make. `:rest` collects the remaining arguments in a list.
 
 ```clojure
 (include "std.slarp")
@@ -102,9 +102,9 @@ caught 8 fish, 2 of them carp
 check failed: (= (sum carp herring) 8)
 ```
 
-A macro can make a call of a macro, itself included: what a macro returns is expanded
-again. It cannot call one in its body. For that there is `defndynamic`: a function of the
-compiler. Macros call it, and it calls itself. Its arguments are evaluated first, as for
+A macro can return a call of a macro, itself included: what a macro returns is expanded
+again. Its body cannot call a macro. For that there is `defndynamic`, a function that runs in
+the compiler. Macros can call it, and it can call itself. Its arguments are evaluated first, as for
 any function. `printed` above is one.
 
 | Form | Value |
@@ -128,8 +128,8 @@ A number, a character or a string is itself. A name is a parameter, or a local o
 
 ## At the top level
 
-A macro call at the top level can make definitions. `do` holds more than one. A list
-turns into the array that a definition wants with `[%@xs]`.
+A macro call at the top level can make definitions. To make more than one, return a `do`.
+`[%@xs]` turns a list into the array that a definition needs.
 
 ```clojure
 (include "std.slarp")
@@ -155,9 +155,9 @@ turns into the array that a definition wants with `[%@xs]`.
 12
 ```
 
-What a macro defines is in the module of its call: these are `Stats.hits!` and
-`Stats.misses!`. A definition has to have a name. `count#` gives each call another one,
-such as `count#1` and `count#2`. So the two counters do not share a global, and nothing
+What a macro defines belongs to the module where it is called, so here the names are
+`Stats.hits!` and `Stats.misses!`. Every definition needs a name. `count#` gives each call a new
+one, such as `count#1` and `count#2`. So the two counters do not share a global, and nothing
 else can name it.
 
 A call can also stand where a type or a `match` pattern is expected:
@@ -170,9 +170,9 @@ makes it.
 
 ## Where a name comes from
 
-A name means what it meant for whoever wrote it. What a template names is looked up
-where the macro is. What the caller passes in is looked up where the call is, also when
-the macro puts it in another module, or in a macro that it makes. That holds for locals
+A name means what it meant for whoever wrote it. A name in a template is looked up where
+the macro is defined. A name that the caller passes in is looked up where the call is, also
+when the macro puts it in another module, or in a macro that it makes. That holds for locals
 too:
 
 ```clojure
@@ -224,16 +224,16 @@ A macro in a [module](modules.md) is called from other places, and brings its mo
 So a macro can use the [private](modules.md#private) names of its module, and its caller
 still cannot.
 
-Two things are looked up where the call is:
+Two kinds of names in a template are looked up where the call is:
 
-- What a macro defines there is first of all for the names it wrote along with it, whatever
-  else has that name. That is how `defcounter` above finds the `count#` it has just defined
-  in `Stats`. If it defines the name more than once, the nearest is meant, from the inside
-  out. A module it makes is what its own `use` means, and a macro it makes finds what was
-  defined along with it wherever that macro is called.
-- A name of the template that means nothing where the macro is.
+- A name that the macro also defines there. It means that definition first, whatever else has
+  that name. That is how `defcounter` above finds the `count#` it has just defined in `Stats`. If
+  the macro defines the name more than once, the nearest is meant, from the inside out. The same goes for
+  a `use` of a module that the macro makes. A macro that it makes finds what was defined along with it,
+  wherever that macro is called.
+- A name that means nothing where the macro is defined.
 
-`private` holds for what a macro makes as if you had written it there by hand.
+`private` applies to what a macro makes as if you had written it there by hand.
 
 ## When it goes wrong
 
@@ -261,17 +261,17 @@ Say what your macro wants with `macro-error`. That message gets the line of the 
 | `(helper x)` in the body, `helper` a macro | The body can only call a `defndynamic` | Make `helper` one, or put the call in the template |
 | `(defmacro when ...)` | Built-in forms and top-level forms keep their names | Another name |
 | `((op) x 1)`, and `op` makes `set!` or `if` | A call in the place of a function gives a function. A form is `unbound symbol` there | Make the whole form: `(op x 1)` |
-| `(defndynamic list ...)` | So do the functions of the table above, inside a macro | Another name |
+| `(defndynamic list ...)` | The functions that [a macro can use](#deciding) keep their names, inside a macro | Another name |
 | `` `(let %bindings ...) `` | A call cannot stand for the `[...]` of a `let`, a `defn` or a `deftype` | Make the `[...]` in the template: `[%@bindings]` |
 
 In a message, a name like `total~7` is the local `total` of a macro.
 
 A number with a decimal point or a suffix, such as `1.5` or `2u8`, is a form that a macro
-can pass on, compare with `=` and write with `str`. It cannot calculate with it, and
+can pass on, compare with `=` and write with `str`. A macro cannot calculate with it, and
 `int?` is false for it.
 
 Limits: a template inside a template is not a template of its own. A macro that keeps
-making a call of itself stops with `macro expands without end`, and one that goes on and on in
+making a call of itself stops with `macro expands without end`, and one that keeps evaluating in
 its body with `macro runs too long`. A `defndynamic` can call itself about 1000 deep, less if the
 call is inside other forms. What a macro builds can nest as deep as a program can, and no deeper.
 The numbers are in [Limits](compiler.md#limits).

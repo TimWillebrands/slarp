@@ -1,8 +1,8 @@
 # Compiler
 
-Written in Slarp, in [`src/`](../src). [`src/slarpc.slarp`](../src/slarpc.slarp) reads Slarp
-on stdin and writes MLIR to stdout. [`src/slarp.slarp`](../src/slarp.slarp) is the command
-around it. That connects these with pipes:
+The compiler is written in Slarp, in [`src/`](../src). [`src/slarpc.slarp`](../src/slarpc.slarp)
+reads Slarp on stdin and writes MLIR to stdout. [`src/slarp.slarp`](../src/slarp.slarp) is the
+command around it, which connects these steps with pipes:
 
 | Step | By | Makes |
 | --- | --- | --- |
@@ -24,24 +24,24 @@ from there.
 | `SLARP_FILE` | The path of a program on stdin, for errors and to find what it includes | `<stdin>`, and the current directory |
 | `SLARP_CACHE` | Where scripts that run again are kept as executables. `off` for nowhere | `$XDG_CACHE_HOME/slarp`, or `~/.cache/slarp` |
 
-A script only pays for LLVM when it is new. `slarp` makes a key of the MLIR, which is the
-program, what it includes and the compiler in one. The first run notes the key, the
-second compiles with `clang -O2` in a process that nobody waits for, and every run after
-that is the compiler and then the executable. `run-program` in
+A script only pays for LLVM when it is new. `slarp` makes a key from the MLIR, so the key
+changes with the program, with what it includes and with the compiler. The first run notes the key.
+The second compiles with `clang -O2` in a process that nobody waits for. Every run after
+that runs only the compiler and then the executable. `run-program` in
 [`src/slarp.slarp`](../src/slarp.slarp) has the details, and `./nob.slarp` is such a script itself.
 
 ## From source to MLIR
 
 1. **Read.** Text becomes a table of nodes. `include` reads the other file on the spot. A line
    number also says which file it is in.
-2. **Expand.** `expand-program` runs every macro and writes every name in full. What it
-   leaves has no `defmodule`, `use`, `private`, `opaque`, `sealed`, `offer` or `defmacro` in it, and the steps below
+2. **Expand.** `expand-program` runs every macro and writes every name in full. The result
+   has no `defmodule`, `use`, `private`, `opaque`, `sealed`, `offer` or `defmacro` in it, and the steps below
    know nothing of them. See [Modules and macros, inside](#modules-and-macros-inside).
 3. **Declare.** First all types, then all globals and signatures. That is why order is free.
-   The fields of a generic type are kept as terms with variables in them. Each type it is
-   used at gets fields and a layout of its own, in `settle`.
+   The fields of a generic type are kept as terms with variables in them. For every type it is
+   used with, `settle` gives it fields and a layout of their own.
 4. **Infer.** Each function body is typed by unification. Functions that call each other are
-   done together. What stays open becomes a type variable. This leaves the types that are
+   done together. What stays open becomes a type variable. This step writes the types that are
    not obvious, such as that of `[]`, in `node-type`.
 5. **Generate.** `gen` walks the body once more. It checks types and ownership, and writes
    MLIR as it goes. Every variable gets a stack slot, which LLVM removes again. Lambdas
@@ -51,8 +51,8 @@ that is the compiler and then the executable. `run-program` in
 7. **Helpers.** A drop and a copy function for each managed type, a show function for each type
    that is shown, and the string literals.
 
-Types are checked twice. Inference finds out what is what, `gen` has the last word. If
-both see an error, the one from `gen` is shown.
+Types are checked twice, by inference and by `gen`. If both see an error, the compiler shows
+the one from `gen`.
 
 ## Where things are
 
@@ -118,23 +118,23 @@ looked up from the inside out. So no module at the top has the name of one insid
 
 ## Ownership, inside
 
-Every local knows whether it was moved, and which range of locals it may borrow from. That
-is all there is: no lifetimes in types, no analysis afterwards.
+For every local, the compiler notes whether it was moved, and which range of locals it may borrow
+from. There are no lifetimes in types, and there is no analysis afterwards.
 
 - The range belongs to the value, not to its type. Whatever is built from a value gets its
   range (`absorb-value`), if its type can hold a reference or a function (`borrows`).
 - A reference has a second range, for what it points to. That is what `@` leaves.
 - Ranges only grow. `gen-while` generates a loop again if a `set!` in it made one grow,
   because the start of the loop also follows its end. It throws away the first attempt.
-- At runtime there is nothing of this: a reference in a struct or a closure is a pointer.
+- None of this exists at runtime: a reference in a struct or a closure is a pointer.
 
 Moving a value out of a slot leaves zeroes, and dropping zeroes does nothing. So each
-scope can simply drop all its locals. It does not need to know what was moved at runtime.
+scope can drop all its locals, without knowing at runtime which were moved.
 
 A type with a [drop function](ownership.md#run-code-when-a-value-is-dropped) is managed, and a value of
 it is never all zero: a struct ends in a byte that is 1, and the tags of a sum start at 1
-(`tag-of`). `.drop` looks at that, calls the function and then drops the fields. Two more things
-follow from it, in `Gen.Drops`:
+(`tag-of`). `.drop` looks at that, calls the function and then drops the fields. Drop functions need
+two more things, in `Gen.Drops`:
 
 - **Copies.** `find-owned` says whether a type has a drop function somewhere inside. Function types do
   not show what they captured. So `note-copy` and `note-capture` write down which are copied
@@ -149,30 +149,32 @@ follow from it, in `Gen.Drops`:
 of a type asks for its function (`ask-show`), and writing that asks for those of the types inside it,
 until there are no new ones. A program without `show` has none of this in its MLIR.
 
-- `emit-show-fn` has the one choice of how a value of a type looks, also when it is inside
-  another. That is the place for a type that brings its own.
-- `show` is not taken, unlike the other built-in forms. `classify` only sees it in a program that
+- `emit-show-fn` is the one place that decides how a value of a type looks, also when it is inside
+  another. If a type could bring its own, that would go there.
+- `show` is not a reserved name, unlike the other built-in forms. `classify` only sees it in a program that
   defines no `show`, `ns-classify` treats it as any other name, and a local comes first.
-- The digits of a float are worked out exactly, in integers of 1152 bits. So there is no table of
-  powers and no C function in it. They are only there if a float is shown.
+- The digits of a float are worked out exactly, in integers of 1152 bits. So that needs no table of
+  powers and no C function. The code for it is only there if the program shows a float.
 
 ## Check, sigs, eval and test
 
-`slarp` sets `Ask.asked` before it calls `compile`. If it does not, none of this is there and the MLIR is what it
-always was.
+For these commands, `slarp` sets `Ask.asked` before it calls `compile`. Without that, the compiler adds none of what follows
+to the MLIR.
 
 - `check` is the compiler with its output thrown away. The cause and the fix come from
   [`src/explain.slarp`](../src/explain.slarp), which looks the message up in the tables of `docs/errors.md`, next to `slarp`.
   `./nob.slarp docs-test` checks that it finds every message there.
-- `sigs` writes `emit-sigs` instead of the MLIR, when everything has been checked.
-- `eval` and `test` add a function `.main` to the program, in `add-asked`: after the expander, so that the forms are
-  known and flat. No program can mean a name with a dot in front: `ns-meaning` only takes one from a node in
-  `own-ctx`, which `Ask` gives to the names it writes. So safe code cannot call `.fork`. A test says how it went on a
-  socket that the tests share, as its exit code is its own. `is-main` says that this one is what the system calls, and then the `main` of the program is a function
-  like any other. What `.main` needs comes with it, written in Slarp in `Ask`, as the program may not include the library.
-- Two forms only mean something in there. `(.show x)` is `show` that takes `x`, whatever its type. `(.test ...)`
+- `sigs` writes the output of `emit-sigs` instead of the MLIR, when everything has been checked.
+- `eval` and `test` add a function `.main` to the program. `add-asked` does that after the expander, so that the forms are
+  known and flat.
+  - `is-main` says that the system calls `.main`. The `main` of the program is then a function like any other.
+  - `Ask` also adds what `.main` needs, written in Slarp, because the program may not include the library.
+  - No program can use a name with a dot in front: `ns-meaning` only takes one from a node in `own-ctx`, which `Ask` gives to
+    the names it writes. So safe code cannot call `.fork`.
+  - A test reports how it went on a socket that the tests share, because the test itself decides its exit code.
+- Two forms only mean something in there. `(.show x)` is a `show` that takes `x`, whatever its type. `(.test ...)`
   becomes its argument if inference finds that the test gives a `Bool`, and nothing otherwise: see `settle-test`.
-- What comes out is a program, and runs as any script, with the cache.
+- The result is a program that runs as any script, with the cache.
 
 ## Modules and macros, inside
 
@@ -191,38 +193,46 @@ A macro is run by a small evaluator, `dy-eval`. Its values are the nodes of the 
 so a form is a value as it is. The program that comes out is the same, byte for byte, as
 if it had been written out by hand: `tests/run.slarp` compares the two.
 
-Every name knows where it was written (`node-ctx`) and by whom (`node-mark`): the program,
-or one expansion of a macro. A name is looked up where it was written, so a template keeps
-its meaning where the macro is called, private names included. A local binds only the
-names of its own writer, and so does a definition, before anything else is looked up
-(`ns-own`): the nearest that the same expansion defined, or else, for a macro that a macro
-made, the nearest that its maker defined. A form that a macro puts in a macro it makes is
-still its caller's, but no longer where the caller wrote it: it gets a mark of its own,
-below zero. The steps after this one go by the name alone, so the walk gives a local
-another name, such as `total~7`, when it is a macro's, or when it has the name of
-something a macro means.
+For every name, the compiler keeps where it was written (`node-ctx`) and by whom (`node-mark`): the
+program, or one expansion of a macro. A name is looked up where it was written, so a template keeps
+its meaning where the macro is called, private names included.
+
+A local binds only the names of its own writer. So does a definition, and `ns-own` looks for that
+before anything else: the nearest that the same expansion defined, or else, for a macro that a macro
+made, the nearest that its maker defined. A form that a macro puts in a macro it makes still belongs
+to the caller, but is no longer where the caller wrote it. So it gets a mark of its own, below zero.
+
+The steps after this one go by the name alone. So the walk gives a local another name, such as
+`total~7`, when a macro wrote it, or when it has the name of something a macro means.
 
 A sealed module is a `defmodule` form, not a name. So `check-sealed` in `Expand.Guard` looks once, after
-everything is flat, at where each module, definition and macro stands (`ctx-within`). One thing cannot wait
-that long: a macro of the module that gives its names to a macro it got from its caller. `check-given`
-looks at that for each call: the name of the macro was there before (`older`), and the names were not.
-`check-named` does the same for `set!` and `export`, which take a name too. And a `defndynamic` hands code to
-whoever calls it: `check-returned` marks the names in it that the module wrote as lent (`node-lent`) when the caller is
-outside, and `ns-meaning` then keeps what is private from them, whenever they are looked up.
+everything is flat, at where each module, definition and macro stands (`ctx-within`). Three checks cannot wait
+that long:
+
+- `check-given` looks at each call for a macro of the module that gives its names to a macro it got from its
+  caller. In that case the name of the macro was there before (`older`), and the names were not.
+- `check-named` does the same for `set!` and `export`, which take a name too.
+- `check-returned` is for a `defndynamic`, which hands code to whoever calls it. If the caller is outside, it marks the
+  names in that code that the module wrote as lent (`node-lent`). `ns-meaning` then keeps what is private from them,
+  whenever they are looked up.
 
 Safe code is what `include-safe` read. Every node knows whether safe code wrote it (`node-safe`, from `now-safe` when
-the node is made), as every name knows where it was written. While the evaluator is in code of safe code, everything it
+the node is made), as every name knows where it was written. While the evaluator runs safe code, everything it
 makes is safe code. `Source` reads those files after all others, so that what is trusted does not depend on the
-order. `Expand.Guard` then looks at three moments: `check-owners` at what safe code defines, before the walk, `check-name` and
-`check-set` at what its names mean, during it, and `check-forms` at the program that comes out. After that nothing is
-left of it, except that `gen-arith` has a safe division stop.
+order. `Expand.Guard` then checks at three moments:
 
-What safe code can do outside the program is not a list of names. During the walk, `note-used` writes down every name that is no
-local, with the top-level form it ends up in. Then `check-outside` marks what reaches C, the machine, or a value that only a sealed
+- Before the walk, `check-owners` looks at what safe code defines.
+- During the walk, `check-name` and `check-set` look at what its names mean.
+- After the walk, `check-forms` looks at the program that comes out.
+
+The steps after that treat safe code as any other, except that `gen-arith` makes a bad division in it stop the program.
+
+What safe code can do outside the program does not come from a list of names. During the walk, `note-used` writes down every name that is not
+a local, with the top-level form it ends up in. Then `check-outside` marks what reaches C, the machine, or a value that only a sealed
 module can make, then what uses that, and so on until nothing is added. It stops at what is offered (`ns-offered`) and at the
-functions that print (`speaks`). A name in a form of safe code that is marked is an error, also if a macro of trusted code wrote it. As it looks
-at the program after the macros, there is no other way to write a name. That does cost something: a local cannot be mistaken for a
-function, but a function that is only mentioned counts as called.
+functions that print (`speaks`). A marked name in a form of safe code is an error, also if a macro of trusted code wrote it. The check
+looks at the program after the macros, so there is no other way to write a name. The price is that a function that is only mentioned
+counts as called. A local is not mistaken for a function.
 
 `tests/authority.slarp` checks the same for `std/` without the compiler: it reads the library as text, works out which C functions each
 definition can end up in, and tries to use it from safe code. What may be used has to be in the list in that file, with its reason and
@@ -230,16 +240,16 @@ the C functions it calls.
 
 Why not in MLIR? MLIR has nested modules, and can rewrite itself with patterns. But
 names and macros have to be settled before types are, and types before there is any MLIR
-to write. And a nested `module @Geo` does not get far: `func.call` cannot name a function
+to write. And a nested `module @Geo` does not help: `func.call` cannot name a function
 in another module, and `mlir-translate` leaves what is in one out of the LLVM IR. So
-modules and macros are a matter of the front end, and MLIR gets a flat program.
+the front end handles modules and macros, and MLIR gets a flat program.
 
 ## Bootstrapping
 
 You need a Slarp compiler to compile the Slarp compiler. As in
 [Porth](https://gitlab.com/tsoding/porth), a compiled copy of itself is checked in:
 `bootstrap/slarp.mlir`. [One command](start.md#run-your-first-program) turns that into a first
-`./slarp`. It runs `nob.slarp`, which builds the source with the bootstrap, lets the result
+`./slarp`. With that you run `nob.slarp`, which builds the source with the bootstrap, lets the result
 build itself, checks that it reproduces its own output exactly, and puts it in place.
 
 If you break `./slarp`, it cannot run `nob.slarp` either. Then use that one command again.
@@ -266,8 +276,8 @@ that it needs.
    in `ns-is-type-word` in `Expand.Names`.
    Does it make or follow a raw pointer, call C, or skip a check? Then add it to `unsafe-form`, `unsafe-top` or
    `unsafe-function`, at the top of `Expand.Guard`, and to the table in [Safe code](c.md#safe-code). The same goes for
-   a function in `std/` that believes what it is told about memory. One that reaches the outside world is refused by
-   itself. If safe code should have it after all, `offer` it, and give the reason in
+   a function in `std/` that believes what it is told about memory. The compiler finds one that reaches the outside world by
+   itself, and refuses it. If safe code should have it after all, `offer` it, and give the reason in
    [`tests/authority.slarp`](../tests/authority.slarp).
 3. For a new rule, add to [`tests/errors.md`](../tests/errors.md) a program that is rejected and a
    similar one that is accepted. Add to [`tests/mutants.md`](../tests/mutants.md) a change that
@@ -280,7 +290,7 @@ that it needs.
 | `./nob.slarp mutants` | Whether the tests notice a broken rule |
 | `./nob.slarp lean` | Whether the [proof](ownership.md#is-it-true) holds, and the compiler agrees with it |
 | `./nob.slarp docs-test` | Whether the examples in these pages work |
-| `./nob.slarp check-bootstrap` | Whether the bootstrap is honest |
+| `./nob.slarp check-bootstrap` | Whether the bootstrap is what the one before it makes of the source |
 | `./nob.slarp os-test` | Whether [SlarpOS](../slarpos) works, in the emulator. That also runs the compiler and most test programs on it |
 
 `./nob.slarp test Modules` runs only the checks with that word in their name, and
@@ -290,7 +300,8 @@ failure, is in [the verify skill](../.agents/skills/verify-slarp/SKILL.md).
 ## Limits
 
 The compiler allocates nothing. All its tables have a fixed size, and
-`check-room` stops when one is full. To raise a limit, change both.
+`check-room` stops the compiler when one is full. To raise a limit, change both the size of the
+table and the limit that `check-room` gets.
 
 | What | At most |
 | --- | --- |
@@ -306,5 +317,5 @@ The compiler allocates nothing. All its tables have a fixed size, and
 | Forms that macros evaluate, all together | 10,000,000 |
 | Forms that `=` compares in macros, all together | 10,000,000 |
 
-A program with macros reaches the nodes and the depth of evaluation first. What a macro
-works out on the way counts as nodes too: a number, a `Bool` or the rest of a list is a new one.
+A program with macros reaches the limits for nodes and for depth of evaluation first. What a macro
+works out on the way counts as nodes too: a number, a `Bool` or the rest of a list is a new node.

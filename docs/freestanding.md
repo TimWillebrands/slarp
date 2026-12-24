@@ -1,11 +1,11 @@
 # Without an operating system
 
 A kernel, a boot loader or the program of a device has nothing under it: nobody calls `main`, and
-there is no libc. Slarp has no runtime, so what is missing is a short list. This page is that list,
-and how to say in Slarp what such a program does.
+there is no libc. Slarp has no runtime, so such a program has to supply only a few things itself. This
+page lists them, and shows how to write such a program in Slarp.
 
-Slarp makes an ordinary program unless you say otherwise. What is here also works in one: a driver in
-a program, or a function that a C library calls.
+Slarp makes an ordinary program unless you say otherwise. What is here also works in an ordinary program,
+for example for a driver, or for a function that a C library calls.
 
 ## The three things
 
@@ -20,7 +20,7 @@ Memory at a fixed address is a [pointer](c.md#raw-memory): `(Pointer.at UInt32 0
 ## A whole one
 
 This is a kernel for a Raspberry Pi 4. It prints on the serial port, and stops. It includes only
-`core.slarp`, and has everything in it that this asks of a system.
+`core.slarp`, and defines everything that it needs from a system itself.
 
 ```clojure
 (include "core.slarp")
@@ -80,9 +80,9 @@ _start:
 (export kernel-main "kernel_main")
 ```
 
-- The instructions at the top are [outside any function](c.md#outside-a-function), as there is no stack yet for one.
-- `print` calls `write`, which here is a function of the program itself. It is
-  registered in `core.slarp` and exported here, [with the same type](c.md#export-a-function).
+- The instructions at the top are [outside any function](c.md#outside-a-function), because a function needs a stack and there is none yet.
+- `print` calls `write`, which here is a function of the program itself. `core.slarp` registers it, and
+  the program exports it [with the same type](c.md#export-a-function).
 - `exit` may not return: after a failed `assert` the program would go on.
 - There is no `main`, and nothing asks for one.
 
@@ -99,15 +99,15 @@ This needs `ld.lld`, which is not a part of LLVM everywhere: `brew install lld`.
 the first partition of the card, next to the files of the firmware.
 
 - The firmware puts the image at `0x80000` and jumps to its first byte. That is the section `.text.boot`, if there is one.
-- In the image are the code, the constants and what `def` starts with. Each kind starts at a multiple of 4096, so page tables can
+- The image holds the code, the constants and the values that each `def` starts with. Each of these three starts at a multiple of 4096, so page tables can
   tell them apart.
-- After that comes `.bss`, with every `static`. It is not in the image, so what is there is anything: clear it from
+- After that comes `.bss`, with every `static`. It is not in the image, so that memory can hold anything at the start: clear it from
   `__bss_start` to `__bss_end`. After `__image_end` the memory is yours.
-- It is compiled for the processor of the Pi, with `-mstrict-align`: until the MMU is on, an address that is not aligned is
-  an error. And with `-mgeneral-regs-only`, as LLVM uses the floating-point registers to copy a few words, and
-  those are off when the machine starts. So floats are not for a kernel.
+- It is compiled for the processor of the Pi, with two options. `-mstrict-align` is there because an address that is not aligned is
+  an error until the MMU is on. `-mgeneral-regs-only` is there because LLVM would otherwise use the floating-point registers to copy a few words, and
+  those are off when the machine starts. So a kernel cannot use floats.
 
-[`slarpos/`](../slarpos) has a larger one. Programs for that system are made with `--target slarpos`.
+[`slarpos/`](../slarpos) has a larger kernel. Programs for that system are made with `--target slarpos`.
 
 ## Another machine
 
@@ -124,12 +124,12 @@ nm -u kernel.o     # what it still wants from outside: nothing
 ```
 
 - Leave `-mgeneral-regs-only` out once you have turned those registers on. A program with floats needs them.
-- `-O2`: without optimisation the file wants all that `core.slarp` registers, used or not.
-- Where everything goes is in a linker script, which you give to `ld.lld -T`.
+- Keep `-O2`: without optimisation the file needs everything that `core.slarp` registers, used or not.
+- A linker script says where everything goes. Give it to `ld.lld -T`.
 
 ## What it wants from outside
 
-This is what `nm -u` says of a file for `aarch64-none-elf`, made with `-O2` and LLVM 23, for a program that
+The table has what `nm -u` prints for a file for `aarch64-none-elf`, made with `-O2` and LLVM 23. The program
 includes `core.slarp` and has its own [allocator](c.md#your-own-allocator). `tests/outside.slarp` checks most of it.
 
 | What the program does | Symbols |
@@ -147,28 +147,28 @@ includes `core.slarp` and has its own [allocator](c.md#your-own-allocator). `tes
 | `write-file` | `creat`, `write`, `close` |
 | A loop of your own that clears, copies, moves or measures bytes | `memset`, `memcpy`, `memmove`, `strlen` |
 
-So a kernel supplies, by what it uses:
+So a kernel supplies these, depending on what it uses:
 
 - `alloc` and `dealloc`, as functions of the program. `core.slarp` has functions on arrays, so the
-  compiler asks for them even if nothing calls those. The two in the example will do then.
-- `memcpy`, `memset`, `memmove` and `strlen`, that LLVM may call from any code. Give all four.
+  compiler asks for these two even if nothing calls those functions. In that case the two in the example are enough.
+- `memcpy`, `memset`, `memmove` and `strlen`, which LLVM may call from any code. Give all four.
 - `write` and `exit`, for `print`, `panic` and `assert`.
 - A handler for the exception that `brk` makes, to say [why it stopped](#when-it-stops).
 
 ### When it stops
 
-Slarp stops a program with an instruction, and without a message. It is another one for each reason. On aarch64 that is
-`brk`, and its number is in the lowest 16 bits of `esr_el1`, or `esr_el2`:
+Slarp stops a program with an instruction, and without a message. Each reason has its own instruction. On aarch64 that is
+`brk` with a number, which is then in the lowest 16 bits of `esr_el1`, or `esr_el2`:
 
 | Instruction | Because of |
 | --- | --- |
 | `brk #0x5501` | An index outside an array |
 | `brk #0x5502` | No memory: `alloc` gave a null pointer |
 | `brk #0x5503` | A division by 0, or of the smallest number by -1, in [safe code](c.md#safe-code) |
-| `brk #0x5504` | A place that the compiler was sure of that nothing gets there |
-| `brk #1` | Something LLVM knows to be impossible, so it left out the rest. Such as following a pointer that is always null |
+| `brk #0x5504` | A place that the program should never reach, according to the compiler |
+| `brk #1` | Something that LLVM takes to be impossible, such as following a pointer that is always null. LLVM left out the code after it |
 
-`elr_el1` has the address of the instruction. [SlarpOS](../slarpos) makes a message of these.
+`elr_el1` has the address of the instruction. [SlarpOS](../slarpos) turns these into messages.
 
 ### memset and the others
 
@@ -183,35 +183,36 @@ You can write these in Slarp, if you put the loop in the exported function itsel
 (export fill "memset")
 ```
 
-LLVM turns a loop that clears memory into a call of `memset`, but it knows not to do that in `memset`.
-Put the loop in a helper and it does: then `memset` calls the helper, which calls `memset`, and
-nothing useful is left of either. So `(export length "strlen")` with `cstr-length` from the
-library in it does not work. To have no such calls at all, give clang `-mllvm -disable-loop-idiom-all`.
-Growing an array still wants `memcpy` then.
+LLVM turns a loop that clears memory into a call of `memset`, but not inside `memset` itself.
+If you put the loop in a helper, LLVM does it there: then `memset` calls the helper, which calls `memset`, and
+nothing useful is left of either. So `(export length "strlen")` does not work if `length` calls `cstr-length` from the
+library. To have no such calls at all, give clang `-mllvm -disable-loop-idiom-all`.
+An array that grows still needs `memcpy` then.
 
 ## Interrupts
 
-The processor does not call an interrupt handler as C does: it may change no register at all. So the
-handler that the vector table points to is a few lines of assembler, that save the registers, call
-your exported function, put them back and end in `eret`. What the two share is a `def`, or memory you both know.
+An interrupt handler is not called as a C function is: it may not change any register. So the
+handler that the vector table points to is a few lines of assembler that save the registers, call
+your exported function, put the registers back and end in `eret`. The handler and the rest of the program share data through
+a `def`, or through memory that both know.
 
 - Read what an interrupt changes with `Pointer.get-volatile`. LLVM may keep a `def`
-  in a register in a loop that waits for it: use a `static`, and read that as volatile.
+  in a register in a loop that waits for it, so use a `static`, and read that as volatile.
 - Volatile is about LLVM, not about the processor, which may do things in another
-  order too. Where that matters put a barrier between them, `(asm "dsb sy")`.
-- Reading, adding and writing is three steps, and an interrupt can come in between. Turn them off around it with
-  `(asm "msr daifset, #2")` and on with `(asm "msr daifclr, #2")`.
+  order too. Where that matters, put a barrier in between: `(asm "dsb sy")`.
+- Reading, adding and writing is three steps, and an interrupt can come in between. Turn interrupts off around them with
+  `(asm "msr daifset, #2")` and on again with `(asm "msr daifclr, #2")`.
 
 ## Not there yet
 
-- **A section for a function or a global.** You cannot say that they have to be in a section of your choice. Only
-  what you write [outside a function](c.md#outside-a-function) can.
-- **An interrupt calling convention.** Hence the assembler above.
+- **A section for a function or a global.** You cannot choose the section for these. You can only choose one for
+  what you write [outside a function](c.md#outside-a-function).
+- **An interrupt calling convention.** That is why a handler needs the assembler above.
 - **A symbol of the linker script.** `register` is only for functions. For the address of `__bss_start`, use
   `(asm "adrp $0, __bss_start\n\tadd $0, $0, :lo12:__bss_start" "=r")`.
-- **Atomic instructions.** With one core, turn interrupts off. With more, write the whole loop of
+- **Atomic instructions.** With one core, turn interrupts off instead. With more, write the whole loop of
   `ldaxr` and `stlxr` in one `asm`.
-- **A library without a system.** `core.slarp` registers `open` and `creat`. That costs nothing if you do not use them, but it is
-  odd in a kernel.
+- **A library without a system.** `core.slarp` registers `open` and `creat`. That costs nothing if you do not use them, but they have
+  no place in a kernel.
 
-The example was run in QEMU, and so is [SlarpOS](../slarpos), by its tests. Neither ran on a real Raspberry Pi yet.
+The example was run in QEMU, and the tests run [SlarpOS](../slarpos) there. Neither has run on a real Raspberry Pi yet.

@@ -80,8 +80,8 @@ Clojure and thinks like Carp, but it is neither: habits from both will mislead y
 
 [Modules](modules.md) and [Macros](macros.md) have the rules.
 
-`(include-safe "plugin.slarp")` includes a file you do not trust. It has no C, no raw pointers, no way into your modules,
-and [nothing of the outside world](c.md#safe-code) but printing. What it may use, it gets as a value:
+`(include-safe "plugin.slarp")` includes a file you do not trust. That code cannot use C or raw pointers, cannot get into your
+modules, and can reach [nothing of the outside world](c.md#safe-code), except that it can print. What it may use, it gets as a value:
 
 ```clojure
 (include "std.slarp")
@@ -94,8 +94,8 @@ and [nothing of the outside world](c.md#safe-code) but printing. What it may use
     (Result.Err why) (do (println-show &why) 1))) ; such as (System.Problem.Missing "today.txt")
 ```
 
-In safe code, `read-file`, `run`, `env-get`, `Files.open` and all else that reaches out are errors, also through a function of yours.
-`(offer f)` in trusted code allows `f`.
+In safe code, a use of `read-file`, `run`, `env-get`, `Files.open` or anything else that reaches the outside world is an error, also through a
+function of yours. `(offer f)` in trusted code allows `f`.
 
 ## Four characters that matter
 
@@ -109,9 +109,9 @@ In safe code, `read-file`, `run`, `env-get`, `Files.open` and all else that reac
 ## Drop functions
 
 `(implement drop File File.close)` calls `File.close`, a `(Fn [(Ref File)] Unit)`, once for every `File`
-that is dropped: at the end of its scope, when it is replaced, with what it is in. Not when it
-was moved, and not after `exit` or `panic`. It stands next to the `deftype`. A `File`, and what
-holds one, cannot be copied with `@`. [More](ownership.md#run-code-when-a-value-is-dropped).
+that is dropped: at the end of its scope, when it is replaced, or together with what it is in. The call does not
+happen for a variable that was moved, and not after `exit` or `panic`. The `implement` stands next to the `deftype`. A `File`, and
+what holds one, cannot be copied with `@`. [More](ownership.md#run-code-when-a-value-is-dropped).
 
 ## Numbers
 
@@ -160,10 +160,10 @@ Use `(+ (cast Float64 n) 0.5)` to add half to an integer.
 | `(sig f (Fn [Maybe] Int))` | `(sig f (Fn [(Maybe a)] Int))` | A generic type needs its arguments |
 | `(return (Result.Err e))`, or an exception | `(try [x (f)] body)` | Nothing returns early. `try` writes the `match` that passes an `Err` on |
 | `(println s)` with a `String` | `(String.print &s)` | A literal is a C string, a `String` is an `(Array Byte)` |
-| `(set! ys (Point.ys p))`, to take it out of a local | `(set! ys (replace! (Point.ys &p) []))` | Something has to be there. [`replace!`](ownership.md#take-something-out) gives the old one, without a copy |
+| `(set! ys (Point.ys p))`, to take it out of a local | `(set! ys (replace! (Point.ys &p) []))` | You cannot leave a hole. [`replace!`](ownership.md#take-something-out) puts `[]` there and gives you the old value, without a copy |
 | `(set! a 1)` with `a` a parameter | `(let [b a] ...)`, then `set!` `b` | Parameters do not change |
-| `"%d"` or `(str n)` | `(show n)`, `(println-show &x)` | There is no formatting. [`show`](data-types.md#show) gives a `String` that says what a value of any type is |
-| `(show xs)` | `(show &xs)` | It would use up an array. Only what owns nothing can go without the `&`, as in `(show 5)` |
+| `"%d"` or `(str n)` | `(show n)`, `(println-show &x)` | There is no formatting. [`show`](data-types.md#show) gives a value of any type as a `String` |
+| `(show xs)` | `(show &xs)` | Without the `&`, `show` would use up the array. Only a value that owns nothing can go without it, as in `(show 5)` |
 | `(system "ls -l")` | `(run ls -l)`, with `process.slarp` | [A command is a value](library.md#running-programs), and no shell reads it |
 | `(run ls dir)` for the String `dir` | `(run ls @&dir)` | A name in a command is that word. Slarp starts at `@`, `&` or `(` |
 | `(read-file "a.txt")` in safe code | `(Files.read files "a.txt")` | Safe code only has [what it is given](library.md#files-and-programs-for-safe-code) |
@@ -179,7 +179,7 @@ Use `(+ (cast Float64 n) 0.5)` to add half to an integer.
 
 ## Not there yet
 
-- 32-bit targets. It is tested on arm64 macOS and arm64 Linux
+- 32-bit targets. Slarp is tested on arm64 macOS and arm64 Linux
 - Calling a method on a type you did not name: `Point.x` and `Point.init` are not values,
   wrap them as `(fn [p] ...)`
 

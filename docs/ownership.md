@@ -1,8 +1,8 @@
 # Ownership
 
 Slarp has no garbage collector and you never call `free`. The compiler knows for
-every value when it is no longer needed, and frees it there. It can, because it
-follows one rule: **memory has one owner**.
+every value when it is no longer needed, and frees it there. One rule makes that
+possible: **memory has one owner**.
 
 ## Who owns what
 
@@ -36,9 +36,9 @@ x.slarp:8: error: used after move: xs
 ```
 
 `if` counts too: if one branch moves `xs`, it is gone after both. A loop cannot move a
-variable from outside it, because the second round would have nothing left. Unless you
-`set!` it again: that gives the variable a new value, and drops the old one if there was
-still one.
+variable from outside it, because the second round would have nothing left, unless you
+`set!` it again in the loop. A `set!` gives the variable a new value, and drops the old one if
+there still is one.
 
 ## Borrow
 
@@ -99,14 +99,14 @@ x.slarp:5: error: reference outlives the value it borrows
 A local that is itself a reference cannot be `set!`. One that [holds a reference](#hold-a-reference) can.
 
 A function that returns a reference must get it from somewhere. The compiler assumes that
-it may point into *everything* you passed in where such a thing can be: a `(Ref Int)` may
+it may point into *every* argument that can contain such a thing: a `(Ref Int)` may
 come out of a `(Ref (Array Int))`, but not out of a `(Ref Bool)`.
 
 ## Hold a reference
 
 Structs, sums, arrays and closures can hold references. Use that to look at data from
 several places without copying it. What holds a reference borrows, exactly as the reference
-itself does. There is nothing to declare: no lifetimes, no special syntax.
+itself does. You declare no lifetimes for this, and there is no special syntax.
 
 ```clojure
 (include "std.slarp")
@@ -167,9 +167,9 @@ The rules that follow from this:
 
 ### Filter an array of closures
 
-The rule on functions that return closures also holds for an array of them. What
-`Array.filter` returns only has copies in it, but its type has closures, so it counts as
-borrowing from the array that went in. That array cannot be replaced by it:
+The rule on functions that return closures also holds for an array of them. The result of
+`Array.filter` only has copies in it, but its type has closures, so it counts as
+borrowing from the array that went in. So you cannot replace that array by the result:
 
 ```clojure
 (include "std.slarp")
@@ -232,9 +232,9 @@ memory was copied.
 | A reference to a struct | `(Point.set-x! r value)` | Plain fields, same |
 
 The versions without `!` take the owner and return it. The versions with `!` work in
-place. Several references may point to the same place, so those are limited to values
-that no one can be looking inside: replacing a [sum](data-types.md#layout) can turn an `Int`
-into a pointer under someone's eyes.
+place. Several references may point to the same place, so the versions with `!` do not take a value with
+a reference or a sum with fields in it. Otherwise, replacing a [sum](data-types.md#layout) could turn
+an `Int` into a pointer while another reference still points to it.
 
 For the same reason, `set!` of a local that holds such a sum, or a reference, counts as
 replacing it.
@@ -263,16 +263,16 @@ unless you drop it:
 [(Player "Ann" []) (Player "Bo" [3 1 2 4])]
 ```
 
-- The place is a field or an element of a local, as deep as you like. Only the getter of a field and `Array.nth` count:
+- The place is a field or an element of a local, as deep as you like. Write it with the getters of fields and `Array.nth`,
   with `&` in front of the local, and no other function in between.
-- It is `set!` for a part of that local, so the same goes: nobody may be [looking into it](#borrow), a parameter or a captured
+- `replace!` is a `set!` for a part of that local, so the same rules apply: nobody may be [looking into it](#borrow), a parameter or a captured
   value does not change, and a new reference has to be to something older.
 - A place that may be empty is a `Maybe`, or a sum of your own with a variant for that.
 
 ## Run code when a value is dropped
 
-A value can own something that is not memory: an open file, a lock, a page. Give its type a
-drop function, and the compiler calls that where it would free the value.
+A value can own something that is not memory: an open file, a lock, a page. If you give its type a
+drop function, the compiler calls that where it would free the value.
 
 ```clojure
 (include "std.slarp")
@@ -307,25 +307,26 @@ The function gets a `(Ref T)` and returns `Unit`. It runs exactly once for every
 value is dropped:
 
 - At the end of its scope. The newest variable goes first.
-- When `set!`, `Array.aset` or a setter such as `Pair.set-first` replaces it. After a `replace!` it is yours, and dropped when you are done with it.
+- When `set!`, `Array.aset` or a setter such as `Pair.set-first` replaces it. After a `replace!` the old value is yours, and is dropped when you
+  are done with it.
 - With the array, struct, sum or closure that it is in. The outside goes first: the function of
   a value runs before its fields are dropped. Fields, elements and captures go in order.
 - At the end of its step in a `do`, if nobody keeps it.
 
-It does not run for what was moved out: the new owner does that. To drop something early, give
+It does not run for a variable that was moved out: the new owner drops the value. To drop something early, give
 it to a function that does nothing with it, as `send` does.
 
-What the compiler asks for in return:
+A type with a drop function has these rules:
 
-- A value with a type like this in it cannot be copied with `@`, because both copies would be
+- A value with such a type in it cannot be copied with `@`, because both copies would be
   dropped. Lend it, or move it. A `(Ref File)` can be copied as before.
 - `match` cannot take a managed field out of a sum that has a drop function: use `match-ref`. A
   `match` that names plain fields only is fine, and drops the value when it is done.
 - `implement` stands in the [module](modules.md) of the `deftype`, or in one inside it. If the
-  type is in no module, in the same file. There is one for a type.
+  type is in no module, it stands in the same file. A type has at most one.
 - The type is one that you made with `deftype`. For a [generic type](data-types.md#generic-types)
-  the function has to take all of them, a `(Ref (Box a))`. It is compiled for each type that `Box` is
-  used with.
+  the function has to work for all arguments, so it takes a `(Ref (Box a))`. It is compiled for each type
+  that `Box` is used with.
 - [C](c.md#call-a-c-function) cannot take or return such a value. A reference to it is fine.
 
 The value may hold a reference, and its drop function may look at that. So what it refers
@@ -376,7 +377,7 @@ x.slarp:10: error: cannot copy (Fn [] Int), as x.slarp:9 makes a (Fn [] Int) tha
 
 A program that stops halfway drops nothing. Slarp does not unwind: after `exit`, a `panic`, a
 failed `assert` or a trap such as an index outside an array, no drop function runs. The
-system takes back memory and files. What it does not know of, such as a temporary file, stays.
+system takes back memory and closes files. What the system does not know of, such as a temporary file, stays.
 
 A drop function that makes a new value of its own type drops that one too, and so never ends.
 
@@ -403,6 +404,6 @@ arrays, references, locals, `if`, `while` and `set!`, and a theorem that a progr
 the checks never uses freed memory or frees twice. `./nob.slarp lean` compares the compiler to
 that model on thousands of random programs.
 
-Data types, closures, references inside them, generic functions and raw pointers are not in
-the model. Those rest on tests. Neither are drop functions: that each runs exactly once, and
-never looks at what is gone, is outside the proof.
+Data types, closures, references inside them, generic functions, raw pointers and drop functions
+are not in the model. Those rest on tests. So the proof does not say that a drop function runs exactly
+once, or that it never looks at what is gone.

@@ -55,23 +55,27 @@ The number that `main` returns is the exit code.
 | `slarp x.slarp a b` | Compiles in memory and runs, with arguments `a` and `b` |
 | `slarp com x.slarp -o x` | Makes an executable. That takes longer, but it is optimised |
 | `slarp com x.slarp --target pi4` | Makes [an image](freestanding.md#an-image) for a Raspberry Pi 4 without a system. `slarpos` makes a program for [SlarpOS](os.md) |
-| `slarp mlir x.slarp` | Prints the MLIR. Reads stdin without a file |
+| `slarp mlir x.slarp` | Prints the MLIR. Without a file it reads stdin |
 | `slarp check x.slarp` | Only looks for errors, and says how to fix them |
 | `slarp sigs x.slarp` | Prints what the file defines, with the types |
-| `slarp eval x.slarp '(f 1)'` | Prints what an expression is |
+| `slarp eval x.slarp '(f 1)'` | Prints the value of an expression |
 | `slarp test x.slarp` | Runs the tests in the file |
 
 The last four are for [while you write](#the-loop). `slarp ./check` runs a file that is called `check`.
 
-A script that runs a second time without a change is compiled in the background, as
-`slarp com` would. From the third time on that executable runs: it starts in a few
-milliseconds and is optimised. Change the script, what it includes or the compiler, and
-it starts over. The executables are in `~/.cache/slarp`, or in `$XDG_CACHE_HOME/slarp`,
-each next to the MLIR it was made of: it only runs for exactly that MLIR. They go when
-they were not used for 30 days. A program that clang could not make runs as a script. After a day that is
-forgotten, when the next program is made. `SLARP_CACHE=/directory` picks another place,
-which has to be yours alone: what is in it runs as you. `SLARP_CACHE=off` keeps
-everything in memory.
+When you run a script a second time without a change, `slarp` compiles it in the background,
+as `slarp com` would. From the third time on it runs that executable, which starts in a few
+milliseconds and is optimised. If you change the script, what it includes or the compiler,
+this starts over.
+
+The executables are in `~/.cache/slarp`, or in `$XDG_CACHE_HOME/slarp`. Next to each is the
+MLIR it was made of, and it only runs for exactly that MLIR. `slarp` cleans up when it makes
+the next executable: it deletes those that were not used for 30 days. A program that clang
+could not compile keeps running as a script. The note of that failure goes after a day, in the
+same cleanup, and then clang gets another try.
+
+`SLARP_CACHE=/directory` picks another place. That directory has to be yours alone, because
+what is in it runs as you. `SLARP_CACHE=off` keeps everything in memory.
 
 To run a program by its own name, put `slarp` in your `PATH`, as a symlink if you like, and
 start the file with a line for the system:
@@ -137,43 +141,43 @@ $ slarp shop.slarp
 open
 ```
 
-What they say about your program goes to stdout, and errors go to stderr. If the program has an error, all
-four print it as `slarp shop.slarp` would, with below it the cause and the fix from [Errors](errors.md),
-and exit with 1. A message that is not in there stands alone.
+The four commands write what they say about your program to stdout, and errors to stderr. If the program has an
+error, they print it as `slarp shop.slarp` would, with the cause and the fix from [Errors](errors.md) below it,
+and exit with 1. If that page does not have the message, they print only the message.
 
-**`check`** starts no LLVM and takes as long as the compiler does: a few milliseconds. No output and exit
-code 0 is good.
+**`check`** does not start LLVM, so it only takes the few milliseconds of the compiler. No output and exit
+code 0 mean that there is no error.
 
-**`sigs`** has one definition on each line, in the order of the file: functions, C functions, globals and types.
-What the file includes is not there, ask that file. Nor are macros, which have no type.
+**`sigs`** prints one definition on each line, in the order of the file: functions, C functions, globals and types.
+It leaves out what the file includes: ask for the `sigs` of that file. It also leaves out macros, which have no type.
 
 - After a function or a global comes its type. A small letter in it is a type variable. Put `(sig ...)` around the
-  line of a function to have it in your program.
+  line of a function to use it in your program.
 - After a type comes what its `deftype` has: `Shape Dot (Circle [Int])`, or `(Pair a b) [first a second b]`.
 
-**`eval`** prints the [`show`](data-types.md#show) of each expression on a line of its own. It is always the built-in
-one, also if the program has another `show`.
+**`eval`** prints the [`show`](data-types.md#show) of each expression on a line of its own. It always uses the built-in
+`show`, also if the program has another.
 
 - An expression sees what code at the top level of the file does: what it defines and includes, and the
   modules in `use`. `private` is still private.
-- More than one run in order, in one process. So `'(set! calls 5)' 'calls'` prints `()` and `5`.
+- Several expressions run in order, in one process. So `'(set! calls 5)' 'calls'` prints `()` and `5`.
 - It takes a value that owns memory as it is: `[1 2]` and `&[1 2]` both work.
 - `main` does not run, unless you call it. The program needs no `main`, and no library.
-- An error is in `<expression>`, or in `<expression 2>` for the second. The line is that of the expression.
+- For an error in an expression, the file is `<expression>`, or `<expression 2>` for the second. The line is counted within the expression.
 - The exit code is 0, or what the program stopped with: 1 after `panic`.
-- An expression that you evaluate again is an executable from the third time on, as a script is.
+- From the third time that you evaluate the same expression, an executable runs, as for a script.
 
-**`test`** runs every function in the file that has a name that starts with `test-`, no parameters, and
-gives a `Bool`. It may be in a module, and private. Then it says how many failed. The exit code is 1 if one did, and
-also if there are no tests.
+**`test`** runs every function in the file whose name starts with `test-`, that has no parameters, and that
+gives a `Bool`. The function may be in a module, and private. Then `test` says how many failed. The exit code is 1 if
+a test failed, and also if there are no tests.
 
 - Tests of an included file do not run. So `shop-test.slarp` can include `shop.slarp`, `main` and all, and test it.
-- Each is a process of its own. A test that panics, traps or exits has failed, whatever the exit code, and stderr says
+- Each test runs in a process of its own. A test that panics, traps or exits has failed, whatever the exit code, and stderr says
   how it ended. The others still run, and none sees a global that another one changed.
 - `eval` and `test` add functions to the program, with names like `.main`, and the C functions `writev`, `fork`,
-  `wait4`, `socketpair` and `readv`. For a program without `alloc`, `eval` adds `malloc` and `free` too. A program that
-  registers one of these with another type, or has an `alloc` that gives no memory, cannot be asked.
-- If a function has the name and no parameters but gives something else, stderr says that it is not run.
+  `wait4`, `socketpair` and `readv`. For a program without `alloc`, `eval` adds `malloc` and `free` too. They do not work
+  for a program that registers one of these with another type, or that has an `alloc` that gives no memory.
+- If a function has such a name and no parameters but gives something else than a `Bool`, stderr says that it is not run.
 
 ## The tour
 
@@ -215,7 +219,7 @@ Types are inferred, functions are values, and nothing here leaks.
 - `price` and `above` have no type annotations. They are [inferred](functions.md).
 - `bucket`, `keep` and the closure are freed at the end of `let`.
 
-More programs are in [`examples/`](../examples). They run in the tests, so they work.
+More programs are in [`examples/`](../examples). The tests run them.
 
 ## Where to go next
 
@@ -229,12 +233,12 @@ More programs are in [`examples/`](../examples). They run in the tests, so they 
 2. Add it to [the topic list](README.md) with a one-line description.
 3. Run `./nob.slarp docs-test`.
 
-A `sh` block that starts with `$ slarp` runs too, and has to show what a terminal would: commands after `$ `, with
-their output. It finds a program of the same page that starts with its name, as `; shop.slarp`. Other `sh` blocks
-are not run.
-
-Link to other topics by file name, like `[Start](start.md)`.
-
-A `clojure` block has to be a whole program: it is compiled by the tests. Put a
+A `clojure` block has to be a whole program, because the tests compile it. Put a
 `text` block after it with what it prints, or with the error you want to show. Use
 inline code for anything smaller.
+
+The tests also run a `sh` block that starts with `$ slarp`. It has to show what a terminal would: commands after `$ `, with
+their output. The commands can use a program of the same page that starts with its file name, as `; shop.slarp` does. Other
+`sh` blocks do not run.
+
+Link to other topics by file name, like `[Start](start.md)`.

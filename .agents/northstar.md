@@ -1,6 +1,6 @@
 # Where Slarp is going
 
-This is the shape of the idea now. It is not a law. What the user asks goes first, and the rules in `AGENTS.md` hold whatever is here.
+This is the idea as it is now, not a law. What the user asks goes first, and the rules in `AGENTS.md` hold whatever this file says.
 If your work shows that something here is wrong, or that there is a better way, say so. When the user agrees, change this file and
 `docs/os.md` together.
 
@@ -9,15 +9,15 @@ If your work shows that something here is wrong, or that there is a better way, 
 An operating system in Slarp that runs several apps at once on a Raspberry Pi 4. One of the apps is a fantasy console in the style of the first PlayStation:
 textured triangles, 320 by 240 pixels, and fixed limits. It is a machine of its own with its own games, and not an emulator of a PlayStation.
 
-That system can make itself. You change the kernel on the Pi, compile it there and start it, without another computer. After the firmware of the Pi
-there is nothing but Slarp.
+That system can make itself. You change the kernel on the Pi, compile it there and start it, without another computer. Everything that runs after the
+firmware of the Pi is Slarp.
 
-So LLVM goes in the end, also for programs on macOS and Linux. `slarpos/native/` is the start of what comes instead: a back end in Slarp that writes programs
-itself. Until that can do everything LLVM stays, and is the second opinion on what it makes.
+So LLVM goes in the end, also for programs on macOS and Linux. `slarpos/native/` is the start of its replacement: a back end in Slarp that writes programs
+itself. LLVM stays until that back end can do everything, and until then it is the second opinion on what the back end makes.
 
 For now all of it runs in QEMU, as `raspi4b`. Programs made for Linux do not have to work.
 
-The console is the test of the rest. It needs an app that starts another, permissions, messages, time that is shared well, and safe code that is fast.
+The console tests the rest of the system. It needs an app that starts another, permissions, messages, processor time that is shared well, and safe code that is fast.
 
 ## The design to get there
 
@@ -25,10 +25,10 @@ The console is the test of the rest. It needs an app that starts another, permis
 
 - **Kernel.** Small, with one event loop and interrupts off. To run an app is an ordinary call that returns what happened: the timer, a syscall or a fault.
   So the kernel is an ordinary Slarp program, with one owner for its state.
-- **Trust.** Assembler, page tables, raw memory and rings are in sealed modules. All other code of the kernel is safe Slarp. Apps are kept in by page tables.
-- **Apps are actors.** An app has only what the one that started it gave it, and never more than that one has. The kernel gives back all it held when it stops.
+- **Trust.** Assembler, page tables, raw memory and rings are in sealed modules. All other code of the kernel is safe Slarp. Page tables keep apps in.
+- **Apps are actors.** An app has only what the app that started it gave it, and that is never more than the starter has. When an app stops, the kernel gives back all it held.
 - **Talking.** Messages for control, where the sender waits. Flags for "something happened". Rings in shared memory for many small items.
-- **Time.** The highest rank that can run goes first, at once. The same rank takes turns.
+- **Time.** The app with the highest rank that can run goes first, at once. Apps of the same rank take turns.
 - **Frames.** A game writes a list of what to draw in shared memory and sends one message for a frame. The renderer is an app, and the only one with the screen. It checks
   each command, because the game can still write in the list.
 - **Drivers.** Small ones in the kernel: serial port, timer, screen. Large ones are apps: USB, network.
@@ -40,9 +40,9 @@ The console is the test of the rest. It needs an app that starts another, permis
 | --- | --- |
 | Works in the emulator, in `slarpos/` | The loop, turns and ranks, faults, page tables, permissions, messages, apps as files, a screen, a shell, the compiler on top of it |
 | Only on paper | Shared memory: rings, and lists for a renderer that is an app. More cores |
-| Never seen | A real Raspberry Pi. No number in the design is a time on one |
+| Never seen | A real Raspberry Pi. No time in the design was measured on one |
 | Open | `docs/os.md#open-questions` |
 
-SlarpOS is in `slarpos/`, and `slarpos/README.md` says how to run, test and change it. `docs/os.md#what-there-is` has where it is not like the
-design: above all, an app draws its own picture and the kernel copies it. What comes next is in `docs/os.md#the-order`: SlarpOS makes
+SlarpOS is in `slarpos/`, and `slarpos/README.md` says how to run, test and change it. `docs/os.md#what-there-is` lists where it differs from the
+design. The main difference is that an app draws its own picture and the kernel copies it. What comes next is in `docs/os.md#the-order`: SlarpOS makes
 its own kernel, and then LLVM goes.

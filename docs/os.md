@@ -1,15 +1,16 @@
 # An operating system
 
-This is the design of the operating system that Slarp is meant for. It is the shape of the idea now, and not a law. A first one is in
+This is the design of the operating system that Slarp is meant for. It is the idea as it is now, not a law. A first version is in
 [`slarpos/`](../slarpos): a kernel, a shell, and the compiler on top of it. [What there is](#what-there-is) says how far that goes, and where it
-is not like this page.
-What a program without a system under it needs from the language is in [Without an operating system](freestanding.md). The diagrams
-are in [`os.drawio`](os.drawio), a page for each. After a change there, export the image again.
+differs from this page.
+[Without an operating system](freestanding.md) says what a program without a system under it needs from the language. The diagrams
+are in [`os.drawio`](os.drawio), with a page for each. If you change one, export its image again.
 
-It should run several apps at once on a Raspberry Pi 4. One of them is [a fantasy console](#a-fantasy-console) in the style of the first
-PlayStation. For now the Pi is an emulator. It does not have to run programs made for Linux.
+The system should run several apps at once on a Raspberry Pi 4. One of them is [a fantasy console](#a-fantasy-console) in the style of the first
+PlayStation. For now the Pi is an emulator. The system does not have to run programs made for Linux.
 
-And it should be able to [make itself](#without-llvm): change the kernel there, compile it and start it, with nothing but Slarp after the firmware of the Pi.
+It should also be able to [make itself](#without-llvm): you change the kernel on the Pi, compile it there and start it. Everything that runs after the
+firmware of the Pi is then Slarp.
 
 ## In short
 
@@ -17,7 +18,7 @@ And it should be able to [make itself](#without-llvm): change the kernel there, 
 | --- | --- |
 | A small kernel, with one event loop | It stays an ordinary Slarp program, with one owner for all of its state |
 | No interrupts while the kernel runs | Nothing changes behind the back of the ownership rules |
-| Safe Slarp around a small trusted core | The checker looks after most of the kernel, and there is little to read with care |
+| Safe Slarp around a small trusted core | The compiler checks most of the kernel, and only a little of it has to be read with care |
 | Apps are actors that only have what they were given | There is no user who may do everything |
 | Messages for control, shared rings for streams | A message is simple, a ring needs no kernel for each item |
 | The highest rank that can run goes first | A frame is on time, whatever else runs |
@@ -35,13 +36,13 @@ And it should be able to [make itself](#without-llvm): change the kernel there, 
 | The rest of the kernel, with the small drivers | The compiler, as [safe code](c.md#safe-code) | Not with memory. It can still stop or hang the system |
 | Apps | Page tables | No |
 
-The compiler can only vouch for what it compiled. So an app gets walls made by the hardware, whatever language it is in.
+The compiler can only vouch for what it compiled. So the hardware keeps an app in, whatever language the app is written in.
 All of this also trusts the compiler itself. [The proof](ownership.md#is-it-true) covers arrays, references and
 locals, but not data types, closures or raw pointers.
 
 ## One loop
 
-To run an app is an ordinary call. It returns when something happened:
+Running an app is an ordinary call. It returns when something happened:
 
 ```clojure
 (include "core.slarp")
@@ -103,16 +104,16 @@ To run an app is an ordinary call. It returns when something happened:
 
 ![App a does a syscall and goes on, until its time is up. App b is an endless loop, and the timer ends its turn too. App c faults, and the kernel drops it with all it held. Then a goes on where it stopped.](os-turns.png)
 
-These three have the same rank.
+The three apps in this picture have the same rank.
 
-- **An app does not have to cooperate.** The timer interrupts it wherever it is. Its registers are kept, so it does not notice.
-- **The kernel is never interrupted.** An interrupt that comes while it runs waits until it enters an app. So no code in the
+- **An app does not have to cooperate.** The timer interrupts it wherever it is. The kernel keeps its registers, so the app does not notice.
+- **The kernel is never interrupted.** An interrupt that comes while the kernel runs waits until the kernel enters an app. So no code in the
   kernel has to expect that something else changes its data.
 - **That is also why there is no handler that works on kernel data.** A global [cannot own anything](syntax.md#top-level), so a handler
   could not even reach the array of apps.
 - **Waiting costs nothing.** An app that waits for a key, a message or a moment is skipped. The timer is set to
-  the first moment that somebody waits for. When all of them wait, the processor sleeps.
-- **The kernel has no floats.** So the floating-point registers of an app only have to be kept when another app goes on, and not at each syscall.
+  the first moment that an app waits for. When all apps wait, the processor sleeps.
+- **The kernel has no floats.** So it only has to keep the floating-point registers of an app when another app goes on, and not at each syscall.
 
 The price is that long work in the kernel holds up everything. So what takes long has to be cut into steps, or be an app.
 
@@ -120,16 +121,16 @@ An app has one thread at first. The kernel could give it more, but the checker k
 
 ## Who goes first
 
-Each app has a rank. The highest one that can run goes first, and apps of the same rank take turns of 20 ms.
+Each app has a rank. The app with the highest rank that can run goes first, and apps of the same rank take turns of 20 ms.
 
-- **It goes at once.** When a message, a flag or the timer makes a higher one ready, that does not wait for the end of a turn.
-- **Who starts an app gives it its rank**, and never one above its own.
+- **It goes at once.** When a message, a flag or the timer makes an app with a higher rank ready, that app does not wait for the end of a turn.
+- **The app that starts another one gives it its rank**, and never one above its own.
 - **An app that others call is above them.** So the renderer is above the game. Otherwise the game waits for the renderer, while an app with
   a rank between them keeps the renderer from its work.
 - **A high rank is trust.** An app that never waits holds up all that are below it.
 
-This is one second in a prototype. A game needs 1 ms for each frame and its renderer 4 ms, and two other apps never stop. None of them did real work, they only
-counted for that long:
+This is one second in a prototype. A game needs 1 ms for each frame and its renderer 4 ms, and two other apps never stop. None of them did real work: they only
+counted for that long.
 
 | Rule | Frames | Too late | Slowest frame |
 | --- | --- | --- | --- |
@@ -149,36 +150,36 @@ An app has its own state, shares nothing unless both sides agreed to it, and tal
         `-- game       keys, and a channel to the renderer
 
 - **An app starts another one with what it has itself, or less.** `Files` in [`std/system.slarp`](../std/system.slarp) already
-  works like that: from one comes a narrower one, never a wider one.
+  works like that: you can make a narrower one from it, never a wider one.
 - **Privilege is a set, not a ladder.** `usb` is not above or below `game`. It has other things.
-- **The kernel is not the highest actor.** It delivers, and checks permissions. It wants nothing for itself.
+- **The kernel is not the highest actor.** It delivers messages and checks permissions. It wants nothing for itself.
 - **When an app ends, the one that started it hears of it**, and can start it again.
 
 An app only has a number for each thing that it may use. The thing itself is in the table of that app in the kernel. So
-an app cannot make a permission up, and when the app is dropped, its table goes with it, and
+an app cannot make up a permission. When the app is dropped, its table goes with it, and
 [the drop functions](ownership.md#run-code-when-a-value-is-dropped) give back what it had.
 
-What two apps use, such as a channel, has no two owners in Slarp. It is in a table of the kernel, and the
-tables of the apps have its place there. A place that is used again gets a new generation number, so that an old permission does
+Something that two apps use, such as a channel, cannot have two owners in Slarp. So it is in a table of the kernel, and the
+tables of the apps say where it is in there. A place that is used again gets a new generation number, so that an old permission does
 not work for what is there now.
 
 ## Messages
 
-A channel is between two apps, and to have it is the permission to use it. There is no bus on which everybody can call everybody.
+A channel is between two apps, and an app that has it may use it. There is no bus on which everybody can call everybody.
 
 - **The sender waits** until the receiver takes the message. So the kernel keeps no queue that can fill up.
-- **A flag** says that something happened, for who cannot wait. Raising it twice is the same as raising it once.
+- **A flag** says that something happened, for a sender that cannot wait. Raising it twice is the same as raising it once.
 - **A large thing is given away and not copied.** Its memory moves to the other app, and the sender cannot reach it any more. That
-  is a [move](ownership.md#move), but between apps. What goes to and fro all the time does not move: see [frames](#frames).
+  is a [move](ownership.md#move), but between apps. Memory that both apps need all the time does not move: see [frames](#frames).
 
 ## Streams
 
-For many small items a message each is slow. Then two apps share a ring, and the kernel only wakes up who sleeps.
+For many small items, one message for each is slow. Then two apps share a ring, and the kernel only wakes the side that sleeps.
 
 ![The usb driver pushes two keys into a ring in shared memory and raises a flag if the shell sleeps. The kernel wakes the shell, which takes all there is, decides who is in front, and sends the key to the game as a message.](os-streams.png)
 
-Each side has a mark of its own in the ring, and those say what was read. Nobody confirms anything.
-What happens when it is full depends on the stream:
+Each side has a mark of its own in the ring. The marks say what was read, so nobody confirms anything.
+What happens when the ring is full depends on the stream:
 
 | Stream | When the ring is full |
 | --- | --- |
@@ -187,25 +188,25 @@ What happens when it is full depends on the stream:
 | Mouse | Movements are added up |
 | Gamepad | It needs no ring. One word says which buttons are down now |
 
-- Two apps that write in the same memory is something the checker cannot approve. So the ring is in the trusted core, and safe code only
+- The checker cannot approve two apps that write in the same memory. So the ring is in the trusted core, and safe code only
   has `push` and `pop`.
-- `pop` copies an item out before anybody looks at it. The other side could still change it in the ring.
+- `pop` copies an item out before anybody looks at it, because the other side could still change it in the ring.
 - Keys go through `shell`, which gives them to the app in front. Otherwise each app with that stream could
   read what you type in another.
 
-Messages come first. Rings can wait until a disk or a network needs them: a few thousand events a second fit in messages.
+Messages are built first. Rings can wait until a disk or a network needs them: messages can handle a few thousand events a second.
 
 ## Frames
 
-At 60 frames a second there are 16.7 ms for each. Two things would take too much of that: to ask the kernel for every small thing, and to
-move large things. So a game writes a list of what to draw, in memory that it shares with the renderer, and sends one message:
+At 60 frames a second there are 16.7 ms for each. Two things would take too much of that: asking the kernel for every small thing, and
+moving large things. So a game writes a list of what to draw, in memory that it shares with the renderer, and sends one message:
 
     game       write list 1 --.  write list 2 --.  write list 1 --.
     renderer                  `- draw list 1    `- draw list 2    `- ...
 
-- **The message says "this one is yours now".** The renderer takes it when it is done with the list before, so then that one is free again.
-- **There are two lists, and two or three pictures, and they stay where they are.** To move a picture of 1920 by 1080 between apps is
-  2025 pages. With what a page costs in Atmosphere, that would be about 2.7 ms at 1.5 GHz.
+- **The message says "this one is yours now".** The renderer takes the message when it is done with the previous list, so from then on the game can use that list again.
+- **There are two lists, and two or three pictures, and they stay where they are.** A picture of 1920 by 1080 is 2025 pages. With what a page
+  costs in Atmosphere, moving it between apps would take about 2.7 ms at 1.5 GHz.
 - **"Yours now" is a promise and not a wall.** The game can still write in the list. So the renderer copies each command out, checks it, and draws
   after that. A bad game makes an ugly picture, and nothing worse.
 - **Only the renderer has the screen.** When it uses the graphics chip one day, no game has to change.
@@ -214,7 +215,7 @@ An app that makes its own pixels does the same with pictures instead of lists.
 
 One message for a frame costs nearly nothing. seL4 [needs about 850 cycles](https://sel4.systems/performance.html) for a message and its answer,
 on a processor that is much like this one. Three of those for each frame are 0.01% of a core. One for each of 10,000 triangles
-would be a third of it.
+would be a third of a core.
 
 ## Drivers
 
@@ -226,12 +227,12 @@ Safe code cannot break memory. It can still stop on a bad index, or loop forever
 | It loops forever | The whole system hangs | The others go on |
 | To use it | A function call | A message |
 
-So the large ones, such as USB and network, are apps. The small ones are in the kernel: serial port, timer, screen. There is little
-in them that can go wrong. The one for the screen only asks for its memory, and an app with that permission draws in it.
+So the large drivers, such as USB and network, are apps. The small ones are in the kernel: serial port, timer, screen. They have little
+code that can go wrong. The driver of the screen only asks for the memory of the screen, and an app with that permission draws in it.
 
 ## A fantasy console
 
-This is the app that all of the above has to be good enough for. It is not an emulator of a PlayStation. It is a machine of its own that never existed,
+All of the above has to be good enough for this app. It is not an emulator of a PlayStation, but a machine of its own that never existed,
 and it plays games that are made for it. The look comes from the limits. These are a first guess:
 
 | | |
@@ -253,7 +254,7 @@ A renderer in safe Slarp, which checks each index and uses no floats, drew such 
 | 3024 | 412,717 | 1.7 million | 22.2 million |
 
 If a core did one instruction in each cycle, at 1.5 GHz and 60 frames a second, the second row would take a quarter of it and the last one nearly all. A
-real Pi can be better or worse than that, because it has to wait for memory.
+real Pi can do better or worse than that, also because it has to wait for memory.
 
 The way there:
 
@@ -264,14 +265,14 @@ The way there:
 4. **A renderer for each core**, each with its own strip of the picture and the same list to read. No app needs a second thread for that.
 5. **The graphics chip.** It has [page tables of its own](https://docs.kernel.org/gpu/v3d.html), and the trusted core has to set those. This needs a real Pi.
 
-The firmware of the Pi gives a piece of memory that is the screen, so nothing before the last step needs a driver for that chip.
-Keys come over the serial port at first. The USB ports of a real Pi 4 are behind a chip of their own, and that takes a large driver. The emulator
+The firmware of the Pi gives a piece of memory that is the screen, so nothing before the last step needs a driver for the graphics chip.
+Keys come over the serial port at first. The USB ports of a real Pi 4 are behind a chip of their own, which needs a large driver. The emulator
 can have a chip of that kind too.
 
 ## More cores
 
 One core comes first. After that each core gets a loop of its own, with one lock around the kernel. A core takes the lock when something
-happened, and gives it back when it enters an app. So apps run at the same time, and the kernel never does. Its code stays
+happened, and gives it back when it enters an app. So apps run at the same time, but never two cores in the kernel. The code of the kernel stays
 as it is, and still nothing changes behind its back.
 
 A renderer has the most to gain. The lock costs little as long as apps seldom need the kernel, and [frames](#frames) make sure of that.
@@ -282,12 +283,12 @@ A renderer has the most to gain. The lock costs little as long as apps seldom ne
 
 - The loop, with nothing that interrupts the kernel, turns of 20 ms and [ranks](#who-goes-first). The kernel is safe code around a trusted core in sealed modules.
 - Page tables for each app, and [apps as files](#apps-are-actors). A mistake ends one app, and the kernel says which mistake.
-- Permissions in a table for each app, and messages where the sender waits. What goes with a message is gone at the sender.
+- Permissions in a table for each app, and messages where the sender waits. The sender no longer has what it sends along with a message.
 - For an app, a permission is a value of an [opaque type](modules.md#opaque-types). So the ownership rules hold for it: lend it, or give it away.
 - Files in memory, which the image starts with, a console with colours, and a shell with pipes, all of it safe code.
-- The compiler. It compiles programs there, itself too, without LLVM.
+- The compiler. It compiles programs there, also itself, without LLVM.
 
-This is different from the page above:
+SlarpOS differs from the design above in this:
 
 | Here | In SlarpOS now | Because |
 | --- | --- | --- |
@@ -296,7 +297,7 @@ This is different from the page above:
 | Uxn comes before page tables | There is no Uxn | With page tables an app can be any program, and the compiler could already make those |
 | It says nothing of files | They are in the kernel, in memory | The compiler and the shell needed some. With a disk they could be an app |
 
-These numbers come from the emulator, on a fast computer. It does not know the time that a real Pi takes.
+These numbers come from the emulator, on a fast computer. They do not say how long a real Pi takes.
 
 | | |
 | --- | --- |
@@ -307,7 +308,7 @@ These numbers come from the emulator, on a fast computer. It does not know the t
 
 ## What was tried before
 
-Prototypes, that are not in this repository. Each was an image of less than 10 KB, in Slarp with about 150 lines of assembler, and
+These were prototypes, which are not in this repository. Each was an image of less than 10 KB, in Slarp with about 150 lines of assembler, and
 ran in `qemu-system-aarch64 -M raspi4b`, version 11.2.
 
 | It showed that | Seen |
@@ -330,7 +331,7 @@ Not tried yet, also not in SlarpOS:
 
 ## What it needs from Slarp
 
-A kernel asked for these, and now they are there:
+A kernel needed these, and Slarp has them now:
 
 - [Assembler at the top level](c.md#outside-a-function), for the start of the kernel, the table of vectors and entering an app.
 - [Alignment for a `static`](syntax.md#top-level), as a page table has to be at a multiple of 4096.
@@ -339,23 +340,23 @@ A kernel asked for these, and now they are there:
 - [`replace!`](ownership.md#take-something-out). The state of the kernel is one value, and an app has to come out of its table without a copy.
 - [Opaque types](modules.md#opaque-types), so that a `sig` in safe code can name a permission that only the core can make.
 
-These are not. [Not there yet](freestanding.md#not-there-yet) has the smaller ones.
+Slarp does not have these yet. [Not there yet](freestanding.md#not-there-yet) has the smaller ones.
 
 - **A part of `core.slarp` without a system**, so that a kernel does not register `open` and `creat`.
-- **An array that can say no.** `Array.push-back` stops the program without memory. The kernel needs one that gives a `Result`.
-- **A `set!` through a function.** `replace!` needs a local at the start of the place. So a function of the kernel takes all of its state and gives it back.
+- **An array that can say no.** `Array.push-back` stops the program when there is no memory left. The kernel needs one that gives a `Result`.
+- **A `set!` through a function.** `replace!` needs a local at the start of the place. So a function of the kernel now takes all state of the kernel and gives it back.
 
 ## Without LLVM
 
-LLVM makes the image, on another computer. On SlarpOS the back end in [`slarpos/native/`](../slarpos/README.md#compile-on-slarpos) makes the programs. It
-can take the place of LLVM everywhere, if it learns these things:
+LLVM makes the image, on another computer. On SlarpOS the back end in [`slarpos/native/`](../slarpos/README.md#compile-on-slarpos) makes the programs. That
+back end can take the place of LLVM everywhere, once it has these things:
 
 - **An assembler.** The kernel has about 30 different instructions in its `asm`, and some directives.
 - **Other files.** The image of the kernel, and programs for Linux and macOS. Those for SlarpOS are ELF files already, as on Linux. macOS has a format of its
-  own, wants a signature in it, and its system can only be called through its C library.
-- **Better code.** It is slower now, as below.
+  own, needs a signature in the file, and a program can only call the system through the C library.
+- **Better code.** The table below shows how much slower it is now.
 
-These are times of the same source, made by LLVM and by this back end. The first two are in the emulator:
+These are times for the same source, compiled by LLVM and by this back end. The first two are in the emulator:
 
 | | LLVM | `native/` |
 | --- | --- | --- |
@@ -365,12 +366,11 @@ These are times of the same source, made by LLVM and by this back end. The first
 
 ## Open questions
 
-- **Fast enough without LLVM?** `native/` gives each value a register or a place in the frame, and does little else. How far do better use of registers and calls
-  that are written out in place bring it? [QBE](https://c9x.me/compile/) aims at 70% of the speed of large compilers with 10% of their code.
+- **Fast enough without LLVM?** `native/` gives each value a register or a place in the frame, and does little else. How much do better use of registers and
+  inlined calls help? [QBE](https://c9x.me/compile/) aims at 70% of the speed of large compilers with 10% of their code.
 - **The first `slarp` without LLVM.** Now that is `bootstrap/slarp.mlir`, which LLVM compiles. It could be a program for each system in the repository, with
   a check that the source makes the same bytes.
-- **Other processors.** `native/` only knows that of the Pi and of new Macs. A computer with an Intel or AMD processor would need a second one.
-
+- **Other processors.** `native/` only knows the processor of the Pi and of new Macs. A computer with an Intel or AMD processor would need a second back end.
 - **The state of the kernel with more cores.** It has one owner. How does it get from core to core, in a way that the checker can follow?
 - **What a game comes as.** Machine code behind page tables is the fastest. WebAssembly in an interpreter runs on any processor and keeps a game inside
   without page tables, but it is slower. [WASM-4](https://wasm4.org/docs/) would be a small way to try that: 160 by 160 pixels and four colours.
@@ -386,7 +386,7 @@ These are times of the same source, made by LLVM and by this back end. The first
   in `apps/tic80`, two closures brought in `malloc`, and all tests passed.
 - **Taking back.** Can `shell` take the screen away from a renderer that still runs, and from all that the renderer gave it to?
 - **Devices that write to memory by themselves.** A driver as an app has page tables around it, but its device may not. What does the Pi 4 have for that?
-- **Who can change what the system starts.** `bin` and `etc/gives` are ordinary files now. A program that you start in the folder of everything can write in them.
+- **Who can change what the system starts.** `bin` and `etc/gives` are ordinary files now. A program that you start in `/` can write in them.
 - **The proof.** Which part of the kernel is worth a model in Lean first? The tables of permissions are small, and matter most.
 
 ## The order
@@ -405,8 +405,8 @@ These are times of the same source, made by LLVM and by this back end. The first
 12. Rings
 13. Sound, and the graphics chip
 
-Number 7 and the last one need a real Raspberry Pi 4. The emulator [has no PWM](https://www.qemu.org/docs/master/system/arm/raspi.html), which makes the sound of the headphone jack, and no graphics chip. But all of it is for
-a real one, and trying that earlier finds mistakes earlier.
+Number 7 and the last one need a real Raspberry Pi 4. The emulator [has no PWM](https://www.qemu.org/docs/master/system/arm/raspi.html), which makes the sound of the headphone jack, and no graphics chip. But the whole
+system is meant for a real Pi, and trying it there earlier finds mistakes earlier.
 
 ## Where this comes from
 

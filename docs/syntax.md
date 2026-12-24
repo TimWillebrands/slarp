@@ -13,7 +13,7 @@ come before the types that contain them.
 | `(sig name (Fn [Int Int] Int))` | Gives its type. [Optional](functions.md#types-are-inferred) |
 | `(def name 0)` | Mutable global. Starts with a number, character or `Bool` literal |
 | `(def name (static T n))` | Room for `n` values of `T`, zeroed. `name` is a `(Ptr T)` |
-| `(def name (static T n 4096))` | The same, at an address that is a multiple of 4096. Any power of two, but the linker of macOS warns above 16384, and uses that |
+| `(def name (static T n 4096))` | The same, at an address that is a multiple of 4096. Any power of two works, but the linker of macOS warns above 16384, and then uses 16384 |
 | `(deftype Name ...)` | [Struct or sum type](data-types.md) |
 | `(deftype (Name a b) ...)` | [Generic](data-types.md#generic-types) struct or sum type |
 | `(implement drop Name function)` | Calls the function when a value of that type [is dropped](ownership.md#run-code-when-a-value-is-dropped) |
@@ -46,7 +46,7 @@ says which [module](modules.md) it is in.
 | [Numbers](#numbers) | `42` `-1i16` `1.5` `3e-4f32` |
 | `Byte` | 0 to 255: `\a` `\space` `\newline` `\tab` `\return` |
 | `Bool` | `true` `false` |
-| `Unit` | `()`, for functions with nothing to say |
+| `Unit` | `()`, for functions that have nothing to return |
 | `(Array T)` | `[1 2 3]` `[]` |
 | `(Ref T)` | `&x`, a [borrowed](ownership.md#borrow) value |
 | `(Fn [A B] R)` | `(fn [a b] ...)`, or the name of a function |
@@ -75,11 +75,11 @@ Everything is an expression, and every body is one expression.
 | `(when test body)` | `()` |
 | `(while test body)` | `()` |
 | `(set! name value)` | `()`. Changes a local from `let`, or a global |
-| `(replace! place value)` | What was in that [field or element of a local](ownership.md#take-something-out). Now `value` is there |
+| `(replace! place value)` | What was in that [field or element of a local](ownership.md#take-something-out), where `value` is now |
 | `(and a b)` `(or a b)` | `Bool`. `b` is only evaluated if needed |
 | `(match x ...)` `(match-ref r ...)` | [The case that fits](data-types.md#match) |
 | `(the T x)` | `x`, which must be a `T` |
-| `(show &x)` | [Text that says what `x` is](data-types.md#show), an `(Array Byte)` |
+| `(show &x)` | [The value of `x` as text](data-types.md#show), an `(Array Byte)` |
 | `(cast T x)` | The number `x` [converted to numeric type `T`](numbers.md#limits-and-conversions) |
 
 ```clojure
@@ -120,7 +120,7 @@ by `-1`. The compiler does not check these cases, except in [safe code](c.md#saf
 The `bit-` operators work on the bits of an integer of any width, and keep its type.
 `bit-shift-right` copies the sign of a signed integer into the bits that come free, and
 puts zeroes there for an unsigned one. The number of places is counted modulo the width:
-shifting an `Int` by 64 shifts it by 0, by -1 by 63. Masks read best in
+shifting an `Int` by 64 shifts it by 0, and shifting it by -1 shifts it by 63. Masks read best in
 [hexadecimal](numbers.md#choose-a-type).
 
 ```clojure
@@ -152,9 +152,9 @@ only `/=` is true when either operand is NaN.
 A name is anything without whitespace, brackets, quotes or `;`. The names of built-in
 forms and operators are taken: if you define `mod`, `(mod a b)` still means the built-in.
 Other names can be shadowed by a local. The exception is [`show`](data-types.md#show): if you
-define it, or a local has that name, it is yours.
+define it, or a local has that name, `show` means yours.
 
 A name cannot start with `'`, `` ` `` or `%`: in front of a form these are
-[for macros](macros.md#templates). Nor with a dot, unless it is a word of a command, as in `(sh ls .git)`:
-`slarp eval` and `slarp test` have such names for what they add to a program. What a name with or without a dot refers to is in
-[Modules](modules.md#what-a-name-means).
+[for macros](macros.md#templates). A name cannot start with a dot either, because `slarp eval` and `slarp test` use such names for
+what they add to a program. A word of a command can, as in `(sh ls .git)`. [Modules](modules.md#what-a-name-means) says what a name
+with or without a dot in it refers to.

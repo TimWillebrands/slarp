@@ -13,7 +13,7 @@ Slarp is meant for an operating system. `.agents/northstar.md` says where that g
 ## Rules
 
 - Give every new checker rule a rejected case, an accepted neighbour and a mutant.
-- Write everything in Slarp, also scripts and tests. Only the proof (Lean), the docs viewer and CI are something else.
+- Write everything in Slarp, also scripts and tests. The only exceptions are the proof (Lean), the docs viewer and CI.
 - Change the docs together with the behaviour. `./nob.slarp docs-test` runs their examples.
 - When the proof breaks, suspect the rule. Never weaken `program_safe` or a test to get to green.
 - Work in your own git worktree. Sessions that share a checkout overwrite each other's `build/` and `./slarp`.

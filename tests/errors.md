@@ -1,7 +1,7 @@
 # What the compiler rejects
 
-These are tests: `./nob.slarp test` runs every program here. Most have to be rejected, with exactly
-this message on this line. A few have to be accepted, because a rule may not be stricter
+These are tests: `./nob.slarp test` runs every program here. The compiler has to reject most of them,
+with exactly this message on this line. It has to accept a few, because a rule may not be stricter
 than needed.
 
 Every block of Slarp is a whole program, followed by its error. A block with `___` in it is a
@@ -13,12 +13,12 @@ spaces inside the bars and no other backticks. No other line may have a bar. Blo
 `clojure` or `text`, and a `text` block comes right after its program. What does not have exactly
 this form stops the tests.
 
-What comes after a line `; plugin.slarp` is not in the program, but in a file by that name. An error in it counts the
-lines from there.
+What comes after a line `; plugin.slarp` is not in the program, but in a file by that name. For an error in it, the
+lines count from there.
 
 ## Forms
 
-What the reader and the top level do not take. The first line may be for the system, no other.
+What the reader and the top level do not take. Only the first line may start with `#!`.
 
 ```clojure
 ___
@@ -369,8 +369,8 @@ ___)
 
 ## Sums that own nothing
 
-The variants of a sum overlap, so replacing one is no better than moving it while a reference
-points inside, even when it owns nothing.
+The variants of a sum overlap. So while a reference points inside one, replacing it is as bad as
+moving it, even when it owns nothing.
 
 ```clojure
 (register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
@@ -541,7 +541,7 @@ The borrow follows the reference into whatever holds it, and out again.
 | `] (+ (len (H.init &a 1)) (Array.length @(let [h (H.init &a 1)] (H.r &h))))` | `reference outlives the value it borrows` |
 | `] (Array.length (let [h (H.init &a 1)] @(H.r &h)))` | accepted |
 
-What was moved away does not hold anything here any more.
+A value that was moved away no longer keeps anything borrowed here.
 
 ```clojure
 (register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
@@ -582,7 +582,7 @@ Values that wait for the rest of the expression borrow too.
 | `] (len (H.set-n (H.init &a 1) (eat a)))` | `still borrowed: a` |
 | `g (reader &a)] (call (fn [] (+ (g) (Array.length &a))))` | `still borrowed: a` |
 
-A copy borrows what the original does, but not the original.
+A copy borrows from the same place as the original, but not from the original.
 
 ```clojure
 (register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
@@ -605,7 +605,7 @@ A copy borrows what the original does, but not the original.
 | `hs [(H.init &a 1)] h (Array.nth &hs 0)] (+ (eat hs) @(H.n h))` | `still borrowed: hs` |
 | `h (H.init &a 1) p (pick &h)] (+ (eat a) @p)` | `still borrowed: a` |
 
-Also when the original is gone, so that only the copy still knows.
+That also holds when the original is gone, and only the copy still borrows.
 
 ```clojure
 (register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
@@ -626,7 +626,7 @@ Also when the original is gone, so that only the copy still knows.
 | `h (let [hs [(H.init &a 1)]] (top &hs))] (+ (eat a) (len h))` | `still borrowed: a` |
 | `r ((the (Fn [(Ref (Array Int))] (Ref Int)) (fn [x] (Array.nth x 0))) &a)] (+ (eat a) @r)` | `still borrowed: a` |
 
-A call only lends what the type of its result has room for, except in C.
+The result of a call only borrows from arguments that can contain something of its type, except in C.
 
 ```clojure
 (register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
@@ -649,7 +649,7 @@ A call only lends what the type of its result has room for, except in C.
 | `r ((fn [x] (c-first x)) &a)] (+ (eat a) @r)` | `still borrowed: a` |
 | `r (c-first &a)] (+ @r (eat b))` | accepted |
 
-set!: only what is older than the variable, and it does not forget.
+With `set!`, a variable can only borrow from what is older, and it keeps what it borrowed before.
 
 ```clojure
 (register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
@@ -674,7 +674,7 @@ set!: only what is older than the variable, and it does not forget.
 | `h (H.init &a 1) r (H.r &h)] (do (set! h (H.init &b 1)) (+ (eat b) (Array.length @r)))` | `still borrowed: h` |
 | `h (H.init &a 1) n (H.n &h)] (do (H.set-n! &h 2) @n)` | accepted |
 
-In a loop, what comes later also comes before.
+In a loop, code that comes later also runs before the start of the next round.
 
 ```clojure
 (register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
@@ -697,7 +697,7 @@ In a loop, what comes later also comes before.
 | `h (H.init &a 1)] (do (while c (do (set! h (H.init &b 1)) (while c (set! h (H.init &a 1))))) (len h))` | accepted |
 | `h (H.init &a 1)] (do (while c (let [d [3] i (H.init &d 1)] (do (set! i h) (len i)))) (len h))` | accepted |
 
-In place nobody would notice, and raw memory does not know.
+A setter with `!` and raw memory cannot take a reference: the owner would not know that it borrows.
 
 ```clojure
 (register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
@@ -717,7 +717,7 @@ In place nobody would notice, and raw memory does not know.
 | `hs [(H.init &a 1)]] (do (Array.aset! &hs 0 (H.init &b 1)) 0)` | `holds a reference, cannot be used here: H` |
 | `hs [(H.init &a 1)]] (len (Pointer.get (Array.unsafe-raw &hs) 0))` | `holds a reference, cannot be used here: H` |
 
-Closures: the same, although the type does not show it.
+The same holds for closures, although their type does not show what they hold.
 
 ```clojure
 (register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
@@ -755,7 +755,7 @@ ___
 | `(deftype H [r (Ref Int)]) (def x (static H 4))` | `holds a reference, cannot be used here: H` |
 | `(deftype H [r (Ref H) p (Ptr H)]) (defn f [h] @(H.r &h))` | accepted |
 
-So do instances of a generic type, if a type argument or a field does.
+An instance of a generic type holds a reference too, if a type argument or a field does.
 
 ```clojure
 (register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
@@ -778,8 +778,8 @@ So do instances of a generic type, if a type argument or a field does.
 | `bs [(Box.init (H.init &a))]] (do (Array.aset! &bs 0 (Box.init (H.init &b))) 0)` | `holds a reference, cannot be used here: (Box H)` |
 | `bs [(Box.init 1)]] (do (Array.aset! &bs 0 (Box.init 2)) 0)` | accepted |
 
-C can return a pointer to any byte of what it gets. A call would not know, so the function
-cannot be registered.
+C can return a pointer to any byte of what it gets. The compiler would not know that at a call, so
+the function cannot be registered.
 
 ```clojure
 ___
@@ -948,7 +948,7 @@ ___
 | `(defmacro implement [x] x)` | `already defined: implement` |
 | `(ends T) (defn main [] (let [t (T.init 1) u @&t] 0))` | `cannot copy T, as T has a drop function` |
 
-A copy would be dropped too, so there is none of a value that has such a type anywhere inside, unless behind a reference.
+A copy would be dropped too. So a value that has such a type anywhere inside cannot be copied, unless it is behind a reference.
 
 ```clojure
 (include "std/std.slarp") (deftype T [n Int]) (defn end [x] ()) (implement drop T end)
@@ -975,7 +975,7 @@ ___))
 | `(do (Array.aset! &[t] 0 (T.init 2)) 0)` | `needs an owner, cannot be used here: T` |
 | `(do (Pointer.get (Array.unsafe-raw &[t]) 0) 0)` | `needs an owner, cannot be used here: T` |
 
-In a generic function that is so for each type it is used with.
+In a generic function, this is checked for each type it is used with.
 
 ```clojure
 (include "std/std.slarp") (deftype T [n Int]) (defn end [x] ()) (implement drop T end)
@@ -1042,7 +1042,7 @@ x.slarp:6: error: cannot copy (Array H), as x.slarp:5 makes a (Fn [] Int) that h
 (defn main [] (let [t (T.init 1) h (fn [x] (+ x @(T.n &t))) k (fn [] 1) c @&k] (+ (c) (h 1))))
 ```
 
-Nor can a pattern take out a part that is moved: the drop function would find a hole. What is plain is copied, and what holds the value can be taken apart.
+A pattern cannot move a part out of such a value either: the drop function would find a hole. It can copy a plain part, and take apart what holds the value.
 
 ```clojure
 (include "std/std.slarp") (deftype S None (Some [Int (Array Int)])) (defn end [x] ()) (implement drop S end)
@@ -1057,7 +1057,7 @@ Nor can a pattern take out a part that is moved: the drop function would find a 
 | `(match-ref &s (S.Some _ xs) (Array.length xs) _ 0)` | accepted |
 | `(match (O.Has 1 s) (O.Has n t) n)` | accepted |
 
-C gets no such value, and gives none.
+C cannot take or return such a value.
 
 ```clojure
 (include "std/std.slarp") (deftype T [n Int]) (defn end [x] ()) (implement drop T end)
@@ -1071,7 +1071,7 @@ C gets no such value, and gives none.
 | `(Fn [(Maybe T)] Unit)` | `C cannot take or return what has a drop function: (Maybe T)` |
 | `(Fn [(Ref T) (Ptr T)] Unit)` | accepted |
 
-A drop function may look at what the value borrows. So that has to stay until the value is dropped, also if that is in one branch only, or in a later round of a loop. `T` has a drop function and `P` has not.
+A drop function may look at what the value borrows. So what it borrows has to stay until the value is dropped, also if that happens in one branch only, or in a later round of a loop. `T` has a drop function and `P` has not.
 
 ```clojure
 (include "std/std.slarp") (deftype T [r (Ref (Array Int))]) (defn end [t] (do (Array.length @(T.r t)) ())) (implement drop T end)
@@ -1105,7 +1105,7 @@ ___))
 
 ## Inference
 
-Without a `sig` there is no code generation to report first, so inference does.
+Without a `sig`, code generation does not run before inference, so inference reports the error.
 
 ```clojure
 ___
@@ -1225,7 +1225,7 @@ x.slarp:2: error: unknown function: P.y
 
 ## A sig is checked
 
-Not widened or narrowed.
+The body has to fit the `sig` as it is written: the compiler does not make a `sig` wider or narrower.
 
 ```clojure
 ___
@@ -1333,7 +1333,7 @@ x.slarp:3: error: endless instances, polymorphic recursion: f
 
 ## The allocator
 
-`alloc` and `dealloc` are inferred, but have to come out concrete.
+The types of `alloc` and `dealloc` are inferred, but may not come out generic.
 
 ```clojure
 (sig f (Fn [Int] (Fn [] Int)))
@@ -1356,7 +1356,7 @@ x.slarp:2: error: Array needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr 
 
 ## Show
 
-It takes a reference, or a value that owns nothing. Anything else it would use up.
+`show` takes a reference, or a value that owns nothing. It would use up any other value.
 
 ```clojure
 (include "std/std.slarp") (deftype P [x Int]) (deftype S [xs (Array Int)])
@@ -1378,7 +1378,7 @@ ___
 | `(defn main [] (Array.length &(show [])))` | `cannot infer type, use the` |
 | `(defn main [] (Array.length &(Array.map &[1] show)))` | `unbound symbol: show` |
 
-The text is an array.
+The text that `show` gives is an array.
 
 ```clojure
 (defn main [] (let [text
@@ -1390,7 +1390,7 @@ The text is an array.
 x.slarp:2: error: Array needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)
 ```
 
-A program can have a `show` of its own, with a type of its own, and then that is what it means.
+A program can define its own `show`, with another type, and then the name means that one.
 
 ```clojure
 ___
@@ -1481,7 +1481,7 @@ x.slarp:2: error: registered with another type than: a
 
 ## main
 
-It is called by the system, whatever inference makes of it.
+The system calls `main`, whatever type inference gives it.
 
 ```clojure
 ___
@@ -1631,7 +1631,7 @@ ___
 | --- | --- |
 | `(private x) (def x 1)` | `private outside a module` |
 
-A local is not the private name that a module in use has. Nor is a type, or the word that begins a top-level form.
+A local does not mean the private name that a module in use has. Neither does a type, or the word that begins a top-level form.
 
 ```clojure
 ___
@@ -1710,7 +1710,7 @@ ___
 x.slarp:2: error: private: M.m
 ```
 
-Private is for the module that says so, whatever is in the name.
+A name is private to the module that says so, whatever the name looks like.
 
 ```clojure
 ___
@@ -1729,7 +1729,7 @@ ___
 x.slarp:2: error: private: M.In.a
 ```
 
-And it counts from the start, also inside a do.
+`private` also holds for code that comes before it, and when it stands in a `do`.
 
 ```clojure
 (M.m)
@@ -2038,7 +2038,7 @@ ___
 | `(defn f [] Door.Key)` | `private: Door.Key` |
 | `(defmodule Door (defn copy-of [k] (Key.init @(Key.number k))))` | accepted |
 
-A sum is one too: nobody else sees which variant it is.
+A sum can be opaque too: nobody else sees which variant it is.
 
 ```clojure
 (defmodule Door (opaque State) (deftype State Open (Shut [Int])) (defn shut [] (State.Shut 1)))
@@ -2127,7 +2127,7 @@ ___
 x.slarp:1: error: sealed: Bank
 ```
 
-Two that say so are outside each other.
+Two sealed modules are outside each other.
 
 ```clojure
 (defmodule Bank (sealed) (def balance 100))
@@ -2138,7 +2138,7 @@ Two that say so are outside each other.
 x.slarp:1: error: sealed: Bank
 ```
 
-Only the module that says so is sealed, and inside it that holds too.
+Only the module that says so is sealed. That also holds for a module inside another one.
 
 ```clojure
 ___
@@ -2307,7 +2307,7 @@ ___
 | `(defn write [] 1) (defmodule Own (defn main [] 1) (defn alloc [] 2))` | accepted |
 | `(include-safe "../../tests/include/one.slarp") (defn f [] one)` | accepted |
 
-The library has such functions too.
+The library also has functions that reach memory, and safe code cannot use those either.
 
 ```clojure
 (include "std/std.slarp") (include "std/process.slarp")
@@ -2452,7 +2452,7 @@ Safe code does not decide what trusted code writes either.
 | `(defmacro m [] (dyn)) (defn f [] (m))` | `trusted code cannot call a macro of safe code: dyn, in macro Host.m from x.slarp:2` |
 | `(defn f [] (Lib.f (Pointer.get "abc" 0)))` | accepted |
 
-Who includes a file decides, also about what that file includes, and wherever the form stands.
+The file that includes another decides whether that is safe code, also for what that one includes, and wherever the form stands.
 
 ```clojure
 (include-safe "plugin.slarp")
@@ -2768,7 +2768,7 @@ x.slarp:1: error: unbound symbol: nope, in macro m from x.slarp:2
 x.slarp:1: error: unknown function: nope, in macro m from x.slarp:2
 ```
 
-A macro body can make a call of a macro, not call one.
+The body of a macro can return a call of a macro, but it cannot call one.
 
 ```clojure
 (defmacro one [] 1) (defmacro m [] (one))
@@ -2900,7 +2900,7 @@ x.slarp:3: error: nested too deeply, in macro m from x.slarp:3
 (defn main [] (m))
 ```
 
-A macro can go on for long, but not without end: a thousand times into itself, about as deep in a defndynamic, and ten million forms.
+A macro can go on for long, but not without end. The limits are a thousand calls of itself, about as many inside each other in a `defndynamic`, and ten million forms.
 
 ```clojure
 (defmacro m [n] (if (= n 0) 7 `(m %(- n 1))))
@@ -3035,7 +3035,7 @@ ___
 | --- | --- |
 | `(defmacro m [] (cond false 42 true 5 0)) (defn main [] (m))` | accepted |
 
-A number is one that can be written.
+A number that a macro makes has to be one that you could write.
 
 ```clojure
 (defmacro m [] (+ 999999999999999999 1))
@@ -3243,7 +3243,7 @@ x.slarp:2: error: unknown function: nope
 x.slarp:2: error: unknown string escape
 ```
 
-Also as the value of a global, or the size of its room.
+A macro can also make the value of a global, or the size of a `static`.
 
 ```clojure
 (defmacro m [] 42) (def x (m)) (def y (static Int (m))) (defmacro room [n] `(static Byte %n))
@@ -3466,7 +3466,7 @@ A built-in form is that also where a local of a macro has its name, and so are t
 (defmacro m [] `(let [true 1] (if true 1 0))) (defn main [] (m))
 ```
 
-Nor what another macro means by it.
+A local of a macro is not what another macro means by that name either.
 
 ```clojure
 (defmacro inner [x] `(let [t 1] (+ t %x))) (defmacro outer [] `(let [t true] (inner (if t 1 0))))
@@ -3477,7 +3477,7 @@ Nor what another macro means by it.
 (defmacro deff [name] `(defn %name [x] (+ x 1))) (deff f) (defn main [] (f 1))
 ```
 
-Also when the macro is made by a macro: what its maker was given stays the caller's.
+The same holds when a macro makes the macro: what its maker was given still belongs to the caller.
 
 ```clojure
 (def t true) (defmacro gen [n e] `(defmacro %n [] '(let [t 1] (if %e t 0))))
@@ -3494,7 +3494,7 @@ Also when the macro is made by a macro: what its maker was given stays the calle
 x.slarp:3: error: unbound symbol: secret
 ```
 
-Nor does it mean a local where the new macro is called, and the locals of the new macro are not its own.
+What the maker was given does not mean a local where the new macro is called either, nor a local of the new macro.
 
 ```clojure
 (def rate 3) (defmacro mk [name form] `(defmacro %name [] '%form)) (mk getrate rate)
@@ -3632,7 +3632,7 @@ ___
 | `(defmodule M (defmodule Set (def n true)) (Lib.mk))` | accepted |
 | `(Lib.mk) (defn main [] Lib.n)` | `main must be (Fn [] Int) or (Fn [Int (Ptr (Ptr Byte))] Int), got (Fn [] Bool)` |
 
-Whatever it is: a type, a macro, or a C function.
+That holds for whatever it defined: a type, a macro, or a C function.
 
 ```clojure
 ___
@@ -3644,7 +3644,7 @@ ___
 | `(defmodule Lib (defmacro v [] true) (defmacro mk [] '(do (defmacro v [] 1) (defn g [] (+ 1 (v)))))) (Lib.mk)` | accepted |
 | `(defmodule Lib (defn labs [x] true) (defmacro mk [] '(do (register labs (Fn [Int] Int)) (defmodule Sub (defn g [] (+ 1 (labs -4))))))) (Lib.mk)` | accepted |
 
-A built-in type is still that.
+A built-in type still means the built-in type.
 
 ```clojure
 ___
@@ -3827,7 +3827,7 @@ ___
 | `(defmacro m [x] (if (int? x) true 1)) (defn main [] (m 2u8))` | accepted |
 | `(defmacro m [x] (+ x 1)) (defn main [] (m 1.5))` | `bad argument in macro: +, in macro m from x.slarp:1` |
 
-And it can be all that a macro makes.
+Such a number can also be all that a macro makes.
 
 ```clojure
 (include "std/std.slarp") (defmacro half [] 1.5) (defmacro small [x] (if (= x 0) 2u8 -7i16)) (defmacro long [] 3i64)
@@ -3853,7 +3853,7 @@ ___
 
 ## Volatile
 
-Takes what `Pointer.get` and `Pointer.set!` take.
+The volatile forms take what `Pointer.get` and `Pointer.set!` take.
 
 ```clojure
 (def s (static Int 4))
@@ -3940,7 +3940,7 @@ ___
 | `(asm nop)` | `asm needs its text in quotes` |
 | `(asm "\q")` | `unknown string escape` |
 
-With a `sig`, making the code comes first.
+With a `sig`, code generation comes first, so that reports the error.
 
 ```clojure
 (sig main (Fn [] Int))
@@ -3956,7 +3956,7 @@ With a `sig`, making the code comes first.
 | `(asm "x" "=r,r" 1u8)` | `expected Int, got Byte` |
 | `(asm "x" "~{x1}")` | `expected Int, got Unit` |
 
-Also where no code is made of it.
+The operands are also checked in a generic function that is never used.
 
 ```clojure
 (defn unused [x] (do ___ x))
