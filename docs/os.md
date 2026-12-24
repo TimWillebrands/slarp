@@ -376,6 +376,14 @@ These are times of the same source, made by LLVM and by this back end. The first
   without page tables, but it is slower. [WASM-4](https://wasm4.org/docs/) would be a small way to try that: 160 by 160 pixels and four colours.
 - **An app with a high rank that never waits.** It could get a limit for the time that it may use, but who sets that?
 - **No memory left.** Now `Array.push-back` stops the program. A kernel should refuse the app that asked.
+- **Fixed or dynamic memory for an app.** The console in `apps/tic80` [has all its memory from the start](../apps/tic80/README.md#another-system) and never
+  allocates. Only its hosts do. That suits an app that knows its maximum, such as a game, an emulator or a driver. For the shell and the compiler the input
+  decides how much they need. Fixed memory could be what an app gets by default, and dynamic memory a mode that it starts in. Now all apps have `malloc`.
+  This is about apps: Slarp and the kernel keep allocating.
+- **A limit on the memory of an app.** It could get that when it starts, next to what `etc/gives` says, and the kernel would give no more. That works for fixed
+  and for dynamic memory, and it is how a game would get [its 2 MB](#a-fantasy-console).
+- **A program that cannot allocate.** With a mark for that, the compiler would reject everything that does. Nothing checks it now: with the first version of Lua
+  in `apps/tic80`, two closures brought in `malloc`, and all tests passed.
 - **Taking back.** Can `shell` take the screen away from a renderer that still runs, and from all that the renderer gave it to?
 - **Devices that write to memory by themselves.** A driver as an app has page tables around it, but its device may not. What does the Pi 4 have for that?
 - **Who can change what the system starts.** `bin` and `etc/gives` are ordinary files now. A program that you start in the folder of everything can write in them.
