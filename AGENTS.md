@@ -2,6 +2,7 @@
 
 Read `README.md` for the layout. Before you write Slarp, read `docs/cheatsheet.md`: it is not Carp or Clojure.
 Before you change the compiler, read `docs/compiler.md`. Other topics are listed in `docs/README.md`.
+Slarp is meant for an operating system. `.agents/northstar.md` says where that goes and what the design is now.
 
 ## Check your work
 
