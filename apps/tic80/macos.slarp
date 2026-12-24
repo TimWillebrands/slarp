@@ -1,0 +1,129 @@
+#!/usr/bin/env slarp
+; Play a cartridge in a window of macOS: slarp macos.slarp cart.tic
+;
+; The arrows, Z X A S for the buttons A B X Y, and Escape to stop. There is nothing here but
+; messages to AppKit.
+
+(include "host.slarp")
+
+(register dlopen (Fn [(Ptr Byte) Int32] Int))
+(register nanoseconds (Fn [Int32] Int) "clock_gettime_nsec_np")
+(register unix-time (Fn [Int] Int) "time")
+(register get-class (Fn [(Ptr Byte)] Int) "objc_getClass")
+(register selector (Fn [(Ptr Byte)] Int) "sel_registerName")
+(register pool-push (Fn [] Int) "objc_autoreleasePoolPush")
+(register pool-pop (Fn [Int] Unit) "objc_autoreleasePoolPop")
+; On arm64 integers and floats have registers of their own. So one type does for every message: what a method
+; does not ask for, it does not see. The result is an Int, or not looked at.
+(register send-any (Fn [Int Int Int Int Int Int Float64 Float64 Float64 Float64] Int) "objc_msgSend")
+
+(defn send4 [to what a b c d] (send-any to (selector what) a b c d 0.0 0.0 0.0 0.0))
+(defn send [to what a] (send4 to what a 0 0 0))
+(defn text [s] (send (get-class "NSString") "stringWithUTF8String:" (Pointer.address s)))
+(defn yes? [n] (/= (bit-and n 255) 0))
+
+(def numbers (static Float64 4))
+; A point or a rectangle does not fit in that result. It comes as an object, that then writes it here.
+(defn ask-numbers [of name bytes]
+  (do (send4 (send of "valueForKey:" (text name)) "getValue:size:" (Pointer.address numbers) bytes 0 0) ()))
+
+(def down (static Bool 128))                   ; the keys, by their number in macOS
+(def quit false)
+
+(defn open-window [path]
+  (let [app (send (get-class "NSApplication") "sharedApplication" 0)
+        window (send-any (send (get-class "NSWindow") "alloc" 0) (selector "initWithContentRect:styleMask:backing:defer:")
+                         15 2 0 0 0.0 0.0 960.0 544.0)          ; with a title, and it can close, shrink and grow
+        view (send window "contentView" 0) layer (send (get-class "CALayer") "layer" 0)]
+    (do (send app "setActivationPolicy:" 0)
+        (send layer "setMagnificationFilter:" (text "nearest"))
+        (send layer "setContentsGravity:" (text "resizeAspect"))
+        (send view "setLayer:" layer)
+        (send view "setWantsLayer:" 1)
+        (send window "setReleasedWhenClosed:" 0)
+        (send window "setBackgroundColor:" (send (get-class "NSColor") "blackColor" 0))
+        (send-any window (selector "setContentAspectRatio:") 0 0 0 0 240.0 136.0 0.0 0.0)
+        (send window "setTitle:" (send (text path) "lastPathComponent" 0))
+        (send window "center" 0)
+        (send window "makeKeyAndOrderFront:" 0)
+        (send app "finishLaunching" 0)
+        (send app "activateIgnoringOtherApps:" 1)
+        window)))
+
+(defn show-picture [layer]
+  (let [bytes (Host.picture) transaction (get-class "CATransaction")
+        data (send4 (get-class "NSData") "dataWithBytes:length:" (Pointer.address (Array.unsafe-raw &bytes)) (Array.length &bytes) 0 0)]
+    (do (send transaction "begin" 0)
+        (send transaction "setDisableActions:" 1)               ; or it fades from one to the next
+        (send layer "setContents:" (send (send (get-class "NSBitmapImageRep") "imageRepWithData:" data) "CGImage" 0))
+        (send transaction "commit" 0)
+        ())))
+
+; Wait for `seconds` or until something happens. False if nothing did.
+(defn next-event [app seconds]
+  (let [until (send-any (get-class "NSDate") (selector "dateWithTimeIntervalSinceNow:") 0 0 0 0 seconds 0.0 0.0 0.0)
+        event (send4 app "nextEventMatchingMask:untilDate:inMode:dequeue:" -1 until (text "kCFRunLoopDefaultMode") 1)
+        kind (if (= event 0) 0 (send event "type" 0))]
+    (do (if (or (= kind 10) (= kind 11))                        ; a key goes down or up
+          (let [key (bit-and (send event "keyCode" 0) 127) command (bit-and (send event "modifierFlags" 0) 0x100000)]
+            (do (Pointer.set! down key (and (= kind 10) (= command 0)))
+                (when (and (= kind 10) (or (= key 53) (and (/= command 0) (or (= key 12) (= key 13))))) (set! quit true))))
+          (when (/= event 0) (do (send app "sendEvent:" event) ())))
+        (/= event 0))))
+
+(defn bit-if [test n] (if test n 0))
+(defn key? [n] (Pointer.get down n))
+
+(defn pads []
+  (bit-or (bit-or (bit-or (bit-if (key? 126) 1) (bit-if (key? 125) 2)) (bit-or (bit-if (key? 123) 4) (bit-if (key? 124) 8)))
+          (bit-or (bit-or (bit-if (key? 6) 16) (bit-if (key? 7) 32)) (bit-or (bit-if (key? 0) 64) (bit-if (key? 1) 128)))))
+
+; The first four keys that are down, 8 bits each.
+(defn keys []
+  (let [characters "asdfhgzxcv~bqweryt123465=97-80]ou[ip\nlj'k;\\,/nm.\t `" all 0 n 0
+        flags (send (get-class "NSEvent") "modifierFlags" 0)]
+    (do (for [i 0 128]
+          (when (and (key? i) (< n 4))
+            (let [key (cond (< i 51) (Host.key-of (Pointer.get characters i))
+                            (= i 51) 51 (= i 126) 58 (= i 125) 59 (= i 123) 60 (= i 124) 61 0)]
+              (when (> key 0) (do (set! all (bit-or all (bit-shift-left key (* 8 n)))) (set! n (+ n 1)))))))
+        (for [i 0 3]                                            ; shift, control and option: 64, 63 and 65
+          (when (and (< n 4) (/= (bit-and flags (bit-shift-left 0x20000 i)) 0))
+            (do (set! all (bit-or all (bit-shift-left (cond (= i 0) 64 (= i 1) 63 65) (* 8 n)))) (set! n (+ n 1)))))
+        all)))
+
+(defn mouse [window view]
+  (let [buttons (send (get-class "NSEvent") "pressedMouseButtons" 0) wide 0.0 high 0.0]
+    (do (ask-numbers view "bounds" 32)
+        (set! wide (Pointer.get numbers 2)) (set! high (Pointer.get numbers 3))
+        (ask-numbers window "mouseLocationOutsideOfEventStream" 16)
+        (let [x (Int.max 0 (Int.min 239 (cast Int (/ (* 240.0 (Pointer.get numbers 0)) wide))))
+              y (Int.max 0 (Int.min 135 (cast Int (/ (* 136.0 (- high (Pointer.get numbers 1))) high))))]
+          (bit-or (bit-or (+ x 8) (bit-shift-left (+ y 4) 8))
+                  (bit-shift-left (bit-or (bit-and buttons 1) (bit-or (bit-if (/= (bit-and buttons 4) 0) 2)
+                                                                      (bit-if (/= (bit-and buttons 2) 0) 4))) 16))))))
+
+(defn play [path]
+  (let [window (open-window path) app (send (get-class "NSApplication") "sharedApplication" 0)
+        view (send window "contentView" 0) layer (send view "layer" 0)
+        frame 16666667 start (nanoseconds 8i32) next start]
+    (do (while (and (not quit) (= Console.over 0))
+          (let [pool (pool-push) left (- next (nanoseconds 8i32))]
+            (do (if (> left 0)
+                  (do (next-event app (/ (cast Float64 left) 1.0e9)) ())
+                  (do (while (next-event app 0.0) ())
+                      (unless (yes? (send app "isActive" 0)) (for [i 0 128] (Pointer.set! down i false)))
+                      (Console.frame (pads) (mouse window view) (keys) (/ (cast Float64 (- (nanoseconds 8i32) start)) 1.0e6) (unix-time 0))
+                      (show-picture layer)
+                      (set! next (if (< left -100000000) (nanoseconds 8i32) (+ next frame)))    ; too late: do not catch up
+                      (unless (yes? (send window "isVisible" 0)) (set! quit true))))
+                (pool-pop pool)))))))
+
+(sig main (Fn [Int (Ptr (Ptr Byte))] Int))
+(defn main [argc argv]
+  (do (asm ".linker_option \"-lobjc\"")
+      (cond (/= (Int.from-c-int argc) 2) (do (eprint "macos.slarp cart.tic\n") 2)
+            (= (dlopen "/System/Library/Frameworks/AppKit.framework/AppKit" 1i32) 0) (do (eprint "there is no AppKit\n") 1)
+            (not (Host.load (Pointer.get argv 1))) 1
+            (do (play (Pointer.get argv 1))
+                (if (Host.well? (Pointer.get argv 1)) 0 1)))))
