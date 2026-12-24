@@ -1,0 +1,506 @@
+; Work out what is known already, and make nothing twice. It goes through the blocks in order, so what a value is made of
+; was looked at before. For each value there are three questions: does a rule say what it is, was the same thing made
+; on every way to here, and if it is a load, what was last seen or written at that address?
+(defmodule Simplify
+  (use Text)
+  (use Graph)
+
+  (def changed false)                  ; blocks lead to somewhere else now
+
+  ; ------------------------------------------------------------ what is known in a part of the blocks
+
+  ; Behind a branch its condition is known: there the value is another one, in all blocks that lie behind it.
+  (def most-facts 200000)
+  (column fact-list Int32 200000)
+  (column fact-next Int32 200000)
+  (column fact-block Int32 200000)
+  (column fact-value Int32 200000)
+  (def facts 0)
+  (column has-facts Int32 200000)     ; in which round
+  (def round 0)
+  (sig learn (Fn [Int Int Int] Unit))
+  (defn learn [x is-now b]
+    (when (not (is-number x))
+      (do (check-room facts most-facts)
+          (set-fact-block! facts b) (set-fact-value! facts is-now)
+          (set-fact-next! facts (if (= (has-facts x) round) (fact-list x) -1))
+          (set-fact-list! x facts) (set-has-facts! x round)
+          (set! facts (+ facts 1))
+          (let [on (= (num is-now) 1)]
+            (cond (and (is x Op.xor) (is-number (two x))) (when (= (num (two x)) 1) (learn (one x) (number (- 1 (num is-now))) b))
+                  (and (is x Op.and-op) on) (when (and (= (may (one x)) 1) (= (may (two x)) 1)) (do (learn (one x) is-now b) (learn (two x) is-now b)))
+                  (and (is x Op.or-op) (not on)) (do (learn (one x) is-now b) (learn (two x) is-now b))
+                  (all-of (is x Op.compare) on (= (num x) Code.eq) (is-number (two x))) (when (not (is-number (one x))) (learn-value (one x) (two x) b))
+                  ())))))
+  (sig learn-value (Fn [Int Int Int] Unit))
+  (defn learn-value [x n b]
+    (do (check-room facts most-facts)
+        (set-fact-block! facts b) (set-fact-value! facts n)
+        (set-fact-next! facts (if (= (has-facts x) round) (fact-list x) -1))
+        (set-fact-list! x facts) (set-has-facts! x round)
+        (set! facts (+ facts 1))))
+  ; What v is for an instruction in block b.
+  (sig known-in (Fn [Int Int] Int))
+  (defn known-in [v b]
+    (let [x (real v)]
+      (if (or (< x 0) (/= (has-facts x) round))
+        x
+        (let [f (fact-list x) found -1]
+          (do (while (and (>= f 0) (< found 0)) (do (when (Shape.leads (fact-block f) b) (set! found (fact-value f))) (set! f (fact-next f))))
+              (if (>= found 0) found x))))))
+
+  ; What x is for who comes to b straight from p: the branch there tells something too.
+  (sig known-on-way (Fn [Int Int Int] Int))
+  (defn known-on-way [v p b]
+    (let [x (known-in v p)]
+      (if (or (not (is (bottom p) Op.branch)) (= (yes p) (no p)))
+        x
+        (let [c (one (bottom p)) on (if (= (yes p) b) 1 0)]
+          (cond (= x c) (number on)
+                (all-of (is x Op.xor) (= (one x) c) (is-number (two x)) (= (may c) 1)) (number (bit-xor on (num (two x))))
+                (all-of (= on 1) (is c Op.compare) (= (num c) Code.eq) (= (one c) x) (is-number (two c))) (two c)
+                x)))))
+
+  ; ------------------------------------------------------------ the bits that a value may have
+
+  (sig low (Fn [Int] Int))
+  (defn low [n] (if (>= n 64) -1 (- (bit-shift-left 1 n) 1)))
+  (sig all-bits (Fn [Int] Int))
+  (defn all-bits [v] (if (= (type v) Type.i32) 0xFFFFFFFF -1))
+  ; All bits up to the highest one of n.
+  (sig filled (Fn [Int] Int))
+  (defn filled [n]
+    (let [x n i 1] (do (while (< i 64) (do (set! x (bit-or x (if (< x 0) -1 (bit-shift-right x i)))) (set! i (* i 2)))) x)))
+
+  (sig may (Fn [Int] Int))
+  (defn may [v] (may-below v 6))
+  (sig may-below (Fn [Int Int] Int))
+  (defn may-below [v levels]
+    (let [o (op v) full (all-bits v) deeper (- levels 1)]
+      (cond (= o Op.number) (num v)
+            (or (= o Op.compare) (= o Op.fcompare)) 1
+            (= o Op.load) (if (< (num v) 8) (low (* 8 (num v))) -1)
+            (= levels 0) full
+            (= o Op.and-op) (bit-and (may-below (one v) deeper) (may-below (two v) deeper))
+            (or (= o Op.or-op) (= o Op.xor)) (bit-or (may-below (one v) deeper) (may-below (two v) deeper))
+            (and (= o Op.shl) (is-number (two v))) (bit-and full (bit-shift-left (may-below (one v) deeper) (num (two v))))
+            (and (= o Op.shr) (is-number (two v))) (bit-and (bit-shift-right (may-below (one v) deeper) (num (two v))) (low (- 64 (num (two v)))))
+            (= o Op.choose) (bit-or (may-below (two v) deeper) (may-below (three v) deeper))
+            (= o Op.phi) (let [i 0 all 0]
+                           (if (> (size v) 8)
+                             full
+                             (do (while (and (< i (size v)) (/= all -1)) (do (set! all (bit-or all (may-below (nth v i) (Int.max 0 (- levels 3))))) (set! i (+ i 2)))) all)))
+            (= o Op.add) (let [a (may-below (one v) deeper) b (may-below (two v) deeper)]
+                           (if (any-of (< a 0) (< b 0) (> (bit-or a b) 0x3FFFFFFFFFFFFFFF)) full (bit-and full (filled (+ (filled a) (filled b))))))
+            (= o Op.urem) (if (is-number (two v)) (filled (num (two v))) full)
+            (or (= o Op.umin) (= o Op.umax)) (filled (bit-or (may-below (one v) deeper) (may-below (two v) deeper)))
+            full)))
+  ; Is v, seen as a number of type t, 0 or more? Its own type may be the wider one.
+  (sig is-positive (Fn [Int Int] Bool))
+  (defn is-positive [t v] (= (bit-and (may v) (if (= t Type.i32) (bit-not 0x7FFFFFFF) (bit-shift-left 1 63))) 0))
+
+  ; ------------------------------------------------------------ numbers
+
+  (sig trim (Fn [Int Int] Int))
+  (defn trim [t n] (if (= t Type.i32) (bit-and n 0xFFFFFFFF) n))
+  (sig with-sign (Fn [Int Int] Int))
+  (defn with-sign [t n] (if (= t Type.i32) (cast Int (cast Int32 n)) n))
+  (sig holds (Fn [Int Int Int Int] Bool))
+  (defn holds [c t x y]
+    (let [a (with-sign t x) b (with-sign t y) u (cast UInt64 x) w (cast UInt64 y)]
+      (cond (= c Code.eq) (= x y) (= c Code.ne) (/= x y) (= c Code.lt) (< a b) (= c Code.le) (<= a b) (= c Code.gt) (> a b)
+            (= c Code.ge) (>= a b) (= c Code.lo) (< u w) (= c Code.ls) (<= u w) (= c Code.hi) (> u w) (>= u w))))
+
+  (def can-count true)
+  (sig count (Fn [Int Int Int Int] Int))
+  (defn count [o t x y]
+    (let [a (with-sign t x) b (with-sign t y) n (bit-and y (if (= t Type.i32) 31 63))]
+      (do (set! can-count true)
+          (trim t
+            (cond (= o Op.add) (+ x y) (= o Op.sub) (- x y) (= o Op.mul) (* x y)
+                  (= o Op.and-op) (bit-and x y) (= o Op.or-op) (bit-or x y) (= o Op.xor) (bit-xor x y)
+                  (= o Op.shl) (bit-shift-left x n)
+                  (= o Op.shr) (cast Int (bit-shift-right (cast UInt64 x) (cast UInt64 n)))
+                  (= o Op.sar) (bit-shift-right a n)
+                  (= o Op.smax) (if (> a b) x y) (= o Op.smin) (if (< a b) x y)
+                  (= o Op.umax) (if (> (cast UInt64 x) (cast UInt64 y)) x y) (= o Op.umin) (if (< (cast UInt64 x) (cast UInt64 y)) x y)
+                  (any-of (= b 0) (= b -1)) (do (set! can-count false) 0)
+                  (= o Op.sdiv) (/ a b) (= o Op.srem) (mod a b)
+                  (= o Op.udiv) (cast Int (/ (cast UInt64 x) (cast UInt64 y))) (cast Int (mod (cast UInt64 x) (cast UInt64 y))))))))
+
+  ; ------------------------------------------------------------ was it made before?
+
+  (def table-size 262144)
+  (column bucket Int32 262144)
+  (column bucket-round Int32 262144)
+  (column chain Int32 200000)
+  (sig find-equal (Fn [Int] Int))
+  (defn find-equal [v]
+    (let [all (+ (* 31 (+ (* 31 (+ (* 31 (+ (op v) (* 8 (type v)))) (one v))) (two v))) (+ (three v) (* 7 (num v))))
+          h (bit-and (bit-xor all (bit-shift-right all 15)) (- table-size 1))
+          x (if (= (bucket-round h) round) (bucket h) -1) found -1]
+      (do (while (and (>= x 0) (< found 0))
+            (do (when (all-of (= (op x) (op v)) (= (one x) (one v)) (= (two x) (two v)) (= (three x) (three v)) (= (num x) (num v)) (= (type x) (type v)))
+                  (when (Shape.leads (home x) (home v)) (set! found x)))
+                (set! x (chain x))))
+          (when (< found 0)
+            (do (set-chain! v (if (= (bucket-round h) round) (bucket h) -1)) (set-bucket! h v) (set-bucket-round! h round)))
+          found)))
+
+  ; ------------------------------------------------------------ rules
+
+  (def now 0)                          ; new instructions come right before this one
+
+  ; A new value, that goes by the same rules.
+  (sig fresh (Fn [Int Int Int Int Int] Int))
+  (defn fresh [o t x y n] (let [v (value o t x y -1 n)] (do (before now v) (settle v))))
+
+  ; v becomes another instruction, that the rules look at again.
+  (sig become (Fn [Int Int Int Int Int] Int))
+  (defn become [v o x y n] (do (set-op! v o) (set-one! v x) (set-two! v y) (set-num! v n) (improve v)))
+  (sig not-that (Fn [Int Int] Int))
+  (defn not-that [v x] (do (set-type! v Type.i64) (become v Op.xor x (number 1) 0)))
+
+  (sig is-by (Fn [Int Int] Bool))
+  (defn is-by [v o] (and (is v o) (is-number (two v))))
+  (sig swap (Fn [Int] Unit))
+  (defn swap [v] (let [x (one v)] (do (set-one! v (two v)) (set-two! v x))))
+
+  ; What v is instead, or -1 if it stays, perhaps as another instruction. What it uses is known already.
+  (sig improve (Fn [Int] Int))
+  (defn improve [v]
+    (let [o (op v)]
+      (do (when (any-of (= o Op.add) (= o Op.mul) (= o Op.and-op) (= o Op.or-op) (= o Op.xor) (and (>= o Op.smax) (<= o Op.umin)) (= o Op.fadd) (= o Op.fmul)
+                        (and (= o Op.compare) (= (num v) Code.eq)))
+            (when (any-of (and (is-number (one v)) (not (is-number (two v)))) (and (> (one v) (two v)) (not (is-number (two v))))) (swap v)))
+          (cond (and (>= o Op.add) (<= o Op.umin))
+                (let [x (one v) y (two v) n (num y) t (type v) c (is-number y)]
+                  (if (and c (is-number x))
+                    (let [r (count o t (num x) n)] (if can-count (number r) -1))
+                    (cond (= o Op.add) (improve-sum v x y n t c)
+                          (= o Op.sub) (improve-difference v x y n t c)
+                          (= o Op.mul) (improve-product v x y n t c)
+                          (= o Op.and-op) (improve-and v x y n t c)
+                          (= o Op.or-op) (cond (= x y) x (not c) -1 (= n 0) x (= n (all-bits v)) y (is-by x Op.or-op) (become v o (one x) (number (bit-or n (num (two x)))) 0) -1)
+                          (= o Op.xor) (cond (= x y) (number 0) (not c) -1 (= n 0) x (is-by x Op.xor) (become v o (one x) (number (bit-xor n (num (two x)))) 0) -1)
+                          (any-of (= o Op.shl) (= o Op.shr) (= o Op.sar)) (improve-shift v x y n t c)
+                          (any-of (= o Op.udiv) (= o Op.urem)) (improve-unsigned v x n c)
+                          (any-of (= o Op.sdiv) (= o Op.srem)) (improve-signed v x n t c)
+                          (= x y) x
+                          -1)))
+                (= o Op.compare) (improve-comparison v)
+                (= o Op.fcompare) (let [c (num v) x (one v) y (two v)]
+                                    (cond (= c Code.gt) (become v o y x Code.mi)
+                                          (= c Code.ge) (become v o y x Code.ls)
+                                          (= c Code.ne) (let [e (fresh o (type v) x y Code.eq)] (not-that v e))
+                                          -1))
+                (= o Op.sign)
+                (let [x (one v) bits (num v)]
+                  (cond (is-number x) (number (trim (type v) (bit-shift-right (bit-shift-left (num x) (- 64 bits)) (- 64 bits))))
+                        (= (bit-and (may x) (bit-not (low (- bits 1)))) 0) x
+                        (is-by x Op.and-op) (if (= (bit-and (num (two x)) (low bits)) (low bits)) (become v o (one x) -1 bits) -1)
+                        -1))
+                (= o Op.bits)
+                (let [x (one v)]
+                  (cond (is-number x) (if (>= (type v) Type.f32) (float-number (type v) (num x)) (number (num x)))
+                        (is x Op.bits) (if (= (type (one x)) (type v)) (one x) -1)
+                        -1))
+                (= o Op.choose) (improve-choice v)
+                (= o Op.phi) (only-one v)
+                -1))))
+
+  (sig improve-sum (Fn [Int Int Int Int Int Bool] Int))
+  (defn improve-sum [v x y n t c]
+    (cond (not c) (cond (all-of (is y Op.sub) (= (two y) x) (= (type y) t)) (one y)
+                        (all-of (is x Op.sub) (= (two x) y) (= (type x) t)) (one x)
+                        -1)
+          (= n 0) x
+          (and (is-by x Op.add) (= (type x) t)) (become v Op.add (one x) (number (trim t (+ n (num (two x))))) 0)
+          -1))
+  (sig improve-difference (Fn [Int Int Int Int Int Bool] Int))
+  (defn improve-difference [v x y n t c]
+    (cond c (become v Op.add x (number (trim t (- 0 n))) 0)
+          (= x y) (number 0)
+          (and (is x Op.add) (= (type x) t)) (cond (= (one x) y) (if (= t Type.i32) (become v Op.and-op (two x) (number 0xFFFFFFFF) 0) (two x))
+                                                   (= (two x) y) (if (= t Type.i32) (become v Op.and-op (one x) (number 0xFFFFFFFF) 0) (one x))
+                                                   -1)
+          -1))
+  (sig improve-product (Fn [Int Int Int Int Int Bool] Int))
+  (defn improve-product [v x y n t c]
+    (cond (not c) -1
+          (= n 0) y
+          (= n 1) x
+          (>= (Select.power n) 0) (become v Op.shl x (number (Select.power n)) 0)
+          (and (is-by x Op.mul) (= (type x) t)) (become v Op.mul (one x) (number (trim t (* n (num (two x))))) 0)
+          (and (is-by x Op.shl) (= (type x) t)) (become v Op.mul (one x) (number (trim t (bit-shift-left n (num (two x))))) 0)
+          -1))
+  (sig improve-and (Fn [Int Int Int Int Int Bool] Int))
+  (defn improve-and [v x y n t c]
+    (cond (= x y) x
+          (not c) -1
+          (= (bit-and (may x) (bit-not n)) 0) x
+          (= (bit-and (may x) n) 0) (number 0)
+          (is-by x Op.and-op) (become v Op.and-op (one x) (number (bit-and n (num (two x)))) 0)
+          (is x Op.or-op) (cond (= (bit-and (may (two x)) n) 0) (become v Op.and-op (one x) y 0)
+                                (= (bit-and (may (one x)) n) 0) (become v Op.and-op (two x) y 0)
+                                -1)
+          -1))
+  (sig improve-shift (Fn [Int Int Int Int Int Bool] Int))
+  (defn improve-shift [v x y n t c]
+    (let [o (op v) width (if (= t Type.i32) 32 64)]
+      (cond (not c) (if (and (is-by y Op.and-op) (= (bit-and (num (two y)) (- width 1)) (- width 1))) (become v o x (one y) 0) -1)
+            (= n 0) x
+            (or (< n 0) (>= n width)) (become v o x (number (bit-and n (- width 1))) 0)
+            (and (= o Op.sar) (is-positive t x)) (become v Op.shr x y 0)
+            (all-of (is-by x o) (= (type x) t) (/= o Op.sar)) (if (>= (+ n (num (two x))) width) (number 0) (become v o (one x) (number (+ n (num (two x)))) 0))
+            (= o Op.shr)
+            (cond (= (bit-and (bit-shift-right (may x) n) (low (- 64 n))) 0) (number 0)
+                  (all-of (is-by x Op.shl) (= (num (two x)) n) (= (type x) t)) (become v Op.and-op (one x) (number (low (- width n))) 0)
+                  (is x Op.or-op) (cond (= (bit-and (bit-shift-right (may (one x)) n) (low (- 64 n))) 0) (become v o (two x) y 0)
+                                        (= (bit-and (bit-shift-right (may (two x)) n) (low (- 64 n))) 0) (become v o (one x) y 0)
+                                        -1)
+                  -1)
+            -1)))
+  (sig improve-unsigned (Fn [Int Int Int Bool] Int))
+  (defn improve-unsigned [v x n c]
+    (let [k (if c (Select.power n) -1) divides (is v Op.udiv)]
+      (cond (< k 0) -1
+            divides (if (= k 0) x (become v Op.shr x (number k) 0))
+            (become v Op.and-op x (number (- n 1)) 0))))
+  ; Dividing rounds to 0: what is below that first gets n - 1 more.
+  (sig improve-signed (Fn [Int Int Int Int Bool] Int))
+  (defn improve-signed [v x n t c]
+    (let [k (if c (Select.power (with-sign t n)) -1) divides (is v Op.sdiv) width (if (= t Type.i32) 32 64)]
+      (cond (< k 0) (if (and c (is-positive t x)) (if (> (with-sign t n) 0) (do (set-op! v (if divides Op.udiv Op.urem)) -1) -1) -1)
+            (= k 0) (if divides x (number 0))
+            (is-positive t x) (do (set-op! v (if divides Op.udiv Op.urem)) (improve v))
+            (let [all-sign (fresh Op.sar t x (number (- width 1)) 0)
+                  more (fresh Op.shr t all-sign (number (- width k)) 0)
+                  sum (fresh Op.add t x more 0)]
+              (if divides
+                (become v Op.sar sum (number k) 0)
+                (become v Op.sub x (fresh Op.and-op t sum (number (trim t (bit-not (- n 1)))) 0) 0))))))
+
+  ; Every comparison becomes =, < or below, or the opposite of one of those. So the same question is the same value.
+  (sig improve-comparison (Fn [Int] Int))
+  (defn improve-comparison [v]
+    (let [c (num v) x (one v) y (two v) t (type v) n (num y) k (is-number y)
+          opposite (fn [d p q] (let [e (fresh Op.compare t p q d)] (not-that v e)))]
+      (cond (and k (is-number x)) (number (if (holds c t (num x) n) 1 0))
+            (= x y) (number (if (any-of (= c Code.eq) (= c Code.le) (= c Code.ge) (= c Code.ls) (= c Code.hs)) 1 0))
+            (= c Code.ne) (opposite Code.eq x y)
+            (= c Code.gt) (become v Op.compare y x Code.lt)
+            (= c Code.hi) (become v Op.compare y x Code.lo)
+            (= c Code.ge) (opposite Code.lt x y)
+            (= c Code.hs) (opposite Code.lo x y)
+            (= c Code.le) (opposite Code.lt y x)
+            (= c Code.ls) (opposite Code.lo y x)
+            (is-number x)                                              ; n < y is not (y < n + 1)
+            (let [a (num x)]
+              (cond (= c Code.lt) (if (= (with-sign t a) (if (= t Type.i32) 0x7FFFFFFF 0x7FFFFFFFFFFFFFFF)) (number 0) (opposite Code.lt y (number (trim t (+ a 1)))))
+                    (= c Code.lo) (cond (= a (all-bits v)) (number 0) (= a 0) (opposite Code.eq y x) (opposite Code.lo y (number (trim t (+ a 1)))))
+                    -1))
+            (not k) -1
+            (= c Code.eq)
+            (let [m (may x)]
+              (cond (/= (bit-and n (bit-not m)) 0) (number 0)
+                    (= m 1) (if (= n 1) x (not-that v x))
+                    (and (is-by x Op.add) (= (type x) t)) (become v Op.compare (one x) (number (trim t (- n (num (two x))))) c)
+                    (all-of (is-by x Op.and-op) (= n (num (two x))) (>= (Select.power n) 0)) (opposite Code.eq x (number 0))
+                    -1))
+            (= c Code.lo) (cond (= n 0) y
+                                (= n 1) (become v Op.compare x (number 0) Code.eq)
+                                (let [m (may x)] (if (and (>= m 0) (or (< n 0) (< (filled m) n))) (number 1) -1)))
+            (and (is-positive t x) (>= (with-sign t n) 0)) (become v Op.compare x y Code.lo)
+            (and (is-positive t x) (= c Code.lt)) (number 0)
+            -1)))
+
+  (sig improve-choice (Fn [Int] Int))
+  (defn improve-choice [v]
+    (let [c (one v) x (two v) y (three v)]
+      (cond (is-number c) (if (= (num c) 0) y x)
+            (= x y) x
+            (is-by c Op.xor) (if (= (num (two c)) 1) (do (set-one! v (one c)) (set-two! v y) (set-three! v x) (improve v)) -1)
+            (is-float v) -1
+            (and (is-number x) (is-number y)) (cond (and (= (num x) 1) (= (num y) 0)) c
+                                                    (and (= (num x) 0) (= (num y) 1)) (do (set-three! v -1) (not-that v c))
+                                                    -1)
+            (and (is-number y) (= (num y) 0)) (if (= (may x) 1) (do (set-three! v -1) (become v Op.and-op c x 0)) -1)
+            (and (is-number x) (= (num x) 1)) (if (= (may y) 1) (do (set-three! v -1) (become v Op.or-op c y 0)) -1)
+            -1)))
+
+  ; A phi of only one value, or that and itself.
+  (sig only-one (Fn [Int] Int))
+  (defn only-one [v]
+    (let [i 0 x -1 same-all true]
+      (do (while (< i (size v))
+            (let [y (real (nth v i))]
+              (do (cond (or (= y v) (= y x)) () (< x 0) (set! x y) (set! same-all false)) (set! i (+ i 2)))))
+          (if (and same-all (>= x 0)) x -1))))
+
+  ; ------------------------------------------------------------ memory
+
+  (column writes Byte 40000)          ; this block writes, or calls something that does
+  (sig is-thing (Fn [Int] Bool))
+  (defn is-thing [x] (or (is x Op.slot) (is x Op.symbol)))
+  ; The thing that a pointer points into, however far: a slot, a global, or what malloc gave. Or -1 if that is not to be
+  ; seen. A pointer into one never gets into another.
+  (sig is-new (Fn [Int] Bool))
+  (defn is-new [x] (and (is x Op.result) (and (is (one x) Op.call) (= (num (one x)) Library.malloc-symbol))))
+  (sig root (Fn [Int] Int))
+  (defn root [p]
+    (let [x p n 0 is-root (fn [y] (or (is-thing y) (is-new y)))]
+      (do (while (and (is x Op.add) (< n 10))
+            (let [a (one x) b (two x)] (do (set! n (+ n 1)) (set! x (cond (is-root a) a (is-root b) b (is a Op.add) a b)))))
+          (if (is-root x) x -1))))
+  ; Only loads and stores that name it get to it.
+  (sig is-own (Fn [Int] Bool))
+  (defn is-own [x] (cond (is x Op.slot) (= (Slots.goes-out (num x)) 0) (is x Op.symbol) (all-of (= (Symbol.is-shared (num x)) 0) (= (Symbol.body (num x)) 0)) false))
+
+  ; Can w change the bytes that are looked for, at base + offset?
+  (def base 0) (def offset 0) (def bytes 0) (def rooted 0)
+  (sig look-for (Fn [Int] Unit))
+  (defn look-for [v] (do (Slots.look-at (one v)) (set! base Slots.base) (set! offset Slots.offset) (set! bytes (num v)) (set! rooted (root base))))
+  (sig hits (Fn [Int] Bool))
+  (defn hits [w]
+    (cond (or (is w Op.store) (is w Op.store-volatile))
+          (do (Slots.look-at (one w))
+              (cond (= Slots.base base) (and (< Slots.offset (+ offset bytes)) (< offset (+ Slots.offset (num w))))
+                    (or (is-own base) (is-own Slots.base)) false
+                    (< rooted 0) true
+                    (let [r (root Slots.base)] (or (< r 0) (= r rooted)))))
+          (is w Op.call) (not (any-of (and (is base Op.slot) (is-own base)) (Library.is-quiet (num w))
+                                    (and (is base Op.symbol) (or (= (Symbol.is-changed (num base)) 0) (and (is-own base) (not (Library.touches (num w) (num base))))))))
+          (is w Op.call-pointer) (not (or (and (is base Op.slot) (is-own base)) (and (is base Op.symbol) (= (Symbol.is-changed (num base)) 0))))
+          false))
+
+  (sig block-hits (Fn [Int] Bool))
+  (defn block-hits [b]
+    (let [w (bottom b) hit false]
+      (do (when (= (writes b) 1) (while (and (not hit) (>= w 0)) (do (set! hit (hits w)) (set! w (prev w))))) hit)))
+
+  ; Is there a way from d, the block above b, to b that writes to it?
+  (sig ways-hit (Fn [Int Int] Bool))
+  (defn ways-hit [d b]
+    (let [n 0 i 0 hit false budget 100]
+      (do (set! Shape.seen-round (+ Shape.seen-round 1))
+          (while (< i (Shape.comers b)) (do (set! n (visit (Shape.comer b i) d n)) (set! i (+ i 1))))
+          (while (and (not hit) (> n 0))
+            (let [p (Shape.work (- n 1)) j 0]
+              (do (set! n (- n 1))
+                  (set! budget (- budget 1))
+                  (set! hit (or (< budget 0) (block-hits p)))
+                  (while (< j (Shape.comers p)) (do (set! n (visit (Shape.comer p j) d n)) (set! j (+ j 1)))))))
+          hit)))
+  (sig visit (Fn [Int Int Int] Int))
+  (defn visit [p d n]
+    (if (or (= p d) (= (Shape.seen p) Shape.seen-round)) n (do (Shape.set-seen! p Shape.seen-round) (Shape.set-work! n p) (+ n 1))))
+
+  ; The value that is at the address of load v, or -1: go back from there until something says.
+  (sig look-back (Fn [Int] Int))
+  (defn look-back [v]
+    (let [w (prev v) b (home v) found -1 going true budget 300]
+      (do (look-for v)
+          (while going
+            (if (>= w 0)
+              (do (set! budget (- budget 1))
+                  (cond (Slots.is-plain w)
+                        (do (Slots.look-at (one w))
+                            (if (all-of (= Slots.base base) (= Slots.offset offset) (= (num w) bytes))
+                              (do (set! found (if (is w Op.store) (two w) w)) (set! going false))
+                              (when (hits w) (set! going false))))
+                        (hits w) (set! going false)
+                        (or (= w base) (< budget 0)) (set! going false)
+                        ())
+                  (set! w (prev w)))
+              (cond (= b 0) (set! going false)
+                    (= (Shape.comers b) 1) (do (set! b (Shape.comer b 0)) (set! w (bottom b)))
+                    (all-of (>= (home base) 0) (= (home base) b)) (set! going false)
+                    (let [d (Shape.above b)]
+                      (if (ways-hit d b) (set! going false) (do (set! b d) (set! w (bottom b))))))))
+          (if (< found 0)
+            -1
+            (let [x (real found)]
+              (cond (= (is-float x) (is-float v)) (if (and (is-float x) (/= (type x) (type v))) -1 x)
+                    (is-float v) (fresh Op.bits (type v) x -1 0)
+                    (fresh Op.bits (if (= bytes 8) Type.i64 Type.i32) x -1 0)))))))
+
+  (sig improve-load (Fn [Int] Int))
+  (defn improve-load [v]
+    (let [a (one v)]
+      (if (all-of (is a Op.symbol) (= (Symbol.has-value (num a)) 1) (= (Symbol.is-changed (num a)) 0))
+        (let [n (Symbol.starts-as (num a))] (if (is-float v) (float-number (type v) n) (number n)))
+        (look-back v))))
+
+  ; ------------------------------------------------------------ all of it
+
+  ; The value that stands for v from now on: v itself, or another one.
+  (sig settle (Fn [Int] Int))
+  (defn settle [v]
+    (let [old now]
+      (do (set! now v)
+          (let [r (if (is v Op.load) (improve-load v) (improve v)) x (if (and (< r 0) (is-pure v)) (find-equal v) r)]
+            (do (set! now old)
+                (if (>= x 0) (do (now-is v x) (unlink v) x) v))))))
+
+  (column live Int32 40000)           ; it can still be reached, in this round
+  (sig lead (Fn [Int] Unit))
+  (defn lead [to] (when (>= to 0) (set-live! to round)))
+
+  (sig instruction (Fn [Int Int] Unit))
+  (defn instruction [v b]
+    (do (if (is v Op.phi)
+          (let [i 0]
+            (while (< i (size v))
+              (let [p (nth v (+ i 1))]
+                (if (and (< (Shape.rank p) (Shape.rank b)) (/= (live p) round))
+                  (drop-item v i)
+                  (do (set-item! (+ (list v) i) (known-on-way (nth v i) p b)) (set! i (+ i 2)))))))
+          (let [i 0 at (list v)]
+            (do (set-one! v (known-in (one v) b))
+                (when (>= (two v) 0) (set-two! v (known-in (two v) b)))
+                (when (>= (three v) 0) (set-three! v (known-in (three v) b)))
+                (while (< i (size v)) (do (set-item! (+ at i) (known-in (item (+ at i)) b)) (set! i (+ i 1)))))))
+        (cond (is v Op.branch) (branch v b)
+              (is v Op.jump) (lead (yes b))
+              (is v Op.call-pointer) (when (is (one v) Op.symbol)
+                                       (do (set-op! v Op.call) (set-num! v (num (one v))) (set-one! v -1)))
+              (do (settle v) ()))))
+
+  (sig branch (Fn [Int Int] Unit))
+  (defn branch [v b]
+    (let [c (one v)]
+      (do (while (and (is-by c Op.xor) (= (num (two c)) 1))
+            (let [y (yes b)] (do (set! c (one c)) (set-one! v c) (set-yes! b (no b)) (set-no! b y))))
+          (if (or (is-number c) (= (yes b) (no b)))
+            (let [to (if (and (is-number c) (= (num c) 0)) (no b) (yes b)) other (if (= to (yes b)) (no b) (yes b))]
+              (do (when (/= other to) (cut b other))
+                  (set-op! v Op.jump) (set-one! v -1)
+                  (set-yes! b to) (set-no! b -1)
+                  (set! changed true)
+                  (lead to)))
+            (do (when (= (Shape.comers (yes b)) 1) (learn c (number 1) (yes b)))
+                (when (= (Shape.comers (no b)) 1) (learn c (number 0) (no b)))
+                (lead (yes b))
+                (lead (no b)))))))
+
+  (sig all (Fn [] Unit))
+  (defn all []
+    (let [i 0]
+      (do (set! round (+ round 1))
+          (set! facts 0)
+          (Slots.find-out)
+          (while (< i Shape.reached)
+            (let [b (Shape.order i) v (top b) w 0]
+              (do (while (>= v 0)
+                    (do (when (any-of (is v Op.store) (is v Op.store-volatile) (is v Op.call-pointer) (is v Op.call)) (set! w 1)) (set! v (next v))))
+                  (set-writes! b w)
+                  (set! i (+ i 1)))))
+          (set! i 0)
+          (lead 0)
+          (while (< i Shape.reached)
+            (let [b (Shape.order i) v (top b)]
+              (do (when (= (live b) round)
+                    (while (>= v 0) (let [after (next v)] (do (instruction v b) (set! v after)))))
+                  (set! i (+ i 1)))))
+          (follow-all)))))

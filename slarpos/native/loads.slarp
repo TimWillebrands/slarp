@@ -1,0 +1,123 @@
+; A load where several ways come together. If on each of them it is known what is at that address, there is a phi and no
+; load. If it is known on all but one, that one loads it: around a loop, a variable that the loop writes stays in a register.
+(defmodule Loads
+  (use Text)
+  (use Graph)
+  (column asked Int32 40000)          ; the last question that came past the start of this block
+  (column at-start Int32 40000)       ; and what it found there
+  (def question 0)
+  (def most-phis 200)
+  (column made Int32 200)              ; the phis of this question. They go in their blocks if there is an answer
+  (column made-in Int32 200)
+  (def phis 0)
+  (def budget 0)
+  (def pattern 0)                      ; the load that this is about
+
+  ; What is at the address at the end of block b, or -1.
+  (sig at-end (Fn [Int] Int))
+  (defn at-end [b] (back-from (bottom b) b))
+  (sig back-from (Fn [Int Int] Int))
+  (defn back-from [last b]
+    (let [w last found -1 going true]
+      (do (while (and going (>= w 0))
+            (do (set! budget (- budget 1))
+                (cond (< budget 0) (set! going false)
+                      (Slots.is-plain w)
+                      (do (Slots.look-at (one w))
+                          (if (all-of (= Slots.base Simplify.base) (= Slots.offset Simplify.offset) (= (num w) Simplify.bytes))
+                            (do (set! found (real (if (is w Op.store) (two w) w))) (set! going false))
+                            (when (Simplify.hits w) (set! going false))))
+                      (or (= w Simplify.base) (Simplify.hits w)) (set! going false)
+                      ())
+                (set! w (prev w))))
+          (cond (not going) (if (< found 0) -1 (if (= (type found) (type pattern)) found -1))
+                (start-of b)))))
+
+  (sig start-of (Fn [Int] Int))
+  (defn start-of [b]
+    (cond (= (asked b) question) (at-start b)
+          (= b 0) -1
+          (do (set-asked! b question)
+              (set-at-start! b -1)
+              (if (= (Shape.comers b) 1)
+                (let [x (at-end (Shape.comer b 0))] (do (set-at-start! b x) x))
+                (let [v (new-one b) i 0 fine (>= v 0)]
+                  (do (while (and fine (< i (Shape.comers b)))
+                        (let [p (Shape.comer b i) x (at-end p)] (do (if (< x 0) (set! fine false) (comes v x p)) (set! i (+ i 1)))))
+                      (if fine v -1)))))))
+  (sig new-one (Fn [Int] Int))
+  (defn new-one [b]
+    (if (= phis most-phis)
+      -1
+      (let [v (value Op.phi (type pattern) -1 -1 -1 0)]
+        (do (new-list v (* 2 (Shape.comers b)))
+            (set-made! phis v) (set-made-in! phis b) (set! phis (+ phis 1))
+            (set-at-start! b v)
+            v))))
+
+  ; The address of load v for a load at the end of block p, or -1 if it is not made yet there.
+  (sig address-in (Fn [Int Int] Int))
+  (defn address-in [v p]
+    (let [a (real (one v)) ready (fn [x] (or (in-no-block x) (Shape.leads (home x) p)))]
+      (cond (ready a) a
+            (and (is a Op.add) (is-number (two a))) (if (ready (real (one a))) (let [x (value Op.add (type a) (real (one a)) (two a) -1 0)] (do (before (bottom p) x) x)) -1)
+            -1)))
+
+  ; The block where v, in b, meets another way, if nothing between the two changes what it loads.
+  (sig meeting (Fn [Int] Int))
+  (defn meeting [v]
+    (let [b (home v) w (prev v) fine true]
+      (do (while (and fine (or (>= w 0) (= (Shape.comers b) 1)))
+            (if (>= w 0)
+              (do (set! budget (- budget 1))
+                  (set! fine (not (any-of (= w Simplify.base) (Simplify.hits w) (< budget 0))))
+                  (set! w (prev w)))
+              (do (set! b (Shape.comer b 0)) (set! w (bottom b)))))
+          (if (and fine (> (Shape.comers b) 1)) b -1))))
+
+  ; Try to answer it for load v at the start of m, where block `missing` loads it if that is not -1. Gives -1 if that worked,
+  ; or else the block that did not know, or -2.
+  (sig attempt (Fn [Int Int Int] Int))
+  (defn attempt [v m missing]
+    (do (set! question (+ question 1)) (set! phis 0) (set! pattern v) (set! budget 400)
+        (set-asked! m question)
+        (let [x (new-one m) i 0 known 0 failed -1]
+          (do (while (and (= failed -1) (< i (Shape.comers m)))
+                (let [p (Shape.comer m i)]
+                  (do (when (/= p missing)
+                        (let [y (at-end p)] (if (< y 0) (set! failed p) (do (comes x y p) (set! known (+ known 1))))))
+                      (set! i (+ i 1)))))
+              (when (and (= failed -1) (>= missing 0))
+                (let [a (if (> known 0) (address-in v missing) -1)]
+                  (if (< a 0)
+                    (set! failed -2)
+                    (let [y (value Op.load (type v) a -1 -1 (num v))] (do (before (bottom missing) y) (comes x y missing))))))
+              (when (= failed -1)
+                (do (set! i 0)
+                    (while (< i phis) (do (first-in (made-in i) (made i)) (set! i (+ i 1))))
+                    (now-is v x)
+                    (unlink v)))
+              failed))))
+
+  (sig improve (Fn [Int] Unit))
+  (defn improve [v]
+    (do (Simplify.look-for v)
+        (set! budget 400)
+        (let [m (meeting v)]
+          (when (>= m 0)
+            (let [p (attempt v m -1)]
+              (when (>= p 0)
+                (when (all-of (is (bottom p) Op.jump) (or (= m (home v)) (Simplify.is-thing Simplify.base)))
+                  (do (attempt v m p) ()))))))))
+  (sig first-in (Fn [Int Int] Unit))
+  (defn first-in [b v] (if (< (top b) 0) (append b v) (before (top b) v)))
+
+  (sig all (Fn [] Unit))
+  (defn all []
+    (let [i 0 end values]
+      (do (Slots.find-out)
+          (while (< i Shape.reached)
+            (let [v (top (Shape.order i))]
+              (do (while (>= v 0) (let [after (next v)] (do (when (and (is v Op.load) (< v end)) (improve v)) (set! v after))))
+                  (set! i (+ i 1)))))
+          (follow-all)))))

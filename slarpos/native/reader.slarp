@@ -1,0 +1,556 @@
+; From the text of one function to its graph.
+;
+; A local of the program is a slot in the frame, and every use of it a load or a store. A struct or a sum comes apart
+; in its pieces: each load, store, argument and result is one for each piece. Only what has too many pieces stays in
+; memory, in a slot that is written once, and then the pointer stands for it.
+(defmodule Reader
+  (use Text)
+  (use Graph)
+
+  ; ------------------------------------------------------------ things: what a name in the text can mean
+
+  (def most-things 100000)
+  (column kind Int32 100000)           ; its type, as in Type
+  (column first Int32 100000)          ; its first piece, and the others are behind that
+  (def things 0)
+  (def most-pieces 400000)
+  (column piece Int32 400000)
+  (def pieces 0)
+  (def here 0)                         ; the block that instructions go to now
+
+  (sig count-of (Fn [Int] Int))
+  (defn count-of [t] (cond (= t Type.unit) 0 (Type.is-large t) 1 (Pointer.get Type.pieces t)))
+  (sig piece-type (Fn [Int Int] Int))
+  (defn piece-type [t i]
+    (if (Type.is-large t) Type.i64 (Type.machine (Pointer.get Type.piece-type (+ (Pointer.get Type.first-piece t) i)))))
+  (sig piece-place (Fn [Int Int] Int))
+  (defn piece-place [t i] (Pointer.get Type.piece-place (+ (Pointer.get Type.first-piece t) i)))
+  (sig piece-size (Fn [Int Int] Int))
+  (defn piece-size [t i] (Pointer.get Type.size (Pointer.get Type.piece-type (+ (Pointer.get Type.first-piece t) i))))
+
+  (sig new-thing (Fn [Int] Int))
+  (defn new-thing [t]
+    (let [n (count-of t)]
+      (do (check-room things most-things)
+          (check-room (+ pieces n) most-pieces)
+          (set-kind! things t)
+          (set-first! things pieces)
+          (set! pieces (+ pieces n))
+          (set! things (+ things 1))
+          (- things 1))))
+  (sig part (Fn [Int Int] Int))
+  (defn part [x i] (piece (+ (first x) i)))
+  (sig set-part! (Fn [Int Int Int] Unit))
+  (defn set-part! [x i v] (set-piece! (+ (first x) i) v))
+  (sig one-of (Fn [Int Int] Int))
+  (defn one-of [t v] (let [x (new-thing t)] (do (set-part! x 0 v) x)))
+
+  ; A value that is only one piece.
+  (sig read (Fn [] Int))
+  (defn read [] (part (Names.read) 0))
+
+  ; ------------------------------------------------------------ instructions
+
+  (sig make (Fn [Int Int Int Int Int] Int))
+  (defn make [o t x y n] (let [v (value o t x y -1 n)] (do (append here v) v)))
+  (sig plus (Fn [Int Int] Int))
+  (defn plus [p n]
+    (cond (= n 0) p
+          (and (is p Op.add) (is-number (two p))) (make Op.add Type.i64 (one p) (number (+ (num (two p)) n)) 0)
+          (make Op.add Type.i64 p (number n) 0)))
+
+  (sig load (Fn [Int Int Bool] Int))
+  (defn load [p t volatile]
+    (if (Type.is-large t)
+      (let [s (slot-of (new-slot (Pointer.get Type.size t)))] (do (copy s p (Pointer.get Type.size t)) (one-of t s)))
+      (let [x (new-thing t) i 0 n (count-of t)]
+        (do (while (< i n)
+              (do (set-part! x i (make (if volatile Op.load-volatile Op.load) (piece-type t i) (plus p (piece-place t i)) -1 (piece-size t i)))
+                  (set! i (+ i 1))))
+            x))))
+
+  (sig store (Fn [Int Int Bool] Unit))
+  (defn store [p x volatile]
+    (let [t (kind x) i 0 n (count-of t)]
+      (if (Type.is-large t)
+        (copy p (part x 0) (Pointer.get Type.size t))
+        (while (< i n)
+          (do (make (if volatile Op.store-volatile Op.store) (piece-type t i) (plus p (piece-place t i)) (part x i) (piece-size t i))
+              (set! i (+ i 1)))))))
+
+  ; ---- calls
+
+  (def call 0)                         ; the one that is being made
+  (sig start-call (Fn [Int Int Int] Unit))
+  (defn start-call [o p s]
+    (do (set! call (value o 0 p -1 -1 s)) (new-list call 1024)))
+  (sig argument (Fn [Int] Unit))
+  (defn argument [v] (do (check-room (size call) 1000) (push call v)))
+  ; It stays where it is, and the list has no room behind it any more.
+  (sig end-call (Fn [] Unit))
+  (defn end-call [] (do (set! items (+ (list call) (size call))) (append here call)))
+
+  (sig copy (Fn [Int Int Int] Unit))
+  (defn copy [to from bytes]
+    (do (start-call Op.call -1 (Symbol.named "memcpy")) (argument to) (argument from) (argument (number bytes)) (end-call)))
+
+  ; A type goes in registers if it has at most 8 pieces, whole or float. Else it is a pointer.
+  (sig fits (Fn [Int] Bool))
+  (defn fits [t] (and (not (Type.is-large t)) (<= (count-of t) 8)))
+
+  ; What it is for others: a pointer to a slot that nobody writes to any more.
+  (sig in-memory (Fn [Int] Int))
+  (defn in-memory [x]
+    (if (Type.is-large (kind x))
+      (part x 0)
+      (let [s (slot-of (new-slot (Pointer.get Type.size (kind x))))] (do (store s x false) s))))
+
+  (sig mask (Fn [Int Int] Int))
+  (defn mask [v bits]
+    (if (>= bits 64) v (make Op.and-op Type.i64 v (number (- (bit-shift-left 1 bits) 1)) 0)))
+
+  ; The registers that the results are in: the whole ones and the floats are counted apart. C leaves anything above a
+  ; small one.
+  (sig results (Fn [Int Bool] Int))
+  (defn results [t outside]
+    (let [x (new-thing t) i 0 wholes 0 floats 0 n (count-of t)]
+      (do (while (< i n)
+            (let [m (piece-type t i)]
+              (do (if (>= m Type.f32)
+                    (do (set-part! x i (make Op.result m call -1 floats)) (set! floats (+ floats 1)))
+                    (do (set-part! x i (make Op.result (if outside Type.i64 m) call -1 wholes)) (set! wholes (+ wholes 1))))
+                  (set! i (+ i 1)))))
+          (when (all-of outside (= n 1) (= floats 0)) (set-part! x 0 (mask (part x 0) (Type.bits-of t))))
+          x)))
+
+  ; (%a, %b) : ... -> T. `s` is a symbol, or -1 if it goes to the address in p. Gives the thing that comes back, or -1.
+  (sig read-call (Fn [Int Int Int] Int))
+  (defn read-call [s p t]
+    (let [outside (or (< s 0) (= (Symbol.body s) 0)) back (if (or (= t Type.unit) (fits t)) -1 (slot-of (new-slot (Pointer.get Type.size t)))) n 0 from things]
+      (do (must "(")
+          (while (not (take ")"))
+            (let [x (Names.read)]
+              (do (when (not (fits (kind x))) (one-of Type.ptr (in-memory x))) ; before the call starts
+                  (when (fits (kind x)) (let [y (new-thing Type.unit)] (do (set-kind! y (kind x)) (set-first! y (first x)))))
+                  (set! n (+ n 1))
+                  (take ",") (spaces))))
+          (let [first-one from i 0]
+            (do (while (< i n)                                         ; what C wants with its sign
+                  (let [x (+ first-one i) t (kind x)]
+                    (do (when (and (>= s 0) (= (bit-and (bit-shift-right (Symbol.signs s) i) 1) 1))
+                          (let [v (make Op.sign Type.i32 (part x 0) -1 (Type.bits-of t))]
+                            (do (check-room pieces most-pieces) (set-piece! pieces v) (set-first! x pieces) (set! pieces (+ pieces 1)))))
+                        (set! i (+ i 1)))))
+                (start-call (if (>= s 0) Op.call Op.call-pointer) p s)
+                (when (>= back 0) (argument back))
+                (set! i 0)
+                (while (< i n)
+                  (let [x (+ first-one i) j 0]
+                    (do (while (< j (count-of (kind x))) (do (argument (part x j)) (set! j (+ j 1)))) (set! i (+ i 1)))))
+                (end-call)
+                (cond (= t Type.unit) -1
+                      (>= back 0) (if (Type.is-large t) (one-of t back) (load back t false))
+                      (results t outside)))))))
+
+  ; ------------------------------------------------------------ blocks
+
+  ; What is open: an if, a while or a for.
+  (def most-open 2000)
+  (column shape Byte 2000)
+  (column after Int32 2000)            ; the block behind it
+  (column other Int32 2000)            ; the else of an if, or where a loop starts
+  (column outcome Int32 2000)          ; the first of its results, or -1
+  (column outcomes Int32 2000)         ; and how many
+  (column inputs Int32 2000)           ; what changes in a loop
+  (column names-at Int32 2000)         ; the text with the names of the results
+  (column step Int32 2000)
+  (def open 0)
+  (def an-if 1) (def a-while 2) (def a-for 3)
+
+  (sig start (Fn [Int Int] Int))
+  (defn start [k line]
+    (do (check-room open most-open)
+        (set-shape! open k) (set-after! open (new-block)) (set-other! open -1) (set-outcome! open -1) (set-outcomes! open 0) (set-inputs! open -1)
+        (set-names-at! open line)
+        (set! open (+ open 1))
+        (- open 1)))
+
+  ; A thing whose pieces are phis of this block.
+  (sig phis (Fn [Int Int] Int))
+  (defn phis [t b]
+    (let [x (new-thing t) i 0]
+      (do (while (< i (count-of t)) (do (set-part! x i (new-phi b (piece-type t i) 2)) (set! i (+ i 1)))) x)))
+  (sig comes-here (Fn [Int Int] Unit))
+  (defn comes-here [x y]
+    (let [i 0] (while (< i (count-of (kind x))) (do (comes (part x i) (part y i) here) (set! i (+ i 1))))))
+
+  ; The names in front of the line where it started mean its results.
+  (sig bind-results (Fn [Int] Unit))
+  (defn bind-results [b]
+    (let [back at i 0]
+      (do (set! at (names-at b))
+          (while (< i (outcomes b)) (do (name) (Names.bind (+ (outcome b) i)) (take ",") (set! i (+ i 1))))
+          (set! at back))))
+
+  ; %c -> (T, T) {
+  (sig start-if (Fn [Int Int] Unit))
+  (defn start-if [line names]
+    (let [c (read) b (start an-if line) to (new-block) else (new-block)]
+      (do (set-other! b else)
+          (fork here c to else)
+          (set! here to)
+          (when (> names 0)
+            (do (must "->") (must "(")
+                (set-outcomes! b names)
+                (let [i 0]
+                  (while (< i names)
+                    (let [x (phis (Type.read) (after b))] (do (when (= i 0) (set-outcome! b x)) (take ",") (spaces) (set! i (+ i 1)))))))))))
+
+  ; (%a = %b, %c = %d) : (T, T) -> (T, T) {
+  (sig start-while (Fn [Int Int] Unit))
+  (defn start-while [line names]
+    (let [b (start a-while line) header (new-block) i 0 from things]
+      (do (set-other! b header)
+          (set-outcomes! b names)
+          (when (> names 0)
+            (do (must "(")
+                (while (< i names)
+                  (do (name)
+                      (let [as name-at size name-len x (do (must "=") (Names.read)) t (kind x)]
+                        (do (when (= i 0) (set! from things))
+                            (let [y (if (Type.is-large t) (new-thing t) (phis t header))]
+                              (do (if (Type.is-large t)                ; a place of its own, that each round writes to
+                                    (do (set-part! y 0 (slot-of (new-slot (Pointer.get Type.size t)))) (copy (part y 0) (part x 0) (Pointer.get Type.size t)))
+                                    (comes-here y x))
+                                  (set! name-at as) (set! name-len size)
+                                  (Names.bind y)))))
+                      (take ",") (spaces)
+                      (set! i (+ i 1))))
+                (set-inputs! b from)))
+          (go here header)
+          (set! here header))))
+
+  ; %i = %a to %b step %c : i64 {
+  (sig start-for (Fn [Int] Unit))
+  (defn start-for [line]
+    (let [b (start a-for line) header (new-block) body (new-block)]
+      (do (name)
+          (let [as name-at size name-len from (do (must "=") (Names.read)) to (do (must "to") (read)) by (do (must "step") (read)) i (phis (kind from) header)]
+            (do (comes-here i from)
+                (set-inputs! b i) (set-other! b header) (set-step! b by)
+                (go here header)
+                (set! here header)
+                (fork header (make Op.compare (type (part i 0)) (part i 0) to Code.lt) body (after b))
+                (set! here body)
+                (set! name-at as) (set! name-len size)
+                (Names.bind i))))))
+
+  ; Read the things that come next in the line. Gives the first of a row of new ones.
+  (sig read-row (Fn [Int] Int))
+  (defn read-row [n]
+    (let [i 0 from (if (> n 0) (new-thing Type.unit) -1)]
+      (do (while (< i n)
+            (let [x (Names.read) y (if (= i 0) from (new-thing Type.unit))]
+              (do (set-kind! y (kind x)) (set-first! y (first x)) (take ",") (spaces) (set! i (+ i 1)))))
+          from)))
+
+  (sig yield (Fn [] Unit))
+  (defn yield []
+    (let [b (- open 1) i 0 n (outcomes b) from (read-row n)]
+      (if (= (shape b) an-if)
+        (while (< i n) (do (comes-here (+ (outcome b) i) (+ from i)) (set! i (+ i 1))))
+        (let [spare (value Op.gone 0 -1 -1 -1 0)]
+          (do (new-list spare n)
+              (while (< i n)                                           ; all of them move at the same time
+                (let [x (+ from i) t (kind x) large (Type.is-large t) s (if large (slot-of (new-slot (Pointer.get Type.size t))) -1)]
+                  (do (push spare s)
+                      (if large (copy s (part x 0) (Pointer.get Type.size t)) (comes-here (+ (inputs b) i) x))
+                      (set! i (+ i 1)))))
+              (set! i 0)
+              (while (< i n)
+                (do (when (>= (nth spare i) 0) (copy (part (+ (inputs b) i) 0) (nth spare i) (Pointer.get Type.size (kind (+ from i)))))
+                    (set! i (+ i 1)))))))))
+
+  (sig end-block (Fn [] Unit))
+  (defn end-block []
+    (let [b (- open 1) k (shape b)]
+      (do (set! open b)
+          (when (= k a-for)
+            (let [i (part (inputs b) 0)] (comes i (make Op.add (type i) i (step b) 0) here)))
+          (go here (if (= k an-if) (after b) (other b)))
+          (when (and (= k an-if) (>= (other b) 0)) (go (other b) (after b))) ; there was no else
+          (set! here (after b))
+          (bind-results b))))
+
+  ; ------------------------------------------------------------ operations
+
+  ; With the sign in all bits that count: a small type is an i32 in the graph.
+  (sig signed (Fn [Int Int] Int))
+  (defn signed [v t] (if (< t Type.i32) (make Op.sign Type.i32 v -1 (Type.bits-of t)) v))
+  ; And without what does not fit.
+  (sig trimmed (Fn [Int Int] Int))
+  (defn trimmed [v t] (if (< t Type.i32) (make Op.and-op Type.i32 v (number (- (bit-shift-left 1 (Type.bits-of t)) 1)) 0) v))
+
+  (sig binary-op (Fn [] Int))
+  (defn binary-op []
+    (cond (take "addi ") Op.add (take "subi ") Op.sub (take "muli ") Op.mul (take "divsi ") Op.sdiv (take "divui ") Op.udiv
+          (take "remsi ") Op.srem (take "remui ") Op.urem (take "andi ") Op.and-op (take "ori ") Op.or-op (take "xori ") Op.xor
+          (take "shli ") Op.shl (take "shrui ") Op.shr (take "shrsi ") Op.sar
+          (take "maxsi ") Op.smax (take "minsi ") Op.smin (take "maxui ") Op.umax (take "minui ") Op.umin
+          (take "addf ") Op.fadd (take "subf ") Op.fsub (take "mulf ") Op.fmul (take "divf ") Op.fdiv
+          0))
+
+  ; The runtime counts with numbers of 1152 bits: os_wide(op, to, a, b).
+  (sig wide (Fn [Int Int Int Int] Unit))
+  (defn wide [o to x y]
+    (do (start-call Op.call -1 (Symbol.named "os_wide")) (argument (number o)) (argument to) (argument x) (argument y) (end-call)))
+  (sig wide-op (Fn [Int] Int))
+  (defn wide-op [o] (cond (= o Op.add) 0 (= o Op.sub) 1 (= o Op.mul) 2 (= o Op.shl) 3 (do (stop "not for a number of 1152 bits") 0)))
+  (sig new-wide (Fn [Int] Int))
+  (defn new-wide [low]
+    (let [s (slot-of (new-slot 144)) i 0]
+      (do (while (< i 144) (do (make Op.store Type.i64 (plus s i) (if (= i 0) low (number 0)) 8) (set! i (+ i 8)))) (one-of Type.wide s))))
+
+  (sig binary (Fn [Int] Int))
+  (defn binary [o]
+    (let [a (Names.read) b (do (must ",") (Names.read)) t (kind a) x (part a 0) y (part b 0) m (Type.machine t)]
+      (cond (= t Type.wide)
+            (let [s (slot-of (new-slot 144))] (do (wide (wide-op o) s x y) (one-of t s)))
+            (>= o Op.fadd) (one-of t (make o m x y 0))
+            (let [sign (any-of (= o Op.sdiv) (= o Op.srem) (= o Op.smax) (= o Op.smin))
+                  v (make o m (if (or sign (= o Op.sar)) (signed x t) x) (if sign (signed y t) y) 0)]
+              (one-of t (if (any-of sign (= o Op.sar) (= o Op.add) (= o Op.sub) (= o Op.mul) (= o Op.shl)) (trimmed v t) v))))))
+
+  (sig condition (Fn [] Int))
+  (defn condition []
+    (cond (take "eq") Code.eq (take "ne") Code.ne (take "slt") Code.lt (take "sle") Code.le (take "sgt") Code.gt (take "sge") Code.ge
+          (take "ult") Code.lo (take "ule") Code.ls (take "ugt") Code.hi (take "uge") Code.hs
+          (do (stop "a comparison") 0)))
+  (sig comparison (Fn [Int] Int))
+  (defn comparison [c]
+    (let [a (Names.read) b (do (must ",") (Names.read)) t (kind a) x (part a 0) y (part b 0) sign (>= c Code.ge)]
+      (one-of Type.i1
+        (if (= t Type.wide)
+          (do (wide 4 (number 0) x y) (make Op.compare Type.i64 (make Op.result Type.i64 call -1 0) (number 1) c)) ; it gives 0, 1 or 2
+          (make Op.compare (Type.machine t) (if sign (signed x t) x) (if sign (signed y t) y) c)))))
+  (sig float-comparison (Fn [] Int))
+  (defn float-comparison []
+    (let [c (cond (take "oeq") Code.eq (take "une") Code.ne (take "olt") Code.mi (take "ole") Code.ls (take "ogt") Code.gt
+                  (take "oge") Code.ge (do (stop "a comparison") 0))
+          a (do (must ",") (Names.read)) b (do (must ",") (Names.read))]
+      (one-of Type.i1 (make Op.fcompare (kind a) (part a 0) (part b 0) c))))
+
+  ; A float to the nearest whole number towards 0 that the type has.
+  (sig to-whole (Fn [Bool Int Int] Int))
+  (defn to-whole [is-signed x t]
+    (let [m (Type.machine t) bits (Type.bits-of t) v (make (if is-signed Op.to-signed Op.to-unsigned) m x -1 0)]
+      (one-of t
+        (cond (>= bits 32) v
+              is-signed (trimmed (make Op.smax m (make Op.smin m v (number (- (bit-shift-left 1 (- bits 1)) 1)) 0)
+                                                 (number (bit-and (- 0 (bit-shift-left 1 (- bits 1))) 0xFFFFFFFF)) 0) t)
+              (make Op.umin m v (number (- (bit-shift-left 1 bits) 1)) 0)))))
+
+  ; %p[%i] or %p[0, 2] : (...) -> !llvm.ptr, T
+  (sig element (Fn [] Int))
+  (defn element []
+    (let [p (read) with-value (do (must "[") (= (now) \%)) i (if with-value (read) -1) index (if with-value 0 (integer))
+          second (if (take ",") (do (spaces) (integer)) -1)]
+      (do (must "]") (must ":")
+          (set! at (Type.end))                                         ; the types of what comes in
+          (must "->") (Type.read) (must ",")
+          (let [t (Type.read) bytes (Pointer.get Type.size t)]
+            (cond with-value (if (= bytes 1) (make Op.add Type.i64 p i 0) (make Op.add Type.i64 p (make Op.mul Type.i64 i (number bytes) 0) 0))
+                  (plus p (+ (* index bytes) (if (>= second 0) (Type.part-place t second) 0))))))))
+
+  ; The last type of the line, behind a : or an arrow or `to`.
+  (sig last-type (Fn [] Int))
+  (defn last-type []
+    (let [back at last -1]
+      (do (while (/= (now) \newline)
+            (if (= (now) \") (do (set! at (+ at 1)) (while (/= (now) \") (set! at (+ at 1))) (set! at (+ at 1)))
+              (do (when (any-of (sees " : ") (sees " -> ") (sees " to ")) (set! last (+ at 3)))
+                  (set! at (+ at 1)))))
+          (let [t (if (< last 0) Type.unit (do (set! at last) (take " ") (Type.read)))] (do (set! at back) t)))))
+
+  (sig arith (Fn [] Int))
+  (defn arith []
+    (let [o (binary-op)]
+      (cond (/= o 0) (binary o)
+            (take "constant ")
+            (let [n (Constant.constant) t Constant.made]
+              (cond (= t Type.wide) (new-wide (number n))
+                    (>= (Type.machine t) Type.f32) (one-of t (float-number (Type.machine t) n))
+                    (one-of t (number n))))
+            (take "cmpi ") (let [c (condition)] (do (must ",") (comparison c)))
+            (take "cmpf ") (float-comparison)
+            (take "select ")
+            (let [c (read) a (do (must ",") (Names.read)) b (do (must ",") (Names.read)) t (kind a) x (new-thing t) i 0]
+              (do (while (< i (count-of t))
+                    (let [v (value Op.choose (piece-type t i) c (part a i) (part b i) 0)] (do (append here v) (set-part! x i v) (set! i (+ i 1)))))
+                  x))
+            (let [to (last-type)]
+              (cond (take "trunci ") (let [x (read)] (one-of to (if (< to Type.i64) (make Op.and-op Type.i64 x (number (- (bit-shift-left 1 (Type.bits-of to)) 1)) 0) x)))
+                    (take "extui ") (let [x (read)] (if (= to Type.wide) (new-wide x) (one-of to x)))
+                    (take "extsi ") (let [a (Names.read)] (one-of to (trimmed (make Op.sign (Type.machine to) (part a 0) -1 (Type.bits-of (kind a))) to)))
+                    (take "extf ") (one-of to (make Op.widen Type.f64 (read) -1 0))
+                    (take "truncf ") (one-of to (make Op.narrow Type.f32 (read) -1 0))
+                    (take "sitofp ") (let [a (Names.read) x (part a 0)]
+                                       (one-of to (make Op.from-signed to (if (< (kind a) Type.i64) (make Op.sign Type.i64 x -1 (Type.bits-of (kind a))) x) -1 0)))
+                    (take "uitofp ") (one-of to (make Op.from-unsigned to (read) -1 0))
+                    (take "bitcast ") (one-of to (make Op.bits (Type.machine to) (read) -1 0))
+                    (do (stop "this cannot be compiled here") -1))))))
+
+  (sig llvm (Fn [] Int))
+  (defn llvm []
+    (cond (take "load ")
+          (let [volatile (take "volatile ") p (read)] (load p (last-type) volatile))
+          (take "store ")
+          (let [volatile (take "volatile ") x (Names.read) p (do (must ",") (read))] (do (store p x volatile) -1))
+          (take "alloca ")
+          (let [n (read) t (do (must "x") (Type.read))]
+            (do (when (not (is-number n)) (stop "room on the stack that has no fixed size"))
+                (one-of Type.ptr (slot-of (new-slot (* (num n) (Pointer.get Type.size t)))))))
+          (take "getelementptr ") (one-of Type.ptr (element))
+          (take "mlir.addressof ") (one-of Type.ptr (symbol-of (Symbol.read)))
+          (take "mlir.zero")
+          (let [t (last-type)]
+            (if (Type.is-large t)
+              (let [s (slot-of (new-slot (Pointer.get Type.size t)))]
+                (do (start-call Op.call -1 (Symbol.named "memset")) (argument s) (argument (number 0)) (argument (number (Pointer.get Type.size t))) (end-call)
+                    (one-of t s)))
+              (let [x (new-thing t) i 0]
+                (do (while (< i (count-of t))
+                      (let [m (piece-type t i)] (do (set-part! x i (if (>= m Type.f32) (float-number m 0) (number 0))) (set! i (+ i 1)))))
+                    x))))
+          (take "extractvalue ")
+          (let [a (Names.read) i (do (must "[") (integer)) t (kind a) to (Type.part-type t i)]
+            (if (Type.is-large t)
+              (load (plus (part a 0) (Type.part-place t i)) to false)
+              (let [x (new-thing Type.unit)] (do (set-kind! x to) (set-first! x (+ (first a) (Type.pieces-before t i))) x))))
+          (take "insertvalue ")
+          (let [v (Names.read) a (do (must ",") (Names.read)) i (do (must "[") (integer)) t (kind a)]
+            (if (Type.is-large t)
+              (let [s (slot-of (new-slot (Pointer.get Type.size t)))]
+                (do (copy s (part a 0) (Pointer.get Type.size t)) (store (plus s (Type.part-place t i)) v false) (one-of t s)))
+              (let [x (new-thing t) j 0 from (Type.pieces-before t i) n (count-of (kind v))]
+                (do (while (< j (count-of t))
+                      (do (set-part! x j (if (and (>= j from) (< j (+ from n))) (part v (- j from)) (part a j))) (set! j (+ j 1))))
+                    x))))
+          (take "ptrtoint ") (one-of Type.i64 (read))
+          (take "inttoptr ") (one-of Type.ptr (read))
+          (take "icmp ") (let [c (do (must "\"") (condition))] (do (must "\"") (comparison c)))
+          (take "call ") (let [p (read) t (call-type)] (read-call -1 p t))
+          (take "call_intrinsic \"llvm.fpto")
+          (let [is-signed (= (now) \s) t (do (while (/= (now) \%) (set! at (+ at 1))) (last-type))] (to-whole is-signed (read) t))
+          (do (stop "this cannot be compiled here") -1)))
+
+  ; What a call gives: the type behind the last arrow.
+  (sig call-type (Fn [] Int))
+  (defn call-type [] (last-type))
+
+  (sig builtin (Fn [] Int))
+  (defn builtin []
+    (cond (take "func.call ") (let [s (Symbol.read) t (call-type)] (read-call s -1 t))
+          (take "func.constant ") (one-of Type.ptr (symbol-of (Symbol.read)))
+          (take "builtin.unrealized_conversion_cast ") (one-of Type.ptr (read))
+          (take "\"llvm.intr.ubsantrap\"")
+          (do (while (not (sees "= ")) (set! at (+ at 1))) (take "= ")
+              (make Op.stop 0 -1 -1 (integer))
+              (set! here (new-block))                                  ; what comes next never runs
+              -1)
+          (take "\"llvm.intr.memcpy\"")
+          (let [to (do (must "(") (read)) from (do (must ",") (read)) bytes (do (must ",") (read))]
+            (do (start-call Op.call -1 (Symbol.named "memcpy")) (argument to) (argument from) (argument bytes) (end-call) -1))
+          (do (stop "this cannot be compiled here") -1)))
+
+  (sig scf (Fn [Int Int] Unit))
+  (defn scf [line names]
+    (let [b (- open 1)]
+      (cond (take "if ") (start-if line names)
+            (take "while ") (start-while line names)
+            (take "for ") (start-for line)
+            (take "condition(")
+            (let [c (read) body (new-block)]
+              (do (must ")")
+                  (set-outcome! b (read-row (outcomes b)))
+                  (fork here c body (after b))
+                  (set! here body)))
+            (take "yield") (when (/= (now) \newline) (yield))
+            (stop "this cannot be compiled here"))))
+
+  (sig line (Fn [] Unit))
+  (defn line []
+    (let [from at names 0]
+      (do (spaces)
+          (cond (or (take "//") (= (now) \newline)) ()
+                (take "} else {") (let [b (- open 1)] (do (go here (after b)) (set! here (other b)) (set-other! b -1)))
+                (take "} do {") ()
+                (take "}") (end-block)
+                (take "^bb0(") (let [x (outcome (- open 1))]
+                                 (while (not (take ")")) (do (name) (Names.bind x) (must ":") (Type.read) (take ",") (spaces) (set! x (+ x 1)))))
+                (let [more (= (now) \%)]
+                  (do (while more (do (name) (set! names (+ names 1)) (spaces) (set! more (take ",")) (spaces)))
+                      (when (> names 0) (must "="))
+                      (if (take "scf.")
+                        (scf from names)
+                        (let [x (cond (take "arith.") (arith) (take "llvm.") (llvm) (builtin))]
+                          (when (> names 0)
+                            (do (when (< x 0) (stop "this gives nothing"))
+                                (set! at from) (name) (Names.bind x))))))))
+          (next-line))))
+
+  ; ------------------------------------------------------------ a function
+
+  (sig new-parameter (Fn [Int] Int))
+  (defn new-parameter [t]
+    (do (check-room parameters 1024) (set-parameter-type! parameters t) (set! parameters (+ parameters 1)) (free Op.parameter t (- parameters 1))))
+
+  ; The text at `body` of this symbol, from its parameters to its last line.
+  (sig function (Fn [Int] Unit))
+  (defn function [s]
+    (let [outside (or (= (Symbol.is-public s) 1) (= (Symbol.is-taken s) 1)) returns Type.unit back -1 with-sign false]
+      (do (Graph.empty)
+          (Names.forget)
+          (set! things 0) (set! pieces 0) (set! open 0)
+          (set! here (new-block))
+          (set! at (Symbol.body s))
+          (let [start at depth 0]                                      ; first what it gives, for the pointer to that
+            (do (while (not (and (= depth 0) (sees ")")))
+                  (do (set! at (+ at 1)) (cond (= (now) \() (set! depth (+ depth 1)) (and (= (now) \)) (> depth 0)) (do (set! depth (- depth 1)) (set! at (+ at 1))) ())))
+                (set! at (+ at 1))
+                (spaces)
+                (when (take "->")
+                  (do (spaces) (when (not (sees "()")) (take "(")) (set! returns (Type.read)) (spaces) (set! with-sign (sees "{llvm.signext"))))
+                (set! at start)))
+          (when (not (or (= returns Type.unit) (fits returns))) (set! back (new-parameter Type.i64)))
+          (must "(")
+          (while (not (take ")"))
+            (do (name)
+                (let [as name-at size name-len t (do (must ":") (Type.read)) x (new-thing t) i 0]
+                  (do (if (fits t)
+                        (while (< i (count-of t))
+                          (let [m (piece-type t i) small (all-of outside (< m Type.i64) (= (count-of t) 1))]
+                            (do (set-part! x i (if small (mask (new-parameter Type.i64) (Type.bits-of t)) (new-parameter m))) (set! i (+ i 1)))))
+                        (let [p (new-parameter Type.i64)]
+                          (if (Type.is-large t) (set-part! x 0 p) (set-first! x (first (load p t false))))))
+                      (set! name-at as) (set! name-len size)
+                      (Names.bind x)
+                      (skip-braces) (take ",") (spaces)))))
+          (next-line)
+          (while (not (or (sees "}") (sees "  func.return"))) (line))
+          (spaces)
+          (take "func.return")
+          (spaces)
+          (let [v (value Op.return 0 -1 -1 -1 0) i 0]
+            (do (when (= (now) \%)
+                  (let [x (Names.read)]
+                    (if (>= back 0)
+                      (store back x false)
+                      (do (new-list v (count-of returns))
+                          (while (< i (count-of returns))
+                            (do (push v (if with-sign (make Op.sign Type.i32 (part x i) -1 (Type.bits-of returns)) (part x i))) (set! i (+ i 1))))))))
+                (append here v))))))
+
+  ; Skip {alignment = 8 : i64} and such.
+  (sig skip-braces (Fn [] Unit))
+  (defn skip-braces [] (do (spaces) (when (= (now) \{) (do (while (/= (now) \}) (set! at (+ at 1))) (set! at (+ at 1)) (spaces))))))

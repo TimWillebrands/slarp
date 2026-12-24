@@ -1,0 +1,306 @@
+; Which instructions of the processor to use. It goes from the last use of a value back to where it is made, so when it
+; gets there it knows whether anybody still wants it as a value of its own: a comparison can be part of a branch,
+; and an address part of a load.
+;
+; `form` says what stands in for the second operand:
+;   of arithmetic and comparisons  0 a register, 1 the number aux, 2 a register shifted to the left by aux, 3 with its sign from 32 bits
+;   of a load or a store           0 one + aux, 1 one + three shifted by aux, 2 slot `spot` + aux, 3 symbol `spot` + aux
+;   of a branch                    0 one is not 0, 1 the flags say num, 2 bit aux of one is set, 3 one is 0, 4 bit aux is not set
+;   of a choice                    0 one is not 0, 1 the flags say num
+(defmodule Select
+  (use Text)
+  (use Graph)
+  (column in-memory-only Byte 200000) ; this sum is only an address of loads and stores that can add by themselves
+  (column made Int32 200000)          ; a number or address: the register that has it here
+  (column made-at Int32 200000)       ; in which stretch without calls
+  (def stretch 0)
+
+  (sig low-bits (Fn [Int] Int))
+  (defn low-bits [n] (- (bit-shift-left 1 n) 1))
+  ; If n is 2 to the power k: k, or else -1.
+  (sig power (Fn [Int] Int))
+  (defn power [n]
+    (if (any-of (<= n 0) (/= (bit-and n (- n 1)) 0)) -1 (let [k 0] (do (while (/= (bit-shift-left 1 k) n) (set! k (+ k 1))) k))))
+
+  (sig is-memory (Fn [Int] Bool))
+  (defn is-memory [v] (or (is v Op.load-signed) (and (>= (op v) Op.load) (<= (op v) Op.store-volatile))))
+  (sig is-by (Fn [Int Int] Bool))
+  (defn is-by [v o] (and (is v o) (is-number (two v))))
+  (sig once (Fn [Int Int] Bool))
+  (defn once [v o] (and (is v o) (= (uses v) 1)))
+
+  ; Can a load of this size add i to the address: a register, shifted by the size or not at all?
+  (sig shift-of (Fn [Int Int] Int))
+  (defn shift-of [i bytes] (if (and (is-by i Op.shl) (= (bit-shift-left 1 (num (two i))) bytes)) (num (two i)) 0))
+
+  (sig find-addresses (Fn [] Unit))
+  (defn find-addresses []
+    (let [i 0]
+      (do (while (< i values) (do (set-in-memory-only! i 1) (set-made! i -1) (set-made-at! i 0) (set! i (+ i 1))))
+          (set! stretch 1)
+          (set! i 0)
+          (while (< i Shape.reached)
+            (let [v (top (Shape.order i))]
+              (do (while (>= v 0)
+                    (do (if (is-memory v)
+                          (let [a (one v)]
+                            (when (and (is a Op.add) (= (shift-of (two a) (num v)) 0)) ; with a shift that not all of them have, it stays
+                              (when (is-by (two a) Op.shl) (set-in-memory-only! a 0))))
+                          (not-only (one v)))
+                        (not-only (two v)) (not-only (three v))
+                        (let [j 0 step (if (is v Op.phi) 2 1)] (while (< j (size v)) (do (not-only (nth v j)) (set! j (+ j step)))))
+                        (set! v (next v))))
+                  (set! i (+ i 1))))))))
+  (sig not-only (Fn [Int] Unit))
+  (defn not-only [x] (when (>= x 0) (set-in-memory-only! x 0)))
+
+  ; ---- operands that need a register
+
+  ; A number or an address comes in a register right before v. If one needs it more often, without a call in between, it is
+  ; made once.
+  (sig in-register (Fn [Int Int] Int))
+  (defn in-register [v x]
+    (if (> (op x) Op.slot)
+      x
+      (if (and (>= (made x) 0) (= (made-at x) stretch))
+        (let [m (made x)] (do (use m 1) (use x -1) (move-up m v) m))
+        (let [m (value (cond (is x Op.number) Op.put-number (is x Op.symbol) Op.put-address Op.put-place) (type x) -1 -1 -1 (num x))]
+          (do (set-spot! m (num x)) (set-uses! m 1) (use x -1)
+              (set-made! x m) (set-made-at! x stretch)
+              (before v m)
+              m)))))
+  (sig move-up (Fn [Int Int] Unit))
+  (defn move-up [m v]
+    (let [b (home m) p (prev m) x (next m)]
+      (do (if (< p 0) (set-top! b x) (set-next! p x))
+          (if (< x 0) (set-bottom! b p) (set-prev! x p))
+          (before v m))))
+  ; The same, but a 0 is always there: the register that is zero.
+  (sig or-zero (Fn [Int Int] Int))
+  (defn or-zero [v x] (if (and (is-number x) (and (= (num x) 0) (not (is-float x)))) x (in-register v x)))
+
+  (sig first-in-register (Fn [Int] Unit))
+  (defn first-in-register [v] (set-one! v (in-register v (one v))))
+  (sig both-in-registers (Fn [Int] Unit))
+  (defn both-in-registers [v] (do (set-one! v (or-zero v (one v))) (set-two! v (or-zero v (two v)))))
+
+  ; Use x instead of the second operand y, in this form.
+  (sig second (Fn [Int Int Int Int] Unit))
+  (defn second [v x f n] (do (use x 1) (use (two v) -1) (set-two! v x) (set-form! v f) (set-aux! v n)))
+  (sig second-number (Fn [Int Int] Unit))
+  (defn second-number [v n] (do (use (two v) -1) (set-two! v -1) (set-form! v 1) (set-aux! v n)))
+
+  ; As a number with a sign, of the type that v counts in.
+  (sig with-sign (Fn [Int Int] Int))
+  (defn with-sign [v n] (if (= (type v) Type.i32) (cast Int (cast Int32 n)) n))
+  (sig is-short (Fn [Int] Bool))
+  (defn is-short [n] (any-of (all-of (> n -4096) (< n 4096)) (all-of (> n 0) (< n 0x1000000) (= (bit-and n 4095) 0))))
+
+  ; This number, for one more that uses it. The tables of this pass know nothing about a value that was not there before.
+  (sig used-number (Fn [Int] Int))
+  (defn used-number [x]
+    (let [end values n (number x)]
+      (do (when (= n end) (do (set-uses! n 0) (set-made! n -1) (set-made-at! n 0))) (use n 1) n)))
+
+  (sig swap (Fn [Int] Unit))
+  (defn swap [v] (let [x (one v)] (do (set-one! v (two v)) (set-two! v x))))
+
+  ; ---- one kind of instruction at a time
+
+  (sig sum (Fn [Int] Unit))
+  (defn sum [v]
+    (let [subtract (is v Op.sub) may (fn [x] (and (= (uses x) 1) (= (type x) (type v))))]
+      (do (when (all-of (not subtract) (not (is-number (two v))) (or (is-by (one v) Op.shl) (is (one v) Op.mul)) (may (one v))) (swap v))
+          (let [x (one v) y (two v)]
+            (cond (and (is-number y) (is-short (with-sign v (num y))))
+                  (if (and (is x Op.slot) (not subtract))
+                    (do (use x -1) (use y -1) (set-op! v Op.put-place) (set-spot! v (num x)) (set-aux! v (num y)) (set-one! v -1) (set-two! v -1))
+                    (do (second-number v (if subtract (- 0 (with-sign v (num y))) (with-sign v (num y)))) (set-op! v Op.add) (first-in-register v)))
+                  (and (is-by y Op.shl) (may y)) (do (second v (one y) 2 (num (two y))) (both-in-registers v))
+                  (and (is y Op.mul) (may y))
+                  (let [a (one y) b (two y)]
+                    (do (use a 1) (use b 1) (use y -1)
+                        (set-op! v (if subtract Op.mul-sub Op.mul-add))
+                        (set-three! v x) (set-one! v a) (set-two! v b)
+                        (set-three! v (or-zero v x))
+                        (both-in-registers v)))
+                  (all-of (is y Op.sign) (= (num y) 32) (= (type v) Type.i64) (= (uses y) 1))
+                  (do (second v (one y) 3 0) (first-in-register v) (set-two! v (or-zero v (two v))))
+                  (both-in-registers v))))))
+
+  (sig logic (Fn [Int] Unit))
+  (defn logic [v]
+    (let [x (one v) y (two v)]
+      (if (is-number y)
+        (let [n (num y) width (power (+ n 1))]
+          (cond (all-of (is v Op.and-op) (> width 0) (< width 64) (is-by x Op.shr) (= (uses x) 1))
+                (do (second-number v 0) (set-op! v Op.field) (set-num! v width) (set-aux! v (num (two x)))
+                    (use (one x) 1) (use x -1) (set-one! v (one x)) (first-in-register v))
+                (>= (Code.pattern n (if (= (type v) Type.i32) 32 64)) 0) (do (second-number v n) (first-in-register v))
+                (both-in-registers v)))
+        (do (when (all-of (or (is-by x Op.shl) (is-by x Op.xor)) (= (uses x) 1) (= (type x) (type v))) (swap v))
+            (let [y (two v)]
+              (when (all-of (is-by y Op.xor) (= (uses y) 1) (= (type y) (type v)) (= (num (two y)) (Simplify.all-bits v)) (is v Op.and-op))
+                (do (second v (one y) 0 0) (set-op! v Op.and-not))))
+            (let [y (two v)]
+              (when (all-of (is-by y Op.shl) (= (uses y) 1) (= (type y) (type v))) (second v (one y) 2 (num (two y)))))
+            (both-in-registers v)))))
+
+  (sig shift (Fn [Int] Unit))
+  (defn shift [v]
+    (if (is-number (two v))
+      (do (second-number v (bit-and (num (two v)) (if (= (type v) Type.i32) 31 63))) (first-in-register v))
+      (both-in-registers v)))
+
+  ; Times 3, 5, 9 and so on is a sum, and times 7, 15, 31 a difference.
+  (sig product (Fn [Int] Unit))
+  (defn product [v]
+    (let [n (if (is-number (two v)) (num (two v)) 0) k (power (- n 1)) j (power (+ n 1)) x (one v)]
+      (cond (> k 0) (do (use (two v) -1) (use x 1) (set-two! v x) (set-op! v Op.add) (set-form! v 2) (set-aux! v k) (both-in-registers v))
+            (and (> j 1) (< j (if (= (type v) Type.i32) 32 64)))
+            (let [n (used-number j) more (value Op.shl (type v) x n -1 0)] ; that one has its turn after this
+              (do (use (two v) -1) (use x 1) (set-uses! more 1) (before v more)
+                  (set-one! v more) (set-two! v x) (set-op! v Op.sub) (both-in-registers v)))
+            (both-in-registers v))))
+
+  (sig comparison (Fn [Int] Unit))
+  (defn comparison [v]
+    (let [y (two v) n (if (is-number y) (with-sign v (num y)) 1000000)]
+      (if (and (> n -4096) (< n 4096)) (do (second-number v n) (first-in-register v)) (both-in-registers v))))
+  (sig float-comparison (Fn [Int] Unit))
+  (defn float-comparison [v]
+    (if (and (is-number (two v)) (= (num (two v)) 0)) (do (second-number v 0) (first-in-register v))
+        (do (first-in-register v) (set-two! v (in-register v (two v))))))
+
+  ; Compare c again right before v, that only looks at the flags. Gives the condition.
+  (sig flags-for (Fn [Int Int] Int))
+  (defn flags-for [v c]
+    (let [f (value (if (is c Op.compare) Op.flags Op.fflags) (type c) (one c) (two c) -1 (num c))]
+      (do (use (one c) 1) (use (two c) 1) (use c -1) (set-uses! f 1)
+          (before v f)
+          (if (is c Op.compare) (comparison f) (float-comparison f))
+          (num c))))
+  (sig is-comparison (Fn [Int] Bool))
+  (defn is-comparison [c] (or (is c Op.compare) (is c Op.fcompare)))
+
+  ; One bit of x, if that is all that this looks at.
+  (sig bit-of (Fn [Int] Int))
+  (defn bit-of [x] (if (and (is-by x Op.and-op) (= (uses x) 1)) (power-of-bit (num (two x))) -1))
+  (sig power-of-bit (Fn [Int] Int))
+  (defn power-of-bit [n] (if (= n (bit-shift-left 1 63)) 63 (power n)))
+
+  (sig on (Fn [Int Int Int Int] Unit))
+  (defn on [v x f n] (do (use x 1) (use (one v) -1) (set-one! v x) (set-form! v f) (set-aux! v n) (first-in-register v)))
+  (def short-function true)            ; a test of one bit cannot jump far
+
+  (sig branch (Fn [Int] Unit))
+  (defn branch [v]
+    (let [c (one v)]
+      (do (while (all-of (is-by (one v) Op.xor) (= (num (two (one v))) 1))
+            (let [x (one v) b (home v) y (yes b)]
+              (do (use (one x) 1) (use x -1) (set-one! v (one x)) (set-yes! b (no b)) (set-no! b y))))
+          (set! c (one v))
+          (cond (and (is c Op.compare) (is-number (two c)))
+                (let [x (one c) n (with-sign c (num (two c))) k (bit-of x) wide (= (type c) Type.i64)]
+                  (cond (all-of (= (num c) Code.eq) (= n 0) (>= k 0) short-function) (on v (one x) 4 k)
+                        (all-of (= (num c) Code.ne) (= n 0) (>= k 0) short-function) (on v (one x) 2 k)
+                        (all-of (= (num c) Code.eq) (= n 0)) (on v x 3 0)
+                        (all-of (= (num c) Code.ne) (= n 0)) (on v x 0 0)
+                        (all-of (= (num c) Code.lt) (= n 0) short-function) (on v x 2 (if wide 63 31))
+                        (with-flags v c)))
+                (is-comparison c) (with-flags v c)
+                (and (= (bit-of c) 0) short-function) (on v (one c) 2 0)
+                (first-in-register v)))))
+  (sig with-flags (Fn [Int Int] Unit))
+  (defn with-flags [v c] (do (set-num! v (flags-for v c)) (set-one! v -1) (set-form! v 1)))
+
+  (sig choice (Fn [Int] Unit))
+  (defn choice [v]
+    (do (if (is-float v)
+          (do (set-two! v (in-register v (two v))) (set-three! v (in-register v (three v))))
+          (do (set-two! v (or-zero v (two v))) (set-three! v (or-zero v (three v)))))
+        (if (is-comparison (one v)) (with-flags v (one v)) (first-in-register v))))
+
+  ; ---- memory
+
+  (sig fits-behind (Fn [Int Int] Bool))
+  (defn fits-behind [n bytes] (or (and (>= n -256) (< n 256)) (all-of (>= n 0) (< n (* 4096 bytes)) (= (bit-and n (- bytes 1)) 0))))
+
+  (sig address (Fn [Int] Unit))
+  (defn address [v]
+    (let [a (one v) with-number (is-by a Op.add) base (if with-number (one a) a) n (if with-number (num (two a)) 0) bytes (num v)
+          to (fn [f s k] (do (use a -1) (set-one! v -1) (set-form! v f) (set-spot! v s) (set-aux! v k)))]
+      (cond (is base Op.slot) (to 2 (num base) n)
+            (all-of (is base Op.symbol) (>= n 0) (= (bit-and n (- bytes 1)) 0)) (to 3 (num base) n)
+            (and with-number (fits-behind n bytes)) (do (use base 1) (use a -1) (set-one! v base) (set-aux! v n) (first-in-register v))
+            (all-of (is a Op.add) (not with-number) (= (in-memory-only a) 1))
+            (let [k (shift-of (two a) bytes) i (if (> k 0) (one (two a)) (two a))]
+              (do (use (one a) 1) (use i 1) (use a -1)
+                  (set-one! v (one a)) (set-form! v 1) (set-aux! v k) (set-three! v i)
+                  (first-in-register v)
+                  (set-three! v (or-zero v i))))
+            (first-in-register v))))
+
+  (sig write (Fn [Int] Unit))
+  (defn write [v]
+    (let [x (two v)]
+      (do (address v)
+          (when (and (is-number x) (is-float x))                       ; the bits are the same in the other registers
+            (let [n (used-number (num x))] (do (use x -1) (set-two! v n) (set-type! v (if (= (num v) 8) Type.i64 Type.i32)))))
+          (set-two! v (or-zero v (two v))))))
+
+
+  (sig instruction (Fn [Int] Unit))
+  (defn instruction [v]
+    (let [o (op v)]
+      (cond (or (= o Op.add) (= o Op.sub)) (sum v)
+            (any-of (= o Op.and-op) (= o Op.or-op) (= o Op.xor)) (logic v)
+            (any-of (= o Op.shl) (= o Op.shr) (= o Op.sar)) (shift v)
+            (= o Op.mul) (product v)
+            (= o Op.compare) (comparison v)
+            (= o Op.fcompare) (float-comparison v)
+            (= o Op.branch) (branch v)
+            (= o Op.choose) (choice v)
+            (any-of (= o Op.load) (= o Op.load-volatile) (= o Op.load-signed)) (address v)
+            (or (= o Op.store) (= o Op.store-volatile)) (write v)
+            (= o Op.call-pointer) (first-in-register v)
+            (and (>= o Op.fadd) (<= o Op.fdiv)) (do (first-in-register v) (set-two! v (in-register v (two v))))
+            (and (>= o Op.sign) (<= o Op.bits)) (first-in-register v)
+            (and (>= o Op.add) (<= o Op.umin)) (both-in-registers v)
+            ())))
+
+  (sig is-needed (Fn [Int] Bool))
+  (defn is-needed [v] (any-of (> (uses v) 0) (ends v) (not (any-of (is-pure v) (is v Op.load) (is v Op.load-signed) (is v Op.phi) (is v Op.result)))))
+
+  ; A load whose value is only used with its sign.
+  (sig signed-loads (Fn [] Unit))
+  (defn signed-loads []
+    (let [i 0]
+      (do (start-same)
+          (while (< i Shape.reached)
+            (let [v (top (Shape.order i))]
+              (do (while (>= v 0)
+                    (let [x (one v) after (next v)]
+                      (do (when (is v Op.sign)
+                            (when (all-of (once x Op.load) (= (num v) (* 8 (num x))))
+                              (do (set-op! x Op.load-signed) (set-type! x (type v)) (now-is v x) (unlink v))))
+                          (set! v after))))
+                  (set! i (+ i 1)))))
+          (follow-all))))
+
+  (sig all (Fn [] Unit))
+  (defn all []
+    (do (count-uses)
+        (signed-loads)
+        (count-uses)
+        (find-addresses)
+        (let [i (- Shape.reached 1)]
+          (while (>= i 0)
+            (let [v (bottom (Shape.order i))]
+              (do (set! stretch (+ stretch 1))
+                  (while (>= v 0)
+                    (do (when (or (is v Op.call) (is v Op.call-pointer)) (set! stretch (+ stretch 1)))
+                        (if (is-needed v)
+                          (do (instruction v) (set! v (prev v)))
+                          (let [p (prev v)] (do (use-all v -1) (unlink v) (set! v p))))))
+                  (set! i (- i 1)))))))))

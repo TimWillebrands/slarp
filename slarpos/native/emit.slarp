@@ -1,0 +1,413 @@
+; The last step for one function: from the graph, with a register for every value, to the numbers of the instructions.
+(defmodule Emit
+  (use Text)
+  (use Graph)
+
+  ; ---- where things are: 0 to 63 a register, from `frame` on a place at sp, and below 0 a number or an address: -1 - its value
+  (def frame 1000)
+  (def spills-at 0)
+  (sig location (Fn [Int] Int))
+  (defn location [v]
+    (if (<= (op v) Op.slot) (- -1 v) (let [r (Registers.where v)] (if (>= r 0) r (+ frame (+ spills-at (Registers.spill v)))))))
+
+  (column slot-at Int 30000)
+
+  (sig put-float (Fn [Int Int Bool] Unit))
+  (defn put-float [d n double]
+    (let [short (Code.short-float n double)]
+      (cond (>= short 0) (Code.put (bit-or (if double 0x1E601000 0x1E201000) (bit-or d (bit-shift-left short 13))))
+            (= n 0) (Code.float-op Code.bits-in false d Code.zero 0)
+            (do (Code.load 16 n) (Code.put (bit-or (if double 0x9E670000 0x1E270000) (bit-or d (bit-shift-left 16 5))))))))
+
+  ; A number or an address in register r.
+  (sig put-free (Fn [Int Int] Unit))
+  (defn put-free [r v]
+    (cond (and (is v Op.number) (>= r 32)) (put-float (- r 32) (num v) (= (type v) Type.f64))
+          (is v Op.number) (Code.load r (num v))
+          (is v Op.symbol) (Symbol.load r (num v))
+          (Code.add-number r Code.sp (slot-at (num v)))))
+
+  (sig to-frame (Fn [Int Int] Unit))
+  (defn to-frame [r at] (Code.memory (if (>= r 32) Code.float-kind Code.store) (bit-and r 31) Code.sp at 8))
+  (sig from-frame (Fn [Int Int] Unit))
+  (defn from-frame [r at] (Code.memory (bit-or Code.load-kind (if (>= r 32) Code.float-kind 0)) (bit-and r 31) Code.sp at 8))
+
+  (sig move (Fn [Int Int] Unit))
+  (defn move [to from]
+    (cond (= to from) ()
+          (and (< from 0) (< to frame)) (put-free to (- -1 from))
+          (< from 0) (let [v (- -1 from)]
+                       (if (and (is v Op.number) (= (num v) 0)) (to-frame Code.zero (- to frame)) (do (free-in-16 v) (to-frame 16 (- to frame)))))
+          (and (>= to frame) (>= from frame)) (do (from-frame 16 (- from frame)) (to-frame 16 (- to frame)))
+          (>= to frame) (to-frame from (- to frame))
+          (>= from frame) (from-frame to (- from frame))
+          (>= to 32) (Code.put (bit-or 0x1E604000 (bit-or (- to 32) (bit-shift-left (- from 32) 5))))
+          (Code.move to from)))
+  (sig free-in-16 (Fn [Int] Unit))
+  (defn free-in-16 [v] (if (is v Op.number) (Code.load 16 (num v)) (put-free 16 v)))
+
+  ; ---- moves that happen at the same time
+  (column move-to Int32 4000)
+  (column move-from Int32 4000)
+  (def moves 0)
+  (sig add-move (Fn [Int Int] Unit))
+  (defn add-move [to from]
+    (when (/= to from) (do (check-room moves 4000) (set-move-to! moves to) (set-move-from! moves from) (set! moves (+ moves 1)))))
+  ; Does another one still have to read what this one writes?
+  (sig waits (Fn [Int] Bool))
+  (defn waits [i]
+    (let [j 0 to (move-to i) yes false] (do (while (and (not yes) (< j moves)) (do (when (and (/= i j) (= (move-from j) to)) (set! yes true)) (set! j (+ j 1)))) yes)))
+  (sig move-all (Fn [] Unit))
+  (defn move-all []
+    (while (> moves 0)
+      (let [i 0]
+        (do (while (and (< i moves) (waits i)) (set! i (+ i 1)))
+            (if (< i moves)
+              (do (move (move-to i) (move-from i))
+                  (set! moves (- moves 1))
+                  (set-move-to! i (move-to moves))
+                  (set-move-from! i (move-from moves)))
+              ; They go around: keep what the first one writes over in a register that nobody has.
+              (let [to (move-to 0) spare (if (and (>= to 32) (< to 64)) 63 15) j 0]
+                (do (move spare to)
+                    (while (< j moves) (do (when (= (move-from j) to) (set-move-from! j spare)) (set! j (+ j 1)))))))))))
+
+  ; ---- operands and results
+
+  ; The register that x is in. If it is in the frame, it comes to `spare`.
+  (sig in (Fn [Int Int] Int))
+  (defn in [x spare]
+    (if (is x Op.number)
+      Code.zero
+      (let [r (Registers.where x)]
+        (if (>= r 0) (bit-and r 31) (do (from-frame (if (is-float x) (+ 32 spare) spare) (+ spills-at (Registers.spill x))) spare)))))
+  (sig out (Fn [Int] Int))
+  (defn out [v] (let [r (Registers.where v)] (cond (>= r 0) (bit-and r 31) (is-float v) 31 15)))
+  (sig done (Fn [Int] Unit))
+  (defn done [v]
+    (when (< (Registers.where v) 0) (to-frame (if (is-float v) 63 15) (+ spills-at (Registers.spill v)))))
+
+  (sig wide (Fn [Int] Bool))
+  (defn wide [v] (/= (type v) Type.i32))
+  (sig double (Fn [Int] Bool))
+  (defn double [v] (= (type v) Type.f64))
+
+  ; ---- instructions
+
+  (sig arithmetic (Fn [Int Int] Unit))
+  (defn arithmetic [v machine]
+    (let [f (form v) a (in (one v) 15)]
+      (do (if (= f 1)
+            (if (= machine Code.add) (Code.add-sized (wide v) (out v) a (aux v)) (Code.logic-number machine (wide v) (out v) a (aux v)))
+            (let [b (in (two v) 16)]
+              (if (= f 3) (Code.add-signed machine (out v) a b) (Code.shifted machine (wide v) (out v) a b (aux v)))))
+          (done v))))
+
+  (sig three-registers (Fn [Int Int] Unit))
+  (defn three-registers [v machine] (let [a (in (one v) 15) b (in (two v) 16)] (do (Code.three (Code.sized machine (wide v)) (out v) a b) (done v))))
+  (sig four-registers (Fn [Int Int] Unit))
+  (defn four-registers [v machine]
+    (let [a (in (one v) 15) b (in (two v) 16) c (if (>= (three v) 0) (in (three v) 17) Code.zero)]
+      (do (Code.four machine (wide v) (out v) a b c) (done v))))
+  (sig rest (Fn [Int Int] Unit))
+  (defn rest [v machine]
+    (let [a (in (one v) 15) b (in (two v) 16)]
+      (do (Code.three (Code.sized machine (wide v)) 17 a b) (Code.four Code.multiply-subtract (wide v) (out v) 17 b a) (done v))))
+  (sig shift (Fn [Int Int] Unit))
+  (defn shift [v machine]
+    (if (= (form v) 1)
+      (let [a (in (one v) 15)] (do (Code.shift-number machine (wide v) (out v) a (aux v)) (done v)))
+      (three-registers v machine)))
+  (sig most (Fn [Int Int] Unit))
+  (defn most [v condition]
+    (let [a (in (one v) 15) b (in (two v) 16)]
+      (do (Code.shifted Code.subs (wide v) Code.zero a b 0) (Code.choose (out v) a b condition) (done v))))
+
+  (sig compare (Fn [Int] Unit))
+  (defn compare [v]
+    (let [a (in (one v) 15)]
+      (if (= (form v) 1) (Code.compare-number (wide v) a (aux v)) (Code.shifted Code.subs (wide v) Code.zero a (in (two v) 16) 0))))
+  (sig float-compare (Fn [Int] Unit))
+  (defn float-compare [v]
+    (let [a (in (one v) 31)]
+      (if (= (form v) 1) (Code.float-op Code.float-compare-zero (double v) 0 a 0) (Code.float-op Code.float-compare (double v) 0 a (in (two v) 30)))))
+  (sig answer (Fn [Int] Unit))
+  (defn answer [v] (do (Code.set-if (out v) (num v)) (done v)))
+
+  (sig float-two (Fn [Int Int] Unit))
+  (defn float-two [v machine] (let [a (in (one v) 31) b (in (two v) 30)] (do (Code.float-op machine (double v) (out v) a b) (done v))))
+  ; One register in and one out, of any kind.
+  (sig simple (Fn [Int Int] Unit))
+  (defn simple [v machine]
+    (let [a (in (one v) (if (is-float (one v)) 31 15))] (do (Code.put (bit-or machine (bit-or (out v) (bit-shift-left a 5)))) (done v))))
+  (sig bits (Fn [Int] Unit))
+  (defn bits [v]
+    (let [large (or (= (type v) Type.f64) (= (type v) Type.i64))]
+      (if (= (is-float v) (is-float (one v)))
+        (let [a (in (one v) (if (is-float v) 31 15))] (do (if (is-float v) (Code.float-op Code.float-move true (out v) a 0) (Code.three Code.or-op (out v) Code.zero a)) (done v)))
+        (simple v (bit-or (if (is-float v) Code.bits-in Code.bits-out) (if large 0x80400000 0))))))
+
+  (sig choice (Fn [Int] Unit))
+  (defn choice [v]
+    (let [condition (if (= (form v) 1) (num v) (do (Code.compare-number true (in (one v) 15) 0) Code.ne))]
+      (if (is-float v)
+        (let [a (in (two v) 31) b (in (three v) 30)] (do (Code.float-choose (double v) (out v) a b condition) (done v)))
+        (let [a (in (two v) 15) b (in (three v) 16)] (do (Code.choose (out v) a b condition) (done v))))))
+
+  (sig memory (Fn [Int Int Int] Unit))
+  (defn memory [v kind register]
+    (let [f (form v) k (if (is-float (if (or (is v Op.store) (is v Op.store-volatile)) (two v) v)) (bit-or kind Code.float-kind) kind) bytes (num v)]
+      (cond (= f 0) (Code.memory k register (in (one v) 15) (aux v) bytes)
+            (= f 1) (Code.indexed k register (in (one v) 15) (in (three v) 16) (> (aux v) 0) bytes)
+            (= f 2) (Code.memory k register Code.sp (+ (slot-at (spot v)) (aux v)) bytes)
+            (Symbol.memory k register (spot v) (aux v) bytes))))
+  (sig load (Fn [Int Int] Unit))
+  (defn load [v kind] (do (memory v kind (out v)) (done v)))
+  (sig store (Fn [Int] Unit))
+  (defn store [v]
+    (let [x (two v) spare (if (is-float x) 31 (if (= (form v) 1) 17 16))] (memory v Code.store (in x spare))))
+
+  ; ---- calls
+
+  (sig move-arguments (Fn [Int] Unit))
+  (defn move-arguments [v]
+    (let [i 0]
+      (do (Registers.start-row)
+          (while (< i (size v))
+            (let [x (nth v i) r (Registers.next-place (is-float x))]
+              (do (add-move (if (>= r 0) r (+ frame (* 8 (- (- 0 r) 1)))) (location x)) (set! i (+ i 1))))))))
+
+  (sig call (Fn [Int] Unit))
+  (defn call [v]
+    (let [s (Registers.saved-list v) r (next v)]
+      (do (while (>= s 0)
+            (let [c (Registers.saved-class s)]
+              (do (to-frame (Registers.register c) (+ spills-at (Registers.frame-place c))) (set! s (Registers.saved-next s)))))
+          (move-arguments v)
+          (when (is v Op.call-pointer) (add-move 8 (location (one v))))
+          (move-all)
+          (if (is v Op.call) (Symbol.call (num v)) (Code.put 0xD63F0100))
+          (while (and (>= r 0) (is r Op.result))
+            (do (add-move (location r) (+ (num r) (if (is-float r) 32 0))) (set! r (next r))))
+          (move-all)
+          (set! s (Registers.saved-list v))
+          (while (>= s 0)
+            (let [c (Registers.saved-class s)]
+              (do (from-frame (Registers.register c) (+ spills-at (Registers.frame-place c))) (set! s (Registers.saved-next s))))))))
+
+  ; ---- blocks
+
+  (column label Int32 40000)
+  (column skips Byte 40000)           ; it does nothing: who jumps to it can go on
+  (def wait-at (static Int32 100000))  ; jumps that wait for a label
+  (def wait-for (static Int32 100000))
+  (def waiting 0)
+
+  (sig phi-moves (Fn [Int Int] Unit))
+  (defn phi-moves [b to]
+    (let [v (top to)]
+      (while (and (>= v 0) (is v Op.phi))
+        (do (add-move (location v) (location (nth v (from-block v b)))) (set! v (next v))))))
+
+  (sig find-skips (Fn [] Unit))
+  (defn find-skips []
+    (let [i 0]
+      (while (< i Shape.reached)
+        (let [b (Shape.order i) v (top b)]
+          (do (set-skips! b 0)
+              (when (and (> i 0) (is v Op.jump))
+                (do (phi-moves b (yes b))
+                    (when (= moves 0) (set-skips! b 1))
+                    (set! moves 0)))
+              (when (< (final b) 0) (set-skips! b 0))                  ; an empty loop: it needs a place to go around
+              (set! i (+ i 1)))))))
+  ; Where a jump to b ends up, or -1 if that is nowhere.
+  (sig final (Fn [Int] Int))
+  (defn final [b]
+    (let [x b n 0] (do (while (and (= (skips x) 1) (< n 1000)) (do (set! x (yes x)) (set! n (+ n 1)))) (if (= n 1000) -1 x))))
+
+  (sig jump (Fn [Int Int] Unit))
+  (defn jump [instruction to]
+    (do (check-room waiting 100000)
+        (Pointer.set! wait-at waiting (cast Int32 Code.len)) (Pointer.set! wait-for waiting (cast Int32 to)) (set! waiting (+ waiting 1))
+        (Code.put instruction)))
+
+  (sig jump-when (Fn [Int Bool Int] Unit))
+  (defn jump-when [v holds to]
+    (let [f (form v)]
+      (cond (= f 1) (jump (Code.jump-if (if holds (num v) (bit-xor (num v) 1))) to)
+            (or (= f 0) (= f 3)) (jump (Code.jump-zero true (= holds (= f 3)) (in (one v) 15)) to)
+            (jump (Code.jump-bit (= holds (= f 2)) (in (one v) 15) (aux v)) to))))
+
+  (sig last (Fn [Int Int Int] Unit))
+  (defn last [v b following]
+    (cond (is v Op.jump) (do (phi-moves b (yes b)) (move-all) (let [to (final (yes b))] (when (/= to following) (jump Code.always to))))
+          (is v Op.branch)
+          (let [y (final (yes b)) n (final (no b))]
+            (cond (= y n) (when (/= y following) (jump Code.always y))
+                  (= y following) (jump-when v false n)
+                  (do (jump-when v true y) (when (/= n following) (jump Code.always n)))))
+          (is v Op.return) (do (move-arguments v) (move-all) (leave))
+          (Code.put (bit-or 0xD4200000 (bit-shift-left (bit-or 0x5500 (num v)) 5)))))
+
+  (sig instruction (Fn [Int] Unit))
+  (defn instruction [v]
+    (let [o (op v)]
+      (cond (or (= o Op.phi) (= o Op.result)) ()
+            (any-of (= o Op.load) (= o Op.load-volatile)) (load v Code.load-kind)
+            (= o Op.load-signed) (load v (if (wide v) Code.load-wide-sign Code.load-sign))
+            (or (= o Op.store) (= o Op.store-volatile)) (store v)
+            (or (= o Op.call) (= o Op.call-pointer)) (call v)
+            (= o Op.add) (arithmetic v Code.add)
+            (= o Op.sub) (arithmetic v Code.sub)
+            (= o Op.flags) (compare v)
+            (= o Op.fflags) (float-compare v)
+            (= o Op.put-number) (if (is-float v) (do (put-float (out v) (num v) (double v)) (done v)) (do (Code.load (out v) (num v)) (done v)))
+            (= o Op.put-address) (do (Symbol.load (out v) (spot v)) (done v))
+            (= o Op.put-place) (do (Code.add-number (out v) Code.sp (+ (slot-at (spot v)) (aux v))) (done v))
+            (= o Op.and-op) (arithmetic v Code.and-op)
+            (= o Op.and-not) (arithmetic v Code.and-not)
+            (= o Op.or-op) (arithmetic v Code.or-op)
+            (= o Op.xor) (arithmetic v Code.xor-op)
+            (= o Op.shl) (shift v Code.shift-left)
+            (= o Op.shr) (shift v Code.shift-right)
+            (= o Op.sar) (shift v Code.shift-signed)
+            (= o Op.field) (let [a (in (one v) 15)] (do (Code.keep (out v) a (aux v) (num v)) (done v)))
+            (= o Op.sign) (let [a (in (one v) 15)] (do (Code.keep-signed (wide v) (out v) a (num v)) (done v)))
+            (= o Op.mul) (four-registers v Code.multiply-add)
+            (= o Op.mul-add) (four-registers v Code.multiply-add)
+            (= o Op.mul-sub) (four-registers v Code.multiply-subtract)
+            (= o Op.compare) (do (compare v) (answer v))
+            (= o Op.fcompare) (do (float-compare v) (answer v))
+            (= o Op.choose) (choice v)
+            (= o Op.sdiv) (three-registers v Code.signed-divide)
+            (= o Op.udiv) (three-registers v Code.unsigned-divide)
+            (= o Op.srem) (rest v Code.signed-divide)
+            (= o Op.urem) (rest v Code.unsigned-divide)
+            (= o Op.smax) (most v Code.gt)
+            (= o Op.smin) (most v Code.lt)
+            (= o Op.umax) (most v Code.hi)
+            (= o Op.umin) (most v Code.lo)
+            (= o Op.fadd) (float-two v Code.float-add)
+            (= o Op.fsub) (float-two v Code.float-sub)
+            (= o Op.fmul) (float-two v Code.float-mul)
+            (= o Op.fdiv) (float-two v Code.float-div)
+            (= o Op.widen) (simple v Code.to-double)
+            (= o Op.narrow) (simple v Code.to-single)
+            (= o Op.from-signed) (simple v (bit-or Code.from-signed (if (double v) 0x400000 0)))
+            (= o Op.from-unsigned) (simple v (bit-or Code.from-unsigned (if (double v) 0x400000 0)))
+            (any-of (= o Op.to-signed) (= o Op.to-unsigned))
+            (simple v (bit-or (if (= o Op.to-signed) Code.to-signed Code.to-unsigned) (bit-or (if (double (one v)) 0x400000 0) (if (wide v) 0x80000000 0))))
+            (= o Op.bits) (bits v)
+            (stop "an instruction that the back end does not know"))))
+
+  ; ---- the frame: what goes to calls, the slots, the spills, and above that the registers to give back
+
+  (def rest-size 0)
+  (def saved-size 0)
+  (def keep-list (static Int 64))
+  (def kept 0)
+  (sig keep-one (Fn [Int] Unit))
+  (defn keep-one [r] (do (Pointer.set! keep-list kept r) (set! kept (+ kept 1))))
+
+  (def slots-size 0)
+  (sig place-slot (Fn [Int] Unit))
+  (defn place-slot [s]
+    (when (< (slot-at s) 0)
+      (let [bytes (slot-size s)] (do (set! slots-size (Type.round slots-size (if (>= bytes 16) 16 8))) (set-slot-at! s slots-size) (set! slots-size (+ slots-size bytes))))))
+
+  (sig find-frame (Fn [] Unit))
+  (defn find-frame []
+    (let [i 0 outgoing 0]
+      (do (while (< i slots) (do (set-slot-at! i -1) (set! i (+ i 1))))
+          (set! i 0)
+          (while (< i Shape.reached)                                   ; the arguments that do not fit in registers
+            (let [v (top (Shape.order i))]
+              (do (while (>= v 0)
+                    (do (when (or (is v Op.call) (is v Op.call-pointer))
+                          (let [j 0]
+                            (do (Registers.start-row)
+                                (while (< j (size v)) (do (Registers.next-place (is-float (nth v j))) (set! j (+ j 1))))
+                                (when (> Registers.beyond outgoing) (set! outgoing Registers.beyond)))))
+                        (set! v (next v))))
+                  (set! i (+ i 1)))))
+          (set! slots-size (* 8 outgoing))
+          (set! i 0)
+          (while (< i Shape.reached)
+            (let [v (top (Shape.order i))]
+              (do (while (>= v 0)
+                    (let [j 0]
+                      (do (when (or (is v Op.put-place) (and (Select.is-memory v) (= (form v) 2))) (place-slot (spot v)))
+                          (while (< j (size v))
+                            (do (when (is (nth v j) Op.slot) (place-slot (num (nth v j)))) (set! j (+ j (if (is v Op.phi) 2 1)))))
+                          (set! v (next v)))))
+                  (set! i (+ i 1)))))
+          (set! spills-at (Type.round slots-size 8))
+          (set! rest-size (Type.round (+ spills-at Registers.spills) 16))
+          (set! kept 0)
+          (set! i 19)
+          (while (<= i 28) (do (when (Pointer.get Registers.register-used i) (keep-one i)) (set! i (+ i 1))))
+          (when (> Registers.calls 0) (keep-one 30))
+          (when (= (mod kept 2) 1) (keep-one 31))
+          (set! i 40)
+          (while (<= i 47) (do (when (Pointer.get Registers.register-used i) (keep-one i)) (set! i (+ i 1))))
+          (when (= (mod kept 2) 1) (keep-one 63))
+          (set! saved-size (* 8 kept)))))
+
+  (sig keep-all (Fn [Bool] Unit))
+  (defn keep-all [is-load]
+    (let [i 2]
+      (while (< i kept)
+        (let [a (Pointer.get keep-list i) b (Pointer.get keep-list (+ i 1))]
+          (do (Code.pair 2 is-load (>= a 32) (bit-and a 31) (bit-and b 31) (* 8 i)) (set! i (+ i 2)))))))
+  (sig enter (Fn [] Unit))
+  (defn enter []
+    (do (when (> kept 0)
+          (let [a (Pointer.get keep-list 0)]
+            (do (Code.pair 3 false (>= a 32) (bit-and a 31) (bit-and (Pointer.get keep-list 1) 31) (- 0 saved-size)) (keep-all false))))
+        (when (> rest-size 0) (Code.add-number Code.sp Code.sp (- 0 rest-size)))))
+  (sig leave (Fn [] Unit))
+  (defn leave []
+    (do (when (> rest-size 0) (Code.add-number Code.sp Code.sp rest-size))
+        (when (> kept 0)
+          (let [a (Pointer.get keep-list 0)]
+            (do (keep-all true) (Code.pair 1 true (>= a 32) (bit-and a 31) (bit-and (Pointer.get keep-list 1) 31) saved-size))))
+        (Code.put Code.back)))
+
+  (sig take-parameters (Fn [] Unit))
+  (defn take-parameters []
+    (let [i 0]
+      (do (Registers.start-row)
+          (while (< i parameters)
+            (let [t (parameter-type i) r (Registers.next-place (>= t Type.f32)) v (free Op.parameter t i)]
+              (do (when (>= (Registers.use-list v) 0)
+                    (add-move (location v) (if (>= r 0) r (+ frame (+ rest-size (+ saved-size (* 8 (- (- 0 r) 1))))))))
+                  (set! i (+ i 1)))))
+          (move-all))))
+
+  ; The blocks in their order, but what stops the program is behind the rest.
+  (sig block (Fn [Int] Unit))
+  (defn block [i]
+    (let [b (Shape.order i) v (top b) j (+ i 1)]
+      (do (while (and (< j Shape.reached) (or (= (skips (Shape.order j)) 1) (Registers.is-cold (Shape.order j)))) (set! j (+ j 1)))
+          (set-label! b Code.len)
+          (while (>= v 0)
+            (do (if (ends v) (last v b (if (or (>= j Shape.reached) (Registers.is-cold b)) -1 (Shape.order j))) (instruction v)) (set! v (next v)))))))
+
+  (sig function (Fn [Int] Unit))
+  (defn function [s]
+    (let [i 0]
+      (do (Symbol.define s Symbol.in-code Code.len)
+          (set! waiting 0)
+          (find-frame)
+          (find-skips)
+          (enter)
+          (take-parameters)
+          (while (< i Shape.reached)
+            (let [b (Shape.order i)] (do (when (not (or (= (skips b) 1) (Registers.is-cold b))) (block i)) (set! i (+ i 1)))))
+          (set! i 0)
+          (while (< i Shape.reached)
+            (let [b (Shape.order i)] (do (when (Registers.is-cold b) (block i)) (set! i (+ i 1)))))
+          (set! i 0)
+          (while (< i waiting)
+            (do (Code.aim (cast Int (Pointer.get wait-at i)) (label (cast Int (Pointer.get wait-for i)))) (set! i (+ i 1))))))))
