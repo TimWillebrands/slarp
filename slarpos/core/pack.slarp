@@ -1,0 +1,80 @@
+; What an image of SlarpOS looks like. The kernel, build.slarp and the program `image` all include this, so there is one
+; place that knows it.
+;
+;   the kernel part   its first instruction, at 8 the mark, at 16 the address where it ends. It is meant for 0x80000.
+;                     The zeroes of .bss are in it, so it ends in the file where it ends in memory
+;   32 bytes          the mark of the files, how many bytes of files there are, their sum, and that of the kernel part
+;   the files         for each a line with its name and its size, and then what is in it. The name of a folder ends in /
+;
+; The sums find an image that was cut off or damaged on its way. They do not say who made it. There are two, as a kernel that
+; runs has changed its own part, and still can check the files.
+(defmodule Pack
+  (def start 0x80000)                  ; where the firmware puts an image
+  (def kernel-mark 0x00534F7072616C53) ; "SlarpOS" and a 0
+  (def files-mark 0x0A312073656C6966)  ; "files 1" and a newline
+  (def header 32)
+  (def most 0x4000000)                 ; bytes in an image: 64 MB
+
+  (sig word (Fn [(Ptr Byte) Int] Int))
+  (defn word [p at] (Pointer.get (Pointer.at Int (+ (Pointer.address p) at)) 0))
+
+  (sig sum (Fn [(Ptr Byte) Int] Int))
+  (defn sum [p len]
+    (let [s 5381 i 0]
+      (do (while (< i len)
+            (do (set! s (bit-and (+ (* s 31) (Byte.to-int (Pointer.get p i))) 0xFFFFFFFFFFFF)) (set! i (+ i 1))))
+          s)))
+
+  ; How long the kernel part is that starts here, or 0 if it is none. `len` bytes can be read.
+  (sig kernel-size (Fn [(Ptr Byte) Int] Int))
+  (defn kernel-size [p len]
+    (if (or (< len 24) (/= (word p 8) kernel-mark))
+      0
+      (let [n (- (word p 16) start)]
+        (if (and (and (>= n 4096) (<= n len)) (= (mod n 4096) 0)) n 0))))
+
+  ; How many bytes of files are behind a kernel part of `kernel` bytes, or -1 if there are none.
+  (sig files-size (Fn [(Ptr Byte) Int Int] Int))
+  (defn files-size [p kernel len]
+    (if (or (> (+ kernel header) len) (/= (word p kernel) files-mark))
+      -1
+      (let [n (word p (+ kernel 8))]
+        (if (and (>= n 0) (<= n (- len (+ kernel header)))) n -1))))
+
+  ; Are these files as they were made?
+  (sig files-sound (Fn [(Ptr Byte) Int Int] Bool))
+  (defn files-sound [p kernel files] (= (word p (+ kernel 16)) (sum (Pointer.add p (+ kernel header)) files)))
+
+  ; How long this image is, if it has all that it should have in `len` bytes. Else 0. Not for the one that runs.
+  (sig whole (Fn [(Ptr Byte) Int] Int))
+  (defn whole [p len]
+    (let [kernel (kernel-size p len) files (if (= kernel 0) -1 (files-size p kernel len))]
+      (if (and (>= files 0) (and (= (word p (+ kernel 24)) (sum p kernel)) (files-sound p kernel files)))
+        (+ (+ kernel header) files)
+        0)))
+
+  ; ---- to make one
+
+  (sig add-word (Fn [(Array Byte) Int] (Array Byte)))
+  (defn add-word [to n]
+    (let [all to i 0]
+      (do (while (< i 8)
+            (do (set! all (Array.push-back all (Int.to-byte (bit-and (bit-shift-right n (* 8 i)) 0xFF)))) (set! i (+ i 1))))
+          all)))
+
+  ; The image of a whole kernel part and these files.
+  (sig image (Fn [(Ref (Array Byte)) (Ref (Array Byte))] (Array Byte)))
+  (defn image [kernel files]
+    (let [head (add-word (the (Array Byte) []) files-mark)]
+      (do (set! head (add-word head (Array.length files)))
+          (set! head (add-word head (sum (Array.unsafe-raw files) (Array.length files))))
+          (set! head (add-word head (sum (Array.unsafe-raw kernel) (Array.length kernel))))
+          (String.append (String.append @kernel &head) files))))
+
+  ; One file behind the others. A folder has a / at the end of its name, and nothing in it.
+  (sig file (Fn [(Array Byte) (Ref (Array Byte)) (Ref (Array Byte))] (Array Byte)))
+  (defn file [all name data]
+    (String.append (String.append-cstr (String.append (String.append-cstr (String.append all name) " ")
+                                                      &(Int.to-string (Array.length data)))
+                                       "\n")
+                   data)))
