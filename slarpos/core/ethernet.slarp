@@ -2,41 +2,496 @@
 ;
 ; It reads and writes memory by itself, and no page table stops that. So this module owns the memory that it uses, and
 ; all others only get frames: from the address of who it is for up to the last byte, without the checksum behind it.
+;
+; The public manual of the BCM2711 leaves the GENET out. What is here was learned from the drivers of Linux and U-Boot and from
+; Circle, which all run on a real one, and from the model in QEMU. That model answers at once and knows no clock or speed. So
+; what waits or repairs something below is for the real chip, and a test in the emulator does not show that it is right.
 (defmodule Ethernet
   (sealed)
   (offer present up address waiting receive send)
+  (private get put change pause wait-for silence phy-get phy-put phy-status find-phy open-phy start-phy
+           link-mode set-link check-link check-sending look open-ring stop-ring halt own-address reset begin
+           in-flight place put-frame arrived length-here drop-one next-good put-two sum-of put-header
+           most least chip slots slot-size receiving sending on memory mac phy link next-look down-looks sent taken gone stuck)
   (def most 1514)                      ; bytes in a frame
+  (def least 60)                       ; and what a shorter one is filled up to, with zeroes
+
+  (def on false)
+  (def memory 0)
+  (def mac 0)
+
+  ; ---- the registers
+
+  (def chip 0xFD580000)
+  (sig get (Fn [Int] Int))
+  (defn get [at] (Register.read (+ chip at)))
+  (sig put (Fn [Int Int] Unit))
+  (defn put [at value] (Register.write (+ chip at) value))
+  ; Turn these bits off and those on, and leave the others as they are.
+  (sig change (Fn [Int Int Int] Unit))
+  (defn change [at off on] (put at (bit-or (bit-and (get at) (bit-not off)) on)))
+
+  (sig pause (Fn [Int] Unit))
+  (defn pause [us] (let [end (+ (Clock.now) us)] (while (< (Clock.now) end) (asm "yield"))))
+
+  ; Wait until these bits have this value. False if they do not after so many microseconds: nothing here waits forever.
+  (sig wait-for (Fn [Int Int Int Int] Bool))
+  (defn wait-for [at bits value us]
+    (let [end (+ (Clock.now) us) good (= (bit-and (get at) bits) value)]
+      (do (while (and (not good) (< (Clock.now) end))
+            (set! good (= (bit-and (get at) bits) value)))
+          good)))
+
+  ; No interrupts, and forget the old ones. There are two lines, and the second is for rings that are not used here.
+  (sig silence (Fn [] Unit))
+  (defn silence []
+    (do (put 0x210 0xFFFFFFFF) (put 0x208 0xFFFFFFFF)
+        (put 0x250 0xFFFFFFFF) (put 0x248 0xFFFFFFFF)))
+
+  ; ---- the chip that does the wire, a BCM54213PE. It has registers of its own, behind two wires: each takes some 30 us.
+
+  (def phy -1)                         ; its number on those two wires, -1 if it did not answer yet
+  (def link false)
+  (def next-look 0)
+  (def down-looks 0)
+
+  ; What is in its register, or -1.
+  (sig phy-get (Fn [Int] Int))
+  (defn phy-get [register]
+    (let [ask (bit-or 0x8000000 (bit-or (bit-shift-left phy 21) (bit-shift-left register 16)))]
+      (do (put 0xE14 ask)
+          (put 0xE14 (bit-or ask 0x20000000))
+          (if (wait-for 0xE14 0x20000000 0 1000)
+            (let [answer (get 0xE14)] (if (= (bit-and answer 0x10000000) 0) (bit-and answer 0xFFFF) -1))
+            -1))))
+
+  (sig phy-put (Fn [Int Int] Unit))
+  (defn phy-put [register value]
+    (let [ask (bit-or (bit-or 0x4000000 value) (bit-or (bit-shift-left phy 21) (bit-shift-left register 16)))]
+      (do (put 0xE14 ask)
+          (put 0xE14 (bit-or ask 0x20000000))
+          (wait-for 0xE14 0x20000000 0 1000)
+          ())))
+
+  ; Its register 1. All ones is what you read if nobody is there.
+  (sig phy-status (Fn [] Int))
+  (defn phy-status [] (let [s (phy-get 1)] (if (= s 0xFFFF) -1 s)))
+
+  ; It is number 1 on a Pi 4, and 0 on a Compute Module 4. The first question can go wrong after a reset, so ask twice.
+  (sig find-phy (Fn [] Unit))
+  (defn find-phy []
+    (let [n 1]
+      (while (and (< phy 0) (>= n 0))
+        (do (set! phy n)
+            (phy-get 2)
+            (let [id (phy-get 2)] (when (or (<= id 0) (= id 0xFFFF)) (set! phy -1)))
+            (set! n (- n 1))))))
+
+  ; Make it do what we count on, whoever used it before: the firmware, or another system. It only starts to talk with the other
+  ; end again if it has to or if `again`, because that takes the wire away for some seconds.
+  (sig open-phy (Fn [Bool] Unit))
+  (defn open-phy [again]
+    (do (when (= (phy-get 2) 0x600D)
+          ; The clock has to come 2 ns after the data, and in each direction exactly one of the two chips has to see to that.
+          ; As in Linux, this one does it for what comes in, and the GENET for what goes out: see the bit 16 in `reset`.
+          ; Before this it may do both itself, so all three have to be set. The emulator has no clock.
+          (do (phy-put 0x18 0x7007)
+              (let [misc (phy-get 0x18)] (when (>= misc 0) (phy-put 0x18 (bit-or misc 0x8107))))
+              (phy-put 0x1C 0xC00)
+              (let [clock (phy-get 0x1C)] (when (>= clock 0) (phy-put 0x1C (bit-or 0x8C00 (bit-and clock 0x1FF)))))))
+        (let [control (phy-get 0) offers (phy-get 4) fast (phy-get 9)]
+          (cond (< (bit-or control (bit-or offers fast)) 0) (set! phy -1)
+                ; On, not in a loop, and it asks the other end for all speeds up to 1000 Mbit.
+                (or (or again (/= (bit-and control 0x5C00) 0x1000))
+                    (or (/= (bit-and offers 0x1E1) 0x1E1) (= (bit-and fast 0x200) 0)))
+                (do (phy-put 4 (bit-or offers 0x1E1))
+                    (phy-put 9 (bit-or fast 0x200))
+                    (phy-put 0 0x1340))
+                ()))))
+
+  (sig start-phy (Fn [] Unit))
+  (defn start-phy [] (do (find-phy) (when (>= phy 0) (open-phy false))))
+
+  ; What the two ends agreed on: the bits for the speed and for one direction at a time, or -1.
+  (sig link-mode (Fn [] Int))
+  (defn link-mode []
+    (let [found (phy-get 0x19) mode (bit-and (bit-shift-right found 8) 7)]
+      (cond (< found 0) -1
+            ; It says so itself. That is also right if it went down to 100 Mbit because of a bad cable.
+            (= mode 7) 0x8
+            (= mode 6) 0x408
+            (= mode 5) 0x4
+            (= mode 3) 0x404
+            (= mode 2) 0
+            (= mode 1) 0x400
+            ; The emulator does not have that register: compare what each end offers.
+            (let [fast (phy-get 9) fast-there (phy-get 10) here (phy-get 4) there (phy-get 5)
+                  both-fast (bit-and fast (bit-shift-right fast-there 2)) both (bit-and here there)]
+              (cond (< (bit-or (bit-or fast fast-there) (bit-or here there)) 0) -1
+                    (/= (bit-and both-fast 0x200) 0) 0x8
+                    (/= (bit-and both-fast 0x100) 0) 0x408
+                    (/= (bit-and both 0x100) 0) 0x4
+                    (/= (bit-and both 0x80) 0) 0x404
+                    (/= (bit-and both 0x40) 0) 0
+                    0x400)))))
+
+  ; The GENET has to know the speed too, for its clock. -1 if there is no link. It sends and receives always: every frame, also
+  ; those for others, and it neither sends nor obeys the frames that ask for a pause.
+  (sig set-link (Fn [Int] Unit))
+  (defn set-link [mode]
+    (do (set! link (>= mode 0))
+        (when link (put 0x808 (bit-or 0x10000113 mode)))
+        (if link (change 0x8C 0x20 0x50) (change 0x8C 0x10 0))))
+
+  ; Is there still somebody at the other end? The bit for that stays 0 until it is read, also if the link was only gone for a
+  ; moment. So as long as it is 1 the speed is the same too, and one question is enough.
+  (sig check-link (Fn [] Unit))
+  (defn check-link []
+    (do (when (< phy 0) (start-phy))
+        (when (>= phy 0)
+          (let [before (phy-status)]
+            (cond (< before 0) (set! phy -1)
+                  (and link (/= (bit-and before 4) 0)) ()
+                  (let [now (phy-status)]
+                    (cond (< now 0) (set! phy -1)
+                          (= (bit-and now 0x24) 0x24) (do (set! down-looks 0) (set-link (link-mode)))
+                          ; After 20 seconds without a link, let it try again from the start.
+                          (do (set-link -1)
+                              (set! down-looks (+ down-looks 1))
+                              (when (>= down-looks 40) (do (set! down-looks 0) (open-phy true)))))))))))
+
+  ; ---- the rings. The chip has 256 places for each direction, and here a place always has the same 2 KB of memory.
+  ;
+  ; Both sides count frames, modulo 65536. One of them is ahead, and the difference is what waits for the other. In front of
+  ; each frame are 64 bytes in which the chip says how it came in. QEMU always has those, a real chip only if you ask.
+  ; What comes in has 2 more bytes in front of it.
+
+  (def slots 256)
+  (def slot-size 2048)
+  (def receiving 0x3000)               ; the registers of ring 16. Those of the places are 0x1000 lower
+  (def sending 0x5000)
+  (def sent 0)                         ; the number of the next frame to send
+  (def taken 0)                        ; and of the next one to take
+  (def gone 0)                         ; what the chip had sent at the last look
+  (def stuck 0)
+
+  ; Where frame `n` of a ring is in memory: first all that comes in, then all that goes out.
+  (sig place (Fn [Int Int] Int))
+  (defn place [ring n] (+ memory (+ (if (= ring sending) (* slots slot-size) 0) (* (mod n slots) slot-size))))
+
+  ; Returns the number that the ring starts with. That should be 0, but U-Boot found that a chip which was used before may keep
+  ; its own count, whatever you write. So ask, and start both sides there.
+  (sig open-ring (Fn [Int Int Int] Int))
+  (defn open-ring [ring batch flow]
+    (let [i 0]
+      (do (while (< i slots)
+            (let [entry (+ (- ring 0x1000) (* i 12)) at (place ring i) word 0]
+              (do (while (< word 64) (do (Pointer.set! (Pointer.at Int (+ at word)) 0 0) (set! word (+ word 8))))
+                  (put (+ entry 4) at)
+                  (put (+ entry 8) 0)
+                  (put entry (bit-or (bit-shift-left slot-size 16) 0x8000))
+                  (set! i (+ i 1)))))
+          (put (+ ring 0x8) 0)
+          (put (+ ring 0xC) 0)
+          (let [start (bit-and (get (+ ring 0x8)) 0xFFFF) words (* 3 (mod start slots))]
+            (do (put (+ ring 0xC) start)
+                (put (+ ring 0x10) (bit-or (bit-shift-left slots 16) slot-size))
+                (put (+ ring 0x14) 0) (put (+ ring 0x18) 0)                         ; from the first place
+                (put (+ ring 0x1C) (- (* slots 3) 1)) (put (+ ring 0x20) 0)         ; to the last, in words
+                (put ring words) (put (+ ring 4) 0)                                 ; where the chip is
+                (put (+ ring 0x2C) words) (put (+ ring 0x30) 0)                     ; and where we are
+                (put (+ ring 0x24) batch)
+                (put (+ ring 0x28) flow)
+                (put (+ ring 0x40) 0x10000)                                         ; only ring 16
+                (put (+ ring 0x4C) 8)                                               ; the BCM2711 can do no longer bursts
+                start)))))
+
+  ; It stops after the frame that it is busy with.
+  (sig stop-ring (Fn [Int] Unit))
+  (defn stop-ring [ring]
+    (do (change (+ ring 0x44) 0x3FFFF 0)
+        (wait-for (+ ring 0x48) 1 1 5000)
+        ()))
+
+  ; Nothing comes in or goes out any more, and the memory is ours. That takes 12 ms if it was on, also if somebody else
+  ; left it on, such as a firmware that started this kernel over the network.
+  (sig halt (Fn [] Unit))
+  (defn halt []
+    (let [busy (/= (bit-or (bit-and (get 0x808) 3) (bit-or (bit-and (get (+ receiving 0x44)) 1) (bit-and (get (+ sending 0x44)) 1))) 0)]
+      (do (silence)
+          (put 0xFC00 0)
+          (change 0x808 2 0)
+          (when busy (pause 2000))                     ; the frame that is coming in now
+          (stop-ring sending)
+          (when busy (pause 10000))                    ; what is inside the chip, on its way to memory or to the wire
+          (stop-ring receiving)
+          (change 0x808 1 0)
+          (asm "dsb sy"))))
+
+  ; Which address to use if nobody gave one: that of the firmware or the emulator, or else one that nobody sells.
+  (sig own-address (Fn [] Int))
+  (defn own-address []
+    (let [there (bit-or (bit-shift-left (get 0x80C) 16) (bit-and (get 0x810) 0xFFFF))]
+      (if (or (= there 0) (/= (bit-and there 0x10000000000) 0)) 0x02534C415250 there)))
+
+  ; Everything of the chip that is not a ring, from whatever state it was in.
+  (sig reset (Fn [] Unit))
+  (defn reset []
+    (let [i 0]
+      (do (put 0x4 3)                                  ; the chip for the wire is outside of this one
+          (change 0x8C 0x10030 0x40)                   ; connected by RGMII. Bit 16 off: this side delays the clock, see open-phy
+          (change 0x8 0 2) (pause 10)
+          (change 0x8 2 0) (pause 10)
+          (put 0x8 0) (pause 10)
+          ; A reset needs a clock for what comes in, and without a cable there is none. In a loop with itself there is.
+          ; In QEMU this one bit resets all registers and the other chip too, so everything else comes after it.
+          (put 0x808 0)
+          (put 0x808 0xA000) (pause 10)
+          (put 0x808 0) (pause 10)
+          (silence)
+          (put 0xD80 7) (put 0xD80 0)                  ; its counters
+          (put 0x814 1536)                             ; no longer frames than this, with everything around them
+          (change 0x600 0 1)                           ; 64 bytes in front of what goes out
+          (change 0x300 0 3)                           ; and of what comes in, and 2 more
+          (change 0x314 1 0)                           ; it does not have to add up what is in them
+          (put 0x3B4 1)
+          (change 0x864 8 0) (change 0x614 3 0) (change 0x39C 3 0) ; no naps between frames: Linux found that they can stop it
+          (put 0x80C (bit-shift-right mac 16))
+          (put 0x810 (bit-and mac 0xFFFF))
+          (put 0xE50 0)                                ; no filters: everything goes to ring 16
+          (put 0xFC00 0) (put 0xFC04 0) (put 0xFC08 0)
+          (while (< i 8) (do (put (+ (+ receiving 0xB0) (* i 4)) 0) (set! i (+ i 1))))
+          (put 0xB34 1) (pause 10) (put 0xB34 0)       ; what waited to go out
+          (put 0x8 1) (pause 10) (put 0x8 0) (pause 10)))) ; and to come in
+
+  ; Start, or start again. The chip has to be halted.
+  (sig begin (Fn [] Unit))
+  (defn begin []
+    (let [at memory]
+      (do (reset)
+          ; Another kernel may have had this memory behind the caches, and what is still in there would end up in a frame later.
+          (while (< at (+ memory (* 2 (* slots slot-size)))) (do (asm "dc civac, $0" "r" at) (set! at (+ at 64))))
+          (asm "dsb sy")
+          ; An interrupt for each frame that comes in. For what goes out, after 10 or when all are gone.
+          (set! taken (open-ring receiving 1 0x50010))
+          (set! sent (open-ring sending 10 0))
+          (change (+ receiving 0xAC) 0xFFFF 7)
+          (set! gone sent)
+          (set! stuck 0)
+          (set! phy -1)
+          (set! down-looks 0)
+          (asm "dsb sy")
+          (put (+ sending 0x44) 0x20001)
+          (put (+ receiving 0x44) 0x20001)
+          (set-link -1)
+          (put 0x808 0x1000011B)
+          (put 0x214 0x2000)
+          (check-link))))
+
+  ; How many frames were not sent yet.
+  (sig in-flight (Fn [] Int))
+  (defn in-flight [] (bit-and (- sent (get (+ sending 0x8))) 0xFFFF))
+
+  ; If it sent nothing at all for some looks while frames wait, it hangs. Nobody can pull a plug, so start it again.
+  (sig check-sending (Fn [] Unit))
+  (defn check-sending []
+    (let [now (bit-and (get (+ sending 0x8)) 0xFFFF)]
+      (do (set! stuck (if (or (= now sent) (/= now gone)) 0 (+ stuck 1)))
+          (set! gone now)
+          (when (>= stuck 5) (do (halt) (begin))))))
+
+  ; This is called with everything, and does something twice in a second. A real chip gives no interrupt when a cable
+  ; comes or goes.
+  (sig look (Fn [] Unit))
+  (defn look []
+    (when on
+      (let [now (Clock.now)]
+        (when (>= now next-look)
+          (do (set! next-look (+ now 500000)) (check-link) (check-sending))))))
 
   ; Start it, with 2 MB of memory that no cache is in front of, and the address that it has on the wire: 48 bits, the
   ; first byte the highest. False if there is none. It does not wait until the wire is up.
   (sig open (Fn [Int Int] Bool))
-  (defn open [memory mac] false)
+  (defn open [start wanted]
+    (do (set! on false)
+        (if (/= (bit-and (bit-shift-right (get 0) 24) 0xF) 6)
+          false
+          (do (halt)
+              (set! memory start)
+              (set! mac (if (= wanted 0) (own-address) wanted))
+              (begin)
+              (set! next-look (+ (Clock.now) 500000))
+              (set! on true)
+              true))))
 
   ; Is there one, and is there somebody at the other end of the wire?
   (sig present (Fn [] Bool))
-  (defn present [] false)
+  (defn present [] on)
   (sig up (Fn [] Bool))
-  (defn up [] false)
+  (defn up [] (do (look) (and on link)))
   (sig address (Fn [] Int))
-  (defn address [] 0)
+  (defn address [] (if on mac 0))
+
+  ; ---- frames that come in
+
+  (sig arrived (Fn [] Int))
+  (defn arrived []
+    (let [there (bit-and (get (+ receiving 0x8)) 0xFFFF) n (bit-and (- there taken) 0xFFFF)]
+      (if (<= n slots)
+        n
+        ; More than there are places: we lost count. Go on with what comes from now on.
+        (do (set! taken there) (put (+ receiving 0xC) there) 0))))
+
+  ; How long the frame at the front is. 0 if it is not good: damaged, too long, too short, or in more than one piece.
+  (sig length-here (Fn [] Int))
+  (defn length-here []
+    (let [what (cast Int (Pointer.get-volatile (Pointer.at UInt32 (place receiving taken)) 0))
+          len (- (bit-and (bit-shift-right what 16) 0xFFF) 66)]
+      (if (and (= (bit-and what 0x601F) 0x6000) (and (>= len 14) (<= len most))) len 0)))
+
+  ; The chip can use its place again.
+  (sig drop-one (Fn [] Unit))
+  (defn drop-one []
+    (do (asm "dsb sy")
+        (set! taken (bit-and (+ taken 1) 0xFFFF))
+        (put (+ receiving 0xC) taken)))
+
+  ; The length of the first good one, or 0. The bad ones in front of it are thrown away.
+  (sig next-good (Fn [] Int))
+  (defn next-good []
+    (let [n (arrived) len 0]
+      (do (asm "dsb sy")                               ; the count first, and only then what is in the memory
+          (while (and (> n 0) (= len 0))
+            (do (set! len (length-here))
+                (when (= len 0) (do (drop-one) (set! n (- n 1))))))
+          len)))
 
   ; Did a frame come in that nobody took?
   (sig waiting (Fn [] Bool))
-  (defn waiting [] false)
-  ; Take it. [] if there is none.
-  (sig receive (Fn [] (Array Byte)))
-  (defn receive [] [])
-  ; False if there is no room for it now, or if it is not a frame.
-  (sig send (Fn [(Ref (Array Byte))] Bool))
-  (defn send [frame] false)
+  (defn waiting [] (do (look) (and on (> (next-good) 0))))
 
-  ; Its interrupt came: be quiet until there is something new.
+  ; Take it. [] if there is none. It is read eight bytes at a time, because without a cache each read is slow.
+  (sig receive (Fn [] (Array Byte)))
+  (defn receive []
+    (let [frame (the (Array Byte) []) len (do (look) (if on (next-good) 0))]
+      (do (when (> len 0)
+            (let [from (place receiving taken) i 66 end (+ len 66)
+                  word (bit-shift-right (Pointer.get (Pointer.at Int (+ from 64)) 0) 16)]
+              (do (while (< i end)
+                    (do (when (= (bit-and i 7) 0) (set! word (Pointer.get (Pointer.at Int (+ from i)) 0)))
+                        (set! frame (Array.push-back frame (cast Byte (bit-and word 0xFF))))
+                        (set! word (bit-shift-right word 8))
+                        (set! i (+ i 1))))
+                  (drop-one))))
+          frame)))
+
+  ; ---- frames that go out
+
+  ; The frame of this length that is in the next place goes. The chip adds the checksum. A real one would also fill up a short
+  ; frame, but QEMU does not.
+  (sig put-frame (Fn [Int] Unit))
+  (defn put-frame [len]
+    (let [at (+ (place sending sent) 64) n len]
+      (do (while (< n least) (do (Pointer.set! (Pointer.at Byte at) n 0u8) (set! n (+ n 1))))
+          (put (+ (- sending 0x1000) (* 12 (mod sent slots))) (bit-or (bit-shift-left (+ n 64) 16) 0x7FC0))
+          (set! sent (bit-and (+ sent 1) 0xFFFF))
+          (asm "dsb sy")                               ; all of it is in memory before the chip hears of it
+          (put (+ sending 0xC) sent))))
+
+  ; False if there is no room for it now, or if it is not a frame. Without a link it is gone, as on any wire where nobody
+  ; listens: else old frames would wait there, and come out when somebody plugs in a cable.
+  ; Some places stay free for `shout`, and 192 long frames are gone within 25 ms at 100 Mbit.
+  (sig send (Fn [(Ref (Array Byte))] Bool))
+  (defn send [frame]
+    (let [len (Array.length frame) full 192]
+      (cond (not on) false
+            (or (< len 14) (> len most)) false
+            (not (up)) true
+            (do (when (>= (in-flight) full)
+                  ; Forget that frames went before, look again, and only then ask to hear of the next. So none is missed.
+                  (do (put 0x208 0x10000)
+                      (when (>= (in-flight) full) (put 0x214 0x10000))))
+                (if (>= (in-flight) full)
+                  false
+                  (do (Bytes.copy (Pointer.at Byte (+ (place sending sent) 64)) (Array.unsafe-raw frame) len)
+                      (put-frame len)
+                      true))))))
+
+  ; Its interrupt came: be quiet until there is something new. That there is room is only news after `send` said no.
   (sig quiet (Fn [] Unit))
-  (defn quiet [] ())
+  (defn quiet []
+    (let [what (bit-and (get 0x200) (bit-not (get 0x20C)))]
+      (do (when (/= (bit-and what 0x10000) 0) (put 0x210 0x10000))
+          (put 0x208 what)
+          (put 0x250 0xFFFFFFFF)
+          (put 0x248 0xFFFFFFFF)
+          (get 0x200)                                  ; so that it has happened before somebody asks for the next interrupt
+          (asm "dsb sy"))))
+
+  ; ---- last words
+
+  (sig put-two (Fn [Int Int] Unit))
+  (defn put-two [at value]
+    (let [p (Pointer.at Byte at)]
+      (do (Pointer.set! p 0 (cast Byte (bit-and (bit-shift-right value 8) 0xFF)))
+          (Pointer.set! p 1 (cast Byte (bit-and value 0xFF))))))
+
+  ; The checksum of IPv4 over the 20 bytes here, in which its own place is still 0.
+  (sig sum-of (Fn [Int] Int))
+  (defn sum-of [at]
+    (let [p (Pointer.at Byte at) i 0 sum 0]
+      (do (while (< i 20)
+            (do (set! sum (+ sum (+ (* 256 (cast Int (Pointer.get p i))) (cast Int (Pointer.get p (+ i 1))))))
+                (set! i (+ i 2))))
+          (set! sum (+ (bit-and sum 0xFFFF) (bit-shift-right sum 16)))
+          (set! sum (+ (bit-and sum 0xFFFF) (bit-shift-right sum 16)))
+          (bit-xor sum 0xFFFF))))
+
+  ; What comes in front of `len` bytes of text: 14 bytes of Ethernet, 20 of IPv4 and 8 of UDP. A checksum of 0 in UDP means
+  ; that there is none. QEMU fills in both sums again when it sends, so what comes out there does not prove that these are right.
+  (sig put-header (Fn [Int Int] Unit))
+  (defn put-header [at len]
+    (do (put-two at 0xFFFF) (put-two (+ at 2) 0xFFFF) (put-two (+ at 4) 0xFFFF)
+        (put-two (+ at 6) (bit-shift-right mac 32))
+        (put-two (+ at 8) (bit-shift-right mac 16))
+        (put-two (+ at 10) mac)
+        (put-two (+ at 12) 0x0800)
+        (put-two (+ at 14) 0x4500)
+        (put-two (+ at 16) (+ len 28))
+        (put-two (+ at 18) 0)
+        (put-two (+ at 20) 0x4000)                     ; not to be cut in pieces
+        (put-two (+ at 22) 0x4011)                     ; 64 hops, UDP
+        (put-two (+ at 24) 0)
+        (put-two (+ at 26) 0) (put-two (+ at 28) 0)    ; from nobody
+        (put-two (+ at 30) 0xFFFF) (put-two (+ at 32) 0xFFFF)
+        (put-two (+ at 24) (sum-of (+ at 14)))
+        (put-two (+ at 34) 5514) (put-two (+ at 36) 5514)
+        (put-two (+ at 38) (+ len 8))
+        (put-two (+ at 40) 0)))
+
   ; Everybody on the wire can hear this: a UDP packet from 0.0.0.0 to port 5514 of 255.255.255.255. For a kernel that has
   ; no other way to say what is wrong, so it allocates nothing and waits until the frame is gone, but never long.
   (sig shout (Fn [(Ptr Byte) Int] Unit))
-  (defn shout [text len] ())
-  ; Leave the memory alone from now on, before another kernel starts there.
+  (defn shout [text len]
+    (when (and on (> len 0))
+      (let [n (Int.min len (- most 42)) end (+ (Clock.now) 40000)]
+        (do (check-link)                               ; the cable may be in since the last look
+            (while (and (>= (in-flight) (- slots 1)) (< (Clock.now) end)) (asm "yield"))
+            (when (< (in-flight) (- slots 1))
+              (let [at (+ (place sending sent) 64) i 0]
+                (do (put-header at n)
+                    (while (< i n) (do (Pointer.set! (Pointer.at Byte (+ at 42)) i (Pointer.get text i)) (set! i (+ i 1))))
+                    (put-frame (+ n 42))
+                    (while (and (> (in-flight) 0) (< (Clock.now) end)) (asm "yield"))
+                    (pause 1500))))))))                ; from the chip to the wire, at 10 Mbit
+
+  ; Leave the memory alone from now on, before another kernel starts there. What waits gets 30 ms to go out first: it may be
+  ; the answer to whoever asked for that kernel.
   (sig stop (Fn [] Unit))
-  (defn stop [] ()))
+  (defn stop []
+    (when on
+      (let [end (+ (Clock.now) 30000)]
+        (do (while (and (> (in-flight) 0) (< (Clock.now) end)) (asm "yield"))
+            (set! on false)
+            (set! link false)
+            (halt))))))
