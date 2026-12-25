@@ -1,0 +1,191 @@
+; TCP for one port that strangers can connect to. Besides the four connections there are two short lists: of who asked for
+; one and did not answer yet, and of those that ended, for what still comes in for them. When a list is full, the oldest goes.
+(include-safe "conn.slarp")
+
+(defmodule Net
+  ; Somebody who sent a SYN. An ip of 0 is an empty place, in both lists.
+  (deftype Caller [ip Int port Int here Int mac Int irs Int iss Int most Int scale Int since Int tries Int alarm Int])
+  ; What is left of a connection that we closed first.
+  (deftype Rest [ip Int port Int here Int next Int rcv Int until Int warned Int])
+  (deftype Tcp [conns (Array Conn) callers (Array Caller) rests (Array Rest)
+                turn Int])       ; which connection may send first
+
+  (defmodule Tcp
+    (def rest-for 10000000)
+
+    (sig make (Fn [] Tcp))
+    (defn make []
+      (init (Array.map &(Array.range 0 4) (fn [i] (Conn.blank)))
+            (Array.map &(Array.range 0 8) (fn [i] (Caller.init 0 0 0 0 0 0 0 0 0 0 never)))
+            (Array.map &(Array.range 0 8) (fn [i] (Rest.init 0 0 0 0 0 0 0)))
+            0))
+
+    ; A free place, or -1.
+    (sig free (Fn [(Ref Tcp)] Int))
+    (defn free [t]
+      (let [at -1] (do (for [i 0 (Array.length (conns t))] (when (Conn.is-free (Array.nth (conns t) i)) (set! at i))) at)))
+
+    (sig conn-of (Fn [(Ref Tcp) (Ref Segment)] Int))
+    (defn conn-of [t g]
+      (let [at -1]
+        (do (for [i 0 (Array.length (conns t))]
+              (let [c (Array.nth (conns t) i)]
+                (when (and (Conn.is-open c) (and (= @(Conn.port c) @(Segment.port g))
+                                                 (and (= @(Conn.ip c) @(Segment.ip g)) (= @(Conn.here c) @(Segment.here g)))))
+                  (set! at i))))
+            at)))
+    (sig caller-of (Fn [(Ref Tcp) (Ref Segment)] Int))
+    (defn caller-of [t g]
+      (let [at -1]
+        (do (for [i 0 (Array.length (callers t))]
+              (let [c (Array.nth (callers t) i)]
+                (when (and (= @(Caller.port c) @(Segment.port g)) (= @(Caller.ip c) @(Segment.ip g))) (set! at i))))
+            at)))
+    (sig rest-of (Fn [(Ref Tcp) (Ref Segment)] Int))
+    (defn rest-of [t g] (rest-place t @(Segment.ip g) @(Segment.port g)))
+    (sig rest-place (Fn [(Ref Tcp) Int Int] Int))
+    (defn rest-place [t ip port]
+      (let [at -1]
+        (do (for [i 0 (Array.length (rests t))]
+              (let [c (Array.nth (rests t) i)] (when (and (= @(Rest.port c) port) (= @(Rest.ip c) ip)) (set! at i))))
+            at)))
+
+    ; ------------------------------------------------------------ what comes in
+
+    ; `new` is a number that nobody can guess, for a connection that begins with this.
+    (sig segment! (Fn [(Ref Tcp) (Ref Out) (Ref Segment) (Ref (Array Byte)) Int Int] Unit))
+    (defn segment! [t o g frame new now]
+      (let [conn (conn-of t g) rest (rest-of t g) caller (caller-of t g)]
+        (cond (>= conn 0) (Conn.segment! (Array.nth (conns t) conn) g frame now)
+              (/= @(Segment.to-port g) port-number) (Segment.refuse! o g)
+              (and (>= rest 0) (not (again! (Array.nth (rests t) rest) o g now))) ()
+              (>= caller 0) (answered! t o g frame caller new now)
+              (= (bit-and @(Segment.flags g) 0x17) Segment.syn) (called! t o g new now)
+              (Segment.refuse! o g))))
+
+    ; Something for a connection that ended. True if it is somebody who begins a new one, and then the old one is forgotten.
+    (sig again! (Fn [(Ref Rest) (Ref Out) (Ref Segment) Int] Bool))
+    (defn again! [r o g now]
+      (let [seq (Segment.near @(Segment.seq g) @(Rest.rcv r))]
+        (cond (and (= (bit-and @(Segment.flags g) 0x17) Segment.syn) (> seq @(Rest.rcv r))) (do (Rest.set-ip! r 0) true)
+              (Segment.has g Segment.rst) (do (when (= seq @(Rest.rcv r)) (Rest.set-ip! r 0)) false)
+              (do (when (and (or (> (Segment.length g) 0) (/= seq @(Rest.rcv r))) (>= now (+ @(Rest.warned r) 10000)))
+                    (do (Rest.set-warned! r now)
+                        (Segment.begin! o @(Segment.mac g) @(Rest.here r) @(Rest.ip r) (Out.ports port-number @(Rest.port r))
+                                        @(Rest.next r) @(Rest.rcv r) Segment.ack-flag 65535 0 0)
+                        (Segment.send! o)))
+                  false))))
+
+    ; A SYN: remember who it is, and say that we heard it. The four places are only for who answers that.
+    (sig called! (Fn [(Ref Tcp) (Ref Out) (Ref Segment) Int Int] Unit))
+    (defn called! [t o g new now]
+      (if (< (free t) 0)
+        (Segment.refuse! o g)
+        (let [at 0 oldest never]
+          (do (for [i 0 (Array.length (callers t))]
+                (let [c (Array.nth (callers t) i) since (if (= @(Caller.ip c) 0) -1 @(Caller.since c))]
+                  (when (< since oldest) (do (set! oldest since) (set! at i)))))
+              (let [c (Array.nth (callers t) at)]
+                (do (Caller.set-ip! c @(Segment.ip g)) (Caller.set-port! c @(Segment.port g))
+                    (Caller.set-here! c @(Segment.here g)) (Caller.set-mac! c @(Segment.mac g))
+                    (Caller.set-irs! c @(Segment.seq g)) (Caller.set-iss! c (bit-and new 0xFFFFFFFF))
+                    (Caller.set-most! c (if (= @(Segment.most g) 0) 536 @(Segment.most g)))
+                    (Caller.set-scale! c @(Segment.scale g))
+                    (Caller.set-since! c now) (Caller.set-tries! c 0) (Caller.set-alarm! c (+ now 1000000))
+                    (greet! c o)))))))
+
+    (sig greet! (Fn [(Ref Caller) (Ref Out)] Unit))
+    (defn greet! [c o]
+      (let [scaled (>= @(Caller.scale c) 0) options (if scaled 8 4)
+            at (Segment.begin! o @(Caller.mac c) @(Caller.here c) @(Caller.ip c) (Out.ports port-number @(Caller.port c))
+                               @(Caller.iss c) (+ @(Caller.irs c) 1) (+ Segment.syn Segment.ack-flag) 65535 options 0)]
+        (do (Bytes.put4! (Out.bytes o) at (+ 0x02040000 Conn.largest))
+            (when scaled (Bytes.put4! (Out.bytes o) (+ at 4) (+ 0x01030300 Conn.our-shift)))
+            (Segment.send! o))))
+
+    ; Somebody who called says something again.
+    (sig answered! (Fn [(Ref Tcp) (Ref Out) (Ref Segment) (Ref (Array Byte)) Int Int Int] Unit))
+    (defn answered! [t o g frame caller new now]
+      (let [c (Array.nth (callers t) caller) irs @(Caller.irs c)
+            off (- (Segment.near @(Segment.seq g) (+ irs 1)) (+ irs 1))]
+        (cond (Segment.has g Segment.rst) (when (= off 0) (Caller.set-ip! c 0))
+              (Segment.has g Segment.syn) (if (= @(Segment.seq g) irs)
+                                            (greet! c o)
+                                            (do (Caller.set-ip! c 0) (called! t o g new now)))
+              (not (Segment.has g Segment.ack-flag)) ()
+              (/= @(Segment.ack g) (bit-and (+ @(Caller.iss c) 1) 0xFFFFFFFF)) (Segment.refuse! o g)
+              (or (< off 0) (> off 65535)) ()
+              (let [at (free t)]
+                (do (if (< at 0)
+                      (Segment.refuse! o g)
+                      (let [conn (Array.nth (conns t) at)]
+                        (do (Conn.open! conn @(Caller.ip c) @(Caller.port c) @(Caller.here c) @(Caller.mac c) @(Caller.iss c) irs
+                                        @(Caller.most c) @(Caller.scale c)
+                                        (if (= @(Caller.tries c) 0) (Int.max 1 (- now @(Caller.since c))) 0) now)
+                            (Conn.segment! conn g frame now))))
+                    (Caller.set-ip! c 0))))))
+
+    ; ------------------------------------------------------------ what goes out
+
+    ; Send all that can go now. `where` says to which address on the wire.
+    (sig pump! (Fn [(Ref Tcp) (Ref Out) (Ref (Fn [Int Int] Int)) Int] Unit))
+    (defn pump! [t o where now]
+      (let [n (Array.length (conns t))]
+        (do (for [i 0 n]
+              (let [c (Array.nth (conns t) (mod (+ @(turn t) i) n))]
+                (do (when (Conn.eager c)
+                      (let [mac @(Conn.mac c)]
+                        (do (Conn.set-mac! c (where @(Conn.ip c) mac))
+                            (Conn.pump! c o now)
+                            (Conn.set-mac! c mac))))
+                    (when (Conn.is-open c) (Conn.guard! c now))
+                    (when (Conn.settle! c) (bury! t c now)))))
+            (set-turn! t (mod (+ @(turn t) 1) n)))))
+
+    (sig bury! (Fn [(Ref Tcp) (Ref Conn) Int] Unit))
+    (defn bury! [t c now]
+      (let [at 0 oldest never]
+        (do (for [i 0 (Array.length (rests t))]
+              (let [r (Array.nth (rests t) i) until (if (= @(Rest.ip r) 0) -1 @(Rest.until r))]
+                (when (< until oldest) (do (set! oldest until) (set! at i)))))
+            (let [r (Array.nth (rests t) at)]
+              (do (Rest.set-ip! r @(Conn.ip c)) (Rest.set-port! r @(Conn.port c)) (Rest.set-here! r @(Conn.here c))
+                  (Rest.set-next! r @(Conn.high c)) (Rest.set-rcv! r @(Conn.rcv c))
+                  (Rest.set-until! r (+ now rest-for)) (Rest.set-warned! r 0))))))
+
+    ; ------------------------------------------------------------ time
+
+    ; `lost` hears of each address that does not answer.
+    (sig tick! (Fn [(Ref Tcp) (Ref Out) (Ref (Fn [Int] Unit)) Int] Unit))
+    (defn tick! [t o lost now]
+      (do (for [i 0 (Array.length (conns t))]
+            (let [c (Array.nth (conns t) i) tries @(Conn.tries c)]
+              (do (Conn.tick! c o now)
+                  (when (and (> @(Conn.tries c) tries) (> tries 0)) (lost @(Conn.ip c))))))
+          (for [i 0 (Array.length (callers t))]
+            (let [c (Array.nth (callers t) i)]
+              (when (and (/= @(Caller.ip c) 0) (>= now @(Caller.alarm c)))
+                (if (>= @(Caller.tries c) 4)
+                  (Caller.set-ip! c 0)
+                  (do (Caller.set-tries! c (+ @(Caller.tries c) 1))
+                      (Caller.set-alarm! c (+ now (bit-shift-left 1000000 @(Caller.tries c))))
+                      (greet! c o))))))
+          (for [i 0 (Array.length (rests t))]
+            (let [r (Array.nth (rests t) i)] (when (>= now @(Rest.until r)) (Rest.set-ip! r 0))))))
+
+    (sig moment (Fn [(Ref Tcp)] Int))
+    (defn moment [t]
+      (let [first never]
+        (do (for [i 0 (Array.length (conns t))] (set! first (Int.min first (Conn.moment (Array.nth (conns t) i)))))
+            (for [i 0 (Array.length (callers t))]
+              (let [c (Array.nth (callers t) i)]
+                (when (/= @(Caller.ip c) 0) (set! first (Int.min first @(Caller.alarm c))))))
+            first)))
+
+    ; This machine is not `here` any more: whatever came in for that address is over.
+    (sig move! (Fn [(Ref Tcp) (Ref Out)] Unit))
+    (defn move! [t o]
+      (do (for [i 0 (Array.length (conns t))]
+            (let [c (Array.nth (conns t) i)] (when (Conn.is-open c) (Conn.reset! c o (Why.Moved)))))
+          (for [i 0 (Array.length (callers t))] (Caller.set-ip! (Array.nth (callers t) i) 0))
+          (for [i 0 (Array.length (rests t))] (Rest.set-ip! (Array.nth (rests t) i) 0))))))
