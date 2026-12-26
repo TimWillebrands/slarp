@@ -220,4 +220,4 @@ a `def`, or through memory that both know.
 - **A library without a system.** `core.slarp` registers `open` and `creat`. That costs nothing if you do not use them, but they have
   no place in a kernel.
 
-The example was run in QEMU, and the tests run [SlarpOS](../slarpos) there. Neither has run on a real Raspberry Pi yet.
+The example was only run in QEMU. The tests run [SlarpOS](../slarpos) there, and that also [ran on a real Raspberry Pi 4](os.md#on-a-real-raspberry-pi-4).

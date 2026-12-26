@@ -284,8 +284,24 @@ And then, in another terminal:
 Without a command, `agent.slarp` says what else it can do and what its exit codes mean. The first build makes a key in `~/.slarpos/key` and puts it in every image from
 then on. So do not give anyone an image that you would not give the machine.
 
-`./slarpos/build.slarp card FOLDER` writes what goes on the card of a real Pi 4. **That does not work yet.** The kernel starts there and sends its messages over the
-wire, but its first app ends at once, and nothing comes on the screen.
+### On a real Raspberry Pi 4
+
+`./slarpos/build.slarp card FOLDER` writes what goes on the first partition of the card, next to the firmware of the Pi. Connect the Pi to your router and start it. It says its
+address over mDNS as `slarpos.local`, so `agent.slarp` finds it without `--at`:
+
+    ./slarpos/agent.slarp info
+    ./slarpos/agent.slarp run diag
+    ./slarpos/agent.slarp run cube
+
+`diag` shows what the kernel found when it started, such as the screen and the Ethernet port, and `diag screen` shows a test picture. To try another kernel you do not need the card:
+`put` an image there and `restart` it. That one is gone when the power is.
+
+This was tried on a Pi 4 Model B with 2 GB. Its differences from the emulator:
+
+- **There are two ports for a screen.** The firmware makes a picture for both, and the kernel draws on the first one where a screen answers. It looks only when it starts.
+  A television that was just turned on does not answer yet, so if there is none the kernel draws on both.
+- **The Ethernet port answers something with an error when it starts cold.** The processor hears of that later, when an app runs that has nothing to do with it. So the
+  driver asks for such errors after each step, and writes the step in the log. One that comes at another moment stops the kernel.
 
 ### The way back
 
@@ -391,8 +407,8 @@ ran in `qemu-system-aarch64 -M raspi4b`, version 11.2.
 
 Not tried yet, also not in SlarpOS:
 
-- **A real Raspberry Pi.** The emulator counts instructions, and not the time that they take. It also does not show most mistakes with caches and
-  the order of memory.
+- **Times on a real Raspberry Pi.** The emulator counts instructions, and not the time that they take. It also does not show most mistakes with caches and
+  the order of memory, and [on a real one](#on-a-real-raspberry-pi-4) not much was tried.
 - **Shared memory**: rings, and the lists and pictures of [frames](#frames).
 - **More than one core.**
 
@@ -492,7 +508,7 @@ an LLVM, it is the second opinion.
 4. Done: page tables, and apps as files
 5. SlarpOS makes its own kernel, and that kernel makes itself again, to the same bytes
 6. The same back end for Linux and macOS. Done: faster code, and text for their assembler. Then [LLVM goes](#without-llvm)
-7. A real Raspberry Pi 4
+7. Done: [a real Raspberry Pi 4](#on-a-real-raspberry-pi-4), with a screen and the network
 8. The SD card, an editor, and a keyboard over USB. Then no other computer is needed
 9. The renderer as an app, with shared memory, and the first game of the console
 10. Uxn, if the console wants games that are not compiled
@@ -500,7 +516,7 @@ an LLVM, it is the second opinion.
 12. Rings
 13. Sound, and the graphics chip
 
-Number 7 and the last one need a real Raspberry Pi 4. The emulator [has no PWM](https://www.qemu.org/docs/master/system/arm/raspi.html), which makes the sound of the headphone jack, and no graphics chip. But the whole
+The last one needs a real Raspberry Pi 4. The emulator [has no PWM](https://www.qemu.org/docs/master/system/arm/raspi.html), which makes the sound of the headphone jack, and no graphics chip. But the whole
 system is meant for a real Pi, and trying it there earlier finds mistakes earlier.
 
 ## Where this comes from

@@ -8,7 +8,7 @@ On macOS it only lets a new machine in, and tries things out. The sockets are wr
 
 ## A Raspberry Pi on your tailnet
 
-**SlarpOS does not work on a real Pi 4 yet**, see [Try it](../../docs/os.md#try-it). In the emulator all of this works, with the same image.
+**Nobody tried this on a real Pi yet.** SlarpOS itself [runs on one](../../docs/os.md#on-a-real-raspberry-pi-4), with the network. In the emulator all of this works, with the same image.
 
 Make `./slarp` first, as in [Start](../../docs/start.md#run-your-first-program), and run these from the root of the repository:
 
