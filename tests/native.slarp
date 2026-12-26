@@ -1,0 +1,81 @@
+; Usage: native [FIRST [COUNT]], from the root of the repository.
+; The back end of slarpos/native/ has to make programs that do the same as those of LLVM, on this system. It gets
+; - the programs of tests/ and examples/, that have to say what is in their .out file
+; - COUNT random programs of random.slarp from number FIRST on, that have to say the same as when LLVM compiles them
+; - itself: the back end that it makes has to write the same as the one that LLVM makes.
+(include "lib.slarp")
+(include "programs.slarp")
+(include "random.slarp")
+(include "native-lib.slarp")
+(use Native)
+
+; ------------------------------------------------------------ the programs of tests/
+
+; It does not know `asm`.
+(defn known-programs [] (Array.filter &(all-programs) (fn [p] (not (is (Program.path p) "tests/freestanding")))))
+
+(defn short [path] (String.replace path &(str "/") &(str "-")))
+
+(defn known-check [p]
+  (let [name (short (Program.path p)) output (in-run &(String.append-cstr @&name ".txt")) input (in-run &(String.append-cstr @&name ".in"))]
+    (if (not (by-native &(String.append-cstr @(Program.path p) ".slarp") &name))
+      1
+      (do (write-text &input (Program.input p))
+          (cmd (Array.unsafe-raw &(terminated &(String.append (in-run &name) (Program.arguments p)))))
+          (let [out (capture &input &output both)
+                actual (String.append @(Output.text &out) &(exit-line @(Output.code &out)))
+                expected (read-text &(String.append-cstr @(Program.path p) ".out"))]
+            (if (String.= &actual &expected) 0 (fail (Program.path p) &expected &actual)))))))
+
+; ------------------------------------------------------------ random programs
+
+(def at-once 40)                             ; in one executable: macOS inspects every new one
+
+(defn run-one [name]
+  (do (arg &(in-run name))
+      (let [out (capture &(str "/dev/null") &(in-run &(String.append-cstr @name ".txt")) both)]
+        (String.append @(Output.text &out) &(exit-line @(Output.code &out))))))
+
+; Where the two first differ: the line starts with the number of the program.
+(defn first-difference [a b]
+  (let [i 0 mine (String.split a \newline) other (String.split b \newline)]
+    (do (while (and (< i (- (Int.min (Array.length &mine) (Array.length &other)) 1)) (String.= (Array.nth &mine i) (Array.nth &other i))) (set! i (+ i 1)))
+        (fail &(join &[(str "a random program: ./nob.slarp native-test ") (until (Array.nth &mine i) 0 " ") (str " 1")]) (Array.nth &mine i) (Array.nth &other i)))))
+
+(defn random-check [first end]
+  (let [name (String.append (str "random-") &(Int.to-string first)) source (in-run &(String.append-cstr @&name ".slarp")) llvm (String.append-cstr @&name "-llvm")]
+    (do (write-text &source &(Random.program first end))
+        (if (not (and (by-native &source &name) (by-llvm &source &llvm)))
+          1
+          (let [mine (run-one &name) other (run-one &llvm)]
+            (if (String.= &mine &other) 0 (first-difference &other &mine)))))))
+
+; ------------------------------------------------------------ itself
+
+; Both back ends compile the back end.
+(defn itself []
+  (let [mlir (str "build/run-native/again.mlir") a (str "build/run-native/again.s") b (str "build/run-native/again-by-itself.s")]
+    (if (not (by-native &(str "slarpos/apps/native.slarp") &(str "again")))
+      1
+      (do (arg &(in-run &(str "again"))) (arg &(system))
+          (cond (not (goes-well &mlir &b)) 1
+                (String.= &(read-text &a) &(read-text &b)) 0
+                (fail &(str "the back end, compiled by itself") &(str "the same text as build/run-native/again.s") &b))))))
+
+(sig main (Fn [Int (Ptr (Ptr Byte))] Int))
+(defn main [c-argc argv]
+  (let [argc (cmd-int c-argc) number (fn [i default] (if (> argc i) (count-of &(str (Pointer.get argv i))) default))
+        first (number 1 1) count (number 2 2000) programs (known-programs)]
+    (do (main-setup)
+        (Native.start "build/run-native/")
+        (let [some (Array.length &programs) chunks (/ (+ count (- at-once 1)) at-once)
+              failed (count-failures
+                       &(fork-map (+ 1 (+ some chunks)) (job-count)
+                          (fn [i]
+                            (cond (< i some) (known-check (Array.nth &programs i))
+                                  (= i some) (itself)
+                                  (let [from (+ first (* at-once (- i (+ some 1))))]
+                                    (random-check from (Int.min (+ from at-once) (+ first count))))))))]
+          (do (say (join &[(str (if (= failed 0) "ok: " "FAILED: ")) (Int.to-string some) (str " programs, ") (Int.to-string count)
+                           (str " random ones and itself, ") (Int.to-string failed) (str " failed")]))
+              (if (= failed 0) 0 1))))))

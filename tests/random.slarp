@@ -1,0 +1,353 @@
+; Random programs with every type of number, for tests/native.slarp. They do what a back end can get wrong: narrow
+; numbers, shifts, division, conversions, comparisons with NaN, many arguments, loops, closures, data types, and memory
+; that is written with one width and read with another. What a program does is the same on every system: it never divides
+; by zero, and it notes any NaN as the same number, because the bits of one are up to the processor.
+(defmodule Random
+  (private seed text used room put random between note-type module)
+
+  (def seed 1u64)
+  (sig random (Fn [Int] Int))                ; from 0 up to, not including, n
+  (defn random [n]
+    (do (set! seed (bit-xor seed (bit-shift-left seed 13u64)))
+        (set! seed (bit-xor seed (bit-shift-right seed 7u64)))
+        (set! seed (bit-xor seed (bit-shift-left seed 17u64)))
+        (cast Int (mod (bit-shift-right seed 11u64) (cast UInt64 n)))))
+  (defn between [low high] (+ low (random (+ (- high low) 1))))
+
+  ; ------------------------------------------------------------ text
+
+  (def room 4000000)
+  (def text (static Byte 4000000))
+  (def used 0)
+  (defn put [c] (do (assert (< used room) "a random program is too long") (Pointer.set! text used c) (set! used (+ used 1))))
+  (sig words (Fn [(Ptr Byte)] Unit))
+  (defn words [s] (let [i 0] (while (/= (Pointer.get s i) 0u8) (do (put (Pointer.get s i)) (set! i (+ i 1))))))
+  (sig digits (Fn [UInt64] Unit))
+  (defn digits [n] (do (when (>= n 10u64) (digits (/ n 10u64))) (put (cast Byte (+ 48u64 (mod n 10u64))))))
+  (defn count [n] (digits (cast UInt64 n)))
+  ; (code "(+ " (expression t) ")"): write these, a string as it is and the rest by calling it.
+  (defndynamic written [parts]
+    (if (empty? parts) '() (cons (if (string? (car parts)) `(words %(car parts)) (car parts)) (written (cdr parts)))))
+  (defmacro code [:rest parts] `(do %@(written parts) ()))
+
+  ; ------------------------------------------------------------ types
+
+  ; 0 to 3 are signed, 4 to 7 unsigned, each of 8, 16, 32 and 64 bits.
+  (def single 8) (def double 9) (def bool 10)
+  (def names (static (Ptr Byte) 11))
+  (def suffixes (static (Ptr Byte) 11))
+  (defn name-types []
+    (let [all ["Int8" "Int16" "Int32" "Int64" "UInt8" "UInt16" "UInt32" "UInt64" "Float32" "Float64" "Bool"]
+          ends ["i8" "i16" "i32" "i64" "u8" "u16" "u32" "u64" "f32" "f64" ""]]
+      (for [i 0 11] (do (Pointer.set! names i @(Array.nth &all i)) (Pointer.set! suffixes i @(Array.nth &ends i))))))
+  (defn type [t] (words (Pointer.get names t)))
+  (defn suffix [t] (words (Pointer.get suffixes t)))
+  (defn is-whole [t] (< t 8))
+  (defn width [t] (bit-shift-left 8 (bit-and t 3)))
+  ; How many of them the memory m0 to m10 has. For a whole number that is 64 bits.
+  (defn entries [t] (if (is-whole t) (/ 64 (width t)) 8))
+  ; A small number of this type.
+  (defn small [n t] (code (count n) (suffix t)))
+
+  ; ------------------------------------------------------------ what can be used
+
+  ; The variables around this place are v0, v1 and so on. Those from `mine` on are not of a function around a closure.
+  ; Not every one can be set: a parameter cannot, and a loop has to end.
+  (def var-type (static Int 1000))
+  (def var-set (static Bool 1000))
+  (def vars 0)
+  (def mine 0)
+  (defn declare [t can-set]
+    (do (Pointer.set! var-type vars t) (Pointer.set! var-set vars can-set) (set! vars (+ vars 1)) (- vars 1)))
+  (defn var [v] (code "v" (count v)))
+  ; A variable of this type, or -1.
+  (defn find [t to-set]
+    (let [found -1 start (random (Int.max vars 1)) i 0]
+      (do (while (and (< found 0) (< i vars))
+            (let [v (mod (+ start i) vars)]
+              (do (when (and (= (Pointer.get var-type v) t) (or (not to-set) (and (Pointer.get var-set v) (>= v mine)))) (set! found v))
+                  (set! i (+ i 1)))))
+          found)))
+
+  ; Functions f0, f1 and so on call those before them, and how much work that can be is counted.
+  (def function-limit 12)
+  (def functions 0)
+  (def gives (static Int 12))
+  (def takes (static Int 12))                ; how many
+  (def take-type (static Int 144))           ; 12 for each
+  (def is-deep (static Bool 12))             ; it calls itself, as often as its first argument says
+  (def costs (static Int 12))
+  (def cost 0) (def times 1) (def cost-limit 4000)
+  (def end 0)                                ; from here on, only what is short
+  (def makers 0)                             ; make0 and make1 give a record, and do not call themselves
+
+  (def record-type (static Int 8))           ; the fields of R0 and R1, 4 for each
+  (def choice-type (static Int 6))           ; A has the first, and B the other two, of C0 and C1
+  (defn field [i] (words (cond (= i 0) "a" (= i 1) "b" (= i 2) "c" "d")))
+
+  ; ------------------------------------------------------------ expressions
+
+  (defn magnitude [x] (digits (cast UInt64 (- 0 x))))
+  (defn whole [t]
+    (let [w (width t) k (random w) up (- 64 w) kind (random 8)
+          x (cond (= kind 0) 0 (= kind 1) 1 (= kind 2) -1 (= kind 3) (bit-shift-left 1 k) (= kind 4) (- (bit-shift-left 1 k) 1)
+                  (= kind 5) (random 20) (= kind 6) (- 0 (random 300)) (cast Int seed))]
+      (do (if (< t 4)
+            (let [y (bit-shift-right (bit-shift-left x up) up)] (if (< y 0) (code "-" (magnitude y)) (count y)))
+            (digits (bit-shift-right (bit-shift-left (cast UInt64 x) (cast UInt64 up)) (cast UInt64 up))))
+          (suffix t))))
+  (defn fraction [t]
+    (let [kind (random 14)]
+      (cond (= kind 0) (code "(/ 1.0" (suffix t) " 0.0" (suffix t) ")")
+            (= kind 1) (code "(/ 0.0" (suffix t) " 0.0" (suffix t) ")")
+            (= kind 2) (code "(cast " (type t) " " (whole (random 8)) ")")
+            (code (words (cond (= kind 3) "0.0" (= kind 4) "-0.0" (= kind 5) "1.0" (= kind 6) "-1.5" (= kind 7) "0.1" (= kind 8) "1e10" (= kind 9) "-3.25"
+                               (= kind 10) "0.5" (= kind 11) "1e-30" (= kind 12) "123456.789" "3e38"))
+                  (suffix t)))))
+
+  (defn leaf [t]
+    (let [v (if (< (random 10) 6) (find t false) -1) kind (random 10)]
+      (cond (>= v 0) (var v)
+            (= kind 0) (code "g" (count t))
+            (= kind 1) (code "(Pointer.get m" (count t) " " (count (random (entries t))) ")")
+            (= t bool) (words (if (= (random 2) 0) "true" "false"))
+            (is-whole t) (whole t)
+            (fraction t))))
+
+  (sig expression (Fn [Int Int] Unit))
+  (sig effect (Fn [Int] Unit))
+
+  ; With what is declared in here gone again after it.
+  (defmacro inside [body] `(let [before vars] (do %body (set! vars before))))
+  (defmacro often [n body] `(let [before times] (do (set! times (* times %n)) %body (set! times before))))
+  ; A function in a function sees the variables around it, and cannot change those.
+  (defmacro closed [body] `(let [before mine] (do (set! mine vars) %body (set! mine before))))
+
+  (defn operation [t d]
+    (let [kind (random (if (is-whole t) 15 4)) b (- d 1)]
+      (cond (< kind 4)
+            (code (words (cond (= kind 0) "(+ " (= kind 1) "(- " (= kind 2) "(* " (if (is-whole t) "(+ " "(/ "))) (expression t b) " " (expression t b) ")")
+            (< kind 7) (code (words (cond (= kind 4) "(bit-and " (= kind 5) "(bit-or " "(bit-xor ")) (expression t b) " " (expression t b) ")")
+            (< kind 9) (code (words (if (= kind 7) "(bit-shift-left " "(bit-shift-right ")) (expression t b) " " (small (random (width t)) t) ")")
+            (< kind 10) (code (words (if (= (random 2) 0) "(bit-shift-left " "(bit-shift-right ")) (expression t b) " " (expression t b) ")")
+            (= kind 10) (code "(bit-not " (expression t b) ")")
+            ; Never by 0, and never the smallest number by -1.
+            (< kind 13) (code (words (if (= (random 2) 0) "(/ " "(mod ")) (expression t b) " (+ (bit-and " (expression t b) " " (small 63 t) ") " (small 1 t) "))")
+            (code (words (if (= (random 2) 0) "(/ " "(mod ")) (expression t b) " "
+                  (when (and (< t 4) (= (random 3) 0)) (words "-"))
+                  (small (if (= (random 2) 0) (between 2 100) (bit-shift-left 1 (between 1 6))) t) ")"))))
+
+  (defn truth [d]
+    (let [kind (random 10) b (- d 1) t (random 10)]
+      (cond (= kind 0) (code "(and " (expression bool b) " " (expression bool b) ")")
+            (= kind 1) (code "(or " (expression bool b) " " (expression bool b) ")")
+            (= kind 2) (code "(not " (expression bool b) ")")
+            (= kind 3) (code "(= " (expression bool b) " " (expression bool b) ")")
+            (code (words (cond (= kind 4) "(= " (= kind 5) "(/= " (= kind 6) "(< " (= kind 7) "(<= " (= kind 8) "(> " "(>= ")) (expression t b) " " (expression t b) ")"))))
+
+  ; Memory of one type, read or written as if it were another: the bits of floats are not looked at.
+  (defn place [t]
+    (let [from (random 8)]
+      (if (and (is-whole t) (= (random 3) 0))
+        (code "(Pointer.at " (type t) " (Pointer.address m" (count from) "))")
+        (code "m" (count t)))))
+  (defn index [t d] (if (= (random 2) 0) (count (random (entries t))) (code "(bit-and " (expression 3 d) " " (count (- (entries t) 1)) ")")))
+
+  (sig arguments (Fn [Int Int] Unit))
+  (defn arguments [f d]
+    (for [i 0 (Pointer.get takes f)]
+      (if (and (= i 0) (Pointer.get is-deep f))
+        (code " (bit-and " (expression 3 d) " 15)")
+        (code " " (expression (Pointer.get take-type (+ (* 12 f) i)) d)))))
+
+  (defn call [t d]
+    (let [f -1 start (random (Int.max functions 1)) i 0]
+      (do (while (and (< f 0) (< i functions))
+            (let [at (mod (+ start i) functions)]
+              (do (when (and (= (Pointer.get gives at) t) (<= (+ cost (* times (Pointer.get costs at))) cost-limit)) (set! f at))
+                  (set! i (+ i 1)))))
+          (if (< f 0) (leaf t)
+            (do (set! cost (+ cost (* times (Pointer.get costs f))))
+                (code "(f" (count f) (arguments f (- d 2)) ")"))))))
+
+  (defn loop [d body]
+    (let [i (declare 3 false)]
+      (do (code "(let [" (var i) " 0] (while (and (< " (var i) " " (count (random 9)) ") " (words (if (= (random 3) 0) "(not " "(or true ")) (expression bool 1) ")) (do ")
+          (often 8 (body (- d 1)))
+          (code " (set! " (var i) " (+ " (var i) " 1)))))"))))
+
+  (defn record [t d]
+    (let [r (random 2) at -1 b (- d 2)]
+      (do (for [i 0 4] (when (= (Pointer.get record-type (+ (* 4 r) i)) t) (set! at i)))
+          (if (< at 0) (leaf t)
+            (let [made (if (< r makers) (random 2) 1) other (random 4) fields (fn [] (for [i 0 4] (code " " (expression (Pointer.get record-type (+ (* 4 r) i)) b))))]
+              (do (code "(let [")
+                  (when (= made 0) (set! cost (+ cost (* times 50))))
+                  (let [text-of (fn [] (if (= made 0) (code " (make" (count r)) (code " (R" (count r) ".init")))]
+                    (do (code "v" (count vars)) (text-of) (fields) (code ")] ")))
+                  (inside
+                    (let [v (declare -1 false)]
+                      (code "(do (R" (count r) ".set-" (field other) "! &" (var v) " " (expression (Pointer.get record-type (+ (* 4 r) other)) b) ") "
+                            (effect b) " @(R" (count r) "." (field at) " &" (var v) "))")))
+                  (code ")")))))))
+
+  (defn choice [t d]
+    (let [c (random 2) b (- d 2) kind (fn [i] (Pointer.get choice-type (+ (* 3 c) i)))]
+      (do (code "(match (cond " (expression bool b) " (C" (count c) ".A " (expression (kind 0) b) ") " (expression bool b)
+                " (C" (count c) ".B " (expression (kind 1) b) " " (expression (kind 2) b) ") (C" (count c) ".N)) (C" (count c) ".A ")
+          (inside (let [x (declare (kind 0) false)] (code (var x) ") " (expression t b))))
+          (code " (C" (count c) ".B ")
+          (inside (let [x (declare (kind 1) false) y (declare (kind 2) false)] (code (var x) " " (var y) ") " (expression t b))))
+          (code " (C" (count c) ".N) " (expression t b) ")"))))
+
+  ; Which of many numbers is it? Twice the same one can be among them, and then the first counts.
+  (defn chain [t d]
+    (let [of (random 8) n (between 5 14)]
+      (do (code "(let [v" (count vars) " " (expression of (- d 1)) "] (cond ")
+          (inside
+            (let [v (declare of false)]
+              (do (for [i 0 n]
+                    (code "(= " (var v) " " (if (= (random 3) 0) (whole of) (small (random 20) of)) ") "
+                          (if (= (random 4) 0) (expression t (- d 3)) (leaf t)) " "))
+                  (code (leaf t) "))")))))))
+
+  (defn closure [t d]
+    (let [b (- d 1) from (random 11) many (random 2)]
+      (do (if (= many 0) (code "(let [h (fn [") (code "(repeat (fn ["))
+          (inside (closed (let [x (declare (if (= many 0) from t) false)]
+                            (often (if (= many 0) 2 8) (code (var x) "] " (expression t b) ")")))))
+          (if (= many 0)
+            (code "] (if " (expression bool 1) " (h " (expression from b) ") (h " (expression from b) ")))")
+            (code " " (count (random 9)) " " (expression t b) ")")))))
+
+  (defn expression [t d]
+    (if (or (<= d 0) (> used end))
+      (leaf t)
+      (let [c (random 100) b (- d 1)]
+        (cond (< c 8) (leaf t)
+              (< c 10) (chain t d)
+              (< c 50) (if (= t bool) (truth d) (operation t d))
+              (< c 58) (if (= t bool) (truth d) (code "(cast " (type t) " " (expression (random 10) b) ")"))
+              (< c 65) (code "(if " (expression bool b) " " (expression t b) " " (expression t b) ")")
+              (< c 72) (let [of (random 11)]
+                         (do (code "(let [v" (count vars) " " (expression of b) "] ")
+                             (inside (do (declare of true) (code "(do " (effect b) " " (expression t b) ")")))
+                             (code ")")))
+              (< c 79) (call t d)
+              (< c 83) (code "(Pointer.get " (place t) " " (index t (- d 2)) ")")
+              (< c 86) (code "(do " (effect b) " " (expression t b) ")")
+              (< c 90) (closure t d)
+              (< c 93) (do (code "(let [v" (count vars) " " (expression t b) "] (do ")
+                           (inside (let [v (declare t true)] (do (inside (loop d (fn [d] (code "(set! " (var v) " " (expression t d) ")")))) (code " " (var v)))))
+                           (code "))"))
+              (< c 95) (code "@(Array.nth &[" (expression t b) " " (expression t b) " " (expression t b) " " (expression t b) "] (bit-and " (expression 3 1) " 3))")
+              (< c 98) (record t d)
+              (choice t d)))))
+
+  ; Something that only changes what is known.
+  (defn effect [d]
+    (let [c (random 100) t (random 11) b (- d 1) v (find t true)]
+      (cond (and (< c 30) (>= v 0)) (code "(set! " (var v) " " (expression t b) ")")
+            (< c 40) (code "(set! g" (count t) " " (expression t b) ")")
+            (or (< c 60) (or (<= d 0) (> used end))) (code "(Pointer.set! " (place t) " " (index t 1) " " (expression t b) ")")
+            (< c 70) (code "(note" (count t) " " (expression t b) ")")
+            (< c 78) (code "(when " (expression bool b) " " (effect b) ")")
+            (< c 85) (code "(if " (expression bool b) " " (effect b) " " (effect b) ")")
+            (< c 94) (inside (loop d (fn [d] (effect d))))
+            (code "(do " (effect b) " " (effect b) ")"))))
+
+  ; ------------------------------------------------------------ a program
+
+  (defn function [f]
+    (let [n (random 12) deep (and (> n 0) (= (random 5) 0)) t (random 11) length (between 300 3000)]
+      (do (Pointer.set! gives f t) (Pointer.set! takes f n) (Pointer.set! is-deep f deep)
+          (for [i 0 n] (Pointer.set! take-type (+ (* 12 f) i) (if (and deep (= i 0)) 3 (random 11))))
+          (code "(sig f" (count f) " (Fn [")
+          (for [i 0 n] (code " " (type (Pointer.get take-type (+ (* 12 f) i)))))
+          (code "] " (type t) "))\n(defn f" (count f) " [")
+          (set! vars 0) (set! mine 0) (set! cost 1) (set! times 1) (set! end (+ used length))
+          (for [i 0 n] (code " " (var (declare (Pointer.get take-type (+ (* 12 f) i)) false))))
+          (code "]\n  ")
+          (when deep (do (code "(if (<= v0 0) " (expression t 3) " ") (set! times 16)))
+          (if (and deep (= (random 2) 0))
+            (do (code "(let [v" (count vars) " (f" (count f) " (- v0 1)")
+                (for [i 1 n] (code " " (expression (Pointer.get take-type (+ (* 12 f) i)) 2)))
+                (code ")] ")
+                (declare t true)
+                (code "(do " (effect 4) " " (expression t 5) "))"))
+            (if deep
+              (do (code "(do " (effect 4) " (f" (count f) " (- v0 1)")
+                  (for [i 1 n] (code " " (expression (Pointer.get take-type (+ (* 12 f) i)) 3)))
+                  (code "))"))
+              (expression t 7)))
+          (when deep (code ")"))
+          (code ")\n")
+          (Pointer.set! costs f cost)
+          (set! functions (+ functions 1)))))
+
+  (defn note-type [t]
+    (code "(def g" (count t) " " (if (= t bool) (words "false") (small 1 (if (is-whole t) t 3))) ")\n"))
+
+  (defn start []
+    (do (code "(def total 7)\n(defn note [x] (set! total (+ (bit-xor (* total 31) (bit-shift-right total 40)) x)))\n"
+              "(def bits8 (static Float32 1)) (def bits9 (static Float64 1))\n(defn repeat [f n x] (let [y x i 0] (do (while (< i n) (do (set! y (f y)) (set! i (+ i 1)))) y)))\n")
+        (for [t 0 11]
+          (do (if (is-whole t) (note-type t)
+                (if (= t bool) (note-type t) (code "(def g" (count t) " 1.5" (suffix t) ")\n")))
+              (code "(def m" (count t) " (static " (type t) " " (count (entries t)) " 8))\n"
+                    "(sig note" (count t) " (Fn [" (type t) "] Unit))\n(defn note" (count t) " [x] (note "
+                    (cond (is-whole t) (code "(cast Int x)")
+                          (= t bool) (code "(if x 1 0)")
+                          (code "(if (= x x) (do (Pointer.set! bits" (count t) " 0 x) (cast Int (Pointer.get (Pointer.at UInt" (words (if (= t single) "32" "64"))
+                                " (Pointer.address bits" (count t) ")) 0))) 12345)"))
+                    "))\n")))
+        (for [r 0 2]
+          (do (code "(deftype R" (count r) " [")
+              (for [i 0 4] (let [t (random 11)] (do (Pointer.set! record-type (+ (* 4 r) i) t) (code (field i) " " (type t) " "))))
+              (code "])\n")))
+        (for [c 0 2]
+          (do (for [i 0 3] (Pointer.set! choice-type (+ (* 3 c) i) (random 11)))
+              (let [kind (fn [i] (type (Pointer.get choice-type (+ (* 3 c) i))))]
+                (code "(deftype C" (count c) " (A [" (kind 0) "]) (B [" (kind 1) " " (kind 2) "]) N)\n"))))))
+
+  (defn maker [r]
+    (do (code "(sig make" (count r) " (Fn [")
+        (set! vars 0) (set! mine 0) (set! cost 0) (set! times 1) (set! end (+ used 200))
+        (let [kind (fn [i] (Pointer.get record-type (+ (* 4 r) i)))]
+          (do (for [i 0 4] (code (type (kind i)) " "))
+              (code "] R" (count r) "))\n(defn make" (count r) " [")
+              (for [i 0 4] (code " " (var (declare (kind i) false))))
+              (code "] (do " (effect 1) " (R" (count r) ".init")
+              (for [i 0 4] (code " " (expression (kind i) 1)))
+              (code ")))\n")
+              (set! makers (+ r 1))))))
+
+  ; Module P5 is random program 5. For each call it writes a line: 5, and a number for all that was noted so far.
+  (sig module (Fn [Int] Unit))
+  (defn module [n]
+    (do (set! seed (+ (* (cast UInt64 n) 11400714819323198485u64) 88172645463325252u64))
+        (set! functions 0) (set! makers 0)
+        (for [i 0 10] (random 2))
+        (code "(defmodule P" (count n) "\n")
+        (start)
+        (maker 0) (maker 1)
+        (let [n (between 3 function-limit)] (for [f 0 n] (function f)))
+        (code "(defn run []\n  (do ")
+        (set! vars 0) (set! mine 0)
+        (for [f 0 functions]
+          (for [k 0 3]
+            (do (set! cost 0) (set! end 0)
+                (code "(note" (count (Pointer.get gives f)) " (f" (count f) (arguments f 0) ")) (print \"" (count n) " \") (print-int total) (println \"\")\n      "))))
+        (code "())))\n\n")))
+
+  ; Programs `from` up to, not including, `to` in one file. A new executable takes longer to start than all of these to run.
+  (sig program (Fn [Int Int] (Array Byte)))
+  (defn program [from to]
+    (do (set! used 0)
+        (name-types)
+        (code "; Made by tests/random.slarp.\n(include \"../../std/std.slarp\")\n\n")
+        (for [n from to] (module n))
+        (code "(defn main [] (do ")
+        (for [n from to] (code "(P" (count n) ".run) "))
+        (code "0))\n")
+        (let [all (the (Array Byte) [])] (do (for [i 0 used] (set! all (Array.push-back all (Pointer.get text i)))) all)))))

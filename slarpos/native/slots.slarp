@@ -1,0 +1,257 @@
+; Locals in registers. The reader leaves every local in a slot of the frame. A slot whose address only goes to loads and
+; stores does not have to be there: its bytes fall apart in cells, that are always read and written together, and a cell of at
+; most 8 bytes becomes a value. Where two ways come together with another value in it, there is a phi.
+(defmodule Slots
+  (use Text)
+  (use Graph)
+  (column goes-out Byte 30000)        ; of a slot: something else than a load or store has its address
+
+  ; What a pointer is based on, and how far behind that it points.
+  (def base 0)
+  (def offset 0)
+  (sig look-at (Fn [Int] Unit))
+  (defn look-at [p]
+    (do (set! base (real p))
+        (set! offset 0)
+        (while (all-of (is base Op.add) (is-number (two base)) (= (type base) Type.i64))
+          (do (set! offset (+ offset (num (two base)))) (set! base (real (one base)))))))
+
+  (sig out (Fn [Int] Unit))
+  (defn out [x] (when (>= x 0) (do (look-at x) (when (is base Op.slot) (set-goes-out! (num base) 1)))))
+
+  (sig is-plain (Fn [Int] Bool))
+  (defn is-plain [v] (or (is v Op.load) (is v Op.store)))
+
+  (sig find-out (Fn [] Unit))
+  (defn find-out []
+    (let [i 0]
+      (do (while (< i slots) (do (set-goes-out! i 0) (set! i (+ i 1))))
+          (set! i 0)
+          (while (< i Shape.reached)
+            (let [v (top (Shape.order i))]
+              (do (while (>= v 0)
+                    (do (cond (is-plain v)
+                              (do (out (two v))
+                                  (look-at (one v))
+                                  (when (is base Op.slot)
+                                    (when (or (< offset 0) (> (+ offset (num v)) (slot-size (num base)))) (set-goes-out! (num base) 1))))
+                              (and (is v Op.add) (is-number (two v))) ()       ; what uses this one is looked at itself
+                              (let [j 0 step (if (is v Op.phi) 2 1)]
+                                (do (out (one v)) (out (two v)) (out (three v))
+                                    (while (< j (size v)) (do (out (nth v j)) (set! j (+ j step)))))))
+                        (set! v (next v))))
+                  (set! i (+ i 1))))))))
+
+  ; ---- cells
+
+  (def most-bytes 500000)
+  (column glued Byte 500000)          ; this byte belongs with the next one
+  (column kinds Byte 500000)          ; what starts here: 1 whole numbers, 2 f64, 4 f32
+  (column cell Int32 500000)          ; the cell of this byte, or -1
+  (def bytes 0)
+  (column map-at Int32 30000)         ; of a slot: its first byte in those, or -1
+  (column cell-start Int32 500000)    ; the first byte of a cell
+  (column cell-size Byte 500000)
+  (column cell-type Byte 500000)
+  (column now-in Int32 500000)        ; its value at this point of the walk
+  (column written-in Int32 500000)    ; the last block that wrote to it
+  (column is-open Byte 500000)        ; some block reads it before it writes
+  (column writers Int32 500000)       ; a list of the blocks that write to it
+  (def cells 0)
+
+  (column writer-block Int32 200000)
+  (column writer-next Int32 200000)
+  (def writer-count 0)
+
+  ; The cell that this load or store is about, or -1. Leaves where it starts in there in `within`.
+  (def within 0)
+  (sig cell-for (Fn [Int] Int))
+  (defn cell-for [v]
+    (do (look-at (one v))
+        (if (is base Op.slot)
+          (let [from (map-at (num base))]
+            (if (< from 0) -1 (let [c (cell (+ from offset))] (do (when (>= c 0) (set! within (- (+ from offset) (cell-start c)))) c))))
+          -1)))
+
+  ; f gets every load and store that is not volatile, in the order of the blocks.
+  (sig each (Fn [(Fn [Int] Unit)] Unit))
+  (defn each [f]
+    (let [i 0]
+      (while (< i Shape.reached)
+        (let [v (top (Shape.order i))] (do (while (>= v 0) (do (when (is-plain v) (f v)) (set! v (next v)))) (set! i (+ i 1)))))))
+
+  (sig find-cells (Fn [] Unit))
+  (defn find-cells []
+    (let [i 0]
+      (do (set! bytes 0) (set! cells 0) (set! writer-count 0)
+          (while (< i slots)
+            (let [n (slot-size i) j 0]
+              (do (if (all-of (= (goes-out i) 0) (> n 0) (<= n 1024) (< (+ bytes n) most-bytes))
+                    (do (set-map-at! i bytes)
+                        (while (< j n) (do (set-glued! (+ bytes j) 0) (set-kinds! (+ bytes j) 0) (set-cell! (+ bytes j) -1) (set! j (+ j 1))))
+                        (set! bytes (+ bytes n)))
+                    (set-map-at! i -1))
+                  (set! i (+ i 1)))))
+          (each (fn [v]
+            (do (look-at (one v))
+                (when (is base Op.slot)
+                  (let [from (map-at (num base)) j 0]
+                    (when (>= from 0)
+                      (let [at (+ from offset) t (type (if (is v Op.store) (two v) v))]
+                        (do (while (< j (- (num v) 1)) (do (set-glued! (+ at j) 1) (set! j (+ j 1))))
+                            (set-kinds! at (bit-or (kinds at) (cond (= (num v) (if (= t Type.f32) 4 8)) (cond (= t Type.f64) 2 (= t Type.f32) 4 1) 1)))))))))))
+          (set! i 0)
+          (while (< i slots)
+            (let [from (map-at i) j 0 n (slot-size i)]
+              (do (when (>= from 0)
+                    (while (< j n)
+                      (let [k j all 0]
+                        (do (set! all (kinds (+ from j)))
+                            (while (= (glued (+ from k)) 1) (do (set! k (+ k 1)) (set! all (bit-or all (kinds (+ from k))))))
+                            (let [size (+ (- k j) 1) c cells]
+                              (when (and (<= size 8) (/= all 0))
+                                (do (set! cells (+ c 1))
+                                    (set-cell-start! c (+ from j)) (set-cell-size! c size)
+                                    (set-cell-type! c (cond (and (= all 2) (= size 8)) Type.f64 (and (= all 4) (= size 4)) Type.f32 (> size 4) Type.i64 Type.i32))
+                                    (set-now-in! c -1) (set-written-in! c -1) (set-is-open! c 0) (set-writers! c -1)
+                                    (let [b j] (while (<= b k) (do (set-cell! (+ from b) c) (set! b (+ b 1))))))))
+                            (set! j (+ k 1))))))
+                  (set! i (+ i 1)))))
+          (each (fn [v]
+            (let [c (cell-for v) b (home v)]
+              (when (>= c 0)
+                (do (when (and (/= (written-in c) b) (or (is v Op.load) (< (num v) (cell-size c)))) (set-is-open! c 1))
+                    (when (and (is v Op.store) (/= (written-in c) b))
+                      (do (check-room writer-count 200000)
+                          (set-written-in! c b)
+                          (set-writer-block! writer-count b) (set-writer-next! writer-count (writers c)) (set-writers! c writer-count)
+                          (set! writer-count (+ writer-count 1))))))))))))
+
+  ; ---- phis: in the blocks where what one block writes can meet something else
+
+  (column frontier Int32 40000)       ; a list for each block
+  (column frontier-block Int32 200000)
+  (column frontier-next Int32 200000)
+  (def frontiers 0)
+  (sig find-frontiers (Fn [] Unit))
+  (defn find-frontiers []
+    (let [i 0]
+      (do (set! frontiers 0)
+          (while (< i Shape.reached) (do (set-frontier! (Shape.order i) -1) (set! i (+ i 1))))
+          (set! i 0)
+          (while (< i Shape.reached)
+            (let [b (Shape.order i) j 0]
+              (do (when (> (Shape.comers b) 1)
+                    (while (< j (Shape.comers b))
+                      (let [p (Shape.comer b j)]
+                        (do (while (/= p (Shape.above b))
+                              (do (when (or (< (frontier p) 0) (/= (frontier-block (frontier p)) b))
+                                    (do (check-room frontiers 200000)
+                                        (set-frontier-block! frontiers b) (set-frontier-next! frontiers (frontier p)) (set-frontier! p frontiers)
+                                        (set! frontiers (+ frontiers 1))))
+                                  (set! p (Shape.above p))))
+                            (set! j (+ j 1))))))
+                  (set! i (+ i 1))))))))
+
+  (column has-phi Int32 40000)
+  (def phi-round 0)
+  (sig place-phis (Fn [] Unit))
+  (defn place-phis []
+    (let [c 0]
+      (while (< c cells)
+        (do (when (= (is-open c) 1)
+              (let [n 0 w (writers c)]
+                (do (set! phi-round (+ phi-round 1))
+                    (while (>= w 0) (do (Shape.set-work! n (writer-block w)) (set! n (+ n 1)) (set! w (writer-next w))))
+                    (while (> n 0)
+                      (let [f (frontier (Shape.work (- n 1)))]
+                        (do (set! n (- n 1))
+                            (while (>= f 0)
+                              (let [b (frontier-block f)]
+                                (do (when (/= (has-phi b) phi-round)
+                                      (do (set-has-phi! b phi-round)
+                                          (set-spot! (new-phi b (cell-type c) (Shape.comers b)) c)
+                                          (Shape.set-work! n b)
+                                          (set! n (+ n 1))))
+                                    (set! f (frontier-next f)))))))))))
+            (set! c (+ c 1))))))
+
+  ; ---- the walk: from each block to the blocks below it, with what is in every cell
+
+  (column undo-cell Int32 200000)
+  (column undo-value Int32 200000)
+  (def undos 0)
+  (sig put (Fn [Int Int] Unit))
+  (defn put [c v]
+    (do (check-room undos 200000)
+        (set-undo-cell! undos c) (set-undo-value! undos (now-in c)) (set! undos (+ undos 1))
+        (set-now-in! c v)))
+  ; Nobody wrote to it: then it can be anything.
+  (sig content (Fn [Int] Int))
+  (defn content [c]
+    (let [v (now-in c) t (cell-type c)] (if (>= v 0) v (if (>= t Type.f32) (float-number t 0) (number 0)))))
+
+  (sig make (Fn [Int Int Int Int Int] Int))
+  (defn make [v o t x y] (let [w (value o t x y -1 0)] (do (before v w) w)))
+  (sig low (Fn [Int] Int))
+  (defn low [bytes] (if (= bytes 8) -1 (- (bit-shift-left 1 (* 8 bytes)) 1)))
+  (sig is-float-type (Fn [Int] Bool))
+  (defn is-float-type [t] (>= t Type.f32))
+
+  (sig taken-out (Fn [Int Int Int] Int))
+  (defn taken-out [v c k]
+    (let [x (content c) t (cell-type c) n (num v)]
+      (do (when (> k 0) (set! x (make v Op.shr t x (number (* 8 k)))))
+          (when (< (+ k n) (cell-size c)) (set! x (make v Op.and-op t x (number (low n)))))
+          (if (and (is-float-type (type v)) (not (is-float-type t))) (make v Op.bits (type v) x -1) x))))
+  (sig put-in (Fn [Int Int Int] Int))
+  (defn put-in [v c k]
+    (let [y (real (two v)) t (cell-type c) n (num v)]
+      (do (when (and (is-float y) (not (is-float-type t))) (set! y (make v Op.bits (if (= n 8) Type.i64 Type.i32) y -1)))
+          (if (= n (cell-size c))
+            y
+            (make v Op.or-op t (make v Op.and-op t (content c) (number (bit-and (bit-not (bit-shift-left (low n) (* 8 k))) (low (cell-size c)))))
+                               (if (= k 0) y (make v Op.shl t y (number (* 8 k)))))))))
+
+  (column below Int32 40000)
+  (column beside Int32 40000)
+  (sig walk (Fn [Int] Unit))
+  (defn walk [b]
+    (let [mark undos v (top b) x (below b)]
+      (do (while (>= v 0)
+            (let [after (next v)]
+              (do (cond (and (is v Op.phi) (>= (spot v) 0)) (put (spot v) v)
+                        (is-plain v)
+                        (let [c (cell-for v) k within]
+                          (when (>= c 0)
+                            (do (if (is v Op.load) (now-is v (taken-out v c k)) (put c (put-in v c k)))
+                                (unlink v))))
+                        ())
+                  (set! v after))))
+          (pass b (yes b)) (pass b (no b))
+          (while (>= x 0) (do (walk x) (set! x (beside x))))
+          (while (> undos mark)
+            (do (set! undos (- undos 1)) (set-now-in! (undo-cell undos) (undo-value undos)))))))
+  (sig pass (Fn [Int Int] Unit))
+  (defn pass [b to]
+    (when (>= to 0)
+      (let [v (top to)] (while (and (>= v 0) (is v Op.phi)) (do (when (>= (spot v) 0) (comes v (content (spot v)) b)) (set! v (next v)))))))
+
+  (sig to-registers (Fn [] Unit))
+  (defn to-registers []
+    (do (find-out)
+        (find-cells)
+        (when (> cells 0)
+          (let [i (- Shape.reached 1)]
+            (do (find-frontiers)
+                (place-phis)
+                (while (>= i 0) (do (set-below! (Shape.order i) -1) (set! i (- i 1))))
+                (set! i (- Shape.reached 1))
+                (while (> i 0)
+                  (let [b (Shape.order i) p (Shape.above b)] (do (set-beside! b (below p)) (set-below! p b) (set! i (- i 1)))))
+                (set! undos 0)
+                (walk 0)
+                (follow-all)
+                (set! i 0)
+                (while (< i Shape.reached)
+                  (let [v (top (Shape.order i))] (do (while (and (>= v 0) (is v Op.phi)) (do (set-spot! v -1) (set! v (next v)))) (set! i (+ i 1)))))))))))

@@ -93,10 +93,30 @@ kernel, and one value owns all that it knows.
 ## Compile on SlarpOS
 
 `slarp` starts two apps with a channel between them. `slarpc` is the compiler of `src/`, the same code as everywhere. It writes
-MLIR. `native` reads that and writes a program: it takes the text line by line, gives each value a register or a place in the frame, and puts the
-runtime of `lib/start` next to it. The compiler makes only about 60 kinds of instructions, so that is enough.
+MLIR. `native` reads that and writes a program, with the runtime of `lib/start` next to it. The compiler makes only about 60 kinds of instructions, so it does
+not have to know all of MLIR.
 
-Its programs are slower than those of LLVM. It does not know `asm`, so the kernel itself still needs LLVM, and it takes no function with more than eight floats.
+`native` has the plan of [QBE](https://c9x.me/compile/): a graph for one function at a time, and only the steps that [matter for Slarp](../docs/os.md#without-llvm).
+Each is a file in `native/`, and starts with what it does:
+
+| Step | Files |
+| --- | --- |
+| Read a function: a graph of blocks, in which each value is made in one place | `text`, `types`, `constants`, `names`, `symbols`, `reader`, `graph` |
+| Make it smaller, a few rounds long | `shape`, `slots`, `simplify`, `tidy`, `loads`, `heap`, `inline`, `sweep`, `loops` |
+| Keep it, for the functions that call it | `library` |
+| Choose instructions and registers | `chain`, `select`, `registers` |
+| Write them: a program for SlarpOS, or text for the assembler of another system | `emit`, `code`, `program`, `listing` |
+
+`program` says in which order. The same back end also makes programs for macOS and Linux:
+
+```sh
+./slarp com slarpos/apps/native.slarp -o native
+./slarp mlir slarpos/native/wide.slarp | ./native --macos > wide.s   # for `show` of a float
+./slarp mlir examples/primes.slarp | ./native --macos > primes.s && cc primes.s wide.s -o primes
+```
+
+`./nob.slarp native-test` compares its programs with those of LLVM, and `./nob.slarp speed` how fast they are: they take 1 to 1.5 times as long.
+It does not know `asm`, so the kernel itself still needs LLVM.
 The tests compile most of the programs of [`tests/`](../tests) on SlarpOS and compare what they say. They also let the compiler compile itself twice.
 
 ## Tests

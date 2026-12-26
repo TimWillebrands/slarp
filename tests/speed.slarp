@@ -1,0 +1,61 @@
+; Usage: speed [ROUNDS], from the root of the repository.
+; How fast is what the back end of slarpos/native/ makes, next to what LLVM makes of the same MLIR? It runs both in turns,
+; ROUNDS times, and takes the best time of each. The two also have to write the same.
+(include "lib.slarp")
+(include "native-lib.slarp")
+
+; seconds and microseconds: an Int, and an Int32 that has room for an Int
+(register c-gettimeofday (Fn [(Ptr Int) Int] Int32) "gettimeofday")
+(def time-parts (static Int 2))
+(defn microseconds [] (do (c-gettimeofday time-parts 0) (+ (* 1000000 (Pointer.get time-parts 0)) (cast Int (Pointer.get (Pointer.at Int32 (Pointer.address time-parts)) 2)))))
+
+; `source` is compiled. `input` is what it reads, and `times` how often it runs in one go.
+(deftype Case [name (Array Byte) source (Array Byte) arguments (Array Byte) input (Array Byte) times Int])
+(defn case [name source arguments input times] (Case.init (str name) (str source) (str arguments) (str input) times))
+
+(defn cases []
+  [(case "sort: closures and arrays" "tests/speed/sort.slarp" "" "/dev/null" 1)
+   (case "cube: floats" "tests/speed/cube.slarp" "" "/dev/null" 1)
+   (case "tic80: an interpreter" "apps/tic80/headless.slarp" " apps/tic80/carts/wasmmark.tic 600 build/run-speed/frame.bmp 1-200:1" "/dev/null" 1)
+   (case "the compiler, on itself" "src/slarp.slarp" " mlir src/slarp.slarp" "/dev/null" 10)
+   (case "the back end, on the compiler" "slarpos/apps/native.slarp" " --macos" "build/run-speed/input.mlir" 5)])
+
+(defn run-once [exe case]
+  (let [i 0 start 0 code 0 output (str "build/run-speed/out") in 0 out 0]
+    (do (set! start (microseconds))
+        (while (< i @(Case.times case))
+          (do (cmd (Array.unsafe-raw &(terminated &(String.append @exe (Case.arguments case)))))
+              (set! in (file-open (Array.unsafe-raw &(terminated (Case.input case)))))
+              (set! out (file-create (Array.unsafe-raw &(terminated &output))))
+              (assert (and (>= in 0) (>= out 0)) "cannot open the files of a test")
+              (set! code (cmd-wait (cmd-start in out 2)))
+              (os-close in) (os-close out)
+              (assert (= code 0) "a program did not end well")
+              (set! i (+ i 1))))
+        (/ (- (microseconds) start) @(Case.times case)))))
+
+; In milliseconds, with one digit.
+(defn milliseconds [us] (join &[(Int.to-string (/ us 1000)) (str ".") (Int.to-string (/ (mod us 1000) 100))]))
+(defn ratio [a b] (let [n (/ (+ (* 100 a) (/ b 2)) b)] (join &[(Int.to-string (/ n 100)) (str ".") (Int.to-string (/ (mod n 100) 10)) (Int.to-string (mod n 10))])))
+(defn wide [s n] (let [all @s] (do (while (< (Array.length &all) n) (set! all (Array.push-back all \space))) all)))
+
+(sig main (Fn [Int (Ptr (Ptr Byte))] Int))
+(defn main [c-argc argv]
+  (let [rounds (if (> (cmd-int c-argc) 1) (count-of &(str (Pointer.get argv 1))) 10) cases (cases) failed 0]
+    (do (main-setup)
+        (Native.start "build/run-speed/")
+        (cmd "./slarp mlir src/slarp.slarp")
+        (assert (Native.goes-well &(str "/dev/null") &(str "build/run-speed/input.mlir")) "the compiler does not compile")
+        (say (join &[(wide &(str "milliseconds, best of ") 23) (wide &(Int.to-string rounds) 10) (str "LLVM     native   native / LLVM")]))
+        (foreach [case &cases]
+          (let [llvm (str "build/run-speed/by-llvm") own (str "build/run-speed/by-native") best-llvm 0 best-own 0 i 0]
+            (do (assert (and (Native.by-llvm (Case.source case) &(str "by-llvm")) (Native.by-native (Case.source case) &(str "by-native"))) "a program does not compile")
+                (while (< i rounds)
+                  (let [a (run-once &llvm case) said (read-text &(str "build/run-speed/out")) b (run-once &own case)]
+                    (do (when (not (String.= &said &(read-text &(str "build/run-speed/out"))))
+                          (do (set! failed (+ failed 1)) (say (join &[(str "FAIL ") @(Case.name case) (str " writes something else")]))))
+                        (set! best-llvm (if (= i 0) a (Int.min a best-llvm)))
+                        (set! best-own (if (= i 0) b (Int.min b best-own)))
+                        (set! i (+ i 1)))))
+                (say (join &[(wide (Case.name case) 33) (wide &(milliseconds best-llvm) 9) (wide &(milliseconds best-own) 9) (ratio best-own best-llvm)])))))
+        (if (= failed 0) 0 1))))

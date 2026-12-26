@@ -1,0 +1,191 @@
+; The functions that are done, small enough to read back: to put one in the place of a call, and to make its code at
+; the end.
+(defmodule Library
+  (use Text)
+  (use Graph)
+  (def most-kept 1500000)
+  (column kept-op Byte 1500000)
+  (column kept-type Byte 1500000)
+  (column kept-one Int32 1500000)
+  (column kept-two Int32 1500000)
+  (column kept-three Int32 1500000)
+  (column kept-num Int 1500000)
+  (column kept-list Int32 1500000)
+  (column kept-size Int32 1500000)
+  (def kept 0)
+  (def most-kept-items 1500000)
+  (column kept-item Int32 1500000)
+  (def kept-items 0)
+  (column block-end Int32 300000)     ; behind the last value of the block
+  (column block-yes Int32 300000)
+  (column block-no Int32 300000)
+  (def kept-blocks 0)
+  (column kept-slot Int 300000)
+  (def kept-slots 0)
+  (column kept-parameter Byte 300000)
+  (def kept-parameters 0)
+
+  ; By symbol: where its parts are in those columns.
+  (column from-value Int32 65536) (column frees Int32 65536) (column value-count Int32 65536)
+  (column from-item Int32 65536)
+  (column from-block-of Int32 65536) (column block-count Int32 65536)
+  (column from-slot Int32 65536) (column slot-count Int32 65536)
+  (column from-parameter Int32 65536) (column parameter-count Int32 65536)
+  (column is-kept Byte 65536)
+  (column cost Int32 65536)           ; how much code it is
+  (column quiet Byte 65536)           ; it does not write to memory that others see
+  (column calls-itself Byte 65536)
+  ; Which globals it may write to, also by what it calls: a bit for each, in 256, so that some share one. Only of use for a
+  ; global that nobody has the address of.
+  (column touched Int 262144)
+  (sig touch (Fn [Int Int] Unit))
+  (defn touch [s g] (let [i (+ (* 4 s) (bit-and (bit-shift-right g 6) 3))] (set-touched! i (bit-or (touched i) (bit-shift-left 1 (bit-and g 63))))))
+  (sig touches (Fn [Int Int] Bool))
+  (defn touches [s g]
+    (and (not (or (= s malloc-symbol) (= s free-symbol)))
+         (/= (bit-and (bit-shift-right (touched (+ (* 4 s) (bit-and (bit-shift-right g 6) 3))) (bit-and g 63)) 1) 0)))
+  ; s does what f does. Of a function that is not here yet, or that is somewhere else, nothing is known.
+  (sig touch-as (Fn [Int Int] Unit))
+  (defn touch-as [s f]
+    (let [i 0]
+      (when (not (or (= f malloc-symbol) (= f free-symbol)))
+        (while (< i 4) (do (set-touched! (+ (* 4 s) i) (bit-or (touched (+ (* 4 s) i)) (if (< f 0) -1 (touched (+ (* 4 f) i))))) (set! i (+ i 1)))))))
+  (def malloc-symbol 0)
+  (def free-symbol 0)
+
+  (column renumbered Int32 200000)
+  (def next-number 0)
+
+  (sig add (Fn [Int] Unit))
+  (defn add [v]
+    (let [k kept]
+      (do (check-room k most-kept)
+          (set! kept (+ k 1))
+          (set-kept-op! k (op v)) (set-kept-type! k (type v)) (set-kept-num! k (num v)))))
+  (sig renumber-free (Fn [Int] Unit))
+  (defn renumber-free [x]
+    (when (>= x 0)
+      (when (and (in-no-block x) (< (renumbered x) 0))
+        (do (add x) (set-renumbered! x next-number) (set! next-number (+ next-number 1))))))
+  (sig new-number (Fn [Int] Int))
+  (defn new-number [x] (if (< x 0) -1 (renumbered x)))
+
+  (sig is-quiet (Fn [Int] Bool))
+  (defn is-quiet [s] (or (= (quiet s) 1) (or (= s malloc-symbol) (= s free-symbol))))
+  (sig open (Fn [] Unit))
+  (defn open [] (do (let [i 0] (while (< i 262144) (do (set-touched! i -1) (set! i (+ i 1)))))
+                    (set! malloc-symbol (Symbol.named "malloc")) (set! free-symbol (Symbol.named "free"))))
+
+  ; Write down the graph as function s.
+  (sig keep (Fn [Int] Unit))
+  (defn keep [s]
+    (let [i 0 first kept first-item kept-items total 0 loud false itself false]
+      (do (set! next-number 0)
+          (while (< i 4) (do (set-touched! (+ (* 4 s) i) 0) (set! i (+ i 1))))
+          (set! i 0)
+          (while (< i values) (do (set-renumbered! i -1) (set! i (+ i 1))))
+          (set-from-value! s kept) (set-from-item! s kept-items) (set-from-block-of! s kept-blocks) (set-from-slot! s kept-slots) (set-from-parameter! s kept-parameters)
+          (set! i 0)
+          (while (< i Shape.reached)                                   ; first what is in no block
+            (let [v (top (Shape.order i))]
+              (do (while (>= v 0)
+                    (let [j 0 step (if (is v Op.phi) 2 1)]
+                      (do (renumber-free (one v)) (renumber-free (two v)) (renumber-free (three v))
+                          (while (< j (size v)) (do (renumber-free (nth v j)) (set! j (+ j step))))
+                          (set! v (next v)))))
+                  (set! i (+ i 1)))))
+          (set-frees! s next-number)
+          (set! i 0)
+          (while (< i Shape.reached)
+            (let [v (top (Shape.order i))]
+              (do (while (>= v 0) (do (set-renumbered! v next-number) (set! next-number (+ next-number 1)) (set! v (next v)))) (set! i (+ i 1)))))
+          (set! i 0)
+          (while (< i Shape.reached)
+            (let [b (Shape.order i) v (top b)]
+              (do (while (>= v 0)
+                    (let [k kept j 0 n (size v) phi (is v Op.phi)]
+                      (do (add v)
+                          (set-kept-one! k (new-number (one v))) (set-kept-two! k (new-number (two v))) (set-kept-three! k (new-number (three v)))
+                          (check-room (+ kept-items n) most-kept-items)
+                          (set-kept-list! k (- kept-items first-item)) (set-kept-size! k n)
+                          (while (< j n)
+                            (let [x (nth v j)]
+                              (do (set-kept-item! (+ kept-items j) (if (and phi (= (bit-and j 1) 1)) (Shape.rank x) (new-number x))) (set! j (+ j 1)))))
+                          (set! kept-items (+ kept-items n))
+                          (when (not (any-of phi (is v Op.jump) (is v Op.result) (is v Op.return)))
+                            (set! total (+ total (if (or (is v Op.call) (is v Op.call-pointer)) (+ 3 n) 1))))
+                          (cond (is v Op.call) (do (when (/= (num v) s) (touch-as s (num v))) (when (not (is-quiet (num v))) (set! loud true)) (when (= (num v) s) (set! itself true)))
+                                (any-of (is v Op.call-pointer) (is v Op.store-volatile) (is v Op.load-volatile)) (do (set! loud true) (touch-as s -1))
+                                (is v Op.store) (do (Slots.look-at (one v))
+                                                    (when (is Slots.base Op.symbol) (touch s (num Slots.base)))
+                                                    (when (not (is Slots.base Op.slot)) (set! loud true)))
+                                ())
+                          (set! v (next v)))))
+                  (check-room kept-blocks 300000)
+                  (set-block-end! kept-blocks (- kept first))
+                  (set-block-yes! kept-blocks (if (< (yes b) 0) -1 (Shape.rank (yes b))))
+                  (set-block-no! kept-blocks (if (< (no b) 0) -1 (Shape.rank (no b))))
+                  (set! kept-blocks (+ kept-blocks 1))
+                  (set! i (+ i 1)))))
+          (set! i 0)
+          (check-room (+ kept-slots slots) 300000)
+          (while (< i slots) (do (set-kept-slot! (+ kept-slots i) (slot-size i)) (set! i (+ i 1))))
+          (set! kept-slots (+ kept-slots slots))
+          (set! i 0)
+          (check-room (+ kept-parameters parameters) 300000)
+          (while (< i parameters) (do (set-kept-parameter! (+ kept-parameters i) (parameter-type i)) (set! i (+ i 1))))
+          (set! kept-parameters (+ kept-parameters parameters))
+          (set-value-count! s (- kept first)) (set-block-count! s Shape.reached) (set-slot-count! s slots) (set-parameter-count! s parameters)
+          (set-cost! s total) (set-quiet! s (if loud 0 1)) (set-calls-itself! s (if itself 1 0))
+          (set-is-kept! s 1))))
+
+  ; ---- and back
+
+  (column brought Int32 200000)       ; the value here for each value of the function that comes in
+  (def first-block 0)
+  (sig here (Fn [Int] Int))
+  (defn here [k] (if (< k 0) -1 (brought k)))
+
+  ; Bring function s into the graph, in new blocks. Its parameters are the arguments of call c, or parameters again if c is -1.
+  (sig bring (Fn [Int Int] Unit))
+  (defn bring [s c]
+    (let [k 0 b 0 first (from-value s) first-slot slots n (value-count s) free-count (frees s)]
+      (do (set! first-block blocks)
+          (while (< k (slot-count s)) (do (new-slot (kept-slot (+ (from-slot s) k))) (set! k (+ k 1))))
+          (set! k 0)
+          (while (< k (block-count s)) (do (new-block) (set! k (+ k 1))))
+          (set! k 0)
+          (while (< k free-count)
+            (let [f (+ first k) o (kept-op f) m (kept-num f)]
+              (do (set-brought! k (cond (= o Op.slot) (slot-of (+ first-slot m))
+                                        (= o Op.symbol) (symbol-of m)
+                                        (and (= o Op.parameter) (>= c 0)) (nth c m)
+                                        (free o (kept-type f) m)))
+                  (set! k (+ k 1)))))
+          (let [first-new values]
+            (do (while (< k n)
+                  (let [f (+ first k)] (do (set-brought! k (value (kept-op f) (kept-type f) -1 -1 -1 (kept-num f))) (set! k (+ k 1)))))
+                (set! k free-count)
+                (while (< b (block-count s))
+                  (let [r (+ (from-block-of s) b) to (+ first-block b)]
+                    (do (while (< k (block-end r))
+                          (let [f (+ first k) v (brought k) j 0 size-now (kept-size f) at-list (+ (from-item s) (kept-list f)) phi (= (kept-op f) Op.phi)]
+                            (do (append to v)
+                                (set-one! v (here (kept-one f))) (set-two! v (here (kept-two f))) (set-three! v (here (kept-three f)))
+                                (when (> size-now 0)
+                                  (do (new-list v size-now)
+                                      (while (< j size-now)
+                                        (let [x (kept-item (+ at-list j))]
+                                          (do (push v (if (and phi (= (bit-and j 1) 1)) (+ first-block x) (brought x))) (set! j (+ j 1)))))))
+                                (set! k (+ k 1)))))
+                        (set-yes! to (if (< (block-yes r) 0) -1 (+ first-block (block-yes r))))
+                        (set-no! to (if (< (block-no r) 0) -1 (+ first-block (block-no r))))
+                        (set! b (+ b 1))))))))))
+
+  (sig get (Fn [Int] Unit))
+  (defn get [s]
+    (let [i 0]
+      (do (Graph.empty)
+          (set! parameters (parameter-count s))
+          (while (< i parameters) (do (set-parameter-type! i (kept-parameter (+ (from-parameter s) i))) (set! i (+ i 1))))
+          (bring s -1)))))

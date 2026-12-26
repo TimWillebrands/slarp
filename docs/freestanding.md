@@ -100,10 +100,10 @@ qemu-system-aarch64 -M raspi4b -kernel hello.img -display none -serial stdio
 
 The machine keeps running after the last line, because `halt` waits forever. Stop QEMU with Ctrl-C.
 
-On a real Pi the image is `kernel8.img` on
-the first partition of the card, next to the files of the firmware.
+On a real Pi the image is `kernel8.img` on the first partition of the card, next to the files of the firmware. Put `kernel_address=0x80000` in `config.txt`
+there: the image is linked for that address, and the firmware [may choose another](https://www.raspberrypi.com/documentation/computers/legacy_config_txt.html).
 
-- The firmware puts the image at `0x80000` and jumps to its first byte. That is the section `.text.boot`, if there is one.
+- The image starts at `0x80000`, where QEMU puts it too. The processor jumps to its first byte. That is the section `.text.boot`, if there is one.
 - The image holds the code, the constants and the values that each `def` starts with. Each of these three starts at a multiple of 4096, so page tables can
   tell them apart.
 - After that comes `.bss`, with every `static`. It is not in the image, so that memory can hold anything at the start: clear it from

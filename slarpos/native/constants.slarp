@@ -1,0 +1,85 @@
+; The numbers in the text: 5, true, 0x3F800000 and 1.5.
+(defmodule Constant
+  (use Text)
+
+  ; The bits of a Float64 that is written in decimal, exactly. The number is in cells of nine digits, with the
+  ; point after cell 40. Doubling and halving that loses nothing, until it is between 2^52 and 2^53.
+  (def cells (static Int 256))
+  (def point-cell 40)
+  (sig decimal (Fn [] Int))
+  (defn decimal []
+    (let [minus (take "-") place 0 digits 0 seen false i 0 start at power 0]
+      (do (while (< i 256) (do (Pointer.set! cells i 0) (set! i (+ i 1))))
+          (while (or (is-digit (now)) (= (now) \.))                    ; how many digits are before the point
+            (do (cond (= (now) \.) (set! seen true) (not seen) (set! digits (+ digits 1)) ()) (set! at (+ at 1))))
+          (when (or (take "e") (take "E")) (do (take "+") (set! power (integer))))
+          (let [end at]
+            (do (set! at start)
+                (set! place (- (+ (* 9 point-cell) 0) (+ digits power)))
+                (while (or (is-digit (now)) (= (now) \.))
+                  (do (when (/= (now) \.)
+                        (do (when (and (>= place 0) (< place 2304))
+                              (Pointer.set! cells (/ place 9) (+ (Pointer.get cells (/ place 9))
+                                                                 (* (- (cast Int (now)) 48) (ten-to (- 8 (mod place 9)))))))
+                            (set! place (+ place 1))))
+                      (set! at (+ at 1))))
+                (set! at end)
+                (bit-or (if minus (bit-shift-left 1 63) 0) (nearest)))))))
+
+  (sig ten-to (Fn [Int] Int))
+  (defn ten-to [n] (let [x 1 i 0] (do (while (< i n) (do (set! x (* x 10)) (set! i (+ i 1)))) x)))
+
+  (sig double-cells (Fn [] Unit))
+  (defn double-cells []
+    (let [i 255 carry 0]
+      (while (>= i 0)
+        (let [x (+ (* 2 (Pointer.get cells i)) carry)]
+          (do (Pointer.set! cells i (mod x 1000000000)) (set! carry (/ x 1000000000)) (set! i (- i 1)))))))
+  (sig halve-cells (Fn [] Unit))
+  (defn halve-cells []
+    (let [i 0 carry 0]
+      (while (< i 256)
+        (let [x (+ (Pointer.get cells i) (* carry 1000000000))]
+          (do (Pointer.set! cells i (/ x 2)) (set! carry (mod x 2)) (set! i (+ i 1)))))))
+
+  ; Is there anything in the cells from a to b?
+  (sig any (Fn [Int Int] Bool))
+  (defn any [a b] (let [i a yes false] (do (while (< i b) (do (when (/= (Pointer.get cells i) 0) (set! yes true)) (set! i (+ i 1)))) yes)))
+  (sig whole (Fn [] Int))
+  (defn whole [] (+ (* 1000000000 (Pointer.get cells (- point-cell 2))) (Pointer.get cells (- point-cell 1))))
+
+  (sig nearest (Fn [] Int))
+  (defn nearest []
+    (if (not (any 0 256))
+      0
+      (let [exponent 1075 large 9007199254740992 small 4503599627370496]
+        (do (while (or (any 0 (- point-cell 2)) (>= (whole) large)) (do (halve-cells) (set! exponent (+ exponent 1))))
+            (while (and (> exponent 1) (and (not (any 0 (- point-cell 2))) (< (whole) small))) (do (double-cells) (set! exponent (- exponent 1))))
+            (let [n (whole) half (Pointer.get cells point-cell) rest (any (+ point-cell 1) 256)]
+              (do (when (or (> half 500000000) (and (= half 500000000) (or rest (= (mod n 2) 1)))) (set! n (+ n 1)))
+                  (when (= n large) (do (set! n small) (set! exponent (+ exponent 1))))
+                  (cond (>= exponent 2047) (bit-shift-left 2047 52)
+                        (< n small) n
+                        (+ (bit-shift-left exponent 52) (- n small)))))))))
+
+  ; A constant and its type: true, -3 : i64, 0x3F800000 : f32 or 1.5 : f64. Its bits.
+  (def made 0)                         ; the type of the last one
+  (sig constant (Fn [] Int))
+  (defn constant []
+    (do (spaces)
+        (cond (take "true") (do (set! made Type.i1) 1)
+              (take "false") (do (set! made Type.i1) 0)
+              (take "0x") (let [n 0]
+                            (do (while (>= (hex-digit (now)) 0) (do (set! n (bit-or (bit-shift-left n 4) (hex-digit (now)))) (set! at (+ at 1))))
+                                (must ":")
+                                (set! made (Type.read))
+                                n))
+              (let [from at]
+                (do (while (/= (now) \space) (set! at (+ at 1)))
+                    (must ":")
+                    (set! made (Type.read))
+                    (let [end at double (= made Type.f64)]
+                      (do (set! at from)
+                          (let [n (if double (decimal) (integer)) bits (Type.bits-of made)]
+                            (do (set! at end)
+                                (if (< bits 64) (bit-and n (- (bit-shift-left 1 bits) 1)) n)))))))))))

@@ -1,0 +1,65 @@
+; What a function gets from malloc and only uses itself does not have to come from the heap. That is what is left of a
+; closure when it and the function it was made for are both in here now. It becomes a slot, and then maybe registers.
+(defmodule Heap
+  (use Text)
+  (use Graph)
+  (def most-size 256)
+  (column taken Int32 200000)         ; the size of what malloc gives here, or 0 if it is not that, or is seen elsewhere
+  (column taken-in Int32 200000)      ; the round that says so
+  (def round 0)
+  (def found 0)
+
+  (sig is-taken (Fn [Int] Bool))
+  (defn is-taken [v] (and (= (taken-in v) round) (> (taken v) 0)))
+  (sig out (Fn [Int] Unit))
+  (defn out [x] (when (>= x 0) (do (Slots.look-at x) (when (is-taken Slots.base) (set-taken! Slots.base 0)))))
+
+  (sig is-free (Fn [Int] Bool))
+  (defn is-free [v] (and (is v Op.call) (= (num v) Library.free-symbol)))
+
+  (sig look (Fn [Int] Unit))
+  (defn look [v]
+    (cond (Slots.is-plain v)
+          (do (out (two v))
+              (Slots.look-at (one v))
+              (when (is-taken Slots.base)
+                (when (or (< Slots.offset 0) (> (+ Slots.offset (num v)) (taken Slots.base))) (set-taken! Slots.base 0))))
+          (and (is v Op.add) (is-number (two v))) ()
+          (all-of (is v Op.compare) (= (num v) Code.eq) (is-number (two v)) (is-taken (one v))) (when (/= (num (two v)) 0) (out (one v)))
+          (and (is-free v) (is-taken (nth v 0))) ()
+          (let [j 0 step (if (is v Op.phi) 2 1)]
+            (do (out (one v)) (out (two v)) (out (three v))
+                (while (< j (size v)) (do (out (nth v j)) (set! j (+ j step))))))))
+
+  (sig change (Fn [Int] Unit))
+  (defn change [v]
+    (cond (and (is-free v) (is-taken (nth v 0))) (unlink v)
+          (all-of (is v Op.compare) (is-taken (one v))) (do (now-is v (number 0)) (unlink v))
+          (is-taken v)
+          (let [call (prev v)]
+            (do (now-is v (slot-of (new-slot (bit-and (+ (taken v) 15) (bit-not 15)))))
+                (unlink v) (unlink call)))
+          ()))
+
+  (sig each (Fn [(Fn [Int] Unit)] Unit))
+  (defn each [f]
+    (let [i 0]
+      (while (< i Shape.reached)
+        (let [v (top (Shape.order i))] (do (while (>= v 0) (let [after (next v)] (do (f v) (set! v after)))) (set! i (+ i 1)))))))
+
+  ; Did it find one?
+  (sig all (Fn [] Bool))
+  (defn all []
+    (do (set! round (+ round 1))
+        (set! found 0)
+        (each (fn [v]
+          (when (all-of (is v Op.call) (= (num v) Library.malloc-symbol) (>= (next v) 0))
+            (let [r (next v) n (nth v 0)]
+              (when (all-of (is r Op.result) (is-number n) (<= (num n) most-size))
+                (do (set-taken! r (num n)) (set-taken-in! r round) (set! found (+ found 1))))))))
+        (if (= found 0)
+          false
+          (do (each look)
+              (set! found 0)
+              (each (fn [v] (when (is-taken v) (set! found (+ found 1)))))
+              (if (= found 0) false (do (each change) (follow-all) true)))))))
