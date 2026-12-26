@@ -3,8 +3,9 @@
 ; For agents and for people. What it says to the machine is in remote/protocol.slarp.
 (include "std.slarp")
 (include "process.slarp")
-(include "apps/shell/path.slarp")
-(include "remote/hash.slarp")
+(include "lib/path.slarp")
+(include "../modules/unix.slarp")
+(include-safe "../modules/net/ip.slarp")
 (include "remote/protocol.slarp")
 
 (defn str [c] (String.from-cstr c))
@@ -47,115 +48,30 @@
 
 ; ------------------------------------------------------------ the system
 
-(defmodule Net
-  (register c-uname (Fn [(Ptr Byte)] Int32) "uname")
-  (register c-socket (Fn [Int32 Int32 Int32] Int32) "socket")
-  (register c-connect (Fn [Int32 (Ptr Byte) UInt32] Int32) "connect")
-  (register c-bind (Fn [Int32 (Ptr Byte) UInt32] Int32) "bind")
-  (register c-setsockopt (Fn [Int32 Int32 Int32 (Ptr Int32) UInt32] Int32) "setsockopt")
-  (register c-recvfrom (Fn [Int32 (Ptr Byte) Int Int32 (Ptr Byte) (Ptr Int32)] Int) "recvfrom")
-  (register c-getaddrinfo (Fn [(Ptr Byte) (Ptr Byte) (Ptr Int32) (Ptr Int)] Int32) "getaddrinfo")
-  (register c-freeaddrinfo (Fn [(Ptr Int)] Unit) "freeaddrinfo")
-  (register c-poll (Fn [(Ptr Int32) Int Int32] Int32) "poll")
-  (register c-read (Fn [Int (Ptr Byte) Int] Int) "read")
-  (register c-isatty (Fn [Int32] Int32) "isatty")
-  (register c-signal (Fn [Int32 (Ptr Byte)] (Ptr Byte)) "signal")
-  (register c-gettimeofday (Fn [(Ptr Int) (Ptr Byte)] Int32) "gettimeofday")
-  (register c-usleep (Fn [UInt32] Int32) "usleep")
-  (register c-getcwd (Fn [(Ptr Byte) Int] (Ptr Byte)) "getcwd")
+(register c-isatty (Fn [Int32] Int32) "isatty")
+(register c-usleep (Fn [UInt32] Int32) "usleep")
+(register c-getcwd (Fn [(Ptr Byte) Int] (Ptr Byte)) "getcwd")
+(def where-we-are (static Byte 4096))
 
-  (def names (static Byte 4096))
-  (sig is-mac (Fn [] Bool))
-  (defn is-mac [] (do (c-uname names) (= (Pointer.get names 0) \D)))
+(sig now (Fn [] Int))                  ; milliseconds
+(defn now [] (/ (Unix.now) 1000))
+; Wait until there is something to read, for at most so many milliseconds. 0 for nothing, 1 for a, 2 for b and 3 for both.
+; -1 for b is none. An end or an error counts too: reading says what it is.
+(sig await (Fn [Int Int Int] Int))
+(defn await [a b ms] (Unix.wait &[a b] 0 ms))
 
-  (def room (static Byte 65536))
-  (sig copied (Fn [Int] (Array Byte)))
-  (defn copied [n] (let [s (the (Array Byte) [])] (do (for [i 0 n] (set! s (Array.push-back s (Pointer.get room i)))) s)))
+(def peer 0)                           ; where the last connection went
 
-  (def clock (static Int 2))
-  (sig now (Fn [] Int))                ; milliseconds
-  (defn now [] (do (Pointer.set! clock 1 0) (c-gettimeofday clock (Pointer.null))
-                   (+ (* 1000 (Pointer.get clock 0)) (/ (cast Int (cast Int32 (Pointer.get clock 1))) 1000))))
-
-  ; Wait until there is something to read, for at most so many milliseconds. 0 for nothing, 1 for a, 2 for b and 3 for both.
-  ; -1 for b is none. An end or an error counts too: reading says what it is.
-  (def polls (static Int32 4))
-  (sig wait (Fn [Int Int Int] Int))
-  (defn wait [a b ms]
-    (do (Pointer.set! polls 0 (cast Int32 a)) (Pointer.set! polls 1 1i32)
-        (Pointer.set! polls 2 (cast Int32 b)) (Pointer.set! polls 3 1i32)
-        (if (<= (c-poll polls (if (< b 0) 1 2) (cast Int32 (Int.max ms 0))) 0i32)
-          0
-          (+ (if (> (bit-shift-right (cast UInt32 (Pointer.get polls 1)) 16u32) 0u32) 1 0)
-             (if (and (>= b 0) (> (bit-shift-right (cast UInt32 (Pointer.get polls 3)) 16u32) 0u32)) 2 0)))))
-
-  ; [] at the end, and also if it cannot be read.
-  (sig read (Fn [Int Int] (Array Byte)))
-  (defn read [fd most] (copied (Int.max 0 (c-read fd room (Int.min most 65536)))))
-
-  (sig random (Fn [Int] (Array Byte)))
-  (defn random [n]
-    (let [fd (file-open "/dev/urandom") got (if (< fd 0) -1 (c-read fd room n))]
-      (do (os-close fd)
-          (when (/= got n) (panic "agent: cannot read /dev/urandom"))
-          (copied n))))
-
-  (def option (static Int32 4))
-  (sig set-option (Fn [Int32 Int32 Int32 Int32] Unit))
-  (defn set-option [fd level name value]
-    (do (Pointer.set! option 0 value) (c-setsockopt fd level name option 4u32) ()))
-
-  ; Do not wait longer than this for somebody to answer. macOS counts that in seconds, and Linux takes the limit for sending.
-  (sig limit-connect (Fn [Int32 Int] Unit))
-  (defn limit-connect [fd seconds]
-    (if (is-mac)
-      (set-option fd 6i32 32i32 (cast Int32 seconds))
-      (do (for [i 0 4] (Pointer.set! option i 0i32))
-          (Pointer.set! option 0 (cast Int32 seconds))
-          (c-setsockopt fd 1i32 21i32 option 16u32)
-          ())))
-
-  ; Where the last connection went, as four numbers.
-  (def peer (static Int 4))
-  (sig address (Fn [] (Array Byte)))
-  (defn address []
-    (join &(Array.map &(Array.range 0 4)
-             (fn [i] (String.append (str (if (= @i 0) "" ".")) &(Int.to-string (Pointer.get peer @i)))))))
-
-  (def hints (static Int32 12))
-  (def found (static Int 1))
-  ; A connection, or why not.
-  (sig connect (Fn [(Ref (Array Byte)) Int Int] (Result Int (Array Byte))))
-  (defn connect [host port seconds]
-    (do (Pointer.set! hints 1 2i32)                                    ; IPv4
-        (Pointer.set! hints 2 1i32)                                    ; and TCP
-        (if (/= (c-getaddrinfo (Array.unsafe-raw &(c-text host)) (Array.unsafe-raw &(c-text &(Int.to-string port))) hints found) 0i32)
-          (Result.Err (join &[(str "nobody knows where ") @host (str " is")]))
-          ; The flags, family, kind and protocol, how long the address is, and then its place: Linux and macOS differ there.
-          (let [info (Pointer.at Int (Pointer.get found 0)) to (Pointer.at Byte (Pointer.get info (if (is-mac) 4 3)))
-                fd (c-socket 2i32 1i32 0i32)]
-            (do (for [i 0 4] (Pointer.set! peer i (Byte.to-int (Pointer.get to (+ 4 i)))))
-                (limit-connect fd seconds)
-                (let [done (c-connect fd to 16u32)]
-                  (do (c-freeaddrinfo info)
-                      (if (/= done 0i32)
-                        (do (os-close (cast Int fd))
-                            (Result.Err (join &[(str "there is no answer from ") @host (str " (") (address) (str ") at port ")
-                                                (Int.to-string port)])))
-                        (do (set-option fd 6i32 1i32 1i32)             ; send at once
-                            (Result.Ok (cast Int fd)))))))))))
-
-  ; Listen for what is said to everybody. -1 if that cannot be done.
-  (sig listen (Fn [Int] Int))
-  (defn listen [port]
-    (let [fd (c-socket 2i32 2i32 0i32) level (if (is-mac) 65535i32 1i32) to room]
-      (do (set-option fd level (if (is-mac) 4i32 2i32) 1i32)           ; others may listen too
-          (set-option fd level (if (is-mac) 512i32 15i32) 1i32)
-          (for [i 0 16] (Pointer.set! to i 0u8))
-          (if (is-mac) (do (Pointer.set! to 0 16u8) (Pointer.set! to 1 2u8)) (Pointer.set! to 0 2u8))
-          (Pointer.set! to 2 (cast Byte (/ port 256)))
-          (Pointer.set! to 3 (cast Byte (mod port 256)))
-          (if (= (c-bind fd to 16u32) 0i32) (cast Int fd) -1)))))
+; A connection, or why not.
+(sig connect (Fn [(Ref (Array Byte)) Int Int] (Result Int (Array Byte))))
+(defn connect [host port seconds]
+  (let [ip (Unix.find host)]
+    (if (< ip 0) (Result.Err (join &[(str "nobody knows where ") @host (str " is")]))
+      (let [fd (Unix.dial ip port seconds)]
+        (do (set! peer ip)
+            (if (< fd 0)
+              (Result.Err (join &[(str "there is no answer from ") @host (str " (") (Ip.text ip) (str ") at port ") (Int.to-string port)]))
+              (do (Unix.hurry! fd) (Result.Ok fd))))))))
 
 ; ------------------------------------------------------------ the connection
 
@@ -169,11 +85,11 @@
 ; What the other side starts with: n bytes, or fewer if it ends before that or says something else.
 (sig first-words (Fn [Int Int] (Array Byte)))
 (defn first-words [fd n]
-  (let [s (str "") until (+ (Net.now) 10000) going true]
+  (let [s (str "") until (+ (now) 10000) going true]
     (do (while (and going (< (Array.length &s) n))
-          (if (= (Net.wait fd -1 (- until (Net.now))) 0)
+          (if (= (await fd -1 (- until (now))) 0)
             (set! going false)
-            (let [part (Net.read fd (- n (Array.length &s)))]
+            (let [part (Unix.read fd (- n (Array.length &s)))]
               (do (set! s (String.append s &part))
                   (when (or (= (Array.length &part) 0)
                             (or (not (Hello.fits &s)) (and (>= (Hello.version-of &s) 0) (/= (Hello.version-of &s) Proto.version))))
@@ -182,10 +98,10 @@
 
 (sig open (Fn [(Ref (Array Byte)) Int (Ref (Array Byte)) Int] (Result Conn Trouble)))
 (defn open [host port key seconds]
-  (match (Net.connect host port seconds)
+  (match (connect host port seconds)
     (Result.Err why) (Result.Err (Trouble.Away why))
     (Result.Ok fd)
-    (let [a (Net.random Hello.nonce-size) s (if (send-all fd &(Hello.agent &a)) (first-words fd Hello.from-session) (str ""))
+    (let [a (Unix.random Hello.nonce-size) s (if (send-all fd &(Hello.agent &a)) (first-words fd Hello.from-session) (str ""))
           version (Hello.version-of &s) n (Array.length &s)]
       (if (and (= n Hello.from-session) (Hello.session-is-right key &a &s))
         (let [b (Hello.nonce &s)]
@@ -240,8 +156,8 @@
 (sig take-in (Fn [Conn Int] Conn))
 (defn take-in [c0 ms]
   (let [c c0]
-    (do (when (= (Net.wait @(Conn.fd &c) -1 ms) 0) (lose "nothing came for too long"))
-        (let [s (Net.read @(Conn.fd &c) 65536) link (replace! (Conn.link &c) (Link.make (str "") (str "")))]
+    (do (when (= (await @(Conn.fd &c) -1 ms) 0) (lose "nothing came for too long"))
+        (let [s (Unix.read @(Conn.fd &c) 65536) link (replace! (Conn.link &c) (Link.make (str "") (str "")))]
           (do (when (= (Array.length &s) 0) (lose "it ended"))
               (replace! (Conn.link &c) (Link.feed link &s))
               c)))))
@@ -294,17 +210,17 @@
 ; Run it, and pass everything on meanwhile. `input` says whether the program gets the stdin of this one.
 (sig run-in (Fn [Conn (Ref (Array Byte)) (Ref (Array (Array Byte))) Bool] Ran))
 (defn run-in [c0 folder words input]
-  (let [c c0 wants false code -1 open (and input (= (Net.c-isatty 0i32) 0i32))]
+  (let [c c0 wants false code -1 open (and input (= (c-isatty 0i32) 0i32))]
     (do (set! busy true)
         (tell &c Proto.run &(String.append (Proto.texts &[@folder]) &(Proto.texts words)))
         (while (< code 0)
           (match (Link.next (Conn.link &c))
             (Heard.Broken) (lose "something in between changed what was sent")
             (Heard.More)
-            (let [there (Net.wait @(Conn.fd &c) (if wants 0 -1) silence)]
+            (let [there (await @(Conn.fd &c) (if wants 0 -1) silence)]
               (do (when (= there 0) (lose "nothing came for too long"))
                   (when (>= there 2)
-                    (let [s (Net.read 0 32768)]
+                    (let [s (Unix.read 0 32768)]
                       (do (when (= (Array.length &s) 0) (set! open false)) (tell &c Proto.input &s) (set! wants false))))
                   (when (/= there 2) (set! c (take-in c silence)))))
             (Heard.Frame type payload)
@@ -427,7 +343,7 @@
 (deftype Source [path (Array Byte) text (Array Byte)])
 
 (sig here (Fn [] (Array Byte)))
-(defn here [] (do (Net.c-getcwd Net.room 4096) (Path.clean &(str "") &(String.from-cstr Net.room))))
+(defn here [] (do (c-getcwd where-we-are 4096) (Path.clean &(str "") &(String.from-cstr where-we-are))))
 
 ; The names between the quotes of each (include "...") and (include-safe "...").
 (sig included (Fn [(Ref (Array Byte))] (Array (Array Byte))))
@@ -599,7 +515,7 @@
 (defn repl [place file]
   (let [named (> (Array.length file) 0) path (Path.clean &(here) &(if named @file (str "session.slarp")))
         forms (Form.all &(if named (contents file) (str "(include \"std.slarp\")")))
-        person (/= (Net.c-isatty 0i32) 0i32) text (str "") at 0 going true more true bad 0
+        person (/= (c-isatty 0i32) 0i32) text (str "") at 0 going true more true bad 0
         c0 (reach place)]
     (match (scratch c0)
       (Scratch.Scratch c1 folder)
@@ -617,7 +533,7 @@
                         (do (when person (out 1 &(str (if (= from (Array.length &text)) "> " "  "))))
                             (set! text (after &text from))
                             (set! at 0)
-                            (let [part (Net.read 0 65536)]
+                            (let [part (Unix.read 0 65536)]
                               (do (when (= (Array.length &part) 0) (do (set! more false) (set! part (str "\n"))))
                                   (set! text (String.append text &part)))))
                         (let [form (String.slice &text from end)]
@@ -654,7 +570,7 @@
 (sig info (Fn [(Ref Place)] Int))
 (defn info [place]
   (let [code (only place Proto.info &(the (Array (Array Byte)) []))]
-    (do (when (= code ok) (out 1 &(join &[(str "address ") (Net.address) (str ":") (Int.to-string @(Place.port place)) (str "\n")])))
+    (do (when (= code ok) (out 1 &(join &[(str "address ") (Ip.text peer) (str ":") (Int.to-string @(Place.port place)) (str "\n")])))
         code)))
 
 (sig ps (Fn [(Ref Place)] Int))
@@ -668,16 +584,16 @@
 ; Until it answers. With another key it never will.
 (sig wait (Fn [(Ref Place) Int] Int))
 (defn wait [place seconds]
-  (let [until (+ (Net.now) (* 1000 seconds)) code -1]
+  (let [until (+ (now) (* 1000 seconds)) code -1]
     (do (while (< code 0)
           (match (open (Place.host place) @(Place.port place) (Place.key place) 2)
             (Result.Ok _) (set! code ok)
             (Result.Err trouble)
             (match trouble
               (Trouble.Wrong why) (do (say &why) (set! code wrong-key))
-              (Trouble.Away why) (if (>= (Net.now) until)
+              (Trouble.Away why) (if (>= (now) until)
                                    (do (say &why) (set! code lost))
-                                   (do (Net.c-usleep 300000u32) ())))))
+                                   (do (c-usleep 300000u32) ())))))
         code)))
 
 ; What others say on the network goes to a terminal, so only letters that are harmless, and no space at the end.
@@ -689,12 +605,12 @@
 
 (sig find (Fn [Int] Int))
 (defn find [seconds]
-  (let [fd (Net.listen 5514) until (+ (Net.now) (* 1000 seconds)) seen (the (Array (Array Byte)) [])]
+  (let [fd (Unix.udp 5514 true) until (+ (now) (* 1000 seconds)) seen (the (Array (Array Byte)) [])]
     (if (< fd 0)
       (do (say &(str "cannot listen at UDP port 5514")) failed)
-      (do (while (< (Net.now) until)
-            (when (> (Net.wait fd -1 (- until (Net.now))) 0)
-              (let [text (harmless &(Net.read fd 1500)) up (String.find &text &(str " up ") 0) who (if (< up 0) @&text (String.slice &text 0 up))]
+      (do (while (< (now) until)
+            (when (> (await fd -1 (- until (now))) 0)
+              (let [text (harmless &(Unix.read fd 1500)) up (String.find &text &(str " up ") 0) who (if (< up 0) @&text (String.slice &text 0 up))]
                 (when (and (starts &text "slarpos ")
                            (not (Array.reduce &seen false (let [w &who] (fn [yes s] (or yes (String.= s w)))))))
                   (do (out 1 &(Array.push-back text \newline)) (set! seen (Array.push-back seen who)))))))
@@ -750,7 +666,7 @@ Exit codes: 0 done, 1 not done, 2 not a command, 125 no connection or lost it, 1
         at (cond given @(Array.nth &all 1) (> (Array.length &set) 0) set (str "slarpos.local"))
         words (if given (rest &all 2) all) n (Array.length &words) command (if (> n 0) @(Array.nth &words 0) (str ""))
         word (let [w &words] (fn [i] (Array.nth w i))) place (let [a &at] (fn [] (place-of a)))]
-    (do (Net.c-signal 13i32 (Pointer.at Byte 1))                       ; a write to nobody fails, and is no end by itself
+    (do (Unix.outlive-others!)                       ; a write to nobody fails, and is no end by itself
         (cond (and (is &command "find") (<= n 2)) (let [s (number-or &words 1 6)] (if (< s 1) (usage) (find s)))
               (and (is &command "put") (= n 3)) (put &(place) (word 1) (word 2))
               (and (is &command "get") (= n 3)) (get &(place) (word 1) (word 2))

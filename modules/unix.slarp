@@ -1,0 +1,159 @@
+; Trusted: this calls C. What a program on macOS or Linux wants of the system besides files and other programs: the time, numbers that
+; nobody can guess, and sockets of IPv4. SlarpOS has none of this, so an app that runs on both has it in a file of its own.
+;
+; A socket is its number, or -1 if there is none. An address is a number too: Ip.text writes it.
+(include "cmd.slarp")
+(include-safe "bits.slarp")
+
+(defmodule Unix
+  (private c-uname c-socket c-connect c-bind c-setsockopt c-getsockname c-recvfrom c-sendto c-getaddrinfo c-freeaddrinfo c-poll
+           c-read c-signal c-gettimeofday c-getentropy names clock chance room copied place size aim! from-ip option set-option hints
+           found polls most happened)
+  (register c-uname (Fn [(Ptr Byte)] Int32) "uname")
+  (register c-socket (Fn [Int32 Int32 Int32] Int32) "socket")
+  (register c-connect (Fn [Int32 (Ptr Byte) UInt32] Int32) "connect")
+  (register c-bind (Fn [Int32 (Ptr Byte) UInt32] Int32) "bind")
+  (register c-setsockopt (Fn [Int32 Int32 Int32 (Ptr Int32) UInt32] Int32) "setsockopt")
+  (register c-getsockname (Fn [Int32 (Ptr Byte) (Ptr Int32)] Int32) "getsockname")
+  (register c-recvfrom (Fn [Int32 (Ptr Byte) Int Int32 (Ptr Byte) (Ptr Int32)] Int) "recvfrom")
+  (register c-sendto (Fn [Int32 (Ptr Byte) Int Int32 (Ptr Byte) UInt32] Int) "sendto")
+  (register c-getaddrinfo (Fn [(Ptr Byte) (Ptr Byte) (Ptr Int32) (Ptr Int)] Int32) "getaddrinfo")
+  (register c-freeaddrinfo (Fn [(Ptr Int)] Unit) "freeaddrinfo")
+  (register c-poll (Fn [(Ptr Int32) Int Int32] Int32) "poll")
+  (register c-read (Fn [Int (Ptr Byte) Int] Int) "read")
+  (register c-signal (Fn [Int32 (Ptr Byte)] (Ptr Byte)) "signal")
+  (register c-gettimeofday (Fn [(Ptr Int) (Ptr Byte)] Int32) "gettimeofday")
+  (register c-getentropy (Fn [(Ptr Byte) Int] Int32) "getentropy")
+
+  (def names (static Byte 4096))
+  (sig is-mac (Fn [] Bool))
+  (defn is-mac [] (do (c-uname names) (= (Pointer.get names 0) \D)))
+
+  (def clock (static Int 2))
+  (sig now (Fn [] Int))                ; microseconds
+  (defn now [] (do (Pointer.set! clock 1 0) (c-gettimeofday clock (Pointer.null))
+                   (+ (* 1000000 (Pointer.get clock 0)) (cast Int (cast Int32 (Pointer.get clock 1))))))
+
+  (def chance (static Byte 256))
+  (sig random (Fn [Int] (Array Byte)))
+  (defn random [n]
+    (let [s (Bits.zeros n)]
+      (do (for [i 0 n]
+            (do (when (and (= (mod i 256) 0) (/= (c-getentropy chance 256) 0i32)) (panic "the system has no random numbers"))
+                (Array.aset! &s i (Pointer.get chance (mod i 256)))))
+          s)))
+
+  (def room (static Byte 65536))
+  (sig copied (Fn [Int] (Array Byte)))
+  (defn copied [n] (let [s (Bits.zeros (Int.max 0 n))] (do (for [i 0 n] (Array.aset! &s i (Pointer.get room i))) s)))
+
+  ; At most so many bytes of a file or a socket. This waits for the first. [] at the end, and also if it cannot be read.
+  (sig read (Fn [Int Int] (Array Byte)))
+  (defn read [fd most] (copied (c-read fd room (Int.min most 65536))))
+
+  ; A write to who hung up is no reason to die: it fails, and that is all.
+  (sig outlive-others! (Fn [] Unit))
+  (defn outlive-others! [] (do (c-signal 13i32 (Pointer.at Byte 1)) ()))
+
+  ; ------------------------------------------------------------ addresses
+
+  ; An address as the system wants it.
+  (def place (static Byte 16))
+  (def size (static Int32 1))
+  (sig aim! (Fn [Int Int] Unit))
+  (defn aim! [ip port]
+    (do (for [i 0 16] (Pointer.set! place i 0u8))
+        (if (is-mac) (do (Pointer.set! place 0 16u8) (Pointer.set! place 1 2u8)) (Pointer.set! place 0 2u8))
+        (Pointer.set! place 2 (cast Byte (bit-shift-right port 8))) (Pointer.set! place 3 (cast Byte port))
+        (for [i 0 4] (Pointer.set! place (+ 4 i) (cast Byte (bit-shift-right ip (- 24 (* 8 i))))))))
+  (sig from-ip (Fn [(Ptr Byte)] Int))
+  (defn from-ip [p] (let [n 0] (do (for [i 0 4] (set! n (+ (* n 256) (Byte.to-int (Pointer.get p (+ 4 i)))))) n)))
+
+  ; The address of who has this name, or that is written there. -1 if nobody knows.
+  (def hints (static Int32 12))
+  (def found (static Int 1))
+  (sig find (Fn [(Ref (Array Byte))] Int))
+  (defn find [host]
+    (do (Pointer.set! hints 1 2i32)                                    ; IPv4
+        (Pointer.set! hints 2 1i32)                                    ; once, and not for each kind of socket
+        (if (/= (c-getaddrinfo (Array.unsafe-raw &(Array.push-back @host 0u8)) (Pointer.null) hints found) 0i32) -1
+          ; The flags, family, kind and protocol, how long the address is, and then its place: Linux and macOS differ there.
+          (let [info (Pointer.at Int (Pointer.get found 0)) ip (from-ip (Pointer.at Byte (Pointer.get info (if (is-mac) 4 3))))]
+            (do (c-freeaddrinfo info) ip)))))
+
+  ; The address that this machine has for the rest of the world, or 0. Nothing is sent to find that out.
+  (sig own-ip (Fn [] Int))
+  (defn own-ip []
+    (let [fd (c-socket 2i32 2i32 0i32)]
+      (do (aim! 0x08080808 53)
+          (let [there (c-connect fd place 16u32)]
+            (do (Pointer.set! size 0 16i32) (c-getsockname fd place size) (os-close (cast Int fd)) (if (= there 0i32) (from-ip place) 0))))))
+
+  ; ------------------------------------------------------------ sockets
+
+  (def option (static Int32 4))
+  (sig set-option (Fn [Int32 Int32 Int32 Int32] Unit))
+  (defn set-option [fd level name value] (do (Pointer.set! option 0 value) (c-setsockopt fd level name option 4u32) ()))
+
+  ; A connection of TCP, or -1. This waits, but not longer than so many seconds. macOS has that as one number, and Linux takes the
+  ; limit for sending.
+  (sig dial (Fn [Int Int Int] Int))
+  (defn dial [ip port seconds]
+    (let [fd (c-socket 2i32 1i32 0i32)]
+      (do (if (is-mac) (set-option fd 6i32 32i32 (cast Int32 seconds))
+            (do (for [i 0 4] (Pointer.set! option i 0i32))
+                (Pointer.set! option 0 (cast Int32 seconds))
+                (c-setsockopt fd 1i32 21i32 option 16u32)
+                ()))
+          (aim! ip port)
+          (if (= (c-connect fd place 16u32) 0i32) (cast Int fd) (do (os-close (cast Int fd)) -1)))))
+  ; Send each piece at once, and do not wait for more to go with it.
+  (sig hurry! (Fn [Int] Unit))
+  (defn hurry! [fd] (set-option (cast Int32 fd) 6i32 1i32 1i32))
+
+  ; A socket for UDP at this port, or -1. If it is shared, others can listen there too, to what is said to everybody.
+  (sig udp (Fn [Int Bool] Int))
+  (defn udp [port shared]
+    (let [fd (c-socket 2i32 2i32 0i32) level (if (is-mac) 65535i32 1i32)]
+      (do (when shared (do (set-option fd level (if (is-mac) 4i32 2i32) 1i32) (set-option fd level (if (is-mac) 512i32 15i32) 1i32)))
+          (aim! 0 port)
+          (if (= (c-bind fd place 16u32) 0i32) (cast Int fd) (do (os-close (cast Int fd)) -1)))))
+
+  ; The rest does not wait. How much of s went into a connection, which can be less than all of it. Below 0 if nothing did.
+  (sig at-once (Fn [] Int32))
+  (defn at-once [] (if (is-mac) 128i32 64i32))
+  (sig send (Fn [Int (Ref (Array Byte)) Int] Int))
+  (defn send [fd s n] (c-sendto (cast Int32 fd) (Array.unsafe-raw s) (Int.min n (Array.length s)) (at-once) (Pointer.null) 0u32))
+  (sig send-to! (Fn [Int Int Int (Ref (Array Byte))] Unit))
+  (defn send-to! [fd ip port s]
+    (do (aim! ip port) (c-sendto (cast Int32 fd) (Array.unsafe-raw s) (Array.length s) 0i32 place 16u32) ()))
+
+  ; What came: from which address and port, for UDP, and the bytes.
+  (deftype Came (Bytes [Int Int (Array Byte)]) End Nothing)
+  (sig receive (Fn [Int] Came))
+  (defn receive [fd]
+    (do (Pointer.set! size 0 16i32)
+        (let [n (c-recvfrom (cast Int32 fd) room 65536 (at-once) place size)]
+          (cond (> n 0) (Came.Bytes (from-ip place) (+ (* 256 (Byte.to-int (Pointer.get place 2))) (Byte.to-int (Pointer.get place 3))) (copied n))
+                (= n 0) (Came.End)
+                (Came.Nothing)))))
+
+  ; Wait until something happens at one of these, at most 8, for so many milliseconds. One of -1 is none. The answer has bit i for
+  ; number i: there is something to read, or it ended, and reading says which. `full` has bit i for one that has more to send, so that
+  ; room for that counts too.
+  (def polls (static Int32 16))
+  (def most 8)
+  (sig wait (Fn [(Ref (Array Int)) Int Int] Int))
+  (defn wait [fds full ms]
+    (let [n (Int.min most (Array.length fds)) all 0]
+      (do (for [i 0 n]
+            (do (Pointer.set! polls (* 2 i) (cast Int32 @(Array.nth fds i)))
+                (Pointer.set! polls (+ 1 (* 2 i)) (if (= (bit-and (bit-shift-right full i) 1) 1) 5i32 1i32))))
+          (when (> (c-poll polls n (cast Int32 (Int.max ms 0))) 0i32)
+            (for [i 0 n] (when (/= (happened i) 0) (set! all (bit-or all (bit-shift-left 1 i))))))
+          all)))
+  (sig happened (Fn [Int] Int))
+  (defn happened [i] (cast Int (bit-shift-right (cast UInt32 (Pointer.get polls (+ 1 (* 2 i)))) 16u32)))
+  ; After that: did number i break, or was it hung up?
+  (sig is-over (Fn [Int] Bool))
+  (defn is-over [i] (/= (bit-and (happened i) 0x18) 0)))

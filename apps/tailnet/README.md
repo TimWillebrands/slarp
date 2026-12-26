@@ -36,24 +36,22 @@ From a computer on the same tailnet you can then work on it:
 
 | File | What |
 | --- | --- |
-| `bits.slarp` | Numbers in bytes, hex, base64, and a buffer of a fixed size |
-| `chacha.slarp` `blake.slarp` `curve.slarp` `salsa.slarp` | ChaCha20-Poly1305, BLAKE2s, X25519, and the box of NaCl |
 | `noise.slarp` | The handshake that WireGuard and the control server share, and the connection to that server |
-| `h2.slarp` `json.slarp` | As much of HTTP/2 and JSON as the control server needs |
+| `h2.slarp` | As much of HTTP/2 as the control server needs |
 | `map.slarp` | Who else is on the tailnet, which relays there are, and who may connect to us |
 | `control.slarp` | Log in, get that list, and say where we are |
 | `guard.slarp` | WireGuard |
-| `look.slarp` | DNS, STUN, and the messages with which two machines find a way to each other |
+| `look.slarp` | STUN, and the messages with which two machines find a way to each other |
 | `tls.slarp` `derp.slarp` | The relay, for when they do not find one |
-| `tail.slarp` | All of it as one value. What is in the tunnel is for the TCP of [`slarpos/net/`](../../slarpos/net) |
-| `host.slarp` `login.slarp` `try.slarp` | The sockets of macOS and Linux, and two programs with those. Only these are trusted |
+| `tail.slarp` | All of it as one value. What is in the tunnel is for the TCP of [`modules/net/`](../../modules/README.md) |
+| `host.slarp` `login.slarp` `try.slarp` | The same on macOS and Linux, and two programs with that. Only these are trusted |
 
-The rest is [safe code](../../docs/safe-code.md). It has no way to the system: `tail.slarp` is told what came in and how late it is, and has what must go out. So the same code runs in a test, on a Mac and in
+The ciphers, JSON, DNS, the buffers and the sockets are in [`modules/`](../../modules/README.md), for other programs too. The rest is [safe code](../../docs/safe-code.md). It has no way to the system: `tail.slarp` is told what came in and how late it is, and has what must go out. So the same code runs in a test, on a Mac and in
 [`slarpos/apps/tailnet.slarp`](../../slarpos/apps/tailnet.slarp). It has a fixed amount of memory for each thing that others can send.
 
 ## Tests
 
-`./nob.slarp os-test tailnet` runs `tests/`: the examples of the standards for each cipher, and two machines in one program. Those lose and change packets, repeat them, pretend to be others and send nonsense.
+`./nob.slarp os-test tailnet` runs `tests/`: two machines in one program, that lose and change packets, repeat them, pretend to be others and send nonsense. The ciphers have [their own tests](../../modules/README.md#tests).
 
 They do not say whether Tailscale agrees. That was tried by hand, on 26 December 2026, with Headscale 0.29.9 and the client of Tailscale 1.104.7 in containers, and with the image of SlarpOS in QEMU:
 ping, a direct way, the relays of Tailscale, 20 MB each way, new keys after two minutes, `agent.slarp`, and a control server that starts again. With the control server of Tailscale itself it was only tried up to where you
