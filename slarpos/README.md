@@ -1,7 +1,7 @@
 # SlarpOS
 
 An operating system for the Raspberry Pi 4, all of it in Slarp: the kernel, the driver of the screen, the C functions that a program
-expects, the shell, the compiler that runs on it, and the script that builds and tests it. For now it only ran on the Pi that QEMU emulates.
+expects, the shell, the compiler that runs on it, and the script that builds and tests it. It runs in QEMU and [on a real one](../docs/os.md#on-a-real-raspberry-pi-4).
 
 Make `./slarp` first, as in [Start](../docs/start.md#run-your-first-program). You also need `ld.lld` and QEMU 9 or later: `brew install lld qemu`,
 or the packages `lld-23` and `qemu-system-arm`. Run these from the root of the repository:
@@ -20,6 +20,7 @@ Type in the terminal, not in the window: there is no driver for USB.
 /> cube                          a cube with textures. Ctrl-C stops it
 /> tic80 apps/tic80/carts/wasmmark.tic
                                  a TIC-80 cartridge. The up arrow makes rabbits, Escape stops it
+/> diag                          what the kernel found when it started. diag screen shows a test picture
 /> crash null                    an app that does what it cannot do. Only that app ends
 /> cat > tmp/a.slarp             what you type now goes in that file, until Ctrl-D on an empty line
 (include "std.slarp")
@@ -131,7 +132,7 @@ If you change what the screen shows on purpose, look at `build/slarpos/screen.pp
 
 ## Not there
 
-- A real Raspberry Pi. Nobody tried SlarpOS on one. Expect trouble with caches, which the emulator does not have.
+- Tests on a real Raspberry Pi. It was tried on one by hand: the network, compiling, `cube` and `diag`. Not the watchdog, and not the restart after a kernel that stops.
 - A disk, USB, network and sound.
 - More than one core, rings, and lists of what to draw in shared memory. The kernel copies each picture that an app makes.
 - A program can write in the folder where you start it, also in `bin` and `etc` if you start it in `/`.

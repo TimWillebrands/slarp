@@ -100,7 +100,7 @@ Nothing covers these:
 - the compiler's table limits in `check-room`
 - the example of a kernel in `docs/freestanding.md` is only compiled. Boot it by hand after a change to it
 - integer division by zero in trusted code. In safe code it stops the program, and `tests/safe.slarp` covers that
-- a real Raspberry Pi 4. SlarpOS only ran in the emulator, which shows no mistakes with caches
+- a real Raspberry Pi 4. The tests run in the emulator, which shows no mistakes with caches and no late errors of devices. `docs/os.md#on-a-real-raspberry-pi-4` says how to try one
 - `asm` for another processor than aarch64, and any `asm` in what `slarpos/native/` compiles
 - what is too large for the tables of `slarpos/native/`: it stops and says so
 - 64-bit overflow
