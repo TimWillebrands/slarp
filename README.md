@@ -85,6 +85,7 @@ your `PATH`. [Start](docs/start.md) goes through this step by step.
 | `nob.slarp` | The build script, also in Slarp |
 | `formal/` | Lean model of the ownership rules for the core of the language, with [a proof](docs/ownership.md#is-it-true) that a program that passes them never uses freed memory or frees twice |
 | `std/` | The standard library, also in Slarp |
+| `modules/` | [Modules to share](modules/README.md): ciphers, a network, JSON. Slarp that is not in `std/`, but that more than one program uses |
 | `docs/` | The documentation |
 | `examples/` | Small programs |
 | `apps/` | Larger programs. [`tic80`](apps/tic80/README.md) plays TIC-80 cartridges, and has interpreters for WebAssembly and Lua. [`tailnet`](apps/tailnet/README.md) puts a machine on a Tailscale network |

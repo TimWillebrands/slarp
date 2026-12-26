@@ -1,5 +1,7 @@
-; How others find this machine: it answers who asks for slarpos.local (mDNS, RFC 6762), and calls out by itself.
+; How others find this machine: it answers who asks for its name in .local (mDNS, RFC 6762), and calls out by itself. The name
+; is `host` here, without that end.
 (include-safe "out.slarp")
+(include-safe "dns.slarp")
 
 (defmodule Net
   (defmodule Names
@@ -8,27 +10,14 @@
     (def port 5353)
     (def call-port 5514)
 
-    ; slarpos.local as DNS writes it: the length before each part.
-    (sig name (Fn [] (Array Byte)))
-    (defn name [] [7u8 \s \l \a \r \p \o \s 5u8 \l \o \c \a \l 0u8])
-
-    ; Where a name ends that begins here, or -1.
-    (sig skip (Fn [(Ref (Array Byte)) Int Int] Int))
-    (defn skip [f from end]
-      (let [i from answer -2]
-        (do (while (= answer -2)
-              (if (>= i end) (set! answer -1)
-                (let [n (Bytes.get f i)]
-                  (cond (= n 0) (set! answer (+ i 1))
-                        (>= n 0xC0) (set! answer (if (< (+ i 1) end) (+ i 2) -1))
-                        (> n 63) (set! answer -1)
-                        (set! i (+ i (+ n 1)))))))
-            answer)))
+    ; host.local as DNS writes it: the length before each part.
+    (sig name (Fn [(Ref (Array Byte))] (Array Byte)))
+    (defn name [host] (String.append (String.append [(cast Byte (Array.length host))] host) &[5u8 \l \o \c \a \l 0u8]))
 
     ; Is it ours? A name can go on elsewhere in the message, that starts at `base`, but only before where it is now.
-    (sig ours (Fn [(Ref (Array Byte)) Int Int Int] Bool))
-    (defn ours [f base from end]
-      (let [want (name) i from at 0 yes true going true]
+    (sig ours (Fn [(Ref (Array Byte)) (Ref (Array Byte)) Int Int Int] Bool))
+    (defn ours [host f base from end]
+      (let [want (name host) i from at 0 yes true going true]
         (do (while going
               (if (>= i end) (do (set! yes false) (set! going false))
                 (let [n (Bytes.get f i)]
@@ -47,54 +36,54 @@
             yes)))
 
     ; What a message asks of us: 1 for our address, + 2 for an address that we do not have, and 0 for nothing.
-    (sig asked (Fn [(Ref (Array Byte)) Int Int] Int))
-    (defn asked [f base size]
+    (sig asked (Fn [(Ref (Array Byte)) (Ref (Array Byte)) Int Int] Int))
+    (defn asked [host f base size]
       (let [end (+ base size) wants 0]
         (do (when (and (>= size 12) (= (bit-and (Bytes.get2 f (+ base 2)) 0xF800) 0))
               (let [left (Bytes.get2 f (+ base 4)) i (+ base 12)]
                 (while (> left 0)
-                  (let [next (skip f i end)]
+                  (let [next (Dns.skip f i end)]
                     (if (or (< next 0) (> (+ next 4) end))
                       (set! left 0)
                       (let [type (Bytes.get2 f next) class (bit-and (Bytes.get2 f (+ next 2)) 0x7FFF)]
-                        (do (when (and (or (= class 1) (= class 255)) (ours f base i end))
+                        (do (when (and (or (= class 1) (= class 255)) (ours host f base i end))
                               (set! wants (bit-or wants (cond (or (= type 1) (= type 255)) 1 (= type 28) 2 0))))
                             (set! left (- left 1))
                             (set! i (+ next 4)))))))))
             wants)))
 
     ; Put our name here, and the start of a record. The answer is where its data goes.
-    (sig record! (Fn [(Ref (Array Byte)) Int Int Int Int Int] Int))
-    (defn record! [b at type class life size]
-      (let [n (name)]
-        (do (for [i 0 15] (Array.aset! b (+ at i) @(Array.nth &n i)))
-            (Bytes.put2! b (+ at 15) type)
-            (Bytes.put2! b (+ at 17) class)
-            (Bytes.put4! b (+ at 19) life)
-            (Bytes.put2! b (+ at 23) size)
-            (+ at 25))))
+    (sig record! (Fn [(Ref (Array Byte)) (Ref (Array Byte)) Int Int Int Int Int] Int))
+    (defn record! [host b at type class life size]
+      (let [n (name host) after (+ at (Array.length &n))]
+        (do (Bits.copy! b at &n 0 (Array.length &n))
+            (Bytes.put2! b after type)
+            (Bytes.put2! b (+ after 2) class)
+            (Bytes.put4! b (+ after 4) life)
+            (Bytes.put2! b (+ after 8) size)
+            (+ after 10))))
 
     ; Say our address, and that there is no other kind: who asks for one of IPv6 would wait for that. To the group, or with
     ; `question` to one who asked with plain DNS: then the question goes with it, and its id.
-    (sig answer! (Fn [(Ref Out) Int Int Int Int Int Int Int] Unit))
-    (defn answer! [o ip wants question to-mac to to-port id]
-      (let [records (+ (+ 25 4) (+ 25 18)) plain (= question 1)
-            at (Out.udp! o to-mac ip to (Out.ports port to-port) (+ 12 (+ records (if plain 19 0))) 255)
+    (sig answer! (Fn [(Ref (Array Byte)) (Ref Out) Int Int Int Int Int Int Int] Unit))
+    (defn answer! [host o ip wants question to-mac to to-port id]
+      (let [n (name host) size (Array.length &n) records (+ (+ size 14) (+ size (+ size 13))) plain (= question 1)
+            at (Out.udp! o to-mac ip to (Out.ports port to-port) (+ 12 (+ records (if plain (+ size 4) 0))) 255)
             b (Out.bytes o) first (= wants 2) i (+ at 12) class (if plain 1 0x8001) life (if plain 10 120)]
         (do (Bytes.put4! b at (bit-or (bit-shift-left id 16) 0x8400))
             (Bytes.put4! b (+ at 4) (bit-or (bit-shift-left question 16) (if (= wants 3) 2 1)))
             (Bytes.put4! b (+ at 8) (if (= wants 3) 0 1))                ; one that was not asked for is only useful to know
-            (when plain (do (record! b i (if first 28 1) 1 0 0) (set! i (+ i 19))))
-            (when (not first) (set! i (address! b i class life ip)))
-            (let [data (record! b i 47 class life 18) n (name)]
-              (do (for [k 0 15] (Array.aset! b (+ data k) @(Array.nth &n k)))
-                  (Bytes.put! b (+ data 15) 0) (Bytes.put! b (+ data 16) 1) (Bytes.put! b (+ data 17) 0x40)
-                  (set! i (+ data 18))))
-            (when first (do (address! b i class life ip) ()))
+            (when plain (do (record! host b i (if first 28 1) 1 0 0) (set! i (+ i (+ size 4)))))
+            (when (not first) (set! i (address! host b i class life ip)))
+            (let [data (record! host b i 47 class life (+ size 3)) after (+ data size)]
+              (do (Bits.copy! b data &n 0 size)
+                  (Bytes.put! b after 0) (Bytes.put! b (+ after 1) 1) (Bytes.put! b (+ after 2) 0x40)
+                  (set! i (+ after 3))))
+            (when first (do (address! host b i class life ip) ()))
             (Out.send-ip! o 6))))
-    (sig address! (Fn [(Ref (Array Byte)) Int Int Int Int] Int))
-    (defn address! [b at class life ip]
-      (let [data (record! b at 1 class life 4)] (do (Bytes.put4! b data ip) (+ data 4))))
+    (sig address! (Fn [(Ref (Array Byte)) (Ref (Array Byte)) Int Int Int Int] Int))
+    (defn address! [host b at class life ip]
+      (let [data (record! host b at 1 class life 4)] (do (Bytes.put4! b data ip) (+ data 4))))
 
     ; One line for everybody.
     (sig call! (Fn [(Ref Out) Int (Ref (Array Byte))] Unit))

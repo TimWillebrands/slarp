@@ -1,5 +1,6 @@
 #!./slarp
-; Are the tests of the protocol any good? Take out one check at a time, and see that protocol.slarp fails:
+; Are the tests of the protocol any good? Take out one check at a time, and see that protocol.slarp or the test
+; of the ciphers fails:
 ; ./slarpos/tests/remote/mutants.slarp, from the root of the repository. It first runs those tests as they are.
 (include "std.slarp")
 (include "process.slarp")
@@ -28,33 +29,53 @@
    (Mutant.init "it goes on after a mistake" "(Heard.Frame @(Array.nth &head 4) payload))\n                        (Heard.Broken))" "(Heard.Frame @(Array.nth &head 4) payload))\n (do (Link.set-at! link (+ at (+ size Proto.around))) (Heard.Broken)))")
    (Mutant.init "a key with other letters" "(or (< high 0) (< low 0))" "false")
    (Mutant.init "a key that is too long" "(or (= n 64) " "(or (>= n 64) ")
-   (Mutant.init "only the last byte counts" "(bit-or wrong (bit-xor @(Array.nth a i) @(Array.nth b i)))" "(bit-xor @(Array.nth a i) @(Array.nth b i))")
+   (Mutant.init "only the last byte counts" "(bit-or wrong (bit-xor @(Array.nth a (+ i k)) @(Array.nth b (+ j k))))" "(bit-xor @(Array.nth a (+ i k)) @(Array.nth b (+ j k)))")
    (Mutant.init "only some bits count" "(= wrong 0u8)" "(= (bit-and wrong 127u8) 0u8)")
+   (Mutant.init "a shorter one is the same if it begins so" "(= (Array.length a) (Array.length b))" "true")
    (Mutant.init "a long key of a mac is cut off" "(Sha.of key)" "(String.slice key 0 64)")
    (Mutant.init "the length is not in the hash" "(* total 8)" "0")])
 
-; What the tests end with, for this code. What they say is only of interest if they should not fail.
-(sig tested (Fn [(Ref (Array Byte)) (Ref (Array Byte)) Bool] Int))
-(defn tested [hash protocol show]
-  (do (save "build/remote-mutants/remote/hash.slarp" hash)
-      (save "build/remote-mutants/remote/protocol.slarp" protocol)
-      (let [ran (Command.capture (sh sh -c "./slarp test build/remote-mutants/tests/remote/protocol.slarp 2>&1"))]
-        (do (when show (String.print (Capture.text &ran)))
-            (if (>= (String.find (Capture.text &ran) &(str " failed\n") 0) 0) @(Capture.code &ran) 2)))))
+; The files that they are in, and the tests that look at those. This is a copy, with the same folders.
+(defn files [] [(str "modules/bits.slarp") (str "modules/crypto/sha.slarp") (str "slarpos/remote/protocol.slarp")])
+(defn tests [] [(str "modules/tests/crypto-test.slarp") (str "slarpos/tests/remote/protocol.slarp")])
+(sig copied (Fn [(Ref (Array Byte)) (Ref (Array Byte))] Unit))
+(defn copied [file text]
+  (save (Array.unsafe-raw &(Array.push-back (String.append (str "build/remote-mutants/") file) 0u8)) text))
+(sig text-of (Fn [(Ref (Array Byte))] (Array Byte)))
+(defn text-of [file] (contents (Array.unsafe-raw &(Array.push-back @file 0u8))))
+
+; What the tests end with, for the code that is there now: 0, or that of the first that fails. What they say is only of interest
+; if they should not fail.
+(sig tested (Fn [Bool] Int))
+(defn tested [show]
+  (let [code 0]
+    (do (foreach [test &(tests)]
+          (when (= code 0)
+            (let [ran (Command.capture (sh sh -c (String.append (String.append (str "./slarp test build/remote-mutants/") test) &(str " 2>&1"))))]
+              (do (when show (String.print (Capture.text &ran)))
+                  (set! code (if (>= (String.find (Capture.text &ran) &(str " failed\n") 0) 0) @(Capture.code &ran) 2))))))
+        code)))
 
 (defn main []
-  (let [hash (contents "slarpos/remote/hash.slarp") protocol (contents "slarpos/remote/protocol.slarp") all (mutants) bad 0]
-    (do (run mkdir -p "build/remote-mutants/remote" "build/remote-mutants/tests/remote")
-        (save "build/remote-mutants/tests/remote/protocol.slarp" &(contents "slarpos/tests/remote/protocol.slarp"))
-        (if (/= (tested &hash &protocol true) 0)
+  (let [all (mutants) bad 0]
+    (do (run rm -rf "build/remote-mutants")
+        (run mkdir -p "build/remote-mutants/slarpos/remote" "build/remote-mutants/slarpos/tests/remote")
+        (run cp -R "modules" "build/remote-mutants/modules")
+        (foreach [file &(files)] (copied file &(text-of file)))
+        (foreach [file &(tests)] (copied file &(text-of file)))
+        (if (/= (tested true) 0)
           (do (println "FAILED, before anything was taken out") 1)
           (do (foreach [m &all]
-                (let [old (str @(Mutant.old m)) new (str @(Mutant.new m)) h (String.replace &hash &old &new) p (String.replace &protocol &old &new)]
-                  (if (and (String.= &h &hash) (String.= &p &protocol))
-                    (do (print "stale: ") (println @(Mutant.name m)) (set! bad (+ bad 1)))
-                    (let [code (tested &h &p false)]
-                      (when (/= code 1)
-                        (do (print (if (= code 0) "SURVIVED: " "broken: ")) (println @(Mutant.name m)) (set! bad (+ bad 1))))))))
+                (let [old (str @(Mutant.old m)) new (str @(Mutant.new m)) places 0]
+                  (do (foreach [file &(files)]
+                        (let [text (text-of file)]
+                          (when (>= (String.find &text &old 0) 0) (do (set! places (+ places 1)) (copied file &(String.replace &text &old &new))))))
+                      (if (/= places 1)
+                        (do (print "stale, or in more than one file: ") (println @(Mutant.name m)) (set! bad (+ bad 1)))
+                        (let [code (tested false)]
+                          (when (/= code 1)
+                            (do (print (if (= code 0) "SURVIVED: " "broken: ")) (println @(Mutant.name m)) (set! bad (+ bad 1))))))
+                      (foreach [file &(files)] (copied file &(text-of file))))))
               (if (= bad 0)
                 (do (print "ok: ") (print-int (Array.length &all)) (println " mutants, and the tests noticed each") 0)
                 1))))))

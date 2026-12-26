@@ -42,13 +42,16 @@ The design is in [`docs/os.md`](../docs/os.md). That page also says where SlarpO
 | `kernel/` | The rest of the kernel: the loop, apps and permissions, messages, files, the console, reading a program | No. It is [safe code](../docs/safe-code.md) |
 | `runtime.slarp` | What the C library is on another system: `malloc`, `write`, `open`, `gcvt` and so on, for each app | Only by its own app |
 | `lib/os.slarp` | What an app can ask of the system, where a permission is a value | Only by its own app |
+| `lib/path.slarp`, `lib/gives.slarp` | Paths, and starting a program with what `etc/gives` says: what the shell and the session of an agent share | No |
 | `lib/start.slarp` | The runtime alone, for programs that are made on SlarpOS | |
 | `native/` | Makes a program from MLIR, without LLVM. Because of this, Slarp can compile on SlarpOS | |
-| `net/` | TCP and what is below it, as a value: the frames of the wire go in and come out | No |
+| `remote/` | What the agent and a session on the machine say to each other | No |
 | `apps/` | `init`, `shell` and the other programs. What draws the cube and most of the shell is safe code too | No |
 | `etc/` | Files for the image. `etc/gives` says which program gets more than keys, text and a folder | |
 | `tests/` | Sessions: what you type, and what has to come back | |
 | `build.slarp`, `test.slarp` | Build the image, and play the sessions | |
+
+TCP, what is below it, and the ciphers are in [`modules/`](../modules/README.md): they know nothing of SlarpOS.
 
 ## An app
 
