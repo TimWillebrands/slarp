@@ -283,7 +283,8 @@ address over mDNS as `slarpos.local`, so `agent.slarp` finds it without `--at`:
 
 This was tried on a Pi 4 Model B with 2 GB. Its differences from the emulator:
 
-- **There are two ports for a screen.** The firmware makes a picture for both, and the kernel takes the first one where a screen answers. It looks only when it starts.
+- **There are two ports for a screen.** The firmware makes a picture for both, and the kernel draws on the first one where a screen answers. It looks only when it starts.
+  A television that was just turned on does not answer yet, so if there is none the kernel draws on both.
 - **The Ethernet port answers something with an error when it starts cold.** The processor hears of that later, when an app runs that has nothing to do with it. So the
   driver asks for such errors after each step, and writes the step in the log. One that comes at another moment stops the kernel.
 
