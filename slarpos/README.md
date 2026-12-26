@@ -43,6 +43,7 @@ The design is in [`docs/os.md`](../docs/os.md). That page also says where SlarpO
 | `lib/os.slarp` | What an app can ask of the system, where a permission is a value | Only by its own app |
 | `lib/start.slarp` | The runtime alone, for programs that are made on SlarpOS | |
 | `native/` | Makes a program from MLIR, without LLVM. Because of this, Slarp can compile on SlarpOS | |
+| `net/` | TCP and what is below it, as a value: the frames of the wire go in and come out | No |
 | `apps/` | `init`, `shell` and the other programs. What draws the cube and most of the shell is safe code too | No |
 | `etc/` | Files for the image. `etc/gives` says which program gets more than keys, text and a folder | |
 | `tests/` | Sessions: what you type, and what has to come back | |
@@ -73,6 +74,8 @@ Any Slarp program is an app. `examples/fizzbuzz.slarp` runs on SlarpOS as it is.
 - **Safe code can hold permissions**, and do what they allow. `apps/shell/run.slarp` starts all your programs, and is safe code.
 - **What the hardware does not allow ends the app.** The kernel says why, because each [reason to stop](../docs/freestanding.md#when-it-stops) has its own
   instruction.
+
+To have the machine on your Tailscale network when it starts, see [`apps/tailnet/`](../apps/tailnet/README.md).
 
 To add a program to the image, put it in `apps/`. If it needs more than keys, text and a folder, give that in `etc/gives`. Try it with
 `./slarp check slarpos/apps/x.slarp` first.

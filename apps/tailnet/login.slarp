@@ -1,0 +1,49 @@
+#!./slarp
+; Let a new machine in on a tailnet, before there is a card for it: ./apps/tailnet/login.slarp FILE NAME SERVER, from the root of the
+; repository. ./slarpos/build.slarp tailnet does that with the right FILE. It makes keys, asks the server to let them in, and says
+; where somebody has to log in for that. Who has FILE is that machine. If there is a FILE already, its keys are used again.
+(include "host.slarp")
+
+(defn str [c] (String.from-cstr c))
+(defn c-text [s] (Array.push-back @s 0u8))
+(defn stop-with [parts] (do (eprint "tailnet: ") (foreach [p parts] (eprint (Array.unsafe-raw &(c-text p)))) (eprint "\n") (exit 1)))
+
+; The key that the server has, over TLS: from then on we know that it is the same one. controlplane.tailscale.com is what the client of
+; Tailscale uses too. With http:// in front somebody in between could give another one, so that is for a server of your own.
+(defn new-file [server name]
+  (let [plain (String.at server 0 &(str "http://")) host (if plain (String.slice server 7 (Array.length server)) @server)
+        where (Bits.joined &[&(str (if plain "http://" "https://")) &host &(str "/key?v=131")])]
+    (match (Command.output (sh curl -fsS --max-time 20 @&where))
+      (Result.Err _) (do (stop-with &[(str "no answer from ") where]) (str ""))
+      (Result.Ok answer)
+      (let [key (Json.key &answer (Json.field &answer (Json.begin &answer 0) "publicKey")) secret (fn [] (Bits.hex &(Bits.random &(fn [] (Host.dice)) 32)))]
+        (do (when (/= (Array.length &key) 32) (stop-with &[(str "there is no key in the answer from ") @&where]))
+            (Bits.joined &[&(str "control ") &host &(str "\ncontrol-key ") &(Bits.hex &key) &(str "\nmachine-key ") &(secret) &(str "\nnode-key ") &(secret)
+                           &(str "\nname ") name &(str "\n")]))))))
+
+; Letters, digits and - are all that can be in the name of a machine.
+(defn is-name [s]
+  (and (and (> (Array.length s) 0) (<= (Array.length s) 63))
+       (Array.reduce s true (fn [yes b] (and yes (or (and (>= @b \a) (<= @b \z)) (or (and (>= @b \0) (<= @b \9)) (= @b \-))))))))
+
+(def let-in false)
+(defn main [argc argv]
+  (if (/= argc 4) (do (eprint "usage: ./apps/tailnet/login.slarp FILE NAME SERVER\n") 2)
+    (let [file (Pointer.get argv 1) name (str (Pointer.get argv 2)) auth (str (env-get "TAILNET_AUTH_KEY"))
+          old (read-file file) text (match-ref &old (Maybe.Just s) @s (Maybe.Nothing) (the (Array Byte) []))]
+      (do (when (not (is-name &name)) (stop-with &[(str "a name has a to z, 0 to 9 and -, and at most 63 of them")]))
+          (if (> (Array.length &text) 0) (do (print "tailnet: the name and the keys are those in ") (print file) (println ". Move that file away for another machine"))
+            (do (set! text (new-file &(str (Pointer.get argv 3)) &name))
+                (let [fd (c-creat file 384)]                  ; 0600
+                  (do (when (or (< fd 0) (not (write-bytes fd (Array.unsafe-raw &text) (Array.length &text)))) (stop-with &[(str "cannot write ") (str file)]))
+                      (os-close fd)
+                      ()))))
+          ; A key that lets machines in without a person is used once here, and is not in the file.
+          (match (Conf.parse &(if (> (Array.length &auth) 0) (Bits.joined &[&text &(str "auth-key ") &auth &(str "\n")]) @&text) &(fn [] (Host.dice)))
+            (Maybe.Nothing) (do (stop-with &[(str file) (str " does not say who that machine is")]) 1)
+            (Maybe.Just conf)
+            (let [until (+ (Host.now) 900000000) who @(Conf.Conf.name &conf)
+                  ended (Host.run conf 0 &(fn [t now] (if (Tail.works t) (do (set! let-in true) true) (> now until))))]
+              (cond (/= ended 0) ended
+                    let-in (do (print "tailnet: the machine ") (String.print &who) (println " is let in. Its keys are in") (println file) 0)
+                    (do (stop-with &[(str "nobody logged in within 15 minutes. Ask again when you can")]) 1))))))))

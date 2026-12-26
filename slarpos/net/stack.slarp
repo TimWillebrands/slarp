@@ -7,9 +7,11 @@
 (include-safe "home.slarp")
 (include-safe "names.slarp")
 (include-safe "tcp.slarp")
+(include-safe "queue.slarp")
 
 (defmodule Net
-  ; What the session side has to know. A connection is a number from 0 to 3, that is used again once it Ended.
+  ; What the session side has to know. A connection is a number from 0 to 7, that is used again once it Ended. Those from 4 on are
+  ; for connections that we began.
   (deftype News Nothing
                 (Address [Int Bool])   ; we have this one now, or 0. True if a server gave it
                 (Opened [Int])
@@ -24,12 +26,55 @@
                   met Bool             ; an agent found us once
                   call-at Int          ; when to call out where we are
                   calls Int            ; how often still at short notice, as the address is new
-                  answered Int])       ; when we last told the group our address
+                  answered Int         ; when we last told the group our address
+                  bare Bool            ; there is no wire, only packets of IP: what goes through a tunnel
+                  open Int             ; the port where UDP is for the app, or 0
+                  inbox Queue.Queue])  ; and what came there: address, port and the rest
 
   (sig make (Fn [Int (Fn [] Int) Int] Stack))
   (defn make [mac dice now]
-    (let [s (Stack.init mac dice (Out.make mac) (Near.make) (Home.make mac) (Tcp.make) 0 true false never 0 -1000000)]
+    (let [s (Stack.init mac dice (Out.make mac) (Near.make) (Home.make mac) (Tcp.make) 0 true false never 0 -1000000 false 0 (Queue.make 0))]
       (do (Home.set-since! (Stack.home &s) now) (Home.set-at! (Stack.home &s) now) s)))
+
+  ; The end of a tunnel. It has the address that it is told, and no others on its wire.
+  (sig make-bare (Fn [(Fn [] Int)] Stack))
+  (defn make-bare [dice]
+    (let [s (make 2 dice 0)]
+      (do (Stack.set-bare! &s true) (Home.set-at! (Stack.home &s) never) (Home.set-since! (Stack.home &s) never) s)))
+  (sig set-address! (Fn [(Ref Stack) Int Int] Unit))
+  (defn set-address! [s ip now] (do (Home.set-ip! (Stack.home s) ip) (tick! s now)))
+  ; A packet came out of the tunnel.
+  (sig packet! (Fn [(Ref Stack) (Ref (Array Byte)) Int] Unit))
+  (defn packet! [s packet now]
+    (let [f (String.append (Bytes.zeros 14) packet)] (do (when (>= (Array.length &f) 34) (Hear.ip! s &f 1 true now)) (tick! s now))))
+  ; The first one that has to go in, or []. After `sent!` it is the next one's turn.
+  (sig packet (Fn [(Ref Stack)] (Array Byte)))
+  (defn packet [s]
+    (let [f (frame s)] (if (< (Array.length &f) 34) (the (Array Byte) []) (String.slice &f 14 (+ 14 (Bytes.get2 &f 16))))))
+
+  ; Packets of UDP for this port are for the app, up to so many bytes that wait.
+  (sig listen (Fn [Stack Int Int] Stack))
+  (defn listen [s port size] (Stack.set-inbox (Stack.set-open s port) (Queue.make size)))
+  (sig inbox (Fn [(Ref Stack)] (Ref Queue.Queue)))
+  (defn inbox [s] (Stack.inbox s))
+  ; From that port to somebody else. It gets lost if we do not know the way yet.
+  (sig send-udp! (Fn [(Ref Stack) Int Int (Ref (Array Byte)) Int] Unit))
+  (defn send-udp! [s ip port text now]
+    (let [home (Stack.home s) out (Stack.out s) n (Array.length text)]
+      (when (and (/= @(Stack.here s) 0) (and (<= n 1472) (> (Out.room out) Conn.reserve)))
+        (let [mac (Near.where! (Stack.near s) out @(Home.ip home) (Home.hop home ip) 0 now)]
+          (when (/= mac 0)
+            (let [at (Out.udp! out mac @(Stack.here s) ip (Out.ports @(Stack.open s) port) n 64)]
+              (do (for [i 0 n] (Array.aset! (Out.bytes out) (+ at i) @(Array.nth text i))) (Out.send-ip! out 6))))))))
+  ; Who knows the names here, or 0.
+  (sig dns (Fn [(Ref Stack)] Int))
+  (defn dns [s] @(Home.dns (Stack.home s)))
+  (sig address (Fn [(Ref Stack)] Int))
+  (defn address [s] @(Stack.here s))
+  ; Connect to somebody else. Which connection it is, or -1. It Ended if that does not work.
+  (sig connect! (Fn [(Ref Stack) Int Int Int] Int))
+  (defn connect! [s ip port now]
+    (if (= @(Stack.here s) 0) -1 (let [k (Tcp.call! (Stack.tcp s) ip port @(Stack.here s) ((Stack.dice s)) now)] (do (pump! s now) k))))
 
   ; ------------------------------------------------------------ what happened
 
@@ -83,7 +128,7 @@
     (if (not @(Stack.told s))
       (do (Stack.set-told! s true) (News.Address @(Stack.here s) (Home.leased (Stack.home s))))
       (let [found (the News (News.Nothing)) k 0]
-        (do (while (and (< k 4) (match-ref &found (News.Nothing) true _ false))
+        (do (while (and (< k Tcp.all) (match-ref &found (News.Nothing) true _ false))
               (let [c (conn s k)]
                 (do (cond (Conn.is-free c) ()
                           (not @(Conn.known c)) (do (Conn.set-known! c true) (Stack.set-met! s true) (set! found (News.Opened k)))
@@ -116,14 +161,15 @@
   ; The session writes no more: the agent gets what is left, and then the end.
   (sig finish! (Fn [(Ref Stack) Int Int] Unit))
   (defn finish! [s k now]
-    (do (Conn.set-finished! (conn s k) true) (Conn.set-moved! (conn s k) now) (pump! s now)))
+    (if (Conn.is-calling (conn s k)) (drop! s k now)
+      (do (Conn.set-finished! (conn s k) true) (Conn.set-moved! (conn s k) now) (pump! s now))))
   ; The session reads no more: what still comes is thrown away.
   (sig deafen! (Fn [(Ref Stack) Int Int] Unit))
   (defn deafen! [s k now] (do (Conn.set-deaf! (conn s k) true) (take! s k Conn.size now)))
   ; Away with it, now.
   (sig drop! (Fn [(Ref Stack) Int Int] Unit))
   (defn drop! [s k now]
-    (when (or (Conn.is-open (conn s k)) (Conn.is-over (conn s k))) (Conn.reset! (conn s k) (Stack.out s) (Why.Dropped))))
+    (when (or (Conn.is-calling (conn s k)) (or (Conn.is-open (conn s k)) (Conn.is-over (conn s k)))) (Conn.reset! (conn s k) (Stack.out s) (Why.Dropped))))
 
   ; ------------------------------------------------------------ inside
 
@@ -133,7 +179,7 @@
   (defn pump! [s now]
     (let [home (Stack.home s) out (Stack.out s) near (Stack.near s)]
       (Tcp.pump! (Stack.tcp s) out
-                 &(fn [ip mac] (Near.where! near out @(Home.ip home) (Home.hop home ip) mac now)) now)))
+                 &(let [bare @(Stack.bare s)] (fn [ip mac] (if bare 1 (Near.where! near out @(Home.ip home) (Home.hop home ip) mac now)))) now)))
 
   ; We have another address, or none.
   (sig moved! (Fn [(Ref Stack) Int] Unit))
@@ -142,7 +188,7 @@
         (Stack.set-here! s @(Home.ip (Stack.home s)))
         (Stack.set-told! s false)
         (Stack.set-calls! s 2)
-        (Stack.set-call-at! s (if (= @(Stack.here s) 0) never now))))
+        (Stack.set-call-at! s (if (or @(Stack.bare s) (= @(Stack.here s) 0)) never now))))
 
   ; Say where we are: to who has an old address in mind, to who asked for the name, and to who listens for the line.
   (sig call! (Fn [(Ref Stack) Int] Unit))
@@ -206,7 +252,13 @@
         (when (and (and (>= size 8) (<= size size-of))
                    (or (= (Bytes.get2 f (+ at 6)) 0)
                        (= (Bytes.fold (Bytes.sum f at size (+ (+ Net.udp size) (Bytes.sum f 26 8 0)))) 0)))
-          (cond (and (= port 68) (= from-port 67))
+          (cond (and (/= @(Stack.open s) 0) (= port @(Stack.open s)))
+                (when (and mine (and (/= ip 0) (= to ip)))
+                  (let [head (Bytes.zeros 6)]
+                    (do (Bytes.put4! &head 0 from) (Bytes.put2! &head 4 from-port)
+                        (Queue.push! (Stack.inbox s) &(String.append head &(String.slice f (+ at 8) (+ at size)))) ())))
+                @(Stack.bare s) ()
+                (and (= port 68) (= from-port 67))
                 (Home.message! (Stack.home s) o f (+ at 8) (- size 8) ((Stack.dice s)) now)
                 (and (and (= port Names.port) (/= ip 0)) (and (Home.usable from) (or (= to Names.group) (and mine (= to ip)))))
                 (let [wants (Names.asked f (+ at 8) (- size 8))]

@@ -1,0 +1,109 @@
+; Two machines with the same stack on one wire, where one connects to the other: ./slarp test slarpos/tests/net/call-test.slarp
+; The other tests have an agent that connects to us. What a tunnel does with it is in apps/tailnet/tests/tail.slarp.
+(include "world.slarp")
+
+(def second 1000000)
+(defn all [checks] (Array.reduce checks true (fn [yes c] (and yes @c))))
+(def ip-a 0x0a000005)
+(def ip-b 0x0a000006)
+
+(deftype Both [a Net.Stack b Net.Stack up Way down Way dice Dice now (Array Int) good (Array Bool)])
+(sig time (Fn [(Ref Both)] Int))
+(defn time [w] @(Array.nth (Both.now w) 0))
+
+; What waits in one goes on the wire, and what is there by now comes out at the other side.
+(sig move! (Fn [(Ref Both) (Ref Net.Stack) (Ref Way) (Ref Net.Stack)] Unit))
+(defn move! [w from way to]
+  (do (while (> (Net.waiting from) 0)
+        (let [f (Net.frame from)] (do (when (not (Packet.good &f)) (Array.aset! (Both.good w) 0 false)) (Net.sent! from (time w)) (Way.put! way (Both.dice w) &f (time w)))))
+      (let [more true] (while more (let [f (Way.take! way (time w))] (if (= (Array.length &f) 0) (set! more false) (Net.frame! to &f (time w))))))))
+(sig step! (Fn [(Ref Both)] Unit))
+(defn step! [w]
+  (let [a (Both.a w) b (Both.b w)]
+    (do (move! w a (Both.up w) b) (move! w b (Both.down w) a)
+        (let [next (Int.min (Int.min (Net.next a) (Net.next b)) (Int.min (Way.moment (Both.up w)) (Way.moment (Both.down w))))]
+          (Array.aset! (Both.now w) 0 (Int.max (+ (time w) 1) (Int.min next (+ (time w) 100000)))))
+        (Net.tick! a (time w)) (Net.tick! b (time w)))))
+(sig wait! (Fn [(Ref Both) Int] Unit))
+(defn wait! [w most] (let [until (+ (time w) most)] (while (< (time w) until) (step! w))))
+
+; Nobody gives addresses here, so they get one from the test, before they begin to ask.
+(sig both (Fn [Int] Both))
+(defn both [lose]
+  (let [a (let [dice (Dice.make 5)] (Net.make 0x020000000005 (fn [] (Dice.roll &dice)) start)) b (let [dice (Dice.make 6)] (Net.make 0x020000000006 (fn [] (Dice.roll &dice)) start))
+        set-up (fn [s ip] (let [h (Net.Stack.home s)] (do (Net.Home.set-since! h Net.never) (Net.Home.set-at! h Net.never) (Net.Home.set-mask! h 0xffffff00) (Net.set-address! s ip start))))]
+    (do (set-up &a ip-a) (set-up &b ip-b)
+        (let [w (Both.init (Net.listen a 41641 10000) (Net.listen b 41641 10000) (Way.make lose 0 100 200) (Way.make lose 0 100 200) (Dice.make 7) [start] [true])]
+          (do (heard! (Both.a &w) -1) (heard! (Both.b &w) -1) w)))))
+
+; Hear the news. How connection k ended, as a number, or 0 if it did not.
+(sig heard! (Fn [(Ref Net.Stack) Int] Int))
+(defn heard! [s k]
+  (let [why 0 more true]
+    (do (while more
+          (match (Net.news! s)
+            (Net.News.Nothing) (set! more false)
+            (Net.News.Ended i y) (when (= i k) (set! why (match y (Net.Why.Closed) 1 (Net.Why.Reset) 2 (Net.Why.Silent) 3 _ 4)))
+            _ ()))
+        why)))
+; Wait for its end, for so long.
+(sig ending (Fn [(Ref Both) Int Int] Int))
+(defn ending [w k most]
+  (let [until (+ (time w) most) why 0] (do (while (and (= why 0) (< (time w) until)) (do (step! w) (set! why (heard! (Both.a w) k)))) why)))
+
+(sig carry! (Fn [(Ref Both) Int Int Int] Int))
+(defn carry! [w k total most]
+  (let [a (Both.a w) b (Both.b w) until (+ (time w) most) said 0 heard 0 right true]
+    (do (while (and (< heard total) (< (time w) until))
+          (do (let [n (Int.min (Net.room a k) (Int.min 30000 (- total said))) from said]
+                (when (> n 0) (set! said (+ said (Net.write! a k &(Array.map &(Array.range 0 n) (fn [i] (pattern (+ from @i)))) (time w))))))
+              (for [i 0 4] (let [n (Int.min (Net.ready b i) (Net.room b i))] (when (> n 0) (do (Net.write! b i &(Net.look b i n) (time w)) (Net.take! b i n (time w))))))
+              (let [n (Net.ready a k) s (if (> n 0) (Net.look a k n) (the (Array Byte) []))]
+                (do (for [i 0 n] (when (/= @(Array.nth &s i) (pattern (+ heard i))) (set! right false))) (set! heard (+ heard n)) (when (> n 0) (Net.take! a k n (time w)))))
+              (heard! b -1)
+              (step! w)))
+        (if right heard -1))))
+
+(defn test-we-connect []
+  (let [w (both 0) k (Net.connect! (Both.a &w) ip-b 7117 start) got (carry! &w k 300000 (* 20 second))]
+    (do (for [i 0 4] (Net.finish! (Both.b &w) i (time &w)))
+        (Net.finish! (Both.a &w) k (time &w))
+        (let [why (ending &w k (* 5 second))]
+          (all &[(expect (>= k 4) "in a place that is not for strangers") (expect (= got 300000) "all of it comes back") (expect (= why 1) "and it ends well") (expect @(Array.nth (Both.good &w) 0) "every frame is right")])))))
+(defn test-on-a-bad-wire []
+  (let [w (both 50) k (Net.connect! (Both.a &w) ip-b 7117 start)]
+    (expect (= (carry! &w k 300000 (* 200 second)) 300000) "all of it comes back")))
+; The first times that it asks are lost.
+(defn test-it-asks-again []
+  (let [w (both 0) k (do (Way.set-cut! (Both.up &w) true) (Net.connect! (Both.a &w) ip-b 7117 start))]
+    (do (wait! &w (* 2 second)) (Way.set-cut! (Both.up &w) false) (expect (= (carry! &w k 1000 (* 20 second)) 1000) "it gets there"))))
+(defn test-nobody-listens []
+  (let [w (both 0) k (Net.connect! (Both.a &w) ip-b 80 start)] (expect (= (ending &w k (* 2 second)) 2) "it says so at once")))
+(defn test-nobody-there []
+  (let [w (both 0) k (Net.connect! (Both.a &w) 0x0a000063 7117 start) early (ending &w k (* 5 second)) late (ending &w k (* 60 second))]
+    (all &[(expect (= early 0) "it does not give up at once") (expect (= late 3) "but after a while")])))
+(defn test-so-many []
+  (let [w (both 0) a (Both.a &w) ks (Array.map &(Array.range 0 5) (fn [i] 0))]
+    (do (for [i 0 5] (Array.aset! &ks i (Net.connect! a ip-b 7117 start)))
+        (wait! &w second)
+        (let [open (fn [s from till] (let [n 0] (do (for [i from till] (when (Net.Conn.is-open (Net.conn s i)) (set! n (+ n 1)))) n)))]
+          (all &[(expect (= @(Array.nth &ks 4) -1) "there are four places") (expect (= (open a 4 8) 4) "and all of them work") (expect (= (open a 0 4) 0) "strangers keep theirs")])))))
+; Somebody who guesses that we are connecting has to know the number that we made up.
+(defn test-a-wrong-answer []
+  (let [w (both 0) a (Both.a &w) k (Net.connect! a 0x0a000063 7117 start) c (Net.conn a k) g (Net.Segment.init 0x0a000063 7117 7 ip-a 0 5000 0 0 65535 0 0 1460 8)]
+    (do (Net.Segment.set-flags! &g 18) (Net.Segment.set-ack! &g (+ @(Net.Conn.una c) 2)) (Net.Conn.welcome! c (Net.Stack.out a) &g start)
+        (let [wrong (Net.Conn.is-calling c)]
+          (do (Net.Segment.set-flags! &g 20) (Net.Conn.welcome! c (Net.Stack.out a) &g start)
+              (let [cut (Net.Conn.is-calling c)]
+                (do (Net.Segment.set-flags! &g 18) (Net.Segment.set-ack! &g (bit-and (+ @(Net.Conn.una c) 1) 0xffffffff)) (Net.Conn.welcome! c (Net.Stack.out a) &g start)
+                    (all &[(expect wrong "another number") (expect cut "and it cannot cut it off either") (expect (Net.Conn.is-open c) "the right number")]))))))))
+(defn test-packets-for-the-app []
+  (let [w (both 0) a (Both.a &w) b (Both.b &w) say (fn [text] (String.from-cstr text))]
+    (do (Net.send-udp! a ip-b 41641 &(say "lost") start)       ; it does not know the way yet, and asks
+        (wait! &w second)
+        (Net.send-udp! a ip-b 41641 &(say "hello") (time &w))
+        (Net.send-udp! a ip-b 41642 &(say "not for it") (time &w))
+        (wait! &w second)
+        (let [s (Queue.pop! (Net.inbox b)) more (Queue.is-empty (Net.inbox b))]
+          (all &[(expect (= (Array.length &s) 11) "one of them came") (expect (= (Net.Bytes.get4 &s 0) ip-a) "from where") (expect (= (Net.Bytes.get2 &s 4) 41641) "from which port")
+                 (expect (String.= &(String.slice &s 6 (Array.length &s)) &(say "hello")) "with what was in it") (expect more "and not what was for another port")])))))

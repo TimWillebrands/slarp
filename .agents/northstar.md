@@ -32,7 +32,7 @@ The console tests the rest of the system. It needs an app that starts another, p
 - **Frames.** A game writes a list of what to draw in shared memory and sends one message for a frame. The renderer is an app, and the only one with the screen. It checks
   each command, because the game can still write in the list.
 - **Drivers.** Small ones in the kernel: serial port, timer, screen. Large ones are apps: USB, network.
-- **Network.** An agent on another computer works on SlarpOS over Ethernet, and can replace the kernel. That is how a real Pi is reached at all: there is no screen, keyboard or serial cable.
+- **Network.** An agent on another computer works on SlarpOS over Ethernet, and can replace the kernel. That is how a real Pi is reached at all: there is no screen, keyboard or serial cable. With `apps/tailnet` it is on a tailnet too, so the agent can be anywhere.
   So whatever goes wrong has to end in a restart that brings back something that can be reached.
 - **More cores.** One first. Later a loop on each, with one lock around the kernel.
 

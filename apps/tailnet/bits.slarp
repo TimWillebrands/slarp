@@ -1,0 +1,120 @@
+; Bytes, and numbers in them with the lowest byte first: that is how ciphers and WireGuard have them. Net.Bytes has the
+; other order, that everything else on a network uses.
+(include-safe "../../slarpos/net/bytes.slarp")
+(include-safe "../../slarpos/net/queue.slarp")
+
+(defmodule Bits
+  (sig str (Fn [(Ptr Byte)] (Array Byte)))
+  (defn str [c] (String.from-cstr c))
+
+  ; The same for HTTP, where a line ends in two characters.
+  (sig lines (Fn [(Ptr Byte)] (Array Byte)))
+  (defn lines [c] (String.replace &(str c) &[10u8] &[13u8 10u8]))
+
+  ; Four bytes as a number of 32 bits.
+  (sig get4 (Fn [(Ref (Array Byte)) Int] UInt32))
+  (defn get4 [s i]
+    (bit-or (bit-or (cast UInt32 @(Array.nth s i)) (bit-shift-left (cast UInt32 @(Array.nth s (+ i 1))) 8u32))
+            (bit-or (bit-shift-left (cast UInt32 @(Array.nth s (+ i 2))) 16u32) (bit-shift-left (cast UInt32 @(Array.nth s (+ i 3))) 24u32))))
+  (sig get (Fn [(Ref (Array Byte)) Int] Int))
+  (defn get [s i] (cast Int (get4 s i)))
+  (sig get8 (Fn [(Ref (Array Byte)) Int] Int))
+  (defn get8 [s i] (bit-or (get s i) (bit-shift-left (get s (+ i 4)) 32)))
+
+  ; n in so many bytes from this place on.
+  (sig put! (Fn [(Ref (Array Byte)) Int Int Int] Unit))
+  (defn put! [s i size n] (for [k 0 size] (Array.aset! s (+ i k) (cast Byte (bit-shift-right n (* 8 k))))))
+
+  ; Copy n bytes of `from` to this place in `to`.
+  (sig copy! (Fn [(Ref (Array Byte)) Int (Ref (Array Byte)) Int Int] Unit))
+  (defn copy! [to at from start n] (for [i 0 n] (Array.aset! to (+ at i) @(Array.nth from (+ start i)))))
+  (sig fill! (Fn [(Ref (Array Byte))] Unit))
+  (defn fill! [s] (for [i 0 (Array.length s)] (Array.aset! s i 0u8)))
+
+  (sig joined (Fn [(Ref (Array (Ref (Array Byte))))] (Array Byte)))
+  (defn joined [parts]
+    (let [all (the (Array Byte) [])] (do (foreach [p parts] (set! all (String.append all @p))) all)))
+
+  ; Is it the same? As long for a wrong one, wherever that goes wrong.
+  (sig same (Fn [(Ref (Array Byte)) Int (Ref (Array Byte)) Int Int] Bool))
+  (defn same [a i b j n]
+    (if (or (> (+ i n) (Array.length a)) (> (+ j n) (Array.length b))) false
+      (let [wrong 0u8]
+        (do (for [k 0 n] (set! wrong (bit-or wrong (bit-xor @(Array.nth a (+ i k)) @(Array.nth b (+ j k))))))
+            (= wrong 0u8)))))
+  (sig is-zero (Fn [(Ref (Array Byte))] Bool))
+  (defn is-zero [s] (let [any 0u8] (do (foreach [b s] (set! any (bit-or any @b))) (= any 0u8))))
+
+  ; So many bytes that nobody can guess. The dice gives 63 bits.
+  (sig random (Fn [(Ref (Fn [] Int)) Int] (Array Byte)))
+  (defn random [dice n]
+    (let [all (the (Array Byte) [])]
+      (do (while (< (Array.length &all) n)
+            (let [bits (dice)] (for [k 0 (Int.min 7 (- n (Array.length &all)))] (set! all (Array.push-back all (cast Byte (bit-shift-right bits (* 8 k))))))))
+          all)))
+
+  ; ------------------------------------------------------------ as text
+
+  (sig digit (Fn [Int] Byte))
+  (defn digit [n] (cast Byte (+ n (if (< n 10) 48 87))))
+  (sig hex (Fn [(Ref (Array Byte))] (Array Byte)))
+  (defn hex [s]
+    (let [all (the (Array Byte) [])]
+      (do (foreach [b s]
+            (do (set! all (Array.push-back all (digit (bit-shift-right (cast Int @b) 4))))
+                (set! all (Array.push-back all (digit (bit-and (cast Int @b) 15))))))
+          all)))
+
+  (sig value (Fn [Byte] Int))
+  (defn value [c]
+    (let [n (cast Int c)]
+      (cond (and (>= n 48) (<= n 57)) (- n 48) (and (>= n 97) (<= n 102)) (- n 87) (and (>= n 65) (<= n 70)) (- n 55) -1)))
+  ; So many bytes, written in hexadecimal from this place on. [] if that is not what is there.
+  (sig of-hex (Fn [(Ref (Array Byte)) Int Int] (Array Byte)))
+  (defn of-hex [s at n]
+    (let [all (the (Array Byte) []) good (<= (+ at (* 2 n)) (Array.length s))]
+      (do (when good
+            (for [i 0 n]
+              (let [a (value @(Array.nth s (+ at (* 2 i)))) b (value @(Array.nth s (+ at (+ 1 (* 2 i)))))]
+                (do (when (or (< a 0) (< b 0)) (set! good false))
+                    (set! all (Array.push-back all (cast Byte (+ (* 16 (Int.max a 0)) (Int.max b 0)))))))))
+          (if good all (the (Array Byte) [])))))
+
+  (sig base64 (Fn [(Ref (Array Byte))] (Array Byte)))
+  (defn base64 [s]
+    (let [names (str "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/") all (the (Array Byte) [])
+          i 0 n (Array.length s) at (fn [k] (if (< k (Array.length s)) (cast Int @(Array.nth s k)) 0))]
+      (do (while (< i n)
+            (let [three (bit-or (bit-or (bit-shift-left (at i) 16) (bit-shift-left (at (+ i 1)) 8)) (at (+ i 2)))]
+              (do (for [k 0 4]
+                    (set! all (Array.push-back all (if (> (+ i k) n) \= @(Array.nth &names (bit-and (bit-shift-right three (- 18 (* 6 k))) 63))))))
+                  (set! i (+ i 3)))))
+          all))))
+
+; Bytes that came and wait, all of them one after the other. The room for them is there from the start.
+(defmodule Pile
+  (deftype Pile [bytes (Array Byte) count Int])
+  (sig make (Fn [Int] Pile))
+  (defn make [size] (Pile.init (Net.Bytes.zeros size) 0))
+  (sig bytes (Fn [(Ref Pile)] (Ref (Array Byte))))
+  (defn bytes [p] (Pile.bytes p))
+  (sig count (Fn [(Ref Pile)] Int))
+  (defn count [p] @(Pile.count p))
+  (sig room (Fn [(Ref Pile)] Int))
+  (defn room [p] (- (Array.length (Pile.bytes p)) @(Pile.count p)))
+  (sig clear! (Fn [(Ref Pile)] Unit))
+  (defn clear! [p] (Pile.set-count! p 0))
+  ; A part of s. False if there is no room, and then nothing changes.
+  (sig add-part! (Fn [(Ref Pile) (Ref (Array Byte)) Int Int] Bool))
+  (defn add-part! [p s from n]
+    (if (> n (room p)) false
+      (do (Bits.copy! (Pile.bytes p) (count p) s from n) (Pile.set-count! p (+ (count p) n)) true)))
+  (sig add! (Fn [(Ref Pile) (Ref (Array Byte))] Bool))
+  (defn add! [p s] (add-part! p s 0 (Array.length s)))
+  ; The first n are done with.
+  (sig drop! (Fn [(Ref Pile) Int] Unit))
+  (defn drop! [p n]
+    (let [left (Int.max 0 (- (count p) n))]
+      (do (when (> left 0) (Bits.copy! (Pile.bytes p) 0 (Pile.bytes p) (- (count p) left) left)) (Pile.set-count! p left))))
+  (sig look (Fn [(Ref Pile) Int] (Array Byte)))
+  (defn look [p most] (String.slice (Pile.bytes p) 0 (Int.min most (count p)))))

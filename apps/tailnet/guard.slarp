@@ -1,0 +1,160 @@
+; WireGuard: a handshake that gives both the same new keys, and packets sealed with those. How it works is in the paper of
+; Donenfeld, "WireGuard: Next Generation Kernel Network Tunnel". This makes and reads messages. When is up to tail.slarp.
+;
+; Not here: cookies. A machine that is very busy asks for one before it answers, and then we just ask again later.
+(include-safe "control.slarp")
+
+(defmodule Guard
+  (use Peer)
+  (private check begin! fresh-index free-session take-keys! nothing psk! stamp accepts!)
+  (def second 1000000)
+  (def again-after 120000000)          ; then who began makes new keys
+  (def dead-after 180000000)           ; and then the old ones are of no use
+
+  (defn nothing [] (the (Array Byte) []))
+  ; What proves that somebody knows who a message is for: only then is it worth to look into it.
+  (sig check (Fn [(Ref (Array Byte)) (Ref (Array Byte)) Int] (Array Byte)))
+  (defn check [public s n] (Blake.with-key 16 &(Blake.of &[&(Bits.str "mac1----") public]) &[&(String.slice s 0 n)]))
+  (sig begin! (Fn [(Ref Hand.Hand) (Ref (Array Byte))] Unit))
+  (defn begin! [h public]
+    (do (Hand.start! h &(Bits.str "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s") &(Bits.str "WireGuard v1 zx2c4 Jason@zx2c4.com")) (Hand.mix! h public)))
+  ; There could be a secret that both agreed on before. Tailscale has none, and then it is all zeroes.
+  (sig psk! (Fn [(Ref Hand.Hand)] (Array Byte)))
+  (defn psk! [h] (let [k (Hand.learn! h &(Net.Bytes.zeros 32))] (do (Hand.mix! h &(String.slice &k 0 32)) (String.slice &k 32 64))))
+
+  (sig fresh-index (Fn [(Ref (Fn [] Int))] Int))
+  (defn fresh-index [dice] (Int.max 1 (bit-and (dice) 0xffffffff)))
+  ; An empty place, or else one that never worked, or the oldest.
+  (sig free-session (Fn [(Ref Peer.Peer)] Int))
+  (defn free-session [p]
+    (let [at 0 best Net.never]
+      (do (for [i 0 3]
+            (let [s (Array.nth (Peer.sessions p) i) worth (cond (= @(Session.state s) 0) -2 (= @(Session.state s) 1) -1 @(Session.born s))]
+              (when (< worth best) (do (set! best worth) (set! at i)))))
+          at)))
+  (sig take-keys! (Fn [(Ref Peer.Peer) (Ref Hand.Hand) Int Int Bool Int] Unit))
+  (defn take-keys! [p h mine theirs first now]
+    (let [s (Array.nth (Peer.sessions p) (free-session p)) keys (Blake.keys (Hand.Hand.chain h) &(nothing))]
+      (do (Session.set-state! s (if first 2 1)) (Session.set-mine! s mine) (Session.set-theirs! s theirs) (Session.set-first! s first) (Session.set-born! s now)
+          (Session.set-sent! s 0) (Session.set-top! s 0) (for [i 0 32] (Array.aset! (Session.window s) i 0))
+          (Bits.copy! (Session.send s) 0 &keys (if first 0 32) 32) (Bits.copy! (Session.receive s) 0 &keys (if first 32 0) 32))))
+
+  ; ------------------------------------------------------------ we begin
+
+  ; The time as TAI64N: 8 bytes of seconds and 4 of the rest. Each one that a peer gets has to be later than the one before, also
+  ; after we were off. So without a clock we cannot begin.
+  (sig stamp (Fn [Int] (Array Byte)))
+  (defn stamp [us]
+    (let [s (Net.Bytes.zeros 12) n (+ 0x400000000000000a (/ us second))]
+      (do (Net.Bytes.put4! &s 0 (bit-shift-right n 32)) (Net.Bytes.put4! &s 4 n) (Net.Bytes.put4! &s 8 (* 1000 (mod us second))) s)))
+
+  ; The first message, of 148 bytes, or [] if that is not possible.
+  (sig hello! (Fn [(Ref Conf.Conf) (Ref Me.Me) (Ref Peer.Peer) (Ref (Fn [] Int)) Int] (Array Byte)))
+  (defn hello! [conf me p dice now]
+    (let [b (Peer.begun p) h (Begun.hand b) new (Bits.random dice 32) e (Curve.public &new) mine (fresh-index dice) head (Net.Bytes.zeros 8) node (Conf.Conf.node conf)]
+      (do (Begun.set-at! b now) (Begun.set-tries! b (+ @(Begun.tries b) 1))
+          (if (= @(Me.Me.clock me) 0) (nothing)
+            (do (Begun.set-mine! b mine) (Bits.copy! (Begun.secret b) 0 &new 0 32)
+                (Array.aset! &head 0 1u8) (Bits.put! &head 4 4 mine)
+                (begin! h (Peer.key p)) (Hand.mix! h &e) (Hand.learn! h &e)
+                (let [k (Hand.agree! h &new (Peer.key p))]
+                  (if (= (Array.length &k) 0) (nothing)
+                    (let [who (Hand.seal! h &k &(Curve.public node)) k2 (Hand.agree! h node (Peer.key p)) when-now (Hand.seal! h &k2 &(stamp (+ now @(Me.Me.clock me))))
+                          all (Bits.joined &[&head &e &who &when-now]) sum (check (Peer.key p) &all 116)]
+                      (Bits.joined &[&all &sum &(Net.Bytes.zeros 16)])))))))))
+
+  ; The answer to that. Which peer it is, or -1.
+  (sig answered! (Fn [(Ref Conf.Conf) (Ref Map.Map) (Ref (Array Byte)) (Ref (Array Byte)) Int] Int))
+  (defn answered! [conf m public s now]
+    (if (or (/= (Array.length s) 92) (not (Bits.same &(check public s 60) 0 s 60 16))) -1
+      (let [mine (Bits.get s 8) i (Map.find m &(fn [p] (= @(Begun.mine (Peer.begun p)) mine)))]
+        (if (or (< i 0) (= mine 0)) -1
+          (let [p (Map.peer m i) b (Peer.begun p) h (Hand.Hand.init @(Hand.Hand.hash (Begun.hand b)) @(Hand.Hand.chain (Begun.hand b))) e (String.slice s 12 44)]
+            (do (Hand.mix! &h &e) (Hand.learn! &h &e) (Hand.agree! &h (Begun.secret b) &e) (Hand.agree! &h (Conf.Conf.node conf) &e)
+                (let [k (psk! &h)]
+                  (match (Hand.open! &h &k s 44 16)
+                    (Maybe.Nothing) -1
+                    (Maybe.Just _) (do (take-keys! p &h mine (Bits.get s 4) true now)
+                                       (Begun.set-mine! b 0) (Begun.set-tries! b 0) (Bits.fill! (Begun.secret b))
+                                       i)))))))))
+
+  ; ------------------------------------------------------------ the other begins
+
+  ; Who it is, or -1, and what to answer.
+  (deftype Greeted [peer Int answer (Array Byte)])
+  (sig greeted! (Fn [(Ref Conf.Conf) (Ref Map.Map) (Ref (Array Byte)) (Ref (Array Byte)) (Ref (Fn [] Int)) Int] Greeted))
+  (defn greeted! [conf m public s dice now]
+    (if (or (/= (Array.length s) 148) (not (Bits.same &(check public s 116) 0 s 116 16))) (Greeted.init -1 (nothing))
+      (let [h (Hand.blank) node (Conf.Conf.node conf) e (String.slice s 8 40)]
+        (do (begin! &h public) (Hand.mix! &h &e) (Hand.learn! &h &e)
+            (let [k (Hand.agree! &h node &e)]
+              (match (Hand.open! &h &k s 40 48)
+                (Maybe.Nothing) (Greeted.init -1 (nothing))
+                (Maybe.Just who)
+                (let [i (Map.by-key m &who 0) k2 (Hand.agree! &h node &who)]
+                  (match (Hand.open! &h &k2 s 88 28)
+                    (Maybe.Nothing) (Greeted.init -1 (nothing))
+                    (Maybe.Just at)
+                    (let [moment (bit-or (bit-shift-left (bit-and (Net.Bytes.get4 &at 4) 0xffffffff) 30) (bit-and (Net.Bytes.get4 &at 8) 0x3fffffff))]
+                      (if (< i 0) (Greeted.init -1 (nothing))
+                        (let [p (Map.peer m i) b (Peer.begun p)]
+                          (if (<= moment @(Begun.stamp b)) (Greeted.init -1 (nothing))         ; somebody repeats an old one
+                            (let [new (Bits.random dice 32) f (Curve.public &new) mine (fresh-index dice) head (Net.Bytes.zeros 12)]
+                              (do (Begun.set-stamp! b moment)
+                                  (Array.aset! &head 0 2u8) (Bits.put! &head 4 4 mine) (Bits.copy! &head 8 s 4 4)
+                                  (Hand.mix! &h &f) (Hand.learn! &h &f) (Hand.agree! &h &new &e) (Hand.agree! &h &new &who)
+                                  (let [k3 (psk! &h) end (Hand.seal! &h &k3 &(nothing)) all (Bits.joined &[&head &f &end]) sum (check &who &all 60)]
+                                    (do (take-keys! p &h mine (Bits.get s 4) false now)
+                                        (Greeted.init i (Bits.joined &[&all &sum &(Net.Bytes.zeros 16)]))))))))))))))))))
+
+  ; ------------------------------------------------------------ packets
+
+  ; The newest keys that work now, or -1.
+  (sig current (Fn [(Ref Peer.Peer) Int] Int))
+  (defn current [p now]
+    (let [at -1 best -1]
+      (do (for [i 0 3]
+            (let [s (Array.nth (Peer.sessions p) i)]
+              (when (and (= @(Session.state s) 2) (and (> @(Session.born s) best) (< now (+ @(Session.born s) dead-after)))) (do (set! best @(Session.born s)) (set! at i)))))
+          at)))
+  ; It is time for new ones, and it is on us to make them.
+  (sig is-old (Fn [(Ref Peer.Peer) Int] Bool))
+  (defn is-old [p now]
+    (let [i (current p now)] (if (< i 0) true (let [s (Array.nth (Peer.sessions p) i)] (and @(Session.first s) (>= now (+ @(Session.born s) again-after)))))))
+
+  ; This packet for the wire, or [] if there are no keys. An empty one only says that we are here.
+  (sig seal! (Fn [(Ref Peer.Peer) (Ref (Array Byte)) Int] (Array Byte)))
+  (defn seal! [p packet now]
+    (let [i (current p now)]
+      (if (< i 0) (nothing)
+        (let [s (Array.nth (Peer.sessions p) i) head (Net.Bytes.zeros 16) n @(Session.sent s) size (Array.length packet) filled (String.append @packet &(Net.Bytes.zeros (mod (- 16 (mod size 16)) 16)))]
+          (do (Session.set-sent! s (+ n 1))
+              (Array.aset! &head 0 4u8) (Bits.put! &head 4 4 @(Session.theirs s)) (Bits.put! &head 8 8 n)
+              (String.append head &(Aead.seal (Session.send s) &(Aead.counted n) &(nothing) &filled)))))))
+
+  ; Did this number not come before? The last 2000 or so are remembered.
+  (sig accepts! (Fn [(Ref Session) Int] Bool))
+  (defn accepts! [s n]
+    (let [w (Session.window s) place (bit-shift-right n 6) top (bit-shift-right @(Session.top s) 6)]
+      (if (or (< n 0) (< (+ n 1984) @(Session.top s))) false
+        (do (when (> n @(Session.top s))
+              (do (for [k (+ top 1) (Int.min (+ place 1) (+ top 33))] (Array.aset! w (bit-and k 31) 0)) (Session.set-top! s n)))
+            (let [at (bit-and place 31) bit (bit-shift-left 1 (bit-and n 63)) had @(Array.nth w at)]
+              (if (/= (bit-and had bit) 0) false (do (Array.aset! w at (bit-or had bit)) true)))))))
+
+  ; From whom this is, or -1, and what was in it.
+  (deftype Opened [peer Int packet (Array Byte)])
+  (sig open! (Fn [(Ref Map.Map) (Ref (Array Byte)) Int] Opened))
+  (defn open! [m s now]
+    (let [at -1 k 0 n (Array.length s) mine (if (>= n 32) (Bits.get s 4) 0)]
+      (do (when (/= mine 0)
+            (for [i 0 (Array.length (Map.Map.peers m))]
+              (when @(Peer.used (Map.peer m i))
+                (for [j 0 3] (let [x (Array.nth (Peer.sessions (Map.peer m i)) j)] (when (and (> @(Session.state x) 0) (= @(Session.mine x) mine)) (do (set! at i) (set! k j))))))))
+          (if (< at 0) (Opened.init -1 (nothing))
+            (let [x (Array.nth (Peer.sessions (Map.peer m at)) k) count (Bits.get8 s 8)]
+              (if (>= now (+ @(Session.born x) dead-after)) (Opened.init -1 (nothing))
+                (match (Aead.open (Session.receive x) &(Aead.counted count) &(nothing) s 16 (- n 16))
+                  (Maybe.Nothing) (Opened.init -1 (nothing))
+                  (Maybe.Just packet) (if (not (accepts! x count)) (Opened.init -1 (nothing))
+                                        (do (Session.set-state! x 2) (Opened.init at packet)))))))))))

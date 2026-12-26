@@ -87,7 +87,7 @@ your `PATH`. [Start](docs/start.md) goes through this step by step.
 | `std/` | The standard library, also in Slarp |
 | `docs/` | The documentation |
 | `examples/` | Small programs |
-| `apps/` | Larger programs. [`tic80`](apps/tic80/README.md) plays TIC-80 cartridges, and has interpreters for WebAssembly and Lua |
+| `apps/` | Larger programs. [`tic80`](apps/tic80/README.md) plays TIC-80 cartridges, and has interpreters for WebAssembly and Lua. [`tailnet`](apps/tailnet/README.md) puts a machine on a Tailscale network |
 | `slarpos/` | [SlarpOS](slarpos/README.md): an operating system for the Raspberry Pi 4, kernel and apps in Slarp |
 
 ## Documentation

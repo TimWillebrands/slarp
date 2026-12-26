@@ -1,0 +1,74 @@
+; BLAKE2s (RFC 7693), HMAC with it, and the keys that Noise makes from that.
+(include-safe "bits.slarp")
+
+(defmodule Blake
+  (private turn mix round start block! padded)
+  (sig turn (Fn [UInt32 UInt32] UInt32))
+  (defn turn [x n] (bit-or (bit-shift-right x n) (bit-shift-left x (- 32u32 n))))
+  (defmacro mix [m a b c d x y]
+    `(do (set! %a (+ (+ %a %b) (%m %x))) (set! %d (turn (bit-xor %d %a) 16u32))
+         (set! %c (+ %c %d)) (set! %b (turn (bit-xor %b %c) 12u32))
+         (set! %a (+ (+ %a %b) (%m %y))) (set! %d (turn (bit-xor %d %a) 8u32))
+         (set! %c (+ %c %d)) (set! %b (turn (bit-xor %b %c) 7u32))))
+
+  (sig start (Fn [] (Array UInt32)))
+  (defn start []
+    [(cast UInt32 0x6a09e667) (cast UInt32 0xbb67ae85) (cast UInt32 0x3c6ef372) (cast UInt32 0xa54ff53a) (cast UInt32 0x510e527f) (cast UInt32 0x9b05688c) (cast UInt32 0x1f83d9ab) (cast UInt32 0x5be0cd19)])
+
+  ; The 64 bytes of s, with which there are `total` now.
+  (sig block! (Fn [(Ref (Array UInt32)) (Ref (Array Byte)) Int Bool] Unit))
+  (defn block! [state s total last]
+    (let [w (Array.map &(Array.range 0 16) (fn [i] (Bits.get4 s (* 4 @i)))) iv (start)
+          z (fn [i] @(Array.nth &w i)) g (fn [i] @(Array.nth state i)) v (fn [i] @(Array.nth &iv i))
+          a (g 0) b (g 1) c (g 2) d (g 3) e (g 4) f (g 5) h (g 6) i (g 7) j (v 0) k (v 1) l (v 2) m (v 3)
+          n (bit-xor (v 4) (cast UInt32 total)) o (v 5) p (if last (bit-not (v 6)) (v 6)) q (v 7)
+          put (fn [at x y] (Array.aset! state at (bit-xor @(Array.nth state at) (bit-xor x y))))]
+      (do (round z a b c d e f h i j k l m n o p q 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15)
+          (round z a b c d e f h i j k l m n o p q 14 10 4 8 9 15 13 6 1 12 0 2 11 7 5 3)
+          (round z a b c d e f h i j k l m n o p q 11 8 12 0 5 2 15 13 10 14 3 6 7 1 9 4)
+          (round z a b c d e f h i j k l m n o p q 7 9 3 1 13 12 11 14 2 6 5 10 4 0 15 8)
+          (round z a b c d e f h i j k l m n o p q 9 0 5 7 2 4 10 15 14 1 11 12 6 8 3 13)
+          (round z a b c d e f h i j k l m n o p q 2 12 6 10 0 11 8 3 4 13 7 5 15 14 1 9)
+          (round z a b c d e f h i j k l m n o p q 12 5 1 15 14 13 4 10 0 7 6 3 9 2 8 11)
+          (round z a b c d e f h i j k l m n o p q 13 11 7 14 12 1 3 9 5 0 15 4 8 6 2 10)
+          (round z a b c d e f h i j k l m n o p q 6 15 14 9 11 3 0 8 12 2 13 7 1 4 10 5)
+          (round z a b c d e f h i j k l m n o p q 10 2 8 4 7 6 1 5 15 11 9 14 3 12 13 0)
+          (put 0 a j) (put 1 b k) (put 2 c l) (put 3 d m) (put 4 e n) (put 5 f o) (put 6 h p) (put 7 i q))))
+  (defmacro round [z a b c d e f h i j k l m n o p q s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15]
+    `(do (mix %z %a %e %j %n %s0 %s1) (mix %z %b %f %k %o %s2 %s3) (mix %z %c %h %l %p %s4 %s5) (mix %z %d %i %m %q %s6 %s7)
+         (mix %z %a %f %l %q %s8 %s9) (mix %z %b %h %m %n %s10 %s11) (mix %z %c %i %j %o %s12 %s13) (mix %z %d %e %k %p %s14 %s15)))
+
+  ; `size` bytes that go with all of these texts, one after the other. The key can be [].
+  (sig with-key (Fn [Int (Ref (Array Byte)) (Ref (Array (Ref (Array Byte))))] (Array Byte)))
+  (defn with-key [size key texts]
+    (let [h (start) part (Net.Bytes.zeros 64) used 0 total 0 out (the (Array Byte) [])]
+      (do (Array.aset! &h 0 (bit-xor @(Array.nth &h 0) (cast UInt32 (+ 0x01010000 (+ (* 256 (Array.length key)) size)))))
+          (when (> (Array.length key) 0) (do (Bits.copy! &part 0 key 0 (Array.length key)) (set! used 64)))
+          (foreach [t texts]
+            (foreach [b @t]
+              (do (when (= used 64) (do (set! total (+ total 64)) (block! &h &part total false) (set! used 0)))
+                  (Array.aset! &part used @b)
+                  (set! used (+ used 1)))))
+          (for [i used 64] (Array.aset! &part i 0u8))
+          (block! &h &part (+ total used) true)
+          (for [i 0 size] (set! out (Array.push-back out (cast Byte (bit-shift-right @(Array.nth &h (/ i 4)) (cast UInt32 (* 8 (mod i 4))))))))
+          out)))
+  (sig of (Fn [(Ref (Array (Ref (Array Byte))))] (Array Byte)))
+  (defn of [texts] (with-key 32 &(the (Array Byte) []) texts))
+
+  (sig padded (Fn [(Ref (Array Byte)) Byte] (Array Byte)))
+  (defn padded [key with]
+    (Array.map &(Array.range 0 64) (fn [i] (bit-xor with (if (< @i (Array.length key)) @(Array.nth key @i) 0u8)))))
+  ; HMAC. The key has at most 64 bytes.
+  (sig hmac (Fn [(Ref (Array Byte)) (Ref (Array (Ref (Array Byte))))] (Array Byte)))
+  (defn hmac [key texts]
+    (let [in (padded key (cast Byte 0x36)) out (padded key (cast Byte 0x5c)) list [&in]]
+      (do (foreach [t texts] (set! list (Array.push-back list @t)))
+          (let [inner (of &list)] (of &[&out &inner])))))
+
+  ; Three keys of 32 bytes, one after the other, from this one and from something new: KDF3. KDF1 and KDF2 are its beginning.
+  (sig keys (Fn [(Ref (Array Byte)) (Ref (Array Byte))] (Array Byte)))
+  (defn keys [chain new]
+    (let [k (hmac chain &[new]) one [1u8] two [2u8] three [3u8]
+          a (hmac &k &[&one]) b (hmac &k &[&a &two]) c (hmac &k &[&b &three])]
+      (Bits.joined &[&a &b &c]))))

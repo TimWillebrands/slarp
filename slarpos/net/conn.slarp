@@ -10,7 +10,8 @@
 
   ; Free: nobody uses it. Over: TCP is done, but the session did not take all of it yet. Ended: only the session still has
   ; to hear that it is gone.
-  (deftype State Free Open Over Ended)
+  ; Calling: we want it, and the other side did not answer yet.
+  (deftype State Free Open Over Ended Calling)
   ; Why it ended.
   (deftype Why Closed        ; both sides said all that they had to say
                Reset         ; the agent said so
@@ -64,7 +65,8 @@
                  first Bool          ; we closed before the agent did
                  heard Int           ; when the agent last said something
                  moved Int           ; when something of ours was last confirmed or taken
-                 warned Int])        ; when we last answered something that did not fit
+                 warned Int          ; when we last answered something that did not fit
+                 own Int])           ; our port
 
   (defmodule Conn
     (def size 262144)                  ; of both boxes. A power of two
@@ -83,7 +85,7 @@
       (init (State.Free) (Why.Closed) 0 0 0 0
             0 0 0 0 false (Bytes.zeros size) 0 0 0 0 0 0 largest
             0 0 0 false 0 0 0 -1 0 1000000 0 never false false never
-            0 0 (Bytes.zeros size) -1 false 0 false (Array.map &(Array.range 0 most-parts) (fn [i] 0)) (Array.map &(Array.range 0 most-parts) (fn [i] 0)) 0 false false false false 0 0 0))
+            0 0 (Bytes.zeros size) -1 false 0 false (Array.map &(Array.range 0 most-parts) (fn [i] 0)) (Array.map &(Array.range 0 most-parts) (fn [i] 0)) 0 false false false false 0 0 0 port-number))
 
     ; It begins: `iss` is the number of our SYN and `irs` that of the agent.
     (sig open! (Fn [(Ref Conn) Int Int Int Int Int Int Int Int Int Int] Unit))
@@ -114,6 +116,9 @@
     (defn is-over [c] (match-ref (state c) (State.Over) true _ false))
     (sig is-ended (Fn [(Ref Conn)] Bool))
     (defn is-ended [c] (match-ref (state c) (State.Ended) true _ false))
+
+    (sig is-calling (Fn [(Ref Conn)] Bool))
+    (defn is-calling [c] (match-ref (state c) (State.Calling) true _ false))
 
     ; ------------------------------------------------------------ for the session
 
@@ -309,7 +314,7 @@
       (let [last (and @(finished c) (= (+ from n) @(top c)))
             free (Int.max 0 (- (+ @(taken c) size) @(rcv c)))
             shown (Int.min 65535 (bit-shift-right free @(our-scale c)))
-            at (Segment.begin! o @(mac c) @(here c) @(ip c) (Out.ports port-number @(port c)) from @(rcv c)
+            at (Segment.begin! o @(mac c) @(here c) @(ip c) (Out.ports @(own c) @(port c)) from @(rcv c)
                                (+ Segment.ack-flag (+ (if last Segment.fin 0) (if (and (> n 0) (= (+ from n) @(top c))) Segment.push 0)))
                                shown 0 n)
             b (Out.bytes o)]
@@ -375,7 +380,7 @@
     (sig reset! (Fn [(Ref Conn) (Ref Out) Why] Unit))
     (defn reset! [c o reason]
       (do (when (is-open c)
-            (do (Segment.begin! o @(mac c) @(here c) @(ip c) (Out.ports port-number @(port c)) @(high c) @(rcv c)
+            (do (Segment.begin! o @(mac c) @(here c) @(ip c) (Out.ports @(own c) @(port c)) @(high c) @(rcv c)
                                 (+ Segment.rst Segment.ack-flag) 0 0 0)
                 (Segment.send! o)))
           (over! c reason)))
@@ -388,6 +393,35 @@
             @(first c))
         false))
 
+    ; ------------------------------------------------------------ we begin
+
+    ; Ask for a connection. `una` is the number of our SYN until there is an answer.
+    (sig call! (Fn [(Ref Conn) Int Int Int Int Int Int] Unit))
+    (defn call! [c to to-port from from-port new now]
+      (do (set-state! c (State.Calling)) (set-why! c (Why.Closed))
+          (set-ip! c to) (set-port! c to-port) (set-here! c from) (set-own! c from-port) (set-mac! c 0)
+          (set-una! c (bit-and new 0xFFFFFFFF)) (set-rcv! c 0) (set-taken! c 0) (set-closed! c false)
+          (set-tries! c 0) (set-again! c true) (set-heard! c now) (set-alarm! c (+ now 1000000)) (set-known! c true) (set-told! c false)))
+    (sig say-syn! (Fn [(Ref Conn) (Ref Out)] Unit))
+    (defn say-syn! [c o]
+      (let [at (Segment.begin! o @(mac c) @(here c) @(ip c) (Out.ports @(own c) @(port c)) @(una c) 0 Segment.syn 65535 8 0)]
+        (do (set-again! c false)
+            (Bytes.put4! (Out.bytes o) at (+ 0x02040000 largest)) (Bytes.put4! (Out.bytes o) (+ at 4) (+ 0x01030300 our-shift))
+            (Segment.send! o))))
+    ; What came back. Only what is about our SYN counts.
+    (sig welcome! (Fn [(Ref Conn) (Ref Out) (Ref Segment) Int] Unit))
+    (defn welcome! [c o g now]
+      (let [iss @(una c) good (and (Segment.has g Segment.ack-flag) (= @(Segment.ack g) (bit-and (+ iss 1) 0xFFFFFFFF)))]
+        (cond (not good) (Segment.refuse! o g)
+              (Segment.has g Segment.rst) (over! c (Why.Reset))
+              (not (Segment.has g Segment.syn)) ()
+              (let [asked @(heard c) first-try (= @(tries c) 0)]
+                (do (open! c @(ip c) @(port c) @(here c) @(Segment.mac g) iss @(Segment.seq g) (if (= @(Segment.most g) 0) 536 @(Segment.most g)) @(Segment.scale g)
+                           (if first-try (Int.max 1 (- now asked)) 0) now)
+                    (set-known! c true) (set-window! c @(Segment.window g)) (set-widest! c @(Segment.window g))
+                    (set-seen-seq! c @(Segment.seq g)) (set-seen-ack! c (+ iss 1))
+                    (set-answer! c true))))))
+
     ; ------------------------------------------------------------ time
 
     ; Nobody at our side is interested any more.
@@ -397,6 +431,9 @@
     (sig tick! (Fn [(Ref Conn) (Ref Out) Int] Unit))
     (defn tick! [c o now]
       (cond (is-over c) (when (>= now (+ @(moved c) gone)) (over! c (Why.Stuck)))
+            (is-calling c) (when (<= @(alarm c) now)
+                             (if (>= @(tries c) 4) (over! c (Why.Silent))
+                               (do (set-tries! c (+ @(tries c) 1)) (set-alarm! c (+ now (bit-shift-left 1000000 @(tries c)))) (set-again! c true))))
             (not (is-open c)) ()
             (>= now (+ @(heard c) gone)) (reset! c o (Why.Silent))
             (and (alone c) (>= now (+ @(moved c) quiet))) (reset! c o (Why.Stuck))
@@ -419,6 +456,7 @@
     (sig moment (Fn [(Ref Conn)] Int))
     (defn moment [c]
       (cond (is-over c) (+ @(moved c) gone)
+            (is-calling c) @(alarm c)
             (not (is-open c)) never
             (Int.min (Int.min (+ @(heard c) gone) (if (alone c) (+ @(moved c) quiet) never))
                      (Int.min @(poke-at c) @(alarm c)))))))

@@ -251,6 +251,21 @@ connects to it, puts files there, compiles and runs them, and replaces the kerne
 - **An image is a kernel with files behind it.** So a system can write its own image, with all that changed since it started. A new kernel starts in the place of the old one with the
   files of that, and an image that you copy to another computer is how work outlives the power switch, as long as there is no disk.
 
+### From anywhere
+
+On a [tailnet](../apps/tailnet/README.md) the machine is within reach without being on the same network. That is an app too, `tailnet`, and it has less than `net`: not even the wire.
+
+    net        the wire, a channel to remote, and one to who wants to use the network
+      |  packets of UDP, and two channels for each connection that tailnet makes
+    tailnet    the file that says who the machine is there, and a channel to a remote of its own
+      |  two channels for each connection that comes out of the tunnel
+    session    as above
+
+- **The same stack twice.** `net` has one for the wire. What comes out of the tunnel are packets as well, so `tailnet` has another one, without a wire. `remote` and `session` do not know the difference.
+- **Being on the tailnet counts as being within reach**, so then the machine does not start again after two minutes. See the table below.
+- **It is no way around the key.** The rules of the tailnet say who may connect. Who does still has to prove that they have `etc/key`.
+- Only an image for a card has `etc/tailnet`. If that is not there, the app does not start.
+
 There is no session with variables that stay, as in a REPL of another Lisp: Slarp is compiled. The state of a session is a file with definitions, and each expression is a program that
 includes it. What has to stay alive is an app of its own.
 
@@ -280,7 +295,7 @@ A mistake in a kernel can make a machine unreachable, and here nobody is there t
 | --- | --- |
 | The kernel stops on an error | The kernel. It tells the whole network why, and starts the machine again |
 | The kernel hangs | The watchdog, a timer in the chip that the loop has to set back |
-| It runs, but nobody can reach it | `remote`: when no agent proved that it has the key within a time that the image says |
+| It runs, but nobody can reach it | `remote`: when no agent proved that it has the key within a time that the image says, and the machine is not on a tailnet either |
 
 ## A fantasy console
 
