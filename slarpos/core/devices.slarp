@@ -6,9 +6,15 @@
 
 (defmodule Register
   (register probe (Fn [Int] Int) "probe_register")
-  (private probe)
+  (private probe calm)
+  (def calm (static UInt32 1))
+  ; Did a device answer with an error since the last time? The processor hears of that some time later, and nobody asked before:
+  ; it would come when the next app runs, which has nothing to do with it. So who starts a device asks this afterwards.
+  (sig failed (Fn [] Bool))
+  (defn failed [] (< (probe (Pointer.address calm)) 0))
   ; Is there anything at this address? Not every emulator of a Pi 4 has every device, and to read where nothing is stops the kernel.
-  (defn there [address] (>= (probe address) 0))
+  (sig there (Fn [Int] Bool))
+  (defn there [address] (do (failed) (>= (probe address) 0)))
   (defn read [address] (cast Int (Pointer.get-volatile (Pointer.at UInt32 address) 0)))
   (defn write [address value] (Pointer.set-volatile! (Pointer.at UInt32 address) 0 (cast UInt32 value))))
 
@@ -71,8 +77,8 @@
       (while (and (/= (bit-and (Register.read flags) 8) 0) (< (Clock.now) limit)) (asm "yield"))))
 
   ; The last things that the kernel itself printed, for somebody who cannot see the serial port.
-  (def said-room 400)
-  (def said (static Byte 400))
+  (def said-room 1400)                 ; as much as one frame can take
+  (def said (static Byte 1400))
   (def said-len 0)
   (sig keep (Fn [Byte] Unit))
   (defn keep [b]
@@ -81,6 +87,9 @@
               (Bytes.copy said (Pointer.add said said-len) said-len)))
         (Pointer.set! said said-len b)
         (set! said-len (+ said-len 1))))
+
+  (sig log (Fn [] (Array Byte)))
+  (defn log [] (let [text (the (Array Byte) []) i 0] (do (while (< i said-len) (do (set! text (Array.push-back text (Pointer.get said i))) (set! i (+ i 1)))) text)))
 
   ; What print and the messages of panic end up in.
   (sig write (Fn [Int (Ptr Byte) Int] Int))
@@ -189,7 +198,7 @@
 ; address goes as it is, https://github.com/raspberrypi/firmware/wiki/Accessing-mailboxes says so for these questions.
 (defmodule Firmware
   (sealed)
-  (private message len broken wait-for full empty ask-one ask put start-message answered answer revision)
+  (private message len broken wait-for full empty ask-one ask put start-message answered answer port-of answers best-screen)
   (offer restart emulated)
   (def message (static UInt32 64 64))
   (def len 0)
@@ -277,12 +286,47 @@
                   all))
             0))))
 
+  ; A Pi 4 has two ports for a screen. The firmware makes a picture for as many as max_framebuffers in config.txt says, also where
+  ; no screen is, because of hdmi_force_hotplug. It numbers them, and a port has a number of its own: 2 for HDMI0, next to the
+  ; power plug, and 7 for HDMI1. Returns that, or -1.
+  (sig port-of (Fn [Int] Int))
+  (defn port-of [n] (do (start-message) (let [at (ask-one 0x40016 n 0)] (if (and (ask) (answered at)) (answer at) -1))))
+
+  ; Is there a screen at this port? Then it says what it can do, and that always starts with the same 8 bytes (EDID).
+  (sig answers (Fn [Int] Bool))
+  (defn answers [port]
+    (do (start-message)
+        (put 0x30023) (put 136) (put 0)
+        (let [at len i 0]
+          (do (put 0) (put port)                       ; the first block of 128 bytes
+              (while (< i 32) (do (put 0) (set! i (+ i 1))))
+              (and (and (ask) (answered at)) (and (= (answer (+ at 2)) 0xFFFFFF00) (= (answer (+ at 3)) 0x00FFFFFF)))))))
+
+  ; The number of the first port with a screen, or 0 if none says anything: one can still be there. How many the firmware has is
+  ; in `screens`, and the port that was taken in `port`.
+  (def screens 0)
+  (def port -1)
+  (def screen-answers false)
+  (sig best-screen (Fn [] Int))
+  (defn best-screen []
+    (do (start-message)
+        (let [at (ask-one 0x40013 0 0) n 0]
+          (do (set! screens (if (and (ask) (answered at)) (Int.min (answer at) 8) 0))
+              (while (and (< n screens) (not screen-answers))
+                (do (set! port (port-of n))
+                    (set! screen-answers (answers port))
+                    (when (not screen-answers) (set! n (+ n 1)))))
+              (when (not screen-answers) (do (set! n 0) (set! port (port-of 0))))
+              n))))
+
   ; Ask for a screen of this size with 32 bits for each pixel. Returns its address, or 0 if there is none of that
   ; size. The bytes from one line to the next are in `pitch`.
   (def pitch 0)
   (sig screen (Fn [Int Int] Int))
   (defn screen [width height]
-    (do (start-message)
+    (let [number (best-screen)]
+      (do (start-message)
+        (put 0x48013) (put 4) (put 0) (put number)     ; all that follows is about this one
         (let [size (ask-one 0x48003 width height)
               _ (ask-one 0x48004 width height)
               _ (ask-one 0x48009 0 0)
@@ -293,7 +337,7 @@
           (if (and (ask) (and (and (= (answer size) width) (= (answer (+ size 1)) height))
                               (and (= (answer depth) 32) (>= (answer line) (* 4 width)))))
             (do (set! pitch (answer line)) (bit-and (answer place) 0x3FFFFFFF))
-            0))))
+            0)))))
 
   ; Stop, or start again. The firmware looks at the partition that it should start from: 63 means none at all, and 0 the
   ; one that it would take after the plug was out. That is also how Linux restarts a Pi.

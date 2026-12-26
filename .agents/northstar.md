@@ -42,7 +42,8 @@ The console tests the rest of the system. It needs an app that starts another, p
 | --- | --- |
 | Works in the emulator, in `slarpos/` | The loop, turns and ranks, faults, page tables, permissions, messages, apps as files, a screen, a shell, the compiler on top of it |
 | Only on paper | Shared memory: rings, and lists for a renderer that is an app. More cores |
-| Never seen | A real Raspberry Pi. No time in the design was measured on one |
+| Works on a real Pi 4, tried by hand | The network, compiling and running there, another kernel in place of this one, a picture on a screen |
+| Never seen | The times in the design, measured on a real Pi |
 | Open | `docs/os.md#open-questions` |
 
 SlarpOS is in `slarpos/`, and `slarpos/README.md` says how to run, test and change it. `docs/os.md#what-there-is` lists where it differs from the
