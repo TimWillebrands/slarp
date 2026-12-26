@@ -88,8 +88,8 @@ _start:
 
 ## An image
 
-You need `ld.lld`, which is not a part of LLVM everywhere, and QEMU 9 or later: `brew install lld qemu`, or the packages `lld-23` and
-`qemu-system-arm`. Save the kernel above as `hello.slarp`, then make an image of it and start that:
+To try one you need QEMU 9 or later: `brew install qemu`, or the package `qemu-system-arm`. Save the kernel above as `hello.slarp`, then make an image of it and
+start that:
 
 ```sh
 slarp com hello.slarp -o hello.img --target pi4
@@ -108,33 +108,21 @@ there: the image is linked for that address, and the firmware [may choose anothe
   tell them apart.
 - After that comes `.bss`, with every `static`. It is not in the image, so that memory can hold anything at the start: clear it from
   `__bss_start` to `__bss_end`. After `__image_end` the memory is yours.
-- It is compiled for the processor of the Pi, with two options. `-mstrict-align` is there because an address that is not aligned is
-  an error until the MMU is on. `-mgeneral-regs-only` is there because LLVM would otherwise use the floating-point registers to copy a few words, and
-  those are off when the machine starts. So a kernel cannot use floats.
+- An address that is not aligned is an error until the MMU is on. The compiler makes none, but with `Pointer.at` you can.
+- The registers for floats are off when the machine starts. The code only uses them for floats, so turn them on before the first one.
 
 [`slarpos/`](../slarpos) has a larger kernel. Programs for that system are made with `--target slarpos`.
 
 ## Another machine
 
-For any other, take [the same steps](compiler.md) yourself:
+An image is always for address `0x80000` and for a 64-bit ARM processor. For a machine with another address, change `0x80000` in the function `bare` of
+[`src/native/elf.slarp`](../src/native/elf.slarp). Or put a few instructions in front that copy the image to that address.
 
-```sh
-slarp mlir kernel.slarp |
-  mlir-opt --convert-scf-to-cf --convert-cf-to-llvm --convert-arith-to-llvm \
-      --convert-func-to-llvm --reconcile-unrealized-casts |
-  mlir-translate --mlir-to-llvmir |
-  clang --target=aarch64-none-elf -O2 -mstrict-align -mgeneral-regs-only \
-      -Wno-override-module -x ir -c - -o kernel.o
-nm -u kernel.o     # what it still wants from outside: nothing
-```
-
-- Leave `-mgeneral-regs-only` out once you have turned those registers on. A program with floats needs them.
-- Keep `-O2`: without optimisation the file needs everything that `core.slarp` registers, used or not.
-- A linker script says where everything goes. Give it to `ld.lld -T`.
+Another processor needs [another back end](os.md#open-questions).
 
 ## What it wants from outside
 
-The table has what `nm -u` prints for a file for `aarch64-none-elf`, made with `-O2` and LLVM 23. The program
+`slarp com --target pi4` names what is missing. The table has what that is. The program
 includes `core.slarp` and has its own [allocator](c.md#your-own-allocator). `tests/outside.slarp` checks most of it.
 
 | What the program does | Symbols |
@@ -143,20 +131,21 @@ includes `core.slarp` and has its own [allocator](c.md#your-own-allocator). `tes
 | `main` | none. It is a function that C startup code calls, and here nobody does |
 | `Array.nth` and the check of its bounds | none. A bad index executes [`brk #0x5501`](#when-it-stops) |
 | An array that grows, and so most of what makes a `String` | `memcpy` |
+| A struct or sum of more than 64 numbers and pointers, counting those inside it | `memcpy` |
 | `panic`, `assert` | `write`, `exit` |
 | `print-int`, `print-uint` | `write` |
-| `print`, `println`, `eprint` | `write`, `strlen` |
-| `print-float` | `write`, `strlen`, `gcvt` |
+| `print`, `println`, `eprint` | `write` |
+| `print-float` | `write`, `gcvt` |
 | `read-file` | `open`, `read`, `close`, `memcpy` |
 | `read-fd` | `read`, `memcpy` |
 | `write-file` | `creat`, `write`, `close` |
-| A loop of your own that clears, copies, moves or measures bytes | `memset`, `memcpy`, `memmove`, `strlen` |
+| A loop of your own that clears, copies, moves or measures bytes | none |
 
 So a kernel supplies these, depending on what it uses:
 
 - `alloc` and `dealloc`, as functions of the program. `core.slarp` has functions on arrays, so the
   compiler asks for these two even if nothing calls those functions. In that case the two in the example are enough.
-- `memcpy`, `memset`, `memmove` and `strlen`, which LLVM may call from any code. Give all four.
+- `memcpy`, if arrays grow or large values are copied.
 - `write` and `exit`, for `print`, `panic` and `assert`.
 - A handler for the exception that `brk` makes, to say [why it stopped](#when-it-stops).
 
@@ -171,28 +160,23 @@ Slarp stops a program with an instruction, and without a message. Each reason ha
 | `brk #0x5502` | No memory: `alloc` gave a null pointer |
 | `brk #0x5503` | A division by 0, or of the smallest number by -1, in [safe code](safe-code.md) |
 | `brk #0x5504` | A place that the program should never reach, according to the compiler |
-| `brk #1` | Something that LLVM takes to be impossible, such as following a pointer that is always null. LLVM left out the code after it |
 
 `elr_el1` has the address of the instruction. [SlarpOS](../slarpos) turns these into messages.
 
-### memset and the others
+### memcpy
 
-You can write these in Slarp, if you put the loop in the exported function itself:
+It is an ordinary function in Slarp. A loop is never turned into a call, so it cannot end up calling itself:
 
 ```clojure
-(sig fill (Fn [(Ptr Byte) Int32 Int] (Ptr Byte)))
-(defn fill [to value len]
-  (let [i 0 b (cast Byte value)]
-    (do (while (< i len) (do (Pointer.set! to i b) (set! i (+ i 1))))
+(sig copy (Fn [(Ptr Byte) (Ptr Byte) Int] (Ptr Byte)))
+(defn copy [to from len]
+  (let [i 0]
+    (do (while (< i len) (do (Pointer.set! to i (Pointer.get from i)) (set! i (+ i 1))))
         to)))
-(export fill "memset")
+(export copy "memcpy")
 ```
 
-LLVM turns a loop that clears memory into a call of `memset`, but not inside `memset` itself.
-If you put the loop in a helper, LLVM does it there: then `memset` calls the helper, which calls `memset`, and
-nothing useful is left of either. So `(export length "strlen")` does not work if `length` calls `cstr-length` from the
-library. To have no such calls at all, give clang `-mllvm -disable-loop-idiom-all`.
-An array that grows still needs `memcpy` then.
+[`runtime/memory.slarp`](../runtime/memory.slarp) has a faster one that copies words, and an allocator. The kernel of SlarpOS uses both.
 
 ## Interrupts
 
@@ -201,9 +185,9 @@ handler that the vector table points to is a few lines of assembler that save th
 your exported function, put the registers back and end in `eret`. The handler and the rest of the program share data through
 a `def`, or through memory that both know.
 
-- Read what an interrupt changes with `Pointer.get-volatile`. LLVM may keep a `def`
+- Read what an interrupt changes with `Pointer.get-volatile`. The compiler may keep a `def`
   in a register in a loop that waits for it, so use a `static`, and read that as volatile.
-- Volatile is about LLVM, not about the processor, which may do things in another
+- Volatile is about the compiler, not about the processor, which may do things in another
   order too. Where that matters, put a barrier in between: `(asm "dsb sy")`.
 - Reading, adding and writing is three steps, and an interrupt can come in between. Turn interrupts off around them with
   `(asm "msr daifset, #2")` and on again with `(asm "msr daifclr, #2")`.
@@ -213,7 +197,7 @@ a `def`, or through memory that both know.
 - **A section for a function or a global.** You cannot choose the section for these. You can only choose one for
   what you write [outside a function](c.md#outside-a-function).
 - **An interrupt calling convention.** That is why a handler needs the assembler above.
-- **A symbol of the linker script.** `register` is only for functions. For the address of `__bss_start`, use
+- **The address of a symbol such as `__bss_start`.** `register` is only for functions. For the address of `__bss_start`, use
   `(asm "adrp $0, __bss_start\n\tadd $0, $0, :lo12:__bss_start" "=r")`.
 - **Atomic instructions.** With one core, turn interrupts off instead. With more, write the whole loop of
   `ldaxr` and `stlxr` in one `asm`.

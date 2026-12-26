@@ -12,8 +12,8 @@ textured triangles, 320 by 240 pixels, and fixed limits. It is a machine of its 
 That system can make itself. You change the kernel on the Pi, compile it there and start it, without another computer. Everything that runs after the
 firmware of the Pi is Slarp.
 
-So LLVM goes in the end, also for programs on macOS and Linux. `slarpos/native/` is the start of its replacement: a back end in Slarp that writes programs
-itself. LLVM stays until that back end can do everything, and until then it is the second opinion on what the back end makes.
+So Slarp needs no other compiler, assembler or linker, also not on macOS and Linux. The back end in `src/native/` writes programs itself. Where a system asks for a C
+library, a program uses as little of it as it can: none on Linux, unless it registers a function that `runtime/linux.slarp` does not have.
 
 For now all of it runs in QEMU, as `raspi4b`. Programs made for Linux do not have to work.
 
@@ -48,4 +48,4 @@ The console tests the rest of the system. It needs an app that starts another, p
 
 SlarpOS is in `slarpos/`, and `slarpos/README.md` says how to run, test and change it. `docs/os.md#what-there-is` lists where it differs from the
 design. The main difference is that an app draws its own picture and the kernel copies it. What comes next is in `docs/os.md#the-order`: SlarpOS makes
-its own kernel, and then LLVM goes.
+its own kernel.

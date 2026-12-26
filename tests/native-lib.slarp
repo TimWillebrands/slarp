@@ -1,52 +1,47 @@
-; Compile with the back end of slarpos/native/ and with LLVM, for tests/native.slarp and tests/speed.slarp. It needs lib.slarp.
+; Compile in two ways, for tests/native.slarp and tests/speed.slarp. It needs lib.slarp.
 (defmodule Native
-  (private directory cc)
+  (private directory)
+  (register os-chmod (Fn [(Ptr Byte) Int32] Int32) "chmod")
+  (register system-name (Fn [] (Ptr Byte)) "os_name")
 
   (def directory (static Byte 200))
   (sig in-run (Fn [(Ref (Array Byte))] (Array Byte)))
   (defn in-run [name] (String.append (str directory) name))
-
-  ; The system that this runs on, as the back end calls it.
-  (defn system [] (str (if (is &(output-of (sh uname -s)) "Darwin\n") "--macos" "--linux")))
-
-  ; What assembles and links: on Linux the clang of LLVM, that slarp uses too.
-  (defn cc []
-    (let [set (str (env-get "LLVM")) here (String.append-cstr (if (is &set "") (str "/usr/lib/llvm-23") set) "/bin/clang")]
-      (if (and (is &(system) "--linux") (exists &here)) here (str "cc"))))
+  (defn with-end [name end] (in-run &(String.append-cstr @name end)))
 
   ; Run the command, with its output in this file. Says the last of that when it goes wrong.
-  (defn goes-well [input output]
-    (let [out (capture input output both) said (Output.text &out)]
+  (defn goes-well [output keep]
+    (let [out (capture &(str "/dev/null") output keep) said (Output.text &out)]
       (if (= @(Output.code &out) 0)
         true
         (do (say (join &[(str "FAIL ") @output (str "\n  ") (String.slice said (Int.max 0 (- (Array.length said) 600)) (Array.length said))]))
             false))))
 
-  (defn log-of [name] (in-run &(String.append-cstr @name ".log")))
+  ; SOURCE.slarp to an executable by this name, with a slarp.
+  (sig by (Fn [(Ptr Byte) (Ref (Array Byte)) (Ref (Array Byte))] Bool))
+  (defn by [slarp source name]
+    (do (cmd-arg slarp) (cmd "com") (arg source) (cmd-more ".slarp") (cmd "-o") (arg &(in-run name)) (goes-well &(with-end name ".log") both)))
 
-  ; SOURCE.slarp to MLIR, to text for the assembler, to an executable by this name.
-  (sig by-native (Fn [(Ref (Array Byte)) (Ref (Array Byte))] Bool))
-  (defn by-native [source name]
-    (let [none (str "/dev/null") mlir (in-run &(String.append-cstr @name ".mlir")) text (in-run &(String.append-cstr @name ".s"))]
-      (and (do (cmd "./slarp mlir") (arg source) (goes-well &none &mlir))
-           (and (do (arg &(in-run &(str "native"))) (arg &(system)) (goes-well &mlir &text))
-                (do (arg &(cc)) (cmd "-o") (arg &(in-run name)) (arg &text) (arg &(in-run &(str "wide.o"))) (cmd "-lm")
-                    (goes-well &none &(log-of name)))))))
+  ; The same with tests/native-plain.slarp.
+  (sig plainly (Fn [(Ref (Array Byte)) (Ref (Array Byte))] Bool))
+  (defn plainly [source name]
+    (let [mlir (with-end name ".mlir") out (in-run name)]
+      (and (do (cmd "./slarp mlir") (arg source) (cmd-more ".slarp") (goes-well &mlir only-stdout))
+           (and (do (remove &out)
+                    (arg &(in-run &(str "plain"))) (cmd-arg (system-name)) (arg &mlir) (arg &(in-run &(str "runtime.mlir"))) (arg &(in-run &(str "libc.mlir")))
+                    (goes-well &out only-stdout))
+                (= (os-chmod (Array.unsafe-raw &(terminated &out)) 493i32) 0i32)))))
 
-  (sig by-llvm (Fn [(Ref (Array Byte)) (Ref (Array Byte))] Bool))
-  (defn by-llvm [source name]
-    (do (cmd "./slarp com") (arg source) (cmd "-o") (arg &(in-run name)) (goes-well &(str "/dev/null") &(log-of name))))
-
-  ; An empty directory, with in it the back end, and what `show` of a float needs.
   (sig start (Fn [(Ptr Byte)] Unit))
   (defn start [path]
-    (let [none (str "/dev/null") name (str "wide")]
-      (do (for [i 0 (cstr-len path)] (Pointer.set! directory i (Pointer.get path i)))
-          (fresh-directory path)
-          (assert (by-llvm &(str "slarpos/apps/native.slarp") &(str "native")) "the back end does not compile")
-          (cmd "./slarp mlir slarpos/native/wide.slarp")
-          (assert (goes-well &none &(in-run &(str "wide.mlir"))) "wide.slarp does not compile")
-          (arg &(in-run &(str "native"))) (arg &(system))
-          (assert (goes-well &(in-run &(str "wide.mlir")) &(in-run &(str "wide.s"))) "the back end cannot compile wide.slarp")
-          (arg &(cc)) (cmd "-c -o") (arg &(in-run &(str "wide.o"))) (arg &(in-run &(str "wide.s")))
-          (assert (goes-well &none &(log-of &name)) "the assembler does not take wide.s")))))
+    (do (for [i 0 (cstr-len path)] (Pointer.set! directory i (Pointer.get path i)))
+        (fresh-directory path)))
+
+  ; Make that other compiler, and what goes next to every program.
+  (sig start-plain (Fn [] Unit))
+  (defn start-plain []
+    (do (assert (by "./slarp" &(str "tests/native-plain") &(str "plain")) "the back end does not compile")
+        (cmd "./slarp mlir runtime/") (cmd-more (system-name)) (cmd-more ".slarp")
+        (assert (goes-well &(in-run &(str "runtime.mlir")) only-stdout) "the runtime does not compile")
+        (cmd "./slarp mlir runtime/libc.slarp")
+        (assert (goes-well &(in-run &(str "libc.mlir")) only-stdout) "the runtime does not compile"))))

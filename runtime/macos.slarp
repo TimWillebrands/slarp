@@ -1,0 +1,63 @@
+; What a program on macOS needs next to the C library of that system. Only what a program uses comes in it, so for most
+; that is nothing.
+(include "wide.slarp")
+
+(register c-mmap (Fn [Int Int Int32 Int32 Int32 Int] Int) "mmap")
+(register c-mprotect (Fn [Int Int Int32] Int32) "mprotect")
+(register c-pread (Fn [Int32 Int Int Int] Int) "pread")
+(register c-close (Fn [Int32] Int32) "close")
+(register c-dlsym (Fn [Int (Ptr Byte)] Int) "dlsym")
+(register c-new-code (Fn [Int Int] Unit) "sys_icache_invalidate")
+(register c-write (Fn [Int32 (Ptr Byte) Int] Int) "write")
+(register c-exit (Fn [Int32] Unit) "_exit")
+(register c-end (Fn [Int32] Unit) "exit")
+
+(defmodule Runtime
+  (sig name (Fn [] (Ptr Byte)))
+  (defn name [] "macos")
+  (export name "os_name")
+
+  (sig say (Fn [(Ptr Byte)] Unit))
+  (defn say [s] (let [n 0] (do (while (/= (Pointer.get s n) 0u8) (set! n (+ n 1))) (c-write 2i32 s n) ())))
+  (sig stop (Fn [(Ptr Byte) (Ptr Byte)] Unit))
+  (defn stop [why what] (do (say "slarp: ") (say why) (say what) (say "\n") (c-exit 1i32)))
+
+  (sig half (Fn [Int Int] Int))
+  (defn half [from at] (cast Int (Pointer.get (Pointer.at UInt32 (+ from at)) 0)))
+  (sig word (Fn [Int Int] Int))
+  (defn word [from at] (Pointer.get (Pointer.at Int (+ from at)) 0))
+
+  (sig segment (Fn [Int Int Int] Int))
+  (defn segment [head i field] (word head (+ (+ 32 (* 72 i)) field)))
+
+  ; Become the program in this file, that MachO of the back end made, without a new process: macOS looks at every new
+  ; program for about a quarter of a second. The segments are at fixed places in it: the code is number 1, the data
+  ; number 2, and number 3 has the names of the functions that the program uses, and comes last in memory.
+  (sig run (Fn [Int Int (Ptr (Ptr Byte))] Unit))
+  (defn run [file argc argv]
+    (let [fd (cast Int32 file) head (c-mmap 0 16384 1i32 2i32 fd 0)]
+      (do (when (= head -1) (stop "cannot load the program" ""))
+          (let [base 0x100000000
+                size (- (segment head 3 24) base) in-file (segment head 3 40) code (segment head 1 32)
+                at (c-mmap 0 size 3i32 4098i32 -1i32 0) links (+ 32 (* 72 4))
+                names (c-mmap 0 (+ (half head (+ links 12)) 16384) 1i32 2i32 fd in-file)]
+            (do (when (or (= at -1) (or (= names -1) (/= (c-pread fd at in-file 0) in-file))) (stop "cannot load the program" ""))
+                (c-close fd)
+                (bind (Pointer.at Byte names) (Pointer.at Int (+ at code)))
+                (when (/= (c-mprotect at code 5i32) 0i32) (stop "this system does not let the program run" ""))
+                (c-new-code at code)
+                (c-end (cast Int32 (asm "blr $1" "={x0},r,{x0},{x1}" (+ at (word head (+ links 240))) argc (Pointer.address argv)))))))))
+  (export run "os_run")
+
+  ; Each name has 0x40 in front, and 0x90 behind its end: see MachO.
+  (sig bind (Fn [(Ptr Byte) (Ptr Int)] Unit))
+  (defn bind [names table]
+    (let [i 0 n 0]
+      (do (when (= (Pointer.get names 0) 62u8) (set! i 4))
+          (while (= (Pointer.get names i) 64u8)
+            (let [name (Pointer.add names (+ i 2)) at (c-dlsym -2 name)]
+              (do (when (= at 0) (stop "nothing here defines this: " name))
+                  (Pointer.set! table n at)
+                  (set! n (+ n 1))
+                  (while (/= (Pointer.get names i) 0u8) (set! i (+ i 1)))
+                  (set! i (+ i 2)))))))))

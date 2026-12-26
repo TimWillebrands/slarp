@@ -86,13 +86,36 @@ it once.
 - It has one type. If it would be [generic](functions.md#generic-functions), give it a `sig`.
 - You may export a function under the name of a C function that is registered, if both have the same type. Then the program has its
   own version, and what calls the registered one gets that. This is how you give the library
-  another [`write`](freestanding.md#a-whole-one). In a program with a libc, the libc may use it as well.
+  another [`write`](freestanding.md#a-whole-one). Only your program calls that one: the C library keeps its own.
 - The compiler believes what C passes. A `(Ref T)` has to point to a `T` that stays
   as long as the call, and nobody else may change it meanwhile.
 
-You cannot link a `.slarp` file with C yet. [Make an object file](freestanding.md#another-machine) for
-that. In a script, the only callers that are not Slarp are [assembler](#instructions) and the libraries of the system,
-if they look the function up by name.
+### Use it from C
+
+Slarp makes whole programs, and no object files. To use a function in a program in C, let Slarp print assembler, and give that to the C compiler:
+
+```sh
+slarp asm timer.slarp > timer.s
+cc main.c timer.s -o main
+```
+
+The C program has `main` then, and it brings the C library along. `slarp asm` prints for the system that it runs on. It does not take
+[text outside a function](#outside-a-function), because that is assembler already: put that in a file of its own.
+
+## Where C functions come from
+
+There is no linker. Slarp looks for each function that you register, and only puts in the program what it uses.
+
+| System | Where a function is |
+| --- | --- |
+| macOS | In the C library of the system, `libSystem`. macOS has no other way to reach the system, and every program there uses it |
+| Linux | In [`runtime/linux.slarp`](../runtime/linux.slarp), which is written in Slarp and calls the kernel itself. It has what `std/` needs and little more. The program is then one file, and needs no library |
+| Linux, with a function that is not in there | In the C library of the system, `libc.so.6` or `libm.so.6`. The whole program uses that library then, also for `malloc` and `write` |
+| [SlarpOS](os.md) | In [`runtime/slarpos.slarp`](../runtime/slarpos.slarp) |
+| [No system](freestanding.md) | Nowhere: the program defines all of it |
+
+You can define a function yourself and `export` it under the name that you register. Then nothing has to be found. If a function is in none
+of these places, Slarp says so where it can. On macOS and for the C library of Linux, only the system knows, and it says so when the program starts.
 
 ## C int
 
@@ -116,7 +139,7 @@ For `argc` and older registrations that receive a C `int` as `Int`, use
 ## Command line arguments
 
 Give `main` the parameters that C has. The first argument is at 1. What is at 0 depends on
-how the program was started: for a script it is its path, or a name that `lli` gave it.
+how the program was started: for a script it is its path.
 
 ```clojure
 (include "std.slarp")
@@ -178,7 +201,7 @@ gave you: the registers of a device, which have a fixed address.
 
 ### Volatile
 
-LLVM may leave out a read whose value it knows, or a write that is overwritten, and it may change their
+The compiler may leave out a read whose value it knows, or a write that is overwritten, and it may change their
 order. For ordinary memory that makes no difference. For a register of a device it does: reading it twice
 can give two answers, and every write does something.
 
@@ -187,7 +210,7 @@ can give two answers, and every write does something.
 | `(Pointer.get-volatile p i)` | A `Pointer.get` that always happens |
 | `(Pointer.set-volatile! p i value)` | A `Pointer.set!` that always happens |
 
-LLVM does not remove or merge these, and keeps them in order with each other. A number, a `Bool` or a pointer is
+The compiler does not remove or merge these, and keeps them in order with each other. A number, a `Bool` or a pointer is
 one access of exactly its width, so use a `(Ptr UInt32)` for a 32-bit register. A struct is more than one,
 in no order you can count on. The address has to be a multiple of the size.
 
@@ -214,9 +237,9 @@ Other reads and writes can still move past them, and the processor has an order 
 ## Instructions
 
 `(asm "nop")` executes the text as instructions, and gives `()`. The text is assembler for one processor: a program
-with `asm` in it only compiles there. The examples are for aarch64. More lines are one text, with `\n` between them.
+with `asm` in it only works there. Slarp has an assembler for aarch64. More lines are one text, with `\n` between them.
 
-After the text can come the operands, as [LLVM has them](https://llvm.org/docs/LangRef.html#inline-asm-constraint-string):
+After the text can come the operands:
 one string that says in which registers they go, and then the inputs. Every operand is an `Int`, and so is the
 result.
 
@@ -249,16 +272,19 @@ result.
 In the text `$0` is the first operand, with the result in front if there is one, and `$1` the next.
 `${0:w}` is the lower half of it, `w0` instead of `x0`. A `$` itself is `$$`.
 
-- Name every register that the text changes, because LLVM may have something in it. LLVM always assumes that memory
-  and the flags change, so `(asm "")` is a barrier for LLVM alone.
+- Name every register that the text changes, because the compiler may have something in it. It always assumes that memory
+  and the flags change, so `(asm "")` is a barrier for the compiler alone.
 - It is always executed, also if nobody uses the result.
-- LLVM may copy a function into its callers. So number the labels in the text, as in `1:` and `b 1b`.
+- The compiler may copy a function into its callers. So number the labels in the text, as in `1:` and `b 1b`.
 - `cast` a smaller number to `Int` first, and give a pointer as `(Pointer.address p)`.
 - Leave the stack as it was, and do not jump out of the text. A call has to name [all registers that a function
   may change](../tests/freestanding.slarp).
 
-`asm` is unsafe. The compiler checks the number of operands. LLVM finds mistakes in the text, but it names a line of the text and
-not of your program, and it does not look for registers that you forgot to name.
+`asm` is unsafe. The compiler checks the number of operands. The assembler finds mistakes in the text, but it shows the line of the text and
+not where that is in your program, and it does not look for registers that you forgot to name.
+
+The assembler knows the ordinary instructions for numbers, memory and jumps, and those for the system: `mrs`, `msr`, `eret`, `wfi`, barriers, and what
+cleans caches and page tables. It knows none for floats or vectors. Give any other as a number: `.inst 0x1e602828`.
 
 ### Outside a function
 
@@ -289,7 +315,9 @@ stack_top:
 
 - `export` and `register` connect it to Slarp: the text can call what you export, and you can `register` what it defines with `.globl`.
 - You can have more than one, also in a module. They keep the order of the program.
-- Such a program does not run as a script, only after `slarp com`: `lli` does not know the names in the text.
+- The sections are `.text`, `.rodata`, `.data` and `.bss`, and `.text.boot`, which comes first in the program.
+- Besides those, the directives are `.byte`, `.hword`, `.word`, `.quad` with a number, or in `.text` with a name for its address (not on macOS), `.ascii`, `.asciz`, `.skip`, `.balign`, `.p2align`, `.rept` with `.endr`, `.inst`, and `.incbin` for a file
+  in `.rodata`. `.globl`, `.type` and `.size` change nothing: every name can be found. There are no macros and no conditions, because Slarp has those.
 
 ## Your own allocator
 
@@ -330,8 +358,7 @@ This one hands out memory and never takes it back:
 
 That is 4, 8, 16, 32, 64 and 128 elements of 8 bytes: an array doubles when it is full.
 
-On a system without C, LLVM may still turn a loop into a call to `memset` or `strlen`. What else such a program
-needs is in [Without an operating system](freestanding.md).
+What a program needs on a system without C is in [Without an operating system](freestanding.md).
 
 ## Code that you do not trust
 

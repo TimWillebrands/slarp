@@ -1,15 +1,13 @@
 ; slarp: run or compile a Slarp program.
 ;
-;   compile (a fork) > MLIR | mlir-opt | mlir-translate > LLVM IR | lli, or clang
-;
-; A script that runs again unchanged skips all but the first step: see "programs
-; that run again".
+;   compile (a fork) > MLIR | native/ (a fork) > a program | os_run
 ;
 ; Slarp has no null, no library here and no formatting: see std/cmd.slarp for how
 ; the commands are put together.
 (include "slarpc.slarp")
 (include "../std/cmd.slarp")
 (include "explain.slarp")
+(include "native.slarp")
 
 (use Tables Output Source)
 
@@ -18,29 +16,28 @@
 (register sys-lseek (Fn [Int Int Int] Int) "lseek")
 (register sys-access (Fn [(Ptr Byte) Int] Int) "access")
 (register sys-realpath (Fn [(Ptr Byte) (Ptr Byte)] (Ptr Byte)) "realpath")
-(register sys-rename (Fn [(Ptr Byte) (Ptr Byte)] Int) "rename")
-(register sys-mkdir (Fn [(Ptr Byte) Int] Int) "mkdir")
-(register sys-utimes (Fn [(Ptr Byte) (Ptr Byte)] Int) "utimes")
-(register sys-execv (Fn [(Ptr Byte) (Ptr (Ptr Byte))] Int) "execv")
-(register sys-setsid (Fn [] Int) "setsid")
-(register sys-getpid (Fn [] Int) "getpid")
-(register sys-flock (Fn [Int Int] Int) "flock")
+; These two are in runtime/, as each system has its own way. The first is macos or linux. The second becomes the
+; program in this open file.
+(register sys-name (Fn [] (Ptr Byte)) "os_name")
+(register sys-run (Fn [Int Int (Ptr (Ptr Byte))] Unit) "os_run")
 
 (sig usage (Fn [] Unit))
 (defn usage []
   (fatal "usage: slarp FILE [ARGUMENT ...]    run a program
        slarp com FILE [-o OUT] [--target TARGET]
                                    compile it to an executable, for this computer or for
+                                   macos    a Mac with an ARM processor
+                                   linux    Linux on ARM, 64 bits
                                    pi4      a Raspberry Pi 4 without a system: a kernel image
                                    slarpos  an app of SlarpOS
+       slarp asm FILE              print it as assembler of this computer, to use in a program in C
        slarp mlir [FILE]           print the MLIR it compiles to, FILE or stdin
        slarp check FILE            only look for errors, with the cause and the fix
        slarp sigs FILE             print what it defines, with the types
        slarp eval FILE EXPR ...    print what each expression is, with all that FILE defines
        slarp test FILE             run its test- functions
 FILE is Slarp. To run or compile it can be MLIR, if it ends in .mlir.
-LLVM=/prefix picks an LLVM, SLARP_STD=/directory a standard library.
-SLARP_CACHE=/directory is where programs that run again are kept, off for nowhere.
+SLARP_STD=/directory picks a standard library.
 "))
 
 (sig fatal-name (Fn [(Ptr Byte) (Ptr Byte)] Unit))
@@ -69,8 +66,6 @@ SLARP_CACHE=/directory is where programs that run again are kept, off for nowher
 (def self-path (static Byte 5000))
 (def std-path (static Byte 5000))
 (def out-path (static Byte 5000))
-(def cache-path (static Byte 5000))
-(def other-path (static Byte 5000))
 
 ; Write the first len bytes of s at i, and a 0. Returns where that 0 is.
 (sig copy-text (Fn [(Ptr Byte) Int (Ptr Byte) Int] Int))
@@ -98,17 +93,23 @@ SLARP_CACHE=/directory is where programs that run again are kept, off for nowher
             (set! going (and (not (is-program self-path)) (= (Pointer.get dirs end) \:)))
             (set! i (+ end 1)))))))
 
-; Put the path of what is next to this program in std-path. False if it cannot be found.
+; Put the path of what is next to this program in std-path, or of what is next to the folder that it is in: that is for
+; bootstrap/ and build/. False if it cannot be found.
 (sig path-beside-self (Fn [(Ptr Byte) (Ptr Byte)] Bool))
 (defn path-beside-self [self name]
   (do (if (< (last-index self \/) 0)
         (search-path self)
         (do (copy-text self-path 0 self (str-len self)) ()))
       (if (is-program self-path)
-        (do (sys-realpath self-path std-path) ; through symlinks
-            (copy-text std-path (+ (last-index std-path \/) 1) name (str-len name))
-            true)
+        (let [end (do (sys-realpath self-path std-path) (last-index std-path \/))] ; through symlinks
+          (or (is-there (+ end 1) name)
+              (and (> end 0)
+                   (do (copy-text std-path end "" 0) (is-there (+ (last-index std-path \/) 1) name)))))
         false)))
+; Is there a file with this name in the folder that std-path has up to here?
+(sig is-there (Fn [Int (Ptr Byte)] Bool))
+(defn is-there [at name]
+  (do (copy-text std-path at name (str-len name)) (= (from-c-int (sys-access std-path 0)) 0)))
 
 ; Tell the compiler where std/ is, next to this program, unless the user did.
 (sig find-std (Fn [(Ptr Byte)] Unit))
@@ -116,29 +117,7 @@ SLARP_CACHE=/directory is where programs that run again are kept, off for nowher
   (when (and (is-empty (env-get "SLARP_STD")) (path-beside-self self "std"))
     (do (sys-setenv "SLARP_STD" std-path 1) ())))
 
-(sig has-mlir (Fn [(Ptr Byte)] Bool))
-(defn has-mlir [prefix]
-  (do (cmd-arg prefix)
-      (cmd-more "/bin/mlir-opt")
-      (let [found (is-program (cmd-get 0))] (do (cmd-reset) found))))
-
-(sig llvm-prefix (Fn [] (Ptr Byte)))
-(defn llvm-prefix []
-  (let [set (env-get "LLVM")]
-    (cond (not (is-empty set)) set
-          (has-mlir "/opt/homebrew/opt/llvm") "/opt/homebrew/opt/llvm"
-          (has-mlir "/usr/local/opt/llvm") "/usr/local/opt/llvm"
-          (has-mlir "/usr/lib/llvm-23") "/usr/lib/llvm-23"
-          (has-mlir "/usr") "/usr"
-          (do (fatal "slarp: no LLVM with MLIR found. Install one, or set LLVM=/prefix\n") ""))))
-
-; Begin a command with a program of LLVM.
-(sig llvm (Fn [(Ptr Byte)] Unit))
-(defn llvm [name]
-  (let [prefix (llvm-prefix)]
-    (do (cmd-arg prefix) (cmd-more "/bin/") (cmd-more name))))
-
-; ------------------------------------------------------------ from Slarp to LLVM IR
+; ------------------------------------------------------------ from Slarp to MLIR
 
 (sig open-source (Fn [(Ptr Byte)] Int))
 (defn open-source [path]
@@ -185,6 +164,35 @@ SLARP_CACHE=/directory is where programs that run again are kept, off for nowher
   (do (when (> code 128) (fatal-name "slarp: this crashed: " name))
       (when (/= code 0) (sys-exit 1))))
 
+; ------------------------------------------------------------ from MLIR to a program
+
+(def target 0)                          ; for which system: see Native.Image
+
+; What the target needs goes next to the program: runtime/NAME.slarp, as MLIR too.
+(def runtime-path (static Byte 5000))
+(sig find-runtime (Fn [(Ptr Byte) (Ptr Byte)] Unit))
+(defn find-runtime [self name]
+  (do (when (not (path-beside-self self "runtime/")) (fatal "slarp: cannot find runtime/, that is next to this program\n"))
+      (let [n (copy-text runtime-path 0 std-path (str-len std-path))]
+        (do (copy-text runtime-path (copy-text runtime-path n name (str-len name)) ".slarp" 6)
+            (when (/= (from-c-int (sys-access runtime-path 4)) 0) (fatal-name "slarp: cannot read " runtime-path))))))
+
+; Two compilers can work at the same time: this is for the one of the runtime.
+(def runtime-mlir -1)
+(def runtime-pid 0)
+(sig start-runtime (Fn [] Unit))
+(defn start-runtime []
+  (do (set! Ask.asked Ask.for-program)                                 ; whatever is asked is about the other one
+      (set! runtime-mlir (open-temp))
+      (set! runtime-pid (start-compile -1 runtime-mlir 2 runtime-path))))
+
+; Only the process that started it can wait for it.
+(sig wait-for-runtime (Fn [] Unit))
+(defn wait-for-runtime []
+  (do (check-step (cmd-wait runtime-pid) "the compiler")
+      (sys-lseek runtime-mlir 0 0)
+      ()))
+
 ; Compile a file to MLIR. Returns the file descriptor to read that from: the file
 ; itself if it is MLIR already.
 (sig to-mlir (Fn [(Ptr Byte)] Int))
@@ -198,484 +206,87 @@ SLARP_CACHE=/directory is where programs that run again are kept, off for nowher
             (sys-lseek mlir 0 0)
             mlir)))))
 
-; The LLVM IR, once more: a file descriptor that reads it apart from the one
-; that to-llvm returns. -1 if nobody asked.
-(def ir-again -1)
+; Make the program of this MLIR and the runtime, for the target. It ends up in Native.File.
+(sig to-program (Fn [Int (Ptr Byte)] Unit))
+(defn to-program [mlir self]
+  (do (Native.Program.read-unit mlir)
+      (Native.Program.read-unit runtime-mlir)
+      (when (and (= target Native.Image.linux) (Native.Program.wants-library))
+        (do (find-runtime self "libc")
+            (start-runtime)
+            (wait-for-runtime)
+            (Native.Program.read-unit runtime-mlir)))
+      (Native.Program.make target)))
 
-; From MLIR to LLVM IR. Returns the file descriptor to read that from. With
-; `twice`, ir-again is another.
-(sig to-llvm (Fn [Int Bool] Int))
-(defn to-llvm [mlir twice]
-  (let [ir (make-temp)]
-    (do (when twice (set! ir-again (file-open temp-path)))
-        (sys-unlink temp-path)
-        (pipe-open)
-        (llvm "mlir-opt")
-        (cmd "--convert-scf-to-cf --convert-cf-to-llvm --convert-arith-to-llvm")
-        (cmd "--convert-func-to-llvm --reconcile-unrealized-casts")
-        (let [opt (cmd-start mlir pipe-in 2) between pipe-out]
-          (do (sys-close pipe-in)
-              (llvm "mlir-translate")
-              (cmd "--mlir-to-llvmir")
-              (let [translate (cmd-start between ir 2)]
-                (do (sys-close between)
-                    (sys-close mlir)
-                    (check-step (cmd-wait opt) "mlir-opt")
-                    (check-step (cmd-wait translate) "mlir-translate")))))
-        (sys-lseek ir 0 0)
-        ir)))
+(sig pick-target (Fn [(Ptr Byte) (Ptr Byte)] Unit))
+(defn pick-target [self name]
+  (do (set! target (cond (cstr= name "macos") Native.Image.macos
+                         (cstr= name "linux") Native.Image.linux
+                         (cstr= name "slarpos") Native.Image.slarpos
+                         (cstr= name "pi4") Native.Image.pi4
+                         (do (fatal-name "slarp: the targets are macos, linux, slarpos and pi4, not " name) 0)))
+      (find-runtime self name)
+      (start-runtime)))
 
-; ------------------------------------------------------------ programs that run again
-;
-; A script that runs for the second time without a change is compiled as
-; `slarp com` would, while it runs. From the third time on that executable runs
-; instead: no LLVM starts, and the code is optimised. What says that nothing
-; changed is the MLIR: the program, what it includes and the compiler, all in one.
-;
-; In the cache a program is slarp-KEY, with 32 hexadecimal digits, and
-; slarp-KEY.mlir is the MLIR it was made of. The key only finds the program: it
-; runs if that MLIR is the same, byte for byte. slarp-KEY.seen says that it ran
-; once. slarp-KEY.busy is locked by who compiles it, so that one that nobody
-; holds was left by a compiler that was stopped, and the next run takes over.
-; slarp-KEY.failed says that clang refused it. slarp-KEY.PID and
-; slarp-KEY.PID.mlir are being written: a file gets its name when it is whole.
+; ------------------------------------------------------------ commands
 
-(def key-buffer (static Byte 65536))
-(def same-buffer (static Byte 65536))
-(def key-low 0)
-(def key-high 0)
-
-; Read all of a file and make its key, then go back to its start. The key starts
-; at cache-version: give that another value when the cache is used in another
-; way, so that what is in it is not taken for something else.
-(def cache-version 2)
-
-(sig read-key (Fn [Int] Unit))
-(defn read-key [fd]
-  (let [n 1 total 0]
-    (do (set! key-low cache-version)
-        (set! key-high cache-version)
-        (while (> n 0)
-          (let [i 0]
-            (do (set! n (sys-read fd key-buffer 65536))
-                (while (< i n)
-                  (let [c (+ (Byte.to-int (Pointer.get key-buffer i)) 1)]
-                    (do (set! key-low (+ (* key-low 1099511628211) c))
-                        (set! key-high (+ (* key-high 998244359987710471) c))
-                        (set! i (+ i 1)))))
-                (when (> n 0) (set! total (+ total n))))))
-        (set! key-low (+ (* key-low 1099511628211) total))
-        (set! key-high (+ (* key-high 998244359987710471) total))
-        (sys-lseek fd 0 0)
-        ())))
-
-; Read until the buffer of 65536 bytes is full or the file ends. Returns how
-; many bytes that were.
-(sig read-full (Fn [Int (Ptr Byte)] Int))
-(defn read-full [fd to]
-  (let [total 0 n 1]
-    (do (while (and (> n 0) (< total 65536))
-          (do (set! n (sys-read fd (Pointer.add to total) (- 65536 total)))
-              (when (> n 0) (set! total (+ total n)))))
-        total)))
-
-; Do both files hold the same from where they are? Then goes back to the start
-; of the first.
-(sig same-files (Fn [Int Int] Bool))
-(defn same-files [a b]
-  (let [same true n 1]
-    (do (while (and same (> n 0))
-          (do (set! n (read-full a key-buffer))
-              (set! same (and (= (read-full b same-buffer) n)
-                              (Nodes.same-bytes key-buffer same-buffer n)))))
-        (sys-lseek a 0 0)
-        same)))
-
-; Write the `count` lowest hexadecimal digits of n, which is not negative, at i.
-; Returns where they end.
-(sig copy-hex (Fn [(Ptr Byte) Int Int Int] Int))
-(defn copy-hex [to i n count]
-  (let [at (if (> count 1) (copy-hex to i (/ n 16) (- count 1)) i) d (mod n 16)]
-    (do (Pointer.set! to at (Int.to-byte (+ d (if (< d 10) 48 87))))
-        (Pointer.set! to (+ at 1) (Int.to-byte 0))
-        (+ at 1))))
-
-; Write n, which is not negative, in decimal at i. Returns where it ends.
-(sig copy-digits (Fn [(Ptr Byte) Int Int] Int))
-(defn copy-digits [to i n]
-  (let [at (if (>= n 10) (copy-digits to i (/ n 10)) i)]
-    (do (Pointer.set! to at (Int.to-byte (+ 48 (mod n 10))))
-        (Pointer.set! to (+ at 1) (Int.to-byte 0))
-        (+ at 1))))
-
-; All 16 digits of an Int, as two halves that are not negative.
-(sig copy-key (Fn [(Ptr Byte) Int Int] Int))
-(defn copy-key [to i n]
-  (let [low (mod (+ (mod n 4294967296) 4294967296) 4294967296)
-        high (mod (+ (/ (- n low) 4294967296) 4294967296) 4294967296)]
-    (copy-hex to (copy-hex to i high 8) low 8)))
-
-; Put `rest` after a directory in cache-path. Returns how long that is, or -1 if
-; it leaves no room for the names in it.
-(sig cache-in (Fn [(Ptr Byte) (Ptr Byte)] Int))
-(defn cache-in [directory rest]
-  (if (> (str-len directory) 4800)
-    -1
-    (copy-text cache-path (copy-text cache-path 0 directory (str-len directory)) rest (str-len rest))))
-
-; Put the directory of the cache in cache-path. Returns how long it is, or -1 if
-; there is none. XDG_CACHE_HOME only counts as a full path, as its standard says.
-(sig cache-directory (Fn [] Int))
-(defn cache-directory []
-  (let [set (env-get "SLARP_CACHE") xdg (env-get "XDG_CACHE_HOME") home (env-get "HOME")]
-    (cond (cstr= set "off") -1
-          (not (is-empty set)) (cache-in set "")
-          (= (Pointer.get xdg 0) \/) (cache-in xdg "/slarp")
-          (not (is-empty home)) (cache-in home "/.cache/slarp")
-          -1)))
-
-(def cache-directory-len 0)
-(def cache-key-end 0) ; where the key ends in cache-path
-
-; Make cache-path the place of the program with this MLIR. False if there is no
-; cache, or if the MLIR cannot be read twice, as from a pipe.
-(sig cache-entry (Fn [Int] Bool))
-(defn cache-entry [mlir]
-  (let [n (cache-directory)]
-    (if (or (< n 0) (< (sys-lseek mlir 0 1) 0))
-      false
-      (do (read-key mlir)
-          (set! cache-directory-len n)
-          (set! cache-key-end
-                (copy-key cache-path (copy-key cache-path (copy-text cache-path n "/slarp-" 7) key-high) key-low))
-          true))))
-
-; The path of the program in the cache with this after it, in other-path.
-(sig cache-other (Fn [(Ptr Byte)] (Ptr Byte)))
-(defn cache-other [suffix]
-  (do (copy-text other-path (copy-text other-path 0 cache-path cache-key-end) suffix (str-len suffix))
-      other-path))
-
-; The same with the number of this process in between, in part-path: a name that
-; nobody else writes to.
-(def part-path (static Byte 5000))
-
-(sig cache-part (Fn [(Ptr Byte)] (Ptr Byte)))
-(defn cache-part [suffix]
-  (let [dot (copy-text part-path (copy-text part-path 0 cache-path cache-key-end) "." 1)]
-    (do (copy-text part-path (copy-digits part-path dot (from-c-int (sys-getpid))) suffix (str-len suffix))
-        part-path)))
-
-; Make the directory of the cache, and those it is in, for the user only.
-(sig make-cache-directory (Fn [] Unit))
-(defn make-cache-directory []
-  (let [i 1]
-    (do (copy-text other-path 0 cache-path cache-directory-len)
-        (while (<= i cache-directory-len)
-          (do (when (or (= i cache-directory-len) (= (Pointer.get other-path i) \/))
-                (do (Pointer.set! other-path i (Int.to-byte 0))
-                    (sys-mkdir other-path 448) ; rwx------
-                    (when (< i cache-directory-len) (Pointer.set! other-path i \/))))
-              (set! i (+ i 1)))))))
-
-; Is the program in the cache there, and made of this MLIR?
-(sig is-cached (Fn [Int] Bool))
-(defn is-cached [mlir]
-  (and (is-program cache-path)
-       (let [kept (file-open (cache-other ".mlir"))]
-         (and (>= kept 0)
-              (let [same (same-files mlir kept)] (do (sys-close kept) same))))))
-
-; Become the program in the cache. It gets the arguments from `first` on, and
-; the path of the script as argument 0. Only returns if that fails.
-(sig run-cached (Fn [(Ptr Byte) Int (Ptr (Ptr Byte)) Int] Unit))
-(defn run-cached [path argc argv first]
-  (let [i first]
-    (do (sys-utimes cache-path (Pointer.get cmd-null 0)) ; used now: both stay for another 30 days
-        (sys-utimes (cache-other ".mlir") (Pointer.get cmd-null 0))
+; Become the program that this MLIR of `path` is. It gets the arguments from `first` on, and
+; stdin is still that of the user. Argument 0 is the script. The back end works in another process, so that nothing of
+; it is left in this one: on macOS that is where the program runs.
+(sig run-mlir (Fn [(Ptr Byte) Int (Ptr Byte) Int (Ptr (Ptr Byte)) Int] Unit))
+(defn run-mlir [self mlir path argc argv first]
+  (let [program (open-temp) pid (do (wait-for-runtime) (from-c-int (os-fork))) i first]
+    (do (when (< pid 0) (fatal "slarp: cannot fork\n"))
+        (when (= pid 0)
+          (do (to-program mlir self)
+              (sys-exit (if (Native.File.write program) 0 1))))
+        (sys-close mlir)
+        (sys-close runtime-mlir)
+        (check-step (cmd-wait pid) "the back end")
         (cmd-arg path)
         (while (< i argc)
           (do (cmd-arg (Pointer.get argv i)) (set! i (+ i 1))))
         (Pointer.set! cmd-argv cmd-argc (Pointer.get cmd-null 0))
-        (sys-execv cache-path cmd-argv)
-        (cmd-reset))))
+        (sys-run program cmd-argc cmd-argv))))
 
-(def cache-busy (static Byte 5000))
-(def cache-lock -1) ; holds slarp-KEY.busy, for as long as a process has it open
-
-; Has this program run before, and is nobody compiling it? Notes that it ran.
-; If so, this process holds cache-lock, and whoever gets it from here has to
-; make the program.
-(sig runs-again (Fn [] Bool))
-(defn runs-again []
-  (if (= (from-c-int (sys-access (cache-other ".failed") 0)) 0)
-    false
-    (do (sys-rename (cache-other ".seen") cache-busy)
-        (let [fd (file-open cache-busy)]
-          (if (>= fd 0)
-            (if (= (from-c-int (sys-flock fd 6)) 0) ; alone, and without waiting for that
-              (do (set! cache-lock fd) true)
-              (do (sys-close fd) false))
-            (let [seen (file-create (cache-other ".seen"))]
-              (do (when (< seen 0)
-                    (do (make-cache-directory) (set! seen (file-create (cache-other ".seen")))))
-                  (when (>= seen 0) (do (sys-close seen) ()))
-                  false)))))))
-
-; Keep the MLIR as slarp-KEY.mlir, for is-cached. False if that cannot be written.
-(sig keep-mlir (Fn [Int] Bool))
-(defn keep-mlir [mlir]
-  (let [fd (file-create (cache-part ".mlir")) whole (>= fd 0) n 1]
-    (do (while (and whole (> n 0))
-          (do (set! n (sys-read mlir key-buffer 65536))
-              (when (> n 0) (set! whole (= (sys-write fd key-buffer n) n)))))
-        (sys-lseek mlir 0 0)
-        (when (>= fd 0) (do (sys-close fd) ()))
-        (if (and whole (= (from-c-int (sys-rename part-path (cache-other ".mlir"))) 0))
-          true
-          (do (sys-unlink part-path) false)))))
-
-; Add to the command what find needs to look for slarp-KEY with this after it.
-(sig cmd-key-pattern (Fn [(Ptr Byte)] Unit))
-(defn cmd-key-pattern [suffix]
-  (let [i 0]
-    (do (cmd "-name")
-        (cmd-arg "slarp-")
-        (while (< i 32) (do (cmd-more "[0-9a-f]") (set! i (+ i 1))))
-        (cmd-more suffix))))
-
-; Compile the LLVM IR on this file descriptor to the program in the cache, in a
-; process that nobody waits for and that has nothing to do with the terminal. It
-; keeps cache-lock until it is done. Then delete what was not used for 30 days:
-; only files in the cache itself that are named as this file names them. And after a
-; day the note that clang said no, which may have been a full disk: now it works.
-(sig compile-later (Fn [Int] Unit))
-(defn compile-later [ir]
-  (let [pid (from-c-int (os-fork))]
-    (do (when (= pid 0)
-          (do (when (= (from-c-int (os-fork)) 0)
-                (let [null (file-create "/dev/null") i 3]
-                  (do (sys-setsid)
-                      (os-dup2 ir 0)
-                      (os-dup2 null 1)
-                      (os-dup2 null 2)
-                      (while (< i 256)
-                        (do (when (/= i cache-lock) (do (os-close i) ())) (set! i (+ i 1))))
-                      (cache-part "")
-                      (cmd-reset)
-                      (llvm "clang")
-                      (cmd "-O2 -Wno-override-module -x ir - -o")
-                      (cmd-arg part-path)
-                      (let [code (cmd-wait (cmd-start 0 1 2))]
-                        (cond (= code 0)
-                              (do (sys-rename part-path cache-path)
-                                  (sys-unlink cache-busy)
-                                  (Pointer.set! cache-path cache-directory-len (Int.to-byte 0))
-                                  (cmd "find")
-                                  (cmd-arg cache-path)
-                                  (cmd-more "/") ; into it, if the cache is a link to a directory
-                                  (cmd "-maxdepth 1 -type f ( -mtime +30 (")
-                                  (cmd-key-pattern "")
-                                  (cmd "-o")
-                                  (cmd-key-pattern ".*")
-                                  (cmd ") -o -mtime +0")
-                                  (cmd-key-pattern ".failed")
-                                  (cmd ") -delete")
-                                  (cmd-wait (cmd-start 0 1 2))
-                                  ())
-                              (< code 128) ; clang says no, and would again
-                              (do (sys-unlink part-path)
-                                  (sys-rename cache-busy (cache-other ".failed"))
-                                  ())
-                              (do (sys-unlink part-path) ()))) ; it was stopped: the next run takes over
-                      (os-exit 0))))
-              (os-exit 0)))
-        (cmd-wait pid)
-        ())))
-
-; ------------------------------------------------------------ commands
-
-; Does the program have assembler outside its functions? Then lli refuses it: it does not
-; know the names that are made there. The compiler begins with those, see emit-module-start.
-(sig has-assembler (Fn [Int] Bool))
-(defn has-assembler [mlir]
-  (let [start "module attributes {llvm.module_asm" len (str-len start)]
-    (and (>= (sys-lseek mlir 0 1) 0) ; what comes from a pipe cannot be read twice
-         (let [n (sys-read mlir key-buffer len)]
-           (do (sys-lseek mlir 0 0) (and (= n len) (Nodes.same-bytes key-buffer start len)))))))
-
-; Become the program that this MLIR of `path` is: the one in the cache if it is
-; there, or else lli compiles it in memory. It gets the arguments from `first` on, and
-; stdin is still that of the user. Argument 0 is the script from the cache, and what
-; lli reads otherwise.
-(sig run-mlir (Fn [Int (Ptr Byte) Int (Ptr (Ptr Byte)) Int] Unit))
-(defn run-mlir [mlir path argc argv first]
-  (let [again false i first]
-    (do (when (has-assembler mlir)
-          (fatal-name "slarp: with assembler at the top level this does not run as a script, use slarp com: " path))
-        (when (cache-entry mlir)
-          (if (is-program cache-path)
-            (when (is-cached mlir) (run-cached path argc argv first)) ; or it is of another program
-            (do (copy-text cache-busy 0 (cache-other ".busy") (+ cache-key-end 5))
-                (set! again (and (runs-again) (keep-mlir mlir))))))
-        (let [ir (to-llvm mlir again)]
-          (do (when (and again (>= ir-again 0)) (compile-later ir-again))
-              (when (>= ir-again 0) (do (sys-close ir-again) ()))
-              (when (>= cache-lock 0) (do (sys-close cache-lock) ()))
-              (llvm "lli")
-              (cmd-arg "/dev/fd/")
-              (cmd-digits ir)))
-        (while (< i argc)
-          (do (cmd-arg (Pointer.get argv i)) (set! i (+ i 1))))
-        (cmd-exec)
-        (sys-exit 127))))
-
-(def digit (static Byte 2))
-(sig cmd-digits (Fn [Int] Unit))
-(defn cmd-digits [n]
-  (do (when (>= n 10) (cmd-digits (/ n 10)))
-      (Pointer.set! digit 0 (Int.to-byte (+ 48 (mod n 10))))
-      (cmd-more digit)))
-
-(sig compile-program (Fn [(Ptr Byte) (Ptr Byte)] Unit))
-(defn compile-program [path out]
-  (let [ir (to-llvm (to-mlir path) false)]
-    (do (llvm "clang")
-        (cmd "-O2 -Wno-override-module -x ir - -o")
-        (cmd-arg out)
-        (check-step (cmd-wait (cmd-start ir 1 2)) "clang"))))
-
-; ---- For another machine than this one: a Raspberry Pi 4, with nothing on it or with
-; SlarpOS. There is no libc and no linker for those, so clang stops at an object
-; file and ld.lld does the rest. Where everything goes is in a linker script, and those are here:
-; docs/freestanding.md#an-image says what a program can count on.
-
-; The firmware loads the image at 0x80000 and jumps to its first byte. Everything up to
-; __bss_start is in the image. What comes after is only memory, with anything in it.
-(sig pi4-script (Fn [] (Ptr Byte)))
-(defn pi4-script [] "ENTRY(_start)
-SECTIONS {
-  . = 0x80000;
-  .text : { KEEP(*(.text.boot)) *(.text .text.*) }
-  .rodata : ALIGN(4096) { *(.rodata .rodata.*) }
-  .data : ALIGN(4096) { *(.data .data.* .got .got.*) }
-  .bss : ALIGN(4096) { __bss_start = .; *(.bss .bss.* COMMON) . = ALIGN(4096); __bss_end = .; }
-  __image_end = .;
-  /DISCARD/ : { *(.comment .note* .eh_frame* .ARM.*) }
-}
-")
-
-; An app has its own addresses. Those of its code and of its data are not in the same
-; 2 MB, as the kernel gives out memory in pieces of that size, and one of the two is read-only.
-(sig slarpos-script (Fn [] (Ptr Byte)))
-(defn slarpos-script [] "ENTRY(_start)
-PHDRS { code PT_LOAD FLAGS(5); data PT_LOAD FLAGS(6); }
-SECTIONS {
-  . = 0x1000000000;
-  .text : { *(.text .text.*) } :code
-  .rodata : { *(.rodata .rodata.*) } :code
-  . = ALIGN(0x200000);
-  .data : { *(.data .data.* .got .got.*) . = ALIGN(16); } :data
-  .bss : { *(.bss .bss.* COMMON) . = ALIGN(16); __bss_end = .; } :data
-  /DISCARD/ : { *(.comment .note* .eh_frame* .ARM.*) }
-}
-")
-
-(def object-path (static Byte 5000))
-(def runtime-path (static Byte 5000))
-(def script-path (static Byte 5000))
-
-; Make a temporary file and put its name in `to`. The file stays: see unlink-parts.
-(sig name-temp (Fn [(Ptr Byte)] Int))
-(defn name-temp [to]
-  (let [fd (make-temp)] (do (copy-text to 0 temp-path (str-len temp-path)) fd)))
-
-(sig unlink-part (Fn [(Ptr Byte)] Unit))
-(defn unlink-part [path] (when (not (is-empty path)) (do (sys-unlink path) ())))
-
-; Once more for whatever comes after a step of which temporary files are the input.
-(sig check-parts (Fn [Int (Ptr Byte)] Unit))
-(defn check-parts [code name]
-  (do (when (/= code 0)
-        (do (unlink-part object-path) (unlink-part runtime-path) (unlink-part script-path)))
-      (check-step code name)))
-
-; Compile a program to an object file, whose name comes in `to`. A kernel has no
-; floating-point registers: they belong to the apps.
-(sig compile-object (Fn [(Ptr Byte) (Ptr Byte) Bool] Unit))
-(defn compile-object [path to kernel]
-  (let [ir (to-llvm (to-mlir path) false)]
-    (do (sys-close (name-temp to))
-        (llvm "clang")
-        (cmd "--target=aarch64-none-elf -mcpu=cortex-a72 -O2 -Wno-override-module -x ir -c -")
-        (when kernel (cmd "-mstrict-align -mgeneral-regs-only"))
-        (cmd "-o")
-        (cmd-arg to)
-        (check-parts (cmd-wait (cmd-start ir 1 2)) "clang"))))
-
-; ld.lld is a package of its own in Homebrew.
-(sig linker (Fn [] Unit))
-(defn linker []
-  (do (cmd-arg (llvm-prefix))
-      (cmd-more "/bin/ld.lld")
-      (let [found (is-program (cmd-get 0))]
-        (do (cmd-reset)
-            (cmd-arg (cond found (llvm-prefix)
-                           (is-program "/opt/homebrew/opt/lld/bin/ld.lld") "/opt/homebrew/opt/lld"
-                           (is-program "/usr/local/opt/lld/bin/ld.lld") "/usr/local/opt/lld"
-                           ""))
-            (cmd-more (if (is-empty (cmd-get 0)) "ld.lld" "/bin/ld.lld"))))))
-
-(sig link-objects (Fn [(Ptr Byte) (Ptr Byte) Bool] Unit))
-(defn link-objects [script out kernel]
-  (let [fd (name-temp script-path)]
-    (do (sys-write fd script (str-len script))
-        (sys-close fd)
-        (linker)
-        (cmd "-nostdlib -static --no-eh-frame-hdr -z max-page-size=4096 -T")
-        (cmd-arg script-path)
-        (when kernel (cmd "--oformat=binary"))
-        (cmd "-o")
-        (cmd-arg out)
-        (cmd-arg object-path)
-        (when (not (is-empty runtime-path)) (cmd-arg runtime-path))
-        (check-parts (cmd-wait (cmd-start 0 1 2)) "ld.lld")
-        (unlink-part object-path)
-        (unlink-part runtime-path)
-        (unlink-part script-path))))
-
-; An app of SlarpOS is any program, with what C has in other systems beside it: that is
-; slarpos/runtime.slarp, next to this program.
-(sig compile-for (Fn [(Ptr Byte) (Ptr Byte) (Ptr Byte) (Ptr Byte)] Unit))
-(defn compile-for [self target path out]
-  (cond (cstr= target "pi4")
-        (do (compile-object path object-path true) (link-objects (pi4-script) out true))
-        (cstr= target "slarpos")
-        (do (compile-object path object-path false)
-            (when (not (path-beside-self self "slarpos/runtime.slarp"))
-              (fatal "slarp: cannot find slarpos/runtime.slarp\n"))
-            (compile-object std-path runtime-path false)
-            (link-objects (slarpos-script) out false))
-        (fatal-name "slarp: the targets are pi4 and slarpos, not " target)))
+; The old file goes first, as macOS remembers what it knows of a file by its place on the disk.
+(sig compile-program (Fn [(Ptr Byte) (Ptr Byte) (Ptr Byte)] Unit))
+(defn compile-program [self path out]
+  (do (let [mlir (to-mlir path)] (do (wait-for-runtime) (to-program mlir self)))
+      (sys-unlink out)
+      (let [fd (from-c-int (os-creat out 493))]                        ; rwxr-xr-x
+        (do (when (< fd 0) (fatal-name "slarp: cannot write to " out))
+            (when (not (Native.File.write fd)) (do (sys-unlink out) (fatal-name "slarp: cannot write to " out)))
+            (sys-close fd)
+            ()))))
 
 ; slarp com FILE [-o OUT] [--target TARGET], in any order.
 (sig com (Fn [Int (Ptr (Ptr Byte))] Unit))
 (defn com [argc argv]
-  (let [path "" out "" target "" i 2]
+  (let [path "" out "" system "" i 2]
     (do (while (< i argc)
           (let [word (Pointer.get argv i) more (< (+ i 1) argc)]
             (cond (and more (cstr= word "-o"))
                   (do (set! out (Pointer.get argv (+ i 1))) (set! i (+ i 2)))
                   (and more (cstr= word "--target"))
-                  (do (set! target (Pointer.get argv (+ i 1))) (set! i (+ i 2)))
+                  (do (set! system (Pointer.get argv (+ i 1))) (set! i (+ i 2)))
                   (is-empty path)
                   (do (set! path word) (set! i (+ i 1)))
                   (usage))))
         (when (is-empty path) (usage))
         (when (is-empty out) (set! out (default-out path)))
-        (if (is-empty target)
-          (compile-program path out)
-          (compile-for (Pointer.get argv 0) target path out)))))
+        (pick-target (Pointer.get argv 0) (if (is-empty system) (sys-name) system))
+        (compile-program (Pointer.get argv 0) path out))))
+
+; slarp asm FILE: only the program and what `show` of a float needs. The rest comes from what it is linked with.
+(sig print-asm (Fn [(Ptr Byte) (Ptr Byte)] Unit))
+(defn print-asm [self path]
+  (do (find-runtime self "pi4")
+      (start-runtime)
+      (Native.Program.read-unit (to-mlir path))
+      (wait-for-runtime)
+      (Native.Program.read-unit runtime-mlir)
+      (Native.Program.list (cstr= (sys-name) "linux"))))
 
 ; ---- The commands that ask something about a program: see Ask and Sigs. What the
 ; compiler says goes through here, to put the cause and the fix below it.
@@ -683,13 +294,14 @@ SECTIONS {
 (def page (static Byte 1000000)) ; docs/errors.md
 (def said (static Byte 65536))   ; the start of what the compiler said
 (def said-len 0)
+(def spare (static Byte 65536))
 
 ; Read all there is from fd, and give it to the user. What fits is kept in `said`.
 (sig pass-on (Fn [Int] Unit))
 (defn pass-on [fd]
   (let [n 1]
     (while (> n 0)
-      (let [to (if (< said-len 65536) (Pointer.add said said-len) key-buffer)
+      (let [to (if (< said-len 65536) (Pointer.add said said-len) spare)
             room (if (< said-len 65536) (- 65536 said-len) 65536)]
         (do (set! n (sys-read fd to room))
             (when (> n 0)
@@ -739,9 +351,10 @@ SECTIONS {
 (sig ask-and-run (Fn [(Ptr Byte) Int (Ptr Byte)] Unit))
 (defn ask-and-run [self what path]
   (let [mlir (open-temp)]
-    (do (ask self what path mlir)
+    (do (pick-target self (sys-name))
+        (ask self what path mlir)
         (sys-lseek mlir 0 0)
-        (run-mlir mlir path 0 cmd-null 0))))
+        (run-mlir self mlir path 0 cmd-null 0))))
 
 ; The path without its extension. That has to be a known one, or the executable
 ; would replace the source.
@@ -761,6 +374,8 @@ SECTIONS {
               (usage)
               (cstr= command "com")
               (com argc argv)
+              (cstr= command "asm")
+              (do (when (/= argc 3) (usage)) (print-asm (Pointer.get argv 0) (Pointer.get argv 2)))
               (cstr= command "mlir")
               (do (when (> argc 3) (usage))
                   (when (= argc 3)
@@ -782,5 +397,6 @@ SECTIONS {
               (cstr= command "test")
               (do (when (/= argc 3) (usage))
                   (ask-and-run (Pointer.get argv 0) Ask.for-tests (Pointer.get argv 2)))
-              (run-mlir (to-mlir command) command argc argv 2))
+              (do (pick-target (Pointer.get argv 0) (sys-name))
+                  (run-mlir (Pointer.get argv 0) (to-mlir command) command argc argv 2)))
         0)))

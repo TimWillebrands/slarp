@@ -1,8 +1,9 @@
 ; Usage: native [FIRST [COUNT]], from the root of the repository.
-; The back end of slarpos/native/ has to make programs that do the same as those of LLVM, on this system. It gets
-; - the programs of tests/ and examples/, that have to say what is in their .out file
-; - COUNT random programs of random.slarp from number FIRST on, that have to say the same as when LLVM compiles them
-; - itself: the back end that it makes has to write the same as the one that LLVM makes.
+; Most steps of the back end of src/native/ only make a program faster. So with and without them it has to do the same. This
+; compares
+; - the programs of tests/ and examples/ without those steps with what is in their .out file. With them is for run.slarp.
+; - COUNT random programs of random.slarp from number FIRST on, in both ways
+; - itself: the compiler that comes out without them has to make the same compiler as ./slarp makes.
 (include "lib.slarp")
 (include "programs.slarp")
 (include "random.slarp")
@@ -11,14 +12,11 @@
 
 ; ------------------------------------------------------------ the programs of tests/
 
-; It does not know `asm`.
-(defn known-programs [] (Array.filter &(all-programs) (fn [p] (not (is (Program.path p) "tests/freestanding")))))
-
 (defn short [path] (String.replace path &(str "/") &(str "-")))
 
 (defn known-check [p]
   (let [name (short (Program.path p)) output (in-run &(String.append-cstr @&name ".txt")) input (in-run &(String.append-cstr @&name ".in"))]
-    (if (not (by-native &(String.append-cstr @(Program.path p) ".slarp") &name))
+    (if (not (plainly (Program.path p) &name))
       1
       (do (write-text &input (Program.input p))
           (cmd (Array.unsafe-raw &(terminated &(String.append (in-run &name) (Program.arguments p)))))
@@ -43,31 +41,33 @@
         (fail &(join &[(str "a random program: ./nob.slarp native-test ") (until (Array.nth &mine i) 0 " ") (str " 1")]) (Array.nth &mine i) (Array.nth &other i)))))
 
 (defn random-check [first end]
-  (let [name (String.append (str "random-") &(Int.to-string first)) source (in-run &(String.append-cstr @&name ".slarp")) llvm (String.append-cstr @&name "-llvm")]
-    (do (write-text &source &(Random.program first end))
-        (if (not (and (by-native &source &name) (by-llvm &source &llvm)))
+  (let [name (String.append (str "random-") &(Int.to-string first)) source (in-run &name) plain (String.append-cstr @&name "-plain")]
+    (do (write-text &(String.append-cstr @&source ".slarp") &(Random.program first end))
+        (if (not (and (by "./slarp" &source &name) (plainly &source &plain)))
           1
-          (let [mine (run-one &name) other (run-one &llvm)]
+          (let [mine (run-one &name) other (run-one &plain)]
             (if (String.= &mine &other) 0 (first-difference &other &mine)))))))
 
 ; ------------------------------------------------------------ itself
 
-; Both back ends compile the back end.
 (defn itself []
-  (let [mlir (str "build/run-native/again.mlir") a (str "build/run-native/again.s") b (str "build/run-native/again-by-itself.s")]
-    (if (not (by-native &(str "slarpos/apps/native.slarp") &(str "again")))
+  (let [name (str "slarp-plain") source (str "src/slarp")]
+    (if (not (plainly &source &name))
       1
-      (do (arg &(in-run &(str "again"))) (arg &(system))
-          (cond (not (goes-well &mlir &b)) 1
-                (String.= &(read-text &a) &(read-text &b)) 0
-                (fail &(str "the back end, compiled by itself") &(str "the same text as build/run-native/again.s") &b))))))
+      (if (not (and (do (cmd "mv") (arg &(in-run &name)) (cmd "build/slarp-plain") ; there it can find runtime/
+                        (goes-well &(in-run &(str "mv.log")) both))
+                    (by "build/slarp-plain" &source &(str "slarp-again"))))
+        1
+        (do (cmd "cmp slarp") (arg &(in-run &(str "slarp-again")))
+            (if (goes-well &(in-run &(str "cmp.log")) both) 0 1))))))
 
 (sig main (Fn [Int (Ptr (Ptr Byte))] Int))
 (defn main [c-argc argv]
   (let [argc (cmd-int c-argc) number (fn [i default] (if (> argc i) (count-of &(str (Pointer.get argv i))) default))
-        first (number 1 1) count (number 2 2000) programs (known-programs)]
+        first (number 1 1) count (number 2 2000) programs (all-programs)]
     (do (main-setup)
         (Native.start "build/run-native/")
+        (Native.start-plain)
         (let [some (Array.length &programs) chunks (/ (+ count (- at-once 1)) at-once)
               failed (count-failures
                        &(fork-map (+ 1 (+ some chunks)) (job-count)

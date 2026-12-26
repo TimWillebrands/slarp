@@ -1,0 +1,95 @@
+; The programs of macOS. They need more than the code: the C library of the system, as there is no other way to
+; call that, and a signature without a name in it, or the system does not start them.
+(defmodule Native.MachO
+  (use Text)
+  (def base 0x100000000)
+  (def head-size 4096)
+  (def page 16384)
+
+  ; Code segments are for reading and running, 5. `end` is how far in memory.
+  (sig segment (Fn [(Ptr Byte) Int Int Int Int Int] Unit))
+  (defn segment [name from to at size flags]
+    (do (File.half 0x19) (File.half 72) (File.field name 16)
+        (File.word from) (File.word (- to from)) (File.word at) (File.word size)
+        (File.half flags) (File.half flags) (File.half 0) (File.half 0)))
+
+  ; Which function goes where in the table. Each is looked up by name in all that is loaded: that is libSystem and what
+  ; that needs itself.
+  (sig bindings (Fn [] Unit))
+  (defn bindings []
+    (let [i 0]
+      (do (when (> Image.imports 0)
+            (do (File.byte 62u8)                                     ; in all libraries
+                (File.byte 81u8)                                     ; an address
+                (File.byte 114u8) (File.byte 0u8)))                   ; from the start of segment 2
+          (while (< i Image.imports)
+            (let [s (Image.import i)]
+              (do (File.byte 64u8) (File.byte \_) (File.all (Pointer.add text (Pointer.get Symbol.from s)) (Pointer.get Symbol.size s)) (File.byte 0u8)
+                  (File.byte 144u8)                                   ; this one, and go to the next place
+                  (set! i (+ i 1)))))
+          (File.byte 0u8)
+          (File.to (Type.round File.len 16)))))
+
+  (sig write (Fn [] Unit))
+  (defn write []
+    (do (Image.find-missing true)
+        (when (> Parts.zeroes-alignment page) (set! Parts.zeroes-alignment page)) ; the system moves a program by pages
+        (Image.lay-out (+ base head-size) page false)
+        (Image.link)
+        (let [main (Symbol.named "main") data-at (- Image.writable base) data-size (Type.round (- Image.data-end Image.writable) page)
+              links-at (+ data-at data-size) links (Type.round (larger Image.end (+ Image.writable data-size)) page) id 0]
+          (do (when (/= (Pointer.get Symbol.part main) Symbol.in-code) (do (say "slarp: this program has no main\n") (out-exit 1)))
+              ; What is at the end comes first here, to know how large it is.
+              (File.to (+ links-at 0))
+              (bindings)
+              (let [bindings-size (- File.len links-at) sign-at File.len pages (/ (+ sign-at 4095) 4096)
+                    sign-size (+ (+ 20 88) (+ 6 (* 32 pages)))]
+                (do (set! File.len 0)
+                    (File.half 0xFEEDFACF) (File.half 0x0100000C) (File.half 0) (File.half 2)
+                    (File.half 13) (File.half (+ (* 4 72) (+ 48 (+ 24 (+ 80 (+ 32 (+ 24 (+ 24 (+ 24 (+ 56 16)))))))))) (File.half 0x200085) (File.half 0)
+                    (segment "__PAGEZERO" 0 base 0 0 0)
+                    (segment "__TEXT" base Image.writable 0 data-at 5)
+                    (segment "__DATA" Image.writable links data-at data-size 3)
+                    (segment "__LINKEDIT" links (+ links (Type.round (+ bindings-size sign-size) page)) links-at (+ bindings-size sign-size) 1)
+                    (File.half 0x80000022) (File.half 48) (File.word 0) (File.half links-at) (File.half bindings-size) (File.word 0) (File.word 0) (File.word 0)
+                    (File.half 2) (File.half 24) (File.half links-at) (File.half 0) (File.half links-at) (File.half 0) ; no names for a debugger
+                    (File.half 11) (File.half 80) (File.to (+ File.len 72))
+                    (File.half 14) (File.half 32) (File.half 12) (File.field "/usr/lib/dyld" 20)
+                    (File.half 0x1B) (File.half 24) (set! id File.len) (File.to (+ File.len 16))
+                    (File.half 0x32) (File.half 24) (File.half 1) (File.half 0xB0000) (File.half 0xB0000) (File.half 0) ; macOS 11 or later
+                    (File.half 0x80000028) (File.half 24) (File.word (- (Image.address main) base)) (File.word 0)
+                    (File.half 12) (File.half 56) (File.half 24) (File.half 0) (File.half 0x10000) (File.half 0x10000) (File.field "/usr/lib/libSystem.B.dylib" 32)
+                    (File.half 0x1D) (File.half 16) (File.half sign-at) (File.half sign-size)
+                    (File.to head-size)
+                    (Image.put-code)
+                    (File.to data-at)
+                    (Image.put-data)
+                    (File.to links-at)
+                    (bindings)
+                    (Sha.prepare)
+                    (name-it id)
+                    (sign sign-at pages sign-size)))))))
+
+  ; The system wants every program to have a number of its own. The same program always gets the same one.
+  (sig name-it (Fn [Int] Unit))
+  (defn name-it [at]
+    (let [size File.len i 0]
+      (do (Sha.put File.bytes size)
+          (while (< i 16) (do (Pointer.set! File.bytes (+ at i) (Pointer.get File.bytes (+ size i))) (Pointer.set! File.bytes (+ size i) 0u8) (set! i (+ i 1))))
+          (while (< i 32) (do (Pointer.set! File.bytes (+ size i) 0u8) (set! i (+ i 1))))
+          (set! File.len size))))
+
+  ; A hash of every 4096 bytes, and no name of who made it. Numbers have their highest byte first here.
+  (sig sign (Fn [Int Int Int] Unit))
+  (defn sign [size pages room]
+    (let [i 0]
+      (do (File.big 0xFADE0CC0) (File.big room) (File.big 1) (File.big 0) (File.big 20)
+          (File.big 0xFADE0C02) (File.big (- room 20)) (File.big 0x20400) (File.big 0x20002) ; made by a linker, without a name
+          (File.big 94) (File.big 88) (File.big 0) (File.big pages) (File.big size)
+          (File.byte 32u8) (File.byte 2u8) (File.byte 0u8) (File.byte 12u8)
+          (File.big 0) (File.big 0) (File.big 0) (File.big 0) (File.word 0)
+          (File.word 0) (File.big 0) (File.big (- Image.writable base)) (File.big 0) (File.big 1)
+          (File.all "slarp" 6)
+          (while (< i pages)
+            (do (Sha.put (Pointer.add File.bytes (* 4096 i)) (if (< (- size (* 4096 i)) 4096) (- size (* 4096 i)) 4096))
+                (set! i (+ i 1))))))))

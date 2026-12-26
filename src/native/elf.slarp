@@ -1,0 +1,111 @@
+; The programs of Linux and of SlarpOS, and the image of a Raspberry Pi, that has no format at all.
+(defmodule Native.Elf
+  (use Text)
+  (def head-size 4096)                 ; so that the code is aligned as the assembler expects
+
+  ; A part of the file that goes in memory. `what` is 1 for that.
+  (sig part (Fn [Int Int Int Int Int Int Int] Unit))
+  (defn part [what flags from to size room align]
+    (do (File.half what) (File.half flags) (File.word from) (File.word to) (File.word to) (File.word size) (File.word room) (File.word align)))
+
+  (sig head (Fn [Int Int] Unit))
+  (defn head [entry parts]
+    (do (File.word 0x00010102464C457F) (File.word 0)                   ; 64 bits, the lowest byte first
+        (File.half 0xB70002) (File.half 1)                             ; a program for this processor
+        (File.word entry) (File.word 64) (File.word 0) (File.half 0)
+        (File.number 64 2) (File.number 56 2) (File.number parts 2) (File.number 0 6)))
+
+  ; The code and the constants, and then what can be written.
+  (sig parts (Fn [Int Int] Unit))
+  (defn parts [base page]
+    (let [code-size (- Image.constants-end base) at-file (Type.round code-size 16)]
+      (do (part 1 5 0 base code-size code-size page)
+          (part 1 6 at-file Image.writable (- Image.data-end Image.writable) (- Image.end Image.writable) page))))
+
+  (sig entry (Fn [(Ptr Byte)] Int))
+  (defn entry [name]
+    (let [s (Symbol.named name)] (do (when (/= (Pointer.get Symbol.part s) Symbol.in-code) (do (say "slarp: this program has no ") (say name) (say "\n") (out-exit 1))) (Image.address s))))
+
+  (sig body (Fn [] Unit))
+  (defn body []
+    (do (File.to head-size) (Image.put-code) (File.to (Type.round File.len 16)) (Image.put-data)))
+
+  ; On its own, without any library.
+  (sig alone (Fn [Int Int Bool] Unit))
+  (defn alone [base page behind]
+    (do (Image.find-missing false)
+        (Image.lay-out (+ base head-size) page behind)
+        (Image.link)
+        (head (entry "_start") 3)
+        (parts base page)
+        (part 0x6474E551 6 0 0 0 0 16)                                 ; the stack is not for code
+        (body)))
+
+  (sig bare (Fn [] Unit))
+  (defn bare []
+    (do (Image.find-missing false)
+        (Image.lay-out 0x80000 4096 false)
+        (Image.link)
+        (Image.put-code)
+        (when (> Parts.data-len 0) (do (File.to (- Image.writable 0x80000)) (Image.put-data)))
+        (File.to (- Image.zeroes-base 0x80000))))
+
+  ; ---- with the C library of Linux: ld.so loads that, and fills in the table
+
+  (sig text (Fn [(Ptr Byte)] Int))
+  (defn text [s]
+    (let [from Parts.constants-len i 0]
+      (do (while (/= (Pointer.get s i) 0u8) (do (Parts.put-constant (Pointer.get s i)) (set! i (+ i 1)))) (Parts.put-constant 0u8) from)))
+  (sig constant (Fn [Int Int] Unit))
+  (defn constant [n size] (let [i 0] (while (< i size) (do (Parts.put-constant (cast Byte (bit-shift-right n (* 8 i)))) (set! i (+ i 1))))))
+  (sig aligned (Fn [] Int))
+  (defn aligned [] (do (while (/= (mod Parts.constants-len 8) 0) (Parts.put-constant 0u8)) Parts.constants-len))
+  (sig set-constant! (Fn [Int Int] Unit))
+  (defn set-constant! [at n] (Pointer.set! (Pointer.at Int (Pointer.address (Pointer.add Parts.constants at))) 0 n))
+
+  (sig with-library (Fn [Int Int] Unit))
+  (defn with-library [base page]
+    (do (Image.find-missing true)
+        (let [n Image.imports loader (text "/lib/ld-linux-aarch64.so.1") strings (text "") libm (text "libm.so.6") libc (text "libc.so.6") i 0 names Parts.constants-len]
+          (do (while (< i n)
+                (let [s (Image.import i) j 0]
+                  (do (while (< j (Pointer.get Symbol.size s)) (do (Parts.put-constant (Pointer.get Text.text (+ (Pointer.get Symbol.from s) j))) (set! j (+ j 1))))
+                      (Parts.put-constant 0u8)
+                      (set! i (+ i 1)))))
+              (let [strings-end Parts.constants-len symbols (aligned) name (- names strings)]
+                (do (constant 0 24)
+                    (set! i 0)
+                    (while (< i n)
+                      (do (constant name 4) (constant 0x12 4) (constant 0 16)  ; a function, that is somewhere else
+                          (set! name (+ name (+ (Pointer.get Symbol.size (Image.import i)) 1)))
+                          (set! i (+ i 1))))
+                    (let [hashes (aligned)]                            ; nobody looks for something in here
+                      (do (constant 1 4) (constant (+ n 1) 4) (constant 0 (* 4 (+ n 2)))
+                          (let [fills (aligned)]
+                            (do (constant 0 (* 24 n))
+                                ; What says all this is the last of the data.
+                                (while (/= (mod Parts.data-len 16) 0) (Parts.put-data 0u8))
+                                (let [dynamic Parts.data-len]
+                                  (do (Parts.put-number 0 (* 16 12))
+                                      (Image.lay-out (+ base head-size) page true)
+                                      (Image.link)
+                                      (set! i 0)
+                                      (while (< i n)
+                                        (do (set-constant! (+ fills (* 24 i)) (+ Image.writable (* 8 i)))
+                                            (set-constant! (+ fills (+ 8 (* 24 i))) (bit-or (bit-shift-left (+ i 1) 32) 1025)) ; the address of that symbol
+                                            (set! i (+ i 1))))
+                                      (set! Parts.data-len dynamic)
+                                      (let [say-one (fn [what n] (do (Parts.put-number what 8) (Parts.put-number n 8))) at-constant (fn [n] (+ Image.constants-base n))]
+                                        (do (say-one 1 (- libm strings)) (say-one 1 (- libc strings))
+                                            (say-one 4 (at-constant hashes)) (say-one 5 (at-constant strings)) (say-one 6 (at-constant symbols))
+                                            (say-one 10 (- strings-end strings)) (say-one 11 24)
+                                            (say-one 7 (at-constant fills)) (say-one 8 (* 24 n)) (say-one 9 24)
+                                            (say-one 21 0) (say-one 0 0)))
+                                      (head (entry "_start") 5)
+                                      (part 3 4 (- (at-constants loader) base) (at-constants loader) 27 27 1)
+                                      (parts base page)
+                                      (part 2 6 (+ (Type.round (- Image.constants-end base) 16) (- (+ Image.data-base dynamic) Image.writable)) (+ Image.data-base dynamic) 192 192 8)
+                                      (part 0x6474E551 6 0 0 0 0 16)
+                                      (body)))))))))))))
+  (sig at-constants (Fn [Int] Int))
+  (defn at-constants [n] (+ Image.constants-base n)))
