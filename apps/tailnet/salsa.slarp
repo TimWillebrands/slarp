@@ -1,0 +1,84 @@
+; The box of NaCl: X25519, XSalsa20 and Poly1305. What Tailscale uses between two machines before there is WireGuard, and
+; to say to a relay who we are.
+(include-safe "chacha.slarp")
+(include-safe "curve.slarp")
+
+(defmodule Salsa
+  (private turn quarter rounds!)
+  (sig turn (Fn [UInt32 UInt32] UInt32))
+  (defn turn [x n] (bit-or (bit-shift-left x n) (bit-shift-right x (- 32u32 n))))
+  (defmacro quarter [a b c d]
+    `(do (set! %b (bit-xor %b (turn (+ %a %d) 7u32))) (set! %c (bit-xor %c (turn (+ %b %a) 9u32)))
+         (set! %d (bit-xor %d (turn (+ %c %b) 13u32))) (set! %a (bit-xor %a (turn (+ %d %c) 18u32)))))
+
+  ; A key of 32 bytes, and 16 bytes of s.
+  (sig start (Fn [(Ref (Array Byte)) (Ref (Array Byte)) Int] (Array UInt32)))
+  (defn start [key s at]
+    (let [k (fn [i] (Bits.get4 key (* 4 i))) n (fn [i] (Bits.get4 s (+ at (* 4 i))))]
+      [(cast UInt32 0x61707865) (k 0) (k 1) (k 2) (k 3) (cast UInt32 0x3320646e) (n 0) (n 1) (n 2) (n 3) (cast UInt32 0x79622d32) (k 4) (k 5) (k 6) (k 7) (cast UInt32 0x6b206574)]))
+
+  (sig rounds! (Fn [(Ref (Array UInt32)) (Ref (Array UInt32))] Unit))
+  (defn rounds! [s w]
+    (let [g (fn [i] @(Array.nth s i))
+          a (g 0) b (g 1) c (g 2) d (g 3) e (g 4) f (g 5) h (g 6) i (g 7) j (g 8) k (g 9) l (g 10) m (g 11) n (g 12) o (g 13) p (g 14) q (g 15)
+          put (fn [at x] (Array.aset! w at x))]
+      (do (for [round 0 10]
+            (do (quarter a e j n) (quarter f k o b) (quarter l p c h) (quarter q d i m)
+                (quarter a b c d) (quarter f h i e) (quarter l m j k) (quarter q n o p)))
+          (put 0 a) (put 1 b) (put 2 c) (put 3 d) (put 4 e) (put 5 f) (put 6 h) (put 7 i)
+          (put 8 j) (put 9 k) (put 10 l) (put 11 m) (put 12 n) (put 13 o) (put 14 p) (put 15 q))))
+
+  ; Another key, from this one and 16 bytes of s: HSalsa20.
+  (sig key (Fn [(Ref (Array Byte)) (Ref (Array Byte)) Int] (Array Byte)))
+  (defn key [old s at]
+    (let [w (start old s at) out (Net.Bytes.zeros 32) from [0 5 10 15 6 7 8 9]]
+      (do (rounds! &(start old s at) &w)
+          (for [i 0 8] (Bits.put! &out (* 4 i) 4 (cast Int @(Array.nth &w @(Array.nth &from i)))))
+          out)))
+
+  ; Change s in place, all but its first `skip` bytes, that are lost.
+  (sig xor! (Fn [(Ref (Array UInt32)) (Ref (Array Byte))] Unit))
+  (defn xor! [state s]
+    (let [w @state done 0 n (Array.length s)]
+      (while (< done n)
+        (do (rounds! state &w)
+            (for [i 0 (Int.min 64 (- n done))]
+              (let [p (+ done i) k (/ i 4) x (+ @(Array.nth &w k) @(Array.nth state k))]
+                (Array.aset! s p (bit-xor @(Array.nth s p) (cast Byte (bit-shift-right x (cast UInt32 (* 8 (mod i 4)))))))))
+            (Array.aset! state 8 (+ @(Array.nth state 8) 1u32))
+            (set! done (+ done 64)))))))
+
+(defmodule Box
+  (private stream)
+  ; What seals and opens between two: work it out once. [] if the other key is no good.
+  (sig key (Fn [(Ref (Array Byte)) (Ref (Array Byte))] (Array Byte)))
+  (defn key [secret other]
+    (match (Curve.shared secret other)
+      (Maybe.Nothing) (the (Array Byte) [])
+      (Maybe.Just s) (Salsa.key &s &(Net.Bytes.zeros 16) 0)))
+
+  ; The nonce has 24 bytes: 16 for the key, and 8 for the stream.
+  (sig stream (Fn [(Ref (Array Byte)) (Ref (Array Byte)) Int] (Array UInt32)))
+  (defn stream [k nonce at]
+    (let [rest (String.append (String.slice nonce (+ at 16) (+ at 24)) &(Net.Bytes.zeros 8))] (Salsa.start &(Salsa.key k nonce at) &rest 0)))
+
+  ; The first 32 bytes of the stream are the key of the tag, that comes before the rest.
+  (sig seal (Fn [(Ref (Array Byte)) (Ref (Array Byte)) (Ref (Array Byte))] (Array Byte)))
+  (defn seal [k nonce text]
+    (let [all (String.append (Net.Bytes.zeros 32) text) n (Array.length text)]
+      (do (Salsa.xor! &(stream k nonce 0) &all)
+          (let [p (Poly.make &all)]
+            (do (Poly.add! &p &all 32 n false) (String.append (Poly.tag &p) &(String.slice &all 32 (+ 32 n))))))))
+
+  ; The nonce is at a place in s, and what is sealed is the rest, from `at` on.
+  (sig open (Fn [(Ref (Array Byte)) (Ref (Array Byte)) Int Int] (Maybe (Array Byte))))
+  (defn open [k s nonce at]
+    (let [n (- (- (Array.length s) at) 16)]
+      (if (or (< n 0) (/= (Array.length k) 32)) (Maybe.Nothing)
+        (let [first (Net.Bytes.zeros 32)]
+          (do (Salsa.xor! &(stream k s nonce) &first)
+              (let [p (Poly.make &first)]
+                (do (Poly.add! &p s (+ at 16) n false)
+                    (if (not (Bits.same &(Poly.tag &p) 0 s at 16)) (Maybe.Nothing)
+                      (let [all (String.append (Net.Bytes.zeros 32) &(String.slice s (+ at 16) (+ at (+ 16 n))))]
+                        (do (Salsa.xor! &(stream k s nonce) &all) (Maybe.Just (String.slice &all 32 (+ 32 n))))))))))))))

@@ -1,0 +1,132 @@
+; The same app on macOS and Linux: the sockets that tail.slarp has no idea of. SlarpOS is slarpos/apps/tailnet.slarp. Here it is
+; to let a new machine in before there is a card for it (slarpos/build.slarp), and to try things without a Pi.
+(include "std.slarp")
+(include "process.slarp")
+(include-safe "tail.slarp")
+
+(defmodule Host
+  (register c-uname (Fn [(Ptr Byte)] Int32) "uname")
+  (register c-socket (Fn [Int32 Int32 Int32] Int32) "socket")
+  (register c-connect (Fn [Int32 (Ptr Byte) UInt32] Int32) "connect")
+  (register c-bind (Fn [Int32 (Ptr Byte) UInt32] Int32) "bind")
+  (register c-setsockopt (Fn [Int32 Int32 Int32 (Ptr Int32) UInt32] Int32) "setsockopt")
+  (register c-getsockname (Fn [Int32 (Ptr Byte) (Ptr Int32)] Int32) "getsockname")
+  (register c-recvfrom (Fn [Int32 (Ptr Byte) Int Int32 (Ptr Byte) (Ptr Int32)] Int) "recvfrom")
+  (register c-sendto (Fn [Int32 (Ptr Byte) Int Int32 (Ptr Byte) UInt32] Int) "sendto")
+  (register c-poll (Fn [(Ptr Int32) Int Int32] Int32) "poll")
+  (register c-signal (Fn [Int32 (Ptr Byte)] (Ptr Byte)) "signal")
+  (register c-gettimeofday (Fn [(Ptr Int) (Ptr Byte)] Int32) "gettimeofday")
+  (register c-getentropy (Fn [(Ptr Byte) Int] Int32) "getentropy")
+
+  (def names (static Byte 4096))
+  (sig is-mac (Fn [] Bool))
+  (defn is-mac [] (do (c-uname names) (= (Pointer.get names 0) \D)))
+  (def clock (static Int 2))
+  (sig now (Fn [] Int))                ; microseconds
+  (defn now [] (do (Pointer.set! clock 1 0) (c-gettimeofday clock (Pointer.null))
+                   (+ (* 1000000 (Pointer.get clock 0)) (cast Int (cast Int32 (Pointer.get clock 1))))))
+  (def chance (static Byte 8))
+  (sig dice (Fn [] Int))
+  (defn dice []
+    (let [n 0]
+      (do (when (/= (c-getentropy chance 8) 0i32) (panic "no random numbers"))
+          (for [i 0 8] (set! n (bit-or (bit-shift-left n 8) (Byte.to-int (Pointer.get chance i))))) n)))
+
+  (def room (static Byte 65536))
+  (sig copied (Fn [Int] (Array Byte)))
+  (defn copied [n] (let [s (Net.Bytes.zeros (Int.max 0 n))] (do (for [i 0 n] (Array.aset! &s i (Pointer.get room i))) s)))
+
+  ; An address as the system wants it.
+  (def place (static Byte 16))
+  (def size (static Int32 1))
+  (sig aim! (Fn [Int Int] Unit))
+  (defn aim! [ip port]
+    (do (for [i 0 16] (Pointer.set! place i 0u8))
+        (if (is-mac) (do (Pointer.set! place 0 16u8) (Pointer.set! place 1 2u8)) (Pointer.set! place 0 2u8))
+        (Pointer.set! place 2 (cast Byte (bit-and (bit-shift-right port 8) 255))) (Pointer.set! place 3 (cast Byte (bit-and port 255)))
+        (for [i 0 4] (Pointer.set! place (+ 4 i) (cast Byte (bit-and (bit-shift-right ip (- 24 (* 8 i))) 255))))))
+  (sig seen-ip (Fn [] Int))
+  (defn seen-ip [] (let [n 0] (do (for [i 0 4] (set! n (+ (* n 256) (Byte.to-int (Pointer.get place (+ 4 i)))))) n)))
+  (sig seen-port (Fn [] Int))
+  (defn seen-port [] (+ (* 256 (Byte.to-int (Pointer.get place 2))) (Byte.to-int (Pointer.get place 3))))
+
+  ; The address that this machine has for the rest of the world: nothing is sent to find that out.
+  (sig own-ip (Fn [] Int))
+  (defn own-ip []
+    (let [fd (c-socket 2i32 2i32 0i32)]
+      (do (aim! 0x08080808 53)
+          (let [there (c-connect fd place 16u32)]
+            (do (Pointer.set! size 0 16i32) (c-getsockname fd place size) (os-close (cast Int fd)) (if (= there 0i32) (seen-ip) 0))))))
+  (sig own-dns (Fn [] Int))
+  (defn own-dns []
+    (match (read-file "/etc/resolv.conf")
+      (Maybe.Nothing) 0
+      (Maybe.Just s) (let [found 0 word (Bits.str "nameserver ")]
+                       (do (foreach [l &(String.split &s \newline)]
+                             (when (and (= found 0) (String.at l 0 &word)) (set! found (Int.max 0 (Ip.parse &(String.slice l 11 (Array.length l)) 0)))))
+                           found))))
+
+  (sig udp (Fn [Int] Int32))
+  (defn udp [port] (let [fd (c-socket 2i32 2i32 0i32)] (do (aim! 0 port) (if (= (c-bind fd place 16u32) 0i32) fd (do (os-close (cast Int fd)) -1i32)))))
+  ; A connection, or -1. This waits, but not longer than five seconds.
+  (def option (static Int32 4))
+  (sig dial (Fn [Int Int] Int32))
+  (defn dial [ip port]
+    (let [fd (c-socket 2i32 1i32 0i32)]
+      (do (for [i 0 4] (Pointer.set! option i 0i32)) (Pointer.set! option 0 5i32)
+          (if (is-mac) (c-setsockopt fd 6i32 32i32 option 4u32) (c-setsockopt fd 1i32 21i32 option 16u32))
+          (aim! ip port)
+          (if (= (c-connect fd place 16u32) 0i32) fd (do (os-close (cast Int fd)) -1i32)))))
+
+  (def polls (static Int32 6))
+  (sig came (Fn [Int] Bool))
+  (defn came [i] (> (bit-shift-right (cast UInt32 (Pointer.get polls (+ 1 (* 2 i)))) 16u32) 0u32))
+  (sig at-once (Fn [] Int32))
+  (defn at-once [] (if (is-mac) 128i32 64i32))
+
+  ; Be that machine, until `enough` says so. It is asked after everything that happens.
+  (sig run (Fn [Conf.Conf Int (Ref (Fn [(Ref Tail.Tail) Int] Bool))] Int))
+  (defn run [conf port enough]
+    (let [t (Tail.make conf port (fn [] (dice)) (now)) u (udp port) fds [-1i32 -1i32] going true looked 0]
+      (if (< u 0i32) (do (eprint "tailnet: somebody else has the port for UDP\n") 1)
+        (do (c-signal 13i32 (Pointer.at Byte 1))         ; who hangs up is no reason to die
+            (while going
+              (do (when (>= (now) looked) (do (Tail.here! &t (own-ip) (own-dns) (now)) (set! looked (+ (now) 10000000))))
+                  (Tail.tick! &t (now))
+                  (for [k 0 2]
+                    (let [fd @(Array.nth &fds k) out (Tail.outbox &t k)]
+                      (cond (and (< fd 0i32) (Tail.wants &t k))
+                            (let [new (dial (Tail.to-ip &t k) (Tail.to-port &t k))]
+                              (if (< new 0i32) (Tail.down! &t k (now)) (do (Array.aset! &fds k new) (Tail.up! &t k (now)))))
+                            (and (>= fd 0i32) (not (Tail.wants &t k))) (do (os-close (cast Int fd)) (Array.aset! &fds k -1i32))
+                            (and (>= fd 0i32) (> (Pile.count out) 0))
+                            (let [n (c-sendto fd (Array.unsafe-raw (Pile.bytes out)) (Pile.count out) (at-once) (Pointer.null) 0u32)] (when (> n 0) (Pile.drop! out n)))
+                            ())))
+                  (let [more true]
+                    (while more
+                      (let [s (Tail.datagram &t)]
+                        (if (= (Array.length &s) 0) (set! more false)
+                          (do (aim! (Net.Bytes.get4 &s 0) (Net.Bytes.get2 &s 4))
+                              (c-sendto u (Array.unsafe-raw &(String.slice &s 6 (Array.length &s))) (- (Array.length &s) 6) 0i32 place 16u32)
+                              (Tail.sent! &t))))))
+                  (let [more true]
+                    (while more (let [s (Tail.line! &t)] (if (= (Array.length &s) 0) (set! more false) (do (print "tailnet: ") (String.print &s) (println ""))))))
+                  (if (enough &t (now)) (set! going false)
+                    (do (Pointer.set! polls 0 u) (Pointer.set! polls 1 1i32)
+                        (for [k 0 2]
+                          (do (Pointer.set! polls (+ 2 (* 2 k)) @(Array.nth &fds k))
+                              (Pointer.set! polls (+ 3 (* 2 k)) (if (> (Pile.count (Tail.outbox &t k)) 0) 5i32 1i32))))
+                        (c-poll polls 3 (cast Int32 (Int.max 0 (Int.min 1000 (/ (+ 999 (- (Int.min (Tail.next &t) (+ (now) 1000000)) (now))) 1000)))))
+                        (when (came 0)
+                          (do (Pointer.set! size 0 16i32)
+                              (let [n (c-recvfrom u room 65536 (at-once) place size)] (when (> n 0) (Tail.packet! &t (seen-ip) (seen-port) &(copied n) (now))))))
+                        (for [k 0 2]
+                          (let [fd @(Array.nth &fds k)]
+                            (when (and (>= fd 0i32) (came (+ k 1)))
+                              (let [n (c-recvfrom fd room 65536 (at-once) (Pointer.null) (Pointer.null))]
+                                (cond (> n 0) (Tail.feed! &t k &(copied n) (now))
+                                      (or (= n 0) (/= (bit-and (Pointer.get polls (+ 3 (* 2 k))) (cast Int32 0x180000)) 0i32)) (do (os-close (cast Int fd)) (Array.aset! &fds k -1i32) (Tail.down! &t k (now)))
+                                      ())))))))))
+            (for [k 0 2] (when (>= @(Array.nth &fds k) 0i32) (do (os-close (cast Int @(Array.nth &fds k))) ())))
+            (os-close (cast Int u))
+            0)))))

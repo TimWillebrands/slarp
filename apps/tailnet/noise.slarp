@@ -1,0 +1,85 @@
+; The handshake that WireGuard and the control server of Tailscale share: Noise IK with X25519, ChaCha20-Poly1305 and BLAKE2s.
+; Who starts knows the public key of the other, and says who it is under a key that only that one can work out.
+(include-safe "chacha.slarp")
+(include-safe "blake.slarp")
+(include-safe "curve.slarp")
+
+(defmodule Hand
+  ; What both have said so far, and what they know. Both change in place, 32 bytes each.
+  (deftype Hand [hash (Array Byte) chain (Array Byte)])
+  (private first)
+  (sig blank (Fn [] Hand))
+  (defn blank [] (Hand.init (Net.Bytes.zeros 32) (Net.Bytes.zeros 32)))
+  (sig start! (Fn [(Ref Hand) (Ref (Array Byte)) (Ref (Array Byte))] Unit))
+  (defn start! [h name prologue]
+    (let [n (Blake.of &[name])]
+      (do (Bits.copy! (Hand.chain h) 0 &n 0 32) (Bits.copy! (Hand.hash h) 0 &n 0 32) (mix! h prologue))))
+  (sig mix! (Fn [(Ref Hand) (Ref (Array Byte))] Unit))
+  (defn mix! [h s] (let [n (Blake.of &[(Hand.hash h) s])] (Bits.copy! (Hand.hash h) 0 &n 0 32)))
+  ; Something new that both know goes in the chain. What comes out are 64 more bytes, that are used once.
+  (sig learn! (Fn [(Ref Hand) (Ref (Array Byte))] (Array Byte)))
+  (defn learn! [h s] (let [k (Blake.keys (Hand.chain h) s)] (do (Bits.copy! (Hand.chain h) 0 &k 0 32) (String.slice &k 32 96))))
+  ; The same with what comes of a secret and a public key. [] if that is nothing.
+  (sig agree! (Fn [(Ref Hand) (Ref (Array Byte)) (Ref (Array Byte))] (Array Byte)))
+  (defn agree! [h secret public]
+    (match (Curve.shared secret public) (Maybe.Nothing) (the (Array Byte) []) (Maybe.Just s) (first &(learn! h &s))))
+  (sig first (Fn [(Ref (Array Byte))] (Array Byte)))
+  (defn first [k] (String.slice k 0 32))
+
+  (sig seal! (Fn [(Ref Hand) (Ref (Array Byte)) (Ref (Array Byte))] (Array Byte)))
+  (defn seal! [h key text] (let [s (Aead.seal key &(Aead.counted 0) (Hand.hash h) text)] (do (mix! h &s) s)))
+  (sig open! (Fn [(Ref Hand) (Ref (Array Byte)) (Ref (Array Byte)) Int Int] (Maybe (Array Byte))))
+  (defn open! [h key s at n]
+    (if (/= (Array.length key) 32) (Maybe.Nothing)
+      (let [text (Aead.open key &(Aead.counted 0) (Hand.hash h) s at n)] (do (mix! h &(String.slice s at (+ at n))) text)))))
+
+; What goes between us and the control server: pieces of at most 4096 bytes, each sealed.
+(defmodule Line
+  (deftype Line [hand Hand.Hand mine (Array Byte) send (Array Byte) receive (Array Byte) sent Int received Int])
+  (def version 131)                    ; of the protocol. What that means is in tailcfg.go of Tailscale
+  (def most 4077)
+  (sig blank (Fn [] Line))
+  (defn blank [] (Line.init (Hand.blank) (Net.Bytes.zeros 32) (Net.Bytes.zeros 32) (Net.Bytes.zeros 32) 0 0))
+
+  ; The first message, 101 bytes. `machine` is our secret, and `server` the public key of the other.
+  (sig hello! (Fn [(Ref Line) (Ref (Array Byte)) (Ref (Array Byte)) (Ref (Array Byte))] (Array Byte)))
+  (defn hello! [l machine server new]
+    (let [h (Line.hand l) e (Curve.public new)]
+      (do (Bits.copy! (Line.mine l) 0 new 0 32)
+          (Line.set-sent! l 0) (Line.set-received! l 0)
+          (Hand.start! h &(Bits.str "Noise_IK_25519_ChaChaPoly_BLAKE2s") &(String.append (Bits.str "Tailscale Control Protocol v") &(Int.to-string version)))
+          (Hand.mix! h server)
+          (Hand.mix! h &e)
+          (let [k (Hand.agree! h new server) who (Hand.seal! h &k &(Curve.public machine))
+                k2 (Hand.agree! h machine server) end (Hand.seal! h &k2 &(the (Array Byte) []))
+                head [0u8 (cast Byte version) 1u8 0u8 96u8]]
+            (Bits.joined &[&head &e &who &end])))))
+
+  ; Its answer: 48 bytes of s from `at` on. False if it is not who we think.
+  (sig greeted! (Fn [(Ref Line) (Ref (Array Byte)) (Ref (Array Byte)) Int] Bool))
+  (defn greeted! [l machine s at]
+    (let [h (Line.hand l) e (String.slice s at (+ at 32))]
+      (do (Hand.mix! h &e)
+          (Hand.agree! h (Line.mine l) &e)
+          (let [k (Hand.agree! h machine &e)]
+            (match (Hand.open! h &k s (+ at 32) 16)
+              (Maybe.Nothing) false
+              (Maybe.Just _)
+              (let [keys (Blake.keys (Hand.Hand.chain h) &(the (Array Byte) []))]
+                (do (Bits.copy! (Line.send l) 0 &keys 0 32) (Bits.copy! (Line.receive l) 0 &keys 32 32) (Bits.fill! (Line.mine l)) true)))))))
+
+  (sig seal! (Fn [(Ref Line) (Ref (Array Byte))] (Array Byte)))
+  (defn seal! [l s]
+    (let [all (the (Array Byte) []) at 0 n (Array.length s)]
+      (do (while (< at n)
+            (let [size (Int.min most (- n at)) piece (Aead.seal (Line.send l) &(Aead.counted-high @(Line.sent l)) &(the (Array Byte) []) &(String.slice s at (+ at size)))
+                  long (+ size 16)]
+              (do (set! all (String.append all &[4u8 (cast Byte (/ long 256)) (cast Byte long)]))
+                  (set! all (String.append all &piece))
+                  (Line.set-sent! l (+ @(Line.sent l) 1))
+                  (set! at (+ at size)))))
+          all)))
+  (sig open! (Fn [(Ref Line) (Ref (Array Byte)) Int Int] (Maybe (Array Byte))))
+  (defn open! [l s at n]
+    (let [text (Aead.open (Line.receive l) &(Aead.counted-high @(Line.received l)) &(the (Array Byte) []) s at n)]
+      (do (Line.set-received! l (+ @(Line.received l) 1)) text))))

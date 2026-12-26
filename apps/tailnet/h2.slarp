@@ -1,0 +1,80 @@
+; As much of HTTP/2 (RFC 9113) as it takes to ask a server something: a request with a body, and the frames that come back.
+(include-safe "bits.slarp")
+
+(defmodule H2
+  (private frame name-value)
+  (deftype Frame [kind Int flags Int stream Int size Int])         ; as it is in the 9 bytes before what is in it
+  (def data 0)
+  (def headers 1)
+  (def reset 3)
+  (def settings 4)
+  (def ping 6)
+  (def away 7)
+  (def ends 1)                         ; the flag for the last one of a stream
+  (def window 0x1000000)               ; how much may be on its way to us
+
+  (sig frame (Fn [Int Int Int (Ref (Array Byte))] (Array Byte)))
+  (defn frame [kind flags stream s]
+    (let [head (Net.Bytes.zeros 9) n (Array.length s)]
+      (do (Net.Bytes.put! &head 0 (bit-shift-right n 16)) (Net.Bytes.put2! &head 1 n) (Net.Bytes.put! &head 3 kind) (Net.Bytes.put! &head 4 flags)
+          (Net.Bytes.put4! &head 5 stream)
+          (String.append head s))))
+  (sig four (Fn [Int] (Array Byte)))
+  (defn four [n] (let [s (Net.Bytes.zeros 4)] (do (Net.Bytes.put4! &s 0 n) s)))
+
+  ; What a connection begins with: no streams that the server starts, and much room.
+  (sig hello (Fn [] (Array Byte)))
+  (defn hello []
+    (let [set (Net.Bytes.zeros 12)]
+      (do (Net.Bytes.put2! &set 0 2) (Net.Bytes.put2! &set 6 4) (Net.Bytes.put4! &set 8 window)
+          (Bits.joined &[&(Bits.lines "PRI * HTTP/2.0\n\nSM\n\n") &(frame settings 0 0 &set) &(frame 8 0 0 &(four window))]))))
+
+  ; So much was read: the server can send as much again. In the stream as well, unless that is 0.
+  (sig more (Fn [Int Int] (Array Byte)))
+  (defn more [stream n]
+    (if (= n 0) (the (Array Byte) [])
+      (String.append (frame 8 0 0 &(four n)) &(if (= stream 0) (the (Array Byte) []) (frame 8 0 stream &(four n))))))
+  (sig answer (Fn [(Ref Frame) (Ref (Array Byte))] (Array Byte)))
+  (defn answer [f s]                   ; to its settings, or to a ping
+    (cond (= (bit-and @(Frame.flags f) 1) 1) (the (Array Byte) [])
+          (= @(Frame.kind f) settings) (frame settings 1 0 &(the (Array Byte) []))
+          (= @(Frame.kind f) ping) (frame ping 1 0 s)
+          (the (Array Byte) [])))
+
+  ; One header: `name` is a byte or two that stand for it in the table of RFC 7541.
+  (sig name-value (Fn [(Array Byte) (Ref (Array Byte))] (Array Byte)))
+  (defn name-value [name s] (String.append (Array.push-back name (cast Byte (Int.min 126 (Array.length s)))) &(String.slice s 0 (Int.min 126 (Array.length s)))))
+
+  (sig post (Fn [Int (Ref (Array Byte)) (Ref (Array Byte)) (Ref (Array Byte))] (Array Byte)))
+  (defn post [stream host path body]
+    (let [head (Bits.joined &[&[(cast Byte 0x83) (cast Byte 0x87)] &(name-value [1u8] host) &(name-value [4u8] path)
+                              &(name-value [15u8 16u8] &(Bits.str "application/json")) &(name-value [15u8 13u8] &(Int.to-string (Array.length body)))])
+          all (frame headers 4 stream &head) at 0 n (Array.length body)]
+      (do (while (< at n)
+            (let [till (Int.min n (+ at 16384))]
+              (do (set! all (String.append all &(frame data (if (= till n) ends 0) stream &(String.slice body at till)))) (set! at till))))
+          all)))
+
+  ; The frame that s begins with, if all of it is there. What is in it comes after 9 bytes. A size of -1 is one that is too large.
+  (sig parse (Fn [(Ref (Array Byte)) Int] (Maybe Frame)))
+  (defn parse [s have]
+    (if (< have 9) (Maybe.Nothing)
+      (let [size (bit-or (bit-shift-left (Net.Bytes.get s 0) 16) (Net.Bytes.get2 s 1)) f (Frame.init (Net.Bytes.get s 3) (Net.Bytes.get s 4) (bit-and (Net.Bytes.get4 s 5) 0x7fffffff) size)]
+        (cond (> size 16384) (Maybe.Just (Frame.set-size f -1)) (< have (+ size 9)) (Maybe.Nothing) (Maybe.Just f)))))
+
+  ; The status is always the first header. 0 if it is written in a way that is not in here.
+  (sig status (Fn [(Ref (Array Byte))] Int))
+  (defn status [s]
+    (let [i 0 n (Array.length s) at (fn [k] (if (< k (Array.length s)) (cast Int @(Array.nth s k)) 0))]
+      (do (while (and (< i n) (= (bit-and (at i) 0xe0) 0x20)) (set! i (+ i 1)))
+          (let [b (at i) long (at (+ i 1)) three (fn [a b c] (+ (* 100 a) (+ (* 10 b) c)))]
+            (cond (= b 0x88) 200 (= b 0x89) 204 (= b 0x8a) 206 (= b 0x8b) 304 (= b 0x8c) 400 (= b 0x8d) 404 (= b 0x8e) 500
+                  (and (or (= b 0x48) (or (= b 0x08) (= b 0x18))) (= long 3)) (three (- (at (+ i 2)) 48) (- (at (+ i 3)) 48) (- (at (+ i 4)) 48))
+                  (and (or (= b 0x48) (or (= b 0x08) (= b 0x18))) (= (bit-and long 0x80) 0x80))
+                  (let [bits (bit-or (bit-shift-left (at (+ i 2)) 16) (bit-or (bit-shift-left (at (+ i 3)) 8) (at (+ i 4)))) used 0 all 0]
+                    (do (for [k 0 3]       ; 0, 1 and 2 take five bits there, and the other digits six
+                          (let [five (bit-and (bit-shift-right bits (- 19 used)) 31)]
+                            (if (< five 3) (do (set! all (+ (* 10 all) five)) (set! used (+ used 5)))
+                              (do (set! all (+ (* 10 all) (- (bit-and (bit-shift-right bits (- 18 used)) 63) 22))) (set! used (+ used 6))))))
+                        all))
+                  0))))))

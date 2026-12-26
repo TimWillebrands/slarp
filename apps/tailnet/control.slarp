@@ -1,0 +1,287 @@
+; The control server: who we are, and in return the list of the others. One connection that stays: HTTP that becomes Noise,
+; with HTTP/2 in it. This never waits. It gets what came in, and leaves what has to go out in `out`.
+(include-safe "map.slarp")
+(include-safe "h2.slarp")
+
+; What this machine is, from the file that was made for it.
+(defmodule Conf
+  (deftype Conf [machine (Array Byte) node (Array Byte) disco (Array Byte)      ; secrets
+                 server (Array Byte)                                            ; the public key of the control server
+                 host (Array Byte) port Int name (Array Byte) auth (Array Byte)])
+  ; What is behind this word at the start of a line.
+  (sig line (Fn [(Ref (Array Byte)) (Ptr Byte)] (Array Byte)))
+  (defn line [text word]
+    (let [found (the (Array Byte) []) want (Array.push-back (Bits.str word) \space) n (Array.length &want)]
+      (do (foreach [l &(String.split text \newline)] (when (String.at l 0 &want) (set! found (String.slice l n (Array.length l))))) found)))
+  ; Nothing if something is missing.
+  (sig parse (Fn [(Ref (Array Byte)) (Ref (Fn [] Int))] (Maybe Conf)))
+  (defn parse [text dice]
+    (let [key (fn [word] (Bits.of-hex &(line text word) 0 32)) machine (key "machine-key") node (key "node-key") server (key "control-key")
+          where (line text "control") colon (String.find &where &[\:] 0) host (if (< colon 0) @&where (String.slice &where 0 colon))
+          name (line text "name") good (fn [s] (= (Array.length s) 32))]
+      (if (and (and (good &machine) (good &node)) (and (good &server) (> (Array.length &host) 0)))
+        (Maybe.Just (Conf.init machine node (Bits.random dice 32) server host (Ip.port &where 80)
+                               (if (= (Array.length &name) 0) (Bits.str "slarpos") name) (line text "auth-key")))
+        (Maybe.Nothing)))))
+
+; What we know about ourselves and tell the others.
+(defmodule Me
+  (deftype Me [port Int local Int public Int public-port Int relay Int clock Int])   ; clock: microseconds since 1970, minus ours. 0 if we do not know
+  (def port 41641)                     ; for UDP, if nobody else on this machine has it
+  (sig make (Fn [Int] Me))
+  (defn make [port] (Me.init port 0 0 0 0 0)))
+
+(defmodule Control
+  (deftype Stage Rest Dial Upgrade Greet Ask Follows)        ; Follows: we get the list, and all that changes in it
+  (deftype Control [stage Stage at Int tries Int             ; when to do something, in this stage
+                    raw Pile.Pile plain Pile.Pile body Pile.Pile answer Pile.Pile out Pile.Pile
+                    line Line.Line early Bool challenge (Array Byte) challenged Bool
+                    next Int register Int follow Int update Int        ; streams
+                    refused Int                                        ; the status of a request that the server did not take
+                    url Pile.Pile known Bool                           ; where somebody has to log in. Known: this machine was let in
+                    changed Bool changed-at Int heard Int
+                    messages Int])
+  (private send! ask! node-text host-info ends-text fail! data! message! registered! early! frames! control-time number)
+  (def second 1000000)
+  (def silence 130000000)              ; the server says something each minute
+
+  (sig make (Fn [Int] Control))
+  (defn make [now]
+    (Control.init (Stage.Rest) now 0 (Pile.make 32768) (Pile.make 65536) (Pile.make 2097152) (Pile.make 65536) (Pile.make 65536)
+                  (Line.blank) false (Net.Bytes.zeros 32) false 1 0 0 0 0 (Pile.make 512) false true 0 now 0))
+
+  (sig rests (Fn [(Ref Control)] Bool))
+  (defn rests [c] (match-ref (Control.stage c) (Stage.Rest) true _ false))
+  (sig follows (Fn [(Ref Control)] Bool))
+  (defn follows [c] (match-ref (Control.stage c) (Stage.Follows) true _ false))
+  (sig wants (Fn [(Ref Control)] Bool))
+  (defn wants [c] (not (rests c)))
+  (sig say! (Fn [(Ref Queue.Queue) (Ref (Array (Ref (Array Byte))))] Unit))
+  (defn say! [news parts] (do (Queue.push! news &(Bits.joined parts)) ()))
+
+  ; It did not work, or it is over. Try again after 1, 2, 4 and at most 32 seconds.
+  (sig fail! (Fn [(Ref Control) (Ref Queue.Queue) (Ref (Array Byte)) Int] Unit))
+  (defn fail! [c news why now]
+    (when (wants c)
+      (do (say! news &[&(Bits.str "control: ") why])
+          (Control.set-stage! c (Stage.Rest))
+          (Control.set-at! c (+ now (bit-shift-left second (Int.min 5 @(Control.tries c)))))
+          (Control.set-tries! c (+ @(Control.tries c) 1)))))
+  ; The connection ended.
+  (sig down! (Fn [(Ref Control) (Ref Queue.Queue) Int] Unit))
+  (defn down! [c news now] (fail! c news &(Bits.str "the connection ended") now))
+
+  (sig tick! (Fn [(Ref Control) (Ref Conf.Conf) (Ref Me.Me) (Ref Queue.Queue) Int] Unit))
+  (defn tick! [c conf me news now]
+    (match-ref (Control.stage c)
+      (Stage.Rest) (when (and (>= now @(Control.at c)) (/= @(Me.Me.local me) 0))
+                     (do (foreach [p &[(Control.raw c) (Control.plain c) (Control.body c) (Control.answer c) (Control.out c)]] (Pile.clear! @p))
+                         (Control.set-stage! c (Stage.Dial)) (Control.set-at! c (+ now (* 20 second)))))
+      (Stage.Follows) (cond (>= now (+ @(Control.heard c) silence)) (fail! c news &(Bits.str "the server is silent") now)
+                            (and @(Control.changed c) (>= now @(Control.changed-at c)))
+                            (do (Control.set-changed! c false) (Control.set-changed-at! c (+ now (* 5 second)))
+                                (Control.set-update! c (ask! c conf "/machine/map" &(update-text conf me))))
+                            ())
+      (Stage.Ask) (when (and (>= now @(Control.at c)) (= (Pile.count (Control.url c)) 0)) (fail! c news &(Bits.str "no answer") now))
+      _ (when (>= now @(Control.at c)) (fail! c news &(Bits.str "no answer") now))))
+  (sig moment (Fn [(Ref Control)] Int))
+  (defn moment [c]
+    (match-ref (Control.stage c)
+      (Stage.Follows) (Int.min (+ @(Control.heard c) silence) (if @(Control.changed c) @(Control.changed-at c) Net.never))
+      _ @(Control.at c)))
+
+  ; We are somewhere else, or have another relay.
+  (sig changed! (Fn [(Ref Control)] Unit))
+  (defn changed! [c] (Control.set-changed! c true))
+
+  ; ------------------------------------------------------------ what we say
+
+  (sig send! (Fn [(Ref Control) (Ref (Array Byte))] Unit))
+  (defn send! [c s] (do (Pile.add! (Control.out c) &(Line.seal! (Control.line c) s)) ()))
+  (sig ask! (Fn [(Ref Control) (Ref Conf.Conf) (Ptr Byte) (Ref (Array Byte))] Int))
+  (defn ask! [c conf path body]
+    (let [stream @(Control.next c)] (do (Control.set-next! c (+ stream 2)) (send! c &(H2.post stream (Conf.Conf.host conf) &(Bits.str path) body)) stream)))
+
+  ; The connection is there: the first message.
+  (sig up! (Fn [(Ref Control) (Ref Conf.Conf) (Ref (Fn [] Int)) Int] Unit))
+  (defn up! [c conf dice now]
+    (let [hello (Line.hello! (Control.line c) (Conf.Conf.machine conf) (Conf.Conf.server conf) &(Bits.random dice 32))]
+      (do (Pile.add! (Control.out c) &(Bits.joined &[&(Bits.lines "POST /ts2021 HTTP/1.1\nHost: ") (Conf.Conf.host conf)
+            &(Bits.lines "\nUpgrade: tailscale-control-protocol\nConnection: Upgrade\nContent-Length: 0\nX-Tailscale-Handshake: ") &(Bits.base64 &hello) &(Bits.lines "\n\n")]))
+          (Control.set-stage! c (Stage.Upgrade)) (Control.set-at! c (+ now (* 15 second)))
+          (Control.set-early! c false) (Control.set-challenged! c false)
+          (Control.set-next! c 1) (Control.set-register! c 0) (Control.set-follow! c 0) (Control.set-update! c 0) (Control.set-refused! c 0))))
+
+  (sig key-text (Fn [(Ptr Byte) (Ref (Array Byte))] (Array Byte)))
+  (defn key-text [kind key] (Bits.joined &[&(Bits.str "\"") &(Bits.str kind) &(Bits.str ":") &(Bits.hex key) &(Bits.str "\"")]))
+  (sig node-text (Fn [(Ref Conf.Conf)] (Array Byte)))
+  (defn node-text [conf]
+    (Bits.joined &[&(Bits.str "{\"Version\":") &(Int.to-string Line.version) &(Bits.str ",\"NodeKey\":") &(key-text "nodekey" &(Curve.public (Conf.Conf.node conf)))]))
+  (sig host-info (Fn [(Ref Conf.Conf) (Ref Me.Me)] (Array Byte)))
+  (defn host-info [conf me]
+    (Bits.joined &[&(Bits.str ",\"Hostinfo\":{\"OS\":\"slarpos\",\"Hostname\":\"") (Conf.Conf.name conf)
+                   &(Bits.str "\",\"GoArch\":\"arm64\",\"NetInfo\":{\"WorkingUDP\":true,\"PreferredDERP\":") &(Int.to-string @(Me.Me.relay me)) &(Bits.str "}}")]))
+  (sig map-text (Fn [(Ref Conf.Conf) (Ref Me.Me)] (Array Byte)))
+  (defn map-text [conf me]
+    (Bits.joined &[&(node-text conf) &(Bits.str ",\"DiscoKey\":") &(key-text "discokey" &(Curve.public (Conf.Conf.disco conf))) &(host-info conf me)
+                   &(Bits.str ",\"KeepAlive\":true,\"Compress\":\"\"")]))
+  (sig ends-text (Fn [(Ref Me.Me)] (Array Byte)))
+  (defn ends-text [me]
+    (let [one (fn [ip port] (Bits.joined &[&(Bits.str "\"") &(Net.Bytes.ip-text ip) &(Bits.str ":") &(Int.to-string port) &(Bits.str "\"")]))
+          public (/= @(Me.Me.public me) 0)]
+      (Bits.joined &[&(Bits.str ",\"Endpoints\":[") &(one @(Me.Me.local me) @(Me.Me.port me)) &(Bits.str (if public "," "")) &(if public (one @(Me.Me.public me) @(Me.Me.public-port me)) (the (Array Byte) []))
+                     &(Bits.str (if public "],\"EndpointTypes\":[1,2]" "],\"EndpointTypes\":[1]"))])))
+  (sig update-text (Fn [(Ref Conf.Conf) (Ref Me.Me)] (Array Byte)))
+  (defn update-text [conf me] (Bits.joined &[&(map-text conf me) &(ends-text me) &(Bits.str ",\"OmitPeers\":true,\"Stream\":false}")]))
+
+  (sig register! (Fn [(Ref Control) (Ref Conf.Conf) (Ref Me.Me)] Unit))
+  (defn register! [c conf me]
+    (let [text (String.append (node-text conf) &(host-info conf me)) url (Control.url c) key (Conf.Conf.auth conf)]
+      (do (cond (> (Pile.count url) 0) (set! text (String.append text &(Bits.joined &[&(Bits.str ",\"Followup\":\"") &(Pile.look url 512) &(Bits.str "\"")])))
+                (> (Array.length key) 0) (set! text (String.append text &(Bits.joined &[&(Bits.str ",\"Auth\":{\"AuthKey\":\"") key &(Bits.str "\"}")])))
+                ())
+          (when @(Control.challenged c)
+            (match (Curve.shared (Conf.Conf.node conf) (Control.challenge c))
+              (Maybe.Nothing) ()
+              (Maybe.Just s) (set! text (String.append text &(Bits.joined &[&(Bits.str ",\"NodeKeyChallengeResponse\":") &(key-text "chalresp" &s)])))))
+          (Pile.clear! (Control.answer c))
+          (Control.set-register! c (ask! c conf "/machine/register" &(Array.push-back text \}))))))
+
+  ; ------------------------------------------------------------ what it says
+
+  (sig feed! (Fn [(Ref Control) (Ref Conf.Conf) (Ref Me.Me) (Ref Map.Map) (Ref Queue.Queue) (Ref (Array Byte)) Int] Unit))
+  (defn feed! [c conf me map news s now]
+    (let [at 0 n (Array.length s) raw (Control.raw c)]
+      (while (and (< at n) (wants c))
+        (let [size (Int.min (- n at) (Pile.room raw))]
+          (do (Pile.add-part! raw s at size)
+              (set! at (+ at size))
+              (pieces! c conf me map news now)
+              (when (and (wants c) (= (Pile.room raw) 0)) (fail! c news &(Bits.str "the server says something that is too long") now)))))))
+
+  (sig pieces! (Fn [(Ref Control) (Ref Conf.Conf) (Ref Me.Me) (Ref Map.Map) (Ref Queue.Queue) Int] Unit))
+  (defn pieces! [c conf me map news now]
+    (let [raw (Control.raw c) going true wrong (fn [why] (fail! c news &(Bits.str why) now))]
+      (do (match-ref (Control.stage c)
+            (Stage.Upgrade)
+            (let [head (Pile.look raw 8192) end (String.find &head &(Bits.lines "\n\n") 0)]
+              (when (>= end 0)
+                (if (String.at &head 9 &(Bits.str "101"))
+                  (do (Pile.drop! raw (+ end 4)) (Control.set-stage! c (Stage.Greet)))
+                  (fail! c news &(String.append (Bits.str "the server refuses: ") &(String.slice &head 0 (Int.max 0 (String.find &head &(Bits.lines "\n") 0)))) now))))
+            _ ())
+          (match-ref (Control.stage c)
+            (Stage.Greet)
+            (when (>= (Pile.count raw) 51)
+              (if (and (= (Net.Bytes.get4 (Pile.bytes raw) 0) (bit-or 0x02003000 (Net.Bytes.get (Pile.bytes raw) 3)))
+                       (Line.greeted! (Control.line c) (Conf.Conf.machine conf) (Pile.bytes raw) 3))
+                (do (Pile.drop! raw 51) (send! c &(H2.hello)) (Control.set-stage! c (Stage.Ask)))
+                (wrong "the server does not have the key that we know")))
+            _ ())
+          (while going
+            (let [b (Pile.bytes raw) n (if (>= (Pile.count raw) 3) (Net.Bytes.get2 b 1) 0)
+                  ready (and (match-ref (Control.stage c) (Stage.Ask) true (Stage.Follows) true _ false) (and (>= (Pile.count raw) 3) (>= (Pile.count raw) (+ n 3))))]
+              (cond (not ready) (set! going false)
+                    (/= (Net.Bytes.get b 0) 4) (do (wrong "the server ends the conversation") (set! going false))
+                    (match (Line.open! (Control.line c) b 3 n)
+                      (Maybe.Nothing) (do (wrong "a message was changed on its way") (set! going false))
+                      (Maybe.Just text)
+                      (do (Pile.drop! raw (+ n 3))
+                          (when (not (Pile.add! (Control.plain c) &text)) (wrong "the server says something that is too long"))
+                          (Control.set-heard! c now)
+                          (when (early! c conf me now) (frames! c conf me map news now))))))))))
+
+  ; Before HTTP/2 begins the server says one thing: a number to prove that we have the key of WireGuard. False if not all of it came.
+  (sig early! (Fn [(Ref Control) (Ref Conf.Conf) (Ref Me.Me) Int] Bool))
+  (defn early! [c conf me now]
+    (let [p (Control.plain c) b (Pile.bytes p) have (Pile.count p) begin (fn [] (do (Control.set-early! c true) (Control.set-at! c (+ now (* 30 second))) (register! c conf me)))]
+      (cond @(Control.early c) true
+            (< have 9) false
+            (not (String.at b 0 &[255u8 255u8 255u8 \T \S])) (do (begin) true)
+            (let [n (Net.Bytes.get4 b 5)]
+              (cond (> n 8192) (do (begin) true)
+                    (< have (+ n 9)) false
+                    (let [text (String.slice b 9 (+ n 9)) key (Json.key &text (Json.field &text (Json.begin &text 0) "nodeKeyChallenge"))]
+                      (do (when (= (Array.length &key) 32) (do (Bits.copy! (Control.challenge c) 0 &key 0 32) (Control.set-challenged! c true)))
+                          (Pile.drop! p (+ n 9)) (begin) true)))))))
+
+  (sig frames! (Fn [(Ref Control) (Ref Conf.Conf) (Ref Me.Me) (Ref Map.Map) (Ref Queue.Queue) Int] Unit))
+  (defn frames! [c conf me map news now]
+    (let [p (Control.plain c) going true]
+      (while going
+        (match (if (wants c) (H2.parse (Pile.bytes p) (Pile.count p)) (Maybe.Nothing))
+          (Maybe.Nothing) (set! going false)
+          (Maybe.Just f)
+          (let [size @(H2.Frame.size &f) kind @(H2.Frame.kind &f) stream @(H2.Frame.stream &f) flags @(H2.Frame.flags &f)
+                last (and (= (bit-and flags 1) 1) (or (= kind H2.data) (= kind H2.headers)))]
+            (if (< size 0) (fail! c news &(Bits.str "the server says something that is too long") now)
+              (let [s (String.slice (Pile.bytes p) 9 (+ size 9))]
+                (do (Pile.drop! p (+ size 9))
+                    (cond (= kind H2.data) (do (send! c &(H2.more (if last 0 stream) size)) (data! c conf me map news stream &s now))
+                          (= kind H2.headers) (let [status (H2.status &s)] (when (and (/= status 200) (/= stream @(Control.update c))) (Control.set-refused! c status)))
+                          (or (= kind H2.settings) (= kind H2.ping)) (send! c &(H2.answer &f &s))
+                          (= kind H2.away) (fail! c news &(Bits.str "the server wants another connection") now)
+                          (and (= kind H2.reset) (/= stream @(Control.update c))) (fail! c news &(Bits.str "the server stopped our question") now)
+                          ())
+                    (when (and last (wants c))
+                      (cond (= stream @(Control.register c)) (registered! c conf me news now)
+                            (= stream @(Control.follow c))
+                            (fail! c news &(if (= @(Control.refused c) 0) (Bits.str "the server ended the list")
+                                             (Bits.joined &[&(Bits.str "no list, but ") &(Int.to-string @(Control.refused c)) &(Bits.str " ") &(Pile.look (Control.body c) 200)])) now)
+                            ()))))))))))
+
+  (sig data! (Fn [(Ref Control) (Ref Conf.Conf) (Ref Me.Me) (Ref Map.Map) (Ref Queue.Queue) Int (Ref (Array Byte)) Int] Unit))
+  (defn data! [c conf me map news stream s now]
+    (cond (= stream @(Control.register c)) (do (Pile.add! (Control.answer c) s) ())
+          (/= stream @(Control.follow c)) ()
+          (not (Pile.add! (Control.body c) s)) (fail! c news &(Bits.str "the list of machines is too long for this app") now)
+          (let [b (Control.body c) going (= @(Control.refused c) 0)]
+            (while going                   ; each message has its length in front
+              (let [n (if (>= (Pile.count b) 4) (Bits.get (Pile.bytes b) 0) 0)]
+                (cond (< (Pile.count b) 4) (set! going false)
+                      (> (+ n 4) (Array.length (Pile.bytes b))) (do (fail! c news &(Bits.str "the list of machines is too long for this app") now) (set! going false))
+                      (< (Pile.count b) (+ n 4)) (set! going false)
+                      (let [text (String.slice (Pile.bytes b) 4 (+ n 4))] (do (Pile.drop! b (+ n 4)) (message! c me map news &text now)))))))))
+
+  (sig number (Fn [(Ref (Array Byte)) Int Int] Int))
+  (defn number [s at n] (Maybe.or (String.to-int &(String.slice s (Int.min at (Array.length s)) (Int.min (+ at n) (Array.length s)))) 0))
+  ; 2026-12-26T19:24:39.123Z as microseconds since 1970, or 0. The date is counted from March, so that a leap day comes last.
+  (sig control-time (Fn [(Ref (Array Byte))] Int))
+  (defn control-time [s]
+    (if (or (< (Array.length s) 20) (/= @(Array.nth s 10) \T)) 0
+      (let [month (number s 5 2) y (- (number s 0 4) (if (<= month 2) 1 0)) m (mod (+ month 9) 12)
+            days (- (+ (+ (* 365 y) (+ (- (/ y 4) (/ y 100)) (/ y 400))) (+ (/ (+ (* 153 m) 2) 5) (- (number s 8 2) 1))) 719468)]
+        (* second (+ (* 86400 days) (+ (* 3600 (number s 11 2)) (+ (* 60 (number s 14 2)) (number s 17 2))))))))
+
+  (sig message! (Fn [(Ref Control) (Ref Me.Me) (Ref Map.Map) (Ref Queue.Queue) (Ref (Array Byte)) Int] Unit))
+  (defn message! [c me map news s now]
+    (let [time (control-time &(Json.text s (Json.field s (Json.begin s 0) "ControlTime"))) before @(Map.Map.ip map) full @(Map.Map.full map)]
+      (do (when (> time 0) (Me.Me.set-clock! me (- time now)))
+          (Map.apply! map s)
+          (Control.set-messages! c (+ @(Control.messages c) 1))
+          (Control.set-tries! c 0)
+          (when (and @(Map.Map.full map) (not full)) (say! news &[&(Bits.str "control: there are more machines or rules than fit. The rest is left out")]))
+          (when (/= before @(Map.Map.ip map))
+            (say! news &[&(Net.Bytes.ip-text @(Map.Map.ip map)) &(Bits.str " is our address on the tailnet of ") &(Pile.look (Map.Map.domain map) 64)])))))
+
+  ; Are we let in?
+  (sig registered! (Fn [(Ref Control) (Ref Conf.Conf) (Ref Me.Me) (Ref Queue.Queue) Int] Unit))
+  (defn registered! [c conf me news now]
+    (let [s (Pile.look (Control.answer c) 65536) top (Json.begin &s 0) error (Json.text &s (Json.field &s top "Error")) url (Json.text &s (Json.field &s top "AuthURL"))
+          fresh (fn [] (do (Pile.clear! (Control.url c)) (Control.set-known! c false)))]
+      (cond (or (/= @(Control.refused c) 0) (< top 0))
+            (do (fresh) (fail! c news &(Bits.joined &[&(Bits.str "the server does not let us in: ") &(Int.to-string @(Control.refused c)) &(Bits.str " ") &(String.slice &s 0 (Int.min 200 (Array.length &s)))]) now))
+            (> (Array.length &error) 0) (do (fresh) (fail! c news &(String.append (Bits.str "the server does not let us in: ") &error) now))
+            (Json.is-true &s (Json.field &s top "NodeKeyExpired"))
+            (do (fresh) (fail! c news &(Bits.str "the key of this machine expired. Make a new image, with a new key") now))
+            (> (Array.length &url) 0)
+            ; The server answers the next question only when somebody did. If it does not wait, we do.
+            (if (String.= &url &(Pile.look (Control.url c) 512)) (fail! c news &(Bits.str "nobody logged in yet") now)
+              (do (Pile.clear! (Control.url c)) (Pile.add! (Control.url c) &url) (say! news &[&(Bits.str "log in to let this machine in: ") &url])
+                  (register! c conf me)))
+            (Json.is-false &s (Json.field &s top "MachineAuthorized"))
+            (fail! c news &(Bits.str "an administrator of the tailnet has to approve this machine") now)
+            (do (Pile.clear! (Control.url c)) (Control.set-known! c true)
+                (Control.set-stage! c (Stage.Follows)) (Control.set-heard! c now) (Control.set-changed! c false)
+                (Control.set-update! c (ask! c conf "/machine/map" &(update-text conf me)))
+                (Control.set-follow! c (ask! c conf "/machine/map" &(String.append (map-text conf me) &(Bits.str ",\"Stream\":true}")))))))))

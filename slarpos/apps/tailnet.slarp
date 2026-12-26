@@ -1,0 +1,120 @@
+; This machine on a tailnet: it logs in as what the file says that it gets as its input, etc/tailnet, and who may connect to it there
+; gets a session, the same as on the network itself. What Tailscale is, is in apps/tailnet, that is safe code and knows nothing of the
+; system. This app has no wire: it asks `net`, with the words of net/mail.slarp, and a `remote` of its own starts the sessions.
+(include "std.slarp")
+(include "../lib/os.slarp")
+(include "net/doors.slarp")
+(include "net/mail.slarp")
+(include-safe "../../apps/tailnet/tail.slarp")
+(use OS)
+
+(def mails 32)                         ; messages of net, and then the others get a turn
+
+; One of the two connections that it makes itself: to the control server, and to the relay.
+(deftype Plug Out (In [End.End End.End]))      ; what comes from there, and what goes to it
+
+(sig say (Fn [(Ref (Array Byte))] Unit))
+(defn say [s] (String.print &(Array.push-back (String.append (String.from-cstr "tailnet: ") s) \newline)))
+
+(sig dial (Fn [(Ref End.End) Int Int] Plug))
+(defn dial [net ip port]
+  (let [until (+ (Clock.now) 1000000)
+        ask (fn [word]
+              (try [ends (End.channel)]
+                (match ends
+                  (End.Ends.Both ours theirs)
+                  (try [n (End.send-by net &(Mail.place word ip port) (End.gift &theirs) until)] (Result.Ok ours)))))]
+    (match (try [in (ask \i) out (ask \o)] (Result.Ok (Plug.In in out)))
+      (Result.Ok plug) plug
+      (Result.Err _) (Plug.Out))))
+
+; Bring what there is for connection k, both ways. What is left of it: Out if it ended or is not wanted.
+(sig serve (Fn [(Ref Tail.Tail) Int Plug (Ref End.End)] Plug))
+(defn serve [t k plug net]
+  (match plug
+    (Plug.Out) (if (not (Tail.wants t k)) (Plug.Out)
+                 (match (dial net (Tail.to-ip t k) (Tail.to-port t k))
+                   (Plug.Out) (do (Tail.down! t k (Clock.now)) (Plug.Out))
+                   (Plug.In in out) (do (Tail.up! t k (Clock.now)) (Plug.In in out))))
+    (Plug.In in out)
+    (let [there true out-of (Tail.outbox t k)]
+      (do (match (End.pull &in Doors.past)
+            (Result.Err why) (set! there (Doors.is-late &why))
+            (Result.Ok s) (if (= (Array.length &s) 0) (set! there false) (Tail.feed! t k &s (Clock.now))))
+          (when (and there (> (Pile.count out-of) 0))
+            (match (Watch.any &[(End.watch-send &out)] Doors.past)
+              (Maybe.Nothing) ()
+              (Maybe.Just _) (match (End.push &out &(Pile.look out-of Doors.piece) (+ (Clock.now) 20000))
+                               (Result.Err why) (set! there (Doors.is-late &why))
+                               (Result.Ok n) (Pile.drop! out-of n))))
+          (cond (not there) (do (Tail.down! t k (Clock.now)) (Plug.Out))
+                (not (Tail.wants t k)) (Plug.Out)
+                (Plug.In in out))))))
+
+; Does it still have to be made?
+(sig dials (Fn [(Ref Tail.Tail) Int (Ref Plug)] Bool))
+(defn dials [t k plug] (match-ref plug (Plug.Out) (Tail.wants t k) _ false))
+(sig watches (Fn [(Ref Tail.Tail) Int (Ref Plug) (Array Watch.Watch)] (Array Watch.Watch)))
+(defn watches [t k plug list]
+  (match-ref plug
+    (Plug.Out) list
+    (Plug.In in out) (let [more (Array.push-back list (End.watch in))]
+                       (if (> (Pile.count (Tail.outbox t k)) 0) (Array.push-back more (End.watch-send out)) more))))
+
+; What net says: Nothing if there is nothing now, and Gone if there never will be.
+(deftype Heard More Nothing Gone)
+(sig hear! (Fn [(Ref Tail.Tail) (Ref End.End)] Heard))
+(defn hear! [t net]
+  (match (End.receive net Doors.past)
+    (Result.Err why) (if (Doors.is-late &why) (Heard.Nothing) (Heard.Gone))
+    (Result.Ok message)
+    (let [text (Message.text &message) n (Array.length text) kind (if (= n 0) 0u8 @(Array.nth text 0))]
+      (do (cond (and (= kind \h) (= n 9)) (Tail.here! t (Net.Bytes.get4 text 1) (Net.Bytes.get4 text 5) (Clock.now))
+                (= kind \u) (let [at 1 going true]
+                              (while going
+                                (match (Mail.packet text at)
+                                  (Maybe.Nothing) (set! going false)
+                                  (Maybe.Just s) (do (set! at (+ (+ at 2) (Array.length &s)))
+                                                     (Tail.packet! t (Net.Bytes.get4 &s 0) (Net.Bytes.get2 &s 4) &(String.slice &s 6 (Array.length &s)) (Clock.now))))))
+                ())
+          (Heard.More)))))
+
+(sig run (Fn [Conf.Conf] Unit))
+(defn run [conf]
+  (let [net (End.mine 8) remote (End.mine 9) t (Tail.make conf Me.port (fn [] (OS.random)) (Clock.now)) doors (Doors.make "tailnet")
+        control (Plug.Out) relay (Plug.Out) waits (the (Array Byte) []) told false going true]
+    (while going
+      (let [left mails]
+        (do (while (> left 0)
+              (match (hear! &t &net) (Heard.More) (set! left (- left 1)) (Heard.Nothing) (set! left 0) (Heard.Gone) (do (set! left 0) (set! going false))))
+            (when going
+              (do (Tail.tick! &t (Clock.now))
+                  (set! control (serve &t 0 control &net))
+                  (set! relay (serve &t 1 relay &net))
+                  (set! doors (Doors.serve doors (Tail.stack &t)))
+                  (match (Doors.news doors (Tail.stack &t) &remote) (Doors.Told.Told d there) (do (set! doors d) (when (not there) (set! going false))))
+                  ; what the sessions said goes into the tunnel
+                  (Tail.tick! &t (Clock.now))
+                  (let [more true] (while more (let [s (Tail.line! &t)] (if (= (Array.length &s) 0) (set! more false) (say &s)))))
+                  ; who is on the tailnet can be reached, so the machine does not have to start again
+                  (when (and (not told) (Tail.works &t))
+                    (match (End.send-by &remote &(String.from-cstr "there") (Gift.none) (+ (Clock.now) 100000)) (Result.Ok _) (set! told true) (Result.Err _) ()))
+                  (let [more true]
+                    (while more
+                      (do (when (= (Array.length &waits) 0) (set! waits (Mail.packets! (Tail.Tail.out &t))))
+                          (if (= (Array.length &waits) 0) (set! more false)
+                            (match (End.send-by &net &waits (Gift.none) (+ (Clock.now) 20000))
+                              (Result.Ok _) (set! waits (the (Array Byte) []))
+                              (Result.Err _) (set! more false))))))
+                  (let [list (watches &t 1 &relay (watches &t 0 &control [(End.watch &net) (End.watch &remote)]))
+                        next (Tail.next &t) dials (or (dials &t 0 &control) (dials &t 1 &relay))]
+                    (do (when (> (Array.length &waits) 0) (set! list (Array.push-back list (End.watch-send &net))))
+                        (match (Watch.any &(Doors.watches &doors (Tail.stack &t) list) (cond dials Doors.past (= next Net.never) 0 (Int.max 1 next)))
+                          (Maybe.Just i) (when (= i 1) (set! going false))
+                          (Maybe.Nothing) ()))))))))))
+
+(defn main []
+  (match (Conf.parse &(read-fd 0) &(fn [] (OS.random)))
+    (Maybe.Nothing) (do (println "tailnet: etc/tailnet does not say who we are. ./slarpos/build.slarp tailnet makes it")
+                        (while true (Clock.sleep (+ (Clock.now) 3600000000))) 1)
+    (Maybe.Just conf) (do (run conf) (println "tailnet: net or remote is gone") 0)))

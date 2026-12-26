@@ -1,0 +1,130 @@
+; Between the connections of a Net.Stack and the apps that use them. For each connection there are two channels: `in` for what
+; comes from the other side, and `out` for what goes to it. For net.slarp and tailnet.slarp.
+(include-safe "../../net/stack.slarp")
+(use OS)
+
+(defmodule Doors
+  ; Our end of a channel, as long as somebody needs it.
+  (deftype Door Shut (Open [End.End]))
+  (deftype Doors [name (Ptr Byte)       ; of the app, for what it prints
+                  ins (Array Door) outs (Array Door)])
+  (private because-of hand-over pull! push! Pair set-in set-out)
+
+  (def past 1)                           ; a moment that went by, for who does not want to wait
+  (def piece 65536)                      ; what one read or write of a channel can take
+
+  (sig make (Fn [(Ptr Byte)] Doors))
+  (defn make [name]
+    (Doors.init name (Array.map &(Array.range 0 Net.Tcp.all) (fn [i] (Door.Shut))) (Array.map &(Array.range 0 Net.Tcp.all) (fn [i] (Door.Shut)))))
+
+  (sig because-of (Fn [(Ref Net.Why)] (Ptr Byte)))
+  (defn because-of [why]
+    (match-ref why
+      (Net.Why.Closed) "closed"
+      (Net.Why.Reset) "the other side cut it off"
+      (Net.Why.Silent) "no answer any more"
+      (Net.Why.Stuck) "the session ended, and the other side does not close"
+      (Net.Why.Dropped) "cut off here"
+      (Net.Why.Moved) "this machine got another address"))
+
+  (sig say (Fn [(Ref Doors) (Ref (Array Byte)) (Ptr Byte)] Unit))
+  (defn say [d who what]
+    (String.print &(Array.push-back (String.append-cstr (String.append (String.append-cstr (String.from-cstr @(Doors.name d)) ": ") who) what) \newline)))
+
+  (sig is-late (Fn [(Ref Problem)] Bool))
+  (defn is-late [why] (match-ref why (Problem.Late) true _ false))
+
+  ; A new connection: `remote` gets the other ends. Its words and the moment are in the contract with it.
+  (deftype Pair (Both [End.End End.End]) Late Gone)
+  (sig hand-over (Fn [(Ref End.End) (Ref (Array Byte))] Pair))
+  (defn hand-over [remote who]
+    (let [until (+ (Clock.now) 1000000)
+          give (fn [word]
+                 (try [ends (End.channel)]
+                   (match ends
+                     (End.Ends.Both ours theirs)
+                     (try [n (End.send-by remote &(String.append (String.from-cstr word) who) (End.gift &theirs) until)]
+                       (Result.Ok ours)))))]
+      (match (try [in (give "in ") out (give "out ")] (Result.Ok (Pair.Both in out)))
+        (Result.Ok doors) doors
+        (Result.Err why) (match why (Problem.Closed) (Pair.Gone) _ (Pair.Late)))))
+
+  ; What the session said since the last time goes to the other side. True if it says no more.
+  (sig pull! (Fn [(Ref Net.Stack) Int (Ref Door)] Bool))
+  (defn pull! [net k door]
+    (match-ref door
+      (Door.Shut) false
+      (Door.Open end) (if (< (Net.room net k) piece) false
+                        (match (End.pull end past)
+                          (Result.Err why) (not (is-late &why))
+                          (Result.Ok text) (if (= (Array.length &text) 0) true (do (Net.write! net k &text (Clock.now)) false))))))
+
+  ; What the other side said goes to the session, if that waits for it. True if it does not read any more. A session that waits for
+  ; more than one thing first has to wake up and see that it is this, so it gets a moment to do that.
+  (sig push! (Fn [(Ref Net.Stack) Int (Ref Door)] Bool))
+  (defn push! [net k door]
+    (match-ref door
+      (Door.Shut) false
+      (Door.Open end) (if (= (Net.ready net k) 0) false
+                        (match (Watch.any &[(End.watch-send end)] past)
+                          (Maybe.Nothing) false
+                          (Maybe.Just _) (match (End.push end &(Net.look net k piece) (+ (Clock.now) 20000))
+                                           (Result.Err why) (not (is-late &why))
+                                           (Result.Ok n) (do (Net.take! net k n (Clock.now)) false))))))
+
+  (sig set-in (Fn [Doors Int Door] Doors))
+  (defn set-in [d0 k door]
+    (let [d d0 all (replace! (Doors.ins &d) (the (Array Door) []))] (do (replace! (Doors.ins &d) (Array.aset all k door)) d)))
+  (sig set-out (Fn [Doors Int Door] Doors))
+  (defn set-out [d0 k door]
+    (let [d d0 all (replace! (Doors.outs &d) (the (Array Door) []))] (do (replace! (Doors.outs &d) (Array.aset all k door)) d)))
+  ; A connection has these from now on.
+  (sig open (Fn [Doors Int End.End End.End] Doors))
+  (defn open [d k in out] (set-out (set-in d k (Door.Open in)) k (Door.Open out)))
+
+  ; What the sessions say and take.
+  (sig serve (Fn [Doors (Ref Net.Stack)] Doors))
+  (defn serve [d0 net]
+    (let [d d0]
+      (do (for [k 0 Net.Tcp.all]
+            (do (when (pull! net k (Array.nth (Doors.outs &d) k)) (do (Net.finish! net k (Clock.now)) (set! d (set-out d k (Door.Shut)))))
+                (when (push! net k (Array.nth (Doors.ins &d) k)) (do (Net.deafen! net k (Clock.now)) (set! d (set-in d k (Door.Shut)))))))
+          d)))
+
+  ; What happened to the connections. Who connects goes to `remote`. The other half is false if that one is gone.
+  (deftype Told (Told [Doors Bool]))
+  (sig news (Fn [Doors (Ref Net.Stack) (Ref End.End)] Told))
+  (defn news [d0 net remote]
+    (let [d d0 more true there true]
+      (do (while more
+            (match (Net.news! net)
+              (Net.News.Nothing) (set! more false)
+              (Net.News.Address ip given)
+              (cond @(Net.Stack.bare net) ()
+                    (= ip 0) (say &d &(String.from-cstr "no address") " now")
+                    given (say &d &(Net.Bytes.ip-text ip) " is our address")
+                    (say &d &(Net.Bytes.ip-text ip) " is our address, that we chose ourselves: nobody gives one"))
+              (Net.News.Opened k)
+              (do (say &d &(Net.peer net k) " connects")
+                  (match (hand-over remote &(Net.peer net k))
+                    (Pair.Both in out) (set! d (open d k in out))
+                    (Pair.Late) (Net.drop! net k (Clock.now))
+                    (Pair.Gone) (do (Net.drop! net k (Clock.now)) (set! there false))))
+              (Net.News.Finished k) (set! d (set-in d k (Door.Shut)))
+              (Net.News.Ended k why)
+              (do (when (< k Net.Tcp.strangers) (say &d &(String.append-cstr (Net.peer net k) " is gone: ") (because-of &why)))
+                  (set! d (set-in (set-out d k (Door.Shut)) k (Door.Shut))))))
+          (Told.Told d there))))
+
+  ; What to wait for, besides what the app itself waits for.
+  (sig watches (Fn [(Ref Doors) (Ref Net.Stack) (Array Watch.Watch)] (Array Watch.Watch)))
+  (defn watches [d net list0]
+    (let [list list0]
+      (do (for [k 0 Net.Tcp.all]
+            (do (match-ref (Array.nth (Doors.outs d) k)
+                  (Door.Open end) (when (>= (Net.room net k) piece) (set! list (Array.push-back list (End.watch end))))
+                  (Door.Shut) ())
+                (match-ref (Array.nth (Doors.ins d) k)
+                  (Door.Open end) (when (> (Net.ready net k) 0) (set! list (Array.push-back list (End.watch-send end))))
+                  (Door.Shut) ())))
+          list))))
