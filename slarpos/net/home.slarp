@@ -1,0 +1,247 @@
+; Which address this machine has: from DHCP (RFC 2131), and one that it chose itself (RFC 3927) as long as nobody answers.
+; So a cable straight to a Mac works too. Before it takes one it asks whether somebody else has it.
+(include-safe "near.slarp")
+
+(defmodule Net
+  ; What we are doing with DHCP. Seek: is there a server? Ask: we want what it offered. Check: does somebody have it?
+  ; Hold: it is ours, and we ask for more time when that is due.
+  (deftype Step Seek Ask Check Hold)
+  (deftype Own Off Checks Holds)       ; and with the address that we choose
+
+  (deftype Home [mac Int
+                 ip Int mask Int router Int            ; what we have now, or 0
+                 step Step xid Int at Int tries Int
+                 offered Int server Int new-mask Int new-router Int
+                 lease Int renew Int rebind Int        ; how long, in microseconds
+                 renew-at Int rebind-at Int end-at Int
+                 since Int                             ; when we began to have no address
+                 own Own own-ip Int own-at Int own-tries Int own-clashes Int
+                 doubts Int                            ; how often somebody else had what we got
+                 defended Int])
+
+  ; What a DHCP server said.
+  (deftype Lease [kind Int ip Int server Int mask Int router Int lease Int renew Int rebind Int])
+
+  (defmodule Home
+    (def second 1000000)
+    (def alone-after 10000000)         ; so long without a server, and we choose
+    (def day 86400)
+
+    (sig make (Fn [Int] Home))
+    (defn make [mac]
+      (init mac 0 0 0 (Step.Seek) 0 0 0 0 0 0 0 0 0 0 never never never 0 (Own.Off) 0 never 0 0 0 0))
+
+    ; ------------------------------------------------------------ to a server
+
+    (def discover 1)
+    (def offer-kind 2)
+    (def request 3)
+    (def decline 4)
+    (def ack 5)
+    (def nak 6)
+    (def message-size 300)             ; some want at least so much
+
+    (sig option! (Fn [(Ref (Array Byte)) Int Int Int Int] Int))
+    (defn option! [b at kind size value]
+      (do (Bytes.put! b at kind) (Bytes.put! b (+ at 1) size)
+          (for [i 0 size] (Bytes.put! b (+ at (+ 2 i)) (bit-shift-right value (* 8 (- size (+ i 1))))))
+          (+ at (+ 2 size))))
+
+    ; `named` is whether the server and the address go with it: not when we ask for more time.
+    (sig say! (Fn [(Ref Home) (Ref Out) Int Int Int Int Bool] Unit))
+    (defn say! [h o kind to-mac from to named]
+      (let [at (Out.udp! o to-mac from to (Out.ports 68 67) message-size 64) b (Out.bytes o) i (+ at 240)]
+        (do (for [i at (+ at message-size)] (Bytes.put! b i 0))
+            (Bytes.put4! b at 0x01010600)
+            (Bytes.put4! b (+ at 4) @(xid h))
+            (Bytes.put4! b (+ at 12) from)
+            (Bytes.put6! b (+ at 28) @(mac h))
+            (Bytes.put4! b (+ at 236) 0x63825363)
+            (set! i (option! b i 53 1 kind))
+            (set! i (option! b i 61 7 (bit-or (bit-shift-left 1 48) @(mac h))))
+            (when named (do (set! i (option! b i 50 4 @(offered h))) (set! i (option! b i 54 4 @(server h)))))
+            (when (/= kind decline)
+              (do (set! i (option! b i 57 2 1500))
+                  (set! i (option! b i 12 7 0x736c6172706f73))         ; slarpos
+                  (set! i (option! b i 55 6 0x010333363a3b))))         ; mask, router, lease, server, renew, rebind
+            (Bytes.put! b i 255)
+            (Out.send-ip! o 6))))
+
+    (sig seek! (Fn [(Ref Home) Int Int] Unit))
+    (defn seek! [h new at]
+      (do (set-step! h (Step.Seek)) (set-xid! h (bit-and new 0xFFFFFFFF)) (set-tries! h 0) (set-at! h at)))
+
+    (sig lose! (Fn [(Ref Home) Int] Unit))
+    (defn lose! [h now]
+      (do (set-ip! h 0) (set-mask! h 0) (set-router! h 0) (set-since! h now) (set-own! h (Own.Off)) (set-own-at! h never)))
+
+    ; ------------------------------------------------------------ from a server
+
+    ; An address that a machine can have.
+    (sig usable (Fn [Int] Bool))
+    (defn usable [ip]
+      (let [first (bit-shift-right ip 24)] (and (> first 0) (and (< first 224) (/= first 127)))))
+
+    (sig parse (Fn [(Ref Home) (Ref (Array Byte)) Int Int] (Maybe Lease)))
+    (defn parse [h f from size]
+      (if (or (or (< size 241) (/= (Bytes.get4 f from) 0x02010600))
+              (or (/= (Bytes.get4 f (+ from 236)) 0x63825363)
+                  (or (/= (Bytes.get4 f (+ from 4)) @(xid h)) (/= (Bytes.get6 f (+ from 28)) @(mac h)))))
+        (Maybe.Nothing)
+        (let [l (Lease.init 0 (Bytes.get4 f (+ from 16)) 0 0 0 0 0 0) i (+ from 240) end (+ from size) good true]
+          (do (while (< i end)
+                (let [kind (Bytes.get f i) len (if (< (+ i 1) end) (Bytes.get f (+ i 1)) 256)
+                      value (if (and (>= len 4) (<= (+ i (+ 2 len)) end)) (Bytes.get4 f (+ i 2)) 0)]
+                  (cond (= kind 0) (set! i (+ i 1))
+                        (= kind 255) (set! i end)
+                        (> (+ i (+ 2 len)) end) (do (set! good false) (set! i end))
+                        (do (cond (and (= kind 53) (= len 1)) (Lease.set-kind! &l (Bytes.get f (+ i 2)))
+                                  (/= (bit-and len 3) 0) ()
+                                  (= kind 1) (Lease.set-mask! &l value)
+                                  (= kind 3) (Lease.set-router! &l value)
+                                  (= kind 51) (Lease.set-lease! &l value)
+                                  (= kind 54) (Lease.set-server! &l value)
+                                  (= kind 58) (Lease.set-renew! &l value)
+                                  (= kind 59) (Lease.set-rebind! &l value)
+                                  ())
+                            (set! i (+ i (+ 2 len)))))))
+              (if good (Maybe.Just l) (Maybe.Nothing))))))
+
+    (sig message! (Fn [(Ref Home) (Ref Out) (Ref (Array Byte)) Int Int Int Int] Unit))
+    (defn message! [h o f from size new now]
+      (match (parse h f from size)
+        (Maybe.Nothing) ()
+        (Maybe.Just l)
+        (let [kind @(Lease.kind &l) ours (or (= @(Lease.server &l) @(server h)) (= @(Lease.server &l) 0))]
+          (match-ref (step h)
+            (Step.Seek) (when (and (= kind offer-kind) (usable @(Lease.ip &l)))
+                          (do (set-offered! h @(Lease.ip &l)) (set-server! h @(Lease.server &l))
+                              (set-step! h (Step.Ask)) (set-tries! h 0) (set-at! h now)))
+            (Step.Ask) (cond (and (= kind ack) (and ours (= @(Lease.ip &l) @(offered h)))) (accept! h &l now)
+                             (and (= kind nak) ours) (seek! h new (+ now (/ second 2)))
+                             ())
+            (Step.Check) ()
+            (Step.Hold) (cond (and (= kind ack) (usable @(Lease.ip &l)))
+                              (do (when (/= @(Lease.server &l) 0) (set-server! h @(Lease.server &l)))
+                                  (set-offered! h @(Lease.ip &l))
+                                  (accept! h &l now))
+                              (= kind nak) (do (lose! h now) (seek! h new (+ now (/ second 2))))
+                              ())))))
+
+    ; It is ours, if nobody else has it. More time for the one that we have needs no question.
+    (sig accept! (Fn [(Ref Home) (Ref Lease) Int] Unit))
+    (defn accept! [h l now]
+      (let [total (cond (= @(Lease.lease l) 0) day (Int.max 30 @(Lease.lease l)))
+            fine (and (> @(Lease.renew l) 0) (and (< @(Lease.renew l) @(Lease.rebind l)) (< @(Lease.rebind l) total)))]
+        (do (set-new-mask! h (if (= @(Lease.mask l) 0) 0xFFFFFF00 @(Lease.mask l)))
+            (set-new-router! h @(Lease.router l))
+            (set-lease! h (if (= total 0xFFFFFFFF) never (* second total)))
+            (set-renew! h (* second (if fine @(Lease.renew l) (/ total 2))))
+            (set-rebind! h (* second (if fine @(Lease.rebind l) (/ (* total 7) 8))))
+            (if (or (= @(offered h) @(ip h)) (>= @(doubts h) 3))
+              (take! h now)
+              (do (set-step! h (Step.Check)) (set-tries! h 0) (set-at! h now))))))
+
+    (sig take! (Fn [(Ref Home) Int] Unit))
+    (defn take! [h now]
+      (let [ends (/= @(lease h) never)]
+        (do (set-ip! h @(offered h)) (set-mask! h @(new-mask h)) (set-router! h @(new-router h))
+            (set-own! h (Own.Off)) (set-own-at! h never)
+            (set-step! h (Step.Hold)) (set-xid! h -1) (set-tries! h 0)
+            (set-renew-at! h (if ends (+ now @(renew h)) never))
+            (set-rebind-at! h (if ends (+ now @(rebind h)) never))
+            (set-end-at! h (if ends (+ now @(lease h)) never))
+            (set-at! h @(renew-at h)))))
+
+    ; ------------------------------------------------------------ others on the wire
+
+    ; Somebody else said something with ARP: `ip` is what it says to have, 0 if it only asks, and `about` what it asks for.
+    (sig heard! (Fn [(Ref Home) (Ref Out) Int Int Int Int Int] Unit))
+    (defn heard! [h o from-mac from about new now]
+      (when (/= from-mac @(mac h))
+        (let [claims (fn [x] (and (/= x 0) (or (= from x) (and (= from 0) (= about x)))))
+              checks (match-ref (step h) (Step.Check) true _ false)
+              own-checks (match-ref (own h) (Own.Checks) true _ false)]
+          (cond (and checks (claims @(offered h))) (refuse! h o new now)
+                (and own-checks (claims @(own-ip h)))
+                (do (set-own-clashes! h (+ @(own-clashes h) 1))
+                    (choose! h new (+ now (if (> @(own-clashes h) 10) (* 60 second) (/ second 2)))))
+                (and (/= @(ip h) 0) (= from @(ip h)))
+                (cond (>= now (+ @(defended h) (* 10 second)))
+                      (do (set-defended! h now) (Out.arp! o everybody 1 @(ip h) 0 @(ip h)))
+                      ; it goes on: let it have it, but not for ever, as then nobody can reach us
+                      (>= @(doubts h) 3) ()
+                      (match-ref (own h)
+                        (Own.Holds) (do (set-doubts! h (+ @(doubts h) 1))
+                                        (set-ip! h 0) (set-mask! h 0) (choose! h new now))
+                        _ (do (set-offered! h @(ip h)) (refuse! h o new now))))
+                ()))))
+
+    ; Say to the server that somebody else has this one, and begin again.
+    (sig refuse! (Fn [(Ref Home) (Ref Out) Int Int] Unit))
+    (defn refuse! [h o new now]
+      (do (set-doubts! h (+ @(doubts h) 1))
+          (set-xid! h (bit-and new 0xFFFFFFFF))
+          (say! h o decline everybody 0 0xFFFFFFFF true)
+          (when (= @(offered h) @(ip h)) (lose! h now))
+          (seek! h new (+ now (* 5 second)))))
+
+    ; ------------------------------------------------------------ time
+
+    ; One of our own. The first choice comes from the address on the wire, so it is the same each time that we start.
+    (sig choose! (Fn [(Ref Home) Int Int] Unit))
+    (defn choose! [h new at]
+      (let [n (mod (bit-and (if (and (= @(own-clashes h) 0) (= @(doubts h) 0)) @(mac h) new) 0xFFFFFFFF) 65024)]
+        (do (set-own! h (Own.Checks)) (set-own-ip! h (+ 0xA9FE0100 n)) (set-own-tries! h 0) (set-own-at! h at))))
+
+    (sig tick! (Fn [(Ref Home) (Ref Out) (Ref Near) Int Int] Unit))
+    (defn tick! [h o near new now]
+      (do (when (and (= @(ip h) 0) (>= now (+ @(since h) alone-after)))
+            (match-ref (own h) (Own.Off) (choose! h new now) _ ()))
+          (when (>= now @(at h))
+            (match-ref (step h)
+              (Step.Seek) (do (when (= @(tries h) 0) (set-xid! h (bit-and new 0xFFFFFFFF)))
+                              (say! h o discover everybody 0 0xFFFFFFFF false)
+                              ; 1, 2, 4, 8 and then 16 seconds, and a bit
+                              (set-at! h (+ now (+ (bit-shift-left second (Int.min 4 @(tries h))) (bit-and (bit-shift-right new 32) 0x3FFFF))))
+                              (set-tries! h (+ @(tries h) 1)))
+              (Step.Ask) (if (>= @(tries h) 4)
+                           (seek! h new now)
+                           (do (say! h o request everybody 0 0xFFFFFFFF true)
+                               (set-at! h (+ now (* second (+ 1 @(tries h)))))
+                               (set-tries! h (+ @(tries h) 1))))
+              (Step.Check) (if (>= @(tries h) 3)
+                             (take! h now)
+                             (do (Out.arp! o everybody 1 0 0 @(offered h))
+                                 (set-at! h (+ now (/ second 5)))
+                                 (set-tries! h (+ @(tries h) 1))))
+              (Step.Hold) (if (>= now @(end-at h))
+                            (do (lose! h now) (seek! h new now))
+                            (let [all (>= now @(rebind-at h)) until (if all @(end-at h) @(rebind-at h))
+                                  to-mac (if all everybody (Near.where! near o @(ip h) (hop h @(server h)) everybody now))]
+                              (do (when (= @(tries h) 0) (set-xid! h (bit-and new 0xFFFFFFFF)))
+                                  (set-tries! h (+ @(tries h) 1))
+                                  (say! h o request to-mac @(ip h) (if all 0xFFFFFFFF @(server h)) false)
+                                  (set-at! h (Int.min until (+ now (Int.max (* 5 second) (/ (- until now) 2))))))))))
+          (when (>= now @(own-at h))
+            (match-ref (own h)
+              (Own.Checks) (if (>= @(own-tries h) 3)
+                             (do (set-own! h (Own.Holds)) (set-own-at! h never)
+                                 (when (= @(ip h) 0) (do (set-ip! h @(own-ip h)) (set-mask! h 0xFFFF0000) (set-router! h 0))))
+                             (do (Out.arp! o everybody 1 0 0 @(own-ip h))
+                                 (set-own-tries! h (+ @(own-tries h) 1))
+                                 (set-own-at! h (+ now (/ second 2)))))
+              _ (set-own-at! h never)))))
+
+    (sig moment (Fn [(Ref Home)] Int))
+    (defn moment [h]
+      (Int.min (Int.min @(at h) @(own-at h))
+               (if (and (= @(ip h) 0) (match-ref (own h) (Own.Off) true _ false)) (+ @(since h) alone-after) never)))
+
+    (sig leased (Fn [(Ref Home)] Bool))
+    (defn leased [h] (and (/= @(ip h) 0) (match-ref (own h) (Own.Holds) false _ true)))
+
+    ; Who gets what is for this address: itself if it is on this wire, and else the router.
+    (sig hop (Fn [(Ref Home) Int] Int))
+    (defn hop [h to]
+      (if (or (= @(router h) 0) (= (bit-and to @(mask h)) (bit-and @(ip h) @(mask h)))) to @(router h)))))

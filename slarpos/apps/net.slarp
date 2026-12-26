@@ -1,0 +1,145 @@
+; The network: it has the wire, and it tells `remote` who connects. What all the frames mean is in net/, that is safe code and
+; knows nothing of the system. This only carries bytes back and forth, and waits.
+;
+; For each connection there are two channels to the session: `in` for what the agent sends, `out` for what goes to it.
+(include "std.slarp")
+(include "../lib/os.slarp")
+(include-safe "../net/stack.slarp")
+(use OS)
+
+; Our end of a channel, as long as somebody needs it.
+(deftype Door Shut (Open [End.End]))
+
+(def past 1)                           ; a moment that went by, for who does not want to wait
+(def piece 65536)                      ; what one read or write of a channel can take
+(def frames 32)                        ; so many from the wire, and then the sessions get a turn
+
+(sig because-of (Fn [(Ref Net.Why)] (Ptr Byte)))
+(defn because-of [why]
+  (match-ref why
+    (Net.Why.Closed) "closed"
+    (Net.Why.Reset) "the other side cut it off"
+    (Net.Why.Silent) "no answer any more"
+    (Net.Why.Stuck) "the session ended, and the other side does not close"
+    (Net.Why.Dropped) "cut off here"
+    (Net.Why.Moved) "this machine got another address"))
+
+(sig say (Fn [(Ref (Array Byte)) (Ptr Byte)] Unit))
+(defn say [who what]
+  (String.print &(Array.push-back (String.append-cstr (String.append (String.from-cstr "net: ") who) what) \newline)))
+
+(sig is-late (Fn [(Ref Problem)] Bool))
+(defn is-late [why] (match-ref why (Problem.Late) true _ false))
+(sig is-full (Fn [(Ref Problem)] Bool))
+(defn is-full [why] (match-ref why (Problem.NoRoom) true _ false))
+
+; Send what waits. False if the wire has no room for it now.
+(sig flush! (Fn [(Ref Wire.Wire) (Ref Net.Stack)] Bool))
+(defn flush! [wire net]
+  (let [going true]
+    (do (while (and going (> (Net.waiting net) 0))
+          (match (Wire.send wire &(Net.frame net))
+            (Result.Err why) (if (is-full &why) (set! going false) (Net.sent! net (Clock.now)))
+            (Result.Ok _) (Net.sent! net (Clock.now))))
+        going)))
+
+; A new connection: `remote` gets the other ends. Its words and the moment are in the contract with it.
+(deftype Doors (Both [End.End End.End]) Late Gone)
+(sig hand-over (Fn [(Ref End.End) (Ref (Array Byte))] Doors))
+(defn hand-over [remote who]
+  (let [until (+ (Clock.now) 1000000)
+        give (fn [word]
+               (try [ends (End.channel)]
+                 (match ends
+                   (End.Ends.Both ours theirs)
+                   (try [n (End.send-by remote &(String.append (String.from-cstr word) who) (End.gift &theirs) until)]
+                     (Result.Ok ours)))))]
+    (match (try [in (give "in ") out (give "out ")] (Result.Ok (Doors.Both in out)))
+      (Result.Ok doors) doors
+      (Result.Err why) (match why (Problem.Closed) (Doors.Gone) _ (Doors.Late)))))
+
+; What the session said since the last time goes to the agent. True if it says no more.
+(sig pull! (Fn [(Ref Net.Stack) Int (Ref Door)] Bool))
+(defn pull! [net k door]
+  (match-ref door
+    (Door.Shut) false
+    (Door.Open end) (if (< (Net.room net k) piece) false
+                      (match (End.pull end past)
+                        (Result.Err why) (not (is-late &why))
+                        (Result.Ok text) (if (= (Array.length &text) 0) true (do (Net.write! net k &text (Clock.now)) false))))))
+
+; What the agent said goes to the session, if that waits for it. True if it does not read any more. A session that waits for
+; more than one thing first has to wake up and see that it is this, so it gets a moment to do that.
+(sig push! (Fn [(Ref Net.Stack) Int (Ref Door)] Bool))
+(defn push! [net k door]
+  (match-ref door
+    (Door.Shut) false
+    (Door.Open end) (if (= (Net.ready net k) 0) false
+                      (match (Watch.any &[(End.watch-send end)] past)
+                        (Maybe.Nothing) false
+                        (Maybe.Just _) (match (End.push end &(Net.look net k piece) (+ (Clock.now) 20000))
+                                         (Result.Err why) (not (is-late &why))
+                                         (Result.Ok n) (do (Net.take! net k n (Clock.now)) false))))))
+
+(defn main []
+  (let [wire (Wire.mine) remote (End.mine 9) mac (Wire.address &wire)]
+    (if (< mac 0)
+      (do (println "net: there is no wire") 1)
+      (let [net (Net.make mac (fn [] (OS.random)) (Clock.now))
+            ins (Array.map &(Array.range 0 4) (fn [i] (Door.Shut)))
+            outs (Array.map &(Array.range 0 4) (fn [i] (Door.Shut)))
+            going true]
+        (do (while going
+              (let [left frames free true]
+                (do (while (> left 0)
+                      (match (Wire.next &wire past)
+                        (Maybe.Nothing) (set! left 0)
+                        (Maybe.Just frame) (do (Net.frame! &net &frame (Clock.now)) (flush! &wire &net) (set! left (- left 1)))))
+                    (Net.tick! &net (Clock.now))
+
+                    ; what the sessions say and take
+                    (for [k 0 4]
+                      (do (when (pull! &net k (Array.nth &outs k))
+                            (do (Net.finish! &net k (Clock.now)) (set! outs (Array.aset outs k (Door.Shut)))))
+                          (when (push! &net k (Array.nth &ins k))
+                            (do (Net.deafen! &net k (Clock.now)) (set! ins (Array.aset ins k (Door.Shut)))))))
+
+                    (let [more true]
+                      (while more
+                        (match (Net.news! &net)
+                          (Net.News.Nothing) (set! more false)
+                          (Net.News.Address ip given)
+                          (cond (= ip 0) (say &(String.from-cstr "no address") " now")
+                                given (say &(Net.Bytes.ip-text ip) " is our address")
+                                (say &(Net.Bytes.ip-text ip) " is our address, that we chose ourselves: nobody gives one"))
+                          (Net.News.Opened k)
+                          (do (say &(Net.peer &net k) " connects")
+                              (match (hand-over &remote &(Net.peer &net k))
+                                (Doors.Both in out) (do (set! ins (Array.aset ins k (Door.Open in))) (set! outs (Array.aset outs k (Door.Open out))))
+                                (Doors.Late) (Net.drop! &net k (Clock.now))
+                                (Doors.Gone) (do (Net.drop! &net k (Clock.now)) (set! going false))))
+                          (Net.News.Finished k) (set! ins (Array.aset ins k (Door.Shut)))
+                          (Net.News.Ended k why)
+                          (do (say &(String.append-cstr (Net.peer &net k) " is gone: ") (because-of &why))
+                              (set! ins (Array.aset ins k (Door.Shut)))
+                              (set! outs (Array.aset outs k (Door.Shut)))))))
+                    (set! free (flush! &wire &net))
+
+                    ; and then wait until one of them can go on
+                    (when going
+                      (let [list [(End.watch &remote) (Wire.watch &wire)] next (Net.next &net)]
+                        (do (for [k 0 4]
+                              (do (match-ref (Array.nth &outs k)
+                                    (Door.Open end) (when (>= (Net.room &net k) piece) (set! list (Array.push-back list (End.watch end))))
+                                    (Door.Shut) ())
+                                  (match-ref (Array.nth &ins k)
+                                    (Door.Open end) (when (> (Net.ready &net k) 0) (set! list (Array.push-back list (End.watch-send end))))
+                                    (Door.Shut) ())))
+                            (match (Watch.any &list (cond (not free) (+ (Clock.now) 500) (= next Net.never) 0 next))
+                              (Maybe.Just i) (when (= i 0) (set! going false))
+                              (Maybe.Nothing) ())))))))
+            ; nobody is there for them any more
+            (for [k 0 4] (Net.drop! &net k (Clock.now)))
+            (flush! &wire &net)
+            (println "net: remote is gone")
+            0)))))

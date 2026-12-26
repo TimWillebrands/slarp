@@ -1,0 +1,204 @@
+; What an agent and a session of SlarpOS say to each other, over TCP to port 7117. Both sides use this file. It is safe
+; code, and it does not send or receive itself: it makes bytes, and says what bytes mean. Include hash.slarp before it.
+;
+; Both have the same key of 32 bytes. Nothing is secret, but nobody without the key can say anything, or change, repeat,
+; swap or leave out a part without it being noticed. Numbers have their highest byte first. | is one after the other.
+;
+; 1. The start: three messages of a fixed length. A and B are 32 random bytes that are used once.
+;
+;      agent    "SLARPOS" 1 A                                              40 bytes
+;      session  "SLARPOS" 1 B HMAC(key, "slarpos 1 session" | A | B)       72 bytes
+;      agent    HMAC(key, "slarpos 1 agent" | A | B)                       32 bytes
+;
+;    The 1 is one byte, the version of all of this. To an agent of another version the session only says its first 8
+;    bytes, and ends. To what is no agent it says nothing. All three have to be there within 5 seconds.
+;    Each side has a key of its own for what it sends after that. So nothing of another connection, or of the other
+;    side, can pass for something of this one:
+;
+;      from the agent    HMAC(key, "slarpos 1 from agent" | A | B)
+;      from the session  HMAC(key, "slarpos 1 from session" | A | B)
+;
+; 2. Frames, in both directions:
+;
+;      length    4 bytes     of the payload, at most 65536
+;      type      1 byte
+;      payload
+;      mac       32 bytes    HMAC(key of who sends it, count | length | type | payload)
+;
+;    `count` is 8 bytes: how many frames this side sent before this one. It is not sent. One frame that is not right ends
+;    the connection. So does the end of the bytes: who did not hear `done` or `refused` does not know what happened.
+;
+; 3. The agent asks one thing at a time, and the session answers with some frames, of which the last is `done` or `refused`.
+;    `texts` is a payload of texts that each have a 0 byte behind them. A path is seen from the top, with or without a /.
+;
+;    From the agent                       Before the end the session sends
+;      r run      texts FOLDER WORD ...     o and e, what the program writes, and w each time it wants to read
+;      i input    bytes, [] for the end     (this answers a w. It may come later, or never)
+;      s stop                               (ends the program that runs. It has a `done` as always)
+;      p put      texts SIZE PATH           (data frames of the agent follow, of SIZE bytes together)
+;      d data     bytes
+;      g get      texts PATH                d, all of the file. The status is 1 and there is no d if it is a folder
+;      l list     texts PATH                d, a line for each: NAME/ for a folder, NAME tab SIZE for a file
+;      m make     texts PATH                a folder, and those around it. That it is there already is fine
+;      x remove   texts PATH                a file or an empty folder
+;      y clear    texts PATH                the same, with all that is in it
+;      t scratch                            d, the path of a new folder. It goes when the connection ends
+;      a apps                               d, a line for each app, as ps has them
+;      k kill     texts ID                  stop that app
+;      n info                               d, lines of a name, a space and a value
+;    From the session
+;      z done     texts STATUS WHY          for run how the program ended: its code, or from 256 on as in calls.slarp
+;      q refused  texts WHY                 it was not done
+;      . here                               nothing, every 5 seconds that it has nothing to say
+(defmodule Proto
+  (def port 7117)
+  (def version 1)
+  (def most 65536)                     ; bytes in a payload
+  (def around 37)                      ; bytes in a frame that are not payload
+  (def patience 5000000)               ; microseconds for the start
+  (def quiet 5000000)                  ; and between two signs of life
+
+  (def run \r) (def input \i) (def stop \s) (def put \p) (def data \d) (def get \g) (def list \l) (def make \m)
+  (def remove \x) (def clear \y) (def scratch \t) (def apps \a) (def kill \k) (def info \n)
+  (def out \o) (def err \e) (def wants \w) (def done \z) (def refused \q) (def here \.)
+
+  ; n in this many bytes.
+  (sig number (Fn [Int Int] (Array Byte)))
+  (defn number [n count]
+    (Array.map &(Array.range 0 count) (fn [i] (cast Byte (bit-shift-right n (* 8 (- (- count 1) @i)))))))
+
+  (sig texts (Fn [(Ref (Array (Array Byte)))] (Array Byte)))
+  (defn texts [all] (Array.reduce all (the (Array Byte) []) (fn [out t] (Array.push-back (String.append out t) 0u8))))
+
+  ; The other way around. What comes after the last 0 is no text.
+  (sig read-texts (Fn [(Ref (Array Byte))] (Array (Array Byte))))
+  (defn read-texts [payload]
+    (let [all (the (Array (Array Byte)) []) from 0]
+      (do (for [i 0 (Array.length payload)]
+            (when (= @(Array.nth payload i) 0u8)
+              (do (set! all (Array.push-back all (String.slice payload from i))) (set! from (+ i 1)))))
+          all))))
+
+; The start of a connection, and the key.
+(defmodule Hello
+  (private name proof digit)
+  (def nonce-size 32)
+  (def from-agent 40)                  ; bytes in each of the three
+  (def from-session 72)
+  (def proof-size 32)
+
+  (sig name (Fn [] (Array Byte)))
+  (defn name [] (Array.push-back (String.from-cstr "SLARPOS") (cast Byte Proto.version)))
+
+  ; Can this be how the other side starts, as far as it goes? A version is one byte, whatever that says.
+  (sig fits (Fn [(Ref (Array Byte))] Bool))
+  (defn fits [s]
+    (let [want (name) ok true]
+      (do (for [i 0 (Int.min 7 (Array.length s))] (when (/= @(Array.nth s i) @(Array.nth &want i)) (set! ok false)))
+          ok)))
+  ; The version in it, or -1 if that did not come yet.
+  (sig version-of (Fn [(Ref (Array Byte))] Int))
+  (defn version-of [s] (if (< (Array.length s) 8) -1 (cast Int @(Array.nth s 7))))
+
+  (sig proof (Fn [(Ref (Array Byte)) (Ptr Byte) (Ref (Array Byte)) (Ref (Array Byte))] (Array Byte)))
+  (defn proof [key what a b] (let [w (String.from-cstr what)] (Hmac.of-all key &[&w a b])))
+
+  (sig agent (Fn [(Ref (Array Byte))] (Array Byte)))
+  (defn agent [a] (String.append (name) a))
+  ; What a session says if the version is another one.
+  (sig other-version (Fn [] (Array Byte)))
+  (defn other-version [] (name))
+  (sig session (Fn [(Ref (Array Byte)) (Ref (Array Byte)) (Ref (Array Byte))] (Array Byte)))
+  (defn session [key a b] (String.append (String.append (name) b) &(proof key "slarpos 1 session" a b)))
+  (sig agent-proof (Fn [(Ref (Array Byte)) (Ref (Array Byte)) (Ref (Array Byte))] (Array Byte)))
+  (defn agent-proof [key a b] (proof key "slarpos 1 agent" a b))
+
+  ; The random bytes of the other side, in its first message.
+  (sig nonce (Fn [(Ref (Array Byte))] (Array Byte)))
+  (defn nonce [s] (String.slice s 8 (+ 8 nonce-size)))
+
+  ; Does this session have the key? s is all of what it said.
+  (sig session-is-right (Fn [(Ref (Array Byte)) (Ref (Array Byte)) (Ref (Array Byte))] Bool))
+  (defn session-is-right [key a s]
+    (and (= (Array.length s) from-session)
+         (Hmac.same &(String.slice s 40 from-session) &(proof key "slarpos 1 session" a &(nonce s)))))
+  (sig agent-is-right (Fn [(Ref (Array Byte)) (Ref (Array Byte)) (Ref (Array Byte)) (Ref (Array Byte))] Bool))
+  (defn agent-is-right [key a b s] (Hmac.same s &(agent-proof key a b)))
+
+  ; What to use for the frames.
+  (sig agent-link (Fn [(Ref (Array Byte)) (Ref (Array Byte)) (Ref (Array Byte))] Link))
+  (defn agent-link [key a b]
+    (Link.make (proof key "slarpos 1 from agent" a b) (proof key "slarpos 1 from session" a b)))
+  (sig session-link (Fn [(Ref (Array Byte)) (Ref (Array Byte)) (Ref (Array Byte))] Link))
+  (defn session-link [key a b]
+    (Link.make (proof key "slarpos 1 from session" a b) (proof key "slarpos 1 from agent" a b)))
+
+  ; ------------------------------------------------------------ the key
+
+  (sig digit (Fn [Byte] Int))
+  (defn digit [c]
+    (cond (and (>= c \0) (<= c \9)) (- (cast Int c) 48)
+          (and (>= c \a) (<= c \f)) (- (cast Int c) 87)
+          (and (>= c \A) (<= c \F)) (- (cast Int c) 55)
+          -1))
+
+  ; The key in a file: 64 hexadecimal digits, and maybe a newline.
+  (sig key (Fn [(Ref (Array Byte))] (Maybe (Array Byte))))
+  (defn key [text]
+    (let [n (Array.length text) key (the (Array Byte) [])
+          ok (or (= n 64) (and (= n 65) (= @(Array.nth text 64) \newline)))]
+      (do (when ok
+            (for [i 0 32]
+              (let [high (digit @(Array.nth text (* 2 i))) low (digit @(Array.nth text (+ (* 2 i) 1)))]
+                (if (or (< high 0) (< low 0)) (set! ok false) (set! key (Array.push-back key (cast Byte (+ (* 16 high) low))))))))
+          (if ok (Maybe.Just key) (Maybe.Nothing))))))
+
+; One side of a connection after that: it makes frames, and reads those of the other side.
+(deftype Link [mine (Array Byte) theirs (Array Byte) sent Int got Int bytes (Array Byte) at Int])
+; What came in: a frame, or it is not whole yet, or it is not right. That one stays in front, so then there is only Broken.
+(deftype Heard (Frame [Byte (Array Byte)]) More Broken)
+
+(defmodule Link
+  (private mac)
+
+  (sig make (Fn [(Array Byte) (Array Byte)] Link))
+  (defn make [mine theirs] (Link.init mine theirs 0 0 (the (Array Byte) []) 0))
+
+  (sig mac (Fn [(Ref (Array Byte)) Int (Ref (Array Byte)) (Ref (Array Byte))] (Array Byte)))
+  (defn mac [key count head payload] (let [c (Proto.number count 8)] (Hmac.of-all key &[&c head payload])))
+
+  ; The bytes of the next frame to send. A payload has at most Proto.most bytes.
+  (sig frame (Fn [(Ref Link) Byte (Ref (Array Byte))] (Array Byte)))
+  (defn frame [link type payload]
+    (let [head (Array.push-back (Proto.number (Array.length payload) 4) type) n @(Link.sent link)]
+      (do (assert (<= (Array.length payload) Proto.most) "a frame is too long")
+          (Link.set-sent! link (+ n 1))
+          (let [end (mac (Link.mine link) n &head payload)]
+            (String.append (String.append head payload) &end)))))
+
+  ; These bytes came in.
+  (sig feed (Fn [Link (Ref (Array Byte))] Link))
+  (defn feed [link s]
+    (let [l link at @(Link.at &l) n (Array.length (Link.bytes &l))]
+      (do (when (> at 0)
+            (do (replace! (Link.bytes &l) (if (= at n) (the (Array Byte) []) (String.slice (Link.bytes &l) at n)))
+                (Link.set-at! &l 0)))
+          (let [old (replace! (Link.bytes &l) (the (Array Byte) []))]
+            (replace! (Link.bytes &l) (String.append old s)))
+          l)))
+
+  ; The next frame of what came in.
+  (sig next (Fn [(Ref Link)] Heard))
+  (defn next [link]
+    (let [s (Link.bytes link) at @(Link.at link) there (- (Array.length s) at)]
+      (cond (< there 4) (Heard.More)
+            (let [size (Array.reduce &(Array.range 0 4) 0 (fn [n i] (+ (* 256 n) (cast Int @(Array.nth s (+ at @i))))))]
+              (cond (> size Proto.most) (Heard.Broken)
+                    (< there (+ size Proto.around)) (Heard.More)
+                    (let [head (String.slice s at (+ at 5)) payload (String.slice s (+ at 5) (+ at (+ 5 size)))
+                          end (String.slice s (+ at (+ 5 size)) (+ at (+ size Proto.around))) n @(Link.got link)]
+                      (if (Hmac.same &end &(mac (Link.theirs link) n &head &payload))
+                        (do (Link.set-got! link (+ n 1))
+                            (Link.set-at! link (+ at (+ size Proto.around)))
+                            (Heard.Frame @(Array.nth &head 4) payload))
+                        (Heard.Broken)))))))))

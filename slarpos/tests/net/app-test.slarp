@@ -1,0 +1,199 @@
+; The app itself, bin/net, with a kernel that is played here: ./slarp test slarpos/tests/net/app-test.slarp
+; It has the wire of world.slarp with an agent on it, and it plays `remote` and one session for each connection. Time goes on
+; when the app waits. What the app prints is in between.
+(include "../../apps/net.slarp")
+(include "world.slarp")
+
+(def second 1000000)
+(defn all [checks] (Array.reduce checks true (fn [yes c] (and yes @c))))
+
+; What the number of a thing stands for: 1 text, 8 the wire, 9 the app's end of the channel to remote, and from 16 the ends of
+; other channels: 16 + 2 times the channel, + 1 for the second end. 0 is a free place.
+(deftype Played [up Way down Way dice Dice agent Agent now Int until Int
+                 things (Array Int) channels Int
+                 remote Int                  ; 0 it takes what is sent, 1 it does not, 2 it is gone
+                 in Int out Int              ; the ends that the session has, or 0
+                 asked Int                   ; how many connections remote heard of
+                 words Bool                  ; were its words right?
+                 total Int sent Int got Int wrong Bool ended Bool   ; as in world.slarp. The end of `in` came
+                 leaves Int                  ; the session ends after so many bytes, or -1
+                 full Int                    ; of 1000 frames, how many find no room
+                 many Int                    ; connections that the agent still wants to make
+                 most Int])                  ; the most things that the app had at once
+
+; The app calls a C function, that knows only where all of this is. A (Ref T) comes from that by way of an instruction, and
+; the name in it is as macOS writes it: so this test is only for there.
+; LLVM does not know that this is a call. On macOS it may then keep something in the 128 bytes below the stack, so go around those.
+; It also takes it that what goes in is still there afterwards, and a call may change that: so x1 to x7 are kept here.
+(def played 0)
+(sig from-app (Fn [Int Int Int Int Int Int Int] Int))
+(defn from-app [n a b c d e f]
+  (asm "sub sp, sp, #192\n\tstp x1, x2, [sp]\n\tstp x3, x4, [sp, #16]\n\tstp x5, x6, [sp, #32]\n\tstr x7, [sp, #48]\n\tbl _played_call\n\tldp x1, x2, [sp]\n\tldp x3, x4, [sp, #16]\n\tldp x5, x6, [sp, #32]\n\tldr x7, [sp, #48]\n\tadd sp, sp, #192" "={x0},{x0},{x1},{x2},{x3},{x4},{x5},{x6},{x7},~{x8},~{x9},~{x10},~{x11},~{x12},~{x13},~{x14},~{x15},~{x16},~{x17},~{x30},~{v0},~{v1},~{v2},~{v3},~{v4},~{v5},~{v6},~{v7},~{v16},~{v17},~{v18},~{v19},~{v20},~{v21},~{v22},~{v23},~{v24},~{v25},~{v26},~{v27},~{v28},~{v29},~{v30},~{v31},~{cc},~{memory}"
+       played n a b c d e f))
+(export from-app "os_call")
+
+(defmodule Played
+  (sig thing (Fn [(Ref Played) Int] Int))
+  (defn thing [p h] (if (or (< h 0) (>= h (Array.length (things p)))) 0 @(Array.nth (things p) h)))
+  (sig held (Fn [(Ref Played)] Int))
+  (defn held [p] (Array.reduce (things p) 0 (fn [n t] (if (= @t 0) n (+ n 1)))))
+  ; Does the app still have this end?
+  (sig has (Fn [(Ref Played) Int] Bool))
+  (defn has [p what] (Array.reduce (things p) false (fn [yes t] (or yes (= @t what)))))
+  (sig add! (Fn [(Ref Played) Int] Int))
+  (defn add! [p what]
+    (let [h 0]
+      (do (while (/= (thing p h) 0) (set! h (+ h 1)))
+          (Array.aset! (things p) h what)
+          (set-most! p (Int.max @(most p) (held p)))
+          h)))
+
+  ; ---- the session: it reads all that it gets, writes what it has to, and ends when both are done
+  (sig over! (Fn [(Ref Played)] Unit))
+  (defn over! [p] (do (set-in! p 0) (set-out! p 0)))
+  (sig session! (Fn [(Ref Played)] Unit))
+  (defn session! [p]
+    (when (/= @(out p) 0)
+      (do (when (not (has p (- @(in p) 1))) (set-ended! p true))
+          (when (or (and @(ended p) (= @(sent p) @(total p))) (and (>= @(leaves p) 0) (>= @(got p) @(leaves p)))) (over! p)))))
+
+  ; ---- the calls
+  (sig ready (Fn [(Ref Played) Int] Bool))
+  (defn ready [p h]
+    (let [t (thing p (bit-and h 255))]
+      (cond (= t 9) (or (= @(remote p) 2) (>= @(now p) @(until p)))
+            (= t 8) (<= (Way.moment (up p)) @(now p))
+            (>= h 256) true                                                     ; the session always reads, or is gone
+            (or (/= (+ t 1) @(out p)) (< @(sent p) @(total p))))))
+
+  (sig any (Fn [(Ref Played) (Ptr Int) Int Int] Int))
+  (defn any [p hs n limit]
+    (let [found -1 waiting true]
+      (do (while waiting
+            (do (session! p)
+                (for [i 0 n] (when (and (< found 0) (ready p (Pointer.get hs i))) (set! found i)))
+                (cond (>= found 0) (set! waiting false)
+                      (and (/= limit 0) (>= @(now p) limit)) (set! waiting false)
+                      (do (set-now! p (Int.max (+ @(now p) 1)
+                                               (Int.min (Int.min @(until p) (if (= limit 0) Net.never limit))
+                                                        (Int.min @(Agent.alarm (agent p)) (Int.min (Way.moment (up p)) (Way.moment (down p)))))))
+                          (outside! p)))))
+          (if (< found 0) Call.late found))))
+
+  ; What the agent hears and does by now. When one connection is over it makes the next.
+  (sig outside! (Fn [(Ref Played)] Unit))
+  (defn outside! [p]
+    (let [a (agent p) going true]
+      (do (while going
+            (let [f (Way.take! (down p) @(now p))]
+              (if (= (Array.length &f) 0) (set! going false) (Agent.hear! a (up p) (dice p) &f @(now p)))))
+          (Agent.tick! a (up p) (dice p) @(now p))
+          (when (and (> @(many p) 0) (and (= @(out p) 0) (or (= @(Agent.stage a) 0) (and @(Agent.ended a) (> @(Agent.una a) @(Agent.total a))))))
+            (do (set-many! p (- @(many p) 1))
+                (Agent.set-port! a (+ @(Agent.port a) 1)) (Agent.set-iss! a (+ @(Agent.iss a) 77777)) (Agent.set-una! a 0) (Agent.set-next! a 0)
+                (Agent.set-high! a 0) (Agent.set-got! a 0) (Agent.set-read! a 0) (Agent.set-ended! a false) (Agent.set-reset! a false)
+                (Agent.set-same! a 0) (Agent.set-recover! a 0) (Agent.set-window! a 0)
+                (Agent.call! a (up p) (dice p) @(now p)))))))
+
+  (sig bytes (Fn [Int Int] (Array Byte)))
+  (defn bytes [address n]
+    (let [text (the (Array Byte) []) from (Pointer.at Byte address)] (do (for [i 0 n] (set! text (Array.push-back text (Pointer.get from i)))) text)))
+
+  (sig write (Fn [(Ref Played) Int Int Int] Int))
+  (defn write [p h address n]
+    (let [t (thing p h) text (bytes address n)]
+      (cond (= t 8) (if (< (Dice.below (dice p) 1000) @(full p)) Call.no-room
+                      (do (when (not (Packet.good &text)) (set-wrong! p true)) (Way.put! (down p) (dice p) &text @(now p)) n))
+            (or (= @(in p) 0) (/= (+ t 1) @(in p))) Call.closed
+            (let [some (Int.min n (+ 1 (Dice.below (dice p) 20000)))]
+              (do (for [i 0 some] (when (/= @(Array.nth &text i) (pattern (+ @(got p) i))) (set-wrong! p true)))
+                  (set-got! p (+ @(got p) some))
+                  some)))))
+
+  (sig read (Fn [(Ref Played) Int Int Int] Int))
+  (defn read [p h address room]
+    (let [t (thing p h) to (Pointer.at Byte address)]
+      (cond (= t 8) (let [f (Way.take! (up p) @(now p)) n (Array.length &f)]
+                      (do (for [i 0 n] (Pointer.set! to i @(Array.nth &f i))) (if (= n 0) Call.late n)))
+            (or (= @(out p) 0) (/= (+ t 1) @(out p))) 0
+            (let [n (Int.min room (- @(total p) @(sent p)))]
+              (do (for [i 0 n] (Pointer.set! to i (answer-pattern (+ @(sent p) i))))
+                  (set-sent! p (+ @(sent p) n))
+                  (if (= n 0) Call.late n))))))
+
+  (sig send (Fn [(Ref Played) Int Int Int Int] Int))
+  (defn send [p address n gift limit]
+    (cond (= @(remote p) 2) Call.closed
+          (= @(remote p) 1) (do (set-now! p (Int.max @(now p) limit)) Call.late)
+          (let [text (bytes address n) what (thing p gift) who (String.append (String.from-cstr "10.0.0.2:") &(Int.to-string @(Agent.port (agent p))))]
+            (cond (String.= &text &(String.append (String.from-cstr "in ") &who))
+                  (do (set-in! p what) (set-asked! p (+ @(asked p) 1)) n)
+                  (String.= &text &(String.append (String.from-cstr "out ") &who))
+                  (do (set-out! p what) (set-sent! p 0) (set-got! p 0) (set-ended! p false) n)
+                  (do (set-words! p false) n)))))
+
+  (sig call (Fn [(Ref Played) Int Int Int Int Int Int Int] Int))
+  (defn call [p n a b c d e f]
+    (cond (= n Call.clock) (do (set-now! p (+ @(now p) 1)) @(now p))
+          (= n Call.random) (Dice.roll (dice p))
+          (= n Call.size) our-mac
+          (= n Call.copy) (add! p (thing p a))
+          (= n Call.close) (do (Array.aset! (things p) a 0) 0)
+          (= n Call.any) (any p (Pointer.at Int a) b c)
+          (= n Call.write) (write p a b c)
+          (= n Call.read) (read p a b c)
+          (= n Call.channel) (let [k (+ 16 (* 2 @(channels p)))]
+                               (do (set-channels! p (+ @(channels p) 1)) (let [x (add! p k) y (add! p (+ k 1))] (+ x (* 256 y)))))
+          (= n Call.send) (send p b c d e)
+          Call.wrong))
+  (export call "played_call")
+
+  (defn make [agent total lose limit]
+    (let [things (Array.map &(Array.range 0 64) (fn [i] (cond (= @i 1) 1 (= @i 8) 8 (= @i 9) 9 0)))]
+      (init (Way.make lose 5 100 200) (Way.make lose 5 100 200) (Dice.make 21) agent start (+ start limit)
+            things 0 0 0 0 0 true total 0 0 false false -1 0 1 0))))
+
+; Run the app until it ends, which it does when remote is gone or when the time is up. What it ended with.
+(defn play! [list]
+  (do (set! played (Pointer.address (Array.unsafe-raw list))) (main)))
+
+; It needs an address first, and here no server gives one: so the agent is on a cable straight to it.
+(defn on-a-cable [total]
+  (let [a (agent-of 1000 total true)] (do (Agent.set-to! &a (own-address)) a)))
+(defn own-address [] (+ 0xA9FE0100 (mod (bit-and our-mac 0xFFFFFFFF) 65024)))
+
+; The agent sends its SYN again until there is somebody.
+(defn test-a-megabyte-each-way []
+  (let [list [(Played.make (on-a-cable 1000000) 1000000 10 (* 60 second))] p (Array.nth &list 0) code (play! &list)]
+    (all &[(expect (= code 0) "it ends when remote is gone")
+           (expect (and (= @(Played.got p) 1000000) (= @(Agent.got (Played.agent p)) 1000000)) "all of it came")
+           (expect (and (not @(Played.wrong p)) (not @(Agent.wrong (Played.agent p)))) "it is what was sent")
+           (expect (and @(Played.words p) (= @(Played.asked p) 1)) "remote heard of it once")
+           (expect (= (Played.held p) 3) "the channels are closed")])))
+(defn test-the-wire-is-full []
+  (let [list [(Played.make (on-a-cable 300000) 300000 0 (* 60 second))] p (Array.nth &list 0)]
+    (do (Played.set-full! p 300)
+        (play! &list)
+        (all &[(expect (and (= @(Played.got p) 300000) (= @(Agent.got (Played.agent p)) 300000)) "all of it came") (expect (not @(Agent.wrong (Played.agent p))) "it is what was sent")]))))
+(defn test-thirty-connections []
+  (let [list [(Played.make (on-a-cable 3000) 5000 0 (* 120 second))] p (Array.nth &list 0)]
+    (do (Played.set-many! p 30)
+        (play! &list)
+        (all &[(expect (= @(Played.asked p) 30) "each of them") (expect (not @(Played.wrong p)) "all right") (expect (= (Played.held p) 3) "nothing is left")
+               (expect (< @(Played.most p) 10) "and nothing piled up")]))))
+(defn test-remote-does-not-answer []
+  (let [list [(Played.make (on-a-cable 3000) 5000 0 (* 30 second))] p (Array.nth &list 0)]
+    (do (Played.set-remote! p 1)
+        (let [code (play! &list)]
+          (all &[(expect (= code 0) "it goes on") (expect @(Agent.reset (Played.agent p)) "the agent hears it") (expect (= (Played.held p) 3) "nothing is left")])))))
+(defn test-remote-is-gone []
+  (let [list [(Played.make (on-a-cable 3000) 5000 0 (* 1000 second))] p (Array.nth &list 0)]
+    (do (Played.set-remote! p 2)
+        (all &[(expect (= (play! &list) 0) "it ends") (expect (< @(Played.now p) (+ start second)) "at once")]))))
+; The session ends in the middle: the agent still gets what it wrote, and the end.
+(defn test-session-leaves []
+  (let [list [(Played.make (on-a-cable 500000) 50000 0 (* 60 second))] p (Array.nth &list 0)]
+    (do (Played.set-leaves! p 100000)
+        (play! &list)
+        (all &[(expect (< @(Played.got p) 200000) "it left early") (expect @(Agent.ended (Played.agent p)) "the agent hears the end") (expect (not @(Agent.reset (Played.agent p))) "in the nice way")
+               (expect (= @(Agent.una (Played.agent p)) 500001) "and could say all") (expect (= (Played.held p) 3) "nothing is left")]))))

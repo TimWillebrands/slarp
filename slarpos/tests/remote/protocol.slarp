@@ -1,0 +1,176 @@
+; What an agent and a session say to each other, with both sides in one program: ./slarp test slarpos/tests/remote/protocol.slarp
+(include "std.slarp")
+(include-safe "../../remote/hash.slarp")
+(include-safe "../../remote/protocol.slarp")
+
+(sig str (Fn [(Ptr Byte)] (Array Byte)))
+(defn str [c] (String.from-cstr c))
+(sig hex (Fn [(Ref (Array Byte))] (Array Byte)))
+(defn hex [s]
+  (let [digits (str "0123456789abcdef") out (str "")]
+    (do (foreach [b s]
+          (do (set! out (Array.push-back out @(Array.nth &digits (/ (cast Int @b) 16))))
+              (set! out (Array.push-back out @(Array.nth &digits (mod (cast Int @b) 16))))))
+        out)))
+(sig many (Fn [Byte Int] (Array Byte)))
+(defn many [b n] (Array.map &(Array.range 0 n) (fn [i] b)))
+(sig same (Fn [(Array Byte) (Ptr Byte)] Bool))
+(defn same [s want]
+  (let [got (hex &s) w (str want)] (or (String.= &got &w) (do (String.print &got) (println " is not what it should be") false))))
+
+; ------------------------------------------------------------ the examples of the standards
+
+; FIPS 180-4, as NIST has them: one block, two blocks, no bytes, and a million letters.
+(defn test-sha-256 []
+  (and (and (same (Sha.of &(str "abc")) "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+            (same (Sha.of &(str "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))
+                  "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"))
+       (and (same (Sha.of &(str "")) "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+            (same (Sha.of &(many \a 1000000)) "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"))))
+
+; It does not matter in how many parts a text comes. Around 55 and 64 bytes the end needs another block.
+(defn test-sha-256-in-parts []
+  (let [ok true]
+    (do (for [n 0 200]
+          (let [all (Array.map &(Array.range 0 n) (fn [i] (cast Byte (* @i 7)))) whole (Sha.of &all) at (/ n 3)
+                a (String.slice &all 0 at) b (String.slice &all at (- n (/ n 5))) c (String.slice &all (- n (/ n 5)) n)]
+            (when (not (String.= &whole &(Sha.of-all &[&a &b &c]))) (set! ok false))))
+        ok)))
+
+; RFC 4231, cases 1 to 4, 6 and 7.
+(defn test-hmac []
+  (let [counted (Array.map &(Array.range 1 26) (fn [i] (cast Byte @i))) long (many (cast Byte 0xaa) 131)]
+    (and (and (and (same (Hmac.of &(many 11u8 20) &(str "Hi There")) "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")
+                   (same (Hmac.of &(str "Jefe") &(str "what do ya want for nothing?"))
+                         "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"))
+              (and (same (Hmac.of &(many (cast Byte 0xaa) 20) &(many (cast Byte 0xdd) 50))
+                         "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe")
+                   (same (Hmac.of &counted &(many (cast Byte 0xcd) 50))
+                         "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b")))
+         (and (same (Hmac.of &long &(str "Test Using Larger Than Block-Size Key - Hash Key First"))
+                    "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54")
+              (same (Hmac.of &long &(str "This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm."))
+                    "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2")))))
+
+; ------------------------------------------------------------ the start
+
+(defn key [] (many 1u8 32))
+(defn a [] (Array.map &(Array.range 0 32) (fn [i] (cast Byte (+ 100 @i)))))
+(defn b [] (Array.map &(Array.range 0 32) (fn [i] (cast Byte (+ 200 @i)))))
+
+; Does s with this byte changed still pass?
+(sig flipped (Fn [(Ref (Array Byte)) Int Int] (Array Byte)))
+(defn flipped [s i bit] (let [c @s] (do (Array.aset! &c i (bit-xor @(Array.nth &c i) (cast Byte (bit-shift-left 1 bit)))) c)))
+
+(defn test-key-in-a-file []
+  (let [good (hex &(key)) nl (Array.push-back @&good \newline) is-none (fn [t] (match (Hello.key &t) (Maybe.Just _) false (Maybe.Nothing) true))]
+    (and (and (match (Hello.key &good) (Maybe.Just k) (String.= &k &(key)) (Maybe.Nothing) false)
+              (match (Hello.key &nl) (Maybe.Just k) (String.= &k &(key)) (Maybe.Nothing) false))
+         (and (and (is-none (str "")) (is-none (String.slice &good 0 63)))
+              (and (is-none (Array.push-back @&nl \newline)) (is-none (Array.aset @&good 5 \g)))))))
+
+(defn test-both-prove-it []
+  (let [k (key) a (a) b (b) s (Hello.session &k &a &b) p (Hello.agent-proof &k &a &b)]
+    (and (and (= (Array.length &(Hello.agent &a)) Hello.from-agent) (= (Array.length &s) Hello.from-session))
+         (and (and (Hello.session-is-right &k &a &s) (String.= &(Hello.nonce &s) &b))
+              (and (Hello.agent-is-right &k &a &b &p) (String.= &(Hello.nonce &(Hello.agent &a)) &a))))))
+
+; Any bit of what the session proves with, and any byte of the proof of the agent. The first 8 are its name.
+(defn test-changed-proof []
+  (let [k (key) a (a) b (b) s (Hello.session &k &a &b) p (Hello.agent-proof &k &a &b) ok true]
+    (do (for [i 8 72] (for [bit 0 8] (when (Hello.session-is-right &k &a &(flipped &s i bit)) (set! ok false))))
+        (for [i 0 32] (for [bit 0 8] (when (Hello.agent-is-right &k &a &b &(flipped &p i bit)) (set! ok false))))
+        ok)))
+
+(defn test-short-proof []
+  (let [k (key) a (a) b (b) s (Hello.session &k &a &b) p (Hello.agent-proof &k &a &b)]
+    (and (not (Hello.session-is-right &k &a &(String.slice &s 0 71)))
+         (and (not (Hello.agent-is-right &k &a &b &(str ""))) (not (Hello.agent-is-right &k &a &b &(String.slice &p 0 31)))))))
+
+(defn test-wrong-key []
+  (let [k (key) other (many 2u8 32) a (a) b (b)]
+    (and (not (Hello.session-is-right &other &a &(Hello.session &k &a &b)))
+         (not (Hello.agent-is-right &k &a &b &(Hello.agent-proof &other &a &b))))))
+
+; What one connection proved is of no use in another one, and that of one side is not that of the other.
+(defn test-old-proof []
+  (let [k (key) a (a) b (b) new (many 9u8 32) s (Hello.session &k &a &b) p (Hello.agent-proof &k &a &b)]
+    (and (and (not (Hello.agent-is-right &k &a &new &p)) (not (Hello.agent-is-right &k &new &b &p)))
+         (and (not (Hello.session-is-right &k &new &s))
+              (not (Hello.agent-is-right &k &a &b &(String.slice &s 40 72)))))))
+
+(defn test-strangers []
+  (and (and (Hello.fits &(str "")) (Hello.fits &(str "SLAR")))
+       (and (and (not (Hello.fits &(str "GET / HTTP/1.1"))) (not (Hello.fits &(many 0u8 1))))
+            (and (= (Hello.version-of &(str "SLARPOS")) -1) (= (Hello.version-of &(Hello.other-version)) Proto.version)))))
+
+; ------------------------------------------------------------ frames
+
+(defn agent [] (Hello.agent-link &(key) &(a) &(b)))
+(defn session [] (Hello.session-link &(key) &(a) &(b)))
+
+; How a side reads all of this, as text: each frame as its type and payload, and ! if something was not right.
+(sig read-all (Fn [Link (Ref (Array Byte)) Int] (Array Byte)))
+(defn read-all [l s piece]
+  (let [link l out (str "") at 0 n (Array.length s) broken false]
+    (do (while (< at n)
+          (let [end (Int.min n (+ at piece)) going true]
+            (do (set! link (Link.feed link &(String.slice s at end)))
+                (set! at end)
+                (while going
+                  (match (Link.next &link)
+                    (Heard.Frame type payload) (set! out (String.append (Array.push-back out type) &payload))
+                    (Heard.More) (set! going false)
+                    (Heard.Broken) (do (when (not broken) (set! out (Array.push-back out \!))) (set! broken true) (set! going false)))))))
+        out)))
+
+(defn three []
+  (let [l (agent)] [(Link.frame &l Proto.run &(str "one")) (Link.frame &l Proto.input &(str "")) (Link.frame &l Proto.stop &(str "three"))]))
+(defn together [parts] (Array.reduce parts (str "") (fn [all p] (String.append all p))))
+(sig reads (Fn [(Array Byte) (Ptr Byte)] Bool))
+(defn reads [s want] (let [got (read-all (session) &s 1000000)] (or (String.= &got &(str want)) (do (String.print &got) (println "") false))))
+
+(defn test-frames []
+  (let [all (together &(three)) ok true]
+    (do (for [piece 1 60] (when (not (String.= &(read-all (session) &all piece) &(str "roneisthree"))) (set! ok false)))
+        ok)))
+
+; Every byte of what was sent, and every bit of that. What was read before the mistake is right, and after it nothing is read.
+(defn test-every-bit []
+  (let [all (together &(three)) whole (str "roneisthree") ok true]
+    (do (for [i 0 (Array.length &all)]
+          (for [bit 0 8]
+            (let [got (read-all (session) &(flipped &all i bit) 1000000) n (Array.length &got)
+                  ; A length that is larger now waits for the rest: that is not whole, so it is no frame either.
+                  before (if (and (> n 0) (= @(Array.nth &got (- n 1)) \!)) (- n 1) n)]
+              (when (or (not (String.at &whole 0 &(String.slice &got 0 before))) (>= before (Array.length &whole))) (set! ok false)))))
+        ok)))
+
+(defn test-replayed []
+  (let [f (three) one (Array.nth &f 0) two (Array.nth &f 1)]
+    (and (reads (together &[@one @one]) "rone!") (reads (together &[@one @two @one @two]) "ronei!"))))
+(defn test-swapped [] (let [f (three)] (reads (together &[@(Array.nth &f 1) @(Array.nth &f 0) @(Array.nth &f 2)]) "!")))
+(defn test-left-out [] (let [f (three)] (reads (together &[@(Array.nth &f 0) @(Array.nth &f 2)]) "rone!")))
+; A frame that is cut off is no frame, and what follows is not taken for the rest of it.
+(defn test-cut-off []
+  (let [f (three) one (Array.nth &f 0) part (String.slice one 0 (- (Array.length one) 1))]
+    (and (reads @&part "") (reads (together &[part @(Array.nth &f 1)]) "!"))))
+; What this side sent itself, or what belongs to another connection.
+(defn test-other-keys []
+  (let [mine (session) other (Hello.agent-link &(key) &(a) &(many 9u8 32))]
+    (and (reads (Link.frame &mine Proto.out &(str "x")) "!") (reads (Link.frame &other Proto.run &(str "x")) "!"))))
+
+; Nobody has to keep more than one frame of a stranger: a length that is too much is wrong before the rest is there.
+(defn test-too-long []
+  (let [l (agent) most (Link.frame &l Proto.data &(many 7u8 Proto.most))]
+    (and (= (Array.length &(read-all (session) &most 5000)) (+ Proto.most 1))
+         (and (reads (Proto.number (+ Proto.most 1) 4) "!") (reads (Proto.number 0xFFFFFFFF 4) "!")))))
+
+; After a mistake nothing is right any more, also not what is.
+(defn test-broken-stays-broken []
+  (let [f (three) link (Link.feed (session) &(flipped (Array.nth &f 0) 6 0)) first (Link.next &link) next (Link.feed link (Array.nth &f 0))]
+    (match first (Heard.Broken) (match (Link.next &next) (Heard.Broken) true _ false) _ false)))
+
+(defn test-texts []
+  (let [all [(str "a b") (str "") (str "c")] back (Proto.read-texts &(Proto.texts &all))]
+    (and (String.= &(show &all) &(show &back)) (= (Array.length &(Proto.read-texts &(str "no end"))) 0))))

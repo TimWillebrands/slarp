@@ -85,19 +85,36 @@
     (sig less (Fn [Gift] Gift))
     (defn less [g] (Gift.init (copy (+ @(Thing.h (Gift.thing &g)) 256)))))
 
+  ; A thing to wait for: (Keys.watch &keys), or (End.watch-send &end) until somebody waits for what you send there.
+  (defmodule Watch
+    (opaque Watch)
+    (offer any)
+    (deftype Watch [h Int])
+    (sig of (Fn [Int] Watch))
+    (defn of [h] (Watch.init h))
+    ; The first of these, counted from 0, for which something is there or that ended. Nothing if that is so for none of
+    ; them before this moment. 0 is no such moment.
+    (sig any (Fn [(Ref (Array Watch)) Int] (Maybe Int)))
+    (defn any [list until]
+      (let [hs (Array.map list (fn [w] @(Watch.h w)))
+            n (raw Call.any (Pointer.address (Array.unsafe-raw &hs)) (Array.length &hs) until 0 0 0)]
+        (if (< n 0) (Maybe.Nothing) (Maybe.Just n)))))
+
   ; The type of one kind of thing, in a module of its own. (from n) is the one at that place when
   ; the app starts.
   (defmacro kind [name]
     `(do (opaque %name)
          (private from)
-         (offer gift)
+         (offer gift watch)
          (deftype %name [thing Thing])
          (sig from (Fn [Int] %name))
          (defn from [h] (%(Symbol.concat name '.init) (copy h)))
          (sig place (Fn [(Ref %name)] Int))
          (defn place [x] @(Thing.h (%(Symbol.concat name '.thing) x)))
          (sig gift (Fn [(Ref %name)] Gift.Gift))
-         (defn gift [x] (Gift.of (copy (place x))))))
+         (defn gift [x] (Gift.of (copy (place x))))
+         (sig watch (Fn [(Ref %name)] Watch.Watch))
+         (defn watch [x] (Watch.of (place x)))))
 
   ; ------------------------------------------------------------ time
 
@@ -254,7 +271,7 @@
   (deftype Message [text (Array Byte) gift Gift.Gift])
   (defmodule End
     (kind End)
-    (offer channel send receive)
+    (offer channel send send-by receive push pull watch-send)
     (deftype Ends (Both [End End]))
 
     (sig channel (Fn [] (Result Ends Problem)))
@@ -264,10 +281,36 @@
           (Result.Err (why n))
           (Result.Ok (Ends.Both (End.init (Thing.init (mod n 256))) (End.init (Thing.init (/ n 256))))))))
 
+    ; The one that this app got at place n. By agreement 0 is what it reads and 1 where it writes.
+    (defn mine [n] (from n))
+
+    ; To watch until somebody waits for what is sent here, or until nobody can any more.
+    (sig watch-send (Fn [(Ref End)] Watch.Watch))
+    (defn watch-send [e] (Watch.of (+ (place e) 256)))
+
+    ; For a stream of bytes. How many of these were taken, that can be less than all: the first ones. Late if that is
+    ; none before this moment.
+    (sig push (Fn [(Ref End) (Ref (Array Byte)) Int] (Result Int Problem)))
+    (defn push [e text until] (answer (raw Call.write (place e) (address text) (Array.length text) until 0 0)))
+
+    ; What comes next, at most 65536 bytes. [] is the end: nobody has the other side any more.
+    (def bytes (static Byte 65536))
+    (private bytes)
+    (sig pull (Fn [(Ref End) Int] (Result (Array Byte) Problem)))
+    (defn pull [e until]
+      (let [n (ask Call.read (End.thing e) (Pointer.address bytes) 65536 until) text (the (Array Byte) [])]
+        (if (< n 0)
+          (Result.Err (why n))
+          (do (for [i 0 n] (set! text (Array.push-back text (Pointer.get bytes i))))
+              (Result.Ok text)))))
+
     ; What goes with it is gone here: (Gift.none) if that is nothing.
     (sig send (Fn [(Ref End) (Ref (Array Byte)) Gift.Gift] (Result Int Problem)))
-    (defn send [e text gift]
-      (answer (ask Call.send (End.thing e) (address text) (Array.length text) (Gift.place &gift))))
+    (defn send [e text gift] (send-by e text gift 0))
+    ; The same, but Late if nobody took it before this moment. Then the gift is dropped.
+    (sig send-by (Fn [(Ref End) (Ref (Array Byte)) Gift.Gift Int] (Result Int Problem)))
+    (defn send-by [e text gift until]
+      (answer (raw Call.send (place e) (address text) (Array.length text) (Gift.place &gift) until 0)))
 
     (def room (static Byte 4096))
     (private room)
@@ -283,13 +326,21 @@
 
   (defmodule App
     (kind App)
-    (offer start wait stop)
+    (private start-as)
+    (offer start start-job wait stop)
 
     ; Start a program that is in this folder. The words are its path and its arguments. What it gets are the
     ; gifts, in that order: 0 is what it reads, 1 and 2 where it writes, 3 the folder that it works in.
     ; Its rank is at most that of this app.
     (sig start (Fn [(Ref Folder.Folder) (Ref (Array (Array Byte))) (Ref (Array Gift.Gift)) Int] (Result App Problem)))
-    (defn start [folder words gifts rank]
+    (defn start [folder words gifts rank] (start-as folder words gifts rank))
+
+    ; The same for a job: when it ends or is stopped, all that was started for it ends too, however far down.
+    (sig start-job (Fn [(Ref Folder.Folder) (Ref (Array (Array Byte))) (Ref (Array Gift.Gift)) Int] (Result App Problem)))
+    (defn start-job [folder words gifts rank] (start-as folder words gifts (+ 256 (Int.max 0 (Int.min rank 255)))))
+
+    (sig start-as (Fn [(Ref Folder.Folder) (Ref (Array (Array Byte))) (Ref (Array Gift.Gift)) Int] (Result App Problem)))
+    (defn start-as [folder words gifts rank]
       (let [line (Array.reduce words (the (Array Byte) []) (fn [all w] (Array.push-back (String.append all w) 0u8)))
             list (Array.map gifts Gift.place)
             h (raw Call.start (Folder.place folder) (address &line) (Array.length &line)
@@ -329,7 +380,45 @@
 
   (defmodule Machine
     (kind Machine)
-    (offer power)
+    (offer power put start-next leave-at)
     (defn mine [] (from 7))
     (sig power (Fn [(Ref Machine) Bool] (Result Int Problem)))
-    (defn power [m again] (answer (ask Call.power (Machine.thing m) (if again 1 0) 0 0)))))
+    (defn power [m again] (answer (ask Call.power (Machine.thing m) (if again 1 0) 0 0)))
+
+    ; Another image to start: first `put` all of its bytes, each part at its place, and then `start-next` with the size.
+    ; That does not return, unless it is not an image of SlarpOS.
+    (sig put (Fn [(Ref Machine) Int (Ref (Array Byte))] (Result Int Problem)))
+    (defn put [m at part] (answer (ask Call.write (Machine.thing m) (address part) (Array.length part) at)))
+    (sig start-next (Fn [(Ref Machine) Int] (Result Int Problem)))
+    (defn start-next [m size] (answer (ask Call.power (Machine.thing m) 2 size 0)))
+
+    ; Start again at this moment, unless this is called again before that: with 0 for never. For who tries something that
+    ; can go wrong, and has no other way back.
+    (sig leave-at (Fn [(Ref Machine) Int] (Result Int Problem)))
+    (defn leave-at [m moment] (answer (ask Call.power (Machine.thing m) 3 moment 0))))
+
+  ; The Ethernet port: frames as they are on the wire, without the checksum at the end.
+  (defmodule Wire
+    (kind Wire)
+    (private room)
+    (offer next send address)
+    (defn mine [] (from 8))
+    (def room (static Byte 2048))
+    ; The next frame, or nothing if none came before that moment. 0 is no such moment.
+    (sig next (Fn [(Ref Wire) Int] (Maybe (Array Byte))))
+    (defn next [w until]
+      (let [n (ask Call.read (Wire.thing w) (Pointer.address room) 2048 until) frame (the (Array Byte) [])]
+        (if (<= n 0)
+          (Maybe.Nothing)
+          (do (for [i 0 n] (set! frame (Array.push-back frame (Pointer.get room i)))) (Maybe.Just frame)))))
+    ; NoRoom if it cannot go now: a frame can always get lost.
+    (sig send (Fn [(Ref Wire) (Ref (Array Byte))] (Result Int Problem)))
+    (defn send [w frame] (answer (raw Call.write (place w) (Pointer.address (Array.unsafe-raw frame)) (Array.length frame) 0 0 0)))
+    ; The address of this machine: 48 bits, the first byte the highest.
+    (sig address (Fn [(Ref Wire)] Int))
+    (defn address [w] (ask Call.size (Wire.thing w) 0 0 0)))
+
+  ; 63 bits that nobody can guess.
+  (offer random)
+  (sig random (Fn [] Int))
+  (defn random [] (raw Call.random 0 0 0 0 0 0)))
