@@ -246,13 +246,31 @@ connects to it, puts files there, compiles and runs them, and replaces the kerne
   that memory is. All that is above it, from ARP to TCP, is safe code in an app.
 - **What reads the network may do nothing.** `net` parses what strangers send. If somebody finds a mistake in it, they have a wire and a channel.
 - **A session is a program with a stream in and a stream out**, as every other. What it starts is a job: when the connection is gone, all of that ends.
-- **Who has the key may do everything.** The key is in the image. There is no way in without one. Messages are signed, so nobody can change or repeat them, but they are not
+- **Who has the key may do everything.** The key is in the image. There is no way in without one: if there is no `etc/key`, the system does not use the network at all. Messages are signed, so nobody can change or repeat them, but they are not
   secret: others on the same network can read them.
 - **An image is a kernel with files behind it.** So a system can write its own image, with all that changed since it started. A new kernel starts in the place of the old one with the
   files of that, and an image that you copy to another computer is how work outlives the power switch, as long as there is no disk.
 
 There is no session with variables that stay, as in a REPL of another Lisp: Slarp is compiled. The state of a session is a file with definitions, and each expression is a program that
 includes it. What has to stay alive is an app of its own.
+
+### Try it
+
+This needs an emulator with the Ethernet port of the Pi. QEMU 11.2 has it.
+
+    ./slarpos/build.slarp
+    qemu-system-aarch64 -M raspi4b -kernel build/slarpos/slarpos.img -nic user,restrict=on,hostfwd=tcp:127.0.0.1:7117-:7117
+
+And then, in another terminal:
+
+    ./slarpos/agent.slarp --at 127.0.0.1 info
+    ./slarpos/agent.slarp --at 127.0.0.1 repl
+
+Without a command, `agent.slarp` says what else it can do and what its exit codes mean. The first build makes a key in `~/.slarpos/key` and puts it in every image from
+then on. So do not give anyone an image that you would not give the machine.
+
+`./slarpos/build.slarp card FOLDER` writes what goes on the card of a real Pi 4. **That does not work yet.** The kernel starts there and sends its messages over the
+wire, but its first app ends at once, and nothing comes on the screen.
 
 ### The way back
 
