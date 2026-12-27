@@ -9,8 +9,10 @@
 ;   @keys KEYS        press these. ^C is ctrl-c, ^[ is escape, ^? is backspace
 ;   @type KEYS        press these at the prompt above this line, instead of what is written behind it
 ;   @screen NUMBER    this has to come on the screen, within 20 seconds: a sum over all of its pixels
+;   @sound HZ         a tone that is this high waits to be heard, for at least 200 ms and without a gap, and nothing else does. 0 is silence
+;   @sound music      something waits to be heard, for at least 50 ms, without a gap of 2 ms in all that waits, and it is not the same left and right
 (defmodule Session
-  (private str is number-of time-limit wrong until-prompt plain press keys screen-sum same-lines is-prompt)
+  (private str is number-of time-limit wrong until-prompt plain press keys monitor screen-sum sound-is music heard same-lines is-prompt)
 
   (register sleep-us (Fn [Int] Int) "usleep")
   (register c-read (Fn [Int (Ptr Byte) Int] Int) "read")
@@ -95,21 +97,96 @@
   (sig press (Fn [Int (Ref (Array Byte))] Unit))
   (defn press [to s] (do (os-write to (Array.unsafe-raw s) (Array.length s)) ()))
 
-  ; The monitor of QEMU writes the screen in a file. It is done when it asks for the next command.
-  (sig screen-sum (Fn [] Int))
-  (defn screen-sum []
-    (let [to (file-create "build/slarpos/monitor.in") from (file-open "build/slarpos/monitor.out") sum 5381 seen (str "")]
-      (do (press to &(str "screendump build/slarpos/screen.ppm\nprint 1234\n"))
+  ; Let the monitor of QEMU do these commands. It is done when it answers the last one.
+  (sig monitor (Fn [(Ref (Array Byte))] Unit))
+  (defn monitor [commands]
+    (let [to (file-create "build/slarpos/monitor.in") from (file-open "build/slarpos/monitor.out") seen (str "")]
+      (do (press to &(String.append @commands &(str "print 1234\n")))
           (while (< (String.find &seen &(str "0x4d2") 0) 0)
             (let [n (c-read from room 65536)]
               (do (when (<= n 0) (panic "the monitor of the emulator is gone"))
                   (for [i 0 n] (set! seen (Array.push-back seen (Pointer.get room i)))))))
           (os-close to)
           (os-close from)
+          ())))
+
+  (sig screen-sum (Fn [] Int))
+  (defn screen-sum []
+    (let [sum 5381]
+      (do (monitor &(str "screendump build/slarpos/screen.ppm\n"))
           (match (read-file "build/slarpos/screen.ppm")
             (Maybe.Nothing) (panic "the emulator made no picture of the screen")
             (Maybe.Just data) (foreach [b &data] (set! sum (mod (+ (* sum 33) (cast Int @b)) 1000000007))))
           sum)))
+
+  ; ---- the sound: the ring of core/sound.slarp, as it is in the memory of the machine
+
+  (def ring 18432)
+  (def heard (static Int 18432))
+  (def apart 0)
+  (private ring apart)
+
+  ; Is this what a screen can play? Each moment is two words, for the left and the right. An even number of ones from bit 4 on, 15 in the lowest
+  ; four where 192 moments start and else 0. The sample on the left goes in `heard`, and `apart` is how many moments have another one on the right.
+  (sig good-words (Fn [(Ref (Array Byte))] Bool))
+  (defn good-words [data]
+    (let [good (= (Array.length data) (* 8 ring)) i 0]
+      (do (set! apart 0)
+          (while (and good (< i (* 2 ring)))
+            (let [w 0 ones 0 b 0]
+              (do (for [j 0 4] (set! w (bit-or w (bit-shift-left (cast Int @(Array.nth data (+ (* 4 i) j))) (* 8 j)))))
+                  (set! b (bit-shift-right w 4))
+                  (while (/= b 0) (do (set! ones (+ ones (bit-and b 1))) (set! b (bit-shift-right b 1))))
+                  (let [sample (cast Int (cast Int16 (bit-and (bit-shift-right w 12) 0xFFFF))) n (/ i 2)]
+                    (do (when (or (/= (mod ones 2) 0) (/= (bit-and w 15) (if (= (mod n 192) 0) 15 0))) (set! good false))
+                        (if (= (mod i 2) 0)
+                          (Pointer.set! heard n sample)
+                          (when (/= (Pointer.get heard n) sample) (set! apart (+ apart 1))))))
+                  (set! i (+ i 1)))))
+          good)))
+  (private good-words)
+
+  ; In a tone each sample follows from the two before it: twice the cosine of a step, times the last, minus the one before that. So one that is
+  ; missing, double or from something else does not fit.
+  (sig at (Fn [Int] Int))
+  (defn at [n] (Pointer.get heard (mod n ring)))
+  (private at)
+  ; How much waits depends on how busy the app was just now. But it is one piece: behind a gap there may be nothing.
+  (sig music (Fn [] Bool))
+  (defn music []
+    (let [run 0 best 0 gap 0 here 0 most 0 some 0]
+      (do (for [n 0 (* 2 ring)]
+            (do (if (= (at n) 0) (set! gap (+ gap 1)) (do (set! gap 0) (set! here (+ here 1)) (when (< n ring) (set! some (+ some 1)))))
+                (if (>= gap 96) (do (set! run 0) (set! here 0)) (set! run (+ run 1)))
+                (when (> run best) (do (set! best run) (set! most here)))))
+          (let [good (and (>= best 2400) (and (= most some) (> apart 0)))]
+            (do (when (not good)
+                  (do (print "there is sound for ") (print-int best) (print " samples, ") (print-int (- some most)) (print " are behind a gap, and it differs left and right in ")
+                      (print-int apart) (println "")))
+                good)))))
+  ; hz is -1 for music.
+  (sig sound-is (Fn [Int Int] Bool))
+  (defn sound-is [place hz]
+    (do (monitor &(String.append (String.append (str "stop\npmemsave ") &(Int.to-string place)) &(str " 147456 build/slarpos/sound.raw\ncont\n")))
+        (if (not (good-words &(match (read-file "build/slarpos/sound.raw") (Maybe.Just data) data (Maybe.Nothing) (str ""))))
+          (do (println "a screen could not play this, see build/slarpos/sound.raw") false)
+          (if (= hz -1) (music) (let [twice (* 2.0 (Curves.cosine (/ (cast Float64 hz) 48000.0)))
+                follows (fn [n] (let [d (- (+ (cast Float64 (at n)) (cast Float64 (at (- (+ n ring) 2)))) (* twice (cast Float64 (at (- (+ n ring) 1)))))]
+                                  (and (< d 4.0) (> d -4.0))))
+                loud (fn [n] (or (/= (at n) 0) (/= (at (+ n 1)) 0))) run 0 best 0 from 0 some 0]
+            (do (for [n 0 (* 2 ring)]
+                  (if (and (loud n) (follows n))
+                    (do (set! run (+ run 1)) (when (> run best) (do (set! best run) (set! from (- (+ n 1) run)))))
+                    (set! run 0)))
+                (for [n 0 ring] (when (/= (at n) 0) (set! some (+ some 1))))
+                (if (= hz 0)
+                  (do (when (> some 0) (do (print-int some) (println " samples wait to be heard"))) (= some 0))
+                  (let [other 0]
+                    ; Two before the run are part of it. The first and the last samples can be 0, and there it starts softly.
+                    (do (for [n (+ from best) (- (+ from ring) 2)] (when (/= (at n) 0) (set! other (+ other 1))))
+                        (when (or (< best 9600) (> other 0))
+                          (do (print "of that tone there are ") (print-int best) (print " samples, and ") (print-int other) (println " are something else")))
+                        (and (and (>= best 9600) (= other 0)) (= apart 0)))))))))))
 
   ; ------------------------------------------------------------ compare
 
@@ -134,7 +211,7 @@
   ; Play these steps. True if all of it was as it should be, and the machine ended well.
   (sig play (Fn [(Ref (Array Step)) (Fn [] Command)] Bool))
   (defn play [steps machine]
-    (let [good true]
+    (let [good true place 0]
       (do (run rm -f "build/slarpos/monitor.in" "build/slarpos/monitor.out")
           (run mkfifo "build/slarpos/monitor.in" "build/slarpos/monitor.out")
           (pipe-open)
@@ -160,6 +237,7 @@
                                                 (when (/= sum (number-of a 8))
                                                   (do (print "the screen is not as expected, see build/slarpos/screen.ppm: ")
                                                       (print-int sum) (println "") (set! good false)))))
+                                              (is a 0 "@sound ") (when (not (sound-is place (if (is a 7 "music") -1 (number-of a 7)))) (set! good false))
                                               (panic "a line that starts with @ is not known")))
                                       (let [raw (plain &(until-prompt text-out))
                                             ; The first line is what was typed, and the last one is the next prompt.
@@ -168,8 +246,9 @@
                                             last (Array.nth &got (- (Array.length &got) 1))
                                             next (if (< (+ i 1) n) @(Step.prompt (Array.nth steps (+ i 1))) (str ""))
                                             want (Array.push-back @(Step.said step) next)]
-                                        (when (not (same-lines (if (< (+ i 1) n) &want (Step.said step)) 0 &got 0))
-                                          (do (wrong "this is not as expected" step &got) (set! good false))))))))
+                                        (do (when (= i 0) (foreach [l &got] (when (is l 0 "nobody hears it, but sound is at ") (set! place (number-of l 33)))))
+                                            (when (not (same-lines (if (< (+ i 1) n) &want (Step.said step)) 0 &got 0))
+                                              (do (wrong "this is not as expected" step &got) (set! good false)))))))))
                             ; A machine that is still on is stopped by its time limit, which is too long to wait for.
                             (when (not good) (foreach [pid &pids] (os-kill @pid 9)))
                             (os-close keys-in)

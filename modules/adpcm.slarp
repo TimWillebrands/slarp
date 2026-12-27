@@ -1,0 +1,69 @@
+; Sound in 4 bits a sample instead of 16, as IMA ADPCM has it: each says how far the next sample is from the last one, in steps that grow
+; and shrink with the sound. The first of two is in the lowest bits of a byte. Where it starts, `Start`, goes with it.
+(defmodule Adpcm
+  (private steps next-place code moved)
+
+  ; The first sample, and the place in the table of steps that fits what comes after it.
+  (deftype Start [sample Int place Int])
+
+  (sig steps (Fn [] (Array Int)))
+  (defn steps []
+    [7 8 9 10 11 12 13 14 16 17 19 21 23 25 28 31 34 37 41 45 50 55 60 66 73 80 88 97 107 118 130 143 157 173 190 209 230 253 279 307 337 371 408 449
+     494 544 598 658 724 796 876 963 1060 1166 1282 1411 1552 1707 1878 2066 2272 2499 2749 3024 3327 3660 4026 4428 4871 5358 5894 6484 7132 7845
+     8630 9493 10442 11487 12635 13899 15289 16818 18500 20350 22385 24623 27086 29794 32767])
+
+  (sig next-place (Fn [Int Int] Int))
+  (defn next-place [place bits]
+    (let [n (bit-and bits 7)] (Int.max 0 (Int.min 88 (+ place (if (< n 4) -1 (* 2 (- n 3))))))))
+  ; Where these four bits go from this sample.
+  (sig moved (Fn [Int Int Int] Int))
+  (defn moved [sample step bits]
+    (let [far (+ (bit-shift-right step 3) (+ (if (/= (bit-and bits 4) 0) step 0)
+                 (+ (if (/= (bit-and bits 2) 0) (bit-shift-right step 1) 0) (if (/= (bit-and bits 1) 0) (bit-shift-right step 2) 0))))]
+      (Int.max -32768 (Int.min 32767 (if (/= (bit-and bits 8) 0) (- sample far) (+ sample far))))))
+  (sig code (Fn [Int Int] Int))
+  (defn code [away step]
+    (let [left (Int.abs away) bits (if (< away 0) 8 0)]
+      (do (when (>= left step) (do (set! bits (+ bits 4)) (set! left (- left step))))
+          (when (>= left (bit-shift-right step 1)) (do (set! bits (+ bits 2)) (set! left (- left (bit-shift-right step 1)))))
+          (when (>= left (bit-shift-right step 2)) (set! bits (+ bits 1)))
+          bits)))
+
+  ; The place where the first samples come out best.
+  (sig start (Fn [(Ref (Array Int16))] Start))
+  (defn start [sound]
+    (let [table (steps) n (Int.min 48 (Array.length sound)) first (if (> n 0) (cast Int @(Array.nth sound 0)) 0) best 0 least -1]
+      (do (for [place 0 89]
+            (let [at place sample first wrong 0]
+              (do (for [i 0 n]
+                    (let [want (cast Int @(Array.nth sound i)) step @(Array.nth &table at) bits (code (- want sample) step)]
+                      (do (set! sample (moved sample step bits))
+                          (set! at (next-place at bits))
+                          (set! wrong (+ wrong (* (- want sample) (- want sample)))))))
+                  (when (or (< least 0) (< wrong least)) (do (set! least wrong) (set! best place))))))
+          (Start.init first best))))
+
+  (sig pack (Fn [(Ref (Array Int16)) (Ref Start)] (Array Byte)))
+  (defn pack [sound from]
+    (let [table (steps) out (the (Array Byte) []) sample @(Start.sample from) at @(Start.place from) low 0 n (Array.length sound)]
+      (do (for [i 0 n]
+            (let [step @(Array.nth &table at) bits (code (- (cast Int @(Array.nth sound i)) sample) step)]
+              (do (set! sample (moved sample step bits))
+                  (set! at (next-place at bits))
+                  (if (= (mod i 2) 0) (set! low bits) (set! out (Array.push-back out (cast Byte (+ low (* 16 bits)))))))))
+          (when (= (mod n 2) 1) (set! out (Array.push-back out (cast Byte low))))
+          out)))
+
+  ; n samples that start at byte `from` of s. What is not there is silence. A start that cannot be is taken as the nearest that can.
+  (sig unpack (Fn [(Ref (Array Byte)) Int Int (Ref Start)] (Array Int16)))
+  (defn unpack [s from n start]
+    (let [table (steps) out (the (Array Int16) []) sample (Int.max -32768 (Int.min 32767 @(Start.sample start)))
+          at (Int.max 0 (Int.min 88 @(Start.place start))) end (Array.length s)]
+      (do (for [i 0 n]
+            (let [k (+ from (/ i 2))]
+              (if (or (< k 0) (>= k end)) (set! out (Array.push-back out 0i16))
+                (let [two (cast Int @(Array.nth s k)) bits (if (= (mod i 2) 0) (bit-and two 15) (bit-shift-right two 4))]
+                  (do (set! sample (moved sample @(Array.nth &table at) bits))
+                      (set! at (next-place at bits))
+                      (set! out (Array.push-back out (cast Int16 sample))))))))
+          out))))

@@ -1,0 +1,112 @@
+; muziekkamer [PIECE]: the music room of Colvekerels. A conductor writes the music bar by bar while it plays, and the sliders,
+; events and made-up matches steer it. You see the score, and hear it if the screen takes sound. Keys are at the bottom of the screen.
+; The pieces are zomeravond, dwaallicht, windeken and gildehof. muziekkamer PIECE -20 is only the middle of bar 20, which stays.
+(include "std.slarp")
+(include "../lib/os.slarp")
+(include-safe "muziekkamer/room.slarp")
+(use OS)
+
+(defn str [s] (String.from-cstr s))
+(defn say [parts] (do (foreach [p parts] (eprint @p)) (eprint "\n")))
+
+; An arrow comes as three characters, of which the first is Escape. That one alone is 27.
+(sig key-of (Fn [(Ref Keys.Keys) Byte] Int))
+(defn key-of [keys c]
+  (let [soon (fn [] (Keys.next keys (+ (Clock.now) 2000)))]
+    (if (/= c 27u8) (cast Int c)
+      (match (soon)
+        (Maybe.Nothing) 27
+        (Maybe.Just _)
+        (match (soon)
+          (Maybe.Nothing) 0
+          (Maybe.Just c) (cond (= c \A) Room.up (= c \B) Room.down (= c \C) Room.right (= c \D) Room.left 0))))))
+
+; Show it. False if that is not possible.
+(sig show (Fn [(Ref Screen.Screen) (Ref Room.Room) Int] Bool))
+(defn show [screen room now]
+  (match (Screen.show screen &(Room.draw room now) Brush.width Brush.height)
+    (Result.Ok _) true
+    (Result.Err why) (do (say &["muziekkamer: " (because &why)]) false)))
+
+; So many moments of sound are ready before they are heard, an eighth of a second: a picture or another app may take that long.
+(def ahead 6000)
+(def step 10000)                       ; microseconds in one block of the orchestra
+
+(sig send (Fn [(Ref Sound.Sound) (Ref (Array Int16))] Bool))
+(defn send [sound samples]
+  (let [at 0 good true]
+    (do (while (and good (< at (Array.length samples)))
+          (match (Sound.play sound samples at (+ (Clock.now) 1000000))
+            (Result.Ok n) (set! at (+ at n))
+            (Result.Err _) (set! good false)))
+        good)))
+
+; While it plays there are 25 pictures in a second, and else one for each key.
+;
+; With sound the time is that of the sound: `made` is how much of it there is, and what somebody hears is a little earlier. So the picture fits what
+; you hear, and both go as fast as the screen takes it. If there is no sound, or another app plays, the clock says what time it is.
+(sig play (Fn [Room.Room] Int))
+(defn play [start]
+  (let [room start screen (Screen.mine) keys (Keys.mine) sound (Sound.mine) going true good true loud true made 0 from (Clock.now) waiting 0
+        players (Room.players &room) which @(Room.Room.which &room) again false tail 0 drawn 0 changed true]
+    (do (while going
+          (do (when loud (do (set! loud false) (match (Sound.waiting &sound) (Result.Ok n) (do (set! waiting n) (set! loud true)) (Result.Err _) (set! from (- (Clock.now) made)))))
+              (while (and loud (< waiting ahead))
+                (do (set! room (Room.tick room (+ made step)))
+                    (if again
+                      ; What played before goes away in this block, and the new start comes after it.
+                      (do (set! players (Orchestra.play players false 1.0))
+                          (set! loud (send &sound (Orchestra.Orchestra.out &players)))
+                          (set! players (if (= which @(Room.Room.which &room)) (Orchestra.clear players) (Room.players &room)))
+                          (set! which @(Room.Room.which &room))
+                          (set! again false)
+                          (set! players (Room.conduct &room players (+ made step))))
+                      (let [part (/ (cast Float64 @(Room.Room.volume &room)) 100.0) mode @(Room.Room.mode &room)]
+                        ; After the last bar the hall sounds for a while. While somebody waits all stands still.
+                        (do (set! tail (cond (= mode 1) 400 (= mode 2) 0 (Int.max 0 (- tail 1))))
+                            (set! players (Orchestra.play (Room.conduct &room players made) (> tail 0) (* part part)))
+                            (set! loud (send &sound (Orchestra.Orchestra.out &players))))))
+                    (replace! (Room.Room.due &room) [])
+                    (set! made (+ made step))
+                    (set! waiting (+ waiting Orchestra.block))
+                    (when (not loud) (set! from (- (Clock.now) made)))))
+              (when (not loud) (do (set! made (- (Clock.now) from)) (set! waiting 0) (set! room (Room.tick room made)) (replace! (Room.Room.due &room) []) ()))
+              (Room.Room.set-loud! &room loud)
+              (let [playing (= @(Room.Room.mode &room) 1) now (Clock.now)]
+                (do (when (or changed (and playing (>= (- now drawn) 40000)))
+                      (do (set! good (show &screen &room (- made (/ (* waiting 125) 6)))) (set! going good) (set! drawn now)
+                          ; One more after it stopped by itself.
+                          (set! changed playing)))
+                    (when going
+                      (match (Keys.next &keys (cond loud (+ (Clock.now) 20000) playing (Int.max (Clock.now) (+ drawn 40000)) 0))
+                        (Maybe.Nothing) ()
+                        (Maybe.Just c)
+                        (let [key (key-of &keys c) starts @(Room.Room.starts &room)
+                              when (cond (not loud) (- (Clock.now) from) (= @(Room.Room.mode &room) 2) made (+ made step))]
+                          ; Not in this block but at the start of the next one: this one is for what was there before. Only when it goes on after
+                          ; a wait there is nothing before.
+                          (if (= key 27) (set! going false)
+                            (do (set! room (Room.press room key when))
+                                (when (/= starts @(Room.Room.starts &room)) (do (set! again true) (set! tail 0)))
+                                (set! changed true))))))))))
+        (if good 0 1))))
+
+; Time goes in steps here, so it is the same picture every time.
+(sig still (Fn [Room.Room Int] Int))
+(defn still [start bar]
+  (let [at (Room.until-bar start bar) screen (Screen.mine)]
+    (match at
+      (Room.Moment.At room now)
+      (if (show &screen &room now) (do (while true (Clock.sleep (+ (Clock.now) 1000000))) 0) 1))))
+
+(sig main (Fn [Int (Ptr (Ptr Byte))] Int))
+(defn main [argc argv]
+  (let [which (if (> argc 1) (Room.named &(str (Pointer.get argv 1))) 0)
+        bar (if (> argc 2) (- 0 (Maybe.or (String.to-int &(str (Pointer.get argv 2))) 0)) 0)]
+    (if (or (< which 0) (or (> argc 3) (and (= argc 3) (or (< bar 1) (> bar 1000)))))
+      (do (say &["usage: muziekkamer [zomeravond | dwaallicht | windeken | gildehof [-BAR]]"]) 2)
+      (let [all (Folder.all)
+            read (fn [name] (Result.ok (Folder.read-path &all &(String.append (str "slarpos/apps/muziekkamer/") name))))]
+        (match (Room.open read which)
+          (Maybe.Nothing) (do (say &["muziekkamer: its files in slarpos/apps/muziekkamer are not there, or are no good"]) 1)
+          (Maybe.Just room) (if (> bar 0) (still room bar) (play room)))))))

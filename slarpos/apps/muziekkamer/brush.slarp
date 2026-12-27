@@ -1,0 +1,100 @@
+; Draws on a picture of 512 by 384 pixels: lines, boxes, and letters with soft edges. This is safe code.
+;
+; letters.txt has a line for each letter: which set, its number, how far to the next one, where it starts from the point
+; on the line where it stands, its width and height, and then a digit 0 to f for each pixel: how much ink.
+(defmodule Brush
+  (private hex next-code place)
+  (def width 512)
+  (def height 384)
+
+  ; The sets.
+  (def notes 0)
+  (def plain 1)
+  (def slanted 2)
+  (def title 3)
+
+  (deftype Glyph [step Int left Int top Int wide Int high Int at Int])
+  ; places: 256 for each set, where the glyph is or -1.
+  (deftype Letters [glyphs (Array Glyph) places (Array Int) ink (Array Byte)])
+
+  (sig hex (Fn [Byte] Int))
+  (defn hex [c] (- (cast Int c) (if (<= c \9) 48 87)))
+  (sig read (Fn [(Ref (Array Byte))] Letters))
+  (defn read [text]
+    (let [glyphs (the (Array Glyph) []) places (Array.map &(Array.range 0 1024) (fn [i] -1)) ink (the (Array Byte) [])]
+      (do (foreach [line &(String.split text \newline)]
+            (let [words (String.split line \space)]
+              (when (= (Array.length &words) 8)
+                (let [n (let [w &words] (fn [i] (Maybe.or (String.to-int (Array.nth w i)) 0))) dots (Array.nth &words 7)
+                      place (+ (* 256 (n 0)) (n 1)) size (* (n 5) (n 6))]
+                  (when (and (and (>= place 0) (< place 1024)) (or (= size 0) (= size (Array.length dots))))
+                    (do (Array.aset! &places place (Array.length &glyphs))
+                        (set! glyphs (Array.push-back glyphs (Glyph.init (n 2) (n 3) (n 4) (n 5) (n 6) (Array.length &ink))))
+                        (for [i 0 size] (set! ink (Array.push-back ink (cast Byte (hex @(Array.nth dots i))))))))))))
+          (Letters.init glyphs places ink))))
+
+  ; ------------------------------------------------------------ pixels
+
+  ; `much` of 256 parts of this color over what is there.
+  (sig dot (Fn [(Ref (Array UInt32)) Int Int Int Int] Unit))
+  (defn dot [picture x y color much]
+    (when (and (and (>= x 0) (< x width)) (and (>= y 0) (< y height)))
+      (let [i (+ (* y width) x)]
+        (if (>= much 256)
+          (Array.aset! picture i (cast UInt32 color))
+          (let [old (cast Int @(Array.nth picture i)) less (- 256 much)
+                part (fn [mask] (bit-and (/ (+ (* (bit-and color mask) much) (* (bit-and old mask) less)) 256) mask))]
+            (Array.aset! picture i (cast UInt32 (bit-or (part 0xFF00FF) (part 0xFF00)))))))))
+  (sig box (Fn [(Ref (Array UInt32)) Int Int Int Int Int Int] Unit))
+  (defn box [picture x y w h color much]
+    (for [j y (+ y h)] (for [i x (+ x w)] (dot picture i j color much))))
+  ; Only its edge.
+  (sig frame (Fn [(Ref (Array UInt32)) Int Int Int Int Int Int] Unit))
+  (defn frame [picture x y w h color much]
+    (do (box picture x y w 1 color much) (box picture x (+ y (- h 1)) w 1 color much)
+        (box picture x (+ y 1) 1 (- h 2) color much) (box picture (+ x (- w 1)) (+ y 1) 1 (- h 2) color much)))
+  ; A square on its point.
+  (sig diamond (Fn [(Ref (Array UInt32)) Int Int Int Int] Unit))
+  (defn diamond [picture x y size color]
+    (for [j (- 0 size) (+ size 1)]
+      (let [half (- size (Int.abs j))] (box picture (- x half) (+ y j) (+ 1 (* 2 half)) 1 color 256))))
+
+  ; ------------------------------------------------------------ letters
+
+  (sig place (Fn [(Ref Letters) Int Int] Int))
+  (defn place [l set code] (if (and (>= code 0) (< code 256)) @(Array.nth (Letters.places l) (+ (* 256 set) code)) -1))
+  ; One letter, at the point on the line where it stands. How far it is to the next one.
+  (sig letter (Fn [(Ref (Array UInt32)) (Ref Letters) Int Int Int Int Int Int] Int))
+  (defn letter [picture l set code x y color much]
+    (let [p (place l set code)]
+      (if (< p 0) 0
+        (let [g (Array.nth (Letters.glyphs l) p) wide @(Glyph.wide g)]
+          (do (for [j 0 @(Glyph.high g)]
+                (for [i 0 wide]
+                  (let [a (cast Int @(Array.nth (Letters.ink l) (+ @(Glyph.at g) (+ (* j wide) i))))]
+                    (when (> a 0)
+                      (dot picture (+ x (+ i @(Glyph.left g))) (+ y (+ j @(Glyph.top g))) color (/ (* much (+ a (/ a 15))) 16))))))
+              @(Glyph.step g))))))
+
+  ; UTF-8, as far as Dutch needs it: what the byte at i stands for, and 0 for the second byte of two.
+  (sig next-code (Fn [(Ref (Array Byte)) Int] Int))
+  (defn next-code [s i]
+    (let [c (cast Int @(Array.nth s i))]
+      (cond (= c 0xC3) (if (< (+ i 1) (Array.length s)) (+ 0xC0 (bit-and (cast Int @(Array.nth s (+ i 1))) 63)) 0)
+            (and (>= c 0x80) (< c 0xC0)) 0
+            c)))
+  (sig size (Fn [(Ref Letters) Int (Ref (Array Byte))] Int))
+  (defn size [l set s]
+    (let [n 0]
+      (do (for [i 0 (Array.length s)]
+            (let [p (place l set (next-code s i))] (when (>= p 0) (set! n (+ n @(Glyph.step (Array.nth (Letters.glyphs l) p)))))))
+          n)))
+  ; Where it ended.
+  (sig write (Fn [(Ref (Array UInt32)) (Ref Letters) Int (Ref (Array Byte)) Int Int Int] Int))
+  (defn write [picture l set s x y color]
+    (let [at x] (do (for [i 0 (Array.length s)] (set! at (+ at (letter picture l set (next-code s i) at y color 256)))) at)))
+  ; The same, with its middle or its end at x.
+  (sig centered (Fn [(Ref (Array UInt32)) (Ref Letters) Int (Ref (Array Byte)) Int Int Int] Int))
+  (defn centered [picture l set s x y color] (write picture l set s (- x (/ (size l set s) 2)) y color))
+  (sig ending (Fn [(Ref (Array UInt32)) (Ref Letters) Int (Ref (Array Byte)) Int Int Int] Int))
+  (defn ending [picture l set s x y color] (write picture l set s (- x (size l set s)) y color)))

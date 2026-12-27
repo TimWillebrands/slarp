@@ -20,7 +20,9 @@ Type in the terminal, not in the window: there is no driver for USB. In the shel
 /> cube                          a cube with textures. Ctrl-C stops it
 /> tic80 apps/tic80/carts/wasmmark.tic
                                  a TIC-80 cartridge. The up arrow makes rabbits, Escape stops it
+/> muziekkamer                   adaptive music that writes itself, with the score. Space plays, Escape stops it
 /> diag                          what the kernel found when it started. diag screen shows a test picture
+/> tone 440 500                  half a second of an A, over HDMI. Without numbers it is a second
 /> crash null                    an app that does what it cannot do. Only that app ends
 /> cat > tmp/a.slarp             what you type now goes in that file, until Ctrl-D on an empty line
 (include "std.slarp")
@@ -85,7 +87,7 @@ The design is in [`docs/os.md`](../docs/os.md). That page also says where SlarpO
 | --- | --- | --- |
 | `kernel.slarp` | The kernel starts here. It includes the rest, and has its allocator | Yes |
 | `calls.slarp` | The numbers that the kernel and the apps agree on | |
-| `core/` | What touches the machine: the first instructions, the table of vectors, page tables, serial port, clock, screen. In sealed modules | Yes |
+| `core/` | What touches the machine: the first instructions, the table of vectors, page tables, serial port, clock, screen, the sound of HDMI. In sealed modules | Yes |
 | `kernel/` | The rest of the kernel: the loop, apps and permissions, messages, files, the console, reading a program | No. It is [safe code](../docs/safe-code.md) |
 | `lib/os.slarp` | What an app can ask of the system, where a permission is a value | Only by its own app |
 | `lib/view.slarp`, `lib/front.slarp` | What an app shows on the desktop, and the side of the app | No |
@@ -128,6 +130,8 @@ Any Slarp program is an app. `examples/fizzbuzz.slarp` runs on SlarpOS as it is.
 - **What the hardware does not allow ends the app.** The kernel says why, because each [reason to stop](../docs/freestanding.md#when-it-stops) has its own
   instruction.
 
+[`apps/muziekkamer/`](apps/muziekkamer/README.md) is a larger example: all but its keys, screen and the way to the sound is safe code, and is tested without a machine.
+
 To have the machine on your Tailscale network when it starts, see [`apps/tailnet/`](../apps/tailnet/README.md).
 
 To add a program to the image, put it in `apps/`. If it needs more than keys, text and a folder, give that in `etc/gives`. Try it with
@@ -163,13 +167,18 @@ The tests compile most of the programs of [`tests/`](../tests) on SlarpOS and co
 That one needs QEMU 11.2 or later. An older one has no Ethernet port for this Pi, and then the test says `NOT PLAYED` and does not fail.
 With a word it only plays the files with that word in their name. The top of `test.slarp` says what else can be in such a file.
 
+The emulator has no sound over HDMI. There the clock takes the place of the chip that would play it, and all else is the same: `@sound 440` in a session stops the
+machine, reads what would go to the screen from its memory, and looks whether that is a tone of 440 Hz without a gap. `tests/sound-test.slarp` lets the driver work with
+registers that are not real, and compares what it writes there with what Linux writes.
+
 If you change what the screen shows on purpose, look at `build/slarpos/screen.ppm`, and put the number of the message in the session.
 
 ## Not there
 
-- Tests on a real Raspberry Pi. It was tried on one by hand, with a kernel that LLVM made: the network, compiling, `cube` and `diag`. Not the watchdog, and not the restart after a kernel that stops.
+- Tests on a real Raspberry Pi. It was tried on one by hand, with a kernel that LLVM made: the network, compiling, `cube` and `diag`. Not [sound](../docs/os.md#sound), not the watchdog, and not the restart after a kernel that stops.
   The kernel that Slarp makes now [was not tried there](../docs/os.md#on-a-real-raspberry-pi-4).
-- A disk, USB and sound. So keys only come over the serial port or the network.
+- A disk and USB. So keys only come over the serial port or the network.
+- Sound of two apps at the same time, and sound of the headphone jack. One app plays, and the next one hears that it is busy.
 - MCP on the machine itself. The server is a program on your computer.
 - A program that draws by itself, such as `cube`, in the picture that an agent or a terminal gets. They only see its window.
 - More than one core, rings, and lists of what to draw in shared memory. The kernel copies each picture that an app makes.

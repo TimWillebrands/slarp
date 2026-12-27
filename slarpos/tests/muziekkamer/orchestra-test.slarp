@@ -1,0 +1,166 @@
+; The instruments, without a machine: ./slarp test slarpos/tests/muziekkamer/orchestra-test.slarp, from the root of the repository.
+(include "std.slarp")
+(include-safe "../../apps/muziekkamer/room.slarp")
+(include-safe "../../apps/muziekkamer/orchestra.slarp")
+(use Score)
+(use Conductor)
+
+(defn str [c] (String.from-cstr c))
+(defn expect [ok what] (do (when (not ok) (do (eprint "  not so: ") (eprint what) (eprint "\n"))) ok))
+(defn all [checks] (Array.reduce checks true (fn [yes c] (and yes @c))))
+(defn close [a b part] (let [d (/ (- a b) b)] (and (< d part) (> d (- 0.0 part)))))
+
+; ------------------------------------------------------------ a small orchestra
+
+; What an instrument has besides a gain of 1, in front because the first one of a name counts, and what the engine has.
+(defn facts [one engine]
+  (Array.reduce &[(str "{\"instruments\":{\"a\":{\"gain\":1.0,\"attack\":0.002,\"release\":0.012,\"sustain\":1.0") (str one)
+                  (str ",\"mode\":1},\"b\":{\"gain\":1.0,\"pan\":-1.0}},\"tracks\":{\"t\":{\"engine\":{") (str engine) (str "}}}}")]
+                (str "") (fn [s p] (String.append s p))))
+(defn with [one engine sound]
+  (let [f (facts one engine) track (Json.field &f (Json.field &f (Json.begin &f 0) "tracks") "t") file @sound
+        read (fn [name] (if (and (String.= name &(str "a")) (> (Array.length &file) 0)) (Maybe.Just @&file) (Maybe.Nothing)))]
+    (Orchestra.play (Orchestra.open &read &f track &[(str "a") (str "b")]) true 1.0)))
+(defn wave [one engine] (with one engine &(the (Array Byte) [])))
+; The first block fades in, so that one is behind us.
+; 100 blocks are a second. Gives what is heard on the left, or the right.
+(defn heard [orchestra blocks side]
+  (let [o orchestra out (the (Array Int) [])]
+    (do (for [i 0 blocks]
+          (do (set! o (Orchestra.play o true 1.0))
+              (for [k 0 Orchestra.block] (set! out (Array.push-back out (cast Int @(Array.nth (Orchestra.Orchestra.out &o) (+ side (* 2 k)))))))))
+        out)))
+(defn energy [s from to] (let [e 0.0] (do (for [i from to] (let [x (cast Float64 @(Array.nth s i))] (set! e (+ e (* x x))))) e)))
+; How often it goes up through zero.
+(defn ups [s from to] (let [n 0] (do (for [i (+ from 1) to] (when (and (< @(Array.nth s (- i 1)) 0) (>= @(Array.nth s i) 0)) (set! n (+ n 1)))) n)))
+(defn same [a b] (let [ok (= (Array.length a) (Array.length b))] (do (when ok (for [i 0 (Array.length a)] (when (/= @(Array.nth a i) @(Array.nth b i)) (set! ok false)))) ok)))
+(defn quiet [s from to] (= (energy s from to) 0.0))
+(defn steepest [s from to] (let [m 0] (do (for [i (+ from 1) to] (set! m (Int.max m (Int.abs (- @(Array.nth s i) @(Array.nth s (- i 1))))))) m)))
+
+; A sine of 24000 samples in a second that is an A of 220 Hz, midi 57, and goes round after 12 waves.
+(defn recording []
+  (Sounds.write &[(Sounds.Sound.init 57 24000.0 (Array.map &(Array.range 0 1309) (fn [i] (cast Int16 (* 16000.0 (Curves.sine (/ (* 12.0 (cast Float64 @i)) 1309.0)))))))]))
+
+; ------------------------------------------------------------ notes
+
+(defn test-pitch []
+  (all &[(expect (<= (Int.abs (- (ups &(heard (Orchestra.note (wave "" "") 0 69 0 48000 0.3) 100 0) 0 48000) 440)) 1) "an A of 440 Hz, as a sine")
+         (expect (<= (Int.abs (- (ups &(heard (Orchestra.note (wave ",\"osc_shape\":1.0" "") 0 45 0 48000 0.3) 100 0) 0 48000) 110)) 1) "a saw two octaves lower")
+         (expect (<= (Int.abs (- (ups &(heard (Orchestra.note (wave ",\"osc_shape\":0.67" "") 0 57 0 48000 0.3) 100 0) 0 48000) 220)) 1) "a square")
+         (expect (<= (Int.abs (- (ups &(heard (Orchestra.note (with "" "" &(recording)) 0 57 0 48000 0.3) 100 0) 0 48000) 220)) 1) "a recording as it is, that goes round")
+         (expect (<= (Int.abs (- (ups &(heard (Orchestra.note (with "" "" &(recording)) 0 69 0 48000 0.3) 100 0) 0 48000) 440)) 1) "and an octave higher")
+         (expect (<= (Int.abs (- (ups &(heard (Orchestra.note (wave ",\"tune\":1.0" "") 0 57 0 48000 0.3) 100 0) 0 48000) 440)) 1) "tuned an octave up")]))
+
+; How much of it is a tone that takes so many turns in a moment: 1.0 if nothing else is in there. A recording that is played at another speed and goes round 27 times
+; has to stay one tone.
+(defn purity [s turns from to]
+  (let [a 0.0 b 0.0]
+    (do (for [i from to]
+          (let [x (cast Float64 @(Array.nth s i)) t (* turns (cast Float64 i))] (do (set! a (+ a (* x (Curves.sine t)))) (set! b (+ b (* x (Curves.cosine t)))))))
+        (/ (* 2.0 (+ (* a a) (* b b))) (* (cast Float64 (- to from)) (energy s from to))))))
+(defn test-pure []
+  (let [s (heard (Orchestra.note (with "" "" &(recording)) 0 64 0 48000 0.3) 100 0) p (purity &s (* (/ 12.0 2618.0) (Curves.pow2 (/ 7.0 12.0))) 480 47520)]
+    (expect (and (> p 0.999) (< p 1.001)) "one tone")))
+
+; It starts and stops at the moment itself, not at the start of a block.
+(defn test-moment []
+  (let [s (heard (Orchestra.note (wave "" "") 0 69 1000 9600 0.3) 40 0) loop (heard (Orchestra.note (with ",\"mode\":0" "" &(recording)) 0 57 0 48000 0.3) 100 0)
+        once (heard (Orchestra.note (with ",\"mode\":2" "" &(recording)) 0 57 0 10 0.3) 100 0)]
+    (all &[(expect (quiet &s 0 1000) "nothing before it") (expect (> (energy &s 1000 1200) 0.0) "then it is there") (expect (> (energy &s 10500 10600) 0.0) "until the end")
+           (expect (< (energy &s 11300 19200) 1000.0) "and then it is quiet")
+           ; 1309 samples of 24000 in a second are 2618 moments.
+           (expect (and (> (energy &loop 2400 2600) 0.0) (< (energy &loop 2800 48000) 1000.0)) "a recording that does not go round ends by itself")
+           (expect (and (> (energy &once 2400 2600) 0.0) (< (energy &once 4000 48000) 1000.0)) "one that has to end does, however short the note")])))
+
+; At full pressure nothing goes over the edge, and no step is higher than such a tone has.
+(defn test-loud []
+  (let [o (wave "" "")]
+    (do (for [i 0 200] (set! o (Orchestra.note o 0 (+ 40 (mod i 50)) (* 100 i) 9600 1.0)))
+        (let [s (heard o 60 0) top 0] (do (foreach [x &s] (set! top (Int.max top (Int.abs @x)))) (all &[(expect (< top 32767) "no clipping") (expect (> top 8000) "but loud")]))))))
+(defn test-again []
+  ; The same note again: the first one goes, without a tick.
+  (let [s (heard (Orchestra.note (Orchestra.note (wave "" "") 0 57 0 48000 0.3) 0 57 10000 48000 0.3) 60 0) one (heard (Orchestra.note (wave "" "") 0 57 0 48000 0.3) 60 0)]
+    (all &[(expect (close (energy &s 12000 28000) (energy &one 12000 28000) 0.02) "one of them is left") (expect (< (steepest &s 9000 12000) (* 2 (steepest &one 9000 12000))) "no tick")])))
+(defn test-sides []
+  (let [o (Orchestra.note (wave "" "") 1 69 0 48000 0.3) left (heard @&o 20 0) right (heard o 20 1)]
+    (all &[(expect (> (energy &left 0 9600) 0.0) "on the left") (expect (< (energy &right 0 9600) (* 0.0001 (energy &left 0 9600))) "and not on the right")])))
+(defn test-filter []
+  (let [level (fn [cutoff midi] (energy &(heard (Orchestra.note (wave cutoff "") 0 midi 0 48000 0.3) 50 0) 4800 24000))]
+    ; 0.5 starts at 1643 Hz. Three octaves above that 36 dB should be gone, and far below it nothing.
+    (all &[(expect (close (level ",\"cutoff\":0.5" 45) (level "" 45) 0.03) "low tones go through") (expect (< (level ",\"cutoff\":0.5" 128) (* 0.001 (level "" 128))) "high ones do not")])))
+
+; ------------------------------------------------------------ around it
+
+(def nobody -1)
+(defn bar [turns notes] (Measure.init 0 0 0 4 120.0 [] [] notes turns))
+(defn tone [midi] (Played.init 0 0 midi 0 4 0.1 false))
+(defn test-echo []
+  ; Half a beat of 120 in a minute is 12000 moments. Each time a half of it comes back.
+  (let [say (fn [turns] (heard (Orchestra.bar (wave ",\"delay\":1.0" "\"delay_feedback\":0.5") &(bar turns [(tone 69)]) 0 96000) 120 0))
+        ; What a bar changed is only for that bar.
+        back (heard (Orchestra.bar (Orchestra.bar (wave ",\"delay\":1.0" "\"delay_feedback\":0.5") &(bar [(Turn.init nobody 4 0.0) (Turn.init 0 1 0.0)] []) 0 96000) &(bar [] [(tone 69)]) 0 96000) 120 0)
+        s (say []) first (energy &s 0 6000) far (say [(Turn.init nobody 3 1.0) (Turn.init nobody 4 0.0)])]
+    (all &[(expect (< (energy &s 6000 11900) (* 0.0001 first)) "quiet in between")
+           (expect (close (energy &s 12000 18000) (* 0.36 first) 0.02) "0.6 of it after half a beat") (expect (close (energy &s 24000 30000) (* 0.09 first) 0.02) "and half of that")
+           (expect (< (energy &far 6000 23900) (* 0.0001 first)) "the music can say another time") (expect (close (energy &far 24000 30000) (* 0.36 first) 0.02) "after a beat")
+           (expect (< (energy &far 48000 57600) (* 0.0001 first)) "and how often")
+           (expect (same &back &s) "the next bar is as it was")])))
+; The hall of a browser is noise that dies out in 1.65 seconds. A tenth of what goes in comes out on each side, of which 8% comes after half a second, and 0.15%
+; after a second. This one is made in another way, and has to come near that.
+(defn test-hall []
+  (let [dry 0.0 wet 0.0 half 0.0 late 0.0]
+    (do (for [midi 48 96]
+          (let [say (fn [engine] (heard (Orchestra.note (wave ",\"reverb\":1.0" engine) 0 midi 0 480 0.3) 200 0)) a (say "\"reverb_mix\":0.0") b (say "\"reverb_mix\":1.0")]
+            (do (set! dry (+ dry (energy &a 0 96000))) (set! wet (+ wet (energy &b 1200 96000)))
+                (set! half (+ half (energy &b 24000 96000))) (set! late (+ late (energy &b 48000 96000))))))
+        (all &[(expect (close (/ wet dry) 0.104 0.1) "a tenth") (expect (close (/ half wet) 0.06 0.5) "half a second") (expect (close (/ late wet) 0.002 0.7) "a second")]))))
+
+; ------------------------------------------------------------ to wait and go on
+
+(defn test-pause []
+  (let [start (fn [] (Orchestra.note (Orchestra.note (wave ",\"delay\":0.5,\"reverb\":0.5" "") 0 57 0 30000 0.3) 0 64 7000 9000 0.3)) through (heard (start) 60 0)
+        o (start) parts (the (Array Int) []) take (fn [o] (Array.map &(Array.range 0 Orchestra.block) (fn [k] (cast Int @(Array.nth (Orchestra.Orchestra.out o) (* 2 @k))))))]
+    (do (for [i 0 20] (set! o (Orchestra.play o true 1.0)))
+        (set! o (Orchestra.play o false 1.0))
+        (let [fades (take &o)]
+          (do (for [i 0 30] (do (set! o (Orchestra.play o false 1.0)) (foreach [x &(take &o)] (set! parts (Array.push-back parts @x)))))
+              (set! o (Orchestra.play o true 1.0))
+              (let [rises (take &o) after (heard o 38 0)]
+                (all &[(expect (and (> (energy &fades 0 100) 0.0) (< (energy &fades 470 480) (* 0.01 (energy &fades 0 10)))) "it goes away softly")
+                       (expect (quiet &parts 0 14400) "it waits in silence") (expect (< (Int.abs @(Array.nth &rises 0)) 20) "it comes back softly")
+                       (expect (same &after &(Array.map &(Array.range 0 18240) (let [t &through] (fn [i] @(Array.nth t (+ @i 10560)))))) "and goes on as if nothing happened")])))))))
+(defn test-clear []
+  (let [o (Orchestra.note (wave ",\"delay\":1.0,\"reverb\":1.0" "") 0 57 0 30000 0.3)]
+    (do (for [i 0 60] (set! o (Orchestra.play o true 1.0)))
+        (set! o (Orchestra.clear o))
+        (all &[(expect (not (Orchestra.busy &o)) "nothing is left") (expect (quiet &(heard o 100 0) 0 48000) "also not in the hall")]))))
+
+; ------------------------------------------------------------ files
+
+(defn from-disk [name] (let [path (Array.push-back (String.append (str "slarpos/apps/muziekkamer/") name) 0u8)] (read-file (Array.unsafe-raw &path))))
+(defn is-sound [s] (match (Sounds.read s) (Maybe.Just _) true (Maybe.Nothing) false))
+(defn test-files []
+  (let [s (recording) n (Array.length &s)]
+    (all &[(expect (is-sound &s) "a good one") (expect (not (is-sound &(String.slice &s 0 (- n 1)))) "one that is cut off") (expect (not (is-sound &(Array.push-back @&s 0u8))) "one that goes on")
+           (expect (not (is-sound &(str ""))) "nothing") (expect (not (is-sound &(Array.aset @&s 0 \x))) "something else") (expect (not (is-sound &(Array.aset @&s 4 2u8))) "one too few")
+           (expect (not (is-sound &(Array.aset @&s 16 255u8))) "longer than there is")])))
+
+; Each piece, for half a minute: all its instruments are there, and it sounds.
+(defn test-pieces []
+  (let [ok true]
+    (do (for [which 0 4]
+          (match (Room.open (fn [n] (from-disk n)) which)
+            (Maybe.Nothing) (set! ok false)
+            (Maybe.Just room)
+            (let [r (Room.press room 32 0) o (Room.players &r) loud 0 holes 0 names @(Piece.voices (Room.Track.piece (Room.Room.track &r)))]
+              (do (for [i 0 (Array.length &names)]
+                    (let [waves (Array.reduce &[(str "bas") (str "sub") (str "glas") (str "zoemer")] false (let [n (Array.nth &names i)] (fn [yes w] (or yes (String.= n w)))))]
+                      (when (/= waves (= (Array.length (Array.nth (Orchestra.Orchestra.tapes &o) i)) 0)) (set! ok false))))
+                  (for [i 0 3000]
+                    (do (set! r (Room.tick r (* 10000 (+ i 1))))
+                        (set! o (Room.conduct &r o (* 10000 i)))
+                        (replace! (Room.Room.due &r) [])
+                        (set! o (Orchestra.play o true 1.0))
+                        (let [top 0] (do (foreach [x (Orchestra.Orchestra.out &o)] (set! top (Int.max top (Int.abs (cast Int @x))))) (set! loud (Int.max loud top)) (when (< top 20) (set! holes (+ holes 1)))))))
+                  (when (or (< loud 8000) (> holes 300)) (do (print "  piece ") (print-int which) (print ", at most ") (print-int loud) (print ", quiet ") (print-int holes) (println "") (set! ok false)))))))
+        ok)))

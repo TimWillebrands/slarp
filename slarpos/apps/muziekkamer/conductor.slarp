@@ -1,0 +1,96 @@
+; Plays a score: which notes sound in the next bar, and what the music says to an event. The choices are those of
+; modules/music.slarp. Here is what a host of it has to keep: the notes, and what each part and phrase did before.
+; This is safe code.
+(include-safe "score.slarp")
+(use Music)
+(use Score)
+
+(defmodule Conductor
+  ; One that sounds. Ticks are from the start of the bar, 96 to a beat. An `answer` is to an event.
+  (deftype Played [voice Int layer Int midi Int tick Int duration Int velocity Float64 answer Bool])
+  ; parts: for each layer whether it plays now, also if somebody silenced it.
+  ; turns: what changes about the sound in this bar.
+  (deftype Turn [voice Int what Int value Float64])
+  (deftype Measure [act Int phrase Int index Int beats Int tempo Float64 chords (Array Int) parts (Array Bool) notes (Array Played) turns (Array Turn)])
+  ; rounds: how often each phrase began, and turns the same for the answers. waiting: the events for the next beat.
+  (deftype Baton [player Player mixes (Array Mix) rounds (Array Int) muted (Array Bool) turns (Array Int) waiting (Array Bool)
+                      bars Int])
+  (private in-order turns)
+
+  (sig start (Fn [(Ref Piece) Float64] Baton))
+  (defn start [z progress]
+    (let [each (fn [n] (Array.range 0 n)) layers (Array.length (Piece.layers z)) events (Array.length (Piece.events z))]
+      (Baton.init (Music.start (Array.length (Piece.acts z)) progress)
+        (Array.map &(each layers) (fn [i] (Mix.init false 0.0 0.0)))
+        (Array.map &(each (Array.length (Piece.names z))) (fn [i] -1))
+        (Array.map &(each layers) (fn [i] false))
+        (Array.map &(each events) (fn [i] 0)) (Array.map &(each events) (fn [i] false)) 0)))
+
+  (sig in-order (Fn [(Array Played)] (Array Played)))
+  (defn in-order [notes] (Array.sort &notes (fn [a b] (< @(Played.tick a) @(Played.tick b)))))
+
+  (sig turns (Fn [(Ref Piece) (Ref Bar)] (Array Turn)))
+  (defn turns [z b]
+    (let [out (the (Array Turn) []) lull (Array.reduce (Piece.phrases z) false (fn [yes p] (or yes (and (= @(Phrase.id p) @(Bar.phrase b)) (let [r (role-id @(Phrase.role p))] (or (= r 2) (= r 3)))))))]
+      (do (foreach [c (Piece.controls z)]
+            (let [here (or (= (Array.length (Control.acts c)) 0) (Array.reduce (Control.acts c) false (fn [yes a] (or yes (= @a (+ 1 @(Bar.act b)))))))
+                  far (- @(Control.to c) @(Control.from c)) x (/ (- (axis-value b @(Control.axis c)) @(Control.from c)) (if (< far 0.0001) 0.0001 far)) t (cond (< x 0.0) 0.0 (> x 1.0) 1.0 x)]
+              (when (and here (or (= @(Control.tide c) 0) (= lull (= @(Control.tide c) 2))))
+                (set! out (Array.push-back out (Turn.init @(Control.voice c) @(Control.what c)
+                                                          (+ @(Control.low c) (* t (- @(Control.high c) @(Control.low c))))))))))
+          out)))
+
+  ; The next bar, or nothing after the end.
+  (sig next (Fn [(Ref Baton) (Ref Piece) (Ref Cue)] (Maybe Measure)))
+  (defn next [c z cue]
+    (let [before @(Player.phrase (Baton.player c))]
+      (match (next! (Baton.player c) (Piece.acts z) (Piece.phrases z) cue 4 false)
+        (Maybe.Nothing) (Maybe.Nothing)
+        (Maybe.Just b)
+        (let [id @(Bar.phrase &b) wide (Array.length (Piece.layers z)) notes (the (Array Played) [])
+              d (Draw.init (bit-and (+ @(Piece.seed z) (* @(Baton.bars c) 2654435761)) 4294967295) false 0 1.0)]
+          (do (when (or (/= before @(Player.phrase (Baton.player c))) (= @(Bar.bar &b) 0))
+                (Array.aset! (Baton.rounds c) id (+ 1 @(Array.nth (Baton.rounds c) id))))
+              (for [i 0 wide]
+                (Array.aset! (Baton.mixes c) i
+                  (mix-layer (Array.nth (Piece.layers z) i) &b @(Array.nth (Piece.members z) (+ (* id wide) i))
+                             @(Mix.active (Array.nth (Baton.mixes c) i)))))
+              (Baton.set-bars! c (+ 1 @(Baton.bars c)))
+              (let [round @(Array.nth (Baton.rounds c) id) variants (Array.nth (Array.nth (Piece.pages z) id) @(Bar.bar &b))
+                    page (Array.nth variants (mod round (Array.length variants)))]
+                (do (foreach [r (Page.notes page)]
+                      (let [i @(Row.layer r)]
+                        (when (not @(Array.nth (Baton.muted c) i))
+                          (match (note! &d (Row.step r) (Array.nth (Piece.layers z) i) (Array.nth (Baton.mixes c) i)
+                                        @(Bar.tempo &b) round @(Row.first r))
+                            (Maybe.Nothing) ()
+                            (Maybe.Just n)
+                            (set! notes (Array.push-back notes
+                              (Played.init @(Note.voice &n) i @(Note.midi &n) @(Note.tick &n) @(Note.duration &n) @(Note.velocity &n) false)))))))
+                    (Maybe.Just (Measure.init @(Bar.act &b) id @(Bar.bar &b) @(Bar.beats &b) @(Bar.tempo &b) @(Page.chords page)
+                                  (Array.map (Baton.mixes c) (fn [m] @(Mix.active m))) (in-order notes) (turns z &b))))))))))
+
+  ; Let the music say something to this event, on the next beat.
+  (sig tell (Fn [(Ref Baton) Int] Unit))
+  (defn tell [c event] (when (and (>= event 0) (< event (Array.length (Baton.waiting c)))) (Array.aset! (Baton.waiting c) event true)))
+
+  ; What it says on this beat of the bar. Ask for each beat, in order.
+  (sig answers (Fn [(Ref Baton) (Ref Piece) (Ref Measure) Int] (Array Played)))
+  (defn answers [c z m beat]
+    (let [out (the (Array Played) []) table (Array.nth (Piece.answers z) @(Array.nth (Measure.chords m) beat))]
+      (do (for [i 0 (Array.length (Baton.waiting c))]
+            (when @(Array.nth (Baton.waiting c) i)
+              (let [turn @(Array.nth (Baton.turns c) i)]
+                (do (Array.aset! (Baton.waiting c) i false)
+                    (Array.aset! (Baton.turns c) i (+ turn 1))
+                    (foreach [a (Array.nth table i)]
+                      (when (= (mod turn @(Answer.period a)) @(Answer.turn a))
+                        (set! out (Array.push-back out
+                          (Played.init @(Answer.voice a) -1 @(Answer.midi a) (+ (* 96 beat) @(Answer.tick a)) @(Answer.duration a)
+                                       @(Answer.velocity a) true)))))))))
+          (in-order out))))
+
+  (sig silence (Fn [(Ref Baton) Int Bool] Unit))
+  (defn silence [c layer quiet] (Array.aset! (Baton.muted c) layer quiet))
+  (sig finish (Fn [(Ref Baton) Bool] Unit))
+  (defn finish [c won] (Music.finish! (Baton.player c) won)))

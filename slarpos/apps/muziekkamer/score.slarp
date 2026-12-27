@@ -1,0 +1,177 @@
+; A score as Colvekerels exports it, tools/muziek/exporteer.gd there: JSON, with a page for each bar of each phrase.
+; This is safe code. What is no score of version 1 gives Nothing.
+(include-safe "../../../modules/json.slarp")
+(include-safe "../../../modules/music.slarp")
+(use Music)
+
+(defmodule Score
+  (private digits rows whole act phrase layer note answer page control controls sound?)
+
+  ; One note as it is written, for the part `layer`. `first` is false for the other tones of a chord.
+  (deftype Row [layer Int first Bool step Step])
+  ; One note of what the music says to an event. It has turns, for a figure that climbs each time.
+  (deftype Answer [voice Int midi Int tick Int duration Int velocity Float64 period Int turn Int])
+  ; One bar. `chords` has for each beat which of the tables with answers fits its harmony.
+  (deftype Page [notes (Array Row) chords (Array Int)])
+  ; Something of the sound that goes with the match. voice: which instrument, or -1 for all of it. what: 0 cutoff, 1 delay and 2 reverb of an instrument,
+  ; 3 delay_beats, 4 delay_feedback and 5 reverb_mix of all of it. tide: 1 only outside a lull, 2 only in one. It goes from low to high between from and to.
+  (deftype Control [voice Int what Int acts (Array Int) tide Int axis Axis from Float64 to Float64 low Float64 high Float64])
+  ; pages: by phrase, by bar, by the round in which it is played. answers: by chord, by event.
+  ; members: for each phrase as many as there are layers, whether that one plays in it.
+  (deftype Piece [seed Int voices (Array (Array Byte)) acts (Array Act) phrases (Array Phrase) layers (Array Layer)
+                  members (Array Bool) names (Array (Array Byte)) pages (Array (Array (Array Page)))
+                  events (Array (Array Byte)) answers (Array (Array (Array Answer))) controls (Array Control)])
+
+  ; ------------------------------------------------------------ numbers and lists
+
+  (sig number (Fn [(Ref (Array Byte)) Int] Float64))
+  (defn number [s i]
+    (let [k i minus (= (Json.at s i) \-) n 0 room 17 down 0 point false going true power 0]
+      (do (when minus (set! k (+ k 1)))
+          (while going
+            (let [c (Json.at s k)]
+              (do (cond (= c \.) (set! point true)
+                        (Byte.is-digit c)
+                          (if (> room 0)
+                            (do (set! n (+ (* n 10) (- (cast Int c) 48)))
+                                (when (> n 0) (set! room (- room 1)))
+                                (when point (set! down (+ down 1))))
+                            (when (not point) (set! down (- down 1))))
+                        (do (when (or (= c \e) (= c \E))
+                              (let [low (= (Json.at s (+ k 1)) \-) p (digits s (+ k (if (or low (= (Json.at s (+ k 1)) \+)) 2 1)))]
+                                (set! power (if low (- 0 p) p))))
+                            (set! going false)))
+                  (set! k (+ k 1)))))
+          (let [x (cast Float64 n) ten 1.0 by (Int.max -40 (Int.min 40 (- power down)))]
+            (do (for [j 0 (Int.abs by)] (set! ten (* ten 10.0)))
+                (set! x (if (< by 0) (/ x ten) (* x ten)))
+                (if minus (- 0.0 x) x))))))
+  (sig digits (Fn [(Ref (Array Byte)) Int] Int))
+  (defn digits [s i]
+    (let [k i n 0] (do (while (and (Byte.is-digit (Json.at s k)) (< n 1000)) (do (set! n (+ (* n 10) (- (cast Int (Json.at s k)) 48))) (set! k (+ k 1)))) n)))
+
+  ; What f makes of the place of each value in the array at i.
+  (defn list [s i f]
+    (let [out [] k (Json.first s i)]
+      (do (while (>= k 0) (do (set! out (Array.push-back out (f k))) (set! k (Json.next s k)))) out)))
+  (sig numbers (Fn [(Ref (Array Byte)) Int] (Array Float64)))
+  (defn numbers [s i] (list s i (fn [k] (number s k))))
+  (sig texts (Fn [(Ref (Array Byte)) Int] (Array (Array Byte))))
+  (defn texts [s i] (list s i (fn [k] (Json.text s k))))
+
+  (sig whole (Fn [(Ref (Array Float64)) Int] Int))
+  (defn whole [r i] (cast Int @(Array.nth r i)))
+  ; The rows of the table with this name that have so many numbers.
+  (sig rows (Fn [(Ref (Array Byte)) Int Int] (Array (Array Float64))))
+  (defn rows [s at wide] (Array.filter &(list s at (fn [k] (numbers s k))) (fn [r] (= (Array.length r) wide))))
+
+  ; ------------------------------------------------------------ the parts of a score
+
+  (sig act (Fn [(Ref (Array Float64))] Act))
+  (defn act [r]
+    (let [f (fn [i] @(Array.nth r i))] (Act.init (whole r 0) (f 1) (f 2) (f 3) (f 4) (f 5) (f 6) (f 7) (f 8) (f 9))))
+  (sig phrase (Fn [(Ref (Array Float64))] Phrase))
+  (defn phrase [r]
+    (let [i (whole r 1)
+          role (cond (= i 0) (Role.Play) (= i 1) (Role.Bridge) (= i 2) (Role.Rest) (= i 3) (Role.Cadence)
+                     (= i 4) (Role.Pickup) (= i 5) (Role.Won) (Role.Lost))]
+      (Phrase.init (whole r 0) role (whole r 2) (whole r 3) @(Array.nth r 4) @(Array.nth r 5))))
+  (sig axis-of (Fn [Int] Axis))
+  (defn axis-of [i] (cond (= i 0) (Axis.Force) (= i 1) (Axis.Madness) (= i 2) (Axis.Pressure) (Axis.Quiet)))
+  (sig layer (Fn [(Ref (Array Float64))] Layer))
+  (defn layer [r]
+    (let [i (whole r 0) f (fn [i] @(Array.nth r i))
+          axis (axis-of i)]
+      (Layer.init axis (f 1) (f 2) (Int.max 1 (whole r 3)) (f 4) (f 5) (f 6) (f 7) (f 8))))
+  (sig note (Fn [(Ref (Array Float64))] Row))
+  (defn note [r]
+    (let [f (fn [i] @(Array.nth r i)) n (fn [i] (whole r i))]
+      (Row.init (n 0) (= (n 12) 1)
+        (Step.init (n 1) (n 2) (n 3) (n 4) (f 5) (f 6) (f 7) (f 8) (f 9) (Int.max 1 (n 10)) (n 11)))))
+  (sig answer (Fn [(Ref (Array Float64))] Answer))
+  (defn answer [r]
+    (let [n (fn [i] (whole r i))] (Answer.init (n 0) (n 1) (n 2) (n 3) @(Array.nth r 4) (Int.max 1 (n 5)) (n 6))))
+  (sig page (Fn [(Ref (Array Byte)) Int] Page))
+  (defn page [s i]
+    (Page.init (Array.map &(rows s (Json.field s i "notes") 13) note)
+               (Array.map &(numbers s (Json.field s i "chords")) (fn [x] (cast Int @x)))))
+
+  ; Those that the orchestra knows. The game has more, such as distortion.
+  (sig controls (Fn [(Ref (Array Byte)) Int (Ref (Array (Array Byte)))] (Array Control)))
+  (defn controls [s i voices] (Array.filter &(list s i (fn [k] (control s k voices))) (fn [c] (>= @(Control.what c) 0))))
+  (sig control (Fn [(Ref (Array Byte)) Int (Ref (Array (Array Byte)))] Control))
+  (defn control [s i voices]
+    (let [x (fn [name] (number s (Json.field s i name))) who (Json.text s (Json.field s i "instrument")) name (Json.text s (Json.field s i "parameter"))
+          voice -1 what -1 one [(String.from-cstr "cutoff") (String.from-cstr "delay") (String.from-cstr "reverb")]
+          every [(String.from-cstr "delay_beats") (String.from-cstr "delay_feedback") (String.from-cstr "reverb_mix")] all (= (Array.length &who) 0)]
+      (do (for [k 0 (Array.length voices)] (when (String.= (Array.nth voices k) &who) (set! voice k)))
+          (for [k 0 3] (cond (and all (String.= (Array.nth &every k) &name)) (set! what (+ 3 k))
+                             (and (>= voice 0) (String.= (Array.nth &one k) &name)) (set! what k)
+                             ()))
+          (Control.init voice what (Array.map &(numbers s (Json.field s i "acts")) (fn [n] (cast Int @n))) (Json.int s (Json.field s i "tide") 0)
+                        (axis-of (Json.int s (Json.field s i "axis") 0)) (x "from") (x "to") (x "low") (x "high")))))
+
+  ; Whether every number that is a place in a table is in there. After this no index can be wrong.
+  (sig sound? (Fn [(Ref Piece)] Bool))
+  (defn sound? [z]
+    (let [ok true acts (Piece.acts z) layers (Array.length (Piece.layers z)) phrases (Piece.phrases z)
+          count (Array.length (Piece.names z)) voices (Array.length (Piece.voices z)) tables (Array.length (Piece.answers z))
+          in (fn [x n] (and (>= x 0) (< x n)))]
+      (do (when (or (= (Array.length acts) 0) (/= count (Array.length (Piece.pages z)))) (set! ok false))
+          (foreach [a acts] (when (or (not (in (- @(Act.beats a) 1) 32)) (< @(Act.tempo a) 1.0)) (set! ok false)))
+          (for [i 0 (Array.length acts)]
+            (when (not (Array.reduce phrases false (fn [yes p] (or yes (and (= @(Phrase.act p) i) (= (role-id @(Phrase.role p)) 0))))))
+              (set! ok false)))
+          (when ok
+            (foreach [p phrases]
+              (if (not (and (in @(Phrase.act p) (Array.length acts)) (in @(Phrase.id p) count)))
+                (set! ok false)
+                (let [bars (Array.nth (Piece.pages z) @(Phrase.id p)) beats @(Act.beats (Array.nth acts @(Phrase.act p)))]
+                  (do (when (or (< (Array.length bars) 1) (/= (Array.length bars) @(Phrase.bars p))) (set! ok false))
+                      (foreach [variants bars]
+                        (do (when (= (Array.length variants) 0) (set! ok false))
+                            (foreach [page variants]
+                              (do (when (/= (Array.length (Page.chords page)) beats) (set! ok false))
+                                  (foreach [c (Page.chords page)] (when (not (in @c tables)) (set! ok false)))
+                                  (foreach [r (Page.notes page)]
+                                    (when (not (and (and (in @(Row.layer r) layers) (in @(Step.voice (Row.step r)) voices))
+                                                    (in @(Step.midi (Row.step r)) 128)))
+                                      (set! ok false))))))))))))
+          (foreach [table (Piece.answers z)]
+            (do (when (/= (Array.length table) (Array.length (Piece.events z))) (set! ok false))
+                (foreach [notes table]
+                  (foreach [a notes]
+                    (when (not (and (in @(Answer.voice a) voices) (in @(Answer.midi a) 128))) (set! ok false))))))
+          ok)))
+
+  ; As Json.field, for a name that is not in this program.
+  (sig named (Fn [(Ref (Array Byte)) Int (Ref (Array Byte))] Int))
+  (defn named [s i name]
+    (let [k (Json.first s i) found -1]
+      (do (while (>= k 0)
+            (let [value (Json.of-name s k)]
+              (if (String.= &(Json.text s k) name) (do (set! found value) (set! k -1)) (set! k (Json.next s value)))))
+          found)))
+
+  (sig read (Fn [(Ref (Array Byte))] (Maybe Piece)))
+  (defn read [s]
+    (let [top (Json.begin s 0) at (fn [name] (Json.field s top name)) first-table (Json.first s (at "stings"))
+          layers (Array.map &(rows s (at "layers") 9) layer) names (texts s (at "names"))
+          wide (Array.length &layers) members (Array.map &(Array.range 0 (* wide (Array.length &names))) (fn [i] false))
+          events (the (Array (Array Byte)) []) k (Json.first s first-table)]
+      (do (foreach [b &(rows s (at "bindings") 2)]
+            (let [i (+ (* wide (whole b 0)) (whole b 1))]
+              (when (and (>= i 0) (< i (Array.length &members))) (Array.aset! &members i true))))
+          (while (>= k 0)
+            (do (set! events (Array.push-back events (Json.text s k)))
+                (set! k (Json.next s (Json.of-name s k)))))
+          (let [answers (list s (at "stings")
+                          (let [events &events]
+                            (fn [table] (Array.map events
+                              (fn [name] (Array.map &(rows s (named s table name) 7) answer))))))
+                voices (texts s (at "voices")) steered (controls s (at "controls") &voices)
+                z (Piece.init (Json.int s (at "seed") 0) voices (Array.map &(rows s (at "acts") 10) act)
+                    (Array.map &(rows s (at "phrases") 6) phrase) layers members names
+                    (list s (at "pages") (fn [p] (list s p (fn [bar] (list s bar (fn [v] (page s v)))))))
+                    events answers steered)]
+            (if (and (= (Json.int s (at "version") 0) 1) (sound? &z)) (Maybe.Just z) (Maybe.Nothing)))))))

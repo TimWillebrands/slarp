@@ -1,0 +1,103 @@
+; For your computer, from the root of the repository:
+;
+;   ./slarp slarpos/apps/muziekkamer/tool.slarp pack FOLDER           make sounds/ from the recordings of Colvekerels, that is in FOLDER
+;   ./slarp slarpos/apps/muziekkamer/tool.slarp wav PIECE SECONDS FILE [PROGRESS]     write what the room plays, to listen to. PROGRESS is 0 to 100
+(include "std.slarp")
+(include-safe "room.slarp")
+(include-safe "orchestra.slarp")
+
+(defn str [c] (String.from-cstr c))
+(defn join [parts] (Array.reduce parts (str "") (fn [all p] (String.append all p))))
+(defn stop-with [parts] (do (foreach [p parts] (eprint (Array.unsafe-raw &(Array.push-back @p 0u8)))) (eprint "\n") (exit 1)))
+(defn file [name] (read-file (Array.unsafe-raw &(Array.push-back @name 0u8))))
+(defn contents [name] (match (file name) (Maybe.Just s) s (Maybe.Nothing) (do (stop-with &[(str "cannot read ") @name]) (str ""))))
+(defn save [name s] (when (not (write-file (Array.unsafe-raw &(Array.push-back @name 0u8)) s)) (stop-with &[(str "cannot write ") @name])))
+(defn here [] (str "slarpos/apps/muziekkamer/"))
+
+; ------------------------------------------------------------ pack
+
+(deftype Wav [rate Int samples (Array Int16)])
+; Only what is in there: one channel of 16 bits.
+(defn wav [name]
+  (let [s (contents name) i 12 rate 0 out (the (Array Int16) []) n (Array.length &s)]
+    (do (while (<= (+ i 8) n)
+          (let [size (Bits.get &s (+ i 4)) at (+ i 8)]
+            (do (when (String.at &s i &(str "fmt "))
+                  (do (when (/= (Bits.get &s at) 65537) (stop-with &[(str "not one channel of samples: ") @name]))
+                      (when (/= @(Array.nth &s (+ at 14)) 16u8) (stop-with &[(str "not 16 bits: ") @name]))
+                      (set! rate (Bits.get &s (+ at 4)))))
+                (when (String.at &s i &(str "data"))
+                  (for [k 0 (/ (Int.min size (- n at)) 2)]
+                    (set! out (Array.push-back out (cast Int16 (bit-or (cast UInt16 @(Array.nth &s (+ at (* 2 k))))
+                                                                       (bit-shift-left (cast UInt16 @(Array.nth &s (+ at (+ 1 (* 2 k))))) 8u16)))))))
+                (set! i (+ at (+ size (mod size 2)))))))
+        (when (or (= rate 0) (= (Array.length &out) 0)) (stop-with &[(str "no sound in ") @name]))
+        (Wav.init rate out))))
+
+; To 24000 samples in a second, if there are more. Tones above 12000 Hz go away first, or they would come back as others. What goes round stays round.
+(defn slower [w root round]
+  (let [from (Wav.samples w) n (Array.length from) rate @(Wav.rate w)]
+    (if (<= rate 24000) (Sounds.Sound.init root (cast Float64 rate) @from)
+      (let [m (/ (+ (* n 24000) (/ rate 2)) rate) ratio (/ (cast Float64 n) (cast Float64 m)) wide (cast Int (* 24.0 ratio)) keep (/ 0.96 ratio) out (the (Array Int16) [])]
+        (do (for [i 0 m]
+              (let [at (* ratio (cast Float64 i)) middle (cast Int at) sum 0.0 weight 0.0]
+                (do (for [k (- middle wide) (+ middle (+ wide 1))]
+                      (let [d (- (cast Float64 k) at) part (/ d (cast Float64 (+ wide 1))) turn (* d (/ keep 2.0))
+                            w (* (if (and (< turn 0.000001) (> turn -0.000001)) 1.0 (/ (Curves.sine turn) (* 6.283185307179586 turn)))
+                                 (+ 0.42 (+ (* 0.5 (Curves.cosine (/ part 2.0))) (* 0.08 (Curves.cosine part)))))]
+                        (do (set! weight (+ weight w))
+                            (when (or round (and (>= k 0) (< k n)))
+                              (set! sum (+ sum (* w (cast Float64 @(Array.nth from (mod (+ k n) n))))))))))
+                    (let [y (/ sum weight)] (set! out (Array.push-back out (cast Int16 (Curves.floor (+ 0.5 (if (> y 32767.0) 32767.0 (if (< y -32768.0) -32768.0 y)))))))))))
+            (Sounds.Sound.init root (/ (cast Float64 rate) ratio) out))))))
+
+; Of more than three recordings every second one, and the last: they are then about an octave apart.
+(defn pack [folder]
+  (let [samples (join &[@folder (str "/modules/muziek/klanken/monsters/")]) list (contents &(join &[@&samples (str "klanken.json")]))
+        facts (contents &(join &[(here) (str "room.json")])) all (Json.field &facts (Json.begin &facts 0) "instruments") k (Json.first &facts all) bytes 0]
+    (do (while (>= k 0)
+          (let [name (Json.text &facts k) i (Json.of-name &facts k) roots (Score.numbers &facts (Json.field &facts i "roots")) n (Array.length &roots)
+                files (Json.field &list (Score.named &list (Json.begin &list 0) &name) "monsters") out (the (Array Sounds.Sound) []) round (= (Json.int &facts (Json.field &facts i "mode") 1) 1)]
+            (do (for [r 0 n]
+                  (when (or (<= n 3) (or (= (mod r 2) 0) (= r (- n 1))))
+                    (let [root (cast Int @(Array.nth &roots r)) f (Json.first &list files) before (Array.length &out)]
+                      (do (while (>= f 0)
+                            (do (when (= (Json.int &list (Json.field &list f "midi") -1) root)
+                                  (set! out (Array.push-back out (slower &(wav &(join &[@&samples (Json.text &list (Json.field &list f "bestand"))])) root round))))
+                                (set! f (Json.next &list f))))
+                          (when (/= (Array.length &out) (+ before 1)) (stop-with &[(str "not one recording of ") @&name (str " ") (Int.to-string root)]))))))
+                (when (> (Array.length &out) 0)
+                  (let [s (Sounds.write &out)]
+                    (do (save &(join &[(here) (str "sounds/") @&name (str ".klk")]) &s) (set! bytes (+ bytes (Array.length &s))))))
+                (set! k (Json.next &facts i)))))
+        (print-int bytes) (println " bytes in sounds/")
+        0)))
+
+; ------------------------------------------------------------ wav
+
+(defn little [s size n] (let [out s] (do (for [k 0 size] (set! out (Array.push-back out (cast Byte (bit-and (bit-shift-right n (* 8 k)) 255))))) out)))
+(defn listen [piece seconds name progress]
+  (let [which (Room.named piece) read (fn [n] (file &(join &[(here) @n])))]
+    (if (< which 0) (do (stop-with &[(str "no such piece: ") @piece]) 1)
+      (match (Room.open read which)
+        (Maybe.Nothing) (do (stop-with &[(str "the room does not open")]) 1)
+        (Maybe.Just room)
+        (let [r (do (Room.Room.set-progress! &room progress) (Room.press room 32 0)) o (Room.players &r) bytes (the (Array Byte) []) n (* 100 seconds)]
+          (do (for [i 0 n]
+                (do (set! r (Room.tick r (* 10000 (+ i 1))))
+                    (set! o (Room.conduct &r o (* 10000 i)))
+                    (replace! (Room.Room.due &r) [])
+                    (set! o (Orchestra.play o true 1.0))
+                    (foreach [x (Orchestra.Orchestra.out &o)] (set! bytes (little bytes 2 (cast Int @x))))))
+              (let [size (Array.length &bytes) head (little (str "RIFF") 4 (+ size 36))]
+                (do (set! head (little (String.append head &(str "WAVEfmt ")) 4 16))
+                    (set! head (little (little (little (little (little (little head 2 1) 2 2) 4 48000) 4 192000) 2 4) 2 16))
+                    (set! head (little (String.append head &(str "data")) 4 size))
+                    (save name &(String.append head &bytes))))
+              0))))))
+
+(defn main [argc argv]
+  (let [at (fn [i] (str (Pointer.get argv i))) number (fn [i other] (if (> argc i) (Maybe.or (String.to-int &(str (Pointer.get argv i))) -1) other))]
+    (cond (and (= argc 3) (String.= &(at 1) &(str "pack"))) (pack &(at 2))
+          (and (and (>= argc 5) (String.= &(at 1) &(str "wav"))) (and (> (number 3 0) 0) (>= (number 5 10) 0))) (listen &(at 2) (number 3 0) &(at 4) (Int.min 100 (number 5 10)))
+          (do (eprint "usage: tool.slarp pack FOLDER | wav PIECE SECONDS FILE [PROGRESS]\n") 2))))
