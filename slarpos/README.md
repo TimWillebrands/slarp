@@ -160,6 +160,7 @@ The tests compile most of the programs of [`tests/`](../tests) on SlarpOS and co
 
 `./slarpos/build.slarp test`, or `./nob.slarp os-test`, starts the machine for each file in `tests/`, types what is behind the prompts and compares all that comes back.
 `tests/desktop.slarp` is a person and two agents on the desktop, over a network and `mcp.slarp`.
+That one needs QEMU 11.2 or later. An older one has no Ethernet port for this Pi, and then the test says `NOT PLAYED` and does not fail.
 With a word it only plays the files with that word in their name. The top of `test.slarp` says what else can be in such a file.
 
 If you change what the screen shows on purpose, look at `build/slarpos/screen.ppm`, and put the number of the message in the session.
