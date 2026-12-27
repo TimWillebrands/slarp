@@ -1,10 +1,10 @@
 ; The room: what plays, what somebody set, what a key does and how it looks. It knows no clock, no keys and no screen: it gets
-; the time in microseconds, keys as numbers, and gives a picture. This is safe code.
+; the time in microseconds, keys as numbers, and gives a picture and the bars that somebody has to play. This is safe code.
 ;
-; The browser has the same room, tools/muziek/web in Colvekerels. What only makes sense with sound is not here: the piano
-; and the volume.
+; The browser has the same room, tools/muziek/web in Colvekerels. That one also has a piano.
 (include-safe "sheet.slarp")
 (include-safe "match.slarp")
+(include-safe "orchestra.slarp")
 (use Music)
 (use Score)
 (use Conductor)
@@ -12,7 +12,7 @@
 (use Match)
 
 (defmodule Room
-  (private str add ids about track-at cue event tell-named ends-with next-bar rewind preview begin-play stop pause advance-match
+  (private str add ids about track-at cue event tell-named ends-with next-bar owe rewind preview begin-play stop pause advance-match
            by-hand slide change-track columns items place-of press-item step-in-panel background seal rule slider item-text
            draw-panel event-name mix-color shade)
 
@@ -29,12 +29,16 @@
 
   (deftype About [title (Array Byte) acts (Array (Array Byte)) keys (Array (Array Byte)) parts (Array (Array Byte)) in-acts (Array (Array Int))])
   (deftype Track [piece Piece about About])
+  ; Notes of a bar that was at `at` or will be, and lasts so long, in microseconds.
+  (deftype Due [at Int long Int bar Measure])
+  ; due: what nobody took yet to play it. loud: whether there is sound, and volume how much, of 100.
+  ; starts: how often the music went back to its start.
   ; mode: 0 before it plays, 1 while it does, 2 if it waits. began: when the last of `bars` did, and number the number of
   ; the first. focus: 0 the piece, 1 to 3 the sliders, 4 the panel. replay: which match steers, or -1.
   (deftype Room [read (Fn [(Ref (Array Byte))] (Maybe (Array Byte))) facts (Array Byte) letters Letters paper (Array UInt32)
                  matches (Array Match) track Track which Int baton Baton muted (Array Bool) bars (Array Measure)
                  mode Int number Int began Int beat Int waited Int progress Int pressure Int rest Int
-                 focus Int panel Int pick Int only Bool replay Int speed Int course Course])
+                 focus Int panel Int pick Int only Bool replay Int speed Int course Course due (Array Due) starts Int loud Bool volume Int])
 
   (sig str (Fn [(Ptr Byte)] (Array Byte)))
   (defn str [s] (String.from-cstr s))
@@ -111,6 +115,22 @@
   (sig length (Fn [(Ref Measure)] Int))
   (defn length [m] (cast Int (/ (* 60000000.0 (cast Float64 @(Measure.beats m))) @(Measure.tempo m))))
 
+  (sig owe (Fn [Room Measure] Room))
+  (defn owe [room m]
+    (let [r room long (length &m) due (replace! (Room.due &r) [])]
+      (do (replace! (Room.due &r) (Array.push-back due (Due.init @(Room.began &r) long m))) r)))
+  ; The instruments for this piece.
+  (sig players (Fn [(Ref Room)] Orchestra.Orchestra))
+  (defn players [r]
+    (let [facts (Room.facts r) all (ids) track (Score.named facts (Json.field facts (Json.begin facts 0) "tracks") (Array.nth &all @(Room.which r))) read (Room.read r)
+          sounds (fn [name] (read &(add &[(str "sounds/") @name (str ".klk")])))]
+      (Orchestra.open &sounds facts track (Piece.voices (Track.piece (Room.track r))))))
+  ; Give them what is due. `now` is when the next sample is heard. Afterwards take `due` away.
+  (sig conduct (Fn [(Ref Room) Orchestra.Orchestra Int] Orchestra.Orchestra))
+  (defn conduct [r players now]
+    (let [o players part (fn [us] (/ (* us 6) 125))]
+      (do (foreach [d (Room.due r)] (set! o (Orchestra.bar o (Due.bar d) (part (- @(Due.at d) now)) (part @(Due.long d))))) o)))
+
   ; From the start again, with nothing on the sheet.
   (sig rewind (Fn [Room] Room))
   (defn rewind [room]
@@ -118,6 +138,8 @@
       (do (for [i 0 (Array.length (Room.muted &r))] (Conductor.silence &baton i @(Array.nth (Room.muted &r) i)))
           (replace! (Room.baton &r) baton)
           (replace! (Room.bars &r) (the (Array Measure) []))
+          (replace! (Room.due &r) [])
+          (Room.set-starts! &r (+ 1 @(Room.starts &r)))
           (Room.set-number! &r 1)
           (Room.set-beat! &r 0)
           r)))
@@ -141,12 +163,13 @@
           (match (Conductor.next (Room.baton &r) (Track.piece (Room.track &r)) &(cue &r))
             (Maybe.Nothing) (stop r)
             (Maybe.Just m)
-            (let [old (replace! (Room.bars &r) []) full (>= (Array.length &old) Sheet.bars) kept (the (Array Measure) [])]
+            ; One more than there is room for on the sheet: what somebody hears is a little later than what is written.
+            (let [old (replace! (Room.bars &r) []) full (> (Array.length &old) Sheet.bars) kept (the (Array Measure) [])]
               (do (when full (Room.set-number! &r (+ 1 @(Room.number &r))))
                   (for [i (if full 1 0) (Array.length &old)] (set! kept (Array.push-back kept @(Array.nth &old i))))
-                  (replace! (Room.bars &r) (Array.push-back kept m))
+                  (replace! (Room.bars &r) (Array.push-back kept @&m))
                   (Room.set-beat! &r 0)
-                  r))))))
+                  (owe r m)))))))
 
   (sig begin-play (Fn [Room Int] Room))
   (defn begin-play [room now]
@@ -168,8 +191,10 @@
                       (let [said (Conductor.answers (Room.baton &r) (Track.piece (Room.track &r)) (Array.nth (Room.bars &r) last) beat)]
                         (do (Room.set-beat! &r (+ beat 1))
                             (when (> (Array.length &said) 0)
-                              (let [notes @(Measure.notes (Array.nth (Room.bars &r) last))]
-                                (do (foreach [n &said] (set! notes (Array.push-back notes @n)))
+                              (let [notes @(Measure.notes (Array.nth (Room.bars &r) last)) answer @(Array.nth (Room.bars &r) last)]
+                                (do (replace! (Measure.notes &answer) @&said)
+                                    (set! r (owe r answer))
+                                    (foreach [n &said] (set! notes (Array.push-back notes @n)))
                                     (replace! (Measure.notes (Array.nth (Room.bars &r) last)) notes)
                                     ())))))
                     ; After a long wait it does not catch up.
@@ -279,6 +304,8 @@
             (= key 115) (stop room)                                                                 ; s
             (= key 9) (do (Room.set-focus! &room (mod (+ focus 1) 5)) room)                         ; tab
             (and (>= key 49) (<= key 51)) (do (Room.set-panel! &room (- key 49)) (Room.set-pick! &room 0) (Room.set-focus! &room 4) room)
+            (or (= key 45) (= key 95)) (do (Room.set-volume! &room (Int.max 0 (- @(Room.volume &room) 10))) room)      ; -
+            (or (= key 43) (= key 61)) (do (Room.set-volume! &room (Int.min 100 (+ @(Room.volume &room) 10))) room)    ; +
             (= key 111) (do (Room.set-only! &room (not @(Room.only &room))) room)                   ; o
             (= key 97)                                                                              ; a
               (do (for [i 0 (Array.length (Room.muted &room))] (do (Array.aset! (Room.muted &room) i false) (Conductor.silence (Room.baton &room) i false)))
@@ -377,24 +404,29 @@
                   (write p l slanted &(add &[(n @(Course.gone c)) (str " kazen weg")]) 300 317 ink)
                   ()))))))
 
+  ; `now` is what somebody hears. That can be a little before the last bar, which was made to be there in time.
   (sig draw (Fn [(Ref Room) Int] (Array UInt32)))
   (defn draw [r now]
-    (let [p @(Room.paper r) l (Room.letters r) m (now-playing r) about (Track.about (Room.track r)) focus @(Room.focus r) mode @(Room.mode r)
-          act @(Measure.act m) beats @(Measure.beats m) passed (cond (= mode 0) -1 (= mode 2) @(Room.waited r) (- now @(Room.began r)))
-          heard (if (< passed 0) -1 (/ (* passed (* 96 beats)) (length m))) number (+ @(Room.number r) (if (= mode 0) 0 (- (Array.length (Room.bars r)) 1)))
+    (let [p @(Room.paper r) l (Room.letters r) about (Track.about (Room.track r)) focus @(Room.focus r) mode @(Room.mode r)
+          all (Room.bars r) last (- (Array.length all) 1) since (if (= mode 2) @(Room.waited r) (- now @(Room.began r)))
+          before (and (and (= mode 1) (< since 0)) (> last 0)) at (cond (= mode 0) 0 before (- last 1) last) m (Array.nth all at)
+          act @(Measure.act m) beats @(Measure.beats m) passed (cond (= mode 0) -1 before (Int.max 0 (+ since (length m))) since)
+          heard (if (< passed 0) -1 (/ (* passed (* 96 beats)) (length m))) number (+ @(Room.number r) at)
+          from (if (= mode 0) 0 (Int.max 0 (- at (- Sheet.bars 1)))) to (if (= mode 0) (+ last 1) (+ at 1))
+          seen (Array.map &(Array.range from to) (fn [i] @(Array.nth all @i)))
           roman (cond (= act 0) "I - " (= act 1) "II - " "III - ")]
       (do (centered &p l title &(str "Muziekkamer") 256 35 gold)
           (write &p l plain (About.title about) 40 73 (if (= focus 0) red ink))
           (when (= focus 0) (do (diamond &p 33 68 2 red) ()))
           (seal &p (= mode 1))
-          (ending &p l slanted &(str "zonder geluid") 472 72 faded)
+          (ending &p l slanted &(if @(Room.loud r) (add &[(str "- geluid ") (Int.to-string @(Room.volume r)) (str "% +")]) (str "zonder geluid")) 472 72 faded)
           (rule &p 84)
           (write &p l plain &(add &[(str roman) @(Array.nth (About.acts about) act)]) 40 101 red)
           (ending &p l plain &(add &[(Int.to-string (cast Int (+ 0.5 @(Measure.tempo m)))) (str " bpm")]) 472 101 ink)
           (for [i 0 beats]
             (let [x (+ (- 256 (* 6 (- beats 1))) (* 12 i)) on (and (>= heard 0) (= i (Int.min (- beats 1) (/ heard 96))))]
               (do (diamond &p x 97 3 0x795431) (diamond &p x 97 2 (if on red 0xE4D0A2)))))
-          (Sheet.draw &p l (Room.bars r) @(Room.number r) heard 119)
+          (Sheet.draw &p l &seen (+ from @(Room.number r)) heard 119)
           (write &p l slanted &(add &[(str "Zin ") @(Array.nth (Piece.names (Track.piece (Room.track r))) @(Measure.phrase m))]) 40 218 ink)
           (centered &p l slanted &(add &[(str "Maat ") (Int.to-string number) (str ", ") (Int.to-string beats) (str "/4")]) 256 218 ink)
           (ending &p l slanted (Array.nth (About.keys about) act) 472 218 ink)
@@ -428,4 +460,4 @@
           (let [matches (Score.list &facts (Json.field &facts (Json.begin &facts 0) "matches") (let [s &facts] (fn [k] (Match.read s k))))
                 baton (Conductor.start (Track.piece &t) 0.1) quiet (Array.map (Piece.layers (Track.piece &t)) (fn [l] false))]
             (Maybe.Just (preview (Room.init read facts (Brush.read &letters) (background) matches t which baton quiet [] 0 1 0 0 0 10 38 0
-                                            0 0 0 true -1 1 (Match.begin))))))))))
+                                            0 0 0 true -1 1 (Match.begin) [] 0 false 80)))))))))

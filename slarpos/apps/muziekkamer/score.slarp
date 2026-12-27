@@ -5,7 +5,7 @@
 (use Music)
 
 (defmodule Score
-  (private digits rows whole act phrase layer note answer page sound?)
+  (private digits rows whole act phrase layer note answer page control controls sound?)
 
   ; One note as it is written, for the part `layer`. `first` is false for the other tones of a chord.
   (deftype Row [layer Int first Bool step Step])
@@ -13,11 +13,14 @@
   (deftype Answer [voice Int midi Int tick Int duration Int velocity Float64 period Int turn Int])
   ; One bar. `chords` has for each beat which of the tables with answers fits its harmony.
   (deftype Page [notes (Array Row) chords (Array Int)])
+  ; Something of the sound that goes with the match. voice: which instrument, or -1 for all of it. what: 0 cutoff, 1 delay and 2 reverb of an instrument,
+  ; 3 delay_beats, 4 delay_feedback and 5 reverb_mix of all of it. tide: 1 only outside a lull, 2 only in one. It goes from low to high between from and to.
+  (deftype Control [voice Int what Int acts (Array Int) tide Int axis Axis from Float64 to Float64 low Float64 high Float64])
   ; pages: by phrase, by bar, by the round in which it is played. answers: by chord, by event.
   ; members: for each phrase as many as there are layers, whether that one plays in it.
   (deftype Piece [seed Int voices (Array (Array Byte)) acts (Array Act) phrases (Array Phrase) layers (Array Layer)
                   members (Array Bool) names (Array (Array Byte)) pages (Array (Array (Array Page)))
-                  events (Array (Array Byte)) answers (Array (Array (Array Answer)))])
+                  events (Array (Array Byte)) answers (Array (Array (Array Answer))) controls (Array Control)])
 
   ; ------------------------------------------------------------ numbers and lists
 
@@ -73,10 +76,12 @@
           role (cond (= i 0) (Role.Play) (= i 1) (Role.Bridge) (= i 2) (Role.Rest) (= i 3) (Role.Cadence)
                      (= i 4) (Role.Pickup) (= i 5) (Role.Won) (Role.Lost))]
       (Phrase.init (whole r 0) role (whole r 2) (whole r 3) @(Array.nth r 4) @(Array.nth r 5))))
+  (sig axis-of (Fn [Int] Axis))
+  (defn axis-of [i] (cond (= i 0) (Axis.Force) (= i 1) (Axis.Madness) (= i 2) (Axis.Pressure) (Axis.Quiet)))
   (sig layer (Fn [(Ref (Array Float64))] Layer))
   (defn layer [r]
     (let [i (whole r 0) f (fn [i] @(Array.nth r i))
-          axis (cond (= i 0) (Axis.Force) (= i 1) (Axis.Madness) (= i 2) (Axis.Pressure) (Axis.Quiet))]
+          axis (axis-of i)]
       (Layer.init axis (f 1) (f 2) (Int.max 1 (whole r 3)) (f 4) (f 5) (f 6) (f 7) (f 8))))
   (sig note (Fn [(Ref (Array Float64))] Row))
   (defn note [r]
@@ -90,6 +95,21 @@
   (defn page [s i]
     (Page.init (Array.map &(rows s (Json.field s i "notes") 13) note)
                (Array.map &(numbers s (Json.field s i "chords")) (fn [x] (cast Int @x)))))
+
+  ; Those that the orchestra knows. The game has more, such as distortion.
+  (sig controls (Fn [(Ref (Array Byte)) Int (Ref (Array (Array Byte)))] (Array Control)))
+  (defn controls [s i voices] (Array.filter &(list s i (fn [k] (control s k voices))) (fn [c] (>= @(Control.what c) 0))))
+  (sig control (Fn [(Ref (Array Byte)) Int (Ref (Array (Array Byte)))] Control))
+  (defn control [s i voices]
+    (let [x (fn [name] (number s (Json.field s i name))) who (Json.text s (Json.field s i "instrument")) name (Json.text s (Json.field s i "parameter"))
+          voice -1 what -1 one [(String.from-cstr "cutoff") (String.from-cstr "delay") (String.from-cstr "reverb")]
+          every [(String.from-cstr "delay_beats") (String.from-cstr "delay_feedback") (String.from-cstr "reverb_mix")] all (= (Array.length &who) 0)]
+      (do (for [k 0 (Array.length voices)] (when (String.= (Array.nth voices k) &who) (set! voice k)))
+          (for [k 0 3] (cond (and all (String.= (Array.nth &every k) &name)) (set! what (+ 3 k))
+                             (and (>= voice 0) (String.= (Array.nth &one k) &name)) (set! what k)
+                             ()))
+          (Control.init voice what (Array.map &(numbers s (Json.field s i "acts")) (fn [n] (cast Int @n))) (Json.int s (Json.field s i "tide") 0)
+                        (axis-of (Json.int s (Json.field s i "axis") 0)) (x "from") (x "to") (x "low") (x "high")))))
 
   ; Whether every number that is a place in a table is in there. After this no index can be wrong.
   (sig sound? (Fn [(Ref Piece)] Bool))
@@ -149,8 +169,9 @@
                           (let [events &events]
                             (fn [table] (Array.map events
                               (fn [name] (Array.map &(rows s (named s table name) 7) answer))))))
-                z (Piece.init (Json.int s (at "seed") 0) (texts s (at "voices")) (Array.map &(rows s (at "acts") 10) act)
+                voices (texts s (at "voices")) steered (controls s (at "controls") &voices)
+                z (Piece.init (Json.int s (at "seed") 0) voices (Array.map &(rows s (at "acts") 10) act)
                     (Array.map &(rows s (at "phrases") 6) phrase) layers members names
                     (list s (at "pages") (fn [p] (list s p (fn [bar] (list s bar (fn [v] (page s v)))))))
-                    events answers)]
+                    events answers steered)]
             (if (and (= (Json.int s (at "version") 0) 1) (sound? &z)) (Maybe.Just z) (Maybe.Nothing)))))))

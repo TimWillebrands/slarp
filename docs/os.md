@@ -435,7 +435,7 @@ These numbers come from the emulator, on a fast computer. They do not say how lo
 | | |
 | --- | --- |
 | From nothing to a shell | Less than 0.2 seconds |
-| The image, with 27 programs and all sources in it | 6.2 MB |
+| The image, with all sources in it, and 5 MB of scores and instruments for `muziekkamer` | 14.3 MB |
 | The cube, 320 by 240 with textures | 4 ms for a frame |
 | The compiler and its back end compile themselves, twice | 2 seconds for the four |
 
