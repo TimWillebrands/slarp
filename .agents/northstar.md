@@ -12,8 +12,8 @@ textured triangles, 320 by 240 pixels, and fixed limits. It is a machine of its 
 That system can make itself. You change the kernel on the Pi, compile it there and start it, without another computer. Everything that runs after the
 firmware of the Pi is Slarp.
 
-So LLVM goes in the end, also for programs on macOS and Linux. `slarpos/native/` is the start of its replacement: a back end in Slarp that writes programs
-itself. LLVM stays until that back end can do everything, and until then it is the second opinion on what the back end makes.
+So Slarp needs no other compiler, assembler or linker, also not on macOS and Linux. The back end in `src/native/` writes programs itself. Where a system asks for a C
+library, a program uses as little of it as it can: none on Linux, unless it registers a function that `runtime/linux.slarp` does not have.
 
 For now all of it runs in QEMU, as `raspi4b`. Programs made for Linux do not have to work.
 
@@ -32,7 +32,7 @@ The console tests the rest of the system. It needs an app that starts another, p
 - **Frames.** A game writes a list of what to draw in shared memory and sends one message for a frame. The renderer is an app, and the only one with the screen. It checks
   each command, because the game can still write in the list.
 - **Drivers.** Small ones in the kernel: serial port, timer, screen. Large ones are apps: USB, network.
-- **Network.** An agent on another computer works on SlarpOS over Ethernet, and can replace the kernel. That is how a real Pi is reached at all: there is no screen, keyboard or serial cable.
+- **Network.** An agent on another computer works on SlarpOS over Ethernet, and can replace the kernel. That is how a real Pi is reached at all: there is no screen, keyboard or serial cable. With `apps/tailnet` it is on a tailnet too, so the agent can be anywhere.
   So whatever goes wrong has to end in a restart that brings back something that can be reached.
 - **More cores.** One first. Later a loop on each, with one lock around the kernel.
 
@@ -42,9 +42,11 @@ The console tests the rest of the system. It needs an app that starts another, p
 | --- | --- |
 | Works in the emulator, in `slarpos/` | The loop, turns and ranks, faults, page tables, permissions, messages, apps as files, a screen, a shell, the compiler on top of it |
 | Only on paper | Shared memory: rings, and lists for a renderer that is an app. More cores |
-| Never seen | A real Raspberry Pi. No time in the design was measured on one |
+| Worked on a real Pi 4, tried by hand with a kernel that LLVM made | The network, compiling and running there, another kernel in place of this one, a picture on a screen |
+| Not tried on a real Pi | The kernel that the own back end makes. It runs in the emulator |
+| Never seen | The times in the design, measured on a real Pi |
 | Open | `docs/os.md#open-questions` |
 
 SlarpOS is in `slarpos/`, and `slarpos/README.md` says how to run, test and change it. `docs/os.md#what-there-is` lists where it differs from the
 design. The main difference is that an app draws its own picture and the kernel copies it. What comes next is in `docs/os.md#the-order`: SlarpOS makes
-its own kernel, and then LLVM goes.
+its own kernel.

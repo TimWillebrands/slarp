@@ -1,0 +1,102 @@
+; JSON, read where it stands: a value is the place in the text where it begins, and -1 is one that is not there. So a long
+; list takes no memory but its own text. What is no good JSON gives -1 somewhere, and never a place outside the text.
+(include-safe "bits.slarp")
+
+(defmodule Json
+  (private is-space string-end)
+  (sig at (Fn [(Ref (Array Byte)) Int] Byte))
+  (defn at [s i] (if (and (>= i 0) (< i (Array.length s))) @(Array.nth s i) 0u8))
+  (sig is-space (Fn [Byte] Bool))
+  (defn is-space [c] (or (or (= c 32u8) (= c 10u8)) (or (= c 13u8) (= c 9u8))))
+  ; The first place from i on that is no space.
+  (sig begin (Fn [(Ref (Array Byte)) Int] Int))
+  (defn begin [s i] (let [k i] (do (while (is-space (at s k)) (set! k (+ k 1))) (if (< k (Array.length s)) k -1))))
+
+  ; Behind the string that begins at i, or -1.
+  (sig string-end (Fn [(Ref (Array Byte)) Int] Int))
+  (defn string-end [s i]
+    (let [k (+ i 1) n (Array.length s)]
+      (do (while (and (< k n) (/= (at s k) 34u8)) (set! k (+ k (if (= (at s k) 92u8) 2 1))))
+          (if (< k n) (+ k 1) -1))))
+
+  ; Behind the value that begins at i, or -1.
+  (sig skip (Fn [(Ref (Array Byte)) Int] Int))
+  (defn skip [s i]
+    (if (< i 0) -1
+      (let [k i depth 0 going true n (Array.length s)]
+        (do (while going
+              (let [c (at s k)]
+                (cond (or (< k 0) (>= k n)) (do (set! k -1) (set! going false))
+                      (= c 34u8) (do (set! k (string-end s k)) (when (= depth 0) (set! going false)))
+                      (or (= c \{) (= c \[)) (do (set! depth (+ depth 1)) (set! k (+ k 1)))
+                      (or (= c \}) (= c \])) (do (set! depth (- depth 1)) (set! k (+ k 1))
+                                                 (cond (= depth 0) (set! going false) (< depth 0) (do (set! k -1) (set! going false)) ()))
+                      (> depth 0) (set! k (+ k 1))
+                      (do (while (let [d (at s k)] (and (< k n) (not (or (is-space d) (or (= d \,) (or (= d \}) (= d \]))))))) (set! k (+ k 1)))
+                          (set! going false)))))
+            (if (= k i) -1 k)))))
+
+  ; The first value in an array, or the first name in an object. -1 if there is none.
+  (sig first (Fn [(Ref (Array Byte)) Int] Int))
+  (defn first [s i]
+    (if (or (= (at s i) \[) (= (at s i) \{))
+      (let [k (begin s (+ i 1))] (if (or (= (at s k) \]) (= (at s k) \})) -1 k))
+      -1))
+  ; The one after the value at i.
+  (sig next (Fn [(Ref (Array Byte)) Int] Int))
+  (defn next [s i]
+    (let [end (skip s i)]
+      (if (< end 0) -1 (let [k (begin s end)] (if (= (at s k) \,) (begin s (+ k 1)) -1)))))
+  ; The value that belongs to the name at i.
+  (sig of-name (Fn [(Ref (Array Byte)) Int] Int))
+  (defn of-name [s i]
+    (if (/= (at s i) 34u8) -1
+      (let [end (string-end s i) k (if (< end 0) -1 (begin s end))] (if (= (at s k) \:) (begin s (+ k 1)) -1))))
+
+  ; The value with this name in the object at i.
+  (sig field (Fn [(Ref (Array Byte)) Int (Ptr Byte)] Int))
+  (defn field [s i name]
+    (let [want (Bits.str name) k (if (= (at s i) \{) (first s i) -1) found -1]
+      (do (while (>= k 0)
+            (let [value (of-name s k)]
+              (if (and (String.at s (+ k 1) &want) (= (at s (+ (+ k 1) (Array.length &want))) 34u8))
+                (do (set! found value) (set! k -1))
+                (set! k (if (< value 0) -1 (next s value))))))
+          (if (= (at s found) \n) -1 found))))          ; null is as if it is not there
+
+  (sig is-true (Fn [(Ref (Array Byte)) Int] Bool))
+  (defn is-true [s i] (= (at s i) \t))
+  (sig is-false (Fn [(Ref (Array Byte)) Int] Bool))
+  (defn is-false [s i] (= (at s i) \f))
+
+  ; A whole number, or `else`.
+  (sig int (Fn [(Ref (Array Byte)) Int Int] Int))
+  (defn int [s i else]
+    (let [end (skip s i)]
+      (if (or (< end 0) (> (- end i) 18)) else (Maybe.or (String.to-int &(String.slice s i end)) else))))
+
+  ; What a string says. [] for all else. A character that is written as its number becomes UTF-8.
+  (sig text (Fn [(Ref (Array Byte)) Int] (Array Byte)))
+  (defn text [s i]
+    (let [all (the (Array Byte) []) end (if (= (at s i) 34u8) (string-end s i) -1) k (+ i 1)]
+      (do (while (< k (- end 1))
+            (let [c (at s k)]
+              (if (/= c 92u8) (do (set! all (Array.push-back all c)) (set! k (+ k 1)))
+                (let [d (at s (+ k 1))]
+                  (if (/= d \u)
+                    (do (set! all (Array.push-back all (cond (= d \n) 10u8 (= d \t) 9u8 (= d \r) 13u8 (= d \b) 8u8 (= d \f) 12u8 d))) (set! k (+ k 2)))
+                    (let [two (Bits.of-hex s (+ k 2) 2) n (if (= (Array.length &two) 2) (+ (* 256 (cast Int @(Array.nth &two 0))) (cast Int @(Array.nth &two 1))) 63)
+                          put (fn [x] (cast Byte x))]
+                      (do (cond (< n 0x80) (set! all (Array.push-back all (put n)))
+                                (< n 0x800) (do (set! all (Array.push-back all (put (+ 0xc0 (bit-shift-right n 6))))) (set! all (Array.push-back all (put (+ 0x80 (bit-and n 63))))))
+                                (do (set! all (Array.push-back all (put (+ 0xe0 (bit-shift-right n 12)))))
+                                    (set! all (Array.push-back all (put (+ 0x80 (bit-and (bit-shift-right n 6) 63)))))
+                                    (set! all (Array.push-back all (put (+ 0x80 (bit-and n 63)))))))
+                          (set! k (+ k 6)))))))))
+          all)))
+
+  ; The 32 bytes of a key such as nodekey:0123..., or [].
+  (sig key (Fn [(Ref (Array Byte)) Int] (Array Byte)))
+  (defn key [s i]
+    (let [t (text s i) at (String.find &t &[\:] 0)]
+      (if (/= (Array.length &t) (+ at 65)) (the (Array Byte) []) (Bits.of-hex &t (+ at 1) 32)))))

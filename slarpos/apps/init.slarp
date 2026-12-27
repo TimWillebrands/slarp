@@ -5,6 +5,8 @@
 ;   net, remote    for who comes over the network. Only net reads what strangers send, and all that it has is the wire and
 ;                  a channel to remote. They go together: one is of no use without the other. Without a key in etc/key nobody
 ;                  can come in, so then neither of them starts
+;   tailnet, remote    the same for who comes over a tailnet, if there is an etc/tailnet that says who we are there. It gets that file
+;                  and nothing else of the machine: its packets go through net, that gets a channel to it from here
 (include "std.slarp")
 (include "../lib/os.slarp")
 (use OS)
@@ -32,27 +34,64 @@
       &[(Keys.gift (All.keys all)) (text-gift all) (text-gift all) (Folder.gift (All.folder all)) (Folder.gift (All.folder all))
         (Screen.gift (All.screen all)) (Apps.gift (All.apps all)) (Machine.gift (All.machine all))] 8)))
 
-(sig start-net (Fn [(Ref All) (Ref End.End)] Running))
-(defn start-net [all end]
+(sig start-net (Fn [(Ref All) (Ref End.End) (Ref End.End)] Running))
+(defn start-net [all end users]
   (running "net"
     (App.start (All.folder all) &[(str "bin/net")]
       &[(Gift.none) (text-gift all) (text-gift all) (Gift.none) (Gift.none) (Gift.none) (Gift.none) (Gift.none)
-        (Wire.gift (All.wire all)) (End.gift end)] 9)))
+        (Wire.gift (All.wire all)) (End.gift end) (End.gift users)] 9)))
 
-(sig start-remote (Fn [(Ref All) (Ref End.End)] Running))
-(defn start-remote [all end]
+; For net, or for who is called this.
+(sig start-remote (Fn [(Ref All) (Ref End.End) (Array (Array Byte))] Running))
+(defn start-remote [all end words]
   (running "remote"
-    (App.start-job (All.folder all) &[(str "bin/remote")]
+    (App.start-job (All.folder all) &words
       &[(Gift.none) (text-gift all) (text-gift all) (Folder.gift (All.folder all)) (Folder.gift (All.folder all))
         (Screen.gift (All.screen all)) (Apps.gift (All.apps all)) (Machine.gift (All.machine all)) (Gift.none) (End.gift end)] 9)))
 
-(deftype Pair (Of [Running Running]))
+; Two apps that go together, and for net the end to tell it who else wants to use the network.
+(deftype Users None (To [End.End]))
+(deftype Pair (Of [Running Running Users]))
+(sig none (Fn [] Pair))
+(defn none [] (Pair.Of (Running.No) (Running.No) (Users.None)))
 (sig start-pair (Fn [(Ref All)] Pair))
 (defn start-pair [all]
-  (match (End.channel)
-    (Result.Err _) (Pair.Of (Running.No) (Running.No))
-    (Result.Ok ends) (match-ref &ends
-                       (End.Ends.Both a b) (let [net (start-net all a) remote (start-remote all b)] (Pair.Of net remote)))))
+  (match (try [ends (End.channel) more (End.channel)] (Result.Ok (Ends.Two ends more)))
+    (Result.Err _) (none)
+    (Result.Ok two) (match two
+                      (Ends.Two ends more)
+                      (match ends
+                        (End.Ends.Both a b)
+                        (match more
+                          (End.Ends.Both users theirs)
+                          (let [net (start-net all &a &theirs) remote (start-remote all &b [(str "bin/remote")])] (Pair.Of net remote (Users.To users))))))))
+(deftype Ends (Two [End.Ends End.Ends]))
+
+; Nothing if there is no file for it, or if net does not take its channel.
+(sig start-tailnet (Fn [(Ref All) (Ref Users)] Pair))
+(defn start-tailnet [all users]
+  (match-ref users
+    (Users.None) (none)
+    (Users.To net)
+    (match (try [file (File.to-read (All.folder all) "etc/tailnet") ends (End.channel) more (End.channel)] (Result.Ok (Wants.All file ends more)))
+      (Result.Err _) (none)
+      (Result.Ok wants)
+      (match wants
+        (Wants.All file ends more)
+        (match ends
+          (End.Ends.Both ours theirs)
+          (match more
+            (End.Ends.Both a b)
+            (match (End.send-by net &(str "a user") (End.gift &theirs) (+ (Clock.now) 1000000))
+              (Result.Err _) (none)
+              (Result.Ok _)
+              (let [tailnet (running "tailnet"
+                              (App.start (All.folder all) &[(str "bin/tailnet")]
+                                &[(File.gift &file) (text-gift all) (text-gift all) (Gift.none) (Gift.none) (Gift.none) (Gift.none) (Gift.none)
+                                  (End.gift &ours) (End.gift &a)] 9))
+                    remote (start-remote all &b [(str "bin/remote") (str "tailnet")])]
+                (Pair.Of tailnet remote (Users.None))))))))))
+(deftype Wants (All [File.File End.Ends End.Ends]))
 
 (sig goes-on (Fn [(Ref Running)] Bool))
 (defn goes-on [r]
@@ -92,8 +131,11 @@
 
 (defn main []
   (let [all (All.init (Folder.mine) (Keys.mine) (Text.mine) (Screen.mine) (Apps.mine) (Machine.mine) (Wire.mine))
-        wired (and (>= (Wire.address (All.wire &all)) 0) (has-key (All.folder &all))) first (first-one (All.folder &all)) own true shell (Running.No) net (Running.No) remote (Running.No)
-        again 0]                        ; the pair does not start before this moment: it could end at once each time
+        first (first-one (All.folder &all)) own true
+        wired (and (>= (Wire.address (All.wire &all)) 0) (has-key (All.folder &all))) shell (Running.No) net (Running.No) remote (Running.No)
+        named (match (File.to-read (All.folder &all) "etc/tailnet") (Result.Ok _) true (Result.Err _) false)
+        tailnet (Running.No) its-remote (Running.No) users (Users.None)
+        again 0 later 0]                ; the pairs do not start before these moments: they could end at once each time
     (do (while true
       (do (when (not (goes-on &shell))
             (do (report (if own "the first program" "the shell") &shell)
@@ -109,7 +151,17 @@
                 (set! remote (Running.No))
                 (when (>= (Clock.now) again)
                   (match (start-pair &all)
-                    (Pair.Of n r) (do (set! net n) (set! remote r) (set! again (+ (Clock.now) 2000000)))))))
-          (Watch.any &(joined (watches &shell) (joined (watches &net) (watches &remote)))
-                     (if (and (goes-on &shell) (or (not wired) (goes-on &net))) 0 (+ (Clock.now) 500000)))))
+                    (Pair.Of n r u) (do (set! net n) (set! remote r) (set! users u) (set! again (+ (Clock.now) 2000000)))))))
+          (when (and named (and (goes-on &net) (not (and (goes-on &tailnet) (goes-on &its-remote)))))
+            (do (report "tailnet" &tailnet)
+                (report "the remote of tailnet" &its-remote)
+                (stop &tailnet)
+                (stop &its-remote)
+                (set! tailnet (Running.No))
+                (set! its-remote (Running.No))
+                (when (>= (Clock.now) later)
+                  (match (start-tailnet &all &users)
+                    (Pair.Of n r _) (do (set! tailnet n) (set! its-remote r) (set! later (+ (Clock.now) 5000000)))))))
+          (Watch.any &(joined (joined (watches &shell) (joined (watches &net) (watches &remote))) (joined (watches &tailnet) (watches &its-remote)))
+                     (if (and (goes-on &shell) (or (not wired) (and (goes-on &net) (or (not named) (goes-on &tailnet))))) 0 (+ (Clock.now) 500000)))))
         1)))

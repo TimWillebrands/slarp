@@ -173,33 +173,33 @@ A message of your own, from [`macro-error`](macros.md#deciding), has no fixed te
 | `cannot read input` | The compiler could not read stdin, or it was given a directory |
 | `cannot read` with a file | It does not exist, or is not yours to read |
 | `cannot write to` with a directory | There has to be room for a temporary file in `TMPDIR` or `/tmp` |
-| `no LLVM with MLIR found. Install one, or set LLVM=/prefix` | See [`LLVM`](compiler.md) |
 | `cannot fork` | The system is out of processes or memory |
 | `use -o, this is not a .slarp or .mlir file` | Without a known extension to take off, the executable would replace the source |
-| `the targets are pi4 and slarpos, not` with a name | `slarp com --target` makes [an image for a Raspberry Pi 4](freestanding.md#an-image), or an app for [SlarpOS](os.md) |
-| `cannot find slarpos/runtime.slarp` | An app for SlarpOS gets it from the directory where `slarp` is |
-| `with assembler at the top level this does not run as a script, use slarp com` | `lli`, which runs scripts, does not know the names in [that text](c.md#outside-a-function) |
+| `the targets are macos, linux, slarpos and pi4, not` with a name | See [`slarp com --target`](start.md#scripts-and-executables) |
+| `cannot find runtime/, that is next to this program` | `slarp` was copied without it. [Make a symlink](start.md#put-it-in-your-path) instead |
+| `this program has no main` | A program starts there. Only [an image without a system](freestanding.md#an-image) can do without |
+| `nothing here defines this:` with names | They are registered, or an `asm` uses them, but [nobody has them](c.md#where-c-functions-come-from). For an executable on macOS, and one with the C library on Linux, it is the system that says so when it starts, in its own words |
+| `in asm,` with a reason and a line | The assembler does not take that line of an [`asm`](c.md#instructions). A line that it does not know can be a number: `.inst 0xd503201f` |
+| `asm can have these constraints:` with a list | [They say](c.md#instructions) in which registers the operands go |
+| `there are no registers left for an asm` | It has too many operands, or names too many registers that it changes |
+| `asm outside a function cannot go in assembler text` | It is assembler already. For `slarp asm`, put it in a file of its own |
+| `an address that is not aligned` | An `asm` takes `:lo12:` of a name for a load or store that is wider than the name is aligned. Put `.balign` in front of it |
+| `too much of something in this program` | See [limits](compiler.md#limits) |
 | `this is MLIR, only Slarp can be asked about` with a file | `slarp check`, `sigs`, `eval` and `test` read the source |
-| `this crashed` with a program | A bug in Slarp or LLVM: please keep the program |
-| `cmd: cannot run` with a program | Not there, or not executable. If it is one of LLVM, `LLVM` is not the prefix of an [LLVM with MLIR](compiler.md) |
+| `this crashed` with a step | A bug in Slarp: please keep the program |
+| `cmd: cannot run` with a program | Not there, or not executable |
 | `cmd: command too long`, `cmd: too many arguments` | More than 1 MB of arguments, or 10,000 of them |
 | `cmd: cannot fork`, `cmd: cannot make a pipe` | The system is out of processes, memory or open files |
 
-These start with `slarp:`, or with `cmd:` if starting another program went wrong. An error that has
-neither of those nor a file and a line comes from LLVM or the linker:
-
-- From the linker, or from `lli` if you run a script, it is usually a missing `main` or a registered function
-  that does not exist.
-- `Segment alignment greater than page size` is a `static` that a script cannot have: use `slarp com`.
-- If it says `<inline asm>`, or something about a constraint, it is about the text of an [`asm`](c.md#instructions).
-- From `mlir-opt` it is a bug in Slarp: please keep the program.
+These start with `slarp:`, or with `cmd:` if starting another program went wrong. Any other message that starts with `slarp:` and has no file and
+line comes from the back end. That is a bug in Slarp: please keep the program.
 
 ## When it runs
 
 A program that dies from a signal, exit code above 128, hit one of these: an index
 outside an array, no memory left, a bad raw pointer, a stack that ran out by recursion, or a
 division by zero in [safe code](safe-code.md).
-There is no message, though a script shows a stack dump of `lli`. Use `assert` to find out where.
+There is no message. Use `assert` to find out where.
 
 If a test does not get to its end, [`slarp test`](start.md#the-loop) says how it ended: `test-x: stopped with exit code 1`, as
 after `panic`, or `test-x: killed by signal 5`, which is one of the above. With `cannot start a process` the system is

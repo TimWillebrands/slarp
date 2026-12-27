@@ -1,0 +1,64 @@
+; The same app on macOS and Linux: the sockets that tail.slarp has no idea of. SlarpOS is slarpos/apps/tailnet.slarp. Here it is
+; to let a new machine in before there is a card for it (slarpos/build.slarp), and to try things without a Pi.
+(include "std.slarp")
+(include "process.slarp")
+(include "../../modules/unix.slarp")
+(include-safe "tail.slarp")
+
+(defmodule Host
+  ; 63 bits that nobody can guess, and one more.
+  (sig dice (Fn [] Int))
+  (defn dice [] (Bits.get8 &(Unix.random 8) 0))
+
+  (sig own-dns (Fn [] Int))
+  (defn own-dns []
+    (match (read-file "/etc/resolv.conf")
+      (Maybe.Nothing) 0
+      (Maybe.Just s) (let [found 0 word (Bits.str "nameserver ")]
+                       (do (foreach [l &(String.split &s \newline)]
+                             (when (and (= found 0) (String.at l 0 &word)) (set! found (Int.max 0 (Ip.parse &(String.slice l 11 (Array.length l)) 0)))))
+                           found))))
+
+  ; Be that machine, until `enough` says so. It is asked after everything that happens.
+  (sig run (Fn [Conf.Conf Int (Ref (Fn [(Ref Tail.Tail) Int] Bool))] Int))
+  (defn run [conf port enough]
+    (let [t (Tail.make conf port (fn [] (dice)) (Unix.now)) u (Unix.udp port false) fds [-1 -1] going true looked 0]
+      (if (< u 0) (do (eprint "tailnet: somebody else has the port for UDP\n") 1)
+        (do (Unix.outlive-others!)
+            (while going
+              (do (when (>= (Unix.now) looked) (do (Tail.here! &t (Unix.own-ip) (own-dns) (Unix.now)) (set! looked (+ (Unix.now) 10000000))))
+                  (Tail.tick! &t (Unix.now))
+                  (for [k 0 2]
+                    (let [fd @(Array.nth &fds k) out (Tail.outbox &t k)]
+                      (cond (and (< fd 0) (Tail.wants &t k))
+                            (let [new (Unix.dial (Tail.to-ip &t k) (Tail.to-port &t k) 5)]
+                              (if (< new 0) (Tail.down! &t k (Unix.now)) (do (Array.aset! &fds k new) (Tail.up! &t k (Unix.now)))))
+                            (and (>= fd 0) (not (Tail.wants &t k))) (do (os-close fd) (Array.aset! &fds k -1))
+                            (and (>= fd 0) (> (Pile.count out) 0))
+                            (let [n (Unix.send fd (Pile.bytes out) (Pile.count out))] (when (> n 0) (Pile.drop! out n)))
+                            ())))
+                  (let [more true]
+                    (while more
+                      (let [s (Tail.datagram &t)]
+                        (if (= (Array.length &s) 0) (set! more false)
+                          (do (Unix.send-to! u (Net.Bytes.get4 &s 0) (Net.Bytes.get2 &s 4) &(String.slice &s 6 (Array.length &s)))
+                              (Tail.sent! &t))))))
+                  (let [more true]
+                    (while more (let [s (Tail.line! &t)] (if (= (Array.length &s) 0) (set! more false) (do (print "tailnet: ") (String.print &s) (println ""))))))
+                  (if (enough &t (Unix.now)) (set! going false)
+                    (let [full (+ (if (> (Pile.count (Tail.outbox &t 0)) 0) 2 0) (if (> (Pile.count (Tail.outbox &t 1)) 0) 4 0))
+                          came (Unix.wait &[u @(Array.nth &fds 0) @(Array.nth &fds 1)] full
+                                          (Int.min 1000 (/ (+ 999 (- (Int.min (Tail.next &t) (+ (Unix.now) 1000000)) (Unix.now))) 1000)))]
+                      (do (when (= (bit-and came 1) 1)
+                            (match (Unix.receive u) (Unix.Came.Bytes ip from s) (Tail.packet! &t ip from &s (Unix.now)) _ ()))
+                          (for [k 0 2]
+                            (let [fd @(Array.nth &fds k)]
+                              (when (and (>= fd 0) (/= (bit-and came (bit-shift-left 2 k)) 0))
+                                (let [over (match (Unix.receive fd)
+                                             (Unix.Came.Bytes _ _ s) (do (Tail.feed! &t k &s (Unix.now)) false)
+                                             (Unix.Came.End) true
+                                             (Unix.Came.Nothing) (Unix.is-over (+ k 1)))]
+                                  (when over (do (os-close fd) (Array.aset! &fds k -1) (Tail.down! &t k (Unix.now)))))))))))))
+            (for [k 0 2] (when (>= @(Array.nth &fds k) 0) (do (os-close @(Array.nth &fds k)) ())))
+            (os-close u)
+            0)))))

@@ -251,6 +251,21 @@ connects to it, puts files there, compiles and runs them, and replaces the kerne
 - **An image is a kernel with files behind it.** So a system can write its own image, with all that changed since it started. A new kernel starts in the place of the old one with the
   files of that, and an image that you copy to another computer is how work outlives the power switch, as long as there is no disk.
 
+### From anywhere
+
+On a [tailnet](../apps/tailnet/README.md) the machine is within reach without being on the same network. That is an app too, `tailnet`, and it has less than `net`: not even the wire.
+
+    net        the wire, a channel to remote, and one to who wants to use the network
+      |  packets of UDP, and two channels for each connection that tailnet makes
+    tailnet    the file that says who the machine is there, and a channel to a remote of its own
+      |  two channels for each connection that comes out of the tunnel
+    session    as above
+
+- **The same stack twice.** `net` has one for the wire. What comes out of the tunnel are packets as well, so `tailnet` has another one, without a wire. `remote` and `session` do not know the difference.
+- **Being on the tailnet counts as being within reach**, so then the machine does not start again after two minutes. See the table below.
+- **It is no way around the key.** The rules of the tailnet say who may connect. Who does still has to prove that they have `etc/key`.
+- Only an image for a card has `etc/tailnet`. If that is not there, the app does not start.
+
 There is no session with variables that stay, as in a REPL of another Lisp: Slarp is compiled. The state of a session is a file with definitions, and each expression is a program that
 includes it. What has to stay alive is an app of its own.
 
@@ -269,8 +284,33 @@ And then, in another terminal:
 Without a command, `agent.slarp` says what else it can do and what its exit codes mean. The first build makes a key in `~/.slarpos/key` and puts it in every image from
 then on. So do not give anyone an image that you would not give the machine.
 
-`./slarpos/build.slarp card FOLDER` writes what goes on the card of a real Pi 4. **That does not work yet.** The kernel starts there and sends its messages over the
-wire, but its first app ends at once, and nothing comes on the screen.
+### On a real Raspberry Pi 4
+
+**The kernel that Slarp makes now has not run on a real Pi yet**, only in the emulator. The one that ran there was made with LLVM, before Slarp had
+[a back end of its own](#without-llvm). So the first time, use a card with Linux on it, and start SlarpOS only once:
+
+1. Run `./slarpos/build.slarp card FOLDER`, where `FOLDER` is the boot partition of that card. It writes `slarpos.img` and `tryboot.txt`, and leaves
+   the files of Linux alone. Do not add `fresh`: that is for an empty card.
+2. Connect the Pi to your router. On the Pi, in Linux: `sudo reboot '0 tryboot'`.
+3. On your computer, within two minutes: `./slarpos/agent.slarp info`. It works if that answers. If not, the Pi should start Linux again by itself.
+   If it does not, pull its plug and put it back: then it does.
+
+For a card with only SlarpOS on it, `./slarpos/build.slarp card FOLDER fresh` writes what goes on the first partition, next to the firmware of the
+Pi. Connect the Pi to your router and start it. It says its address over mDNS as `slarpos.local`, so `agent.slarp` finds it without `--at`:
+
+    ./slarpos/agent.slarp info
+    ./slarpos/agent.slarp run diag
+    ./slarpos/agent.slarp run cube
+
+`diag` shows what the kernel found when it started, such as the screen and the Ethernet port, and `diag screen` shows a test picture. To try another kernel you do not need the card:
+`put` an image there and `restart` it. That one is gone when the power is.
+
+The kernel made with LLVM was tried on a Pi 4 Model B with 2 GB. Its differences from the emulator:
+
+- **There are two ports for a screen.** The firmware makes a picture for both, and the kernel draws on the first one where a screen answers. It looks only when it starts.
+  A television that was just turned on does not answer yet, so if there is none the kernel draws on both.
+- **The Ethernet port answers something with an error when it starts cold.** The processor hears of that later, when an app runs that has nothing to do with it. So the
+  driver asks for such errors after each step, and writes the step in the log. One that comes at another moment stops the kernel.
 
 ### The way back
 
@@ -280,7 +320,7 @@ A mistake in a kernel can make a machine unreachable, and here nobody is there t
 | --- | --- |
 | The kernel stops on an error | The kernel. It tells the whole network why, and starts the machine again |
 | The kernel hangs | The watchdog, a timer in the chip that the loop has to set back |
-| It runs, but nobody can reach it | `remote`: when no agent proved that it has the key within a time that the image says |
+| It runs, but nobody can reach it | `remote`: when no agent proved that it has the key within a time that the image says, and the machine is not on a tailnet either |
 
 ## A fantasy console
 
@@ -338,7 +378,7 @@ A renderer has the most to gain. The lock costs little as long as apps seldom ne
 - Permissions in a table for each app, and messages where the sender waits. The sender no longer has what it sends along with a message.
 - For an app, a permission is a value of an [opaque type](modules.md#opaque-types). So the ownership rules hold for it: lend it, or give it away.
 - Files in memory, which the image starts with, a console with colours, and a shell with pipes, all of it safe code.
-- The compiler. It compiles programs there, also itself, without LLVM.
+- The compiler. It compiles programs there, also itself.
 
 SlarpOS differs from the design above in this:
 
@@ -354,7 +394,7 @@ These numbers come from the emulator, on a fast computer. They do not say how lo
 | | |
 | --- | --- |
 | From nothing to a shell | Less than 0.2 seconds |
-| The image, with 19 programs and all sources in it | 2.5 MB |
+| The image, with 27 programs and all sources in it | 6.2 MB |
 | The cube, 320 by 240 with textures | 4 ms for a frame |
 | The compiler and its back end compile themselves, twice | 2 seconds for the four |
 
@@ -376,8 +416,8 @@ ran in `qemu-system-aarch64 -M raspi4b`, version 11.2.
 
 Not tried yet, also not in SlarpOS:
 
-- **A real Raspberry Pi.** The emulator counts instructions, and not the time that they take. It also does not show most mistakes with caches and
-  the order of memory.
+- **Times on a real Raspberry Pi.** The emulator counts instructions, and not the time that they take. It also does not show most mistakes with caches and
+  the order of memory, and [on a real one](#on-a-real-raspberry-pi-4) not much was tried.
 - **Shared memory**: rings, and the lists and pictures of [frames](#frames).
 - **More than one core.**
 
@@ -400,14 +440,8 @@ Slarp does not have these yet. [Not there yet](freestanding.md#not-there-yet) ha
 
 ## Without LLVM
 
-LLVM makes the image, on another computer. On SlarpOS the back end in [`slarpos/native/`](../slarpos/README.md#compile-on-slarpos) makes the programs. That
-back end can take the place of LLVM everywhere, once it has these things:
-
-- **An assembler.** The kernel has about 30 different instructions in its `asm`, and some directives.
-- **Other files.** The image of the kernel, and programs for Linux and macOS without their assembler and linker. Those for SlarpOS are ELF files already, as
-  on Linux. macOS has a format of its own, needs a signature in the file, and a program can only call the system through the C library.
-
-It already makes programs for Linux and macOS as text for the assembler of that system: `native --linux` and `native --macos`.
+Slarp used LLVM first, and now has [a back end of its own](compiler.md#from-mlir-to-a-program), for SlarpOS as well as for macOS, Linux and the image of the
+kernel. It writes the whole file, so no assembler or linker is needed either. That is what lets SlarpOS make itself without another computer.
 
 It learned from LLVM only what helps Slarp. Six programs were timed with each step left out:
 
@@ -422,32 +456,29 @@ It learned from LLVM only what helps Slarp. Six programs were timed with each st
 | Fewer jumps | 1.04 to 1.1 times |
 | Load once before a loop what does not change in it | 1.0 to 1.05 times |
 
-LLVM does more. Leave out its tail calls, vectors, unrolled loops or its order of the instructions, and the same programs take at most 5% longer. So those are
+LLVM did more. Without its tail calls, vectors, unrolled loops or its order of the instructions, the same programs took at most 5% longer. So those are
 not here.
 
-These are its times on an Apple M4 Pro, by `./nob.slarp speed`:
+These were the times on an Apple M4 Pro when LLVM went:
 
-| | LLVM | `native/` | |
+| | LLVM | Slarp's own | |
 | --- | --- | --- | --- |
 | Sort numbers and words, with closures | 169 ms | 167 ms | 0.99 |
 | The compiler compiles itself | 14 ms | 16 ms | 1.11 |
-| `native/` compiles the compiler | 56 ms | 70 ms | 1.26 |
+| The back end compiles the compiler | 56 ms | 70 ms | 1.26 |
 | 600 frames of a TIC-80 cartridge | 862 ms | 1139 ms | 1.32 |
 | 200 pictures of the cube, with floats | 35 ms | 51 ms | 1.46 |
 
-To compile the compiler, 2 MB of MLIR, LLVM takes 1.2 seconds and `native/` 0.05, or 0.2 with the assembler of macOS.
+In return it is quicker itself. To make `./slarp` from the source took LLVM 1.2 seconds, and takes the back end 0.05. The interpreter depends most on how well the
+processor guesses where a jump goes, so a small change there can make a large difference.
 
-The first `native/`, without any of this, took 1.9 to 4.8 times as long as LLVM. The interpreter depends most on how well the processor guesses where a jump
-goes, so a small change there can make a large difference.
-
-`./nob.slarp native-test` compares what programs do with what they do when LLVM compiles them: those of `tests/`, and 2000 random ones. As long as there is
-an LLVM, it is the second opinion.
+LLVM was also the second opinion: 2000 random programs and those of `tests/` did the same with both. Now `./nob.slarp native-test` compares what programs do with and
+without the steps of the table. That does not find a mistake in the steps that are always there. For those there are the tests that say what a program prints,
+and a list of instructions with the numbers that LLVM gave them.
 
 ## Open questions
 
-- **The first `slarp` without LLVM.** Now that is `bootstrap/slarp.mlir`, which LLVM compiles. It could be a program for each system in the repository, with
-  a check that the source makes the same bytes.
-- **Other processors.** `native/` only knows the processor of the Pi and of new Macs. A computer with an Intel or AMD processor would need a second back end.
+- **Other processors.** The back end only knows the processor of the Pi and of new Macs. A computer with an Intel or AMD processor would need a second back end.
 - **The state of the kernel with more cores.** It has one owner. How does it get from core to core, in a way that the checker can follow?
 - **What a game comes as.** Machine code behind page tables is the fastest. WebAssembly in an interpreter runs on any processor and keeps a game inside
   without page tables, but it is slower. [WASM-4](https://wasm4.org/docs/) would be a small way to try that: 160 by 160 pixels and four colours.
@@ -475,9 +506,9 @@ an LLVM, it is the second opinion.
 2. Done: the loop, with serial port and screen, and a test in the emulator that CI runs
 3. Done: several apps, with ranks, permissions and messages
 4. Done: page tables, and apps as files
-5. SlarpOS makes its own kernel, and that kernel makes itself again, to the same bytes
-6. The same back end for Linux and macOS. Done: faster code, and text for their assembler. Then [LLVM goes](#without-llvm)
-7. A real Raspberry Pi 4
+5. Done: [no LLVM](#without-llvm), on any system
+6. SlarpOS makes its own kernel, and that kernel makes itself again, to the same bytes
+7. Done: [a real Raspberry Pi 4](#on-a-real-raspberry-pi-4), with a screen and the network. Not yet with the kernel of the own back end
 8. The SD card, an editor, and a keyboard over USB. Then no other computer is needed
 9. The renderer as an app, with shared memory, and the first game of the console
 10. Uxn, if the console wants games that are not compiled
@@ -485,7 +516,7 @@ an LLVM, it is the second opinion.
 12. Rings
 13. Sound, and the graphics chip
 
-Number 7 and the last one need a real Raspberry Pi 4. The emulator [has no PWM](https://www.qemu.org/docs/master/system/arm/raspi.html), which makes the sound of the headphone jack, and no graphics chip. But the whole
+The last one needs a real Raspberry Pi 4. The emulator [has no PWM](https://www.qemu.org/docs/master/system/arm/raspi.html), which makes the sound of the headphone jack, and no graphics chip. But the whole
 system is meant for a real Pi, and trying it there earlier finds mistakes earlier.
 
 ## Where this comes from

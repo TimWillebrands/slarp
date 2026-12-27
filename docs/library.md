@@ -1,7 +1,7 @@
 # Library
 
 `(include "std.slarp")` gives you most of this page. The library is ordinary Slarp in [`std/`](../std), a thin
-layer over C. What you do not use does not end up in your program.
+layer over C. What you do not use does not end up in your program. Ciphers, JSON, sockets and a network are not in here, but in [`modules/`](../modules/README.md).
 
 | Include | For | Needs |
 | --- | --- | --- |

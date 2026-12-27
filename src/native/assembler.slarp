@@ -1,0 +1,905 @@
+; The text of an `asm`: instructions and directives become numbers in Code and bytes in Parts.
+;
+; It knows the instructions that a program without a system needs, and those of ordinary code. Whatever else there is,
+; can be written as a number: `.inst 0xD503201F`. Names are written as in C on every system, without a _ in front.
+(defmodule Native.Assembler
+  (use Text)
+
+  (sig wrong (Fn [(Ptr Byte)] Unit))
+  (defn wrong [what] (do (say "slarp: in asm, ") (set! within-size 0) (stop-at what)))
+  ; Text.stop, without `slarp:` in front.
+  (sig stop-at (Fn [(Ptr Byte)] Unit))
+  (defn stop-at [what]
+    (let [from at end at]
+      (do (while (and (> from start) (not (ends-line (Pointer.get text (- from 1))))) (set! from (- from 1)))
+          (while (not (ends-line (Pointer.get text end))) (set! end (+ end 1)))
+          (while (= (Pointer.get text from) \space) (set! from (+ from 1)))
+          (say what) (say ": ") (out-write 2 (Pointer.add text from) (- end from)) (say "\n") (out-exit 1))))
+
+  ; ------------------------------------------------------------ the text
+
+  (def start 0)                        ; of the text that is being assembled: it is behind all others, as it can have new names
+  (sig ends-line (Fn [Byte] Bool))
+  (defn ends-line [c] (or (= c \newline) (= c \;)))
+
+  ; Copy what is between here and the next ", without its escapes, and with a register for each operand.
+  (sig unpack (Fn [Bool] Unit))
+  (defn unpack [with-operands]
+    (do (set! start tail)
+        (while (/= (now) \")
+          (cond (= (now) \\)
+                (do (set! at (+ at 1))
+                    (if (= (now) \\) (do (keep \\) (set! at (+ at 1)))
+                      (let [c (+ (* 16 (hex-digit (now))) (hex-digit (Pointer.get text (+ at 1))))]
+                        (do (keep (if (or (= c 9) (= c 13)) \space (cast Byte c))) (set! at (+ at 2))))))
+                (and with-operands (= (now) \$)) (operand)
+                (do (keep (now)) (set! at (+ at 1)))))
+        (keep \newline)))
+  (sig keep (Fn [Byte] Unit))
+  (defn keep [c] (do (check-room tail 59999000) (Pointer.set! text tail c) (set! tail (+ tail 1))))
+
+  ; $0, ${0:w} or $$
+  (sig operand (Fn [] Unit))
+  (defn operand []
+    (if (take "$$")
+      (keep \$)
+      (let [open (do (take "$") (take "{")) half false i (- (cast Int (now)) 48)]
+        (do (when (or (not (is-digit (now))) (>= i operands)) (wrong "there is no such operand"))
+            (set! at (+ at 1))
+            (when (and (is-digit (now)) (< (+ (* 10 i) (- (cast Int (now)) 48)) operands))
+              (do (set! i (+ (* 10 i) (- (cast Int (now)) 48))) (set! at (+ at 1))))
+            (when open
+              (do (when (take ":") (cond (take "w") (set! half true) (take "x") () (wrong "an operand can be :w or :x")))
+                  (when (not (take "}")) (wrong "no } behind an operand"))))
+            (keep (if half \w \x))
+            (let [r (place i)] (do (when (>= r 10) (keep (cast Byte (+ 48 (/ r 10))))) (keep (cast Byte (+ 48 (mod r 10))))))))))
+
+  (sig blanks (Fn [] Unit))
+  (defn blanks [] (while (or (= (now) \space) (= (now) \tab)) (set! at (+ at 1))))
+  (sig at-end (Fn [] Bool))
+  (defn at-end [] (do (blanks) (or (ends-line (now)) (sees "//"))))
+  (sig skip-line (Fn [] Unit))
+  (defn skip-line [] (do (while (not (if (sees "//") false (ends-line (now)))) (if (sees "//") (while (/= (now) \newline) (set! at (+ at 1))) (set! at (+ at 1)))) (set! at (+ at 1))))
+
+  (sig is-letter (Fn [Byte] Bool))
+  (defn is-letter [c] (or (and (is-name c) (/= c \-)) (= c \~)))
+  ; Read a word: a name, a register or an instruction.
+  (sig word (Fn [] Unit))
+  (defn word []
+    (do (blanks)
+        (set! name-at at)
+        (while (is-letter (now)) (set! at (+ at 1)))
+        (set! name-len (- at name-at))))
+  ; Is the word that was just read this one? Capitals are the same.
+  (sig is (Fn [(Ptr Byte)] Bool))
+  (defn is [s] (and (= (size-of s) name-len) (is-at s 0)))
+  (sig is-at (Fn [(Ptr Byte) Int] Bool))
+  (defn is-at [s from]
+    (let [i 0] (do (while (and (< i name-len) (= (Pointer.get s (+ from i)) (small (Pointer.get text (+ name-at i))))) (set! i (+ i 1))) (= i name-len))))
+  (sig small (Fn [Byte] Byte))
+  (defn small [c] (if (and (>= c \A) (<= c \Z)) (+ c 32u8) c))
+  ; The number of the word in a text with a space behind each word, or -1.
+  (sig one-of (Fn [(Ptr Byte)] Int))
+  (defn one-of [words]
+    (let [i 0 n 0 found -1]
+      (do (while (and (< found 0) (/= (Pointer.get words i) 0u8))
+            (do (when (and (> name-len 0) (and (is-at words i) (= (Pointer.get words (+ i name-len)) \space))) (set! found n))
+                (while (/= (Pointer.get words i) \space) (set! i (+ i 1)))
+                (set! i (+ i 1))
+                (set! n (+ n 1))))
+          found)))
+  ; What is behind the word in a text of `word=12345 `, each digit in hexadecimal, or -1.
+  (sig code-of (Fn [(Ptr Byte)] Int))
+  (defn code-of [table]
+    (let [i 0 found -1]
+      (do (while (and (< found 0) (/= (Pointer.get table i) 0u8))
+            (do (when (and (> name-len 0) (and (is-at table i) (= (Pointer.get table (+ i name-len)) \=)))
+                  (let [j (+ i (+ name-len 1))]
+                    (do (set! found 0)
+                        (while (/= (Pointer.get table j) \space) (do (set! found (+ (* 16 found) (hex-digit (Pointer.get table j)))) (set! j (+ j 1)))))))
+                (while (/= (Pointer.get table i) \space) (set! i (+ i 1)))
+                (set! i (+ i 1))))
+          found)))
+
+  (sig comma (Fn [] Unit))
+  (defn comma [] (do (blanks) (when (not (take ",")) (wrong "a comma should be here")) (blanks)))
+  (sig more (Fn [] Bool))
+  (defn more [] (do (blanks) (if (take ",") (do (blanks) true) false)))
+
+  ; ------------------------------------------------------------ numbers
+
+  ; As the assembler of GNU: * / % << >> go first, then | & ^, then + -
+  (sig number (Fn [] Int))
+  (defn number [] (do (blanks) (take "#") (sum)))
+  (sig sum (Fn [] Int))
+  (defn sum []
+    (let [n (mixed) going true]
+      (do (while going (do (blanks) (cond (take "+") (set! n (+ n (mixed))) (take "-") (set! n (- n (mixed))) (set! going false)))) n)))
+  (sig mixed (Fn [] Int))
+  (defn mixed []
+    (let [n (product) going true]
+      (do (while going (do (blanks) (cond (take "|") (set! n (bit-or n (product))) (take "&") (set! n (bit-and n (product)))
+                                          (take "^") (set! n (bit-xor n (product))) (set! going false)))) n)))
+  (sig product (Fn [] Int))
+  (defn product []
+    (let [n (single) going true]
+      (do (while going
+            (do (blanks)
+                (cond (take "*") (set! n (* n (single)))
+                      (and (not (sees "//")) (take "/")) (set! n (/ n (not-zero (single))))
+                      (take "%") (set! n (mod n (not-zero (single))))
+                      (take "<<") (set! n (bit-shift-left n (bit-and (single) 63)))
+                      (take ">>") (set! n (bit-shift-right n (bit-and (single) 63)))
+                      (set! going false))))
+          n)))
+  (sig not-zero (Fn [Int] Int))
+  (defn not-zero [n] (do (when (= n 0) (wrong "a division by 0")) (if (= n 0) 1 n)))
+  (sig single (Fn [] Int))
+  (defn single []
+    (do (blanks)
+        (cond (take "-") (- 0 (single))
+              (take "~") (bit-not (single))
+              (take "(") (let [n (sum)] (do (blanks) (when (not (take ")")) (wrong "a ) should be here")) n))
+              (or (take "0x") (take "0X")) (let [n 0] (do (when (< (hex-digit (now)) 0) (wrong "no number"))
+                                                          (while (>= (hex-digit (now)) 0) (do (set! n (bit-or (bit-shift-left n 4) (hex-digit (now)))) (set! at (+ at 1)))) n))
+              (take "0b") (let [n 0] (do (while (or (= (now) \0) (= (now) \1)) (do (set! n (+ (* 2 n) (- (cast Int (now)) 48))) (set! at (+ at 1)))) n))
+              (is-digit (now)) (integer)
+              (do (wrong "a number should be here") 0))))
+  ; A number from low to high.
+  (sig limited (Fn [Int Int] Int))
+  (defn limited [low high] (let [n (number)] (do (when (or (< n low) (> n high)) (wrong "this number does not fit")) n)))
+
+  ; ------------------------------------------------------------ registers
+
+  (def kind \x)                        ; of the register that was just read: x, w, q, d or s
+  (def is-sp false)
+
+  ; The number of the register that this word is, or -1.
+  (sig register-of (Fn [] Int))
+  (defn register-of []
+    (let [first (small (Pointer.get text name-at)) c (Pointer.get text (+ name-at 1)) d (Pointer.get text (+ name-at 2))]
+      (do (set! is-sp false)
+          (cond (is "sp") (do (set! kind \x) (set! is-sp true) 31)
+                (is "wsp") (do (set! kind \w) (set! is-sp true) 31)
+                (is "xzr") (do (set! kind \x) 31)
+                (is "wzr") (do (set! kind \w) 31)
+                (is "lr") (do (set! kind \x) 30)
+                (is "fp") (do (set! kind \x) 29)
+                (or (< name-len 2) (or (> name-len 3) (not (is-digit c)))) -1
+                (and (= name-len 3) (not (is-digit d))) -1
+                (or (= first \x) (or (= first \w) (or (= first \q) (or (= first \d) (= first \s)))))
+                (let [n (if (= name-len 3) (+ (* 10 (- (cast Int c) 48)) (- (cast Int d) 48)) (- (cast Int c) 48))]
+                  (if (> n (if (or (= first \x) (= first \w)) 30 31)) -1 (do (set! kind first) n)))
+                -1))))
+  (sig sees-register (Fn [] Bool))
+  (defn sees-register [] (let [back (do (blanks) at)] (do (word) (set! at back) (>= (register-of) 0))))
+  (sig any-register (Fn [] Int))
+  (defn any-register [] (do (word) (let [r (register-of)] (do (when (< r 0) (do (set! at name-at) (wrong "a register should be here"))) r))))
+  ; A whole one, and never sp.
+  (sig whole (Fn [] Int))
+  (defn whole [] (let [r (any-register)] (do (when (or is-sp (and (/= kind \x) (/= kind \w))) (wrong "not this register")) r)))
+  (sig whole-or-sp (Fn [] Int))
+  (defn whole-or-sp [] (let [r (any-register)] (do (when (and (/= kind \x) (/= kind \w)) (wrong "not this register")) r)))
+  (sig next-whole (Fn [] Int))
+  (defn next-whole [] (do (comma) (whole)))
+  (sig wide-bit (Fn [] Int))
+  (defn wide-bit [] (if (= kind \x) 0x80000000 0))
+
+  ; Put an instruction together: bits, and what goes in them.
+  (sig in (Fn [Int Int] Int))
+  (defn in [n place] (bit-shift-left n place))
+  (sig both (Fn [Int Int] Int))
+  (defn both [a b] (bit-or a b))
+  (sig three (Fn [Int Int Int Int] Unit))
+  (defn three [op to a b] (Code.put (both op (both to (both (in a 5) (in b 16))))))
+
+  ; ------------------------------------------------------------ places
+
+  ; The numbers that are labels, as in 1: with 1b and 1f to go there.
+  (def most-marks 4000)
+  (def mark (static Int 4000))
+  (def mark-at (static Int 4000))
+  (def marks 0)
+  (def ahead (static Int 4000))        ; what waits for one
+  (def ahead-at (static Int 4000))
+  (def aheads 0)
+
+  ; Is here a number with b or f behind it?
+  (sig sees-mark (Fn [] Bool))
+  (defn sees-mark []
+    (let [i at] (do (while (is-digit (Pointer.get text i)) (set! i (+ i 1)))
+                    (let [c (Pointer.get text i)] (and (> i at) (and (or (= c \b) (= c \f)) (not (is-letter (Pointer.get text (+ i 1))))))))))
+
+  ; The instruction that comes next goes to the place that is written here.
+  (sig aims (Fn [] Unit))
+  (defn aims []
+    (do (blanks)
+        (if (sees-mark)
+          (let [n (integer) i (- marks 1)]
+            (if (take "b")
+              (do (while (and (>= i 0) (/= (Pointer.get mark i) n)) (set! i (- i 1)))
+                  (when (< i 0) (wrong "this label is not above"))
+                  (set! aim-to (Pointer.get mark-at (if (< i 0) 0 i))))
+              (do (take "f")
+                  (check-room aheads most-marks)
+                  (Pointer.set! ahead aheads n) (Pointer.set! ahead-at aheads Code.len)
+                  (set! aheads (+ aheads 1)))))
+          (Symbol.fix (name-here) offset))))
+  (def aim-to -1)
+  (sig jump (Fn [Int] Unit))
+  (defn jump [op]
+    (do (aims)
+        (Code.put op)
+        (when (>= aim-to 0) (do (aim (- Code.len 1) aim-to) (set! aim-to -1)))))
+  (sig aim (Fn [Int Int] Unit))
+  (defn aim [from to]
+    (let [op (cast Int (Pointer.get Code.code from))]
+      (if (= (bit-and op 0x9F000000) 0x10000000)
+        (Pointer.set! Code.code from (cast UInt32 (both op (Image.halves (* 4 (- to from))))))
+        (Code.aim from to))))
+
+  ; A name, maybe with + and a number.
+  (def offset 0)
+  (sig name-here (Fn [] Int))
+  (defn name-here []
+    (do (word)
+        (when (or (= name-len 0) (is-digit (Pointer.get text name-at))) (wrong "a name should be here"))
+        (let [s (Symbol.find)] (do (set! offset (if (sees "+") (do (take "+") (single)) 0)) s))))
+  ; :lo12:name
+  (sig low (Fn [] Bool))
+  (defn low [] (do (blanks) (if (sees ":lo12:") true (sees "#:lo12:"))))
+  (sig fix-low (Fn [] Unit))
+  (defn fix-low [] (do (take "#") (take ":lo12:") (let [s (name-here)] (Symbol.fix s offset))))
+
+  (sig mark-here (Fn [Int] Unit))
+  (defn mark-here [n]
+    (let [i 0]
+      (do (check-room marks most-marks)
+          (Pointer.set! mark marks n) (Pointer.set! mark-at marks Code.len)
+          (set! marks (+ marks 1))
+          (while (< i aheads)
+            (if (= (Pointer.get ahead i) n)
+              (do (aim (Pointer.get ahead-at i) Code.len)
+                  (set! aheads (- aheads 1))
+                  (Pointer.set! ahead i (Pointer.get ahead aheads)) (Pointer.set! ahead-at i (Pointer.get ahead-at aheads)))
+              (set! i (+ i 1)))))))
+
+  ; ------------------------------------------------------------ instructions
+
+  (sig condition (Fn [] Int))
+  (defn condition []
+    (do (word)
+        (let [n (one-of "eq ne hs lo mi pl vs vc hi ls ge lt gt le al nv cs cc ")]
+          (do (when (< n 0) (wrong "a condition should be here")) (if (>= n 16) (- n 14) n)))))
+
+  ; Behind a register: , lsl #3. Gives which of the four, and how far in `far`.
+  (def far 0)
+  (sig shift (Fn [] Int))
+  (defn shift []
+    (if (more)
+      (let [which (do (word) (one-of "lsl lsr asr ror "))]
+        (do (when (< which 0) (wrong "a shift should be here")) (set! far (limited 0 63)) which))
+      (do (set! far 0) 0)))
+
+  ; add, adds, sub and subs: a number, the low part of an address, or a register
+  (sig sum-op (Fn [Int Int Int] Unit))
+  (defn sum-op [op to a]
+    (let [wide (wide-bit) sp (or is-sp (= to 127)) d (bit-and to 31)]
+      (cond (low) (do (fix-low) (three (both (+ op 0x11000000) wide) d a 0))
+            (sees-register)
+            (let [b (whole) from (one-of-extends sp (if (= wide 0) 2 3))]
+              (if (or sp (>= from 0))
+                (three (both (both (+ op 0x0B200000) wide) (both (in (if (>= from 0) from (if (= wide 0) 2 3)) 13) (in far 10))) d a b)
+                (let [how (shift)] (three (both (both (+ op 0x0B000000) wide) (both (in how 22) (in far 10))) d a b))))
+            (let [n (number) minus (< n 0) m (if minus (- 0 n) n) o (if minus (bit-xor op 0x40000000) op)
+                  up (cond (more) (do (word) (when (or (not (is "lsl")) (/= (number) 12)) (wrong "only lsl #12 can be here")) true)
+                           (and (> m 4095) (= (bit-and m 4095) 0)) (do (set! m (/ m 4096)) true)
+                           false)]
+              (do (when (> m 4095) (wrong "this number does not fit"))
+                  (Code.put (both (both (both (+ o 0x11000000) wide) (if up 0x400000 0)) (both d (both (in a 5) (in m 10))))))))))
+  ; Behind a register: , uxtw #2. Gives which, or -1 if there is no such word. Next to sp, lsl is one of these too: `plain`.
+  (sig one-of-extends (Fn [Bool Int] Int))
+  (defn one-of-extends [sp plain]
+    (let [back at]
+      (do (set! far 0)
+          (if (more)
+            (let [which (do (word) (if (and sp (is "lsl")) plain (one-of "uxtb uxth uxtw uxtx sxtb sxth sxtw sxtx ")))]
+              (do (if (< which 0) (set! at back) (when (not (at-end)) (set! far (limited 0 4)))) which))
+            -1))))
+
+  (sig logic (Fn [Int Int Int] Unit))
+  (defn logic [op to a]
+    (let [wide (wide-bit)]
+      (if (sees-register)
+        (let [b (whole) how (shift)] (three (both (both (+ op 0x0A000000) wide) (both (in how 22) (in far 10))) (bit-and to 31) a b))
+        (let [n (number) p (Code.pattern (if (= wide 0) (bit-and n 0xFFFFFFFF) n) (if (= wide 0) 32 64))]
+          (do (when (or (< p 0) (/= (bit-and op 0x200000) 0)) (wrong "an instruction for logic cannot have this number"))
+              (Code.put (both (both (+ op 0x12000000) wide) (both (bit-and to 31) (both (in a 5) (in p 10))))))))))
+
+  (sig move (Fn [] Unit))
+  (defn move []
+    (let [to (whole-or-sp) to-sp is-sp wide (wide-bit)]
+      (do (comma)
+          (if (sees-register)
+            (let [from (whole-or-sp)]
+              (if (or to-sp is-sp)
+                (Code.put (both (both 0x11000000 wide) (both to (in from 5))))
+                (three (both 0x2A000000 wide) to 31 from)))
+            (let [n (number)]
+              (cond to-sp (do (when (< (Code.pattern n 64) 0) (wrong "sp cannot have this number"))
+                              (Code.put (both 0xB2000000 (both to (both (in 31 5) (in (Code.pattern n 64) 10))))))
+                    (= wide 0) (half-number to (bit-and n 0xFFFFFFFF))
+                    (Code.load to n)))))))
+
+  ; 32 bits: in one instruction, if there is one that can.
+  (sig half-number (Fn [Int Int] Unit))
+  (defn half-number [to n]
+    (let [other (bit-xor n 0xFFFFFFFF) p (Code.pattern n 32)
+          parted (fn [op n] (Code.put (both op (both to (if (< n 65536) (in n 5) (both 0x200000 (in (bit-shift-right n 16) 5)))))))
+          is-part (fn [n] (or (< n 65536) (= (bit-and n 65535) 0)))]
+      (cond (is-part n) (parted 0x52800000 n)
+            (is-part other) (parted 0x12800000 other)
+            (>= p 0) (Code.put (both 0x32000000 (both to (both (in 31 5) (in p 10)))))
+            (Code.load to n))))
+
+  ; to, a, b: with b a register or a number of places
+  (sig shift-op (Fn [Int] Unit))
+  (defn shift-op [which]
+    (let [to (whole) wide (= kind \x) a (next-whole)]
+      (do (comma)
+          (if (sees-register)
+            (let [b (whole)] (three (both 0x1AC02000 (both (wide-bit) (in which 10))) to a b))
+            (let [n (limited 0 (if wide 63 31))]
+              (if (= which 3)
+                (Code.put (both (if wide 0x93C00000 0x13800000) (both to (both (in a 5) (both (in a 16) (in n 10))))))
+                (Code.shift-number (cond (= which 0) Code.shift-left (= which 1) Code.shift-right Code.shift-signed) wide to a n)))))))
+
+  ; Bits of a register: to, a, #from, #count
+  (sig bits (Fn [Int] Unit))
+  (defn bits [op]
+    (let [to (whole) wide (wide-bit) last (if (= wide 0) 31 63) a (next-whole) from (do (comma) (limited 0 last)) count (do (comma) (limited 1 (- (+ last 1) from)))]
+      (Code.put (both (both op (if (= wide 0) 0 0x80400000)) (both to (both (in a 5) (both (in from 16) (in (- (+ from count) 1) 10))))))))
+  ; uxtb and such: the lowest bits of a w register
+  (sig extend (Fn [Int Int] Unit))
+  (defn extend [op last]
+    (let [to (whole) wide (wide-bit) a (next-whole)]
+      (Code.put (both (both op (if (or (= wide 0) (= op 0x53000000)) 0 0x80400000)) (both to (both (in a 5) (in last 10)))))))
+
+  (sig three-op (Fn [Int] Unit))
+  (defn three-op [op] (let [to (whole) wide (wide-bit) a (next-whole) b (next-whole)] (three (both op wide) to a b)))
+  (sig four-op (Fn [Int] Unit))
+  (defn four-op [op] (let [to (whole) wide (wide-bit) a (next-whole) b (next-whole) c (next-whole)] (three (both (both op wide) (in c 10)) to a b)))
+  (sig two-op (Fn [Int] Unit))
+  (defn two-op [op] (let [to (whole) wide (wide-bit) a (next-whole)] (three (both op wide) to a 0)))
+  (sig choose (Fn [Int] Unit))
+  (defn choose [op]
+    (let [to (whole) wide (wide-bit) a (next-whole) b (next-whole) c (do (comma) (condition))] (three (both (both op wide) (in c 12)) to a b)))
+  (sig choose-one (Fn [Int] Unit))
+  (defn choose-one [op]
+    (let [to (whole) wide (wide-bit) c (do (comma) (condition))] (three (both (both op wide) (in (bit-xor c 1) 12)) to 31 31)))
+  (sig part (Fn [Int] Unit))
+  (defn part [op]
+    (let [to (whole) wide (wide-bit) n (do (comma) (limited 0 65535)) places (if (more) (do (word) (when (not (is "lsl")) (wrong "only lsl can be here")) (limited 0 48)) 0)]
+      (do (when (/= (mod places 16) 0) (wrong "only lsl #16, #32 or #48 can be here"))
+          (Code.put (both (both op wide) (both to (both (in n 5) (in (/ places 16) 21))))))))
+
+  ; ---- memory: [x1], [x1, #8], [x1, #8]!, [x1], #8, [x1, x2, lsl #3] or [x1, :lo12:name]
+  (def base 0)
+  (def index 0)
+  (def moves 0)                        ; which form that is: 0 the first two, 1 before, 2 behind, 3 with a register, 4 a name
+  (def index-bits 0)
+  (sig address (Fn [] Unit))
+  (defn address []
+    (do (blanks)
+        (when (not (take "[")) (wrong "a [ should be here"))
+        (set! base (any-register))
+        (when (/= kind \x) (wrong "not this register"))
+        (set! index 0) (set! moves 0)
+        (when (more)
+          (cond (low) (do (fix-low) (set! moves 4))
+                (sees-register)
+                (do (set! index (whole))
+                    (set! moves 3)
+                    (set! index-bits 0x6000)
+                    (when (more)
+                      (let [which (do (word) (one-of "lsl uxtw sxtw sxtx ")) shifts (if (at-end-of-address) 0 (number))]
+                        (do (when (< which 0) (wrong "a shift should be here"))
+                            (set! index-bits (both (in (cond (= which 0) 3 (= which 1) 2 (= which 2) 6 7) 13) (if (> shifts 0) 0x1000 0)))))))
+                (set! index (number))))
+        (blanks)
+        (when (not (take "]")) (wrong "a ] should be here"))
+        (cond (take "!") (set! moves 1)
+              (and (= moves 0) (and (= index 0) (more))) (do (set! moves 2) (set! index (number)))
+              ())))
+  (sig at-end-of-address (Fn [] Bool))
+  (defn at-end-of-address [] (do (blanks) (= (now) \])))
+
+  ; One register: op has the size and what it does with it, `scale` says how large it is.
+  (sig one-memory (Fn [Int Int Int Bool] Unit))
+  (defn one-memory [op r scale unscaled]
+    (do (comma) (address)
+        (let [rest (both op (both r (in base 5))) small (both rest (in (bit-and index 511) 12)) bytes (bit-shift-left 1 scale)]
+          (cond (= moves 4) (Code.put (both 0x39000000 rest))
+                (= moves 3) (Code.put (both 0x38200800 (both rest (both (in index 16) index-bits))))
+                (and (= moves 0) (all-of (not unscaled) (>= index 0) (= (mod index bytes) 0) (< index (* 4096 bytes))))
+                (Code.put (both 0x39000000 (both rest (in (/ index bytes) 10))))
+                (or (< index -256) (> index 255)) (wrong "this number does not fit")
+                (= moves 0) (Code.put (both 0x38000000 small))
+                (= moves 1) (Code.put (both 0x38000C00 small))
+                (Code.put (both 0x38000400 small))))))
+  (sig any-memory (Fn [Int Bool] Unit))
+  (defn any-memory [load unscaled]
+    (let [r (any-register)]
+      (do (when is-sp (wrong "not this register"))
+          (cond (and (/= load 0) (sees-label)) (do (comma) (jump (both r (cond (= kind \x) 0x58000000 (= kind \w) 0x18000000 (do (wrong "not this register") 0)))))
+                (= kind \x) (one-memory (both 0xC0000000 load) r 3 unscaled)
+                (= kind \w) (one-memory (both 0x80000000 load) r 2 unscaled)
+                (= kind \d) (one-memory (both 0xC4000000 load) r 3 unscaled)
+                (= kind \s) (one-memory (both 0x84000000 load) r 2 unscaled)
+                (one-memory (both 0x04800000 load) r 4 unscaled)))))
+  ; ldr x0, label: no [ behind the comma.
+  (sig sees-label (Fn [] Bool))
+  (defn sees-label [] (let [back at yes (do (comma) (not (sees "[")))] (do (set! at back) yes)))
+  ; A small one, with its sign or without. The sign goes up to 64 bits for an x register.
+  (sig small-memory (Fn [Int Bool Bool] Unit))
+  (defn small-memory [scale load sign]
+    (let [r (whole)] (one-memory (both (in scale 30) (cond (not load) 0 (not sign) 0x400000 (= kind \x) 0x800000 0xC00000)) r scale false)))
+  (sig pair (Fn [Int] Unit))
+  (defn pair [load]
+    (let [a (any-register) k kind b (do (comma) (any-register)) scale (cond (= k \q) 4 (or (= k \x) (= k \d)) 3 2)
+          op (cond (= k \x) 0xA8000000 (= k \w) 0x28000000 (= k \q) 0xAC000000 (= k \d) 0x6C000000 0x2C000000)]
+      (do (when (/= k kind) (wrong "these registers are not of one kind"))
+          (comma) (address)
+          (let [n (bit-shift-right index scale)]
+            (do (when (or (>= moves 3) (or (/= (bit-shift-left n scale) index) (or (< n -64) (> n 63)))) (wrong "this does not fit"))
+                (Code.put (both (both op load) (both (in (cond (= moves 0) 2 (= moves 1) 3 1) 23)
+                                                     (both a (both (in base 5) (both (in b 10) (in (bit-and n 127) 15))))))))))))
+  ; Together with other cores. `with-answer` is for a store that can fail: w0, x1, [x2]
+  (sig exclusive (Fn [Int Bool] Unit))
+  (defn exclusive [op with-answer]
+    (let [answer (if with-answer (let [r (whole)] (do (comma) r)) 31) r (whole) wide (= kind \x)]
+      (do (comma) (address)
+          (when (or (/= moves 0) (/= index 0)) (wrong "only a register can be in this address"))
+          (Code.put (both (both op (if wide 0x40000000 0)) (both r (both (in base 5) (in answer 16))))))))
+
+  ; ---- the system
+
+  ; op0, op1, CRn, CRm and op2 of a register, as in the manual.
+  (sig system-registers (Fn [] (Ptr Byte)))
+  (defn system-registers [] "midr_el1=30000 mpidr_el1=30005 id_aa64pfr0_el1=30040 id_aa64isar0_el1=30060 id_aa64mmfr0_el1=30070 id_aa64mmfr1_el1=30071 sctlr_el1=30100 actlr_el1=30101 cpacr_el1=30102 ttbr0_el1=30200 ttbr1_el1=30201 tcr_el1=30202 spsr_el1=30400 elr_el1=30401 sp_el0=30410 spsel=30420 currentel=30422 pan=30423 afsr0_el1=30510 afsr1_el1=30511 esr_el1=30520 far_el1=30600 par_el1=30740 mair_el1=30A20 amair_el1=30A30 vbar_el1=30C00 isr_el1=30C10 contextidr_el1=30D01 tpidr_el1=30D04 cntkctl_el1=30E10 clidr_el1=31001 ccsidr_el1=31000 csselr_el1=32000 ctr_el0=33001 dczid_el0=33007 nzcv=33420 daif=33421 fpcr=33440 fpsr=33441 pmcr_el0=339C0 pmcntenset_el0=339C1 pmccntr_el0=339D0 pmuserenr_el0=339E0 tpidr_el0=33D02 tpidrro_el0=33D03 cntfrq_el0=33E00 cntpct_el0=33E01 cntvct_el0=33E02 cntp_tval_el0=33E20 cntp_ctl_el0=33E21 cntp_cval_el0=33E22 cntv_tval_el0=33E30 cntv_ctl_el0=33E31 cntv_cval_el0=33E32 vpidr_el2=34000 vmpidr_el2=34005 sctlr_el2=34100 hcr_el2=34110 mdcr_el2=34111 cptr_el2=34112 hstr_el2=34113 ttbr0_el2=34200 tcr_el2=34202 vttbr_el2=34210 vtcr_el2=34212 spsr_el2=34400 elr_el2=34401 sp_el1=34410 esr_el2=34520 far_el2=34600 hpfar_el2=34604 mair_el2=34A20 vbar_el2=34C00 tpidr_el2=34D02 cntvoff_el2=34E03 cnthctl_el2=34E10 cnthp_ctl_el2=34E21 cnthp_cval_el2=34E22 sctlr_el3=36100 scr_el3=36110 cptr_el3=36112 spsr_el3=36400 elr_el3=36401 sp_el2=36410 esr_el3=36520 vbar_el3=36C00 ")
+  ; The same digits as bits in an instruction. The first is 2 or 3 and has only one bit there, or 0 for what is no register.
+  (sig system-bits (Fn [Int] Int))
+  (defn system-bits [n] (both (both (in (bit-and (bit-shift-right n 16) 1) 19) (in (bit-and (bit-shift-right n 12) 15) 16))
+                              (both (in (bit-and n 0xFF0) 4) (in (bit-and n 15) 5))))
+  (sig system-register (Fn [] Int))
+  (defn system-register []
+    (do (word)
+        (let [n (code-of (system-registers))]
+          (if (>= n 0) (system-bits n)
+            ; Any other by its numbers: s3_0_c1_c0_2
+            (let [end at i name-at]
+              (do (while (< i end) (do (Pointer.set! text i (small (Pointer.get text i))) (set! i (+ i 1))))
+                  (set! at name-at)
+                  (let [part (fn [c] (do (take "_") (take c) (if (is-digit (now)) (integer) (do (wrong "a register of the system should be here") 0))))
+                        a (do (when (not (take "s")) (wrong "a register of the system should be here")) (integer)) b (part "") c (part "c") d (part "c") e (part "")]
+                    (do (set! at end) (both (both (in (bit-and a 1) 19) (in b 16)) (both (both (in c 12) (in d 8)) (in e 5)))))))))))
+  (sig to-system (Fn [] Unit))
+  (defn to-system []
+    (do (word)
+        (let [n (code-of "spsel=05 daifset=36 daifclr=37 pan=04 uao=03 ") name name-at]
+          (do (comma)
+              (if (and (>= n 0) (not (sees-register)))
+                (let [value (limited 0 15)] (Code.put (both 0xD500401F (both (in (/ n 16) 16) (both (in value 8) (in (mod n 16) 5))))))
+                (let [from (whole) back at]
+                  (do (set! at name)
+                      (let [bits (system-register)] (do (set! at back) (Code.put (both 0xD5100000 (both bits from))))))))))))
+  ; tlbi, dc, ic and at: op1, CRn, CRm and op2, and maybe a register
+  (sig maintain (Fn [(Ptr Byte)] Unit))
+  (defn maintain [table]
+    (let [n (do (word) (code-of table)) r (do (when (< n 0) (wrong "the assembler does not know this")) (if (more) (whole) 31))]
+      (Code.put (both 0xD5080000 (both (system-bits n) r)))))
+  (sig barrier (Fn [Int] Unit))
+  (defn barrier [op]
+    (let [n (cond (at-end) 15
+                  (or (= (now) \#) (is-digit (now))) (limited 0 15)
+                  (let [i (do (word) (one-of "- oshld oshst osh - nshld nshst nsh - ishld ishst ish - ld st sy "))] (do (when (< i 0) (wrong "a barrier should be here")) i)))]
+      (Code.put (both op (in n 8)))))
+
+  (sig with-number (Fn [Int] Unit))
+  (defn with-number [op] (let [n (if (at-end) 0 (limited 0 65535))] (Code.put (both op (in n 5)))))
+  (sig to-register (Fn [Int Int] Unit))
+  (defn to-register [op default] (let [r (if (at-end) default (whole))] (Code.put (both op (in r 5)))))
+
+  ; The instruction whose name was just read. False if it is not known.
+  (sig instruction (Fn [] Bool))
+  (defn instruction []
+    (let [known true]
+      (do (cond
+            (is "nop") (Code.put 0xD503201F) (is "yield") (Code.put 0xD503203F) (is "wfe") (Code.put 0xD503205F)
+            (is "wfi") (Code.put 0xD503207F) (is "sev") (Code.put 0xD503209F) (is "sevl") (Code.put 0xD50320BF)
+            (is "isb") (barrier 0xD50330DF) (is "dsb") (barrier 0xD503309F) (is "dmb") (barrier 0xD50330BF) (is "clrex") (barrier 0xD503305F)
+            (is "eret") (Code.put 0xD69F03E0)
+            (is "ret") (to-register 0xD65F0000 30) (is "br") (to-register 0xD61F0000 -1) (is "blr") (to-register 0xD63F0000 -1)
+            (is "svc") (with-number 0xD4000001) (is "hvc") (with-number 0xD4000002) (is "smc") (with-number 0xD4000003)
+            (is "brk") (with-number 0xD4200000) (is "hlt") (with-number 0xD4400000)
+            (is "b") (jump 0x14000000) (is "bl") (jump 0x94000000)
+            (and (= name-len 4) (and (= (Pointer.get text name-at) \b) (= (Pointer.get text (+ name-at 1)) \.)))
+            (do (set! at (+ name-at 2)) (let [c (condition)] (jump (both 0x54000000 c))))
+            (is "cbz") (let [r (whole) w (wide-bit)] (do (comma) (jump (both (both 0x34000000 w) r))))
+            (is "cbnz") (let [r (whole) w (wide-bit)] (do (comma) (jump (both (both 0x35000000 w) r))))
+            (or (is "tbz") (is "tbnz"))
+            (let [op (if (is "tbz") 0x36000000 0x37000000) r (whole) n (do (comma) (limited 0 63))]
+              (do (comma) (jump (both (both op r) (both (in (bit-and n 31) 19) (in (/ n 32) 31))))))
+            (is "adr") (let [r (whole)] (do (comma) (jump (both 0x10000000 r))))
+            (is "adrp") (let [r (whole)] (do (comma) (jump (both 0x90000000 r))))
+            (is "mov") (move)
+            (is "movz") (part 0x52800000) (is "movn") (part 0x12800000) (is "movk") (part 0x72800000)
+            (is "add") (sum-of 0) (is "adds") (sum-of 0x20000000) (is "sub") (sum-of 0x40000000) (is "subs") (sum-of 0x60000000)
+            (is "cmp") (let [a (whole-or-sp)] (do (comma) (sum-op 0x60000000 31 a)))
+            (is "cmn") (let [a (whole-or-sp)] (do (comma) (sum-op 0x20000000 31 a)))
+            (is "neg") (let [to (whole) wide (wide-bit) a (next-whole) how (shift)] (three (both (both 0x4B000000 wide) (both (in how 22) (in far 10))) to 31 a))
+            (is "and") (logic-of 0) (is "bic") (logic-of 0x200000) (is "orr") (logic-of 0x20000000) (is "orn") (logic-of 0x20200000)
+            (is "eor") (logic-of 0x40000000) (is "eon") (logic-of 0x40200000) (is "ands") (logic-of 0x60000000) (is "bics") (logic-of 0x60200000)
+            (is "tst") (let [a (whole)] (do (comma) (logic 0x60000000 31 a)))
+            (is "mvn") (let [to (whole)] (do (comma) (logic 0x20200000 to 31)))
+            (is "lsl") (shift-op 0) (is "lsr") (shift-op 1) (is "asr") (shift-op 2) (is "ror") (shift-op 3)
+            (is "ubfx") (bits 0x53000000) (is "sbfx") (bits 0x13000000)
+            (is "uxtb") (extend 0x53000000 7) (is "uxth") (extend 0x53000000 15)
+            (is "sxtb") (extend 0x13000000 7) (is "sxth") (extend 0x13000000 15) (is "sxtw") (extend 0x13000000 31)
+            (is "mul") (let [to (whole) wide (wide-bit) a (next-whole) b (next-whole)] (three (both (both 0x1B000000 wide) (in 31 10)) to a b))
+            (is "madd") (four-op 0x1B000000) (is "msub") (four-op 0x1B008000)
+            (is "umulh") (three-op 0x1BC07C00) (is "smulh") (three-op 0x1B407C00)
+            (is "udiv") (three-op 0x1AC00800) (is "sdiv") (three-op 0x1AC00C00)
+            (is "clz") (two-op 0x5AC01000) (is "rbit") (two-op 0x5AC00000)
+            (is "rev") (let [to (whole) wide (wide-bit) a (next-whole)] (three (if (= wide 0) 0x5AC00800 0xDAC00C00) to a 0))
+            (is "csel") (choose 0x1A800000) (is "csinc") (choose 0x1A800400) (is "csinv") (choose 0x5A800000) (is "csneg") (choose 0x5A800400)
+            (is "cset") (choose-one 0x1A800400) (is "csetm") (choose-one 0x5A800000)
+            (is "ldr") (any-memory 0x400000 false) (is "str") (any-memory 0 false) (is "ldur") (any-memory 0x400000 true) (is "stur") (any-memory 0 true)
+            (is "ldrb") (small-memory 0 true false) (is "strb") (small-memory 0 false false) (is "ldrsb") (small-memory 0 true true)
+            (is "ldrh") (small-memory 1 true false) (is "strh") (small-memory 1 false false) (is "ldrsh") (small-memory 1 true true)
+            (is "ldrsw") (small-memory 2 true true)
+            (is "ldp") (pair 0x400000) (is "stp") (pair 0)
+            (is "ldxr") (exclusive 0x885F7C00 false) (is "ldaxr") (exclusive 0x885FFC00 false) (is "ldar") (exclusive 0x88DFFC00 false)
+            (is "stlr") (exclusive 0x889FFC00 false) (is "stxr") (exclusive 0x88007C00 true) (is "stlxr") (exclusive 0x8800FC00 true)
+            (is "mrs") (let [r (whole) s (do (comma) (system-register))] (Code.put (both 0xD5300000 (both s r))))
+            (is "msr") (to-system)
+            (is "tlbi") (maintain "vmalle1is=0830 vae1is=0831 aside1is=0832 vaae1is=0833 vale1is=0835 vmalle1=0870 vae1=0871 aside1=0872 vaae1=0873 vale1=0875 alle2=4870 vae2=4871 alle1=4874 vmalls12e1=4876 alle2is=4830 alle1is=4834 alle3=6870 ")
+            (is "ic") (maintain "ialluis=0710 iallu=0750 ivau=3751 ")
+            (is "dc") (maintain "ivac=0761 isw=0762 csw=07A2 cisw=07E2 zva=3741 cvac=37A1 cvau=37B1 civac=37E1 ")
+            (is "at") (maintain "s1e1r=0780 s1e1w=0781 s1e0r=0782 s1e0w=0783 ")
+            (set! known false))
+          known)))
+  (sig sum-of (Fn [Int] Unit))
+  (defn sum-of [op] (let [to (whole-or-sp) sp is-sp a (do (comma) (whole-or-sp))] (do (comma) (sum-op op (if sp 127 to) a))))
+  (sig logic-of (Fn [Int] Unit))
+  (defn logic-of [op] (let [to (whole-or-sp) a (next-whole)] (do (comma) (logic op to a))))
+
+  ; ------------------------------------------------------------ directives
+
+  (def section 1)                      ; one of the parts of Symbol, or `boot`: that is code too, and comes first
+  (def boot 0)
+  (def with-boot false)                ; which of the two is this round about?
+  (def in-function false)
+  (def looking false)                  ; only for the names in it: nothing gets an address
+
+  ; Is what comes next for this round?
+  (sig counts (Fn [] Bool))
+  (defn counts [] (or in-function (= with-boot (= section boot))))
+  (sig is-code (Fn [] Bool))
+  (defn is-code [] (or (= section boot) (= section Symbol.in-code)))
+
+  (sig here (Fn [] Int))
+  (defn here []
+    (cond (is-code) (* 4 Code.len) (= section Symbol.in-constants) Parts.constants-len (= section Symbol.in-data) Parts.data-len Parts.zeroes))
+  ; The lowest `size` bytes of n.
+  (sig number-here (Fn [Int Int] Unit))
+  (defn number-here [n size]
+    (cond (is-code) (do (when (< size 4) (wrong "only numbers of 4 or 8 bytes can be in code"))
+                        (Code.put (bit-and n 0xFFFFFFFF))
+                        (when (= size 8) (Code.put (bit-and (bit-shift-right n 32) 0xFFFFFFFF))))
+          (= section Symbol.in-constants) (let [i 0] (while (< i size) (do (Parts.put-constant (cast Byte (bit-shift-right n (* 8 i)))) (set! i (+ i 1)))))
+          (= section Symbol.in-data) (Parts.put-number n size)
+          (when (/= n 0) (wrong "only .skip can be in .bss"))))
+  (sig skip (Fn [Int] Unit))
+  (defn skip [n]
+    (cond (= section Symbol.in-zeroes) (do (Parts.put-zeroes n 1) ())
+          (is-code) (do (when (/= (mod n 4) 0) (wrong "code is in parts of 4 bytes")) (let [i 0] (while (< i n) (do (Code.put 0) (set! i (+ i 4))))))
+          (let [i 0] (while (< i n) (do (number-here 0 1) (set! i (+ i 1)))))))
+  (sig align (Fn [Int] Unit))
+  (defn align [n]
+    (do (when (or (< n 1) (or (> n 4096) (/= (bit-and n (- n 1)) 0))) (wrong "not a power of 2 up to 4096"))
+        (if (= section Symbol.in-zeroes)
+          (do (Parts.put-zeroes 0 n) ())
+          (while (/= (mod (here) (if (is-code) (if (< n 4) 4 n) n)) 0) (if (is-code) (Code.put 0xD503201F) (number-here 0 1))))))
+
+  (sig numbers (Fn [Int] Unit))
+  (defn numbers [size] (do (one-number size) (while (more) (one-number size))))
+  ; In code, 8 bytes can also be the address of a name. Image fills that in: until then it is 0, which is no instruction.
+  (sig one-number (Fn [Int] Unit))
+  (defn one-number [size]
+    (let [c (do (blanks) (now))]
+      (if (and (and (= size 8) (is-code)) (all-of (is-letter c) (not (is-digit c)) (/= c \~)))
+        (do (when (= Image.target Image.macos) (wrong "a program for macOS can be anywhere, so it has no address here"))
+            (Symbol.fix (name-here) offset)
+            (number-here 0 8))
+        (number-here (number) size))))
+  ; "text", with the escapes of C
+  (sig texts (Fn [Bool] Unit))
+  (defn texts [with-end]
+    (let [going true]
+      (while going
+        (do (blanks)
+            (when (not (take "\"")) (wrong "a text should be here"))
+            (while (not (take "\""))
+              (do (when (= (now) \newline) (wrong "no end of this text"))
+                  (number-here (cast Int (cond (take "\\n") \newline (take "\\t") \tab (take "\\0") 0u8 (take "\\\"") \" (take "\\\\") \\
+                                               (let [c (now)] (do (set! at (+ at 1)) c)))) 1)))
+            (when with-end (number-here 0 1))
+            (set! going (more))))))
+
+  (def path (static Byte 5000))
+  (sig include (Fn [] Unit))
+  (defn include []
+    (do (blanks)
+        (when (not (take "\"")) (wrong "the name of a file should be here"))
+        (let [n 0]
+          (do (while (and (/= (now) \") (and (/= (now) \newline) (< n 4999))) (do (Pointer.set! path n (now)) (set! n (+ n 1)) (set! at (+ at 1))))
+              (Pointer.set! path n 0u8)))
+        (when (/= section Symbol.in-constants) (wrong ".incbin is only for .rodata"))
+        (let [fd (cast Int (cast Int32 (in-open path 0)))] ; C gives 32 bits
+          (do (when (< fd 0) (wrong "cannot read this file"))
+              (set! Parts.constants-len (+ Parts.constants-len
+                (read-all fd (Pointer.add Parts.constants Parts.constants-len) (- Parts.most-constants Parts.constants-len))))
+              (in-close fd)
+              (take "\"")
+              ()))))
+
+  (sig enter-section (Fn [] Unit))
+  (defn enter-section []
+    (do (word)
+        (set! section (cond (is ".text.boot") boot
+                            (one-starts ".text") Symbol.in-code (one-starts ".rodata") Symbol.in-constants
+                            (one-starts ".data") Symbol.in-data (one-starts ".bss") Symbol.in-zeroes
+                            (do (wrong "this section is not there: .text, .text.boot, .rodata, .data and .bss are") 0)))
+        (while (not (ends-line (now))) (set! at (+ at 1)))))                 ; , "ax" and such
+  (sig one-starts (Fn [(Ptr Byte)] Bool))
+  (defn one-starts [s] (let [back at yes (do (set! at name-at) (sees s))] (do (set! at back) yes)))
+
+  ; Repeat the lines up to .endr.
+  (sig repeat (Fn [] Unit))
+  (defn repeat []
+    (let [n (number) from (do (skip-line) at) i 0 end at]
+      (do (while (< i n)
+            (do (set! at from)
+                (while (not (do (blanks) (sees ".endr")))
+                  (do (when (>= at tail-end) (wrong "no .endr")) (line)))
+                (set! i (+ i 1))))
+          (when (<= n 0) (while (not (do (blanks) (sees ".endr"))) (do (when (>= at tail-end) (wrong "no .endr")) (skip-line))))
+          (word))))
+
+  (sig directive (Fn [] Unit))
+  (defn directive []
+    (cond (or in-function (counts)) (directive-here)
+          ; Only what says where the next lines belong counts now.
+          (is ".section") (enter-section) (is ".text") (set! section Symbol.in-code) (is ".data") (set! section Symbol.in-data) (is ".bss") (set! section Symbol.in-zeroes)
+          (is ".rept") (repeat)
+          ()))
+  (sig directive-here (Fn [] Unit))
+  (defn directive-here []
+    (cond (and in-function (not (or (is ".inst") (or (is ".long") (is ".word"))))) (wrong "this cannot be in a function")
+          (is ".section") (enter-section) (is ".text") (set! section Symbol.in-code) (is ".data") (set! section Symbol.in-data) (is ".bss") (set! section Symbol.in-zeroes)
+          (or (is ".globl") (or (is ".global") (or (is ".type") (is ".size")))) () ; every label can be found
+          (is ".balign") (align (number))
+          (or (is ".p2align") (is ".align")) (align (bit-shift-left 1 (limited 0 12)))
+          (or (is ".skip") (or (is ".space") (is ".zero"))) (skip (number))
+          (is ".byte") (numbers 1) (or (is ".hword") (is ".short")) (numbers 2)
+          (or (is ".word") (or (is ".long") (is ".inst"))) (numbers 4) (or (is ".quad") (is ".xword")) (numbers 8)
+          (is ".ascii") (texts false) (or (is ".asciz") (is ".string")) (texts true)
+          (is ".incbin") (include)
+          (is ".rept") (repeat)
+          (do (set! at name-at) (wrong "the assembler does not know this"))))
+
+  ; ------------------------------------------------------------ lines
+
+  (def tail-end 0)
+  (def asm-unit 1000)                  ; what is defined in assembler is in no unit
+
+  (sig label (Fn [] Unit))
+  (defn label []
+    (when (counts)
+      (if (is-digit (Pointer.get text name-at))
+        (let [back at] (do (set! at name-at) (when (not (is-code)) (wrong "a number can only be a label in code")) (mark-here (integer)) (set! at back)))
+        (when (not looking)
+          (let [s (Symbol.find)]
+            (do (when (or (/= (Pointer.get Symbol.part s) Symbol.unknown) (> (Symbol.body s) 0)) (wrong "this name is there already"))
+                (Symbol.set-unit-of! s asm-unit)
+                (Symbol.define s (if (= section boot) Symbol.in-code section) (if (is-code) Code.len (here)))))))))
+
+  (sig line (Fn [] Unit))
+  (defn line []
+    (do (blanks)
+        (word)
+        (cond (= (now) \:) (do (set! at (+ at 1)) (label) (when (not (at-end)) (line-rest)))
+              (= name-len 0) (if (at-end) (skip-line) (wrong "the assembler does not know this"))
+              (line-word))))
+  (sig line-rest (Fn [] Unit))
+  (defn line-rest [] (do (word) (line-word)))
+  (sig line-word (Fn [] Unit))
+  (defn line-word []
+    (let [free (or (is ".globl") (or (is ".global") (or (is ".type") (is ".size")))) from name-at]
+      (do (if (= (Pointer.get text name-at) \.)
+            (directive)
+            (cond (not (counts)) ()
+                  (not (is-code)) (wrong "an instruction can only be in code")
+                  (not (instruction)) (do (set! at from) (wrong "the assembler does not know this"))
+                  ()))
+          (when (not (or free (or (not (counts)) (at-end)))) (wrong "this line should end here"))
+          (skip-line))))
+
+  ; All lines of the text that was unpacked last.
+  (sig lines (Fn [] Unit))
+  (defn lines []
+    (let [back at]
+      (do (set! at start)
+          (set! tail-end tail)
+          (while (< at tail-end) (line))
+          (when (> aheads 0) (do (set! at start) (wrong "a label is missing, in the text that starts with")))
+          (set! at back))))
+
+  ; ------------------------------------------------------------ outside a function
+
+  (def most-chunks 2000)
+  (column chunk Int32 2000)           ; where its text starts, behind the "
+  (column chunk-unit Int32 2000)
+  (def chunks 0)
+
+  ; ["text", "text"]} {
+  (sig read-chunks (Fn [] Unit))
+  (defn read-chunks []
+    (do (while (take "\"")
+          (do (check-room chunks most-chunks)
+              (set-chunk! chunks at) (set-chunk-unit! chunks unit)
+              (set! chunks (+ chunks 1))
+              (while (/= (now) \") (set! at (+ at 1)))
+              (set! at (+ at 1))
+              (take ", ")))
+        (next-line)))
+
+  ; The units from 0 to `last`, without those in between. First what is in .text.boot, and then the rest.
+  (sig all-chunks (Fn [Int] Unit))
+  (defn all-chunks [last]
+    (let [round 0 i 0 back at]
+      (do (set! in-function false)
+          (while (< round 2)
+            (do (set! i 0)
+                (while (< i chunks)
+                  (do (when (or (= (chunk-unit i) 0) (= (chunk-unit i) last))
+                        (do (set! unit (chunk-unit i))
+                            (set! with-boot (= round 0))
+                            (set! section Symbol.in-code)
+                            (set! marks 0) (set! aheads 0)
+                            (set! at (chunk i))
+                            (unpack false)
+                            (lines)))
+                      (set! i (+ i 1))))
+                (set! round (+ round 1))))
+          (set! at back))))
+
+  ; ------------------------------------------------------------ in a function
+
+  (def operands 0)
+  (def with-output false)
+  (def place-table (static Int 32))    ; the register that the text gets for each operand
+  (def way-table (static Int 32))      ; and the one that the value comes in, or goes out: always one of the first 15
+  (def lost (static Bool 64))          ; what the text changes, or gets as an operand
+  (sig place (Fn [Int] Int))
+  (defn place [i] (Pointer.get place-table i))
+  (sig way (Fn [Int] Int))
+  (defn way [i] (Pointer.get way-table i))
+
+  ; Read "text", "constraints". The symbol has all of that as its name, so that it can be read again.
+  (sig read (Fn [] Int))
+  (defn read []
+    (do (must "\"")
+        (let [from at]
+          (do (while (/= (now) \") (set! at (+ at 1)))
+              (must "\"") (must ",") (must "\"")
+              (while (/= (now) \") (set! at (+ at 1)))
+              (set! at (+ at 1))
+              (set! name-at from) (set! name-len (- at from))
+              (let [back at s (Symbol.find-of -1)] (do (set! at back) s))))))
+  (sig is-one (Fn [Int] Bool))
+  (defn is-one [s] (= (Symbol.owner s) -1))
+
+  ; {x3} or {w3}, {v3}, {memory} and so on. Gives 0 to 31, from 32 on for a float, or -1 for what is no register.
+  (sig in-braces (Fn [] Int))
+  (defn in-braces []
+    (do (when (not (take "{")) (wrong-constraint))
+        (word)
+        (let [first (small (Pointer.get text name-at)) r (do (when (= first \v) (set! at (+ name-at 1))) (if (= first \v) (integer) (register-of))) float (or (= first \v) (or (= kind \q) (or (= kind \d) (= kind \s))))]
+          (do (when (not (take "}")) (wrong-constraint))
+              (cond (< r 0) -1 (= first \v) (+ 32 r) float (+ 32 r) r)))))
+  (sig wrong-constraint (Fn [] Unit))
+  (defn wrong-constraint [] (do (say "slarp: asm can have these constraints: =r =&r ={x0} r {x0} 0 ~{x0}\n") (out-exit 1)))
+
+  ; Give every operand a register: the one it asks for, or one that nothing else here is about.
+  (sig choose-places (Fn [Int] Unit))
+  (defn choose-places [s]
+    (let [back at i 0 going true end (+ (Pointer.get Symbol.from s) (Pointer.get Symbol.size s))]
+      (do (while (< i 64) (do (Pointer.set! lost i false) (set! i (+ i 1))))
+          (set! operands 0)
+          (set! with-output false)
+          (set! at (Pointer.get Symbol.from s))
+          (while (/= (now) \") (set! at (+ at 1)))
+          (take "\"") (must ",") (must "\"")
+          (while (and going (/= (now) \"))
+            (do (cond (take "~") (let [r (in-braces)] (when (>= r 0) (Pointer.set! lost r true)))
+                      (do (when (>= operands 15) (wrong-constraint))
+                          (when (take "=") (do (set! with-output true) (take "&")))
+                          (Pointer.set! place-table operands
+                            (cond (take "r") -1
+                                  (= (now) \{) (let [r (in-braces)] (do (when (or (< r 0) (> r 30)) (wrong-constraint)) (Pointer.set! lost r true) r))
+                                  (and with-output (and (> operands 0) (take "0"))) -2
+                                  (do (wrong-constraint) 0)))
+                          (set! operands (+ operands 1))))
+                (when (and (/= (now) \,) (/= (now) \")) (wrong-constraint))
+                (take ",")
+                (set! going (< at end))))
+          (set! i 0)
+          (while (< i operands)
+            (do (cond (= (place i) -2) (do (Pointer.set! place-table i (place 0)) (Pointer.set! way-table i (way 0)))
+                      (and (>= (place i) 0) (< (place i) 15)) (Pointer.set! way-table i (place i))
+                      (let [r (one-left)] (do (Pointer.set! way-table i r) (when (< (place i) 0) (Pointer.set! place-table i r)))))
+                (set! i (+ i 1))))
+          (set! at back))))
+  (sig one-left (Fn [] Int))
+  (defn one-left []
+    (let [r 0]
+      (do (while (and (< r 15) (Pointer.get lost r)) (set! r (+ r 1)))
+          (when (= r 15) (do (say "slarp: there are no registers left for an asm\n") (out-exit 1)))
+          (Pointer.set! lost r true)
+          r)))
+
+  ; A call leaves these as they were, so what an asm does with them is undone behind it.
+  (sig is-kept (Fn [Int] Bool))
+  (defn is-kept [r] (and (Pointer.get lost r) (or (and (>= r 19) (<= r 29)) (and (>= r 40) (<= r 47)))))
+  (sig undo (Fn [Bool] Unit))
+  (defn undo [store]
+    (let [i 0]
+      (while (< i 64)
+        (let [r (if store i (- 63 i)) op (if store 0xF81F0FE0 0xF84107E0)] ; str x0, [sp, #-16]! and ldr x0, [sp], #16
+          (do (when (is-kept r) (Code.put (both (both op (if (>= r 32) Code.float-kind 0)) (bit-and r 31)))) (set! i (+ i 1)))))))
+
+  ; The instructions of this asm, for the places that were chosen.
+  (sig expand (Fn [Int] Unit))
+  (defn expand [s]
+    (let [back at old-section section]
+      (do (set! at (Pointer.get Symbol.from s))
+          (set! in-function true)
+          (set! section Symbol.in-code)
+          (set! marks 0) (set! aheads 0)
+          (unpack true)
+          (lines)
+          (set! section old-section)
+          (set! at back))))
+  ; With the values in the registers of `way` in front, and the output in its register there behind it.
+  (sig make (Fn [Int] Unit))
+  (defn make [s]
+    (let [i (if with-output 1 0)]
+      (do (undo true)
+          (while (< i operands) (do (Code.move (place i) (way i)) (set! i (+ i 1))))
+          (expand s)
+          (when with-output (Code.move (way 0) (place 0)))
+          (undo false))))
+
+  ; Which symbols does it name? Gives the first of the fixes that say so, and takes back the code. The fixes stay until
+  ; the caller drops them.
+  (sig look (Fn [Int] Int))
+  (defn look [s]
+    (let [code Code.len first Symbol.fixes]
+      (do (set! looking true)
+          (choose-places s)
+          (expand s)
+          (set! looking false)
+          (set! Code.len code)
+          first))))

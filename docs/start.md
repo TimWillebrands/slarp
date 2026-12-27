@@ -2,7 +2,7 @@
 
 Slarp is a small Lisp with static types and no garbage collector. The compiler
 works out who frees what, as in [Carp](https://github.com/carp-lang/Carp), and
-compiles through [MLIR](https://mlir.llvm.org/) to a native executable. It is
+makes a native executable without the help of another compiler, an assembler or a linker. It is
 written in Slarp itself.
 
 It is young. Expect sharp edges, and read [what is missing](cheatsheet.md#not-there-yet)
@@ -10,13 +10,8 @@ before you plan something big.
 
 ## Run your first program
 
-You need git, and LLVM 23 with MLIR. The tests run on macOS with Apple silicon and on Linux on a 64-bit ARM processor. No test runs
-on another system.
-
-| System | Install | `LLVM` is then |
-| --- | --- | --- |
-| macOS | `brew install llvm` | `$(brew --prefix llvm)` |
-| Debian or Ubuntu | `clang-23`, `mlir-23-tools` and `llvm-23-runtime`, from [apt.llvm.org](https://apt.llvm.org) | `/usr/lib/llvm-23` |
+You need macOS with Apple silicon, or Linux on a 64-bit ARM processor. Slarp does not work on another system yet. Apart from git to get the
+source, there is nothing to install.
 
 1. Get the source. The commands on this page run in that directory.
 
@@ -25,15 +20,11 @@ on another system.
    cd slarp
    ```
 
-2. Make a first `./slarp` from the compiled copy in the repository, and let that build the
-   real one from source. This takes a few seconds. It worked if the last command ends with exit code 0.
+2. Take the compiled copy in the repository as the first `./slarp`, and let that build the
+   real one from source. This takes about a second. It worked if the last command ends with exit code 0.
 
    ```sh
-   LLVM=$(brew --prefix llvm)    # or /usr/lib/llvm-23, for example
-   $LLVM/bin/mlir-opt --convert-scf-to-cf --convert-cf-to-llvm --convert-arith-to-llvm \
-       --convert-func-to-llvm --reconcile-unrealized-casts bootstrap/slarp.mlir |
-     $LLVM/bin/mlir-translate --mlir-to-llvmir |
-     $LLVM/bin/clang -O2 -Wno-override-module -x ir - -o slarp
+   cp bootstrap/slarp-macos slarp    # or bootstrap/slarp-linux
    ./nob.slarp
    ```
 
@@ -59,9 +50,6 @@ hello, pond
 
 The number that `main` returns is the exit code.
 
-If you see `slarp: no LLVM with MLIR found`, your LLVM is not in one of the usual places. Tell `slarp` where it is, with
-`export LLVM=/the/directory`: the one that has `bin/mlir-opt` in it.
-
 ### Put it in your PATH
 
 The rest of these pages write `slarp`, without `./`. For that, make a symlink in a directory that is in your `PATH`, such as:
@@ -70,7 +58,7 @@ The rest of these pages write `slarp`, without `./`. For that, make a symlink in
 ln -s "$PWD/slarp" ~/.local/bin/slarp
 ```
 
-Do not copy the file. `slarp` looks for the library in `std/` next to itself, so a copy says `error: include not found: std.slarp`.
+Do not copy the file. `slarp` looks for `std/` and `runtime/` next to itself, so a copy says `slarp: cannot find runtime/`.
 
 ## The tour
 
@@ -167,7 +155,7 @@ The four commands write what they say about your program to stdout, and errors t
 error, they print it as `slarp shop.slarp` would, with the cause and the fix from [Errors](errors.md) below it,
 and exit with 1. If that page does not have the message, they print only the message.
 
-**`check`** does not start LLVM, so it only takes the few milliseconds of the compiler. No output and exit
+**`check`** makes no program, so it only takes a few milliseconds. No output and exit
 code 0 mean that there is no error.
 
 **`sigs`** prints one definition on each line, in the order of the file: functions, C functions, globals and types.
@@ -187,7 +175,6 @@ It leaves out what the file includes: ask for the `sigs` of that file. It also l
 - `main` does not run, unless you call it. The program needs no `main`, and no library.
 - For an error in an expression, the file is `<expression>`, or `<expression 2>` for the second. The line is counted within the expression.
 - The exit code is 0, or what the program stopped with: 1 after `panic`.
-- From the third time that you evaluate the same expression, an executable runs, as for a script.
 
 **`test`** runs every function in the file whose name starts with `test-`, that has no parameters, and that
 gives a `Bool`. The function may be in a module, and private. Then `test` says how many failed. The exit code is 1 if
@@ -205,9 +192,10 @@ a test failed, and also if there are no tests.
 
 | Command | Does |
 | --- | --- |
-| `slarp x.slarp a b` | Compiles in memory and runs, with arguments `a` and `b` |
-| `slarp com x.slarp -o x` | Makes an executable. That takes longer, but it is optimised. Without `-o` it gets the name of the file without `.slarp` |
-| `slarp com x.slarp --target pi4` | Makes [an image](freestanding.md#an-image) for a Raspberry Pi 4 without a system. `slarpos` makes a program for [SlarpOS](os.md) |
+| `slarp x.slarp a b` | Compiles and runs, with arguments `a` and `b`. Nothing is left behind |
+| `slarp com x.slarp -o x` | Makes an executable. Without `-o` it gets the name of the file without `.slarp` |
+| `slarp com x.slarp --target linux` | Makes it for another system. The targets are `macos`, `linux`, `slarpos` for [SlarpOS](os.md), and `pi4` for [an image](freestanding.md#an-image) of a Raspberry Pi 4 without a system |
+| `slarp asm x.slarp` | Prints it as assembler, [to use in a program in C](c.md#use-it-from-c) |
 | `slarp mlir x.slarp` | Prints the MLIR. Without a file it reads stdin |
 | `slarp check x.slarp` | Only looks for errors, and says how to fix them |
 | `slarp sigs x.slarp` | Prints what the file defines, with the types |
@@ -216,19 +204,11 @@ a test failed, and also if there are no tests.
 
 The last four are for [while you write](#the-loop). `slarp ./check` runs a file that is called `check`.
 
-When you run a script a second time without a change, `slarp` compiles it in the background,
-as `slarp com` would. From the third time on it runs that executable, which starts in a few
-milliseconds and is optimised. If you change the script, what it includes or the compiler,
-this starts over.
+A script is the same machine code as an executable, so it is as fast once it runs. It is compiled each time that you start it. For a
+small one that takes about 15 milliseconds. If that is too long, make an executable.
 
-The executables are in `~/.cache/slarp`, or in `$XDG_CACHE_HOME/slarp`. Next to each is the
-MLIR it was made of, and it only runs for exactly that MLIR. `slarp` cleans up when it makes
-the next executable: it deletes those that were not used for 30 days. A program that clang
-could not compile keeps running as a script. The note of that failure goes after a day, in the
-same cleanup, and then clang gets another try.
-
-`SLARP_CACHE=/directory` picks another place. That directory has to be yours alone, because
-what is in it runs as you. `SLARP_CACHE=off` keeps everything in memory.
+An executable does not need Slarp, or a file next to it. On Linux it needs no library either, unless the program registers a C function that
+[Slarp does not have itself](c.md#where-c-functions-come-from).
 
 To run a program by its own name, [put `slarp` in your `PATH`](#put-it-in-your-path), and
 start the file with a line for the system:

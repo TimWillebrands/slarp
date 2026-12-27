@@ -1,0 +1,149 @@
+; ChaCha20, Poly1305 and the two together (RFC 8439). No step depends on what is secret, but for its result.
+(include-safe "../bits.slarp")
+
+(defmodule Chacha
+  (private turn quarter block!)
+  (sig turn (Fn [UInt32 UInt32] UInt32))
+  (defn turn [x n] (bit-or (bit-shift-left x n) (bit-shift-right x (- 32u32 n))))
+  (defmacro quarter [a b c d]
+    `(do (set! %a (+ %a %b)) (set! %d (turn (bit-xor %d %a) 16u32))
+         (set! %c (+ %c %d)) (set! %b (turn (bit-xor %b %c) 12u32))
+         (set! %a (+ %a %b)) (set! %d (turn (bit-xor %d %a) 8u32))
+         (set! %c (+ %c %d)) (set! %b (turn (bit-xor %b %c) 7u32))))
+
+  ; What a stream begins with: a key of 32 bytes, a nonce of 12, and the number of the first block.
+  (sig start (Fn [(Ref (Array Byte)) (Ref (Array Byte)) UInt32] (Array UInt32)))
+  (defn start [key nonce n]
+    (let [k (fn [i] (Bits.get4 key (* 4 i)))]
+      [(cast UInt32 0x61707865) (cast UInt32 0x3320646e) (cast UInt32 0x79622d32) (cast UInt32 0x6b206574) (k 0) (k 1) (k 2) (k 3) (k 4) (k 5) (k 6) (k 7)
+       n (Bits.get4 nonce 0) (Bits.get4 nonce 4) (Bits.get4 nonce 8)]))
+
+  ; The next 64 bytes, as 16 numbers in w.
+  (sig block! (Fn [(Ref (Array UInt32)) (Ref (Array UInt32))] Unit))
+  (defn block! [s w]
+    (let [g (fn [i] @(Array.nth s i))
+          a (g 0) b (g 1) c (g 2) d (g 3) e (g 4) f (g 5) h (g 6) i (g 7) j (g 8) k (g 9) l (g 10) m (g 11) n (g 12) o (g 13) p (g 14) q (g 15)
+          put (fn [at x] (Array.aset! w at (+ x @(Array.nth s at))))]
+      (do (for [round 0 10]
+            (do (quarter a e j n) (quarter b f k o) (quarter c h l p) (quarter d i m q)
+                (quarter a f l q) (quarter b h m n) (quarter c i j o) (quarter d e k p)))
+          (put 0 a) (put 1 b) (put 2 c) (put 3 d) (put 4 e) (put 5 f) (put 6 h) (put 7 i)
+          (put 8 j) (put 9 k) (put 10 l) (put 11 m) (put 12 n) (put 13 o) (put 14 p) (put 15 q)
+          (Array.aset! s 12 (+ (g 12) 1u32)))))
+
+  ; Change n bytes of s from `at` on, in place. Doing it twice gives them back.
+  (sig xor! (Fn [(Ref (Array UInt32)) (Ref (Array Byte)) Int Int] Unit))
+  (defn xor! [state s at n]
+    (let [w (Array.map &(Array.range 0 16) (fn [i] 0u32)) done 0]
+      (while (< done n)
+        (do (block! state &w)
+            (for [i 0 (Int.min 64 (- n done))]
+              (let [p (+ at (+ done i))]
+                (Array.aset! s p (bit-xor @(Array.nth s p)
+                                          (cast Byte (bit-shift-right @(Array.nth &w (/ i 4)) (cast UInt32 (* 8 (mod i 4)))))))))
+            (set! done (+ done 64)))))))
+
+(defmodule Poly
+  (private low block!)
+  (deftype Poly [r (Array Int) h (Array Int) pad (Array Int)])
+  (def low 0x3ffffff)
+
+  ; The key has 32 bytes, and is for one message.
+  (sig make (Fn [(Ref (Array Byte))] Poly))
+  (defn make [key]
+    (let [t (fn [i] (Bits.get key i))]
+      (Poly.init [(bit-and (t 0) 0x3ffffff) (bit-and (bit-shift-right (t 3) 2) 0x3ffff03) (bit-and (bit-shift-right (t 6) 4) 0x3ffc0ff)
+                  (bit-and (bit-shift-right (t 9) 6) 0x3f03fff) (bit-and (bit-shift-right (t 12) 8) 0x00fffff)]
+                 [0 0 0 0 0] [(t 16) (t 20) (t 24) (t 28)])))
+
+  ; 16 bytes of s. `top` is the bit above them: 1, or 0 if it is in s already.
+  (sig block! (Fn [(Ref Poly) (Ref (Array Byte)) Int Int] Unit))
+  (defn block! [p s at top]
+    (let [g (fn [i] @(Array.nth (Poly.h p) i)) r (fn [i] @(Array.nth (Poly.r p) i)) put (fn [i n] (Array.aset! (Poly.h p) i n))
+          t0 (Bits.get s at) t1 (Bits.get s (+ at 4)) t2 (Bits.get s (+ at 8)) t3 (Bits.get s (+ at 12))
+          two (fn [hi lo by] (bit-and (bit-shift-right (bit-or (bit-shift-left hi 32) lo) by) low))
+          h0 (+ (g 0) (bit-and t0 low)) h1 (+ (g 1) (two t1 t0 26)) h2 (+ (g 2) (two t2 t1 20)) h3 (+ (g 3) (two t3 t2 14))
+          h4 (+ (g 4) (bit-or (bit-shift-right t3 8) (bit-shift-left top 24)))
+          r0 (r 0) r1 (r 1) r2 (r 2) r3 (r 3) r4 (r 4) s1 (* 5 r1) s2 (* 5 r2) s3 (* 5 r3) s4 (* 5 r4)
+          sum (fn [a b c d e] (+ (+ (+ a b) (+ c d)) e))
+          d0 (sum (* h0 r0) (* h1 s4) (* h2 s3) (* h3 s2) (* h4 s1))
+          d1 (+ (sum (* h0 r1) (* h1 r0) (* h2 s4) (* h3 s3) (* h4 s2)) (bit-shift-right d0 26))
+          d2 (+ (sum (* h0 r2) (* h1 r1) (* h2 r0) (* h3 s4) (* h4 s3)) (bit-shift-right d1 26))
+          d3 (+ (sum (* h0 r3) (* h1 r2) (* h2 r1) (* h3 r0) (* h4 s4)) (bit-shift-right d2 26))
+          d4 (+ (sum (* h0 r4) (* h1 r3) (* h2 r2) (* h3 r1) (* h4 r0)) (bit-shift-right d3 26))
+          e0 (+ (bit-and d0 low) (* 5 (bit-shift-right d4 26)))]
+      (do (put 0 (bit-and e0 low)) (put 1 (+ (bit-and d1 low) (bit-shift-right e0 26)))
+          (put 2 (bit-and d2 low)) (put 3 (bit-and d3 low)) (put 4 (bit-and d4 low)))))
+
+  ; n bytes. What is left over at the end gets zeroes behind it if `filled`, as RFC 8439 wants between two parts, and else
+  ; a 1, as at the end of a message.
+  (sig add! (Fn [(Ref Poly) (Ref (Array Byte)) Int Int Bool] Unit))
+  (defn add! [p s at n filled]
+    (let [i 0]
+      (do (while (<= (+ i 16) n) (do (block! p s (+ at i) 1) (set! i (+ i 16))))
+          (when (< i n)
+            (let [last (Bits.zeros 16)]
+              (do (Bits.copy! &last 0 s (+ at i) (- n i))
+                  (when (not filled) (Array.aset! &last (- n i) 1u8))
+                  (block! p &last 0 (if filled 1 0))))))))
+
+  (sig tag (Fn [(Ref Poly)] (Array Byte)))
+  (defn tag [p]
+    (let [g (fn [i] @(Array.nth (Poly.h p) i)) h (the (Array Int) [(g 0) (g 1) (g 2) (g 3) (g 4)]) carry 0 out (Bits.zeros 16)]
+      (do (for [round 0 2]                 ; so that each has 26 bits
+            (do (for [i 0 5]
+                  (let [n (+ @(Array.nth &h i) carry)] (do (set! carry (bit-shift-right n 26)) (Array.aset! &h i (bit-and n low)))))
+                (set! carry (* carry 5))))
+          (Array.aset! &h 0 (+ @(Array.nth &h 0) carry))
+          ; that minus 2^130 - 5, if it is not below 0
+          (let [less (the (Array Int) []) c 5]
+            (do (for [i 0 5]
+                  (let [n (+ @(Array.nth &h i) c)] (do (set! c (bit-shift-right n 26)) (set! less (Array.push-back less (bit-and n low))))))
+                (let [mask (- 0 c)]        ; all ones if there was a carry
+                  (for [i 0 5]
+                    (Array.aset! &h i (bit-or (bit-and @(Array.nth &less i) mask) (bit-and @(Array.nth &h i) (bit-not mask))))))))
+          (let [x (fn [i] @(Array.nth &h i)) all 0
+                words [(bit-or (x 0) (bit-shift-left (x 1) 26)) (bit-or (bit-shift-right (x 1) 6) (bit-shift-left (x 2) 20))
+                       (bit-or (bit-shift-right (x 2) 12) (bit-shift-left (x 3) 14)) (bit-or (bit-shift-right (x 3) 18) (bit-shift-left (x 4) 8))]]
+            (for [i 0 4]
+              (do (set! all (+ (bit-shift-right all 32) (+ (bit-and @(Array.nth &words i) 0xffffffff) @(Array.nth (Poly.pad p) i))))
+                  (Bits.put! &out (* 4 i) 4 all))))
+          out))))
+
+; A message that nobody can read or change without the key: what is in it, and then a tag of 16 bytes.
+(defmodule Aead
+  (private tag)
+  (sig tag (Fn [(Ref (Array Byte)) (Ref (Array Byte)) (Ref (Array Byte)) (Ref (Array Byte)) Int Int] (Array Byte)))
+  (defn tag [key nonce with s at n]
+    (let [first (Bits.zeros 32) sizes (Bits.zeros 16)]
+      (do (Chacha.xor! &(Chacha.start key nonce 0u32) &first 0 32)
+          (let [p (Poly.make &first)]
+            (do (Poly.add! &p with 0 (Array.length with) true)
+                (Poly.add! &p s at n true)
+                (Bits.put! &sizes 0 8 (Array.length with))
+                (Bits.put! &sizes 8 8 n)
+                (Poly.add! &p &sizes 0 16 true)
+                (Poly.tag &p))))))
+
+  ; `with` is not in it, but who opens it has to have the same.
+  (sig seal (Fn [(Ref (Array Byte)) (Ref (Array Byte)) (Ref (Array Byte)) (Ref (Array Byte))] (Array Byte)))
+  (defn seal [key nonce with text]
+    (let [all @text n (Array.length text)]
+      (do (Chacha.xor! &(Chacha.start key nonce 1u32) &all 0 n)
+          (let [t (tag key nonce with &all 0 n)] (String.append all &t)))))
+
+  ; What is in the n bytes of s from `at` on. Nothing if it is not right.
+  (sig open (Fn [(Ref (Array Byte)) (Ref (Array Byte)) (Ref (Array Byte)) (Ref (Array Byte)) Int Int] (Maybe (Array Byte))))
+  (defn open [key nonce with s at n]
+    (let [size (- n 16)]
+      (if (or (< size 0) (> (+ at n) (Array.length s))) (Maybe.Nothing)
+        (if (not (Bits.same &(tag key nonce with s at size) 0 s (+ at size) 16)) (Maybe.Nothing)
+          (let [text (String.slice s at (+ at size))]
+            (do (Chacha.xor! &(Chacha.start key nonce 1u32) &text 0 size) (Maybe.Just text)))))))
+
+  ; The nonce of WireGuard and Noise: four zeroes and a number, the lowest byte first.
+  (sig counted (Fn [Int] (Array Byte)))
+  (defn counted [n] (let [s (Bits.zeros 12)] (do (Bits.put! &s 4 8 n) s)))
+  ; The same with the highest byte first, as TLS and the control server of Tailscale have it.
+  (sig counted-high (Fn [Int] (Array Byte)))
+  (defn counted-high [n] (let [s (Bits.zeros 12)] (do (for [i 0 8] (Array.aset! &s (+ 4 i) (cast Byte (bit-shift-right n (- 56 (* 8 i)))))) s))))

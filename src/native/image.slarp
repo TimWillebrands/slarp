@@ -1,0 +1,123 @@
+; Where everything is in memory. The code comes first and the constants are behind it. Then, in a part of its own
+; that can be written, what the system has to fill in, the data, and what starts as 0.
+(defmodule Native.Image
+  (use Text)
+  (def macos 1) (def linux 2) (def slarpos 3) (def pi4 4)
+  (def target 0)
+
+  ; Names that every program has. `C.of` and so on are not possible in C or in Slarp.
+  (def bss-start 0) (def bss-end 1) (def image-end 2)
+  (sig names (Fn [] Unit))
+  (defn names []
+    (do (own "__bss_start" bss-start) (own "__bss_end" bss-end) (own "__image_end" image-end)))
+  (sig own (Fn [(Ptr Byte) Int] Unit))
+  (defn own [name which]
+    (let [s (Symbol.named name)] (when (and (= (Pointer.get Symbol.part s) Symbol.unknown) (= (Symbol.body s) 0)) (Symbol.define s Symbol.in-image which))))
+
+  ; ---- what is in a library of the system: a table has the address of each, that the system fills in when the program
+  ; starts. A call goes to three instructions that jump there.
+  (def imports 0)
+  (column import Int32 65536)
+  (sig bring-in (Fn [Int] Unit))
+  (defn bring-in [s]
+    (let [table (Symbol.named ".imported")]
+      (do (Symbol.define table Symbol.in-table 0)
+          (Symbol.define s Symbol.in-code Code.len)
+          (Symbol.fix table (* 8 imports)) (Code.put 0x90000010)       ; adrp x16, table
+          (Symbol.fix table (* 8 imports)) (Code.put 0xF9400210)       ; ldr x16, [x16, :lo12:table]
+          (Code.put 0xD61F0200)                                        ; br x16
+          (set-import! imports s)
+          (set! imports (+ imports 1)))))
+
+  ; Whatever is used and not here is in a library, or else it is a mistake.
+  (sig find-missing (Fn [Bool] Unit))
+  (defn find-missing [library]
+    (let [i 0 missing false]
+      (do (while (< i Symbol.fixes)
+            (let [s (Pointer.get Symbol.fix-symbol i)]
+              (do (when (= (Pointer.get Symbol.part s) Symbol.unknown)
+                    (if library
+                      (bring-in s)
+                      (do (say (if missing ", " "slarp: nothing here defines this: "))
+                          (Symbol.say-name s)
+                          (set! missing true)
+                          (Symbol.define s Symbol.in-image 0))))       ; say it once
+                  (set! i (+ i 1)))))
+          (when missing (do (say "\n") (out-exit 1))))))
+
+  ; ---- addresses
+
+  (def code-base 0)
+  (def constants-base 0)
+  (def constants-end 0)
+  (def writable 0)                     ; where the table starts, and with it all that can be written
+  (def data-base 0)
+  (def data-end 0)
+  (def zeroes-base 0)
+  (def end 0)
+
+  ; The code starts at `from`. What can be written starts at a multiple of `page`, and `behind` that by as much as the
+  ; file is.
+  (sig lay-out (Fn [Int Int Bool] Unit))
+  (defn lay-out [from page behind]
+    (let [flat (= target pi4)]
+      (do (set! code-base from)
+          (set! constants-base (Type.round (+ from (* 4 Code.len)) (if flat 4096 16)))
+          (set! constants-end (+ constants-base Parts.constants-len))
+          (set! writable (+ (Type.round constants-end page) (if behind (mod (Type.round constants-end 16) page) 0)))
+          (set! data-base (Type.round (+ writable (* 8 imports)) 16))
+          (set! data-end (+ data-base Parts.data-len))
+          (set! zeroes-base (Type.round data-end (if flat (larger 4096 Parts.zeroes-alignment) Parts.zeroes-alignment)))
+          (set! end (Type.round (+ zeroes-base Parts.zeroes) (if flat 4096 16))))))
+
+  (sig address (Fn [Int] Int))
+  (defn address [s]
+    (let [part (Pointer.get Symbol.part s) place (Pointer.get Symbol.place s)]
+      (cond (= part Symbol.in-code) (+ code-base (* 4 place))
+            (= part Symbol.in-constants) (+ constants-base place)
+            (= part Symbol.in-data) (+ data-base place)
+            (= part Symbol.in-zeroes) (+ zeroes-base place)
+            (= part Symbol.in-table) (+ writable place)
+            (= place bss-start) zeroes-base
+            end)))
+
+  ; ---- fill in the addresses, now that everything has one
+
+  ; How far, as the two parts that adr and adrp have.
+  (sig halves (Fn [Int] Int))
+  (defn halves [n] (bit-or (bit-shift-left (bit-and n 3) 29) (bit-shift-left (bit-and (bit-shift-right n 2) 0x7FFFF) 5)))
+
+  (sig link-one (Fn [Int] Unit))
+  (defn link-one [i]
+    (let [at-code (Pointer.get Symbol.fix-at i) here (+ code-base (* 4 at-code))
+          to (+ (address (Pointer.get Symbol.fix-symbol i)) (Pointer.get Symbol.fix-more i))
+          op (cast Int (Pointer.get Code.code at-code)) far (- to here)
+          fill (fn [bits] (Pointer.set! Code.code at-code (cast UInt32 (bit-or op bits))))]
+      (cond (= op 0)                                                   ; no instruction, but 8 bytes for all of it
+            (do (Pointer.set! Code.code at-code (cast UInt32 to))
+                (Pointer.set! Code.code (+ at-code 1) (cast UInt32 (bit-shift-right to 32))))
+            (= (bit-and op 0x9F000000) 0x90000000)                     ; adrp
+            (do (check-room (if (< far 0) (- 0 far) far) 0xFFFFF000)
+                (fill (halves (- (bit-shift-right to 12) (bit-shift-right here 12)))))
+            (= (bit-and op 0x9F000000) 0x10000000)                     ; adr
+            (do (check-room (if (< far 0) (- 0 far) far) 0x100000) (fill (halves far)))
+            (= (bit-and op 0x1F000000) 0x11000000)                     ; add
+            (fill (bit-shift-left (bit-and to 4095) 10))
+            (= (bit-and op 0x3B000000) 0x39000000)                     ; a load or a store counts in its own size
+            (let [size (bit-shift-right op 30) scale (if (= (bit-and op 0x04800000) 0x04800000) 4 size)]
+              (do (when (/= (bit-and to (- (bit-shift-left 1 scale) 1)) 0) (stop "an address that is not aligned"))
+                  (fill (bit-shift-left (bit-shift-right (bit-and to 4095) scale) 10))))
+            (do (when (= (bit-and op 0x7C000000) 0x14000000) (check-room (if (< far 0) (- 0 far) far) 0x8000000))
+                (Code.aim-by at-code (/ far 4))))))
+  (sig link (Fn [] Unit))
+  (defn link [] (let [i 0] (while (< i Symbol.fixes) (do (link-one i) (set! i (+ i 1))))))
+
+  ; ---- in the file
+
+  (sig put-code (Fn [] Unit))
+  (defn put-code []
+    (do (File.all (Pointer.at Byte (Pointer.address Code.code)) (* 4 Code.len))
+        (File.to (+ File.len (- constants-base (+ code-base (* 4 Code.len)))))
+        (File.all Parts.constants Parts.constants-len)))
+  (sig put-data (Fn [] Unit))
+  (defn put-data [] (do (File.to (+ File.len (- data-base writable))) (File.all Parts.data Parts.data-len))))

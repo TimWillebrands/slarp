@@ -1,0 +1,319 @@
+; A machine with the stack on one end of a wire, and an agent on the other. The clock is a number here, and the wire
+; loses, doubles, delays and reorders what goes over it, the same way each time that it begins with the same seed.
+(include "packet.slarp")
+(include-safe "../../net/stack.slarp")
+
+; Bytes that say where they belong: another one at almost each place, and other ones in the other direction.
+(defn pattern [i] (cast Byte (bit-shift-right (* (+ i 1) 2654435761) 13)))
+(defn answer-pattern [i] (cast Byte (bit-shift-right (* (+ i 7) 40503) 5)))
+
+(deftype Dice [state (Array Int)])
+(sig Dice.roll (Fn [(Ref Dice)] Int))
+(defn Dice.roll [d]
+  (let [x @(Array.nth (Dice.state d) 0) x (bit-xor x (bit-shift-left x 13))
+        x (bit-xor x (bit-and (bit-shift-right x 7) 0x1FFFFFFFFFFFFFF)) x (bit-xor x (bit-shift-left x 17))]
+    (do (Array.aset! (Dice.state d) 0 x) (bit-and x 0x7FFFFFFFFFFFFFFF))))
+(defn Dice.below [d n] (mod (/ (Dice.roll d) 8) n))
+(defn Dice.make [seed] (Dice.init [(+ (* seed 0x9E3779B97F4A7C1) 1)]))
+
+; One direction of the wire: frames on their way, in fixed places. A size of 0 is a free one.
+(deftype Way [bytes (Array Byte) sizes (Array Int) dues (Array Int) order (Array Int)
+              lose Int double Int        ; of 1000 frames
+              least Int most Int         ; how long one takes, in microseconds
+              count Int cut Bool])
+(defmodule Way
+  (def places 1024)
+  (defn make [lose double least most]
+    (let [none (Array.map &(Array.range 0 places) (fn [i] 0))]
+      (init (Bits.zeros (* 1536 places)) @&none @&none none lose double least most 0 false)))
+  (sig put! (Fn [(Ref Way) (Ref Dice) (Ref (Array Byte)) Int] Unit))
+  (defn put! [w d f now]
+    (when (and (not @(cut w)) (>= (Dice.below d 1000) @(lose w)))
+      (do (add! w d f now)
+          (when (< (Dice.below d 1000) @(double w)) (add! w d f now)))))
+  (sig add! (Fn [(Ref Way) (Ref Dice) (Ref (Array Byte)) Int] Unit))
+  (defn add! [w d f now]
+    (let [at 0]
+      (do (while (and (< at places) (> @(Array.nth (sizes w) at) 0)) (set! at (+ at 1)))
+          (when (< at places)                                        ; a full wire loses it
+            (do (for [i 0 (Array.length f)] (Array.aset! (bytes w) (+ (* at 1536) i) @(Array.nth f i)))
+                (Array.aset! (sizes w) at (Array.length f))
+                (Array.aset! (order w) at @(count w))
+                (set-count! w (+ @(count w) 1))
+                (Array.aset! (dues w) at (+ now (+ @(least w) (Dice.below d (+ 1 (- @(most w) @(least w))))))))))))
+  ; The place of the first one to arrive, or -1.
+  (sig first (Fn [(Ref Way)] Int))
+  (defn first [w]
+    (let [at -1]
+      (do (for [i 0 places]
+            (when (> @(Array.nth (sizes w) i) 0)
+              (when (or (< at 0) (or (< @(Array.nth (dues w) i) @(Array.nth (dues w) at))
+                                     (and (= @(Array.nth (dues w) i) @(Array.nth (dues w) at)) (< @(Array.nth (order w) i) @(Array.nth (order w) at)))))
+                (set! at i))))
+          at)))
+  (sig moment (Fn [(Ref Way)] Int))
+  (defn moment [w] (let [at (first w)] (if (< at 0) Net.never @(Array.nth (dues w) at))))
+  ; What arrived by now, one at a time, or [].
+  (sig take! (Fn [(Ref Way) Int] (Array Byte)))
+  (defn take! [w now]
+    (let [at (first w)]
+      (if (or (< at 0) (> @(Array.nth (dues w) at) now)) (the (Array Byte) [])
+        (let [f (String.slice (bytes w) (* at 1536) (+ (* at 1536) @(Array.nth (sizes w) at)))]
+          (do (Array.aset! (sizes w) at 0) f))))))
+
+; The TCP of the agent: another one than ours, that is simple and strict. Places in the streams count from 0 here.
+(deftype Agent [mac Int ip Int port Int
+                to-mac Int to Int
+                iss Int irs Int
+                stage Int                  ; 0 nothing, 1 it called, 2 open
+                total Int                  ; how many bytes it wants to send
+                closes Bool                ; and then it says that this was all
+                una Int next Int high Int
+                window Int scale Int       ; of the other side
+                same Int alarm Int wait Int
+                got Int                    ; bytes that came, in order
+                read Int                   ; and what it read of those
+                box Int reads Bool         ; room for the rest, and does it read?
+                ended Bool                 ; the other side said that this was all
+                parts (Array Int)          ; from and till of what came too early
+                reset Bool wrong Bool      ; it was cut off. Something came that cannot be
+                scaled Bool
+                dead Bool                  ; it does not answer any more
+                heard-window Int           ; the last one, as it is
+                resent Int recover Int])
+
+(defmodule Agent
+  (def fin 1) (def syn 2) (def rst 4) (def ack 16)
+
+  (sig low (Fn [Int] Int))
+  (defn low [n] (bit-and n 0xFFFFFFFF))
+  (sig from-wire (Fn [Int Int] Int))
+  (defn from-wire [n ref]
+    (let [d (low (- n (low ref)))] (+ ref (if (>= d 0x80000000) (- d 0x100000000) d))))
+
+  (sig segment (Fn [(Ref Agent) Int Int Int] (Array Byte)))
+  (defn segment [a flags from n]
+    (let [data (the (Array Byte) []) none (the (Array Byte) []) free (- @(box a) (- @(got a) @(read a)))]
+      (do (for [i from (+ from n)] (set! data (Array.push-back data (pattern i))))
+          (Packet.tcp @(to-mac a) @(mac a)
+                      (Packet.Tcp.init @(ip a) @(port a) @(to a) 7117 (low (+ (+ @(iss a) 1) from))
+                                       (if (= (bit-and flags ack) 0) 0 (low (+ (+ @(irs a) 1) (+ @(got a) (if @(ended a) 1 0)))))
+                                       flags (Int.min 65535 (if (and @(scaled a) (= (bit-and flags syn) 0)) (/ free 128) free)))
+                      &(if (= (bit-and flags syn) 0) none
+                         (if @(scaled a) (Packet.number (Packet.number none 4 0x020405b4) 4 0x01030307) (Packet.number none 4 0x020405b4)))
+                      &data))))
+
+  (sig call! (Fn [(Ref Agent) (Ref Way) (Ref Dice) Int] Unit))
+  (defn call! [a way d now]
+    (do (set-stage! a 1) (set-alarm! a (+ now 1000000)) (Way.put! way d &(segment a syn -1 0) now)))
+
+  ; Send what may go now.
+  (sig pump! (Fn [(Ref Agent) (Ref Way) (Ref Dice) Int] Unit))
+  (defn pump! [a way d now]
+    (let [going (= @(stage a) 2)]
+      (do (while going
+            (let [n (Int.min 1460 (Int.min (- @(total a) @(next a)) (- (+ @(una a) (Int.min @(window a) 200000)) @(next a))))]
+              (cond (> n 0) (do (Way.put! way d &(segment a (+ ack 8) @(next a) n) now) (set-next! a (+ @(next a) n)))
+                    (and @(closes a) (= @(next a) @(total a)))
+                    (do (Way.put! way d &(segment a (+ ack fin) @(next a) 0) now) (set-next! a (+ @(next a) 1)) (set! going false))
+                    (set! going false))))
+          (set-high! a (Int.max @(high a) @(next a)))
+          (when (and (= @(stage a) 2) (and (= @(alarm a) Net.never) (or (> @(high a) @(una a)) (< @(next a) @(total a)))))
+            (set-alarm! a (+ now @(wait a)))))))
+
+  (sig tick! (Fn [(Ref Agent) (Ref Way) (Ref Dice) Int] Unit))
+  (defn tick! [a way d now]
+    (when (and (not @(dead a)) (>= now @(alarm a)))
+      (cond (= @(stage a) 1) (call! a way d now)
+            (= @(stage a) 2)
+            (do (set-alarm! a Net.never) (set-wait! a (Int.min 2000000 (* 2 @(wait a)))) (set-next! a @(una a)) (set-resent! a (+ @(resent a) 1))
+                (if (and (= @(window a) 0) (< @(una a) @(total a)))
+                  (do (Way.put! way d &(segment a ack @(una a) 1) now)    ; is there room yet?
+                      (set-high! a (Int.max @(high a) (+ @(una a) 1))))
+                  ())
+                (pump! a way d now))
+            (set-alarm! a Net.never))))
+
+  ; What came in order, or too early.
+  (sig accept! (Fn [(Ref Agent) (Ref (Array Byte)) Int Int Int] Unit))
+  (defn accept! [a f at from n]
+    (do (for [i 0 n] (when (/= @(Array.nth f (+ at i)) (answer-pattern (+ from i))) (set-wrong! a true)))
+        (when (> (+ from n) (+ @(read a) @(box a))) (set-wrong! a true))
+        (if (<= from @(got a))
+          (set-got! a (Int.max @(got a) (+ from n)))
+          (let [k 0 stored false]
+            (while (and (< k (Array.length (parts a))) (not stored))
+              (do (when (= @(Array.nth (parts a) (+ k 1)) 0)
+                    (do (Array.aset! (parts a) k from) (Array.aset! (parts a) (+ k 1) (+ from n)) (set! stored true)))
+                  (set! k (+ k 2))))))
+        (let [k 0]
+          (while (< k (Array.length (parts a)))
+            (let [b @(Array.nth (parts a) k) e @(Array.nth (parts a) (+ k 1))]
+              (if (and (> e 0) (<= b @(got a)))
+                (do (set-got! a (Int.max @(got a) e)) (Array.aset! (parts a) (+ k 1) 0) (set! k 0))
+                (set! k (+ k 2))))))
+        (when @(reads a) (set-read! a @(got a)))))
+
+  (sig hear! (Fn [(Ref Agent) (Ref Way) (Ref Dice) (Ref (Array Byte)) Int] Unit))
+  (defn hear! [a way d f now]
+    (cond @(dead a) ()
+          (not (Packet.good f)) (set-wrong! a true)
+          (= (Packet.at f 12 2) 0x0806)
+          (when (and (= (Packet.at f 20 2) 1) (= (Packet.at f 38 4) @(ip a)))
+            (Way.put! way d &(Packet.arp @(to-mac a) @(mac a) 2 @(ip a) @(to-mac a) @(to a)) now))
+          (and (= (Packet.at f 23 1) 6) (and (= (Packet.at f 30 4) @(ip a)) (= (Packet.at f 36 2) @(port a))))
+          (let [flags (Packet.at f 47 1) head (* 4 (/ (Packet.at f 46 1) 16)) size (- (Packet.at f 16 2) (+ 20 head))
+                seq (Packet.at f 38 4) number (Packet.at f 42 4)]
+            (cond (/= (bit-and flags rst) 0) (do (set-reset! a true) (set-stage! a 0) (set-alarm! a Net.never))
+                  (= @(stage a) 1)
+                  (when (= (bit-and flags 18) 18)
+                    (do (when (/= number (low (+ @(iss a) 1))) (set-wrong! a true))
+                        (set-irs! a seq) (set-stage! a 2) (set-alarm! a Net.never) (set-window! a (Packet.at f 48 2))
+                        (set-scale! a (if (and @(scaled a) (= head 28)) (Packet.at f 61 1) 0))
+                        (Way.put! way d &(segment a ack 0 0) now)
+                        (pump! a way d now)))
+                  (= @(stage a) 2)
+                  (let [from (- (from-wire seq (+ (+ @(irs a) 1) @(got a))) (+ @(irs a) 1))
+                        said (- (from-wire number (+ (+ @(iss a) 1) @(una a))) (+ @(iss a) 1))
+                        answer (or (> size 0) (or (/= (bit-and flags 3) 0) (< from @(got a))))
+                        room (* (Packet.at f 48 2) (bit-shift-left 1 @(scale a)))]
+                    (do (when (or (> said @(high a)) (= (bit-and flags ack) 0)) (set-wrong! a true))
+                        (cond (> said @(una a))
+                              (do (when (< said @(recover a))                 ; the next one is missing as well
+                                    (Way.put! way d &(segment a ack said (Int.max 0 (Int.min 1460 (- @(total a) said)))) now))
+                                  (set-una! a said) (set-next! a (Int.max said @(next a))) (set-same! a 0) (set-wait! a 300000)
+                                  (set-window! a room) (set-alarm! a Net.never))
+                              (= said @(una a))
+                              (do (when (and (= size 0) (and (= room @(window a)) (> @(high a) said)))
+                                    (do (set-same! a (+ @(same a) 1))
+                                        (when (and (= @(same a) 3) (>= said @(recover a)))
+                                          (do (set-recover! a @(high a)) (set-resent! a (+ @(resent a) 1))
+                                              (Way.put! way d &(segment a ack said (Int.max 0 (Int.min 1460 (- @(total a) said)))) now)))))
+                                  (when (and (> room 0) (= @(window a) 0)) (set-next! a said))
+                                  (set-window! a room))
+                              ())
+                        (set-heard-window! a room)
+                        (when (> size 0) (accept! a f (+ 34 head) from size))
+                        (when (and (/= (bit-and flags fin) 0) (= (+ from size) @(got a))) (set-ended! a true))
+                        (when answer (Way.put! way d &(segment a ack @(high a) 0) now))
+                        (pump! a way d now)))
+                  ; nothing open here: say so, as a real one does
+                  (Way.put! way d &(Packet.tcp @(to-mac a) @(mac a)
+                                               (Packet.Tcp.init @(ip a) @(port a) @(to a) 7117 number 0 rst 0) &(the (Array Byte) []) &(the (Array Byte) [])) now)))
+          ())))
+
+(def our-mac 0xdca632010203)
+(defn called [] (String.from-cstr "slarpos"))
+(def our-ip 0x0a000005)
+(def agent-mac 0x3c0630a1b2c3)
+(def agent-ip 0x0a000002)
+(def start 1000000000)
+
+; What the session does with one connection.
+(deftype Session [open Bool finished Bool ended Bool why Int
+                  got Int wrong Bool reads Bool
+                  sent Int total Int closes Bool])      ; it writes so much, and then it ends if `closes`
+
+(deftype World [stack Net.Stack agent Agent up Way down Way dice Dice now (Array Int) session Session
+                frames Int])                   ; of TCP, that the machine sent
+
+(defn agent-of [iss total closes]
+  (Agent.init agent-mac agent-ip 50000 our-mac our-ip iss 0 0 total closes 0 0 0 0 0 0 Net.never 300000 0 0 200000 true false
+              (Array.map &(Array.range 0 512) (fn [i] 0)) false false true false 0 0 0))
+
+(defn why-number [w]
+  (match-ref w (Net.Why.Closed) 1 (Net.Why.Reset) 2 (Net.Why.Silent) 3 (Net.Why.Stuck) 4 (Net.Why.Dropped) 5 (Net.Why.Moved) 6))
+
+(defmodule World
+  ; With an address already: tests of that are in home.slarp. `iss` of the machine is what `number` says, if that is not 0.
+  (defn make-with [seed way-up way-down agent total closes number]
+    (let [dice (Dice.make seed) theirs (Dice.make (+ seed 77))
+          s (Net.make our-mac (called) (fn [] (if (= number 0) (Dice.roll &theirs) number)) start)]
+      (do (let [h (Net.Stack.home &s)]
+            (do (Net.Home.set-offered! h our-ip) (Net.Home.set-new-mask! h 0xFFFFFF00) (Net.Home.set-lease! h Net.never)
+                (Net.Home.take! h start)))
+          (Net.tick! &s start)
+          (init s agent way-up way-down dice [start] (Session.init false false false 0 0 false true 0 total closes) 0))))
+  (defn plain [agent total closes] (make-with 1 (Way.make 0 0 100 100) (Way.make 0 0 100 100) agent total closes 0))
+
+  (sig time (Fn [(Ref World)] Int))
+  (defn time [w] @(Array.nth (now w) 0))
+
+  ; All frames that the machine has go on the wire.
+  (sig drain! (Fn [(Ref World)] Unit))
+  (defn drain! [w]
+    (while (> (Net.waiting (stack w)) 0)
+      (do (Way.put! (down w) (dice w) &(Net.frame (stack w)) (time w))
+          (when (= (Packet.at &(Net.frame (stack w)) 23 1) 6) (set-frames! w (+ @(frames w) 1)))
+          (Net.sent! (stack w) (time w)))))
+
+  (sig news! (Fn [(Ref World)] Unit))
+  (defn news! [w]
+    (let [s (session w) going true]
+      (while going
+        (match (Net.news! (stack w))
+          (Net.News.Nothing) (set! going false)
+          (Net.News.Address ip given) ()
+          (Net.News.Opened k) (Session.set-open! s true)
+          (Net.News.Finished k) (Session.set-finished! s true)
+          (Net.News.Ended k why) (do (Session.set-ended! s true) (Session.set-open! s false) (Session.set-why! s (why-number &why)))))))
+
+  ; The session that the tests have is on connection 3: the first that is free.
+  (sig serve! (Fn [(Ref World)] Unit))
+  (defn serve! [w]
+    (let [s (session w) n (stack w) t (time w)]
+      (do (news! w)
+          (when (and @(Session.open s) @(Session.reads s))
+            (while (> (Net.ready n 3) 0)
+              (let [text (Net.look n 3 5000)]
+                (do (for [i 0 (Array.length &text)]
+                      (when (/= @(Array.nth &text i) (pattern (+ @(Session.got s) i))) (Session.set-wrong! s true)))
+                    (Session.set-got! s (+ @(Session.got s) (Array.length &text)))
+                    (Net.take! n 3 (Array.length &text) t)))))
+          (when @(Session.open s)
+            (do (while (and (< @(Session.sent s) @(Session.total s)) (> (Net.room n 3) 0))
+                  (let [text (the (Array Byte) [])]
+                    (do (for [i @(Session.sent s) (Int.min @(Session.total s) (+ @(Session.sent s) (Int.min 8192 (Net.room n 3))))]
+                          (set! text (Array.push-back text (answer-pattern i))))
+                        (Session.set-sent! s (+ @(Session.sent s) (Net.write! n 3 &text t))))))
+                (when (and @(Session.closes s) (= @(Session.sent s) @(Session.total s)))
+                  (do (Session.set-closes! s false) (Net.finish! n 3 t)))))
+          (news! w)
+          (drain! w))))
+
+  ; Go to the next moment that something happens, but not past `limit`.
+  (sig step! (Fn [(Ref World) Int] Unit))
+  (defn step! [w limit]
+    (let [t (Int.max (time w) (Int.min limit (Int.min (Int.min (Way.moment (up w)) (Way.moment (down w)))
+                                                      (Int.min (Net.next (stack w)) @(Agent.alarm (agent w))))))
+          going true]
+      (do (Array.aset! (now w) 0 t)
+          (while going
+            (let [f (Way.take! (up w) t)] (if (= (Array.length &f) 0) (set! going false) (do (Net.frame! (stack w) &f t) (drain! w)))))
+          (Net.tick! (stack w) t)
+          (serve! w)
+          (set! going true)
+          (while going
+            (let [f (Way.take! (down w) t)] (if (= (Array.length &f) 0) (set! going false) (Agent.hear! (agent w) (up w) (dice w) &f t))))
+          (Agent.tick! (agent w) (up w) (dice w) t)
+          ; a stack that wants to be called now, again and again, would keep the machine busy
+          (when (<= (Net.next (stack w)) t) (do (Net.tick! (stack w) t) (drain! w) (when (<= (Net.next (stack w)) t) (Session.set-wrong! (session w) true)))))))
+
+  ; Until this is so, or so many microseconds went by. Was it so?
+  (sig until (Fn [(Ref World) Int (Fn [] Bool)] Bool))
+  (defn until [w most done]
+    (let [limit (+ (time w) most)]
+      (do (while (and (not (done)) (< (time w) limit)) (step! w limit)) (done))))
+  (sig wait! (Fn [(Ref World) Int] Unit))
+  (defn wait! [w most] (do (until w most (fn [] false)) ()))
+
+  (sig call! (Fn [(Ref World)] Unit))
+  (defn call! [w] (Agent.call! (agent w) (up w) (dice w) (time w)))
+  ; The agent sends this, whatever its own TCP thinks.
+  (sig inject! (Fn [(Ref World) (Ref (Array Byte))] Unit))
+  (defn inject! [w f] (do (Net.frame! (stack w) f (time w)) (serve! w)))
+  (sig right (Fn [(Ref World)] Bool))
+  (defn right [w] (and (not @(Agent.wrong (agent w))) (not @(Session.wrong (session w))))))
+
+; For a test that fails: which part of it.
+(defn expect [ok what] (do (when (not ok) (do (eprint "  not so: ") (eprint what) (eprint "\n"))) ok))

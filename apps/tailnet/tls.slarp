@@ -1,0 +1,158 @@
+; TLS 1.3 (RFC 8446), as much as it takes to get to a relay: one key exchange, one cipher, and no question for who we are.
+;
+; This does NOT look at the certificate, so it does not know who is at the other end. For a relay that is enough: all it gets from
+; us is sealed for the machine at the end, and it hears our name only in a box that is sealed for its own key. Somebody in between can
+; see who talks to whom, and stop it. Do not use this for anything that relies on who the server is.
+(include-safe "../../modules/pile.slarp")
+(include-safe "../../modules/net/bytes.slarp")
+(include-safe "../../modules/crypto/chacha.slarp")
+(include-safe "../../modules/crypto/curve.slarp")
+(include-safe "../../modules/crypto/sha.slarp")
+
+(defmodule Tls
+  (deftype Keys [key (Array Byte) iv (Array Byte) count Int secret (Array Byte)])
+  (deftype Tls [stage Int              ; 0 nothing, 1 waits for the first answer, 2 for the rest of it, 3 works, 4 is over
+                raw Pile.Pile talk Pile.Pile script Pile.Pile
+                mine (Array Byte) base (Array Byte)
+                send Keys receive Keys])
+  (private nothing extension wide label use-keys! nonce record greeted! finished! messages! over!)
+  (defn nothing [] (the (Array Byte) []))
+  (defn keys [] (Keys.init (Bits.zeros 32) (Bits.zeros 12) 0 (Bits.zeros 32)))
+  (sig make (Fn [] Tls))
+  (defn make [] (Tls.init 0 (Pile.make 40000) (Pile.make 65536) (Pile.make 65536) (Bits.zeros 32) (Bits.zeros 32) (keys) (keys)))
+  (sig works (Fn [(Ref Tls)] Bool))
+  (defn works [t] (= @(Tls.stage t) 3))
+  (sig is-over (Fn [(Ref Tls)] Bool))
+  (defn is-over [t] (= @(Tls.stage t) 4))
+
+  ; With its length in front, in so many bytes.
+  (sig wide (Fn [Int (Ref (Array Byte))] (Array Byte)))
+  (defn wide [size s]
+    (let [head (Bits.zeros size) n (Array.length s)] (do (for [i 0 size] (Array.aset! &head i (cast Byte (bit-shift-right n (* 8 (- (- size 1) i)))))) (String.append head s))))
+  (sig extension (Fn [Int (Ref (Array Byte))] (Array Byte)))
+  (defn extension [kind s] (String.append [0u8 (cast Byte kind)] &(wide 2 s)))
+
+  ; ------------------------------------------------------------ keys
+
+  (sig label (Fn [(Ref (Array Byte)) (Ptr Byte) (Ref (Array Byte)) Int] (Array Byte)))
+  (defn label [secret name with size]
+    (let [one [1u8] text (Bits.joined &[&[0u8 (cast Byte size)] &(wide 1 &(String.append (Bits.str "tls13 ") &(Bits.str name))) &(wide 1 with)])]
+      (String.slice &(Hmac.of-all secret &[&text &one]) 0 size)))
+  (sig use-keys! (Fn [(Ref Keys) (Ref (Array Byte))] Unit))
+  (defn use-keys! [k secret]
+    (do (Bits.copy! (Keys.secret k) 0 secret 0 32) (Bits.copy! (Keys.key k) 0 &(label secret "key" &(nothing) 32) 0 32)
+        (Bits.copy! (Keys.iv k) 0 &(label secret "iv" &(nothing) 12) 0 12) (Keys.set-count! k 0)))
+  (sig nonce (Fn [(Ref Keys)] (Array Byte)))
+  (defn nonce [k] (let [c (Aead.counted-high @(Keys.count k))] (Array.map &(Array.range 0 12) (fn [i] (bit-xor @(Array.nth (Keys.iv k) @i) @(Array.nth &c @i))))))
+
+  ; ------------------------------------------------------------ what we say
+
+  ; `kind` is 22 for the handshake and 23 for what is sent.
+  (sig record (Fn [(Ref Tls) (Ref (Array Byte)) Int] (Array Byte)))
+  (defn record [t s kind]
+    (let [k (Tls.send t) n (+ (Array.length s) 17) head [23u8 3u8 3u8 (cast Byte (/ n 256)) (cast Byte n)]
+          sealed (Aead.seal (Keys.key k) &(nonce k) &head &(Array.push-back @s (cast Byte kind)))]
+      (do (Keys.set-count! k (+ @(Keys.count k) 1)) (String.append head &sealed))))
+  (sig seal! (Fn [(Ref Tls) (Ref (Array Byte))] (Array Byte)))
+  (defn seal! [t s]
+    (let [all (nothing) at 0 n (Array.length s)]
+      (do (while (< at n) (let [till (Int.min n (+ at 16384))] (do (set! all (String.append all &(record t &(String.slice s at till) 23))) (set! at till)))) all)))
+
+  ; Begin: a new connection to who has this name.
+  (sig start! (Fn [(Ref Tls) (Ref (Array Byte)) (Ref (Fn [] Int))] (Array Byte)))
+  (defn start! [t host dice]
+    (let [mine (Bits.random dice 32) point (Curve.public &mine)
+          name (extension 0 &(wide 2 &(String.append [0u8] &(wide 2 host))))
+          groups (extension 10 &(wide 2 &[0u8 29u8]))
+          signs (extension 13 &(wide 2 &[4u8 3u8 8u8 4u8 8u8 5u8 8u8 6u8 4u8 1u8 5u8 1u8 6u8 1u8 5u8 3u8 8u8 7u8]))
+          versions (extension 43 &(wide 1 &[3u8 4u8])) share (extension 51 &(wide 2 &(String.append [0u8 29u8] &(wide 2 &point))))
+          hello (Bits.joined &[&[3u8 3u8] &(Bits.random dice 32) &[0u8 0u8 2u8 19u8 3u8 1u8 0u8] &(wide 2 &(Bits.joined &[&name &groups &signs &versions &share]))])
+          text (String.append [1u8] &(wide 3 &hello))]
+      (do (foreach [p &[(Tls.raw t) (Tls.talk t) (Tls.script t)]] (Pile.clear! @p))
+          (Bits.copy! (Tls.mine t) 0 &mine 0 32) (Pile.add! (Tls.script t) &text) (Tls.set-stage! t 1)
+          (String.append [22u8 3u8 1u8] &(wide 2 &text)))))
+
+  ; ------------------------------------------------------------ what comes back
+
+  (sig over! (Fn [(Ref Tls)] Unit))
+  (defn over! [t] (Tls.set-stage! t 4))
+  (sig script-now (Fn [(Ref Tls)] (Array Byte)))
+  (defn script-now [t] (Sha.of &(Pile.look (Tls.script t) 65536)))
+
+  ; Its half of the key exchange: a message of n bytes.
+  (sig greeted! (Fn [(Ref Tls) (Ref (Array Byte))] Unit))
+  (defn greeted! [t s]
+    (let [n (Array.length s) point (nothing) good (and (>= n 44) (= @(Array.nth s 0) 2u8)) after (if good (+ 39 (Net.Bytes.get s 38)) 0) i (+ after 5) version 0]
+      (do (when (and good (< (+ after 5) n))
+            (do (set! good (and (= (Net.Bytes.get2 s after) 0x1303) (= (Net.Bytes.get s (+ after 2)) 0)))
+                (while (<= (+ i 4) n)
+                  (let [kind (Net.Bytes.get2 s i) size (Net.Bytes.get2 s (+ i 2))]
+                    (do (when (and (= kind 43) (and (= size 2) (<= (+ i 6) n))) (set! version (Net.Bytes.get2 s (+ i 4))))
+                        (when (and (= kind 51) (and (= size 36) (and (<= (+ i 40) n) (= (Net.Bytes.get4 s (+ i 4)) 0x001d0020)))) (set! point (String.slice s (+ i 8) (+ i 40))))
+                        (set! i (+ i (+ 4 size))))))))
+          (match (if (and good (= version 0x0304)) (Curve.shared (Tls.mine t) &point) (Maybe.Nothing))
+            (Maybe.Nothing) (over! t)
+            (Maybe.Just both)
+            (let [zero (Bits.zeros 32) none (Sha.of &(nothing)) early (Hmac.of &zero &zero) hand (Hmac.of &(label &early "derived" &none 32) &both) now (script-now t)]
+              (do (use-keys! (Tls.send t) &(label &hand "c hs traffic" &now 32)) (use-keys! (Tls.receive t) &(label &hand "s hs traffic" &now 32))
+                  (Bits.copy! (Tls.base t) 0 &(Hmac.of &(label &hand "derived" &none 32) &zero) 0 32)
+                  (Bits.fill! (Tls.mine t))
+                  (Tls.set-stage! t 2)))))))
+
+  ; The last message of its answer proves that it saw all that we did, and so do we. `before` is what was said until then.
+  (sig finished! (Fn [(Ref Tls) (Ref (Array Byte)) (Ref (Array Byte))] (Array Byte)))
+  (defn finished! [t s before]
+    (let [proof (fn [k hash] (Hmac.of &(label (Keys.secret k) "finished" &(nothing) 32) hash)) want (proof (Tls.receive t) before)]
+      (if (or (/= (Array.length s) 36) (not (Bits.same &want 0 s 4 32))) (do (over! t) (nothing))
+        (let [now (script-now t) ours (String.append [20u8 0u8 0u8 32u8] &(proof (Tls.send t) &now)) out (record t &ours 22)]
+          (do (use-keys! (Tls.send t) &(label (Tls.base t) "c ap traffic" &now 32)) (use-keys! (Tls.receive t) &(label (Tls.base t) "s ap traffic" &now 32))
+              (Bits.fill! (Tls.base t)) (Pile.clear! (Tls.script t)) (Tls.set-stage! t 3) out)))))
+
+  ; Whole messages of the handshake that wait in `talk`. What we have to say to them.
+  (sig messages! (Fn [(Ref Tls)] (Array Byte)))
+  (defn messages! [t]
+    (let [talk (Tls.talk t) out (nothing) going true]
+      (do (while going
+            (let [n (if (>= (Pile.count talk) 4) (bit-and (Net.Bytes.get4 (Pile.bytes talk) 0) 0xffffff) 0)]
+              (if (or (is-over t) (or (< (Pile.count talk) 4) (< (Pile.count talk) (+ n 4)))) (set! going false)
+                (let [s (Pile.look talk (+ n 4)) kind (Net.Bytes.get &s 0) before (if (= kind 20) (script-now t) (nothing))]
+                  (do (Pile.drop! talk (+ n 4))
+                      (cond (works t)
+                            (when (= kind 24)      ; new keys, and maybe it wants new ones of us
+                              (let [again (fn [k] (use-keys! k &(label (Keys.secret k) "traffic upd" &(nothing) 32)))]
+                                (do (again (Tls.receive t))
+                                    (when (and (= n 1) (= @(Array.nth &s 4) 1u8)) (do (set! out (String.append out &(record t &[24u8 0u8 0u8 1u8 0u8] 22))) (again (Tls.send t)))))))
+                            (not (Pile.add! (Tls.script t) &s)) (over! t)
+                            (= @(Tls.stage t) 1) (greeted! t &s)
+                            (= kind 20) (set! out (String.append out &(finished! t &s &before)))
+                            ()))))))
+          out)))
+
+  ; Something came in. What was sent goes in `text`, and what this gives has to go out.
+  (sig feed! (Fn [(Ref Tls) (Ref (Array Byte)) (Ref Pile.Pile)] (Array Byte)))
+  (defn feed! [t s text]
+    (let [raw (Tls.raw t) out (nothing) at 0 total (Array.length s) going true]
+      (do (while going
+            (let [size (Int.min (- total at) (Pile.room raw)) more true]
+              (do (Pile.add-part! raw s at size) (set! at (+ at size))
+                  (while more
+                    (let [b (Pile.bytes raw) n (if (>= (Pile.count raw) 5) (Net.Bytes.get2 b 3) 0) kind (Net.Bytes.get b 0)]
+                      (cond (> n 16640) (do (over! t) (set! more false))              ; more than one may be, and than there is room for
+                            (or (is-over t) (or (< (Pile.count raw) 5) (< (Pile.count raw) (+ n 5)))) (set! more false)
+                            (= kind 20) (Pile.drop! raw (+ n 5))
+                            (and (= kind 22) (= @(Tls.stage t) 1))
+                            (do (Pile.add-part! (Tls.talk t) b 5 n) (Pile.drop! raw (+ n 5)) (set! out (String.append out &(messages! t))))
+                            (or (/= kind 23) (< @(Tls.stage t) 2)) (over! t)
+                            (let [k (Tls.receive t)]
+                              (match (Aead.open (Keys.key k) &(nonce k) &(String.slice b 0 5) b 5 n)
+                                (Maybe.Nothing) (over! t)
+                                (Maybe.Just plain)
+                                (let [end (Array.length &plain)]
+                                  (do (Keys.set-count! k (+ @(Keys.count k) 1)) (Pile.drop! raw (+ n 5))
+                                      (while (and (> end 0) (= @(Array.nth &plain (- end 1)) 0u8)) (set! end (- end 1)))
+                                      (let [inner (if (= end 0) 0 (Net.Bytes.get &plain (- end 1)))]
+                                        (cond (= inner 22) (if (Pile.add-part! (Tls.talk t) &plain 0 (- end 1)) (set! out (String.append out &(messages! t))) (over! t))
+                                              (and (= inner 23) (works t)) (when (not (Pile.add-part! text &plain 0 (- end 1))) (over! t))
+                                              (over! t))))))))))
+                  (when (or (is-over t) (= at total)) (set! going false)))))
+          out))))

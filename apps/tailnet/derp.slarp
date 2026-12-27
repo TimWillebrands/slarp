@@ -1,0 +1,84 @@
+; A relay of Tailscale. When two machines cannot reach each other they both connect to one, and it passes on what is for a key.
+; First TLS, then one request of HTTP, and then frames: a byte that says what it is, four with the length, and the rest.
+(include-safe "look.slarp")
+(include-safe "tls.slarp")
+
+(defmodule Derp
+  (deftype Derp [stage Int             ; 0 rests, 1 wants a connection, 2 waits for TLS, 3 for HTTP, 4 for the key of the relay, 5 works
+                 at Int tries Int heard Int
+                 tls Tls.Tls text Pile.Pile out Pile.Pile
+                 relay Int])           ; which region it is, or 0
+  (private frame send! fail!)
+  (def second 1000000)
+  (def silence 130000000)              ; a relay says something each minute
+  (def most 65536)
+  (sig make (Fn [] Derp))
+  (defn make [] (Derp.init 0 0 0 0 (Tls.make) (Pile.make 100000) (Pile.make 300000) 0))
+  (sig works (Fn [(Ref Derp)] Bool))
+  (defn works [d] (= @(Derp.stage d) 5))
+
+  (sig frame (Fn [Int (Ref (Array Byte))] (Array Byte)))
+  (defn frame [kind s] (let [head (Bits.zeros 5)] (do (Net.Bytes.put! &head 0 kind) (Net.Bytes.put4! &head 1 (Array.length s)) (String.append head s))))
+  (sig send! (Fn [(Ref Derp) (Ref (Array Byte))] Unit))
+  (defn send! [d s] (do (when (> (Pile.room (Derp.out d)) (+ 1000 (Array.length s))) (Pile.add! (Derp.out d) &(Tls.seal! (Derp.tls d) s))) ()))
+
+  (sig fail! (Fn [(Ref Derp) (Ref Queue.Queue) (Ptr Byte) Int] Unit))
+  (defn fail! [d news why now]
+    (when (> @(Derp.stage d) 0)
+      (do (Control.say! news &[&(Bits.str "relay: ") &(Bits.str why)])
+          (Derp.set-stage! d 0) (Derp.set-at! d (+ now (bit-shift-left second (Int.min 5 @(Derp.tries d))))) (Derp.set-tries! d (+ @(Derp.tries d) 1)))))
+  (sig down! (Fn [(Ref Derp) (Ref Queue.Queue) Int] Unit))
+  (defn down! [d news now] (fail! d news "the connection ended" now))
+  ; We have another relay now.
+  (sig move! (Fn [(Ref Derp) Int Int] Unit))
+  (defn move! [d relay now]
+    (when (/= relay @(Derp.relay d)) (do (Derp.set-relay! d relay) (Derp.set-stage! d 0) (Derp.set-tries! d 0) (Derp.set-at! d (+ now 1000)))))
+
+  (sig tick! (Fn [(Ref Derp) (Ref Queue.Queue) Int] Unit))
+  (defn tick! [d news now]
+    (cond (= @(Derp.relay d) 0) ()
+          (= @(Derp.stage d) 0) (when (>= now @(Derp.at d))
+                                  (do (Pile.clear! (Derp.text d)) (Pile.clear! (Derp.out d)) (Derp.set-stage! d 1) (Derp.set-at! d (+ now (* 15 second)))))
+          (works d) (when (>= now (+ @(Derp.heard d) silence)) (fail! d news "it is silent" now))
+          (>= now @(Derp.at d)) (fail! d news "no answer" now)
+          ()))
+  (sig moment (Fn [(Ref Derp)] Int))
+  (defn moment [d] (cond (= @(Derp.relay d) 0) Net.never (works d) (+ @(Derp.heard d) silence) @(Derp.at d)))
+
+  (sig up! (Fn [(Ref Derp) (Ref (Array Byte)) (Ref (Fn [] Int))] Unit))
+  (defn up! [d host dice] (do (Pile.add! (Derp.out d) &(Tls.start! (Derp.tls d) host dice)) (Derp.set-stage! d 2)))
+
+  ; For who has this key.
+  (sig carry! (Fn [(Ref Derp) (Ref (Array Byte)) (Ref (Array Byte))] Unit))
+  (defn carry! [d key s] (when (works d) (send! d &(frame 4 &(String.append @key s)))))
+
+  ; Something came in. What is for us goes in `inbox`: 32 bytes for who sent it, and the rest.
+  (sig feed! (Fn [(Ref Derp) (Ref Conf.Conf) (Ref (Array Byte)) (Ref (Array Byte)) (Ref Queue.Queue) (Ref Queue.Queue) (Ref (Array Byte)) (Ref (Fn [] Int)) Int] Unit))
+  (defn feed! [d conf public host inbox news s dice now]
+    (let [answer (Tls.feed! (Derp.tls d) s (Derp.text d)) text (Derp.text d) going true]
+      (do (Pile.add! (Derp.out d) &answer)
+          (Derp.set-heard! d now)
+          (when (and (= @(Derp.stage d) 2) (Tls.works (Derp.tls d)))
+            (do (Derp.set-stage! d 3)
+                (send! d &(Bits.joined &[&(Bits.lines "GET /derp HTTP/1.1\nHost: ") host &(Bits.lines "\nUpgrade: DERP\nConnection: Upgrade\n\n")]))))
+          (when (= @(Derp.stage d) 3)
+            (let [head (Pile.look text 8192) end (String.find &head &(Bits.lines "\n\n") 0)]
+              (when (>= end 0) (if (String.at &head 9 &(Bits.str "101")) (do (Pile.drop! text (+ end 4)) (Derp.set-stage! d 4)) (fail! d news "it does not want us" now)))))
+          (while going
+            (let [b (Pile.bytes text) n (if (>= (Pile.count text) 5) (Net.Bytes.get4 b 1) 0) kind (Net.Bytes.get b 0)]
+              (cond (< @(Derp.stage d) 4) (set! going false)
+                    (> n (+ most 32)) (do (fail! d news "it says something that is too long" now) (set! going false))
+                    (or (< (Pile.count text) 5) (< (Pile.count text) (+ n 5))) (set! going false)
+                    (let [in (String.slice b 5 (+ n 5))]
+                      (do (Pile.drop! text (+ n 5))
+                          (cond (and (= kind 1) (and (= @(Derp.stage d) 4) (>= n 40)))        ; 8 bytes that are always the same, and its key
+                                (let [key (Box.key (Conf.Conf.node conf) &(String.slice &in 8 40)) nonce (Bits.random dice 24)]
+                                  (if (= (Array.length &key) 0) (fail! d news "its key is no good" now)
+                                    (do (send! d &(frame 2 &(Bits.joined &[public &nonce &(Box.seal &key &nonce &(Bits.str "{\"version\":2,\"CanAckPings\":true}"))])))
+                                        (send! d &(frame 7 &[1u8]))                          ; this is the one where others find us
+                                        (Derp.set-stage! d 5) (Derp.set-tries! d 0)
+                                        (Control.say! news &[&(Bits.str "relay: connected to ") host]))))
+                                (and (= kind 5) (> n 32)) (do (Queue.push! inbox &in) ())
+                                (= kind 0x12) (send! d &(frame 0x13 &in))
+                                ()))))))
+          (when (Tls.is-over (Derp.tls d)) (fail! d news "TLS went wrong" now))))))

@@ -1,0 +1,104 @@
+; SHA-256 (FIPS 180-4) and HMAC (RFC 2104) with it. Safe code, the same on SlarpOS and elsewhere.
+(include-safe "../bits.slarp")
+
+(defmodule Sha
+  (private words rounds start turn word block)
+
+  (sig words (Fn [(Ref (Array Int))] (Array UInt32)))
+  (defn words [all] (Array.map all (fn [n] (cast UInt32 @n))))
+
+  (sig rounds (Fn [] (Array UInt32)))
+  (defn rounds []
+    (words &[0x428a2f98 0x71374491 0xb5c0fbcf 0xe9b5dba5 0x3956c25b 0x59f111f1 0x923f82a4 0xab1c5ed5
+     0xd807aa98 0x12835b01 0x243185be 0x550c7dc3 0x72be5d74 0x80deb1fe 0x9bdc06a7 0xc19bf174
+     0xe49b69c1 0xefbe4786 0x0fc19dc6 0x240ca1cc 0x2de92c6f 0x4a7484aa 0x5cb0a9dc 0x76f988da
+     0x983e5152 0xa831c66d 0xb00327c8 0xbf597fc7 0xc6e00bf3 0xd5a79147 0x06ca6351 0x14292967
+     0x27b70a85 0x2e1b2138 0x4d2c6dfc 0x53380d13 0x650a7354 0x766a0abb 0x81c2c92e 0x92722c85
+     0xa2bfe8a1 0xa81a664b 0xc24b8b70 0xc76c51a3 0xd192e819 0xd6990624 0xf40e3585 0x106aa070
+     0x19a4c116 0x1e376c08 0x2748774c 0x34b0bcb5 0x391c0cb3 0x4ed8aa4a 0x5b9cca4f 0x682e6ff3
+     0x748f82ee 0x78a5636f 0x84c87814 0x8cc70208 0x90befffa 0xa4506ceb 0xbef9a3f7 0xc67178f2]))
+
+  (sig start (Fn [] (Array UInt32)))
+  (defn start []
+    (words &[0x6a09e667 0xbb67ae85 0x3c6ef372 0xa54ff53a 0x510e527f 0x9b05688c 0x1f83d9ab 0x5be0cd19]))
+
+  (sig turn (Fn [UInt32 UInt32] UInt32))
+  (defn turn [x n] (bit-or (bit-shift-right x n) (bit-shift-left x (- 32u32 n))))
+
+  ; Four bytes, the first one the highest.
+  (sig word (Fn [(Ref (Array Byte)) Int] UInt32))
+  (defn word [s i]
+    (bit-or (bit-or (bit-shift-left (cast UInt32 @(Array.nth s i)) 24u32) (bit-shift-left (cast UInt32 @(Array.nth s (+ i 1))) 16u32))
+            (bit-or (bit-shift-left (cast UInt32 @(Array.nth s (+ i 2))) 8u32) (cast UInt32 @(Array.nth s (+ i 3))))))
+
+  ; Work the 64 bytes of s from `at` on into h. w is room for 64 words, so that this allocates nothing.
+  (sig block (Fn [(Ref (Array UInt32)) (Ref (Array UInt32)) (Ref (Array UInt32)) (Ref (Array Byte)) Int] Unit))
+  (defn block [h k w s at]
+    (let [a0 @(Array.nth h 0) b0 @(Array.nth h 1) c0 @(Array.nth h 2) d0 @(Array.nth h 3)
+          e0 @(Array.nth h 4) f0 @(Array.nth h 5) g0 @(Array.nth h 6) h0 @(Array.nth h 7)
+          a a0 b b0 c c0 d d0 e e0 f f0 g g0 z h0]
+      (do (for [i 0 16] (Array.aset! w i (word s (+ at (* 4 i)))))
+          (for [i 16 64]
+            (let [x @(Array.nth w (- i 15)) y @(Array.nth w (- i 2))
+                  s0 (bit-xor (bit-xor (turn x 7u32) (turn x 18u32)) (bit-shift-right x 3u32))
+                  s1 (bit-xor (bit-xor (turn y 17u32) (turn y 19u32)) (bit-shift-right y 10u32))]
+              (Array.aset! w i (+ (+ @(Array.nth w (- i 16)) s0) (+ @(Array.nth w (- i 7)) s1)))))
+          (for [i 0 64]
+            (let [s1 (bit-xor (bit-xor (turn e 6u32) (turn e 11u32)) (turn e 25u32))
+                  choice (bit-xor (bit-and e f) (bit-and (bit-not e) g))
+                  one (+ (+ (+ z s1) (+ choice @(Array.nth k i))) @(Array.nth w i))
+                  s0 (bit-xor (bit-xor (turn a 2u32) (turn a 13u32)) (turn a 22u32))
+                  most (bit-xor (bit-xor (bit-and a b) (bit-and a c)) (bit-and b c))]
+              (do (set! z g) (set! g f) (set! f e) (set! e (+ d one))
+                  (set! d c) (set! c b) (set! b a) (set! a (+ one (+ s0 most))))))
+          (Array.aset! h 0 (+ a0 a)) (Array.aset! h 1 (+ b0 b)) (Array.aset! h 2 (+ c0 c)) (Array.aset! h 3 (+ d0 d))
+          (Array.aset! h 4 (+ e0 e)) (Array.aset! h 5 (+ f0 f)) (Array.aset! h 6 (+ g0 g)) (Array.aset! h 7 (+ h0 z)))))
+
+  ; The 32 bytes that go with all of these texts, one after the other. There is no copy of a long one.
+  (sig of-all (Fn [(Ref (Array (Ref (Array Byte))))] (Array Byte)))
+  (defn of-all [texts]
+    (let [h (start) k (rounds) w (Array.map &(Array.range 0 64) (fn [i] 0u32)) total 0 part (the (Array Byte) [])
+          out (the (Array Byte) [])]
+      (do (foreach [r texts]
+            (let [s @r n (Array.length s) i 0]
+              (do (set! total (+ total n))
+                  (while (and (< i n) (/= (Array.length &part) 0))         ; first fill what was left over
+                    (do (set! part (Array.push-back part @(Array.nth s i)))
+                        (set! i (+ i 1))
+                        (when (= (Array.length &part) 64) (do (block &h &k &w &part 0) (set! part (the (Array Byte) []))))))
+                  (while (<= (+ i 64) n) (do (block &h &k &w s i) (set! i (+ i 64))))
+                  (while (< i n) (do (set! part (Array.push-back part @(Array.nth s i))) (set! i (+ i 1)))))))
+          (set! part (Array.push-back part (cast Byte 0x80)))
+          (while (/= (mod (Array.length &part) 64) 56) (set! part (Array.push-back part 0u8)))
+          (for [i 0 8] (set! part (Array.push-back part (cast Byte (bit-shift-right (* total 8) (- 56 (* 8 i)))))))
+          (for [i 0 (/ (Array.length &part) 64)] (block &h &k &w &part (* 64 i)))
+          (foreach [x &h]
+            (for [i 0 4] (set! out (Array.push-back out (cast Byte (bit-shift-right @x (cast UInt32 (- 24 (* 8 i)))))))))
+          out)))
+
+  (sig of (Fn [(Ref (Array Byte))] (Array Byte)))
+  (defn of [s] (of-all &[s])))
+
+(defmodule Hmac
+  (private padded)
+
+  ; The key, as a block of 64 bytes, with this in each byte.
+  (sig padded (Fn [(Ref (Array Byte)) Byte] (Array Byte)))
+  (defn padded [key with]
+    (let [k (if (> (Array.length key) 64) (Sha.of key) @key)]
+      (Array.map &(Array.range 0 64)
+        (let [k &k] (fn [i] (bit-xor with (if (< @i (Array.length k)) @(Array.nth k @i) 0u8)))))))
+
+  ; Of all of these texts, one after the other.
+  (sig of-all (Fn [(Ref (Array Byte)) (Ref (Array (Ref (Array Byte))))] (Array Byte)))
+  (defn of-all [key texts]
+    (let [in (padded key (cast Byte 0x36)) out (padded key (cast Byte 0x5c)) list [&in]]
+      (do (foreach [t texts] (set! list (Array.push-back list @t)))
+          (let [inner (Sha.of-all &list)] (Sha.of-all &[&out &inner])))))
+
+  (sig of (Fn [(Ref (Array Byte)) (Ref (Array Byte))] (Array Byte)))
+  (defn of [key s] (of-all key &[s]))
+
+  ; Is it the same? This takes as long for a wrong one, wherever that goes wrong, so nobody can find it byte by byte.
+  (sig same (Fn [(Ref (Array Byte)) (Ref (Array Byte))] Bool))
+  (defn same [a b] (and (= (Array.length a) (Array.length b)) (Bits.same a 0 b 0 (Array.length a)))))

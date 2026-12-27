@@ -4,6 +4,7 @@
 (include "process.slarp")
 (include "test.slarp")
 (include "core/pack.slarp")
+(include "../modules/unix.slarp")
 
 (defn str [c] (String.from-cstr c))
 (defmacro c-str [s] `(Array.unsafe-raw &(Array.push-back @%s 0u8)))      ; for C, as long as the expression around it
@@ -42,9 +43,7 @@
 (defn build-programs []
   (let [all (programs)
         started (Array.map &all (fn [file] (Command.start &(sh ./slarp com @file -o (built file) --target slarpos) 0 1 -1)))]
-    (do (foreach [pids &started] (must (Command.wait pids)))
-        ; What bin/native puts under each program that it makes.
-        (must (run ./slarp com "slarpos/lib/start.slarp" -o "build/slarpos/start" --target slarpos)))))
+    (foreach [pids &started] (must (Command.wait pids)))))
 
 ; ---- the key: who has it may do everything on a SlarpOS that has the same one. It never leaves this machine but in an image
 
@@ -54,15 +53,7 @@
             (Array.reduce &(String.slice s 0 64) true
                           (fn [yes b] (and yes (or (and (>= @b \0) (<= @b \9)) (and (>= @b \a) (<= @b \f)))))))))
 
-(def raw (static Byte 32))
-(defn new-key []
-  (let [fd (file-open "/dev/urandom") n (c-read fd raw 32) hex (str "0123456789abcdef") key (str "")]
-    (do (os-close fd)
-        (when (/= n 32) (stop-with &[(str "cannot read /dev/urandom")]))
-        (for [i 0 64]
-          (let [b (Byte.to-int (Pointer.get raw (/ i 2)))]
-            (set! key (Array.push-back key @(Array.nth &hex (if (= (mod i 2) 0) (/ b 16) (mod b 16)))))))
-        (Array.push-back key \newline))))
+(defn new-key [] (Array.push-back (Bits.hex &(Unix.random 32)) \newline))
 
 ; ~/.slarpos/key, or what SLARPOS_KEY says. It is made if it is not there, for nobody else to read.
 (defn key []
@@ -80,6 +71,15 @@
             (String.print &path) (println "")
             made)))))
 
+; ---- a tailnet: who the machine is there, if it is on one. That is as secret as the key
+
+; ~/.slarpos/tailnet, or what SLARPOS_TAILNET says.
+(defn tailnet-path []
+  (let [other (str (env-get "SLARPOS_TAILNET"))] (if (> (Array.length &other) 0) other (String.append (str (env-get "HOME")) &(str "/.slarpos/tailnet")))))
+; Make that file, and let the machine in. The key is made first, as that makes the folder.
+(defn tailnet [name server]
+  (do (key) (Command.run (sh ./apps/tailnet/login.slarp (tailnet-path) @name @server))))
+
 ; When this was made and from what, to see which one answers.
 (defn version []
   (match (Command.output (pipe (sh date -u "+%Y-%m-%d %H:%M:%S") (sh tr "\n" " ")))
@@ -91,18 +91,19 @@
 ; The files that the system starts with, but not the key.
 (defn files []
   (let [all (str "")]
-    (do (foreach [folder &(lines &(output (sh sh -c "find apps examples std src tests slarpos -type d | sed 's|^slarpos/etc|etc|; s|$|/|' | sort; echo bin/; echo boot/; echo lib/; echo tmp/")))]
+    (do (foreach [folder &(lines &(output (sh sh -c "find apps examples modules std src runtime tests slarpos -type d | sed 's|^slarpos/etc|etc|; s|$|/|' | sort; echo bin/; echo boot/; echo lib/; echo tmp/")))]
           (set! all (Pack.file all folder &(str ""))))
         (foreach [file &(programs)]
           (let [name (short file)]
             (set! all (Pack.file all &(if (String.= &name &(str "init")) @&name (String.append (str "bin/") &name))
                                  &(contents &(built file))))))
-        (set! all (Pack.file all &(str "lib/start") &(contents &(str "build/slarpos/start"))))
+        ; What bin/native puts next to each program that it makes.
+        (set! all (Pack.file all &(str "lib/runtime.mlir") &(output (sh ./slarp mlir "runtime/slarpos.slarp"))))
         ; What an image of it needs, when one is made there.
         (set! all (Pack.file all &(str "boot/kernel") &(contents &(str "build/slarpos/kernel"))))
         (set! all (Pack.file all &(str "etc/version") &(version)))
         ; The sources too, so that it can make its own programs.
-        (foreach [file &(lines &(output (sh find "apps" "examples" "std" "src" "tests" "slarpos" -type f)))]
+        (foreach [file &(lines &(output (sh find "apps" "examples" "modules" "std" "src" "runtime" "tests" "slarpos" -type f)))]
           (when (not (String.at file (- (Array.length file) 3) &(str ".md")))
             (set! all (Pack.file all &(if (String.at file 0 &(str "slarpos/etc/")) (String.slice file 8 (Array.length file)) @file)
                                  &(contents file)))))
@@ -141,6 +142,8 @@ enable_gic=1
 enable_uart=1
 # A picture also without a screen, so that one can be put in later.
 hdmi_force_hotplug=1
+# A Pi 4 has two ports for a screen, and SlarpOS draws on the one where a screen answers, or on both.
+max_framebuffers=2
 disable_splash=1
 # MB for the video core. The rest is for SlarpOS.
 gpu_mem=76
@@ -156,10 +159,13 @@ kernel_watchdog_timeout=15
 
 ; Put in this folder what goes on the boot partition of a card. `fresh`: it is a card with nothing else on it. Without that,
 ; Linux is on it too, and nothing that it uses is touched.
-; The image has two minutes: if nobody with the key was there by then, the machine starts again.
+; The image has two minutes: if nobody with the key was there by then, and it is not on a tailnet either, the machine starts again.
+; Only this image has etc/tailnet: two machines cannot be the same one, so what runs in the emulator is not on it.
 (defn card [folder fresh]
   (let [kernel (contents &(str "build/slarpos/kernel"))
-        all (Pack.file (contents &(str "build/slarpos/files")) &(str "etc/alone") &(str "120\n"))]
+        alone (Pack.file (contents &(str "build/slarpos/files")) &(str "etc/alone") &(str "120\n")) who (read-file (c-str &(tailnet-path)))
+        joins (match-ref &who (Maybe.Just _) true (Maybe.Nothing) false)
+        all (match who (Maybe.Just text) (Pack.file alone &(str "etc/tailnet") &text) (Maybe.Nothing) alone)]
     (do (when (not (is-there folder ".")) (stop-with &[(str "there is no folder ") @folder]))
         (when (and fresh (is-there folder "config.txt"))
           (when (not (String.= &(contents &(String.append @folder &(str "/config.txt"))) &(config)))
@@ -174,13 +180,14 @@ kernel_watchdog_timeout=15
           (do (write-in folder "tryboot.txt" &(config))
               (println "On the Pi, with these two next to its own config.txt: sudo reboot '0 tryboot'
 That starts SlarpOS once. After any restart it is Linux again.")))
-        (println "The key is in the image: whoever has that can do everything on this machine."))))
+        (println "The key is in the image: whoever has that can do everything on this machine.")
+        (when joins (do (print "So is who it is on your tailnet, from ") (String.print &(tailnet-path)) (println ": use this image for one machine only."))))))
 
 ; ------------------------------------------------------------ tests
 
 ; Programs of tests/ that need what SlarpOS does not have: other programs of the system, or more of C.
 (defn elsewhere []
-  (lines &(str "cache\ncapabilities\ncommands\nfreestanding\nnumbers\noutside\nprocess\nresults\nsafe")))
+  (lines &(str "capabilities\ncommands\nfreestanding\nnumbers\noutside\nprocess\nresults\nsafe")))
 
 ; Where the last line of this text starts.
 (defn last-line [text]
@@ -209,7 +216,7 @@ That starts SlarpOS once. After any restart it is Linux again.")))
 
 ; The tests of what goes over the network, and of the parts of Pond that do not draw. They need no machine: the wire and the clock are values. app-test is only for macOS.
 (defn on-the-wire []
-  (lines &(output (sh sh -c "ls slarpos/tests/net/*-test.slarp slarpos/tests/remote/protocol.slarp slarpos/tests/pond/*-test.slarp | if [ $(uname) = Darwin ]; then cat; else grep -v app-test; fi"))))
+  (lines &(output (sh sh -c "ls modules/tests/*-test.slarp modules/tests/net/*-test.slarp slarpos/tests/net/*-test.slarp slarpos/tests/remote/protocol.slarp slarpos/tests/pond/*-test.slarp apps/tailnet/tests/*.slarp | if [ $(uname) = Darwin ]; then cat; else grep -v app-test; fi"))))
 
 ; Those and all sessions, or only those with one of these words in their name.
 (defn test [words]
@@ -250,7 +257,11 @@ That starts SlarpOS once. After any restart it is Linux again.")))
             With words, only those with one of them in their name
   card DIR [fresh]
             write in the folder DIR what a real Raspberry Pi 4 starts from, next to the
-            Linux that is there, or with `fresh` on a card without anything
+            Linux that is there, or with `fresh` on a card without anything.
+            If there is a ~/.slarpos/tailnet, the machine is on that tailnet when it starts
+  tailnet [NAME [SERVER]]
+            let a machine in on your tailnet, and make ~/.slarpos/tailnet for it. You have to
+            log in for that. It is called slarpos if you do not say how
 ")
       (exit 2)))
 
@@ -261,5 +272,7 @@ That starts SlarpOS once. After any restart it is Linux again.")))
           (is "serial") (do (build) (Command.run (machine false)))
           (and (is "card") (or (= argc 3) (and (= argc 4) (cstr= (Pointer.get argv 3) "fresh"))))
           (do (build) (card &(str (Pointer.get argv 2)) (= argc 4)) 0)
+          (and (is "tailnet") (<= argc 4))
+          (tailnet &(str (if (> argc 2) (Pointer.get argv 2) "slarpos")) &(str (if (> argc 3) (Pointer.get argv 3) "controlplane.tailscale.com")))
           (is "test") (do (build) (test &(Array.map &(Array.range 2 (Int.max argc 2)) (fn [i] (str (Pointer.get argv @i))))))
           (do (usage) 2))))

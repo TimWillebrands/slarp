@@ -3889,7 +3889,7 @@ ___
 
 ## Asm
 
-The compiler counts the operands. Whether the instructions exist is for LLVM to say.
+The compiler counts the operands. Whether the instructions exist is for the assembler in the back end to say.
 
 ```clojure
 (defn main [] ___)

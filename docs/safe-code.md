@@ -181,7 +181,7 @@ These are allowed, although they may look unsafe:
 | --- | --- |
 | `Pointer.address` | A number. Nothing in safe code makes a pointer of it again |
 | `Array.nth`, `Array.aset`, `Array.aset!`, `Array.push-back`, `Array.length` | They check the index, and own what they hold |
-| `/` and `mod` | In safe code they stop the program when they divide by 0, or the smallest number of a signed type by -1. Without that, LLVM could do anything at all, such as skip a check that comes later |
+| `/` and `mod` | In safe code they stop the program when they divide by 0, or the smallest number of a signed type by -1. In trusted code nothing looks at that |
 | Other arithmetic, comparing, `cast`, the `bit-` operators | Numbers only. Every result is defined |
 | `let`, `if`, `match`, `while`, `fn`, `set!`, `replace!` and the rest | [Ownership](ownership.md) is checked as everywhere |
 | `the` | Says a type, and does not change one |

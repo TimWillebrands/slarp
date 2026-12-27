@@ -1,0 +1,80 @@
+; SHA-256, for the signature that macOS wants in a program.
+(defmodule Native.Sha
+  (use Text)
+  (def round-constants (static Int 64))
+  (def words (static Int 64))
+  (def state (static Int 8))
+  (def block (static Byte 128))
+
+  ; The first 32 bits behind the point of the square and the cube roots of the first primes, as the standard has them.
+  (sig prepare (Fn [] Unit))
+  (defn prepare []
+    (let [p 2 n 0]
+      (while (< n 64)
+        (do (when (is-prime p) (do (Pointer.set! round-constants n (bit-and (root p 3) 0xFFFFFFFF)) (set! n (+ n 1))))
+            (set! p (+ p 1))))))
+  (sig is-prime (Fn [Int] Bool))
+  (defn is-prime [p] (let [d 2 yes true] (do (while (and yes (<= (* d d) p)) (do (when (= (mod p d) 0) (set! yes false)) (set! d (+ d 1)))) yes)))
+  ; The root of p, times 2^32: bit by bit from the top. `power` is 2 or 3.
+  (sig root (Fn [Int Int] Int))
+  (defn root [p power]
+    (let [x 0 bit (bit-shift-left 1 36)]
+      (do (while (> bit 0) (do (when (fits (+ x bit) p power) (set! x (+ x bit))) (set! bit (bit-shift-right bit 1)))) x)))
+  ; Is x^power at most p * 2^(32 * power)? In parts of 32 bits, as it has up to 111.
+  (sig fits (Fn [Int Int Int] Bool))
+  (defn fits [x p power]
+    (let [a (bit-and x 0xFFFFFFFF) b (bit-shift-right x 32)
+          low (* (cast UInt64 a) (cast UInt64 a)) middle (+ (* 2 (* a b)) (cast Int (bit-shift-right low 32u64)))
+          s0 (cast Int (bit-and low 4294967295u64)) s1 (bit-and middle 0xFFFFFFFF) s2 (+ (* b b) (bit-shift-right middle 32))]
+      (if (= power 2)
+        (or (< s2 p) (all-of (= s2 p) (= s1 0) (= s0 0)))
+        (let [t0 (* (cast UInt64 s0) (cast UInt64 a))
+              t1 (+ (* (cast UInt64 s1) (cast UInt64 a)) (bit-shift-right t0 32u64))
+              u1 (+ (* s0 b) (cast Int (bit-and t1 4294967295u64)))
+              t2 (+ (+ (* s2 a) (* s1 b)) (+ (cast Int (bit-shift-right t1 32u64)) (bit-shift-right u1 32)))
+              t3 (+ (* s2 b) (bit-shift-right t2 32))]
+          (or (< t3 p) (all-of (= t3 p) (= (bit-and t2 0xFFFFFFFF) 0) (= (bit-and u1 0xFFFFFFFF) 0) (= (bit-and t0 4294967295u64) 0u64)))))))
+
+  (sig turn (Fn [Int Int] Int))
+  (defn turn [x n] (bit-and (bit-or (bit-shift-right x n) (bit-shift-left x (- 32 n))) 0xFFFFFFFF))
+
+  (sig mix (Fn [(Ptr Byte)] Unit))
+  (defn mix [from]
+    (let [i 0 a (Pointer.get state 0) b (Pointer.get state 1) c (Pointer.get state 2) d (Pointer.get state 3)
+          e (Pointer.get state 4) f (Pointer.get state 5) g (Pointer.get state 6) h (Pointer.get state 7)
+          byte (fn [i] (cast Int (Pointer.get from i))) add (fn [i x] (Pointer.set! state i (bit-and (+ (Pointer.get state i) x) 0xFFFFFFFF)))]
+      (do (while (< i 16)
+            (do (Pointer.set! words i (bit-or (bit-or (bit-shift-left (byte (* 4 i)) 24) (bit-shift-left (byte (+ (* 4 i) 1)) 16))
+                                              (bit-or (bit-shift-left (byte (+ (* 4 i) 2)) 8) (byte (+ (* 4 i) 3)))))
+                (set! i (+ i 1))))
+          (while (< i 64)
+            (let [x (Pointer.get words (- i 15)) y (Pointer.get words (- i 2))]
+              (do (Pointer.set! words i
+                    (bit-and (+ (+ (Pointer.get words (- i 16)) (bit-xor (bit-xor (turn x 7) (turn x 18)) (bit-shift-right x 3)))
+                                (+ (Pointer.get words (- i 7)) (bit-xor (bit-xor (turn y 17) (turn y 19)) (bit-shift-right y 10)))) 0xFFFFFFFF))
+                  (set! i (+ i 1)))))
+          (set! i 0)
+          (while (< i 64)
+            (let [t (+ (+ (+ h (bit-xor (bit-xor (turn e 6) (turn e 11)) (turn e 25))) (bit-xor (bit-and e f) (bit-and (bit-xor e 0xFFFFFFFF) g)))
+                       (+ (Pointer.get round-constants i) (Pointer.get words i)))
+                  u (+ (bit-xor (bit-xor (turn a 2) (turn a 13)) (turn a 22)) (bit-xor (bit-xor (bit-and a b) (bit-and a c)) (bit-and b c)))]
+              (do (set! h g) (set! g f) (set! f e) (set! e (bit-and (+ d t) 0xFFFFFFFF))
+                  (set! d c) (set! c b) (set! b a) (set! a (bit-and (+ t u) 0xFFFFFFFF))
+                  (set! i (+ i 1)))))
+          (add 0 a) (add 1 b) (add 2 c) (add 3 d) (add 4 e) (add 5 f) (add 6 g) (add 7 h))))
+
+  ; Put the hash of these bytes at the end of the file.
+  (sig put (Fn [(Ptr Byte) Int] Unit))
+  (defn put [from size]
+    (let [i 0 n 0 p 2]
+      (do (while (< n 8) (do (when (is-prime p) (do (Pointer.set! state n (bit-and (root p 2) 0xFFFFFFFF)) (set! n (+ n 1)))) (set! p (+ p 1))))
+          (while (<= (+ i 64) size) (do (mix (Pointer.add from i)) (set! i (+ i 64))))
+          (set! n 0)
+          (while (< n 128) (do (Pointer.set! block n (cond (< (+ i n) size) (Pointer.get from (+ i n)) (= (+ i n) size) 128u8 0u8)) (set! n (+ n 1))))
+          (let [last (if (< (- size i) 56) 64 128)]
+            (do (set! n 0)
+                (while (< n 8) (do (Pointer.set! block (- last (+ n 1)) (cast Byte (bit-shift-right (* 8 size) (* 8 n)))) (set! n (+ n 1))))
+                (mix block)
+                (when (= last 128) (mix (Pointer.add block 64)))))
+          (set! n 0)
+          (while (< n 8) (do (File.big (Pointer.get state n)) (set! n (+ n 1))))))))

@@ -1,0 +1,75 @@
+; Where are we, and where are the others? Two small languages over UDP: STUN for the
+; address that the world sees us with, and disco, with which Tailscale finds out how two machines can reach each other.
+(include-safe "../../modules/net/bytes.slarp")
+(include-safe "guard.slarp")
+(include-safe "../../modules/crypto/salsa.slarp")
+
+(defmodule Stun
+  (def cookie 0x2112a442)
+  (sig crc (Fn [(Ref (Array Byte))] Int))
+  (defn crc [s]
+    (let [c 0xffffffff]
+      (do (foreach [b s] (do (set! c (bit-xor c (cast Int @b))) (for [k 0 8] (set! c (bit-xor (bit-shift-right c 1) (if (= (bit-and c 1) 1) 0xedb88320 0))))))
+          (bit-xor c 0xffffffff))))
+  ; A question, with 12 bytes that come back in the answer. The relays of Tailscale only answer who says to be one of them.
+  (sig question (Fn [(Ref (Array Byte))] (Array Byte)))
+  (defn question [id]
+    (let [s (Bits.zeros 40)]
+      (do (Net.Bytes.put4! &s 0 0x00010014) (Net.Bytes.put4! &s 4 cookie) (Bits.copy! &s 8 id 0 12)
+          (Net.Bytes.put4! &s 20 0x80220008) (Bits.copy! &s 24 &(Bits.str "tailnode") 0 8)
+          (Net.Bytes.put4! &s 32 0x80280004) (Net.Bytes.put4! &s 36 (bit-xor (crc &(String.slice &s 0 32)) 0x5354554e))
+          s)))
+  (sig is (Fn [(Ref (Array Byte))] Bool))
+  (defn is [s] (and (>= (Array.length s) 20) (and (= (Net.Bytes.get2 s 0) 0x0101) (= (Net.Bytes.get4 s 4) cookie))))
+  ; Who we are for the other side: the address and 2^32 times the port, or 0.
+  (sig answer (Fn [(Ref (Array Byte))] Int))
+  (defn answer [s]
+    (let [i 20 found 0 n (Int.min (Array.length s) (+ 20 (Net.Bytes.get2 s 2)))]
+      (do (while (<= (+ i 4) n)
+            (let [kind (Net.Bytes.get2 s i) size (Net.Bytes.get2 s (+ i 2))]
+              (do (when (and (= kind 0x0020) (and (>= size 8) (and (<= (+ i 12) n) (= (Net.Bytes.get s (+ i 5)) 1))))
+                    (set! found (bit-or (bit-shift-left (bit-xor (Net.Bytes.get2 s (+ i 6)) 0x2112) 32) (bit-xor (Net.Bytes.get4 s (+ i 8)) cookie))))
+                  (set! i (+ i (+ 4 (bit-and (+ size 3) (bit-not 3))))))))
+          found))))
+
+(defmodule Disco
+  (private magic box-of!)
+  (defn magic [] [(cast Byte 0x54) (cast Byte 0x53) (cast Byte 0xf0) (cast Byte 0x9f) (cast Byte 0x92) (cast Byte 0xac)])
+  (def ping 1)
+  (def pong 2)
+  (def call 3)
+  (sig is (Fn [(Ref (Array Byte))] Bool))
+  (defn is [s] (and (>= (Array.length s) 80) (String.at s 0 &(magic))))
+  ; What seals between us and this one. It takes long to work out, so that is done once.
+  (sig box-of! (Fn [(Ref Conf.Conf) (Ref Peer.Peer)] (Array Byte)))
+  (defn box-of! [conf p]
+    (do (when (not @(Peer.Peer.boxed p))
+          (let [k (Box.key (Conf.Conf.disco conf) (Peer.Peer.disco p))]
+            (do (if (= (Array.length &k) 32) (Bits.copy! (Peer.Peer.box p) 0 &k 0 32) (Bits.fill! (Peer.Peer.box p))) (Peer.Peer.set-boxed! p true))))
+        @(Peer.Peer.box p)))
+  (sig seal! (Fn [(Ref Conf.Conf) (Ref (Array Byte)) (Ref Peer.Peer) (Ref (Array Byte)) (Ref (Fn [] Int))] (Array Byte)))
+  (defn seal! [conf public p text dice]
+    (let [k (box-of! conf p)]
+      (if (Bits.is-zero &k) (the (Array Byte) []) (let [nonce (Bits.random dice 24)] (Bits.joined &[&(magic) public &nonce &(Box.seal &k &nonce text)])))))
+  ; From which peer it is, or -1, and what it says.
+  (deftype Heard [peer Int text (Array Byte)])
+  (sig open! (Fn [(Ref Conf.Conf) (Ref Map.Map) (Ref (Array Byte))] Heard))
+  (defn open! [conf m s]
+    (let [i (Map.by-disco m s 6)]
+      (if (< i 0) (Heard.init -1 (the (Array Byte) []))
+        (let [k (box-of! conf (Map.peer m i))]
+          (match (if (Bits.is-zero &k) (Maybe.Nothing) (Box.open &k s 38 62))
+            (Maybe.Nothing) (Heard.init -1 (the (Array Byte) []))
+            (Maybe.Just text) (Heard.init (if (< (Array.length &text) 2) -1 i) text))))))
+
+  (sig ping-text (Fn [(Ref (Array Byte)) Int (Ref (Array Byte))] (Array Byte)))
+  (defn ping-text [id which node]
+    (let [s (Bits.joined &[&[1u8 0u8] id node])] (do (Array.aset! &s 13 (cast Byte which)) s)))
+  ; An address of IPv4 as they write it: 16 bytes, and 2 for the port.
+  (sig address (Fn [Int Int] (Array Byte)))
+  (defn address [ip port] (let [s (Bits.zeros 18)] (do (Net.Bytes.put2! &s 10 0xffff) (Net.Bytes.put4! &s 12 ip) (Net.Bytes.put2! &s 16 port) s)))
+  (sig pong-text (Fn [(Ref (Array Byte)) Int Int] (Array Byte)))
+  (defn pong-text [question ip port] (Bits.joined &[&[2u8 0u8] &(String.slice question 2 14) &(address ip port)]))
+  (sig call-text (Fn [(Ref Me.Me)] (Array Byte)))
+  (defn call-text [me]
+    (Bits.joined &[&[3u8 0u8] &(address @(Me.Me.local me) @(Me.Me.port me)) &(if (= @(Me.Me.public me) 0) (the (Array Byte) []) (address @(Me.Me.public me) @(Me.Me.public-port me)))])))

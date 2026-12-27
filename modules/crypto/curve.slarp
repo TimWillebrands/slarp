@@ -1,0 +1,88 @@
+; X25519 (RFC 7748): what two can work out, each from a secret of its own and the public key of the other.
+; A number is 16 parts of 16 bits, as in TweetNaCl. It takes the same steps for each secret.
+(include-safe "../bits.slarp")
+
+(defmodule Curve
+  (private zero carry! choose! pack unpack add! sub! times! invert!)
+  (sig zero (Fn [Int] (Array Int)))
+  (defn zero [first] (Array.map &(Array.range 0 16) (fn [i] (if (= @i 0) first 0))))
+
+  (sig carry! (Fn [(Ref (Array Int))] Unit))
+  (defn carry! [o]
+    (let [c 0]
+      (do (for [i 0 16]
+            (let [n (+ @(Array.nth o i) c)] (do (set! c (bit-shift-right n 16)) (Array.aset! o i (bit-and n 0xffff)))))
+          (Array.aset! o 0 (+ @(Array.nth o 0) (* 38 c))))))
+
+  ; Swap them if b is 1, and do as much if it is 0.
+  (sig choose! (Fn [(Ref (Array Int)) (Ref (Array Int)) Int] Unit))
+  (defn choose! [p q b]
+    (let [mask (- 0 b)]
+      (for [i 0 16]
+        (let [t (bit-and mask (bit-xor @(Array.nth p i) @(Array.nth q i)))]
+          (do (Array.aset! p i (bit-xor @(Array.nth p i) t)) (Array.aset! q i (bit-xor @(Array.nth q i) t)))))))
+
+  (sig pack (Fn [(Ref (Array Int))] (Array Byte)))
+  (defn pack [n]
+    (let [t @n m (zero 0) out (Bits.zeros 32)]
+      (do (carry! &t) (carry! &t) (carry! &t)
+          (for [round 0 2]                 ; minus 2^255 - 19, as long as that is not below 0
+            (let [borrow 0]
+              (do (for [i 0 16]
+                    (let [x (- (- @(Array.nth &t i) (cond (= i 0) 0xffed (= i 15) 0x7fff 0xffff)) borrow)]
+                      (do (set! borrow (bit-and (bit-shift-right x 16) 1)) (Array.aset! &m i (if (= i 15) x (bit-and x 0xffff))))))
+                  (choose! &t &m (- 1 borrow)))))
+          (for [i 0 16] (Bits.put! &out (* 2 i) 2 @(Array.nth &t i)))
+          out)))
+  (sig unpack (Fn [(Ref (Array Byte))] (Array Int)))
+  (defn unpack [s]
+    (Array.map &(Array.range 0 16)
+      (fn [i] (bit-and (+ (cast Int @(Array.nth s (* 2 @i))) (* 256 (cast Int @(Array.nth s (+ 1 (* 2 @i))))))
+                       (if (= @i 15) 0x7fff 0xffff)))))
+
+  (sig add! (Fn [(Ref (Array Int)) (Ref (Array Int)) (Ref (Array Int))] Unit))
+  (defn add! [o a b] (for [i 0 16] (Array.aset! o i (+ @(Array.nth a i) @(Array.nth b i)))))
+  (sig sub! (Fn [(Ref (Array Int)) (Ref (Array Int)) (Ref (Array Int))] Unit))
+  (defn sub! [o a b] (for [i 0 16] (Array.aset! o i (- @(Array.nth a i) @(Array.nth b i)))))
+
+  ; t is room for 31 numbers. o can be a or b.
+  (sig times! (Fn [(Ref (Array Int)) (Ref (Array Int)) (Ref (Array Int)) (Ref (Array Int))] Unit))
+  (defn times! [t o a b]
+    (do (for [i 0 31] (Array.aset! t i 0))
+        (for [i 0 16]
+          (let [x @(Array.nth a i)]
+            (for [j 0 16] (Array.aset! t (+ i j) (+ @(Array.nth t (+ i j)) (* x @(Array.nth b j)))))))
+        (for [i 0 16] (Array.aset! o i (+ @(Array.nth t i) (if (< i 15) (* 38 @(Array.nth t (+ i 16))) 0))))
+        (carry! o) (carry! o)))
+
+  (sig invert! (Fn [(Ref (Array Int)) (Ref (Array Int))] Unit))
+  (defn invert! [t x]
+    (let [first @x]
+      (for [i 0 254] (do (times! t x x x) (when (and (/= i 251) (/= i 249)) (times! t x x &first))))))
+
+  (sig times (Fn [(Ref (Array Byte)) (Ref (Array Byte))] (Array Byte)))
+  (defn times [secret point]
+    (let [t (Array.map &(Array.range 0 31) (fn [i] 0)) x (unpack point) z @secret
+          a (zero 1) b @&x c (zero 0) d (zero 1) e (zero 0) f (zero 0)
+          k (Array.map &(Array.range 0 16) (fn [i] (cond (= @i 0) 0xdb41 (= @i 1) 1 0)))]         ; 121665
+      (do (Array.aset! &z 0 (bit-and @(Array.nth &z 0) 248u8))
+          (Array.aset! &z 31 (bit-or (bit-and @(Array.nth &z 31) 127u8) 64u8))
+          (for [n 0 255]
+            (let [i (- 254 n) r (bit-and (bit-shift-right (cast Int @(Array.nth &z (/ i 8))) (mod i 8)) 1)]
+              (do (choose! &a &b r) (choose! &c &d r)
+                  (add! &e &a &c) (sub! &a &a &c) (add! &c &b &d) (sub! &b &b &d)
+                  (times! &t &d &e &e) (times! &t &f &a &a) (times! &t &a &c &a) (times! &t &c &b &e)
+                  (add! &e &a &c) (sub! &a &a &c) (times! &t &b &a &a) (sub! &c &d &f)
+                  (times! &t &a &c &k) (add! &a &a &d) (times! &t &c &c &a) (times! &t &a &d &f)
+                  (times! &t &d &b &x) (times! &t &b &e &e)
+                  (choose! &a &b r) (choose! &c &d r))))
+          (invert! &t &c) (times! &t &a &a &c) (pack &a))))
+
+  (sig public (Fn [(Ref (Array Byte))] (Array Byte)))
+  (defn public [secret] (times secret &(let [nine (Bits.zeros 32)] (do (Array.aset! &nine 0 9u8) nine))))
+
+  ; What both know. Nothing if the other sent a point that gives the same for everybody.
+  (sig shared (Fn [(Ref (Array Byte)) (Ref (Array Byte))] (Maybe (Array Byte))))
+  (defn shared [secret other]
+    (if (/= (Array.length other) 32) (Maybe.Nothing)
+      (let [s (times secret other)] (if (Bits.is-zero &s) (Maybe.Nothing) (Maybe.Just s))))))

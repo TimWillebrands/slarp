@@ -4,35 +4,28 @@ This page is for changing Slarp itself. To add a form, a rule or a function, go 
 [Add something to the language](#add-something-to-the-language). To change these pages, go to [Add or change a page](#add-or-change-a-page).
 
 The compiler is written in Slarp, in [`src/`](../src). [`src/slarpc.slarp`](../src/slarpc.slarp)
-reads Slarp on stdin and writes MLIR to stdout. [`src/slarp.slarp`](../src/slarp.slarp) is the
-command around it, which connects these steps with pipes:
+reads Slarp on stdin and writes [MLIR](https://mlir.llvm.org/) to stdout: that is the front end. [`src/native.slarp`](../src/native.slarp)
+reads that text and makes a program: the back end. [`src/slarp.slarp`](../src/slarp.slarp) is the
+command around them. No other program takes part, and nothing of LLVM: only the language between the two halves comes from there.
 
 | Step | By | Makes |
 | --- | --- | --- |
-| Compile | `slarp`, in a process of its own | MLIR, in a file without a name |
-| Lower to the LLVM dialect | `mlir-opt` | MLIR |
-| Translate | `mlir-translate` | LLVM IR |
-| `slarp x.slarp` | `lli`, or [the cache](start.md#scripts-and-executables) | A running program |
-| `slarp com x.slarp` | `clang -O2` | An executable |
-| `slarp com x.slarp --target pi4` | `clang -O2` and `ld.lld` | [An image](freestanding.md#an-image). With `slarpos` an app, from the program and `slarpos/runtime.slarp` |
-| `slarp check x.slarp`, `slarp sigs x.slarp` | Only the first step | [The errors, or the types](#check-sigs-eval-and-test) |
+| Compile the program, and [the runtime](#the-runtime) of the target | The front end, each in a process of its own | MLIR, in files without a name |
+| `slarp x.slarp` | The back end, in a process of its own. Then `os_run` of the runtime starts what it made | A running program |
+| `slarp com x.slarp` | The back end | An executable, or for `--target pi4` [an image](freestanding.md#an-image) |
+| `slarp asm x.slarp` | The back end | Text for [an assembler](c.md#use-it-from-c) |
+| `slarp check x.slarp`, `slarp sigs x.slarp` | Only the front end | [The errors, or the types](#check-sigs-eval-and-test) |
 
 To see what happens in between, start with `slarp mlir x.slarp`. `slarp com x.mlir` takes it
 from there.
 
 | Variable | Picks | Otherwise |
 | --- | --- | --- |
-| `LLVM` | The LLVM, by its prefix | The usual places of Homebrew and apt |
 | `SLARP_STD` | The standard library | `std/` next to `slarp` |
 | `SLARP_FILE` | The path of a program on stdin, for errors and to find what it includes | `<stdin>`, and the current directory |
-| `SLARP_CACHE` | Where scripts that run again are kept as executables. `off` for nowhere | `$XDG_CACHE_HOME/slarp`, or `~/.cache/slarp` |
 | `TMPDIR` | Where temporary files go | `/tmp` |
 
-A script only pays for LLVM when it is new. `slarp` makes a key from the MLIR, so the key
-changes with the program, with what it includes and with the compiler. The first run notes the key.
-The second compiles with `clang -O2` in a process that nobody waits for. Every run after
-that runs only the compiler and then the executable. `run-program` in
-[`src/slarp.slarp`](../src/slarp.slarp) has the details, and `./nob.slarp` is such a script itself.
+`runtime/` and `std/` are next to `slarp`, or next to the folder that it is in. The second is for `build/` and `bootstrap/`.
 
 ## From source to MLIR
 
@@ -48,7 +41,7 @@ that runs only the compiler and then the executable. `run-program` in
    done together. What stays open becomes a type variable. This step writes the types that are
    not obvious, such as that of `[]`, in `node-type`.
 5. **Generate.** `gen` walks the body once more. It checks types and ownership, and writes
-   MLIR as it goes. Every variable gets a stack slot, which LLVM removes again. Lambdas
+   MLIR as it goes. Every variable gets a stack slot, which the back end removes again. Lambdas
    wait until their function is finished.
 6. **Instances.** Every generic function that was used, for every type it was used with,
    goes through steps 4 and 5 again. That can ask for more instances.
@@ -57,6 +50,43 @@ that runs only the compiler and then the executable. `run-program` in
 
 Types are checked twice, by inference and by `gen`. If both see an error, the compiler shows
 the one from `gen`.
+
+## From MLIR to a program
+
+The front end makes only about 60 kinds of instructions, so the back end does not know all of MLIR: only the lines that come out of `src/compiler/`, as they
+are written there. If you generate something new, teach it to `Native.Reader`. It has the plan of [QBE](https://c9x.me/compile/): a graph for one function at a
+time, and only the steps that [matter for Slarp](os.md#without-llvm). Each is a file in `src/native/` with a module `Native.X`, and starts with what it does:
+
+| Step | Files |
+| --- | --- |
+| Read a function: a graph of blocks, in which each value is made in one place | `text`, `types`, `constants`, `names`, `symbols`, `reader`, `graph` |
+| Make it smaller, a few rounds long | `shape`, `slots`, `simplify`, `tidy`, `loads`, `heap`, `inline`, `sweep`, `loops` |
+| Keep it, for the functions that call it | `library` |
+| Choose instructions and registers | `chain`, `select`, `registers` |
+| Write them as numbers | `emit`, `code` |
+| Take the text of `asm`, also as numbers | `assembler` |
+| Give everything an address, and make the file | `parts`, `image`, `elf` for Linux, SlarpOS and the Pi, `macho` and `sha` for macOS, `file` |
+| Or write it as text | `listing` |
+
+`program` says in which order. A program is made of units: the first is yours, the second is the runtime. Names that start with `.` or `slarp.` belong to one
+unit. If both define another name, yours counts.
+
+`./nob.slarp speed` compares the back end with that of the bootstrap. Run it before and after a change, and keep a new step only if it helps each time.
+
+### The runtime
+
+`runtime/` has what a program needs from the system it is for. Slarp compiles it with each program, and only what the program uses goes in.
+
+| File | Has |
+| --- | --- |
+| `linux` | The C functions that `std/` and the compiler use, made of calls of the Linux kernel |
+| `libc` | Only how a program starts with the C library of Linux. It takes the place of `linux` for a program that [needs more of C](c.md#where-c-functions-come-from) |
+| `macos` | How a script starts. The rest is in the C library of macOS |
+| `slarpos` | The same C functions, made of calls of SlarpOS |
+| `pi4` | Nothing but `wide` |
+| `c`, `memory`, `wide` | What the others share: C functions that need no system, an allocator, and the large numbers that `show` of a float counts in |
+
+A new C function in `std/` also has to go in `linux` and `slarpos`. Without the first, every program that uses it gets the C library of Linux.
 
 ## Where things are
 
@@ -178,7 +208,7 @@ to the MLIR.
   - A test reports how it went on a socket that the tests share, because the test itself decides its exit code.
 - Two forms only mean something in there. `(.show x)` is a `show` that takes `x`, whatever its type. `(.test ...)`
   becomes its argument if inference finds that the test gives a `Bool`, and nothing otherwise: see `settle-test`.
-- The result is a program that runs as any script, with the cache.
+- The result is a program that runs as any script.
 
 ## Modules and macros, inside
 
@@ -245,29 +275,36 @@ the C functions it calls.
 Why not in MLIR? MLIR has nested modules, and can rewrite itself with patterns. But
 names and macros have to be settled before types are, and types before there is any MLIR
 to write. And a nested `module @Geo` does not help: `func.call` cannot name a function
-in another module, and `mlir-translate` leaves what is in one out of the LLVM IR. So
-the front end handles modules and macros, and MLIR gets a flat program.
+in another module. So the front end handles modules and macros, and the back end gets a flat program.
 
 ## Bootstrapping
 
 You need a Slarp compiler to compile the Slarp compiler. As in
-[Porth](https://gitlab.com/tsoding/porth), a compiled copy of itself is checked in:
-`bootstrap/slarp.mlir`. [One command](start.md#run-your-first-program) turns that into a first
+[Porth](https://gitlab.com/tsoding/porth), a compiled copy of itself is checked in: `bootstrap/slarp-macos` and
+`bootstrap/slarp-linux`. [Copy one](start.md#run-your-first-program) to get a first
 `./slarp`. With that you run `nob.slarp`, which builds the source with the bootstrap, lets the result
 build itself, checks that it reproduces its own output exactly, and puts it in place.
 
-If you break `./slarp`, it cannot run `nob.slarp` either. Then use that one command again.
+If you break `./slarp`, it cannot run `nob.slarp` either. Then copy the bootstrap again.
 
-So `src/`, `nob.slarp` and `std/cmd.slarp` can only use what the *bootstrap* knows, not
+Do the same if `./nob.slarp` fails after a `git pull`. Your `./slarp` is then older than the source, and may not know what that uses. One from before
+Slarp had its own back end still looks for LLVM:
+
+```sh
+cp bootstrap/slarp-macos slarp    # or bootstrap/slarp-linux
+./nob.slarp
+```
+
+So `src/`, `runtime/`, `nob.slarp`, `std/cmd.slarp` and `std/malloc.slarp` can only use what the *bootstrap* knows, not
 everything in these docs. The rest of `std/` and the tests are free to use it all.
 To use a new feature in the compiler:
 
 1. Build the feature without using it, with tests. Commit.
-2. Run `./nob.slarp bootstrap`. Commit only `bootstrap/slarp.mlir`.
+2. Run `./nob.slarp bootstrap`. It makes both files, on either system. Commit only those.
 3. Now the compiler may use it.
 
-`./nob.slarp check-bootstrap` checks that the file is what the bootstrap before it makes of
-the source. Never edit it by hand, and do not squash a new bootstrap together with a feature
+`./nob.slarp check-bootstrap` checks that both files are what the bootstrap before them makes of
+the source, byte for byte. So you can check that the programs in the repository come from their source. Never edit one by hand, and do not squash a new bootstrap together with a feature
 that it needs.
 
 ## Add something to the language
@@ -324,7 +361,8 @@ Link to other topics by file name, like `[Start](start.md)`.
 
 The compiler allocates nothing. All its tables have a fixed size, and
 `check-room` stops the compiler when one is full. A limit is a `def` whose name starts with `max-`, right above its tables.
-To raise it, change both that number and the size of each table below it.
+To raise it, change both that number and the size of each table below it. The back end has tables of its own, in `src/native/`, and says
+`too much of something in this program`.
 
 These are the main ones. The source has the others.
 

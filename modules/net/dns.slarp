@@ -1,0 +1,38 @@
+; What DNS (RFC 1035) says over UDP: a question for the address of a name, and what is in the answer. Who asks sends it.
+(include-safe "bytes.slarp")
+
+(defmodule Dns
+  ; Ask for the IPv4 address of this name.
+  (sig question (Fn [Int (Ref (Array Byte))] (Array Byte)))
+  (defn question [id name]
+    (let [s (Bits.zeros 12)]
+      (do (Net.Bytes.put2! &s 0 id) (Net.Bytes.put2! &s 2 0x0100) (Net.Bytes.put2! &s 4 1)
+          (foreach [part &(String.split name \.)]
+            (when (and (> (Array.length part) 0) (< (Array.length part) 64)) (set! s (String.append (Array.push-back s (cast Byte (Array.length part))) part))))
+          (String.append s &[0u8 0u8 1u8 0u8 1u8]))))
+  ; Where a name ends that begins here, or -1. The message goes up to `end`.
+  (sig skip (Fn [(Ref (Array Byte)) Int Int] Int))
+  (defn skip [s from end]
+    (let [i from answer -2]
+      (do (while (= answer -2)
+            (if (>= i end) (set! answer -1)
+              (let [n (Net.Bytes.get s i)]
+                (cond (= n 0) (set! answer (+ i 1))
+                      (>= n 0xC0) (set! answer (if (< (+ i 1) end) (+ i 2) -1))
+                      (> n 63) (set! answer -1)
+                      (set! i (+ i (+ n 1)))))))
+          answer)))
+  ; The first address in the answer, or 0.
+  (sig answer (Fn [(Ref (Array Byte)) Int] Int))
+  (defn answer [s id]
+    (if (or (< (Array.length s) 12) (or (/= (Net.Bytes.get2 s 0) id) (/= (bit-and (Net.Bytes.get2 s 2) 0x800f) 0x8000))) 0
+      (let [ip 0 n (Array.length s) i 12 records (Net.Bytes.get2 s 6)]
+        (do (for [k 0 (Net.Bytes.get2 s 4)] (when (>= i 0) (let [e (skip s i n)] (set! i (if (< e 0) -1 (+ e 4))))))
+            (for [k 0 records]
+              (when (>= i 0)
+                (let [e (skip s i n)]
+                  (if (or (< e 0) (> (+ e 10) n)) (set! i -1)
+                    (let [size (Net.Bytes.get2 s (+ e 8))]
+                      (do (when (and (= ip 0) (and (= (Net.Bytes.get4 s e) 0x00010001) (and (= size 4) (<= (+ e 14) n)))) (set! ip (Net.Bytes.get4 s (+ e 10))))
+                          (set! i (+ e (+ 10 size)))))))))
+            ip)))))

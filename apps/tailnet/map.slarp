@@ -1,0 +1,260 @@
+; What the control server tells us: who else is there and how to reach them, which relays there are, and who may talk to us.
+; Names, lists and keys have a fixed size, so nothing here grows with what somebody sends.
+(include-safe "../../modules/json.slarp")
+(include-safe "../../modules/pile.slarp")
+(include-safe "../../modules/net/bytes.slarp")
+(include-safe "../../modules/net/ip.slarp")
+(include-safe "noise.slarp")
+
+(defmodule Peer
+  ; The keys of one connection of WireGuard. `state`: 0 is an empty place, 1 waits for the first word of the other, 2 works.
+  (deftype Session [state Int mine Int theirs Int first Bool born Int
+                    sent Int top Int window (Array Int)            ; how many went out, and which came in
+                    send (Array Byte) receive (Array Byte)])
+  ; A handshake that we began.
+  (deftype Begun [mine Int at Int tries Int hand Hand.Hand secret (Array Byte)
+                  stamp Int])                                       ; the last one of the other, that has to go up
+  ; Where it is. `ip` and `port` count until `until`, after an answer from there.
+  (deftype Path [ip Int port Int until Int
+                 last-ip Int last-port Int                          ; where its last good message came from. 0 is over a relay
+                 pinged Int ping (Array Byte)                       ; when we last asked at all its places, and the number in that
+                 beat Int])                                         ; when we ask again at the place that works
+  (deftype Peer [used Bool id Int key (Array Byte) disco (Array Byte) box (Array Byte) boxed Bool name Pile.Pile
+                 nets (Array Int) nets-count Int                    ; the addresses that are its own: from and till
+                 ends (Array Int) ends-count Int next-end Int       ; where it could be: ip and port. The last four we saw ourselves
+                 relay Int mark Bool
+                 path Path begun Begun sessions (Array Session)
+                 said Int heard Int owes Int waits Int])            ; the last data out and in, since when we owe an answer, and wait for one
+  (def told-ends 12)
+  (def all-ends 16)
+  (def all-nets 16)
+
+  (defn session [] (Session.init 0 0 0 false 0 0 0 (Array.map &(Array.range 0 32) (fn [i] 0)) (Bits.zeros 32) (Bits.zeros 32)))
+  (sig blank (Fn [] Peer))
+  (defn blank []
+    (Peer.init false 0 (Bits.zeros 32) (Bits.zeros 32) (Bits.zeros 32) false (Pile.make 64)
+               (Array.map &(Array.range 0 32) (fn [i] 0)) 0 (Array.map &(Array.range 0 32) (fn [i] 0)) 0 0 0 false
+               (Path.init 0 0 0 0 0 0 (Bits.zeros 12) Net.never)
+               (Begun.init 0 0 0 (Hand.blank) (Bits.zeros 32) 0) [(session) (session) (session)] 0 0 0 0))
+
+  ; Forget the connections: it has another key, or is another machine.
+  (sig forget! (Fn [(Ref Peer)] Unit))
+  (defn forget! [p]
+    (do (foreach [s (Peer.sessions p)]
+          (do (Session.set-state! s 0) (Session.set-mine! s 0) (Bits.fill! (Session.send s)) (Bits.fill! (Session.receive s))))
+        (Begun.set-mine! (Peer.begun p) 0) (Begun.set-at! (Peer.begun p) 0) (Begun.set-tries! (Peer.begun p) 0) (Begun.set-stamp! (Peer.begun p) 0)
+        (let [q (Peer.path p)]
+          (do (Path.set-until! q 0) (Path.set-ip! q 0) (Path.set-last-ip! q 0) (Path.set-pinged! q 0) (Path.set-beat! q Net.never)))
+        (Peer.set-said! p 0) (Peer.set-heard! p 0) (Peer.set-owes! p 0) (Peer.set-waits! p 0)
+        (for [i 0 (Array.length (Peer.ends p))] (Array.aset! (Peer.ends p) i 0))))
+
+  (sig has (Fn [(Ref Peer) Int] Bool))
+  (defn has [p ip]
+    (let [yes false]
+      (do (for [i 0 @(Peer.nets-count p)]
+            (when (and (>= ip @(Array.nth (Peer.nets p) (* 2 i))) (<= ip @(Array.nth (Peer.nets p) (+ 1 (* 2 i))))) (set! yes true)))
+          yes)))
+  (sig end-ip (Fn [(Ref Peer) Int] Int))
+  (defn end-ip [p i] @(Array.nth (Peer.ends p) (* 2 i)))
+  (sig end-port (Fn [(Ref Peer) Int] Int))
+  (defn end-port [p i] @(Array.nth (Peer.ends p) (+ 1 (* 2 i))))
+  (sig set-end! (Fn [(Ref Peer) Int Int Int] Unit))
+  (defn set-end! [p i ip port] (do (Array.aset! (Peer.ends p) (* 2 i) ip) (Array.aset! (Peer.ends p) (+ 1 (* 2 i)) port)))
+  ; It spoke from here.
+  (sig seen! (Fn [(Ref Peer) Int Int] Unit))
+  (defn seen! [p ip port]
+    (let [known false]
+      (do (for [i 0 all-ends] (when (and (= (end-ip p i) ip) (= (end-port p i) port)) (set! known true)))
+          (when (not known)
+            (do (set-end! p (+ told-ends (mod @(Peer.next-end p) 4)) ip port) (Peer.set-next-end! p (+ @(Peer.next-end p) 1))))))))
+
+(defmodule Map
+  (private know-key! node! told-ends! relays! rules! rule! patch! lists! slot-of)
+  ; One relay of Tailscale, that they call DERP: a server that passes on what two machines cannot send to each other.
+  (deftype Relay [id Int ip Int port Int stun Int name Pile.Pile home Bool     ; `home`: it can be ours
+                  trip Int])                                                   ; how long an answer took, or 0
+  (deftype Map [ip Int                             ; ours, or 0
+                peers (Array Peer.Peer) relays (Array Relay) relays-count Int
+                ; who may talk to us, 8 numbers for each rule: the name of the list, from and till of who, of where and of the port, protocol
+                rules (Array Int) rules-count Int
+                full Bool domain Pile.Pile])       ; something did not fit
+  (def most-rules 1024)
+  (sig make (Fn [] Map))
+  (defn make []
+    (Map.init 0 (Array.map &(Array.range 0 128) (fn [i] (Peer.blank)))
+              (Array.map &(Array.range 0 64) (fn [i] (Relay.init 0 0 0 0 (Pile.make 64) false 0))) 0
+              (Array.map &(Array.range 0 (* 8 most-rules)) (fn [i] 0)) 0 false (Pile.make 64)))
+  (sig peer (Fn [(Ref Map) Int] (Ref Peer.Peer)))
+  (defn peer [m i] (Array.nth (Map.peers m) i))
+  (sig relay (Fn [(Ref Map) Int] (Ref Relay)))
+  (defn relay [m i] (Array.nth (Map.relays m) i))
+
+  ; Which of them this is, or -1.
+  (sig find (Fn [(Ref Map) (Ref (Fn [(Ref Peer.Peer)] Bool))] Int))
+  (defn find [m is]
+    (let [at -1] (do (for [i 0 (Array.length (Map.peers m))] (when (and (< at 0) (and @(Peer.Peer.used (peer m i)) (is (peer m i)))) (set! at i))) at)))
+  (sig by-id (Fn [(Ref Map) Int] Int))
+  (defn by-id [m id] (find m &(fn [p] (= @(Peer.Peer.id p) id))))
+  (sig by-key (Fn [(Ref Map) (Ref (Array Byte)) Int] Int))
+  (defn by-key [m s at] (find m &(fn [p] (Bits.same (Peer.Peer.key p) 0 s at 32))))
+  (sig by-disco (Fn [(Ref Map) (Ref (Array Byte)) Int] Int))
+  (defn by-disco [m s at] (find m &(fn [p] (Bits.same (Peer.Peer.disco p) 0 s at 32))))
+  (sig by-ip (Fn [(Ref Map) Int] Int))
+  (defn by-ip [m ip] (find m &(fn [p] (Peer.has p ip))))
+  (sig relay-of (Fn [(Ref Map) Int] Int))
+  (defn relay-of [m id] (let [at -1] (do (for [i 0 @(Map.relays-count m)] (when (= @(Relay.id (relay m i)) id) (set! at i))) at)))
+
+  ; ------------------------------------------------------------ may it come in?
+
+  ; Something from this address to one of ours, with this protocol and port. A ping may come from who may do anything at all.
+  (sig allows (Fn [(Ref Map) Int Int Int Int] Bool))
+  (defn allows [m from to protocol port]
+    (let [yes false r (fn [i k] @(Array.nth (Map.rules m) (+ (* 8 i) k)))]
+      (do (for [i 0 @(Map.rules-count m)]
+            (when (and (and (>= from (r i 1)) (<= from (r i 2))) (and (>= to (r i 3)) (<= to (r i 4))))
+              (when (or (= protocol 1)
+                        (and (and (>= port (r i 5)) (<= port (r i 6))) (or (= (r i 7) protocol) (and (= (r i 7) -1) (or (= protocol 6) (= protocol 17))))))
+                (set! yes true))))
+          yes)))
+
+  (sig rule! (Fn [(Ref Map) (Ref (Array Int))] Unit))
+  (defn rule! [m row]
+    (let [n @(Map.rules-count m)]
+      (if (>= n most-rules) (Map.set-full! m true)
+        (do (for [k 0 8] (Array.aset! (Map.rules m) (+ (* 8 n) k) @(Array.nth row k))) (Map.set-rules-count! m (+ n 1))))))
+  ; A list of rules, of which `name` is a number that stands for its name.
+  (sig rules! (Fn [(Ref Map) (Ref (Array Byte)) Int Int] Unit))
+  (defn rules! [m s at name]
+    (let [r (Json.first s at)]
+      (while (>= r 0)
+        (let [who (Json.first s (Json.field s r "SrcIPs"))]
+          (do (while (>= who 0)
+                (let [from (Ip.range &(Json.text s who)) to (Json.first s (Json.field s r "DstPorts"))]
+                  (do (when (>= @(Ip.Range.from &from) 0)
+                        (while (>= to 0)
+                          (let [where (Ip.range &(Json.text s (Json.field s to "IP"))) ports (Json.field s to "Ports")
+                                low (Json.int s (Json.field s ports "First") 0) high (Json.int s (Json.field s ports "Last") 65535)
+                                kind (Json.first s (Json.field s r "IPProto"))
+                                add! (fn [k] (rule! m &[name @(Ip.Range.from &from) @(Ip.Range.till &from) @(Ip.Range.from &where) @(Ip.Range.till &where) low high k]))]
+                            (do (when (>= @(Ip.Range.from &where) 0)
+                                  (if (< kind 0) (add! -1)
+                                    (while (>= kind 0) (do (add! (Json.int s kind 255)) (set! kind (Json.next s kind))))))
+                                (set! to (Json.next s to))))))
+                      (set! who (Json.next s who)))))
+              (set! r (Json.next s r)))))))
+  ; All lists, each with a name. One that is null goes away, and * is all of them.
+  (sig lists! (Fn [(Ref Map) (Ref (Array Byte)) Int] Unit))
+  (defn lists! [m s at]
+    (let [k (Json.first s at)]
+      (while (>= k 0)
+        (let [value (Json.of-name s k) name 5381 star (= (Json.at s (+ k 1)) \*)]
+          (do (foreach [b &(Json.text s k)] (set! name (bit-and (+ (* name 33) (cast Int @b)) 0xffffffffffff)))
+              (let [n 0]                   ; without the old ones of this name
+                (do (for [i 0 @(Map.rules-count m)]
+                      (when (not (or star (= @(Array.nth (Map.rules m) (* 8 i)) name)))
+                        (do (for [j 0 8] (Array.aset! (Map.rules m) (+ (* 8 n) j) @(Array.nth (Map.rules m) (+ (* 8 i) j)))) (set! n (+ n 1)))))
+                    (Map.set-rules-count! m n)))
+              (rules! m s value name)
+              (set! k (Json.next s value)))))))
+
+  ; ------------------------------------------------------------ the others
+
+  ; A place for this id: its own, or an empty one. -1 if all are taken.
+  (sig slot-of (Fn [(Ref Map) Int] Int))
+  (defn slot-of [m id]
+    (let [at (by-id m id)]
+      (do (when (< at 0) (for [i 0 (Array.length (Map.peers m))] (when (and (< at 0) (not @(Peer.Peer.used (peer m i)))) (set! at i)))) at)))
+
+  ; Its keys, if they are there. With another one of WireGuard all that we had with it is over.
+  (sig know-key! (Fn [(Ref Peer.Peer) (Ref (Array Byte)) Int Int] Unit))
+  (defn know-key! [p s key disco]
+    (let [k (Json.key s key) d (Json.key s disco)]
+      (do (when (and (= (Array.length &k) 32) (not (Bits.same &k 0 (Peer.Peer.key p) 0 32)))
+            (do (Peer.forget! p) (Bits.copy! (Peer.Peer.key p) 0 &k 0 32)))
+          (when (and (= (Array.length &d) 32) (not (Bits.same &d 0 (Peer.Peer.disco p) 0 32)))
+            (do (Peer.Peer.set-boxed! p false) (Peer.Path.set-until! (Peer.Peer.path p) 0) (Bits.copy! (Peer.Peer.disco p) 0 &d 0 32))))))
+  (sig told-ends! (Fn [(Ref Peer.Peer) (Ref (Array Byte)) Int] Unit))
+  (defn told-ends! [p s at]
+    (when (>= at 0)
+      (let [e (Json.first s at) n 0]
+        (do (while (>= e 0)
+              (let [t (Json.text s e) ip (Ip.parse &t 0) port (Ip.port &t 0)]
+                (do (when (and (> ip 0) (and (> port 0) (and (< port 65536) (< n Peer.told-ends)))) (do (Peer.set-end! p n ip port) (set! n (+ n 1))))
+                    (set! e (Json.next s e)))))
+            (for [i n Peer.told-ends] (Peer.set-end! p i 0 0))))))
+
+  (sig node! (Fn [(Ref Map) (Ref (Array Byte)) Int] Unit))
+  (defn node! [m s at]
+    (let [id (Json.int s (Json.field s at "ID") 0) i (slot-of m id)]
+      (cond (= id 0) ()
+            (< i 0) (Map.set-full! m true)
+            (let [p (peer m i) new (not @(Peer.Peer.used p)) old (Json.text s (Json.field s at "DERP")) net (Json.first s (Json.field s at "AllowedIPs"))]
+              (do (when new (do (Peer.forget! p) (Bits.fill! (Peer.Peer.key p)) (Bits.fill! (Peer.Peer.disco p)) (Peer.Peer.set-boxed! p false)))
+                  (Peer.Peer.set-id! p id)
+                  (know-key! p s (Json.field s at "Key") (Json.field s at "DiscoKey"))
+                  (told-ends! p s (Json.field s at "Endpoints"))
+                  (Peer.Peer.set-relay! p (Json.int s (Json.field s at "HomeDERP") (Ip.port &old 0)))
+                  (Pile.clear! (Peer.Peer.name p)) (let [t (Json.text s (Json.field s at "Name"))] (Pile.add-part! (Peer.Peer.name p) &t 0 (Int.min 63 (Array.length &t))))
+                  (when (< net 0) (set! net (Json.first s (Json.field s at "Addresses"))))
+                  (Peer.Peer.set-nets-count! p 0)
+                  (while (>= net 0)
+                    (let [r (Ip.range &(Json.text s net)) n @(Peer.Peer.nets-count p)]
+                      (do (when (and (>= @(Ip.Range.from &r) 0) (< n Peer.all-nets))
+                            (do (Array.aset! (Peer.Peer.nets p) (* 2 n) @(Ip.Range.from &r)) (Array.aset! (Peer.Peer.nets p) (+ 1 (* 2 n)) @(Ip.Range.till &r))
+                                (Peer.Peer.set-nets-count! p (+ n 1))))
+                          (set! net (Json.next s net)))))
+                  (Peer.Peer.set-mark! p true)
+                  ; without a key it is nobody: all zeroes would be a key that anybody can use
+                  (Peer.Peer.set-used! p (not (Bits.is-zero (Peer.Peer.key p)))))))))
+
+  (sig patch! (Fn [(Ref Map) (Ref (Array Byte)) Int] Unit))
+  (defn patch! [m s at]
+    (let [i (by-id m (Json.int s (Json.field s at "NodeID") 0))]
+      (when (>= i 0)
+        (let [p (peer m i)]
+          (do (know-key! p s (Json.field s at "Key") (Json.field s at "DiscoKey"))
+              (told-ends! p s (Json.field s at "Endpoints"))
+              (Peer.Peer.set-relay! p (Json.int s (Json.field s at "DERPRegion") @(Peer.Peer.relay p))))))))
+
+  (sig relays! (Fn [(Ref Map) (Ref (Array Byte)) Int] Unit))
+  (defn relays! [m s at]
+    (let [k (Json.first s at)]
+      (when (>= k 0)
+        (do (Map.set-relays-count! m 0)
+            (while (>= k 0)
+              (let [region (Json.of-name s k) node (Json.first s (Json.field s region "Nodes")) n @(Map.relays-count m)]
+                (do (while (>= node 0)     ; the first that we can use
+                      (let [ip (Ip.parse &(Json.text s (Json.field s node "IPv4")) 0) host (Json.text s (Json.field s node "HostName")) r (relay m (Int.min n 63))]
+                        (if (or (or (<= ip 0) (> n 63)) (Json.is-true s (Json.field s node "STUNOnly"))) (set! node (Json.next s node))
+                          (do (Relay.set-id! r (Json.int s (Json.field s region "RegionID") 0)) (Relay.set-ip! r ip)
+                              (let [port (Json.int s (Json.field s node "DERPPort") 0)] (Relay.set-port! r (if (= port 0) 443 port)))
+                              (let [port (Json.int s (Json.field s node "STUNPort") 0)] (Relay.set-stun! r (if (= port 0) 3478 port)))
+                              (Relay.set-home! r (not (or (Json.is-true s (Json.field s region "Avoid")) (Json.is-true s (Json.field s region "NoMeasureNoHome")))))
+                              (Relay.set-trip! r 0)
+                              (Pile.clear! (Relay.name r)) (Pile.add! (Relay.name r) &host)
+                              (Map.set-relays-count! m (+ n 1))
+                              (set! node -1)))))
+                    (set! k (Json.next s region)))))))))
+
+  ; All that one message says. What it does not name stays as it was.
+  (sig apply! (Fn [(Ref Map) (Ref (Array Byte))] Unit))
+  (defn apply! [m s]
+    (let [top (Json.begin s 0) f (fn [name] (Json.field s top name)) all (f "Peers")
+          each (fn [at] (let [n (Json.first s at)] (while (>= n 0) (do (node! m s n) (set! n (Json.next s n))))))
+          address (Json.first s (Json.field s (f "Node") "Addresses")) gone (Json.first s (f "PeersRemoved")) patch (Json.first s (f "PeersChangedPatch"))
+          domain (Json.text s (f "Domain"))]
+      (do (while (>= address 0)
+            (let [ip (Ip.parse &(Json.text s address) 0)] (if (> ip 0) (do (Map.set-ip! m ip) (set! address -1)) (set! address (Json.next s address)))))
+          (when (> (Array.length &domain) 0) (do (Pile.clear! (Map.domain m)) (Pile.add! (Map.domain m) &domain)))
+          (relays! m s (Json.field s (f "DERPMap") "Regions"))
+          (when (>= all 0)
+            (do (foreach [p (Map.peers m)] (Peer.Peer.set-mark! p false))
+                (each all)
+                (foreach [p (Map.peers m)] (when (not @(Peer.Peer.mark p)) (do (Peer.Peer.set-used! p false) (Peer.forget! p))))))
+          (each (f "PeersChanged"))
+          (while (>= gone 0)
+            (let [i (by-id m (Json.int s gone 0))]
+              (do (when (>= i 0) (do (Peer.Peer.set-used! (peer m i) false) (Peer.forget! (peer m i)))) (set! gone (Json.next s gone)))))
+          (while (>= patch 0) (do (patch! m s patch) (set! patch (Json.next s patch))))
+          (when (>= (f "PacketFilter") 0) (do (Map.set-rules-count! m 0) (rules! m s (f "PacketFilter") 0)))
+          (lists! m s (f "PacketFilters"))))))

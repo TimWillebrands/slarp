@@ -13,7 +13,7 @@ come before the types that contain them.
 | `(sig name (Fn [Int Int] Int))` | Gives its type. [Optional](functions.md#types-are-inferred) |
 | `(def name 0)` | Mutable global. Starts with a number, character or `Bool` literal |
 | `(def name (static T n))` | Room for `n` values of `T`, zeroed. `name` is a `(Ptr T)` |
-| `(def name (static T n 4096))` | The same, at an address that is a multiple of 4096. Any power of two works, but the linker of macOS warns above 16384, and then uses 16384 |
+| `(def name (static T n 4096))` | The same, at an address that is a multiple of 4096. Any power of two works, but on macOS it is never more than 16384. A larger one gives no error there |
 | `(deftype Name ...)` | [Struct or sum type](data-types.md) |
 | `(deftype (Name a b) ...)` | [Generic](data-types.md#generic-types) struct or sum type |
 | `(implement drop Name function)` | Calls the function when a value of that type [is dropped](ownership.md#run-code-when-a-value-is-dropped) |
