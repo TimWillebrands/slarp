@@ -1,0 +1,531 @@
+; The last step for one function when the target is WebAssembly: from the graph to the bytes of its body. There are no
+; registers to choose there. A value that is used once, in its own block, is made where it is used, and any other has a local.
+;
+; The graph has blocks that jump, and WebAssembly has `block`, `loop` and `if`. The tree of which block leads to which (Shape.above)
+; says how those go in each other, as in "Beyond Relooper" by Norman Ramsey: a block where several ways meet comes behind
+; a `block` that all of those ways can leave.
+;
+; A pointer is 64 bits, as everywhere in Slarp, and only its lower half counts: the memory has at most 4 GB. In calls every
+; whole number is an i64. What other programs see is in Native.Module.
+(defmodule Native.Wasm
+  (use Text)
+  (use Graph)
+
+  (sig refuse (Fn [(Ptr Byte) Int] Unit))
+  (defn refuse [why s] (do (say "slarp: ") (say why) (Symbol.say-name s) (say "\n") (out-exit 1)))
+
+  ; ------------------------------------------------------------ bytes
+
+  (sig byte (Fn [Int] Unit))
+  (defn byte [n] (File.byte (cast Byte n)))
+  ; LEB128: 7 bits in each byte, the lowest first, and the highest bit says that there are more.
+  (sig unsigned (Fn [Int] Unit))
+  (defn unsigned [n]
+    (let [x n] (do (while (> x 127) (do (byte (bit-or (bit-and x 127) 128)) (set! x (bit-shift-right x 7)))) (byte x))))
+  (sig signed (Fn [Int] Unit))
+  (defn signed [n]
+    (let [x n] (do (while (or (< x -64) (> x 63)) (do (byte (bit-or (bit-and x 127) 128)) (set! x (bit-shift-right x 7)))) (byte (bit-and x 127)))))
+  (sig two-bytes (Fn [Int Int] Unit))
+  (defn two-bytes [op n] (do (byte op) (unsigned n)))
+  ; All from `from` on gets its size in front.
+  (sig sized (Fn [Int] Unit))
+  (defn sized [from]
+    (let [n (- File.len from) i n]
+      (do (unsigned n)
+          (let [more (- File.len (+ from n))]
+            (do (while (> i 0) (do (set! i (- i 1)) (Pointer.set! File.bytes (+ from (+ more i)) (Pointer.get File.bytes (+ from i)))))
+                (set! File.len from)
+                (unsigned n)
+                (set! File.len (+ from (+ more n))))))))
+
+  ; ------------------------------------------------------------ the types of functions
+
+  ; What a value is on the stack. The byte for it in a module is 0x7F minus this.
+  (def i32 0) (def i64 1) (def f32 2) (def f64 3)
+  (sig kind-byte (Fn [Int] Unit))
+  (defn kind-byte [k] (byte (- 0x7F k)))
+
+  (def most-types 20000)
+  (column kinds-at Int32 20000)       ; the parameters, and then the results
+  (column takes Int32 20000)
+  (column gives Int32 20000)
+  (def types 0)
+  (column item-kind Byte 400000)
+  (def item-kinds 0)
+
+  ; The type that comes next is made at the end of those columns. If there is one like it, that is the one.
+  (sig add-kind (Fn [Int] Unit))
+  (defn add-kind [k] (do (check-room item-kinds 400000) (set-item-kind! item-kinds k) (set! item-kinds (+ item-kinds 1))))
+  (sig end-type (Fn [Int Int] Int))
+  (defn end-type [from parameter-count]
+    (let [n (- item-kinds from) t 0 found -1]
+      (do (while (and (< found 0) (< t types))
+            (do (when (all-of (= (takes t) parameter-count) (= (+ (takes t) (gives t)) n))
+                  (let [i 0] (do (while (and (< i n) (= (item-kind (+ (kinds-at t) i)) (item-kind (+ from i)))) (set! i (+ i 1)))
+                                 (when (= i n) (set! found t)))))
+                (set! t (+ t 1))))
+          (if (>= found 0)
+            (do (set! item-kinds from) found)
+            (do (check-room types most-types)
+                (set-kinds-at! types from) (set-takes! types parameter-count) (set-gives! types (- n parameter-count))
+                (set! types (+ types 1))
+                (- types 1))))))
+  (sig taken-kind (Fn [Int Int] Int))
+  (defn taken-kind [t i] (item-kind (+ (kinds-at t) i)))
+  (sig given-kind (Fn [Int Int] Int))
+  (defn given-kind [t i] (item-kind (+ (kinds-at t) (+ (takes t) i))))
+
+  ; Of a type in the text: a kind for each piece. For others a pointer and a small number are an i32.
+  (sig add-pieces (Fn [Int Bool] Unit))
+  (defn add-pieces [t for-others]
+    (let [i 0]
+      (while (< i (Reader.count-of t))
+        (let [m (Reader.piece-type t i) p (if (Type.is-large t) Type.ptr (Pointer.get Type.piece-type (+ (Pointer.get Type.first-piece t) i)))]
+          (do (add-kind (cond (= m Type.f32) f32 (= m Type.f64) f64 (and for-others (/= p Type.i64)) i32 i64)) (set! i (+ i 1)))))))
+
+  ; The type of function s, from its first line: (%a: T, %b: T) -> (T) {, or (T, T) -> T for one that is somewhere else.
+  (sig read-type (Fn [Int Bool] Int))
+  (defn read-type [s for-others]
+    (let [from item-kinds back at header (if (> (Symbol.body s) 0) (Symbol.body s) (Symbol.header s)) parameter-count 0 returns Type.unit]
+      (do (when (= header 0) (refuse "nothing here defines this: " s))
+          (set! at header)
+          (must "(")
+          (let [start at depth 1]                                      ; a large result goes to a pointer that comes first
+            (do (while (> depth 0) (do (cond (= (now) \() (set! depth (+ depth 1)) (= (now) \)) (set! depth (- depth 1)) ()) (set! at (+ at 1))))
+                (spaces)
+                (when (take "->") (do (spaces) (when (not (sees "()")) (take "(")) (set! returns (Type.read))))
+                (set! at start)))
+          (let [by-pointer (not (or (= returns Type.unit) (Reader.fits returns))) pointer (if for-others i32 i64)]
+            (do (when by-pointer (add-kind pointer))
+                (while (not (take ")"))
+                  (do (when (= (now) \%) (do (name) (must ":")))
+                      (let [t (Type.read)] (if (Reader.fits t) (add-pieces t for-others) (add-kind pointer)))
+                      (Reader.skip-braces) (take ",") (spaces)))
+                (set! parameter-count (- item-kinds from))
+                (when (not by-pointer) (add-pieces returns for-others))))
+          (set! at back)
+          (end-type from parameter-count))))
+
+  ; ------------------------------------------------------------ functions have a number, and a place in the table if somebody has their address
+
+  (column function-number Int32 65536)
+  (column inner-type Int32 65536)
+  (column table-place Int32 65536)    ; or 0
+  (column in-table Int32 65536)
+  (def table-size 1)                   ; the first is for the pointer that is 0
+  (sig place-of (Fn [Int] Int))
+  (defn place-of [s]
+    (do (when (= (table-place s) 0)
+          (do (check-room table-size 65536) (set-table-place! s table-size) (set-in-table! table-size s) (set! table-size (+ table-size 1))))
+        (table-place s)))
+  (sig is-function (Fn [Int] Bool))
+  (defn is-function [s] (or (> (Symbol.body s) 0) (= (Pointer.get Symbol.part s) Symbol.unknown)))
+
+  ; ------------------------------------------------------------ which value is where
+
+  (column used Int32 200000)          ; how often
+  (column used-in Int32 200000)       ; the last block that does
+  (column is-asked Byte 200000)       ; its instruction reads it twice, so it needs a local
+  (column local Int32 200000)         ; its number among those of its kind, or -1
+  (column slot-at Int 30000)
+  (def frame-size 0)
+  (def local-counts (static Int 4))
+  (def frame-local 0) (def way-local 0) ; two more: where the slots are, and see `dispatch`
+
+  (sig is-compare (Fn [Int] Bool))
+  (defn is-compare [v] (or (is v Op.compare) (is v Op.fcompare)))
+  (sig kind (Fn [Int] Int))
+  (defn kind [v]
+    (cond (is-float v) (if (= (type v) Type.f32) f32 f64)
+          (is-compare v) i32
+          (in-no-block v) i64
+          (= (type v) Type.i32) i32
+          i64))
+
+  (sig new-local (Fn [Int] Int))
+  (defn new-local [k] (let [n (Pointer.get local-counts k)] (do (Pointer.set! local-counts k (+ n 1)) n)))
+  ; Those of one kind are together, behind the parameters.
+  (sig local-number (Fn [Int Int] Int))
+  (defn local-number [k n] (let [i 0 all (+ parameters n)] (do (while (< i k) (do (set! all (+ all (Pointer.get local-counts i))) (set! i (+ i 1)))) all)))
+
+  (sig use-in (Fn [Int Int] Unit))
+  (defn use-in [x b]
+    (cond (< x 0) ()
+          (is x Op.slot) (when (< (slot-at (num x)) 0) (do (set-slot-at! (num x) frame-size) (set! frame-size (Type.round (+ frame-size (slot-size (num x))) 16))))
+          (do (set-used! x (+ (used x) 1)) (set-used-in! x b))))
+
+  ; Does this one read what it gets twice? See `divide` and `most`.
+  (sig reads-twice (Fn [Int] Bool))
+  (defn reads-twice [v] (or (and (>= (op v) Op.smax) (<= (op v) Op.umin)) (and (is-division v) (not (is-plain-division v)))))
+  (sig is-division (Fn [Int] Bool))
+  (defn is-division [v] (and (>= (op v) Op.sdiv) (<= (op v) Op.urem)))
+  (sig is-plain-division (Fn [Int] Bool))
+  (defn is-plain-division [v]
+    (and (is-number (two v)) (let [n (if (= (type v) Type.i32) (cast Int (cast Int32 (num (two v)))) (num (two v)))] (not (or (= n 0) (= n -1))))))
+
+  (sig is-made-where-used (Fn [Int] Bool))
+  (defn is-made-where-used [v] (all-of (is-pure v) (= (used v) 1) (= (used-in v) (home v)) (= (is-asked v) 0)))
+
+  (sig each (Fn [(Fn [Int Int] Unit)] Unit))
+  (defn each [f]
+    (let [i 0]
+      (while (< i Shape.reached)
+        (let [b (Shape.order i) v (top b)] (do (while (>= v 0) (do (f v b) (set! v (next v)))) (set! i (+ i 1)))))))
+
+  (sig plan (Fn [] Unit))
+  (defn plan []
+    (let [i 0]
+      (do (while (< i values) (do (set-used! i 0) (set-used-in! i -1) (set-is-asked! i 0) (set-local! i -1) (set! i (+ i 1))))
+          (set! i 0)
+          (while (< i slots) (do (set-slot-at! i -1) (set! i (+ i 1))))
+          (set! i 0)
+          (while (< i 4) (do (Pointer.set! local-counts i 0) (set! i (+ i 1))))
+          (set! frame-size 0)
+          (set! frame-local (new-local i32)) (set! way-local (new-local i32))
+          (each (fn [v b]
+            (let [j 0]
+              (do (use-in (one v) b) (use-in (two v) b) (use-in (three v) b)
+                  (when (reads-twice v) (do (set-is-asked! (one v) 1) (set-is-asked! (two v) 1)))
+                  (if (is v Op.phi)
+                    (while (< j (size v)) (do (use-in (nth v j) (nth v (+ j 1))) (set! j (+ j 2)))) ; at the end of where it comes from
+                    (while (< j (size v)) (do (use-in (nth v j) b) (set! j (+ j 1)))))))))
+          (each (fn [v b]
+            (when (all-of (> (used v) 0) (or (is-pure v) (any-of (is v Op.load) (is v Op.load-volatile) (is v Op.result) (is v Op.phi))) (not (is-made-where-used v)))
+              (set-local! v (new-local (kind v)))))))))
+
+  ; ------------------------------------------------------------ values
+
+  (sig local-get (Fn [Int Int] Unit))
+  (defn local-get [k n] (two-bytes 0x20 (local-number k n)))
+  (sig local-set (Fn [Int Int] Unit))
+  (defn local-set [k n] (two-bytes 0x21 (local-number k n)))
+
+  (sig constant (Fn [Int Int] Unit))
+  (defn constant [k n]
+    (cond (= k i32) (do (byte 0x41) (signed (cast Int (cast Int32 n))))
+          (= k i64) (do (byte 0x42) (signed n))
+          (= k f32) (do (byte 0x43) (File.number n 4))
+          (do (byte 0x44) (File.number n 8))))
+
+  ; Value v on the stack, as its own kind.
+  (sig put (Fn [Int] Unit))
+  (defn put [v]
+    (cond (is v Op.number) (constant (kind v) (num v))
+          (is v Op.symbol) (constant i64 (if (is-function (num v)) (place-of (num v)) (Image.address (num v))))
+          (is v Op.slot) (do (local-get i32 frame-local) (byte 0xAD) (constant i64 (slot-at (num v))) (byte 0x7C))
+          (is v Op.parameter) (two-bytes 0x20 (num v))
+          (is-made-where-used v) (make v)
+          (local-get (kind v) (local v))))
+  ; And as this kind, if it is no float. What is above 32 bits is 0 in the graph.
+  (sig put-as (Fn [Int Int] Unit))
+  (defn put-as [v k]
+    (cond (or (= (kind v) k) (>= (kind v) f32)) (put v)
+          (is v Op.number) (constant k (num v))
+          (do (put v) (byte (if (= k i32) 0xA7 0xAD)))))
+  (sig counts-as (Fn [Int] Int))
+  (defn counts-as [t] (if (= t Type.i32) i32 i64))
+
+  ; The address of a load or store, and what those add to it. That sum does not go around at 4 GB, so only little goes there.
+  (sig address (Fn [Int] Int))
+  (defn address [p]
+    (let [apart (all-of (is p Op.add) (is-number (two p)) (is-made-where-used p) (>= (num (two p)) 0) (< (num (two p)) 1024))
+          x (if apart (one p) p) n (if apart (num (two p)) 0)]
+      (cond (is x Op.slot) (do (local-get i32 frame-local) (+ n (slot-at (num x))))
+            (and (is x Op.symbol) (not (is-function (num x)))) (do (constant i32 (+ n (Image.address (num x)))) 0)
+            (do (put-as x i32) n))))
+  (sig memory (Fn [Int Int Int] Unit))
+  (defn memory [op bytes offset] (do (byte op) (unsigned (cond (= bytes 8) 3 (= bytes 4) 2 (= bytes 2) 1 0)) (unsigned offset)))
+
+  (sig load (Fn [Int] Unit))
+  (defn load [v]
+    (let [k (kind v) n (num v) offset (address (one v))]
+      (memory (cond (= k f32) 0x2A (= k f64) 0x2B
+                    (= k i32) (cond (= n 1) 0x2D (= n 2) 0x2F 0x28)
+                    (cond (= n 1) 0x31 (= n 2) 0x33 (= n 4) 0x35 0x29)) n offset)))
+  (sig store (Fn [Int] Unit))
+  (defn store [v]
+    (let [x (two v) n (num v) offset (address (one v))]
+      (if (is-float x)
+        (do (put x) (memory (if (= n 4) 0x38 0x39) n offset))
+        (do (put-as x (if (= n 8) i64 i32)) (memory (cond (= n 1) 0x3A (= n 2) 0x3B (= n 4) 0x36 0x37) n offset)))))
+
+  ; The numbers of the instructions for an i64. Those for an i32 are the same distance below them.
+  (sig two-code (Fn [Int] Int))
+  (defn two-code [o] (cond (= o Op.shr) 0x88 (= o Op.sar) 0x87 (+ (- o Op.add) 0x7C)))
+  (sig sized-code (Fn [Int Int] Unit))
+  (defn sized-code [code k] (byte (if (= k i32) (- code 0x12) code)))
+  (sig compare-code (Fn [Int Int] Unit))
+  (defn compare-code [c k]
+    (byte (- (cond (= c Code.eq) 0x51 (= c Code.ne) 0x52 (= c Code.lt) 0x53 (= c Code.lo) 0x54 (= c Code.gt) 0x55 (= c Code.hi) 0x56
+                   (= c Code.le) 0x57 (= c Code.ls) 0x58 (= c Code.ge) 0x59 0x5A) (if (= k i32) 0x0B 0))))
+  (sig float-compare-code (Fn [Int Bool] Unit))
+  (defn float-compare-code [c double]
+    (byte (- (cond (= c Code.eq) 0x61 (= c Code.ne) 0x62 (= c Code.mi) 0x63 (= c Code.gt) 0x64 (= c Code.ls) 0x65 0x66) (if double 0 6))))
+
+  ; A division never stops the program: the graph counts on x / 0 = 0, and may divide earlier than the program does.
+  (sig divide (Fn [Int Int] Unit))
+  (defn divide [v k]
+    (let [o (op v) x (one v) y (two v) with-sign (or (= o Op.sdiv) (= o Op.srem))]
+      (if (is-plain-division v)
+        (do (put-as x k) (put-as y k) (sized-code (two-code o) k))
+        (do (put-as y k)
+            (if with-sign
+              (do (constant k 1) (sized-code 0x7C k) (constant k 2) (compare-code Code.lo k)) ; is y -1 or 0?
+              (byte (if (= k i32) 0x45 0x50)))
+            (byte 0x04) (kind-byte k)
+            (cond (= o Op.sdiv) (do (put-as x k) (put-as y k) (sized-code 0x7E k)) ; x * y
+                  (= o Op.udiv) (constant k 0)
+                  (= o Op.urem) (put-as x k)
+                  (do (put-as x k) (put-as y k) (constant k 1) (sized-code 0x7C k) (sized-code 0x7E k))) ; x * (y + 1)
+            (byte 0x05)
+            (put-as x k) (put-as y k) (sized-code (two-code o) k)
+            (byte 0x0B)))))
+  (sig most (Fn [Int Int Int] Unit))
+  (defn most [v k c]
+    (do (put-as (one v) k) (put-as (two v) k) (put-as (one v) k) (put-as (two v) k) (compare-code c k) (byte 0x1B)))
+
+  (sig sign (Fn [Int Int] Unit))
+  (defn sign [v k]
+    (let [bits (num v)]
+      (do (put-as (one v) k)
+          (cond (= bits 8) (byte (if (= k i32) 0xC0 0xC2))
+                (= bits 16) (byte (if (= k i32) 0xC1 0xC3))
+                (= bits 32) (when (= k i64) (byte 0xC4))
+                (let [n (- (if (= k i32) 32 64) bits)] (do (constant k n) (sized-code 0x86 k) (constant k n) (sized-code 0x87 k)))))))
+
+  ; Make v, that is pure or a load.
+  (sig make (Fn [Int] Unit))
+  (defn make [v]
+    (let [o (op v) t (type v) k (counts-as t) x (one v) y (two v)]
+      (cond (or (= o Op.load) (= o Op.load-volatile)) (load v)
+            (is-division v) (divide v k)
+            (and (>= o Op.add) (<= o Op.sar)) (do (put-as x k) (put-as y k) (sized-code (two-code o) k))
+            (= o Op.smax) (most v k Code.gt) (= o Op.smin) (most v k Code.lt) (= o Op.umax) (most v k Code.hi) (= o Op.umin) (most v k Code.lo)
+            (= o Op.compare)
+            (if (all-of (= (num v) Code.eq) (is-number y) (= (num y) 0))
+              (do (put-as x k) (byte (if (= k i32) 0x45 0x50)))
+              (do (put-as x k) (put-as y k) (compare-code (num v) k)))
+            (and (>= o Op.fadd) (<= o Op.fdiv)) (do (put x) (put y) (byte (+ (- o Op.fadd) (if (= t Type.f32) 0x92 0xA0))))
+            (= o Op.fcompare) (do (put x) (put y) (float-compare-code (num v) (= t Type.f64)))
+            (= o Op.sign) (sign v k)
+            (= o Op.widen) (do (put x) (byte 0xBB))
+            (= o Op.narrow) (do (put x) (byte 0xB6))
+            (= o Op.from-signed) (do (put-as x i64) (byte (if (= t Type.f32) 0xB4 0xB9)))
+            (= o Op.from-unsigned) (do (put-as x i64) (byte (if (= t Type.f32) 0xB5 0xBA)))
+            (or (= o Op.to-signed) (= o Op.to-unsigned))
+            (do (put x) (byte 0xFC) (byte (+ (if (= k i64) 4 0) (+ (if (= (type x) Type.f64) 2 0) (if (= o Op.to-unsigned) 1 0)))))
+            (= o Op.bits)
+            (let [to (kind v) from (kind x)]
+              (cond (= to f32) (if (= from f32) (put x) (do (put-as x i32) (byte 0xBE)))
+                    (= to f64) (if (= from f64) (put x) (do (put-as x i64) (byte 0xBF)))
+                    (= from f32) (do (put x) (byte 0xBC) (when (= to i64) (byte 0xAD)))
+                    (= from f64) (do (put x) (byte 0xBD) (when (= to i32) (byte 0xA7)))
+                    (put-as x to)))
+            (= o Op.choose) (do (put-as y (kind v)) (put-as (three v) (kind v)) (put-as x i32) (byte 0x1B))
+            (stop "an instruction that the back end does not know"))))
+
+  ; ------------------------------------------------------------ calls
+
+  ; Result i of a function with type t: what the graph calls it is its number among the whole ones or among the floats. Or -1
+  ; if nobody uses it.
+  (sig result-of (Fn [Int Int Int] Int))
+  (defn result-of [v t i]
+    (let [float (>= (given-kind t i) f32) n 0 j 0 r (next v)]
+      (do (while (< j i) (do (when (= (>= (given-kind t j) f32) float) (set! n (+ n 1))) (set! j (+ j 1))))
+          (while (all-of (>= r 0) (is r Op.result) (not (and (= (num r) n) (= (is-float r) float)))) (set! r (next r)))
+          (if (and (>= r 0) (is r Op.result)) (if (> (used r) 0) r -1) -1))))
+  ; They are on the stack, the last on top.
+  (sig take-results (Fn [Int Int] Unit))
+  (defn take-results [v t]
+    (let [i (- (gives t) 1)]
+      (while (>= i 0)
+        (let [r (result-of v t i)]
+          (do (if (< r 0)
+                (byte 0x1A)
+                (do (when (and (= (kind r) i32) (= (given-kind t i) i64)) (byte 0xA7)) (local-set (kind r) (local r))))
+              (set! i (- i 1)))))))
+
+  ; Two parts of a program can register one function with other types. In registers that may go well, but not here.
+  (sig check-call (Fn [Int Int] Unit))
+  (defn check-call [v s]
+    (let [t (inner-type s) i 0 fine (= (size v) (takes t)) r (next v) wholes 0 floats 0]
+      (do (while (and fine (< i (size v)))
+            (let [x (nth v i)] (do (set! fine (= (if (is-float x) (kind x) i64) (taken-kind t i))) (set! i (+ i 1)))))
+          (set! i 0)
+          (while (< i (gives t)) (do (if (>= (given-kind t i) f32) (set! floats (+ floats 1)) (set! wholes (+ wholes 1))) (set! i (+ i 1))))
+          (while (and (>= r 0) (is r Op.result))
+            (do (when (>= (num r) (if (is-float r) floats wholes)) (set! fine false)) (set! r (next r))))
+          (when (not fine) (refuse "this is registered with another type than it has: " s)))))
+
+  (sig arguments (Fn [Int] Unit))
+  (defn arguments [v] (let [i 0] (while (< i (size v)) (do (put-as (nth v i) i64) (set! i (+ i 1))))))
+
+  ; The type of a call to an address. What comes back is in num, as the reader wrote it down.
+  (sig pointer-type (Fn [Int] Int))
+  (defn pointer-type [v]
+    (let [from item-kinds i 0 n (num v)]
+      (do (while (< i (size v)) (do (add-kind (let [x (nth v i)] (if (is-float x) (kind x) i64))) (set! i (+ i 1))))
+          (while (> n 0) (do (add-kind (bit-and n 3)) (set! n (bit-shift-right n 2))))
+          (end-type from (size v)))))
+
+  ; The only instruction for `asm`: how the runtime gets memory. It gives -1 if there is no more.
+  (sig asm-call (Fn [Int] Unit))
+  (defn asm-call [v]
+    (let [back at from item-kinds]
+      (do (set! at (Pointer.get Symbol.from (num v)))
+          (when (not (and (take "memory.grow\"") (= (size v) 1))) (refuse "asm for WebAssembly can only be memory.grow, not \"" (num v)))
+          (set! at back)
+          (put-as (nth v 0) i32)
+          (byte 0x40) (byte 0) (byte 0xAC)
+          (add-kind i64)
+          (take-results v (end-type from 0)))))
+
+  (sig call (Fn [Int] Unit))
+  (defn call [v]
+    (cond (is v Op.call-pointer)
+          (let [t (pointer-type v)]
+            (do (arguments v) (put-as (one v) i32) (byte 0x11) (unsigned t) (byte 0) (take-results v t)))
+          (Assembler.is-one (num v)) (asm-call v)
+          (do (check-call v (num v))
+              (arguments v)
+              (two-bytes 0x10 (function-number (num v)))
+              (take-results v (inner-type (num v))))))
+
+  ; ------------------------------------------------------------ instructions
+
+  (sig instruction (Fn [Int] Unit))
+  (defn instruction [v]
+    (cond (or (is v Op.phi) (is v Op.result)) ()
+          (or (is v Op.store) (is v Op.store-volatile)) (store v)
+          (or (is v Op.call) (is v Op.call-pointer)) (call v)
+          (and (is v Op.load-volatile) (= (used v) 0)) (do (load v) (byte 0x1A))
+          (< (local v) 0) ()                                           ; nobody uses it, or it comes later
+          (do (make v) (local-set (kind v) (local v)))))
+
+  ; The phis of `to` get what they have for who comes from b: first all of it on the stack, as one can be in another.
+  (sig phi-moves (Fn [Int Int] Unit))
+  (defn phi-moves [b to]
+    (let [v (top to)]
+      (do (while (and (>= v 0) (is v Op.phi))
+            (do (when (>= (local v) 0) (put-as (nth v (from-block v b)) (kind v))) (set! v (next v))))
+          (set! v (if (< v 0) (bottom to) (prev v)))
+          (while (>= v 0)
+            (do (when (>= (local v) 0) (local-set (kind v) (local v))) (set! v (prev v)))))))
+
+  ; Give the slots back.
+  (sig leave (Fn [Int] Unit))
+  (defn leave [v]
+    (do (arguments v)
+        (when (> frame-size 0) (do (local-get i32 frame-local) (constant i32 frame-size) (byte 0x6A) (two-bytes 0x24 0)))
+        (byte 0x0F)))
+  (sig enter (Fn [] Unit))
+  (defn enter []
+    (when (> frame-size 0)
+      (do (two-bytes 0x23 0) (constant i32 frame-size) (byte 0x6B) (two-bytes 0x22 (local-number i32 frame-local)) (two-bytes 0x24 0))))
+
+  ; ------------------------------------------------------------ blocks
+
+  ; What is open around this place, the innermost last: the block that a `br` there leads to, or -1 for an `if`.
+  (column target Int32 100000)
+  (def open 0)
+  (sig start (Fn [Int Int] Unit))
+  (defn start [code to] (do (check-room open 100000) (byte code) (byte 0x40) (set-target! open to) (set! open (+ open 1))))
+  (sig end (Fn [] Unit))
+  (defn end [] (do (byte 0x0B) (set! open (- open 1))))
+  (sig distance (Fn [Int] Int))
+  (defn distance [to] (let [i (- open 1)] (do (while (/= (target i) to) (set! i (- i 1))) (- (- open 1) i))))
+
+  (column is-meeting Byte 40000)      ; more than one way leads forward to it
+  (column is-loop Byte 40000)
+  (column below Int32 40000)          ; the blocks right below it in the tree, the last in the order first
+  (column beside Int32 40000)
+  (def tangled false)                  ; there is a loop with two ways in: then the tree does not say it all. That is rare
+
+  (sig look (Fn [] Unit))
+  (defn look []
+    (let [i 0]
+      (do (set! tangled Program.plain)                                 ; so tests/wasm.slarp sees `dispatch` too
+          (while (< i Shape.reached) (do (set-below! (Shape.order i) -1) (set! i (+ i 1))))
+          (set! i 0)
+          (while (< i Shape.reached)
+            (let [b (Shape.order i) j 0 forward 0 back 0]
+              (do (while (< j (Shape.comers b))
+                    (let [p (Shape.comer b j)]
+                      (do (if (< (Shape.rank p) i)
+                            (set! forward (+ forward 1))
+                            (do (set! back 1) (when (not (Shape.leads b p)) (set! tangled true))))
+                          (set! j (+ j 1)))))
+                  (set-is-meeting! b (if (> forward 1) 1 0))
+                  (set-is-loop! b back)
+                  (when (> i 0) (do (set-beside! b (below (Shape.above b))) (set-below! (Shape.above b) b)))
+                  (set! i (+ i 1))))))))
+
+  ; Does a jump from b lead to a place that has a `br`? Else the block that it goes to comes right here.
+  (sig is-far (Fn [Int Int] Bool))
+  (defn is-far [b to] (any-of tangled (= (is-meeting to) 1) (<= (Shape.rank to) (Shape.rank b))))
+
+  (def around -2)                      ; the target that is the loop of `dispatch`
+  (sig jump (Fn [Int Int] Unit))
+  (defn jump [b to]
+    (cond tangled (do (constant i32 (Shape.rank to)) (local-set i32 way-local) (two-bytes 0x0C (distance around)))
+          (is-far b to) (two-bytes 0x0C (distance to))
+          (tree to)))
+
+  (sig inside (Fn [Int] Unit))
+  (defn inside [b]
+    (let [v (top b)]
+      (while (>= v 0)
+        (do (cond (not (ends v)) (instruction v)
+                  (is v Op.jump) (do (phi-moves b (yes b)) (jump b (yes b)))
+                  (is v Op.return) (leave v)
+                  (is v Op.stop) (byte 0x00)
+                  (let [y (yes b) n (no b)]
+                    (do (put-as (one v) i32)
+                        (cond tangled (do (start 0x04 -1) (jump b y) (end) (jump b n))
+                              (is-far b y) (do (two-bytes 0x0D (distance y)) (jump b n))
+                              (is-far b n) (do (byte 0x45) (two-bytes 0x0D (distance n)) (jump b y))
+                              (do (start 0x04 -1) (jump b y) (byte 0x05) (jump b n) (end))))))
+            (set! v (next v))))))
+
+  ; Block b with all that is below it. Each place where ways meet comes behind a `block`, the last of them behind the outermost.
+  (sig tree (Fn [Int] Unit))
+  (defn tree [b]
+    (if (= (is-loop b) 1)
+      (do (start 0x03 b) (within-blocks b (below b)) (end))
+      (within-blocks b (below b))))
+  (sig within-blocks (Fn [Int Int] Unit))
+  (defn within-blocks [b first]
+    (let [m first]
+      (do (while (and (>= m 0) (= (is-meeting m) 0)) (set! m (beside m)))
+          (if (< m 0)
+            (inside b)
+            (do (start 0x02 m) (within-blocks b (beside m)) (end) (tree m))))))
+
+  ; Without a tree: a loop around all blocks, that goes to the one with the number in a local.
+  (sig dispatch (Fn [] Unit))
+  (defn dispatch []
+    (let [i 0 n Shape.reached]
+      (do (start 0x03 around)
+          (while (< i n) (do (start 0x02 -1) (set! i (+ i 1))))
+          (local-get i32 way-local)
+          (two-bytes 0x0E (- n 1))
+          (set! i 0)
+          (while (< i n) (do (unsigned i) (set! i (+ i 1))))
+          (set! i 0)
+          (while (< i n) (do (end) (inside (Shape.order i)) (set! i (+ i 1))))
+          (end))))
+
+  ; The body of the function that is in the graph.
+  (sig function (Fn [] Unit))
+  (defn function []
+    (let [from File.len k 0]
+      (do (plan)
+          (look)
+          (set! open 0)
+          (unsigned 4)
+          (while (< k 4) (do (unsigned (Pointer.get local-counts k)) (kind-byte k) (set! k (+ k 1))))
+          (enter)
+          (if tangled (dispatch) (tree 0))
+          (byte 0x00)                                                  ; nobody gets here, but a reader of the module cannot know
+          (byte 0x0B)
+          (sized from)))))

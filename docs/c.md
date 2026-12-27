@@ -112,6 +112,7 @@ There is no linker. Slarp looks for each function that you register, and only pu
 | Linux | In [`runtime/linux.slarp`](../runtime/linux.slarp), which is written in Slarp and calls the kernel itself. It has what `std/` needs and little more. The program is then one file, and needs no library |
 | Linux, with a function that is not in there | In the C library of the system, `libc.so.6` or `libm.so.6`. The whole program uses that library then, also for `malloc` and `write` |
 | [SlarpOS](os.md) | In [`runtime/slarpos.slarp`](../runtime/slarpos.slarp) |
+| [WebAssembly](webassembly.md) | In [`runtime/wasm.slarp`](../runtime/wasm.slarp), or else it is an import: who loads the module gives it |
 | [No system](freestanding.md) | Nowhere: the program defines all of it |
 
 You can define a function yourself and `export` it under the name that you register. Then nothing has to be found. If a function is in none

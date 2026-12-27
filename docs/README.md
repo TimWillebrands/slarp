@@ -18,6 +18,7 @@ Language
 - [C and raw memory](c.md): calling C, being called by it, pointers, instructions, your own allocator
 - [Safe code](safe-code.md): run code that you do not trust, such as a plugin
 - [Without an operating system](freestanding.md): what a kernel or a driver needs, and what is not there yet
+- [WebAssembly](webassembly.md): a module for a browser, Node.js or another program
 
 Plans
 

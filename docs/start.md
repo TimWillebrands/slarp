@@ -194,7 +194,7 @@ a test failed, and also if there are no tests.
 | --- | --- |
 | `slarp x.slarp a b` | Compiles and runs, with arguments `a` and `b`. Nothing is left behind |
 | `slarp com x.slarp -o x` | Makes an executable. Without `-o` it gets the name of the file without `.slarp` |
-| `slarp com x.slarp --target linux` | Makes it for another system. The targets are `macos`, `linux`, `slarpos` for [SlarpOS](os.md), and `pi4` for [an image](freestanding.md#an-image) of a Raspberry Pi 4 without a system |
+| `slarp com x.slarp --target linux` | Makes it for another system. The targets are `macos`, `linux`, `slarpos` for [SlarpOS](os.md), `pi4` for [an image](freestanding.md#an-image) of a Raspberry Pi 4 without a system, and `wasm` for [WebAssembly](webassembly.md) |
 | `slarp asm x.slarp` | Prints it as assembler, [to use in a program in C](c.md#use-it-from-c) |
 | `slarp mlir x.slarp` | Prints the MLIR. Without a file it reads stdin |
 | `slarp check x.slarp` | Only looks for errors, and says how to fix them |

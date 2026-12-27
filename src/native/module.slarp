@@ -1,0 +1,182 @@
+; A WebAssembly module: what is around the functions of Native.Wasm. https://webassembly.github.io/spec/core/binary/
+;
+; The functions have these numbers: first what comes from the host, then for each of those one that calls it as Slarp does,
+; then those of the program, and then for each that it exports one that calls it as the host does. For the host a pointer
+; and a number of at most 32 bits is an i32, and only what is larger an i64.
+;
+; The memory starts with the stack for what has to have an address. It grows down, so if it is full, the next address is
+; below 0: that is outside the memory, and stops the program.
+(defmodule Native.Module
+  (use Text)
+  (def stack-size 1048576)
+  (def page 65536)
+
+  (def most 20000)
+  (column import Int32 20000)
+  (def imports 0)
+  (column own Int32 20000)
+  (def owns 0)
+  (column shown Int32 20000)
+  (def shows 0)
+
+  ; ---- which functions there are
+
+  (sig add (Fn [Int] Unit))
+  (defn add [s] (do (check-room owns most) (set-own! owns s) (set! owns (+ owns 1))))
+  (sig show (Fn [Int] Unit))
+  (defn show [s] (do (when (= s (Symbol.named "memory")) (Wasm.refuse "a module already has something with this name: " s))
+                     (check-room shows most) (set-shown! shows s) (set! shows (+ shows 1))))
+
+  (sig bring-in (Fn [Int] Unit))
+  (defn bring-in [s]
+    (when (and (Program.is-nowhere s) (= (Wasm.function-number s) 0))
+      (do (check-room imports most)
+          (set-import! imports s)
+          (set! imports (+ imports 1))
+          (Wasm.set-function-number! s imports))))
+  (sig find-imports (Fn [Int] Unit))
+  (defn find-imports [s]
+    (let [i (Library.from-value s) end (+ i (Library.value-count s))]
+      (while (< i end)
+        (let [o (Library.kept-op i) used (Library.kept-num i)]
+          (do (when (or (= o Op.symbol) (and (= o Op.call) (not (Assembler.is-one used)))) (bring-in used)) (set! i (+ i 1)))))))
+
+  ; Before the first function goes in: where everything is, and what number each function has.
+  (sig start (Fn [] Unit))
+  (defn start []
+    (let [i 0]
+      (do (Image.lay-out stack-size 16 false)
+          (when (> Image.end 0x100000000) (do (say "slarp: the globals do not fit in the 4 GB of WebAssembly\n") (out-exit 1)))
+          (while (< i owns) (do (find-imports (own i)) (set! i (+ i 1))))
+          (set! i 0)
+          (while (< i imports)
+            (let [s (import i)] (do (Wasm.set-function-number! s (+ imports i)) (Wasm.set-inner-type! s (Wasm.read-type s false)) (set! i (+ i 1)))))
+          (set! i 0)
+          (while (< i owns)
+            (let [s (own i)] (do (Wasm.set-function-number! s (+ (* 2 imports) i)) (Wasm.set-inner-type! s (Wasm.read-type s false)) (set! i (+ i 1)))))
+          (set! i 0)
+          (while (< i imports) (do (call-host (import i) i) (set! i (+ i 1)))))))
+
+  ; ---- the ones in between
+
+  ; A value on the stack from kind a to kind b. The host does not say what the sign is, so there are zeroes above 32 bits.
+  (sig turn (Fn [Int Int] Unit))
+  (defn turn [a b] (when (/= a b) (Wasm.byte (if (= b Wasm.i32) 0xA7 0xAD))))
+  ; A function of type `mine` that calls function n, of type `other`. They only differ in how whole numbers go.
+  (sig between (Fn [Int Int Int] Unit))
+  (defn between [mine other n]
+    (let [from Native.File.len i 0 results (Wasm.gives mine) parameter-count (Wasm.takes mine)]
+      (do (Wasm.unsigned results)                                      ; all results go to locals first: there can be more than one
+          (while (< i results) (do (Wasm.unsigned 1) (Wasm.kind-byte (Wasm.given-kind other i)) (set! i (+ i 1))))
+          (set! i 0)
+          (while (< i parameter-count) (do (Wasm.two-bytes 0x20 i) (turn (Wasm.taken-kind mine i) (Wasm.taken-kind other i)) (set! i (+ i 1))))
+          (Wasm.two-bytes 0x10 n)
+          (set! i (- results 1))
+          (while (>= i 0) (do (Wasm.two-bytes 0x21 (+ parameter-count i)) (set! i (- i 1))))
+          (set! i 0)
+          (while (< i results)
+            (do (Wasm.two-bytes 0x20 (+ parameter-count i)) (turn (Wasm.given-kind other i) (Wasm.given-kind mine i)) (set! i (+ i 1))))
+          (Wasm.byte 0x0B)
+          (Wasm.sized from))))
+  (sig call-host (Fn [Int Int] Unit))
+  (defn call-host [s n] (between (Wasm.inner-type s) (Wasm.read-type s true) n))
+
+  ; ---- the file
+
+  (sig section (Fn [Int] Int))
+  (defn section [id] (do (Wasm.byte id) Native.File.len))
+  (sig name (Fn [Int] Unit))
+  (defn name [s]
+    (let [from Native.File.len i (Pointer.get Symbol.from s) end (+ i (Pointer.get Symbol.size s))]
+      (do (while (< i end)
+            (if (= (Pointer.get text i) \\)                           ; and two digits: a byte that is not plain text in MLIR
+              (do (Wasm.byte (+ (* 16 (hex-digit (Pointer.get text (+ i 1)))) (hex-digit (Pointer.get text (+ i 2))))) (set! i (+ i 3)))
+              (do (File.byte (Pointer.get text i)) (set! i (+ i 1)))))
+          (Wasm.sized from))))
+  (sig words (Fn [(Ptr Byte)] Unit))
+  (defn words [s] (do (Wasm.unsigned (size-of s)) (File.words s)))
+  (sig each (Fn [Int (Fn [Int] Unit)] Unit))
+  (defn each [n f] (let [i 0] (while (< i n) (do (f i) (set! i (+ i 1))))))
+
+  (sig write-types (Fn [] Unit))
+  (defn write-types []
+    (let [from (section 1)]
+      (do (Wasm.unsigned Wasm.types)
+          (each Wasm.types (fn [t]
+            (do (Wasm.byte 0x60)
+                (Wasm.unsigned (Wasm.takes t))
+                (each (Wasm.takes t) (fn [i] (Wasm.kind-byte (Wasm.taken-kind t i))))
+                (Wasm.unsigned (Wasm.gives t))
+                (each (Wasm.gives t) (fn [i] (Wasm.kind-byte (Wasm.given-kind t i)))))))
+          (Wasm.sized from))))
+
+  (sig write-imports (Fn [] Unit))
+  (defn write-imports []
+    (let [from (section 2)]
+      (do (Wasm.unsigned imports)
+          (each imports (fn [i] (do (words "env") (name (import i)) (Wasm.byte 0) (Wasm.unsigned (Wasm.read-type (import i) true)))))
+          (Wasm.sized from))))
+
+  (sig write-functions (Fn [] Unit))
+  (defn write-functions []
+    (let [from (section 3)]
+      (do (Wasm.unsigned (+ imports (+ owns shows)))
+          (each imports (fn [i] (Wasm.unsigned (Wasm.inner-type (import i)))))
+          (each owns (fn [i] (Wasm.unsigned (Wasm.inner-type (own i)))))
+          (each shows (fn [i] (Wasm.unsigned (Wasm.read-type (shown i) true))))
+          (Wasm.sized from))))
+
+  ; A table for the functions with an address, the memory, and the pointer to its stack.
+  (sig write-rooms (Fn [] Unit))
+  (defn write-rooms []
+    (do (let [from (section 4)] (do (Wasm.unsigned 1) (Wasm.byte 0x70) (Wasm.byte 0) (Wasm.unsigned Wasm.table-size) (Wasm.sized from)))
+        (let [from (section 5)] (do (Wasm.unsigned 1) (Wasm.byte 0) (Wasm.unsigned (/ (Type.round Image.end page) page)) (Wasm.sized from)))
+        (let [from (section 6)]
+          (do (Wasm.unsigned 1) (Wasm.kind-byte Wasm.i32) (Wasm.byte 1) (Wasm.constant Wasm.i32 stack-size) (Wasm.byte 0x0B) (Wasm.sized from)))))
+
+  (sig write-exports (Fn [] Unit))
+  (defn write-exports []
+    (let [from (section 7)]
+      (do (Wasm.unsigned (+ shows 1))
+          (words "memory") (Wasm.byte 2) (Wasm.unsigned 0)
+          (each shows (fn [i] (do (name (shown i)) (Wasm.byte 0) (Wasm.unsigned (+ (+ (* 2 imports) owns) i)))))
+          (Wasm.sized from))))
+
+  (sig write-table (Fn [] Unit))
+  (defn write-table []
+    (when (> Wasm.table-size 1)
+      (let [from (section 9)]
+        (do (Wasm.unsigned 1) (Wasm.byte 0) (Wasm.constant Wasm.i32 1) (Wasm.byte 0x0B)
+            (Wasm.unsigned (- Wasm.table-size 1))
+            (each (- Wasm.table-size 1) (fn [i] (Wasm.unsigned (Wasm.function-number (Wasm.in-table (+ i 1))))))
+            (Wasm.sized from)))))
+
+  (sig write-part (Fn [Int (Ptr Byte) Int] Unit))
+  (defn write-part [at bytes size]
+    (do (Wasm.byte 0) (Wasm.constant Wasm.i32 at) (Wasm.byte 0x0B) (Wasm.unsigned size) (File.all bytes size)))
+  (sig write-data (Fn [] Unit))
+  (defn write-data []
+    (let [from (section 11)]
+      (do (Wasm.unsigned 2)
+          (write-part Image.constants-base Parts.constants Parts.constants-len)
+          (write-part Image.data-base Parts.data Parts.data-len)
+          (Wasm.sized from))))
+
+  ; The code is made first, as only then it is known what else there has to be. It waits at the end of the room for the file,
+  ; and not in a room of its own: on SlarpOS the compiler has 512 MB for all it has. If what comes before it gets that far,
+  ; the file is too big as well, and File.all says so.
+  (sig write (Fn [] Unit))
+  (defn write []
+    (do (when (= shows 0) (do (say "slarp: this program exports nothing, so nobody can use the module\n") (out-exit 1)))
+        (each shows (fn [i] (let [s (shown i)] (between (Wasm.read-type s true) (Wasm.inner-type s) (Wasm.function-number s)))))
+        (let [size Native.File.len code (Pointer.add File.bytes (- File.most size)) left size]
+          (do (while (> left 0) (do (set! left (- left 1)) (Pointer.set! code left (Pointer.get File.bytes left))))
+              (set! Native.File.len 0)
+              (File.half 0x6D736100) (File.half 1)
+              ; These two add types, so they are asked for before the types are written.
+              (each imports (fn [i] (do (Wasm.read-type (import i) true) ())))
+              (each shows (fn [i] (do (Wasm.read-type (shown i) true) ())))
+              (write-types) (write-imports) (write-functions) (write-rooms) (write-exports) (write-table)
+              (let [from (section 10)]
+                (do (Wasm.unsigned (+ imports (+ owns shows))) (File.all code size) (Wasm.sized from)))
+              (write-data))))))

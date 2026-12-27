@@ -175,9 +175,15 @@ A message of your own, from [`macro-error`](macros.md#deciding), has no fixed te
 | `cannot write to` with a directory | There has to be room for a temporary file in `TMPDIR` or `/tmp` |
 | `cannot fork` | The system is out of processes or memory |
 | `use -o, this is not a .slarp or .mlir file` | Without a known extension to take off, the executable would replace the source |
-| `the targets are macos, linux, slarpos and pi4, not` with a name | See [`slarp com --target`](start.md#scripts-and-executables) |
+| `the targets are macos, linux, slarpos, pi4 and wasm, not` with a name | See [`slarp com --target`](start.md#scripts-and-executables) |
 | `cannot find runtime/, that is next to this program` | `slarp` was copied without it. [Make a symlink](start.md#put-it-in-your-path) instead |
-| `this program has no main` | A program starts there. Only [an image without a system](freestanding.md#an-image) can do without |
+| `this program has no main` | A program starts there. Only [an image without a system](freestanding.md#an-image) and [WebAssembly](webassembly.md) can do without |
+| `this program exports nothing, so nobody can use the module` | A [WebAssembly](webassembly.md) module needs an `export` or a `main` |
+| `a module already has something with this name` with `memory` | A [WebAssembly](webassembly.md) module gives its memory that name. [Export](c.md#export-a-function) the function with another one |
+| `the globals do not fit in the 4 GB of WebAssembly` | Make each `static` smaller, or ask for memory when it is needed |
+| `asm for WebAssembly can only be memory.grow, not` with an `asm` | An [`asm`](c.md#instructions) is for one processor, and this one is for ARM |
+| `asm outside a function is not possible in WebAssembly` | The same |
+| `this is registered with another type than it has` with a name | For [WebAssembly](webassembly.md) a function has one type. Register it with the type that it was exported with, or that the library uses |
 | `nothing here defines this:` with names | They are registered, or an `asm` uses them, but [nobody has them](c.md#where-c-functions-come-from). For an executable on macOS, and one with the C library on Linux, it is the system that says so when it starts, in its own words |
 | `in asm,` with a reason and a line | The assembler does not take that line of an [`asm`](c.md#instructions). A line that it does not know can be a number: `.inst 0xd503201f` |
 | `asm can have these constraints:` with a list | [They say](c.md#instructions) in which registers the operands go |
