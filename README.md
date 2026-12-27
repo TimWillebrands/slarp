@@ -1,6 +1,9 @@
-# Slarp
-
-<img src="docs/slop-carp.svg" alt="Slop Carp" width="132" align="right">
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/slarp-night.png">
+    <img src="docs/slarp-day.png" width="100%" alt="Slarp">
+  </picture>
+</h1>
 
 A [Carp](https://github.com/carp-lang/Carp)-inspired Lisp that compiles to machine code without the
 help of another compiler, and [boots as an OS](slarpos/README.md) that compiles itself. It

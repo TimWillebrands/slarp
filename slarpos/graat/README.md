@@ -5,7 +5,8 @@ are thin and round, and there is a fish in it.
 
 ```sh
 ./slarp slarpos/graat/graat.slarp      # the three fonts in slarpos/etc/graat and docs/slop-carp.svg
-./slarp slarpos/graat/console.slarp    # and those to core/font.slarp, the letters of the console
+./slarp slarpos/graat/console.slarp    # Graat Regular to core/font.slarp, the letters of the console
+./slarp slarpos/graat/banner.slarp     # Graat Light to the day and night banners in the project README
 ```
 
 The results are in the repository, so only who changes Graat needs this.
