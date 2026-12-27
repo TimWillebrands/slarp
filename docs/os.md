@@ -286,8 +286,17 @@ then on. So do not give anyone an image that you would not give the machine.
 
 ### On a real Raspberry Pi 4
 
-`./slarpos/build.slarp card FOLDER` writes what goes on the first partition of the card, next to the firmware of the Pi. Connect the Pi to your router and start it. It says its
-address over mDNS as `slarpos.local`, so `agent.slarp` finds it without `--at`:
+**The kernel that Slarp makes now has not run on a real Pi yet**, only in the emulator. The one that ran there was made with LLVM, before Slarp had
+[a back end of its own](#without-llvm). So the first time, use a card with Linux on it, and start SlarpOS only once:
+
+1. Run `./slarpos/build.slarp card FOLDER`, where `FOLDER` is the boot partition of that card. It writes `slarpos.img` and `tryboot.txt`, and leaves
+   the files of Linux alone. Do not add `fresh`: that is for an empty card.
+2. Connect the Pi to your router. On the Pi, in Linux: `sudo reboot '0 tryboot'`.
+3. On your computer, within two minutes: `./slarpos/agent.slarp info`. It works if that answers. If not, the Pi should start Linux again by itself.
+   If it does not, pull its plug and put it back: then it does.
+
+For a card with only SlarpOS on it, `./slarpos/build.slarp card FOLDER fresh` writes what goes on the first partition, next to the firmware of the
+Pi. Connect the Pi to your router and start it. It says its address over mDNS as `slarpos.local`, so `agent.slarp` finds it without `--at`:
 
     ./slarpos/agent.slarp info
     ./slarpos/agent.slarp run diag
@@ -296,7 +305,7 @@ address over mDNS as `slarpos.local`, so `agent.slarp` finds it without `--at`:
 `diag` shows what the kernel found when it started, such as the screen and the Ethernet port, and `diag screen` shows a test picture. To try another kernel you do not need the card:
 `put` an image there and `restart` it. That one is gone when the power is.
 
-This was tried on a Pi 4 Model B with 2 GB. Its differences from the emulator:
+The kernel made with LLVM was tried on a Pi 4 Model B with 2 GB. Its differences from the emulator:
 
 - **There are two ports for a screen.** The firmware makes a picture for both, and the kernel draws on the first one where a screen answers. It looks only when it starts.
   A television that was just turned on does not answer yet, so if there is none the kernel draws on both.
@@ -385,7 +394,7 @@ These numbers come from the emulator, on a fast computer. They do not say how lo
 | | |
 | --- | --- |
 | From nothing to a shell | Less than 0.2 seconds |
-| The image, with 19 programs and all sources in it | 2.5 MB |
+| The image, with 27 programs and all sources in it | 6.2 MB |
 | The cube, 320 by 240 with textures | 4 ms for a frame |
 | The compiler and its back end compile themselves, twice | 2 seconds for the four |
 
@@ -499,7 +508,7 @@ and a list of instructions with the numbers that LLVM gave them.
 4. Done: page tables, and apps as files
 5. Done: [no LLVM](#without-llvm), on any system
 6. SlarpOS makes its own kernel, and that kernel makes itself again, to the same bytes
-7. Done: [a real Raspberry Pi 4](#on-a-real-raspberry-pi-4), with a screen and the network
+7. Done: [a real Raspberry Pi 4](#on-a-real-raspberry-pi-4), with a screen and the network. Not yet with the kernel of the own back end
 8. The SD card, an editor, and a keyboard over USB. Then no other computer is needed
 9. The renderer as an app, with shared memory, and the first game of the console
 10. Uxn, if the console wants games that are not compiled

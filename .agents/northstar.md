@@ -42,7 +42,8 @@ The console tests the rest of the system. It needs an app that starts another, p
 | --- | --- |
 | Works in the emulator, in `slarpos/` | The loop, turns and ranks, faults, page tables, permissions, messages, apps as files, a screen, a shell, the compiler on top of it |
 | Only on paper | Shared memory: rings, and lists for a renderer that is an app. More cores |
-| Works on a real Pi 4, tried by hand | The network, compiling and running there, another kernel in place of this one, a picture on a screen |
+| Worked on a real Pi 4, tried by hand with a kernel that LLVM made | The network, compiling and running there, another kernel in place of this one, a picture on a screen |
+| Not tried on a real Pi | The kernel that the own back end makes. It runs in the emulator |
 | Never seen | The times in the design, measured on a real Pi |
 | Open | `docs/os.md#open-questions` |
 

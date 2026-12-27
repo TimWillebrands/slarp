@@ -48,6 +48,8 @@ git clone https://github.com/TimWillebrands/slarp.git && cd slarp
 cp bootstrap/slarp-macos slarp    # or bootstrap/slarp-linux
 ```
 
+Copy it again if `./nob.slarp` [fails after a `git pull`](docs/compiler.md#bootstrapping).
+
 After that Slarp builds itself, with [`nob.slarp`](nob.slarp), a build script in the style of
 [nob.h](https://github.com/tsoding/nob.h):
 

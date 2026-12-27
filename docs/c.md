@@ -316,8 +316,11 @@ stack_top:
 - `export` and `register` connect it to Slarp: the text can call what you export, and you can `register` what it defines with `.globl`.
 - You can have more than one, also in a module. They keep the order of the program.
 - The sections are `.text`, `.rodata`, `.data` and `.bss`, and `.text.boot`, which comes first in the program.
-- Besides those, the directives are `.byte`, `.hword`, `.word`, `.quad` with a number, or in `.text` with a name for its address (not on macOS), `.ascii`, `.asciz`, `.skip`, `.balign`, `.p2align`, `.rept` with `.endr`, `.inst`, and `.incbin` for a file
-  in `.rodata`. `.globl`, `.type` and `.size` change nothing: every name can be found. There are no macros and no conditions, because Slarp has those.
+- Besides those, the directives are `.byte`, `.hword`, `.word`, `.quad`, `.ascii`, `.asciz`, `.skip`, `.balign`, `.p2align`, `.rept` with `.endr`,
+  `.inst`, and `.incbin` for a file in `.rodata`.
+- In `.text`, `.quad` also takes a name, for the address of that. Not on macOS, where a program can start anywhere. `ldr x0, place` loads the 8 bytes
+  at the label `place`.
+- `.globl`, `.type` and `.size` change nothing: every name can be found. There are no macros and no conditions, because Slarp has those.
 
 ## Your own allocator
 
