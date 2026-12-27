@@ -1,0 +1,105 @@
+; The functions and globals, and the instructions that need their address. What has an address is only known at
+; the end.
+(defmodule Native.Symbol
+  (use Text)
+  (def table-size 65536)
+  (def from (static Int 65536))
+  (def size (static Int 65536))
+  (def part (static Int 65536))       ; in which of the parts below it is
+  (def place (static Int 65536))      ; how far
+  (column owner Int32 65536)          ; see `owner-now`
+
+  (def unknown 0)                      ; until now, or it is in a library of the system
+  (def in-code 1)                      ; in instructions
+  (def in-constants 2)                 ; in bytes
+  (def in-data 3)                      ; and also
+  (def in-zeroes 4)                    ; what starts as 0 is not in the file
+  (def in-table 5)                     ; the addresses that the system fills in: see Image
+  (def in-image 6)                     ; one of the names that Image itself defines
+
+  ; The compiler gives everything that no other unit may see a name that starts with a dot or with `slarp.`. So each
+  ; unit has its own of those, and the others are the same for all: 0. For the text of an `asm` it is -1: see Assembler.
+  (sig owner-now (Fn [] Int))
+  (defn owner-now []
+    (let [back at own (do (set! at name-at) (or (sees ".") (sees "slarp.")))] (do (set! at back) (if own (+ unit 1) 0))))
+
+  ; The symbol that Text.symbol just read. Its number is its place in the table.
+  (sig find-of (Fn [Int] Int))
+  (defn find-of [o]
+    (let [h (mod (+ (hash name-at name-len) (* 7919 (+ o 1))) table-size) tries 0]
+      (do (while (and (/= (Pointer.get size h) 0)
+                      (not (all-of (= (Pointer.get size h) name-len) (= (owner h) o) (same (Pointer.get from h) name-at name-len))))
+            (do (set! h (mod (+ h 1) table-size)) (set! tries (+ tries 1)) (check-room tries 60000)))
+          (when (= (Pointer.get size h) 0)
+            (do (Pointer.set! from h name-at) (Pointer.set! size h name-len) (set-owner! h o) (set-unit-of! h -1)))
+          h)))
+  (sig find (Fn [] Int))
+  (defn find [] (find-of (owner-now)))
+
+  (sig read (Fn [] Int))
+  (defn read [] (do (symbol) (find)))
+
+  (sig define (Fn [Int Int Int] Unit))
+  (defn define [s in at] (do (Pointer.set! part s in) (Pointer.set! place s at)))
+
+  (sig say-name (Fn [Int] Unit))
+  (defn say-name [s] (do (out-write 2 (Pointer.add text (Pointer.get from s)) (Pointer.get size s)) ()))
+
+  ; ---- what the program does with it, from before anything is compiled
+  (column body Int32 65536)           ; of a function: where its text starts
+  (column unit-of Int32 65536)        ; and the unit that this is in, or -1
+  (column is-public Byte 65536)       ; others know its name
+  (column calls Int32 65536)          ; how often it is called
+  (column is-taken Byte 65536)        ; its address goes somewhere: anyone can call it
+  (column signs Int32 65536)          ; of a function in C: which arguments come with their sign in 32 bits
+  (column is-changed Byte 65536)      ; of a global: something writes to it
+  (column is-shared Byte 65536)       ; its address goes somewhere else than in a load or a store
+  (column has-value Byte 65536)       ; it is a number that is known: this one
+  (column starts-as Int 65536)
+
+  ; Is this function in another unit than what is being compiled? Then a call goes as one to C: the two may not agree
+  ; on the types.
+  (sig is-outside (Fn [Int] Bool))
+  (defn is-outside [s] (or (= (body s) 0) (/= (unit-of s) unit)))
+
+  ; Instructions that wait for an address. Which part of it they want can be seen from the instruction.
+  (def most 400000)
+  (def fix-at (static Int 400000))
+  (def fix-symbol (static Int 400000))
+  (def fix-more (static Int 400000))  ; how far behind it
+  (def fixes 0)
+  (sig fix (Fn [Int Int] Unit))
+  (defn fix [s more]
+    (do (check-room fixes most)
+        (Pointer.set! fix-at fixes Code.len)
+        (Pointer.set! fix-symbol fixes s)
+        (Pointer.set! fix-more fixes more)
+        (set! fixes (+ fixes 1))))
+
+  (sig call (Fn [Int] Unit))
+  (defn call [s] (do (fix s 0) (Code.put 0x94000000)))
+  (sig load (Fn [Int Int] Unit))
+  (defn load [to s]
+    (do (fix s 0) (Code.put (bit-or 0x90000000 to))
+        (fix s 0) (Code.put (bit-or 0x91000000 (bit-or to (bit-shift-left to 5))))))
+  ; What is in memory there: an address and a load or a store.
+  (sig memory (Fn [Int Int Int Int Int] Unit))
+  (defn memory [kind register s offset size]
+    (do (fix s offset) (Code.put (bit-or 0x90000000 17))
+        (fix s offset) (Code.memory kind register 17 0 size)))
+
+  ; Put a text behind all others, where it can be a name.
+  (sig keep-name (Fn [(Ptr Byte)] Unit))
+  (defn keep-name [s]
+    (let [i 0]
+      (do (set! name-at tail)
+          (set! name-len (size-of s))
+          (while (< i name-len) (do (Pointer.set! text (+ name-at i) (Pointer.get s i)) (set! i (+ i 1)))))))
+
+  ; The symbol with this name, for what the back end itself needs.
+  (sig named (Fn [(Ptr Byte)] Int))
+  (defn named [s]
+    (do (keep-name s)
+        (let [found (find)]
+          (do (when (= (Pointer.get from found) name-at) (set! tail (+ tail name-len)))
+              found)))))

@@ -170,7 +170,7 @@ Use `(+ (cast Float64 n) 0.5)` to add half to an integer.
 | `(= p q)` with pointers | `(Pointer.eq p q)`, `(Pointer.null? p)` | `=` is for numbers and `Bool` |
 | `(- x)` | `(- 0 x)` for `Int`, `(- 0.0 x)` for `Float64` | `-` takes two arguments of the same type |
 | `(+ 2u16 1)` | `(+ 2u16 1u16)` | A plain `1` is an `Int` |
-| `(Pointer.get p 0)` in a loop that waits for a device | `(Pointer.get-volatile p 0)` | LLVM reads it once, and then knows the answer |
+| `(Pointer.get p 0)` in a loop that waits for a device | `(Pointer.get-volatile p 0)` | The compiler reads it once, and then knows the answer |
 | `(export f)` for `(defn f [x] x)` | A `sig` for `f` | C needs one type |
 | `(print-float 1.5f32)` | `(print-float (cast Float64 1.5f32))` | `print-float` takes a `Float64` |
 | `` `(+ x 1) `` in a macro | `` `(+ %x 1) `` | Without `%` it is the name `x`, not the parameter |

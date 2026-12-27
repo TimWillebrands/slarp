@@ -6,7 +6,7 @@ description: Verify the Slarp compiler, add test cases, and judge failures of ./
 # Verify Slarp
 
 Work in your own worktree. Another session's `./nob.slarp` replaces `./slarp` under your run.
-A new worktree has no `./slarp` yet: make it with the command in `README.md`.
+A new worktree has no `./slarp` yet: copy one of `bootstrap/`, as in `README.md`.
 
 | Step | Run | Pass |
 | --- | --- | --- |
@@ -15,13 +15,14 @@ A new worktree has no `./slarp` yet: make it with the command in `README.md`.
 | 3 | `./nob.slarp mutants` (2 min, then 20 s) | `ok: N of N mutants killed` |
 | 4 | `./nob.slarp lean` (25 s, `elan`) | `ok: N programs, 0 differences` |
 | 5 | `./nob.slarp docs-test` | `ok: N programs in N pages` |
-| 6 | `./nob.slarp os-test` (20 s, `lld` and `qemu`) | `ok: SlarpOS does what it should` |
-| 7 | `./nob.slarp native-test` (1 min) | `ok: N programs, 2000 random ones and itself, 0 failed` |
+| 6 | `./nob.slarp os-test` (20 s, `qemu`) | `ok: SlarpOS does what it should` |
+| 7 | `./nob.slarp native-test 1 2000` (25 s) | `ok: N programs, 2000 random ones and itself, 0 failed` |
 | 8 | `./slarp x.slarp; echo $?` | The output and exit code you expect from a program that uses your change |
 
 CI runs `./nob.slarp` with `test`, `mutants`, `lean`, `docs-test`, `check-bootstrap`, `os-test` and `native-test` on arm64 Linux.
-Steps 6 and 7 are for changes to `slarpos/`, to the code that the compiler generates, and to `std/`. The back end in `slarpos/native/` reads that code as text.
+Steps 6 and 7 are for changes to `slarpos/`, `runtime/`, `src/native/`, to the code that the compiler generates, and to `std/`. The back end in `src/native/` reads that code as text.
 If the compiler generates an instruction that it did not generate before, add it in `reader.slarp`.
+After a change to `src/native/` or `runtime/`, try both systems: `./slarp com x.slarp --target linux` works on macOS too.
 Steps 3 and 4 are for changes to types, moves, borrows, scopes, drops, their tests or `formal/`.
 
 ## Run a part
@@ -42,10 +43,10 @@ The script keeps what it made, so a second run is quicker than the first.
 - `./nob.slarp` keeps `build/stage0` until the bootstrap changes. It skips the last stage when your change leaves the code that the compiler generates as it was.
 - `./nob.slarp test` keeps the executable of a test program while its MLIR stays the same.
 - `./nob.slarp mutants` remembers in `build/mutant-memory/` which case noticed each mutant, and tries that one first. It only runs all cases for a mutant that this case no longer notices. The control, which runs all cases on the unchanged compiler, only runs again after the compiler, the library or a test changed.
-- `./nob.slarp clean` forgets all of this. Do that after you install another LLVM.
+- `./nob.slarp clean` forgets all of this.
 
-`./nob.slarp speed` shows how fast the programs of that back end are next to those of LLVM. Run it before and after a change to `slarpos/native/`, with nothing
-else running, and keep a new step only if it helps each time.
+`./nob.slarp speed` shows how fast the programs of the back end are next to those of the bootstrap. Run it after a change to `src/native/`, with nothing
+else running, and keep a new step only if it helps each time. `./nob.slarp speed 10 OTHER/slarp` compares with another one.
 
 `JOBS=3` sets how many programs run at once. Without it that is half the processors.
 
@@ -60,7 +61,8 @@ The tests are programs in `tests/`, and what they check is mostly data.
 - A function in `std/` that calls C: add nothing if it is not for safe code. `tests/authority.slarp` finds it, and fails if safe code can use it. If safe code should be able to use it, `(offer ...)` it and add it to `exceptions` in that file, with a reason and all C functions it ends up in.
 - What safe code can do with a `Files` or `Programs`: `tests/safe/agent.slarp`, which `tests/capabilities.slarp` runs.
 - Something about the `slarp` command: `special-checks` in `tests/run.slarp`. About `check`, `sigs`, `eval` or `test`: `tests/commands.slarp`, whose output has to be `tests/commands.out`.
-- Something that the back end of `slarpos/native/` got wrong: a line in `tests/machine.slarp`. Let the numbers come out of memory, or they are worked out while compiling.
+- Something that the back end got wrong: a line in `tests/machine.slarp`. Let the numbers come out of memory, or they are worked out while compiling.
+- An instruction for the assembler: a line in `tests/assembler.txt`, with its number from the manual of ARM or from another assembler.
 - Something about SlarpOS: a session in `slarpos/tests/`, exactly as you would see it. The top of `slarpos/test.slarp` says how.
 
 A new checker rule also needs an entry in `tests/mutants.md` that removes the rule. If the model covers that part of the language, change `check` in `formal/Slarp/Model.lean` and repair the proof.
@@ -78,8 +80,8 @@ A new checker rule also needs an entry in `tests/mutants.md` that removes the ru
 - A failure in `./nob.slarp docs-test`. The page and the compiler disagree. Find out which one is right before you change the page.
 - A random program that `./nob.slarp native-test` says is wrong. Run that one alone with the command that it gives. The program is in `build/run-native/`, with what it
   said in the `.txt` files. Make it smaller by hand, or with a script that tries each expression without what is around it, as long as the two still differ.
-- `no LLVM with MLIR found`, or `cannot run` with a program of LLVM. LLVM is missing or has no MLIR. This is not a compiler bug.
-- `./slarp` crashes or is missing. Make it again with the command in `README.md`.
+- `slarp:` with a line of MLIR. The back end does not take what the front end made. One of the two is wrong, never the program.
+- `./slarp` crashes or is missing. Copy one of `bootstrap/` again, as in `README.md`.
 
 ## Know what is covered
 
@@ -87,9 +89,9 @@ A new checker rule also needs an entry in `tests/mutants.md` that removes the ru
 
 The model has `Int`, `Bool`, `(Array Int)`, references to them, locals, temporaries, `let`, `do`, `if`, `while`, `set!`, `@`, `&`, `Array.length`, `Array.nth` and `Array.push-back`.
 
-Only `./nob.slarp test` covers numeric types other than `Int`, numeric literals, `cast`, the `bit-` operators, `Pointer.address` and `Pointer.at`, `process.slarp`, the cache of scripts, the commands `check`, `sigs`, `eval` and `test`, `deftype`, generic data types, `match`, nested arrays, `Array.aset`, setters, parameters, `cond`, `when`, `and`, `or`, raw pointers, inference, generic functions, closures, references inside data types, arrays and closures, drop functions (`implement drop`), `include`, `include-safe`, `offer`, what safe code can reach, modules, sealed modules, macros, `show`, volatile access, `asm`, `export` and `std/`.
+Only `./nob.slarp test` covers numeric types other than `Int`, numeric literals, `cast`, the `bit-` operators, `Pointer.address` and `Pointer.at`, `process.slarp`, the commands `check`, `sigs`, `eval` and `test`, `deftype`, generic data types, `match`, nested arrays, `Array.aset`, setters, parameters, `cond`, `when`, `and`, `or`, raw pointers, inference, generic functions, closures, references inside data types, arrays and closures, drop functions (`implement drop`), `include`, `include-safe`, `offer`, what safe code can reach, modules, sealed modules, macros, `show`, volatile access, `asm`, `export` and `std/`.
 
-`tests/outside.slarp` runs LLVM and nm itself: it checks what `-O2` leaves of volatile accesses, that C can call an exported function, and which symbols a file for a bare machine wants. That list is also in `docs/freestanding.md`.
+`tests/outside.slarp` checks what is left of volatile accesses, that C can call an exported function, and what a program for a bare machine wants from outside. That list is also in `docs/freestanding.md`. The part with C is the only test that needs a C compiler, `cc`.
 
 `tests/authority.slarp` reads `std/` as text: a name that a macro puts together with `Symbol.concat` is not seen there. The compiler sees that one.
 
@@ -101,7 +103,7 @@ Nothing covers these:
 - the example of a kernel in `docs/freestanding.md` is only compiled. Boot it by hand after a change to it
 - integer division by zero in trusted code. In safe code it stops the program, and `tests/safe.slarp` covers that
 - a real Raspberry Pi 4. The tests run in the emulator, which shows no mistakes with caches and no late errors of devices. `docs/os.md#on-a-real-raspberry-pi-4` says how to try one
-- `asm` for another processor than aarch64, and any `asm` in what `slarpos/native/` compiles
-- what is too large for the tables of `slarpos/native/`: it stops and says so
+- `asm` for another processor than aarch64. The assembler knows no other
+- what is too large for the tables of `src/native/`: it stops and says so
 - 64-bit overflow
 - platforms other than arm64 macOS and arm64 Linux
