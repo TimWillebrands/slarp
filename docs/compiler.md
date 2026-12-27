@@ -287,6 +287,14 @@ build itself, checks that it reproduces its own output exactly, and puts it in p
 
 If you break `./slarp`, it cannot run `nob.slarp` either. Then copy the bootstrap again.
 
+Do the same if `./nob.slarp` fails after a `git pull`. Your `./slarp` is then older than the source, and may not know what that uses. One from before
+Slarp had its own back end still looks for LLVM:
+
+```sh
+cp bootstrap/slarp-macos slarp    # or bootstrap/slarp-linux
+./nob.slarp
+```
+
 So `src/`, `runtime/`, `nob.slarp`, `std/cmd.slarp` and `std/malloc.slarp` can only use what the *bootstrap* knows, not
 everything in these docs. The rest of `std/` and the tests are free to use it all.
 To use a new feature in the compiler:

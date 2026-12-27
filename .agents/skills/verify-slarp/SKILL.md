@@ -12,12 +12,15 @@ A new worktree has no `./slarp` yet: copy one of `bootstrap/`, as in `README.md`
 | --- | --- | --- |
 | 1 | `./nob.slarp` | Exit 0. The compiler reproduces itself. |
 | 2 | `./nob.slarp test` | `ok: N checks` |
-| 3 | `./nob.slarp mutants` (2 min, then 20 s) | `ok: N of N mutants killed` |
+| 3 | `./nob.slarp mutants` (7 min on a laptop, then much less) | `ok: N of N mutants killed` |
 | 4 | `./nob.slarp lean` (25 s, `elan`) | `ok: N programs, 0 differences` |
 | 5 | `./nob.slarp docs-test` | `ok: N programs in N pages` |
-| 6 | `./nob.slarp os-test` (20 s, `qemu`) | `ok: SlarpOS does what it should` |
+| 6 | `./nob.slarp os-test` (4 min in CI, `qemu`) | `ok: SlarpOS does what it should` |
 | 7 | `./nob.slarp native-test 1 2000` (25 s) | `ok: N programs, 2000 random ones and itself, 0 failed` |
 | 8 | `./slarp x.slarp; echo $?` | The output and exit code you expect from a program that uses your change |
+
+Step 6 compiles and runs programs in the emulator, so it takes much longer on a laptop that runs on its battery, and stops while that sleeps. Plug it in
+and keep it awake, on macOS with `caffeinate -i ./nob.slarp os-test`. While you work, play one session with `./nob.slarp os-test shell`.
 
 CI runs `./nob.slarp` with `test`, `mutants`, `lean`, `docs-test`, `check-bootstrap`, `os-test` and `native-test` on arm64 Linux.
 Steps 6 and 7 are for changes to `slarpos/`, `runtime/`, `src/native/`, to the code that the compiler generates, and to `std/`. The back end in `src/native/` reads that code as text.
@@ -102,7 +105,7 @@ Nothing covers these:
 - the compiler's table limits in `check-room`
 - the example of a kernel in `docs/freestanding.md` is only compiled. Boot it by hand after a change to it
 - integer division by zero in trusted code. In safe code it stops the program, and `tests/safe.slarp` covers that
-- a real Raspberry Pi 4. The tests run in the emulator, which shows no mistakes with caches and no late errors of devices. `docs/os.md#on-a-real-raspberry-pi-4` says how to try one
+- a real Raspberry Pi 4. The tests run in the emulator, which shows no mistakes with caches and no late errors of devices. The kernel of the own back end never ran on one. `docs/os.md#on-a-real-raspberry-pi-4` says how to try that
 - `asm` for another processor than aarch64. The assembler knows no other
 - what is too large for the tables of `src/native/`: it stops and says so
 - 64-bit overflow

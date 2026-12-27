@@ -101,7 +101,7 @@ kernel, and one value owns all that it knows.
 [the back end](../docs/compiler.md#from-mlir-to-a-program): it reads that and writes a program, with the runtime of `lib/runtime.mlir` next to it. Both are the code of
 [`src/`](../src), the same as everywhere.
 
-For now `native` only makes apps here. It can make the kernel too, but the source of that is not in the image yet.
+For now `native` only makes apps here. The back end can make the kernel too, and the source of that is in the image, but `native` has no way to ask for it yet.
 
 The tests compile most of the programs of [`tests/`](../tests) on SlarpOS and compare what they say. They also let the compiler compile itself twice.
 
@@ -114,7 +114,8 @@ If you change what the screen shows on purpose, look at `build/slarpos/screen.pp
 
 ## Not there
 
-- Tests on a real Raspberry Pi. It was tried on one by hand: the network, compiling, `cube` and `diag`. Not the watchdog, and not the restart after a kernel that stops.
+- Tests on a real Raspberry Pi. It was tried on one by hand, with a kernel that LLVM made: the network, compiling, `cube` and `diag`. Not the watchdog, and not the restart after a kernel that stops.
+  The kernel that Slarp makes now [was not tried there](../docs/os.md#on-a-real-raspberry-pi-4).
 - A disk, USB, network and sound.
 - More than one core, rings, and lists of what to draw in shared memory. The kernel copies each picture that an app makes.
 - A program can write in the folder where you start it, also in `bin` and `etc` if you start it in `/`.
