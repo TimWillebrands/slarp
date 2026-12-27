@@ -1,0 +1,65 @@
+; Keys, as a terminal sends them and as an agent writes them. Safe code.
+(defmodule Input
+  (private escape alt-too named)
+
+  ; The keys that mean something else with alt. Any other one behind an escape is only somebody who types fast.
+  (sig alt-too (Fn [Int] Bool))
+  (defn alt-too [k] (or (is k \h \j \k \l \H \J \K \L \z \v \s \t \q \n \p \. 9 13 32) (and (>= k 49) (< k 58))))
+
+  (deftype Read (Of [(Array Int) Int]))                       ; what it means, and the place behind it
+  ; What starts with an escape at i.
+  (sig escape (Fn [(Ref (Array Byte)) Int] Read))
+  (defn escape [s i]
+    (let [n (Array.length s) c (if (< (+ i 1) n) (Byte.to-int @(Array.nth s (+ i 1))) -1)]
+      (cond (< c 0) (Read.Of [27] (+ i 1))
+            (and (is c \[ \O) (< (+ i 2) n))
+            (let [k (+ i 2) number 0 end 0]
+              (do (while (and (= end 0) (< k n))
+                    (let [b (Byte.to-int @(Array.nth s k))]
+                      (do (cond (and (>= b 48) (<= b 57)) (set! number (+ (* number 10) (- b 48))) (= b 59) (set! number 0) (set! end b)) (set! k (+ k 1)))))
+                  (Read.Of (cond (is end \A) [Vim.key-up] (is end \B) [Vim.key-down] (is end \C) [Vim.key-right] (is end \D) [Vim.key-left] (is end \H) [Vim.key-home] (is end \F) [Vim.key-end]
+                                 (is end \~) (cond (is number 1 7) [Vim.key-home] (is number 4 8) [Vim.key-end] (= number 3) [Vim.key-delete] (= number 5) [Vim.key-page-up] (= number 6) [Vim.key-page-down]
+                                                   (the (Array Int) []))
+                                 (the (Array Int) []))
+                           k)))
+            (alt-too c) (Read.Of [(+ 2000 c)] (+ i 2))
+            (Read.Of [27] (+ i 1)))))
+
+  ; These bytes of a terminal as keys.
+  (sig keys (Fn [(Ref (Array Byte))] (Array Int)))
+  (defn keys [s]
+    (let [out (the (Array Int) []) i 0]
+      (do (while (< i (Array.length s))
+            (if (= @(Array.nth s i) 27u8)
+              (match (escape s i) (Read.Of more next) (do (foreach [k &more] (set! out (Array.push-back out @k))) (set! i next)))
+              (do (set! out (Array.push-back out (Byte.to-int @(Array.nth s i)))) (set! i (+ i 1)))))
+          out)))
+  ; Is there more to come of what starts with this escape?
+  (sig unfinished (Fn [(Ref (Array Byte))] Bool))
+  (defn unfinished [s]
+    (let [n (Array.length s)]
+      (cond (= n 1) true (not (is (Byte.to-int @(Array.nth s 1)) \[ \O)) false
+            (= n 2) true (let [c (Byte.to-int @(Array.nth s (- n 1)))] (and (< n 12) (or (and (>= c 48) (<= c 57)) (= c 59)))))))
+
+  ; What <this> means, or -1.
+  (sig named (Fn [(Ref (Array Byte))] Int))
+  (defn named [s]
+    (let [says (fn [w] (String.= s &(String.from-cstr w))) n (Array.length s) last (if (> n 0) (Byte.to-int @(Array.nth s (- n 1))) 0)
+          rest (if (> n 2) (named &(String.slice s 2 n)) -1) k (if (= n 3) last rest)]
+      (cond (says "esc") 27 (or (says "enter") (says "cr")) 13 (says "space") 32 (says "tab") 9 (or (says "bs") (says "backspace")) 127 (says "lt") 60
+            (says "up") Vim.key-up (says "down") Vim.key-down (says "left") Vim.key-left (says "right") Vim.key-right (says "home") Vim.key-home (says "end") Vim.key-end
+            (or (says "del") (says "delete")) Vim.key-delete (says "pageup") Vim.key-page-up (says "pagedown") Vim.key-page-down
+            (and (>= k 0) (or (String.at s 0 &[\c \-]) (String.at s 0 &[\C \-]))) (bit-and k 31)
+            (and (>= k 0) (or (String.at s 0 &[\a \-]) (String.at s 0 &[\A \-]))) (+ 2000 k)
+            -1)))
+
+  ; What an agent writes: letters as they are, and <esc> <enter> <c-w> <a-h> <up> and so on for what is no letter.
+  (sig written (Fn [(Ref (Array Byte))] (Array Int)))
+  (defn written [s]
+    (let [out (the (Array Int) []) i 0 n (Array.length s)]
+      (do (while (< i n)
+            (let [c (Byte.to-int @(Array.nth s i)) end (if (= c 60) (String.find s &[\>] i) -1) k (if (< end 0) -1 (named &(String.slice s (+ i 1) end)))]
+              (if (< k 0)
+                (do (set! out (Array.push-back out (if (= c 10) 13 c))) (set! i (+ i 1)))
+                (do (set! out (Array.push-back out k)) (set! i (+ end 1))))))
+          out))))

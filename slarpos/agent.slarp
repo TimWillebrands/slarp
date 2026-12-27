@@ -4,21 +4,8 @@
 (include "std.slarp")
 (include "process.slarp")
 (include "lib/path.slarp")
-(include "../modules/unix.slarp")
-(include-safe "../modules/net/ip.slarp")
-(include "remote/protocol.slarp")
+(include "remote/client.slarp")
 
-(defn str [c] (String.from-cstr c))
-(sig join (Fn [(Ref (Array (Array Byte)))] (Array Byte)))
-(defn join [parts] (Array.reduce parts (str "") (fn [all p] (String.append all p))))
-(sig c-text (Fn [(Ref (Array Byte))] (Array Byte)))
-(defn c-text [s] (Array.push-back @s 0u8))
-(sig is (Fn [(Ref (Array Byte)) (Ptr Byte)] Bool))
-(defn is [a b] (String.= a &(str b)))
-(sig starts (Fn [(Ref (Array Byte)) (Ptr Byte)] Bool))
-(defn starts [a b] (String.at a 0 &(str b)))
-(sig after (Fn [(Ref (Array Byte)) Int] (Array Byte)))
-(defn after [s from] (String.slice s (Int.min from (Array.length s)) (Array.length s)))
 (sig rest (Fn [(Ref (Array (Array Byte))) Int] (Array (Array Byte))))
 (defn rest [words from] (Array.map &(Array.range from (Int.max from (Array.length words))) (fn [i] @(Array.nth words @i))))
 
@@ -53,72 +40,6 @@
 (register c-getcwd (Fn [(Ptr Byte) Int] (Ptr Byte)) "getcwd")
 (def where-we-are (static Byte 4096))
 
-(sig now (Fn [] Int))                  ; milliseconds
-(defn now [] (/ (Unix.now) 1000))
-; Wait until there is something to read, for at most so many milliseconds. 0 for nothing, 1 for a, 2 for b and 3 for both.
-; -1 for b is none. An end or an error counts too: reading says what it is.
-(sig await (Fn [Int Int Int] Int))
-(defn await [a b ms] (Unix.wait &[a b] 0 ms))
-
-(def peer 0)                           ; where the last connection went
-
-; A connection, or why not.
-(sig connect (Fn [(Ref (Array Byte)) Int Int] (Result Int (Array Byte))))
-(defn connect [host port seconds]
-  (let [ip (Unix.find host)]
-    (if (< ip 0) (Result.Err (join &[(str "nobody knows where ") @host (str " is")]))
-      (let [fd (Unix.dial ip port seconds)]
-        (do (set! peer ip)
-            (if (< fd 0)
-              (Result.Err (join &[(str "there is no answer from ") @host (str " (") (Ip.text ip) (str ") at port ") (Int.to-string port)]))
-              (do (Unix.hurry! fd) (Result.Ok fd))))))))
-
-; ------------------------------------------------------------ the connection
-
-(deftype Conn [fd Int link Link])
-; Why there is none: nobody answers, or it is somebody with another key.
-(deftype Trouble (Away [(Array Byte)]) (Wrong [(Array Byte)]))
-
-(sig send-all (Fn [Int (Ref (Array Byte))] Bool))
-(defn send-all [fd s] (write-bytes fd (Array.unsafe-raw s) (Array.length s)))
-
-; What the other side starts with: n bytes, or fewer if it ends before that or says something else.
-(sig first-words (Fn [Int Int] (Array Byte)))
-(defn first-words [fd n]
-  (let [s (str "") until (+ (now) 10000) going true]
-    (do (while (and going (< (Array.length &s) n))
-          (if (= (await fd -1 (- until (now))) 0)
-            (set! going false)
-            (let [part (Unix.read fd (- n (Array.length &s)))]
-              (do (set! s (String.append s &part))
-                  (when (or (= (Array.length &part) 0)
-                            (or (not (Hello.fits &s)) (and (>= (Hello.version-of &s) 0) (/= (Hello.version-of &s) Proto.version))))
-                    (set! going false))))))
-        s)))
-
-(sig open (Fn [(Ref (Array Byte)) Int (Ref (Array Byte)) Int] (Result Conn Trouble)))
-(defn open [host port key seconds]
-  (match (connect host port seconds)
-    (Result.Err why) (Result.Err (Trouble.Away why))
-    (Result.Ok fd)
-    (let [a (Unix.random Hello.nonce-size) s (if (send-all fd &(Hello.agent &a)) (first-words fd Hello.from-session) (str ""))
-          version (Hello.version-of &s) n (Array.length &s)]
-      (if (and (= n Hello.from-session) (Hello.session-is-right key &a &s))
-        (let [b (Hello.nonce &s)]
-          (if (send-all fd &(Hello.agent-proof key &a &b))
-            (Result.Ok (Conn.init fd (Hello.agent-link key &a &b)))
-            (do (os-close fd) (Result.Err (Trouble.Away (str "it closed the connection"))))))
-        (do (os-close fd)
-            (Result.Err
-              (cond (= n 0) (Trouble.Away (str "it closed the connection and said nothing. Has its image a key, and is there room for one more?"))
-                    (not (Hello.fits &s)) (Trouble.Away (str "what answers there is not SlarpOS"))
-                    (and (>= version 0) (/= version Proto.version))
-                    (Trouble.Away (join &[(str "it speaks version ") (Int.to-string version) (str " of the protocol, and this one version ")
-                                          (Int.to-string Proto.version)]))
-                    (< n Hello.from-session) (Trouble.Away (str "it did not finish its first message"))
-                    (Trouble.Wrong (str "refused: it does not have the same key")))))))))
-
-(deftype Place [host (Array Byte) port Int key (Array Byte)])
 
 ; A connection to there, or stop.
 (sig reach (Fn [(Ref Place)] Conn))
@@ -616,6 +537,78 @@
                   (do (out 1 &(Array.push-back text \newline)) (set! seen (Array.push-back seen who)))))))
           (if (> (Array.length &seen) 0) ok (do (say &(str "no machine said that it is there")) failed))))))
 
+; ------------------------------------------------------------ the desktop
+
+; What to ask, from the words of a command. Of what is one text the words can be apart: do app tasks. With -w W before it, that is in
+; window W.
+(sig asks (Fn [(Ref (Array (Array Byte)))] (Array (Array Byte))))
+(defn asks [words]
+  (let [given (and (> (Array.length words) 2) (is (Array.nth words 0) "-w")) own (if given (rest words 2) @words) verb @(Array.nth &own 0)
+        one (and (or (is &verb "do") (or (is &verb "notify") (is &verb "did"))) (> (Array.length &own) 1))
+        out (if one [@&verb (Array.reduce &(rest &own 2) @(Array.nth &own 1) (fn [s w] (String.append (Array.push-back s \space) w)))] own)]
+    (do (when given
+          (do (while (< (Array.length &out) (if (is &verb "set") 4 2)) (set! out (Array.push-back out (str ""))))
+              (set! out (Array.push-back out @(Array.nth words 1)))))
+        out)))
+
+; What the desktop says to this. The connection is somebody there with this name, for as long as it is open.
+(sig desk (Fn [(Ref Place) (Ref (Array (Array Byte)))] Int))
+(defn desk [place words]
+  (let [name (variable "SLARPOS_AGENT") hello [(str "hello") (if (= (Array.length &name) 0) (str "agent") name)]]
+    (match (request (reach place) Proto.desk &hello)
+      (Reply.Reply c first end)
+      (match end
+        (Result.Err why) (do (say &why) failed)
+        (Result.Ok _)
+        (match (request c Proto.desk &(asks words))
+          (Reply.Reply _ data end)
+          (match end
+            (Result.Err why) (do (say &why) failed)
+            (Result.Ok status) (do (out 1 &data) (when (and (> (Array.length &data) 0) (/= @(Array.nth &data (- (Array.length &data) 1)) \newline)) (out 1 &(str "\n"))) (if (= status 0) ok failed))))))))
+
+; The rows of a screen that are not as they were: on a slow line the whole screen would be much. Each ends the same way.
+(deftype Shown (Rows [(Array (Array Byte)) (Array Byte)]))
+(sig news (Fn [(Ref (Array (Array Byte))) (Ref (Array Byte))] Shown))
+(defn news [old data]
+  (let [rows (the (Array (Array Byte)) []) out (str "") at 0 end (str "\e[0m") going true]
+    (do (while going
+          (let [to (String.find data &end at)]
+            (if (< to 0)
+              (set! going false)
+              (let [row (String.slice data at (+ to 4)) i (Array.length &rows)]
+                (do (when (not (and (< i (Array.length old)) (String.= (Array.nth old i) &row))) (set! out (String.append out &row)))
+                    (set! rows (Array.push-back rows row))
+                    (set! at (+ to 4)))))))
+        (Shown.Rows rows out))))
+
+; The desktop itself in this terminal: the same keys, and the same screen in letters. ctrl-] stops.
+(sig screen (Fn [(Ref Place)] Int))
+(defn screen [place]
+  (match (request (reach place) Proto.desk &[(str "person")])
+    (Reply.Reply c0 _ end)
+    (match end
+      (Result.Err why) (do (say &why) failed)
+      (Result.Ok _)
+      (let [c c0 seen (str "-1") rows (the (Array (Array Byte)) []) going true was (match (Command.output (sh stty -g)) (Result.Ok s) (String.slice &s 0 (Int.max 0 (- (Array.length &s) 1))) (Result.Err _) (str "sane"))]
+        (do (run stty raw -echo)
+            (out 1 &(str "\e[?1049h\e[?25l\e[?7l\e[2J"))
+            (while going
+              (do (when (/= (await 0 -1 80) 0)
+                    (let [keys (Unix.read 0 1024)]
+                      (if (or (= (Array.length &keys) 0) (>= (String.find &keys &[29u8] 0) 0))
+                        (set! going false)
+                        (match (request c Proto.desk &[(str "raw") keys]) (Reply.Reply next _ end) (do (set! c next) (match end (Result.Ok _) () (Result.Err _) (set! going false)))))))
+                  (when going
+                    (match (request c Proto.desk &[(str "screen") @&seen])
+                      (Reply.Reply next data end)
+                      (do (set! c next)
+                          (match end (Result.Ok _) () (Result.Err _) (set! going false))
+                          (let [first (String.find &data &[\newline] 0)]
+                            (when (> first 0) (match (news &rows &(after &data (+ first 1))) (Shown.Rows new text) (do (set! seen (String.slice &data 0 first)) (set! rows new) (when (> (Array.length &text) 0) (out 1 &text)))))))))))
+            (out 1 &(str "\e[?7h\e[?25h\e[?1049l"))
+            (run stty @&was)
+            ok)))))
+
 (defn usage []
   (do (eprint "usage: ./slarpos/agent.slarp [--at HOST[:PORT]] COMMAND
   find [SECONDS]               the machines that say they are there
@@ -630,6 +623,9 @@
   stop ID                      stop one of those
   wait [SECONDS]               until the machine answers, for after a restart. 60 if you say nothing
   info                         what runs there
+  desk                         the desktop, in this terminal. ctrl-] stops
+  desk [-w WINDOW] VERB ...    what an agent can ask there: look, open PATH, do COMMAND, keys KEYS, and
+                               the others of slarpos/apps/pond/desk.slarp. SLARPOS_AGENT is the name
 The machine is --at, or else SLARPOS_AT, or else slarpos.local, at port 7117. The key is in the file SLARPOS_KEY, or else
 in ~/.slarpos/key. Paths there start at the top, with or without a /.
 Exit codes: 0 done, 1 not done, 2 not a command, 125 no connection or lost it, 126 refused as the key is another one,
@@ -637,23 +633,11 @@ Exit codes: 0 done, 1 not done, 2 not a command, 125 no connection or lost it, 1
 ")
       bad-usage))
 
-(sig variable (Fn [(Ptr Byte)] (Array Byte)))
-(defn variable [name] (str (env-get name)))
-
-(sig read-key (Fn [] (Array Byte)))
-(defn read-key []
-  (let [set (variable "SLARPOS_KEY") file (if (= (Array.length &set) 0) (String.append (variable "HOME") &(str "/.slarpos/key")) set)]
-    (match (read-file (Array.unsafe-raw &(c-text &file)))
-      (Maybe.Nothing) (do (say &(String.append (str "there is no key at ") &file)) (exit wrong-key) (str ""))
-      (Maybe.Just text) (match (Hello.key &text)
-                          (Maybe.Just key) key
-                          (Maybe.Nothing) (do (say &(String.append (str "this is no key of 64 hexadecimal digits: ") &file)) (exit wrong-key) (str ""))))))
-
 (sig place-of (Fn [(Ref (Array Byte))] Place))
 (defn place-of [at]
-  (let [colon (String.find at &[\:] 0) port (if (< colon 0) Proto.port (Maybe.or (String.to-int &(after at (+ colon 1))) -1))]
-    (do (when (or (< port 1) (> port 65535)) (do (say &(String.append (str "this has no port that can be: ") at)) (exit bad-usage)))
-        (Place.init (if (< colon 0) @at (String.slice at 0 colon)) port (read-key)))))
+  (match (Place.find at)
+    (Result.Ok place) place
+    (Result.Err wrong) (do (say &wrong) (exit (if (starts &wrong "this has no port") bad-usage wrong-key)) (Place.init (str "") 0 (str "")))))
 
 (sig number-or (Fn [(Ref (Array (Array Byte))) Int Int] Int))
 (defn number-or [words i other] (if (< i (Array.length words)) (Maybe.or (String.to-int (Array.nth words i)) -1) other))
@@ -662,8 +646,7 @@ Exit codes: 0 done, 1 not done, 2 not a command, 125 no connection or lost it, 1
 (defn main [argc argv]
   (let [all (Array.map &(Array.range 1 (Int.from-c-int argc)) (fn [i] (str (Pointer.get argv @i))))
         given (and (> (Array.length &all) 1) (is (Array.nth &all 0) "--at"))
-        set (variable "SLARPOS_AT")
-        at (cond given @(Array.nth &all 1) (> (Array.length &set) 0) set (str "slarpos.local"))
+        at (if given @(Array.nth &all 1) (Place.usual))
         words (if given (rest &all 2) all) n (Array.length &words) command (if (> n 0) @(Array.nth &words 0) (str ""))
         word (let [w &words] (fn [i] (Array.nth w i))) place (let [a &at] (fn [] (place-of a)))]
     (do (Unix.outlive-others!)                       ; a write to nobody fails, and is no end by itself
@@ -680,4 +663,6 @@ Exit codes: 0 done, 1 not done, 2 not a command, 125 no connection or lost it, 1
               (and (is &command "stop") (= n 2)) (only &(place) Proto.kill &[@(word 1)])
               (and (is &command "wait") (<= n 2)) (let [s (number-or &words 1 60)] (if (< s 0) (usage) (wait &(place) s)))
               (and (is &command "info") (= n 1)) (info &(place))
+              (and (is &command "desk") (= n 1)) (screen &(place))
+              (is &command "desk") (desk &(place) &(rest &words 1))
               (usage)))))

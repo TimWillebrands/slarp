@@ -1,0 +1,183 @@
+; A page: rows of text with a cursor, and what is needed to undo a change. Everything that Pond shows is one. Safe code.
+;
+; A row can stand for something: `tag` says which file or app that is, or -1. It goes along when the row is moved, copied or
+; edited, and that is how `dd` on the name of a file can mean something else than on any other text.
+(deftype Row [text (Array Byte) tag Int])
+
+; To undo a change: put these rows back, instead of the `count` that are there now from `at` on. One command can be more
+; than one change, and those have the same `step`. `version` is the one that comes back.
+(deftype Change [at Int count Int rows (Array Row) step Int x Int y Int version Int])
+
+(deftype Page [rows (Array Row)
+               x Int y Int          ; the cursor
+               want Int             ; the column to go back to, after shorter rows
+               top Int              ; the first row in sight
+               high Int wide Int    ; how much is in sight
+               locked Bool          ; it shows what something else says, so nobody can change it
+               undo (Array Change) redo (Array Change) step Int
+               version Int          ; every text that the page had has a number of its own
+               made Int             ; the last one given out
+               saved Int])
+
+(defmodule Page
+  (private cut Cut)
+
+  (sig row (Fn [(Ptr Byte)] Row))
+  (defn row [s] (Row.init (String.from-cstr s) -1))
+
+  (sig from-rows (Fn [(Array Row)] Page))
+  (defn from-rows [rows]
+    (let [some (> (Array.length &rows) 0)]
+      (Page.init (if some rows [(Row.init [] -1)]) 0 0 0 0 20 80 false [] [] 0 0 0 0)))
+
+  ; A file ends with a newline, which is no row.
+  (sig from-text (Fn [(Ref (Array Byte))] Page))
+  (defn from-text [text]
+    (let [n (Array.length text) end (and (> n 0) (= @(Array.nth text (- n 1)) \newline)) rows (the (Array Row) []) from 0]
+      (do (for [i 0 (if end n (+ n 1))]
+            (when (or (= i n) (= @(Array.nth text i) \newline))
+              (do (set! rows (Array.push-back rows (Row.init (String.slice text from i) -1))) (set! from (+ i 1)))))
+          (from-rows rows))))
+
+  (sig text (Fn [(Ref Page)] (Array Byte)))
+  (defn text [p]
+    (let [out (the (Array Byte) [])]
+      (do (foreach [r (Page.rows p)] (set! out (Array.push-back (String.append out (Row.text r)) \newline))) out)))
+
+  (sig count (Fn [(Ref Page)] Int))
+  (defn count [p] (Array.length (Page.rows p)))
+  (sig line (Fn [(Ref Page) Int] (Ref (Array Byte))))
+  (defn line [p y] (Row.text (Array.nth (Page.rows p) y)))
+  (sig size (Fn [(Ref Page) Int] Int))
+  (defn size [p y] (if (and (>= y 0) (< y (count p))) (Array.length (line p y)) 0))
+  ; The letter at a place, or a newline behind the end of a row.
+  (sig at (Fn [(Ref Page) Int Int] Byte))
+  (defn at [p x y] (if (and (>= x 0) (< x (size p y))) @(Array.nth (line p y) x) \newline))
+  (sig changed (Fn [(Ref Page)] Bool))
+  (defn changed [p] (/= @(Page.version p) @(Page.saved p)))
+
+  ; ---- the cursor
+
+  ; Keep it on the page. In normal mode it is on a letter, and in insert mode it can also be behind the last one.
+  (sig settle! (Fn [(Ref Page) Bool] Unit))
+  (defn settle! [p behind]
+    (do (Page.set-y! p (Int.max 0 (Int.min @(Page.y p) (- (count p) 1))))
+        (Page.set-x! p (Int.max 0 (Int.min @(Page.x p) (- (size p @(Page.y p)) (if behind 0 1)))))
+        (in-sight! p)))
+
+  ; Move the window so far that the cursor is in it, with two more rows if there are.
+  (sig in-sight! (Fn [(Ref Page)] Unit))
+  (defn in-sight! [p]
+    (let [y @(Page.y p) high @(Page.high p) edge (if (> high 8) 2 0) last (Int.max 0 (- (count p) high))]
+      (do (when (< (- y edge) @(Page.top p)) (Page.set-top! p (Int.max 0 (- y edge))))
+          (when (>= (+ y edge) (+ @(Page.top p) high)) (Page.set-top! p (Int.max 0 (Int.min (Int.max last (- (+ y 1) high)) (- (+ (+ y edge) 1) high))))))))
+
+  (sig go! (Fn [(Ref Page) Int Int] Unit))
+  (defn go! [p x y] (do (Page.set-x! p x) (Page.set-y! p y) (Page.set-want! p x)))
+
+  ; ---- changes
+
+  (deftype Cut (Of [Page (Array Row)]))
+
+  ; Put these rows in the place of `count` others, and give back those. Everything that changes a page comes through here.
+  (sig cut (Fn [Page Int Int (Array Row)] Cut))
+  (defn cut [p0 at count new0]
+    (let [p p0 new new0 n (Array.length &new) old (the (Array Row) [])]
+      (if (= n count)                                  ; the usual case: somebody types
+        (do (for [i 0 count]
+              (let [r (replace! (Array.nth &new i) (Row.init [] -1))]
+                (set! old (Array.push-back old (replace! (Array.nth (Page.rows &p) (+ at i)) r)))))
+            (Cut.Of p old))
+        (let [rows (replace! (Page.rows &p) []) out (the (Array Row) [])]
+          (do (for [i 0 at] (set! out (Array.push-back out (replace! (Array.nth &rows i) (Row.init [] -1)))))
+              (for [i 0 n] (set! out (Array.push-back out (replace! (Array.nth &new i) (Row.init [] -1)))))
+              (for [i at (+ at count)] (set! old (Array.push-back old (replace! (Array.nth &rows i) (Row.init [] -1)))))
+              (for [i (+ at count) (Array.length &rows)] (set! out (Array.push-back out (replace! (Array.nth &rows i) (Row.init [] -1)))))
+              (replace! (Page.rows &p) out)
+              (Cut.Of p old))))))
+
+  ; A new command begins: what changes from here on is undone in one go.
+  (sig step! (Fn [(Ref Page)] Unit))
+  (defn step! [p] (Page.set-step! p (+ @(Page.step p) 1)))
+
+  ; Change these rows. A page always has a row, if only an empty one.
+  (sig splice (Fn [Page Int Int (Array Row)] Page))
+  (defn splice [p0 at n new0]
+    (let [new (if (and (= n (count &p0)) (= (Array.length &new0) 0)) [(Row.init [] -1)] new0)
+          many (Array.length &new) x @(Page.x &p0) y @(Page.y &p0)]
+      (match (cut p0 at n new)
+        (Cut.Of p1 old)
+        (let [p p1 undo (replace! (Page.undo &p) []) last (- (Array.length &undo) 1)
+              ; Letters in one row, one after the other, are one change: who types a novel does not fill the memory.
+              same (and (= n 1) (and (= many 1) (and (>= last 0) (let [c (Array.nth &undo last)]
+                                                                   (and (and (= @(Change.step c) @(Page.step &p)) (= @(Change.at c) at))
+                                                                        (and (= @(Change.count c) 1) (= (Array.length (Change.rows c)) 1)))))))]
+          (do (replace! (Page.undo &p) (if same undo (Array.push-back undo (Change.init at many old @(Page.step &p) x y @(Page.version &p)))))
+              (replace! (Page.redo &p) [])
+              (Page.set-made! &p (+ @(Page.made &p) 1))
+              (Page.set-version! &p @(Page.made &p))
+              p)))))
+
+  ; Undo the last command, or do it again. The page as it was if there is nothing left.
+  (sig back (Fn [Page Bool] Page))
+  (defn back [p0 again]
+    (let [p p0 from (if again (replace! (Page.redo &p) []) (replace! (Page.undo &p) []))
+          to (if again (replace! (Page.undo &p) []) (replace! (Page.redo &p) []))
+          n (Array.length &from) step (if (> n 0) @(Change.step (Array.nth &from (- n 1))) 0)]
+      (do (while (and (> n 0) (= @(Change.step (Array.nth &from (- n 1))) step))
+            (let [c (replace! (Array.nth &from (- n 1)) (Change.init 0 0 [] 0 0 0 0)) at @(Change.at &c) rows (replace! (Change.rows &c) [])
+                  many (Array.length &rows) x @(Page.x &p) y @(Page.y &p) version @(Page.version &p)]
+              (do (match (cut p at @(Change.count &c) rows)
+                    (Cut.Of p1 old) (do (set! p p1) (set! to (Array.push-back to (Change.init at many old step x y version)))))
+                  (go! &p @(Change.x &c) @(Change.y &c))
+                  (Page.set-version! &p @(Change.version &c))
+                  (set! n (- n 1)))))
+          (let [rest (the (Array Change) [])]
+            (do (for [i 0 n] (set! rest (Array.push-back rest (replace! (Array.nth &from i) (Change.init 0 0 [] 0 0 0 0)))))
+                (if again
+                  (do (replace! (Page.redo &p) rest) (replace! (Page.undo &p) to) p)
+                  (do (replace! (Page.undo &p) rest) (replace! (Page.redo &p) to) p)))))))
+
+  ; ---- text from here to there. A place is one number: it goes on after the end of a row, which counts as a letter.
+  (def wide-as 1048576)
+  (sig place (Fn [Int Int] Int))
+  (defn place [x y] (+ (* y wide-as) x))
+  (sig row-of (Fn [Int] Int))
+  (defn row-of [a] (/ a wide-as))
+  (sig column-of (Fn [Int] Int))
+  (defn column-of [a] (mod a wide-as))
+  (sig here (Fn [(Ref Page)] Int))
+  (defn here [p] (place @(Page.x p) @(Page.y p)))
+  (sig byte (Fn [(Ref Page) Int] Byte))
+  (defn byte [p a] (at p (column-of a) (row-of a)))
+  ; One further, or one back. The same place at an end of the page.
+  (sig after (Fn [(Ref Page) Int] Int))
+  (defn after [p a]
+    (let [x (column-of a) y (row-of a)]
+      (cond (< x (size p y)) (+ a 1) (< (+ y 1) (count p)) (place 0 (+ y 1)) a)))
+  (sig before (Fn [(Ref Page) Int] Int))
+  (defn before [p a]
+    (let [x (column-of a) y (row-of a)]
+      (cond (> x 0) (- a 1) (> y 0) (place (size p (- y 1)) (- y 1)) a)))
+
+  (sig rows-of (Fn [(Ref Page) Int Int] (Array Row)))
+  (defn rows-of [p from until] (Array.map &(Array.range from until) (fn [i] @(Array.nth (Page.rows p) @i))))
+
+  ; The text from a up to, not including, b, in a piece for each row that it is in.
+  (sig between (Fn [(Ref Page) Int Int] (Array Row)))
+  (defn between [p a b]
+    (Array.map &(Array.range (row-of a) (+ (row-of b) 1))
+      (fn [y] (Row.init (String.slice (line p @y) (if (= @y (row-of a)) (column-of a) 0) (if (= @y (row-of b)) (column-of b) (size p @y))) -1))))
+
+  ; Put these pieces there instead: the first goes on where the text before a ends, and the last goes on with what is after b.
+  (sig put (Fn [Page Int Int (Array Row)] Page))
+  (defn put [p a b pieces0]
+    (let [ya (row-of a) yb (row-of b) xa (column-of a) pieces (if (= (Array.length &pieces0) 0) [(Row.init [] -1)] pieces0)
+          last (- (Array.length &pieces) 1) head (String.slice (line &p ya) 0 xa) tail (String.slice (line &p yb) (column-of b) (size &p yb))
+          ; What the first row stands for stays with it, unless nothing of it is left there.
+          moves (and (> last 0) (and (= ya yb) (= xa 0))) tag @(Row.tag (Array.nth (Page.rows &p) ya)) end @(Row.tag (Array.nth (Page.rows &p) yb))]
+      (do (let [text (replace! (Row.text (Array.nth &pieces 0)) [])]
+            (replace! (Array.nth &pieces 0) (Row.init (String.append head &text) (if moves -1 tag))))
+          (let [text (replace! (Row.text (Array.nth &pieces last)) [])]
+            (replace! (Array.nth &pieces last) (Row.init (String.append text &tail) (cond (= last 0) tag moves tag (= ya yb) -1 end))))
+          (splice p ya (+ (- yb ya) 1) pieces)))))

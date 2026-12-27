@@ -269,6 +269,22 @@ On a [tailnet](../apps/tailnet/README.md) the machine is within reach without be
 There is no session with variables that stay, as in a REPL of another Lisp: Slarp is compiled. The state of a session is a file with definitions, and each expression is a program that
 includes it. What has to stay alive is an app of its own.
 
+### People and agents
+
+`pond` is the desktop, and starts by itself. Who comes over the network can use it next to the person who sits there: a session asks `init` for the desktop, that is one more channel.
+
+    init       makes the channel between the two
+      |-- pond       the screen and the keys, and the end where somebody knocks
+      `-- session    knocks with an end of a new channel, and passes on what the agent asks
+
+- **An app shows data and no picture.** It says that there is a switch with this name, and the desktop draws that for a person and tells it to an agent. So what a person can
+  use an agent can use, and nobody has to look at pixels.
+- **Everybody has a seat.** A seat is a cursor, a mode and a place among the windows. An agent does something in its own seat, so it never moves what is under the fingers of the person.
+- **A question waits.** It does not open by itself, because the next key of the person would answer it.
+- **The person is in charge on the desktop**: they see what was done, and can pause an agent. It is not a permission. Who has the key has everything, as above.
+
+[How to use it](../slarpos/README.md#agents).
+
 ### Try it
 
 This needs an emulator with the Ethernet port of the Pi. QEMU 11.2 has it.
@@ -497,6 +513,9 @@ and a list of instructions with the numbers that LLVM gave them.
   that keeps the device in?
 - **Who can change what the system starts.** `bin` and `etc/gives` are ordinary files now. A program that you start in `/` can write in them, and an agent
   has to be able to.
+- **An agent that may do less.** Everybody with the key can do everything. A key for each agent, with a list like `etc/gives`, would make what the desktop asks for now something that
+  the kernel holds it to.
+- **MCP on the machine.** Now a program on your computer translates. On the machine it needs HTTP, and a way to say who may come in.
 - **Secrets on the network.** A session is signed and not encrypted. That needs a key exchange and a cipher in Slarp, and those are only safe if they always take as long.
 - **The proof.** Which part of the kernel is worth a model in Lean first? The tables of permissions are small, and matter most.
 
@@ -509,7 +528,7 @@ and a list of instructions with the numbers that LLVM gave them.
 5. Done: [no LLVM](#without-llvm), on any system
 6. SlarpOS makes its own kernel, and that kernel makes itself again, to the same bytes
 7. Done: [a real Raspberry Pi 4](#on-a-real-raspberry-pi-4), with a screen and the network. Not yet with the kernel of the own back end
-8. The SD card, an editor, and a keyboard over USB. Then no other computer is needed
+8. The SD card, and a keyboard over USB. Then no other computer is needed. Done: [a desktop](#people-and-agents) with an editor, for people and agents
 9. The renderer as an app, with shared memory, and the first game of the console
 10. Uxn, if the console wants games that are not compiled
 11. More cores

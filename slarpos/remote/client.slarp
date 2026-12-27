@@ -1,0 +1,152 @@
+; The side of another computer: come in at a machine with SlarpOS, and ask it things. agent.slarp and mcp.slarp use this. Nothing here stops the
+; program: what goes wrong comes back as a text.
+(include "cmd.slarp")
+(include "../../modules/unix.slarp")
+(include-safe "../../modules/net/ip.slarp")
+(include "protocol.slarp")
+
+(defn str [c] (String.from-cstr c))
+(sig join (Fn [(Ref (Array (Array Byte)))] (Array Byte)))
+(defn join [parts] (Array.reduce parts (str "") (fn [all p] (String.append all p))))
+(sig c-text (Fn [(Ref (Array Byte))] (Array Byte)))
+(defn c-text [s] (Array.push-back @s 0u8))
+(sig is (Fn [(Ref (Array Byte)) (Ptr Byte)] Bool))
+(defn is [a b] (String.= a &(str b)))
+(sig starts (Fn [(Ref (Array Byte)) (Ptr Byte)] Bool))
+(defn starts [a b] (String.at a 0 &(str b)))
+(sig after (Fn [(Ref (Array Byte)) Int] (Array Byte)))
+(defn after [s from] (String.slice s (Int.min from (Array.length s)) (Array.length s)))
+(sig variable (Fn [(Ptr Byte)] (Array Byte)))
+(defn variable [name] (str (env-get name)))
+
+(sig now (Fn [] Int))                  ; milliseconds
+(defn now [] (/ (Unix.now) 1000))
+; Wait until there is something to read, for at most so many milliseconds. 0 for nothing, 1 for a, 2 for b and 3 for both.
+; -1 for b is none. An end or an error counts too: reading says what it is.
+(sig await (Fn [Int Int Int] Int))
+(defn await [a b ms] (Unix.wait &[a b] 0 ms))
+
+; ------------------------------------------------------------ the connection
+
+(def peer 0)                           ; where the last connection went
+
+; A connection, or why not.
+(sig connect (Fn [(Ref (Array Byte)) Int Int] (Result Int (Array Byte))))
+(defn connect [host port seconds]
+  (let [ip (Unix.find host)]
+    (if (< ip 0) (Result.Err (join &[(str "nobody knows where ") @host (str " is")]))
+      (let [fd (Unix.dial ip port seconds)]
+        (do (set! peer ip)
+            (if (< fd 0)
+              (Result.Err (join &[(str "there is no answer from ") @host (str " (") (Ip.text ip) (str ") at port ") (Int.to-string port)]))
+              (do (Unix.hurry! fd) (Result.Ok fd))))))))
+
+(deftype Conn [fd Int link Link])
+; Why there is none: nobody answers, or it is somebody with another key.
+(deftype Trouble (Away [(Array Byte)]) (Wrong [(Array Byte)]))
+
+(sig send-all (Fn [Int (Ref (Array Byte))] Bool))
+(defn send-all [fd s] (write-bytes fd (Array.unsafe-raw s) (Array.length s)))
+
+; What the other side starts with: n bytes, or fewer if it ends before that or says something else.
+(sig first-words (Fn [Int Int] (Array Byte)))
+(defn first-words [fd n]
+  (let [s (str "") until (+ (now) 10000) going true]
+    (do (while (and going (< (Array.length &s) n))
+          (if (= (await fd -1 (- until (now))) 0)
+            (set! going false)
+            (let [part (Unix.read fd (- n (Array.length &s)))]
+              (do (set! s (String.append s &part))
+                  (when (or (= (Array.length &part) 0)
+                            (or (not (Hello.fits &s)) (and (>= (Hello.version-of &s) 0) (/= (Hello.version-of &s) Proto.version))))
+                    (set! going false))))))
+        s)))
+
+(sig open (Fn [(Ref (Array Byte)) Int (Ref (Array Byte)) Int] (Result Conn Trouble)))
+(defn open [host port key seconds]
+  (match (connect host port seconds)
+    (Result.Err why) (Result.Err (Trouble.Away why))
+    (Result.Ok fd)
+    (let [a (Unix.random Hello.nonce-size) s (if (send-all fd &(Hello.agent &a)) (first-words fd Hello.from-session) (str ""))
+          version (Hello.version-of &s) n (Array.length &s)]
+      (if (and (= n Hello.from-session) (Hello.session-is-right key &a &s))
+        (let [b (Hello.nonce &s)]
+          (if (send-all fd &(Hello.agent-proof key &a &b))
+            (Result.Ok (Conn.init fd (Hello.agent-link key &a &b)))
+            (do (os-close fd) (Result.Err (Trouble.Away (str "it closed the connection"))))))
+        (do (os-close fd)
+            (Result.Err
+              (cond (= n 0) (Trouble.Away (str "it closed the connection and said nothing. Has its image a key, and is there room for one more?"))
+                    (not (Hello.fits &s)) (Trouble.Away (str "what answers there is not SlarpOS"))
+                    (and (>= version 0) (/= version Proto.version))
+                    (Trouble.Away (join &[(str "it speaks version ") (Int.to-string version) (str " of the protocol, and this one version ")
+                                          (Int.to-string Proto.version)]))
+                    (< n Hello.from-session) (Trouble.Away (str "it did not finish its first message"))
+                    (Trouble.Wrong (str "refused: it does not have the same key")))))))))
+
+(deftype Place [host (Array Byte) port Int key (Array Byte)])
+
+(defmodule Place
+  ; Where the machine is, if nobody says so.
+  (sig usual (Fn [] (Array Byte)))
+  (defn usual [] (let [set (variable "SLARPOS_AT")] (if (> (Array.length &set) 0) set (str "slarpos.local"))))
+
+  (sig own-key (Fn [] (Result (Array Byte) (Array Byte))))
+  (defn own-key []
+    (let [set (variable "SLARPOS_KEY") file (if (= (Array.length &set) 0) (String.append (variable "HOME") &(str "/.slarpos/key")) set)]
+      (match (read-file (Array.unsafe-raw &(c-text &file)))
+        (Maybe.Nothing) (Result.Err (String.append (str "there is no key at ") &file))
+        (Maybe.Just text) (match (Hello.key &text)
+                            (Maybe.Just key) (Result.Ok key)
+                            (Maybe.Nothing) (Result.Err (String.append (str "this is no key of 64 hexadecimal digits: ") &file))))))
+
+  ; HOST or HOST:PORT, with the key of this computer.
+  (sig find (Fn [(Ref (Array Byte))] (Result Place (Array Byte))))
+  (defn find [at]
+    (let [colon (String.find at &[\:] 0) port (if (< colon 0) Proto.port (Maybe.or (String.to-int &(after at (+ colon 1))) -1))]
+      (if (or (< port 1) (> port 65535))
+        (Result.Err (String.append (str "this has no port that can be: ") at))
+        (Result.map (own-key) (fn [key] (Place.init (if (< colon 0) @at (String.slice at 0 colon)) port key)))))))
+
+; ------------------------------------------------------------ one question, and all that comes back
+
+; `out` is data, or what a program wrote. `code` is the status, or -1 if it was refused: then `why` says that.
+(deftype Said [out (Array Byte) err (Array Byte) code Int why (Array Byte)])
+; The connection is gone, and why.
+(deftype Answer (Came [Conn Said]) (Gone [(Array Byte)]))
+
+(defmodule Ask
+  (def silence 20000)
+
+  ; Ask this, and give a program `input` when it wants to read. After so many milliseconds what runs is stopped: 0 is never.
+  (sig all (Fn [Conn Byte (Ref (Array Byte)) (Ref (Array Byte)) Int] Answer))
+  (defn all [c0 type payload input most]
+    (let [c c0 out-text (str "") err-text (str "") gone (str "") code -1 why (str "") going true at 0 ended false until (+ (now) most) stopped false]
+      (do (when (not (send-all @(Conn.fd &c) &(Link.frame (Conn.link &c) type payload))) (do (set! gone (str "it does not take what is sent")) (set! going false)))
+          (while going
+            (match (Link.next (Conn.link &c))
+              (Heard.Broken) (do (set! gone (str "something in between changed what was sent")) (set! going false))
+              (Heard.Frame t s)
+              (cond (or (= t Proto.data) (= t Proto.out)) (set! out-text (String.append out-text &s))
+                    (= t Proto.err) (set! err-text (String.append err-text &s))
+                    (= t Proto.wants)
+                    (when (not ended)
+                      (let [n (Array.length input) end (Int.min n (+ at 32768)) part (String.slice input at end)]
+                        (do (when (= at end) (set! ended true)) (set! at end) (send-all @(Conn.fd &c) &(Link.frame (Conn.link &c) Proto.input &part)) ())))
+                    (= t Proto.done) (let [texts (Proto.read-texts &s)] (do (set! code (if (> (Array.length &texts) 0) (Maybe.or (String.to-int (Array.nth &texts 0)) 0) 0)) (when (> (Array.length &texts) 1) (set! why @(Array.nth &texts 1))) (set! going false)))
+                    (= t Proto.refused) (let [texts (Proto.read-texts &s)] (do (when (> (Array.length &texts) 0) (set! why @(Array.nth &texts 0))) (set! going false)))
+                    ())
+              (Heard.More)
+              (let [left (if (or (= most 0) stopped) silence (Int.max 1 (- until (now)))) there (await @(Conn.fd &c) -1 (Int.min left silence))]
+                (cond (and (= there 0) (and (> most 0) (and (not stopped) (>= (now) until))))
+                      (do (set! stopped true) (send-all @(Conn.fd &c) &(Link.frame (Conn.link &c) Proto.stop &(str ""))) ())
+                      (and (= there 0) (>= left silence)) (do (set! gone (str "nothing came for too long")) (set! going false))
+                      (= there 0) ()
+                      (let [s (Unix.read @(Conn.fd &c) 65536) link (replace! (Conn.link &c) (Link.make (str "") (str "")))]
+                        (do (when (= (Array.length &s) 0) (do (set! gone (str "it ended")) (set! going false)))
+                            (replace! (Conn.link &c) (Link.feed link &s))
+                            ()))))))
+          (when (and stopped (= (Array.length &gone) 0)) (set! why (String.append (str "stopped after ") &(String.append-cstr (Int.to-string (/ most 1000)) " seconds"))))
+          (if (> (Array.length &gone) 0)
+            (do (os-close @(Conn.fd &c)) (Answer.Gone gone))
+            (Answer.Came c (Said.init out-text err-text code why)))))))

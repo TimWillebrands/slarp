@@ -1,0 +1,200 @@
+; Which panes there are, and where. Safe code.
+;
+; A pond has columns next to each other, and a column has panes above each other. That is all there is: no tree of splits, so
+; you can see from the screen what a key will do. There are more ponds, and one of them is in sight.
+(deftype Pane [id Int                                  ; a number that stays, however the panes move. 0 until it gets one
+               doc Int pond Int column Int
+               broad Int tall Int                       ; how much of the width the column gets, and how much of its height the pane
+               x Int y Int top Int                      ; where the cursor and the window were, for who comes back
+               left Int above Int wide Int high Int])   ; in pixels. A width of 0: not in sight
+
+(deftype Tiles [panes (Array Pane) at Int zoom Bool])
+
+(defmodule Tiles
+  (private renumber key with-pane in-column swap-columns)
+
+  (sig pane (Fn [Int Int Int] Pane))
+  (defn pane [doc pond column] (Pane.init 0 doc pond column 100 100 0 0 0 0 0 0 0))
+  (sig make (Fn [Int] Tiles))
+  (defn make [doc] (Tiles.init [(pane doc 0 0)] 0 false))
+
+  (sig here (Fn [(Ref Tiles)] (Ref Pane)))
+  (defn here [t] (Array.nth (Tiles.panes t) @(Tiles.at t)))
+  (sig count (Fn [(Ref Tiles)] Int))
+  (defn count [t] (Array.length (Tiles.panes t)))
+  (sig ponds (Fn [(Ref Tiles)] Int))
+  (defn ponds [t] (Array.reduce (Tiles.panes t) 0 (fn [n p] (Int.max n (+ @(Pane.pond p) 1)))))
+
+  ; Give each new pane a number, from `next` on. Gives the first number that is free after that.
+  (sig number! (Fn [(Ref Tiles) Int] Int))
+  (defn number! [t next]
+    (let [n next panes (Tiles.panes t)]
+      (do (for [i 0 (Array.length panes)]
+            (when (= @(Pane.id (Array.nth panes i)) 0) (do (Array.aset! panes i (Pane.set-id @(Array.nth panes i) n)) (set! n (+ n 1)))))
+          n)))
+  ; Where the pane with this number is, or -1.
+  (sig with-id (Fn [(Ref Tiles) Int] Int))
+  (defn with-id [t id]
+    (let [found -1] (do (for [i 0 (count t)] (when (and (> id 0) (= @(Pane.id (Array.nth (Tiles.panes t) i)) id)) (set! found i))) found)))
+
+  ; ---- the order: by pond, then by column, then from top to bottom
+
+  (sig key (Fn [(Ref Pane)] Int))
+  (defn key [p] (+ (* @(Pane.pond p) 100000) @(Pane.column p)))
+
+  ; Give the ponds and the columns the numbers 0, 1, 2 again, and find back who has the focus.
+  (sig renumber (Fn [Tiles] Tiles))
+  (defn renumber [t0]
+    (let [t t0 focus @(Tiles.at &t) order (Array.sort &(Array.range 0 (count &t)) (let [ps (Tiles.panes &t)] (fn [a b] (< (key (Array.nth ps @a)) (key (Array.nth ps @b))))))
+          panes (the (Array Pane) []) pond -1 column 0 old-pond -1 old-column -1 at 0]
+      (do (foreach [i &order]
+            (let [p @(Array.nth (Tiles.panes &t) @i)]
+              (do (if (/= @(Pane.pond &p) old-pond)
+                    (do (set! pond (+ pond 1)) (set! column 0))
+                    (when (/= @(Pane.column &p) old-column) (set! column (+ column 1))))
+                  (set! old-pond @(Pane.pond &p)) (set! old-column @(Pane.column &p))
+                  (when (= @i focus) (set! at (Array.length &panes)))
+                  (set! panes (Array.push-back panes (Pane.set-column (Pane.set-pond p pond) column))))))
+          (Tiles.init panes at @(Tiles.zoom &t)))))
+
+  ; Put a pane behind number `at` in the list, and go there.
+  (sig with-pane (Fn [Tiles Pane Int] Tiles))
+  (defn with-pane [t new at]
+    (let [panes (the (Array Pane) [])]
+      (do (for [i 0 (count &t)] (do (set! panes (Array.push-back panes @(Array.nth (Tiles.panes &t) i))) (when (= i at) (set! panes (Array.push-back panes new)))))
+          (renumber (Tiles.init panes (+ at 1) false)))))
+
+  ; ---- what the keys do
+
+  ; A new pane for this doc: below this one, or in a column of its own to the right.
+  (sig split (Fn [Tiles Int Bool] Tiles))
+  (defn split [t0 doc below]
+    (let [t t0 at @(Tiles.at &t) p @(here &t) n (count &t)]
+      (if below
+        (with-pane t (Pane.set-tall (Pane.set-broad (pane doc @(Pane.pond &p) @(Pane.column &p)) @(Pane.broad &p)) @(Pane.tall &p)) at)
+        (do (for [i 0 n]
+              (let [q @(Array.nth (Tiles.panes &t) i)]
+                (when (and (= @(Pane.pond &q) @(Pane.pond &p)) (> @(Pane.column &q) @(Pane.column &p)))
+                  (Array.aset! (Tiles.panes &t) i (Pane.set-column q (+ @(Pane.column &q) 1))))))
+            (with-pane t (Pane.set-broad (pane doc @(Pane.pond &p) (+ @(Pane.column &p) 1)) @(Pane.broad &p)) at)))))
+
+  ; A new pond behind the last one.
+  (sig pond (Fn [Tiles Int] Tiles))
+  (defn pond [t doc] (let [n (ponds &t) last (- (count &t) 1)] (with-pane t (pane doc n 0) last)))
+
+  ; Without the pane that has the focus. Who asks this for the last one has no panes left.
+  (sig close (Fn [Tiles] Tiles))
+  (defn close [t]
+    (let [at @(Tiles.at &t) p @(here &t) panes (the (Array Pane) []) to -1 best 1000000]
+      (do (for [i 0 (count &t)]
+            (when (/= i at)
+              (let [q @(Array.nth (Tiles.panes &t) i)
+                    ; The nearest: in this column, else in this pond, else in another one.
+                    far (+ (Int.abs (- i at)) (cond (/= @(Pane.pond &q) @(Pane.pond &p)) 10000 (/= @(Pane.column &q) @(Pane.column &p)) 100 0))]
+                (do (when (< far best) (do (set! best far) (set! to (Array.length &panes))))
+                    (set! panes (Array.push-back panes q))))))
+          (if (= to -1) (Tiles.init panes 0 false) (renumber (Tiles.init panes to false))))))
+
+  ; Only this pane in this pond.
+  (sig only (Fn [Tiles] Tiles))
+  (defn only [t]
+    (let [at @(Tiles.at &t) p @(here &t) panes (the (Array Pane) []) to 0]
+      (do (for [i 0 (count &t)]
+            (let [q @(Array.nth (Tiles.panes &t) i)]
+              (when (or (= i at) (/= @(Pane.pond &q) @(Pane.pond &p)))
+                (do (when (= i at) (set! to (Array.length &panes))) (set! panes (Array.push-back panes q))))))
+          (renumber (Tiles.init panes to false)))))
+
+  ; The pane in this column of this pond that is nearest to this height, or -1.
+  (sig in-column (Fn [(Ref Tiles) Int Int Int] Int))
+  (defn in-column [t pond column y]
+    (let [found -1 best 1000000]
+      (do (for [i 0 (count t)]
+            (let [p (Array.nth (Tiles.panes t) i) far (Int.max (- @(Pane.above p) y) (- y (+ @(Pane.above p) @(Pane.high p))))]
+              (when (and (and (= @(Pane.pond p) pond) (= @(Pane.column p) column)) (< far best)) (do (set! best far) (set! found i)))))
+          found)))
+
+  ; The pane to the left, below, above or to the right: h j k l. -1 if there is none. `y` is where the eye is now.
+  (sig beside (Fn [(Ref Tiles) Int Int] Int))
+  (defn beside [t key y]
+    (let [p (here t) at @(Tiles.at t) i (+ at (if (is key \j) 1 -1))]
+      (cond (is key \h) (in-column t @(Pane.pond p) (- @(Pane.column p) 1) y)
+            (is key \l) (in-column t @(Pane.pond p) (+ @(Pane.column p) 1) y)
+            (and (>= i 0) (< i (count t)))
+            (let [q (Array.nth (Tiles.panes t) i)] (if (and (= @(Pane.pond q) @(Pane.pond p)) (= @(Pane.column q) @(Pane.column p))) i -1))
+            -1)))
+
+  ; The next pane of this pond, and around.
+  (sig next (Fn [(Ref Tiles) Int] Int))
+  (defn next [t by]
+    (let [n (count t) pond @(Pane.pond (here t)) i (mod (+ (+ @(Tiles.at t) by) n) n)]
+      (do (while (/= @(Pane.pond (Array.nth (Tiles.panes t) i)) pond) (set! i (mod (+ (+ i by) n) n))) i)))
+
+  ; The first pane of a pond.
+  (sig first-of (Fn [(Ref Tiles) Int] Int))
+  (defn first-of [t pond]
+    (let [found -1] (do (for [i 0 (count t)] (when (and (< found 0) (= @(Pane.pond (Array.nth (Tiles.panes t) i)) pond)) (set! found i))) found)))
+
+  (sig swap-columns (Fn [(Ref Tiles) Int Int Int] Unit))
+  (defn swap-columns [t pond a b]
+    (for [i 0 (count t)]
+      (let [p @(Array.nth (Tiles.panes t) i) c @(Pane.column &p)]
+        (when (= @(Pane.pond &p) pond) (Array.aset! (Tiles.panes t) i (Pane.set-column p (cond (= c a) b (= c b) a c)))))))
+
+  ; H J K L: move the pane itself. Sideways it leaves its column for one of its own, or changes places if it is alone there.
+  (sig move (Fn [Tiles Int] Tiles))
+  (defn move [t0 key]
+    (let [t t0 at @(Tiles.at &t) p @(here &t) pond @(Pane.pond &p) column @(Pane.column &p) other (beside &t (+ key 32) 0)
+          alone (= 1 (Array.reduce (Tiles.panes &t) 0 (fn [n q] (if (and (= @(Pane.pond q) pond) (= @(Pane.column q) column)) (+ n 1) n))))
+          right (is key \L)]
+      (cond (is key \J \K)
+            (if (< other 0)
+              t
+              (let [q @(Array.nth (Tiles.panes &t) other)]
+                (do (Array.aset! (Tiles.panes &t) other p) (Array.aset! (Tiles.panes &t) at q) (Tiles.set-at! &t other) t)))
+            alone (if (< other 0) t (do (swap-columns &t pond column (+ column (if right 1 -1))) (renumber t)))
+            (do (for [i 0 (count &t)]
+                  (let [q @(Array.nth (Tiles.panes &t) i) c @(Pane.column &q)]
+                    (when (= @(Pane.pond &q) pond)
+                      (Array.aset! (Tiles.panes &t) i (Pane.set-column q (cond (= i at) (if right (+ column 1) column)
+                                                                               right (if (> c column) (+ c 1) c)
+                                                                               (if (>= c column) (+ c 1) c)))))))
+                (renumber t)))))
+
+  ; + - < > and =: how large it is.
+  (sig size! (Fn [(Ref Tiles) Int Int] Unit))
+  (defn size! [t key n]
+    (let [p @(here t) by (* 8 (Int.max 1 n)) keep (fn [v] (Int.max 20 (Int.min 500 v)))]
+      (for [i 0 (count t)]
+        (let [q @(Array.nth (Tiles.panes t) i) same (= @(Pane.column &q) @(Pane.column &p))]
+          (when (= @(Pane.pond &q) @(Pane.pond &p))
+            (Array.aset! (Tiles.panes t) i
+              (cond (is key \=) (Pane.set-tall (Pane.set-broad q 100) 100)
+                    (and (is key \> \<) same) (Pane.set-broad q (keep (+ @(Pane.broad &q) (if (is key \>) by (- 0 by)))))
+                    (and (is key \+ \-) (= i @(Tiles.at t))) (Pane.set-tall q (keep (+ @(Pane.tall &q) (if (is key \+) by (- 0 by)))))
+                    q)))))))
+
+  ; Give each pane its place in this box, with a gap between them.
+  (sig lay! (Fn [(Ref Tiles) Int Int Int Int Int] Unit))
+  (defn lay! [t left above wide high gap]
+    (let [n (count t) pond (if (> n 0) @(Pane.pond (here t)) 0) at @(Tiles.at t) panes (Tiles.panes t) total 0 last -1 columns 0 x left]
+      (do (foreach [p panes]
+            (when (and (= @(Pane.pond p) pond) (/= @(Pane.column p) last))
+              (do (set! last @(Pane.column p)) (set! columns (+ columns 1)) (set! total (+ total @(Pane.broad p))))))
+          (for [i 0 n] (Array.aset! panes i (Pane.set-wide @(Array.nth panes i) 0)))
+          (if @(Tiles.zoom t)
+            (when (> n 0) (Array.aset! panes at (Pane.set-left (Pane.set-above (Pane.set-wide (Pane.set-high @(Array.nth panes at) high) wide) above) left)))
+            (for [c 0 columns]
+              (let [part (the (Array Int) []) tall 0 y above broad 100]
+                (do (for [i 0 n]
+                      (let [p (Array.nth panes i)]
+                        (when (and (= @(Pane.pond p) pond) (= @(Pane.column p) c))
+                          (do (set! part (Array.push-back part i)) (set! tall (+ tall @(Pane.tall p))) (set! broad @(Pane.broad p))))))
+                    (let [m (Array.length &part) w (if (= c (- columns 1)) (- (+ left wide) x) (/ (* (- wide (* gap (- columns 1))) broad) total))]
+                      (do (for [k 0 m]
+                            (let [i @(Array.nth &part k) p @(Array.nth panes i)
+                                  h (if (= k (- m 1)) (- (+ above high) y) (/ (* (- high (* gap (- m 1))) @(Pane.tall &p)) tall))]
+                              (do (Array.aset! panes i (Pane.set-left (Pane.set-above (Pane.set-wide (Pane.set-high p h) w) y) x))
+                                  (set! y (+ y (+ h gap))))))
+                          (set! x (+ x (+ w gap))))))))))))
+)

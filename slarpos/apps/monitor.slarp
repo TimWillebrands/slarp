@@ -1,0 +1,59 @@
+; monitor: how the machine is, as a view (../lib/view.slarp) that is new each second. For the desktop: :app monitor.
+(include "std.slarp")
+(include "../lib/os.slarp")
+(include "pond/words.slarp")
+(include-safe "../lib/view.slarp")
+(include-safe "../lib/front.slarp")
+(use OS)
+
+(defmacro row [kind id label value more] `(View.row %kind &(join %id) &(join %label) &(join %value) &(join %more)))
+
+; An app as the kernel lists it, and how much of the last second it used, in parts of 1000.
+(deftype One [id Int mb Int ms Int now Int name (Array Byte)])
+
+(sig read-apps (Fn [(Ref Apps.Apps) (Ref (Array One)) Int] (Array One)))
+(defn read-apps [apps before passed]
+  (match (Apps.list apps)
+    (Result.Err _) (the (Array One) [])
+    (Result.Ok text)
+    (Array.map &(Array.filter &(String.split &text \newline) (fn [l] (> (Array.length l) 0)))
+      (fn [l] (let [parts (String.split l \tab) n (fn [p i] (if (< i (Array.length p)) (Maybe.or (String.to-int (Array.nth p i)) 0) 0)) id (n &parts 0) ms (n &parts 3)
+                    old (Array.reduce before ms (fn [t o] (if (= @(One.id o) id) @(One.ms o) t)))]
+                (One.init id (n &parts 2) ms (/ (* 1000 (- ms old)) (Int.max 1 passed)) (if (> (Array.length &parts) 5) @(Array.nth &parts 5) (join "?"))))))))
+
+(sig tenth (Fn [Int] (Array Byte)))
+(defn tenth [n] (join &(Int.to-string (/ n 10)) "." &(Int.to-string (mod n 10))))
+
+(sig view (Fn [(Ref (Array One)) (Ref (Array Int)) (Ref (Array Byte))] (Array Byte)))
+(defn view [all history said]
+  (let [out (the (Array Byte) []) now @(Array.nth history (- (Array.length history) 1)) mb (Array.reduce all 0 (fn [n o] (+ n @(One.mb o)))) seconds (/ (Clock.now) 1000000)
+        order (Array.sort &(Array.range 0 (Array.length all)) (fn [a b] (let [x (Array.nth all @a) y (Array.nth all @b)] (if (= @(One.now x) @(One.now y)) (< @(One.id x) @(One.id y)) (> @(One.now x) @(One.now y))))))]
+    (do (set! out (row View.graph "" "processor" &(Array.reduce history (the (Array Byte) []) (fn [s v] (join &s &(Int.to-string @v) " "))) &(join &(Int.to-string now) "%")))
+        (set! out (join &out "gap\ngap\ngap\n"
+                        &(row View.text "" &(join "memory of apps  " &(Int.to-string mb) " MB      on for  " &(Int.to-string (/ seconds 3600)) " h " &(Int.to-string (mod (/ seconds 60) 60)) " min " &(Int.to-string (mod seconds 60)) " s") "" "")
+                        &(row View.head "" &(join &(Int.to-string (Array.length all)) " apps") "" "")))
+        (foreach [i &order]
+          (let [o (Array.nth all @i)]
+            (set! out (join &out &(row View.item &(Int.to-string @(One.id o)) (One.name o) &(join &(tenth @(One.now o)) "%   " &(Int.to-string @(One.mb o)) " MB   " &(tenth (/ @(One.ms o) 100)) " s") "")))))
+        (when (> (Array.length said) 0) (set! out (join &out "gap\n" &(row View.text "" said "" ""))))
+        (join &out &(row View.key "stop" "stop this app" "x" "")))))
+
+(sig main (Fn [Int (Ptr (Ptr Byte))] Int))
+(defn main [argc argv]
+  (let [apps (Apps.mine) in (End.mine 0) out (End.mine 1) all (the (Array One) []) history (the (Array Int) []) at (Clock.now) going true said (the (Array Byte) [])]
+    (do (while going
+          (let [now (Clock.now) new (read-apps &apps &all (/ (- now at) 1000)) part (Int.min 100 (/ (Array.reduce &new 0 (fn [n o] (+ n @(One.now o)))) 10)) n (Array.length &history)]
+            (do (set! at now)
+                (set! history (Array.push-back (Array.map &(Array.range (Int.max 0 (- n 119)) n) (let [h &history] (fn [i] @(Array.nth h @i)))) part))
+                (set! going (Front.show &out &(view &new &history &said)))
+                (set! all new)
+                (when going
+                  (match (Front.next &in (+ now 1000000))
+                    (Front.Heard.Over) (set! going false)
+                    (Front.Heard.Did events)
+                    (foreach [e &events]
+                      (when (String.= (Event.id e) &(join "stop"))
+                        (set! said (match (match (String.to-int (Event.item e)) (Maybe.Just id) (Apps.stop &apps id) (Maybe.Nothing) (Result.Err (Problem.Missing)))
+                                     (Result.Ok _) (join "stopped app " (Event.item e))
+                                     (Result.Err why) (join "app " (Event.item e) ": " &(String.from-cstr (because &why))))))))))))
+        0)))

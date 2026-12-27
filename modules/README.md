@@ -18,7 +18,8 @@ what its functions do, and has their types.
 | `bits.slarp` | `Bits` | Bytes: numbers with the lowest byte first, copy, compare in a fixed time, hex, base64 |
 | `pile.slarp` | `Pile` | A buffer of a fixed size for a stream: add at the end, take from the start |
 | `queue.slarp` | `Queue` | Messages that wait, in memory of a fixed size. What does not fit is lost |
-| `json.slarp` | `Json` | Reads JSON where it stands, without making anything of it |
+| `json.slarp` | `Json` | Reads JSON where it stands, without making anything of it. And writes a text as a string of it |
+| `png.slarp` | `Png` | Writes a picture of a screen as a PNG |
 | `unix.slarp` | `Unix` | **Trusted.** Time, random numbers and sockets of macOS and Linux. Not for SlarpOS |
 | `crypto/sha.slarp` | `Sha` `Hmac` | SHA-256, and HMAC with it |
 | `crypto/chacha.slarp` | `Chacha` `Poly` `Aead` | ChaCha20-Poly1305 |
