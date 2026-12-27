@@ -1,4 +1,4 @@
-# Slarp docs
+# Slarp docs <img src="slop-carp.svg" alt="" width="56" align="middle">
 
 Learn
 

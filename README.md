@@ -1,5 +1,7 @@
 # Slarp
 
+<img src="docs/slop-carp.svg" alt="Slop Carp" width="132" align="right">
+
 A [Carp](https://github.com/carp-lang/Carp)-inspired Lisp that compiles to machine code without the
 help of another compiler, and [boots as an OS](slarpos/README.md) that compiles itself. It
 is small, self-hosted and statically typed. Its central idea comes from Carp:
