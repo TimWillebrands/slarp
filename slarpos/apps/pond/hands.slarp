@@ -1,0 +1,115 @@
+; Who works here besides the one at the keyboard: agents, and people with a terminal somewhere else. Their questions and answers go over a
+; channel each, as ../../lib/door.slarp says. What they can ask is in desk.slarp. This is safe code.
+(use OS)
+
+(defmodule Hands
+  (use Pond)
+  (private colour-for keep others)
+
+  (sig free (Fn [] Hand))
+  (defn free [] (Hand.init (the (Maybe End.End) (Maybe.Nothing)) [] [] false Colour.sky (new-seat) false [] 0 0 0))
+
+  ; A colour that nobody has yet, if there is one.
+  (sig colour-for (Fn [(Ref Pond)] Int))
+  (defn colour-for [p]
+    (let [all [Colour.sky Colour.petal Colour.gold Colour.lily] best Colour.sky few 1000]
+      (do (foreach [c &all]
+            (let [n (Array.reduce (Pond.hands p) 0 (fn [n h] (if (and (here-is h) (= @(Hand.colour h) @c)) (+ n 1) n)))] (when (< n few) (do (set! few n) (set! best @c)))))
+          best)))
+
+  ; Somebody comes in. It has no name before it says one.
+  (sig come (Fn [Pond End.End] Pond))
+  (defn come [p0 end]
+    (let [p p0 at -1 hand (Hand.set-colour (Hand.set-end (free) (Maybe.Just end)) (colour-for &p)) hands (replace! (Pond.hands &p) [])]
+      (do (for [i 0 (Array.length &hands)] (when (and (< at 0) (match-ref (Hand.end (Array.nth &hands i)) (Maybe.Nothing) true (Maybe.Just _) false)) (set! at i)))
+          (if (< at 0) (Pond.set-hands p (Array.push-back hands hand)) (Pond.set-hands p (Array.aset hands at hand))))))
+
+  (sig drop-note (Fn [Pond Int] Pond))
+  (defn drop-note [p0 id]
+    (let [p p0 all (replace! (Pond.notes &p) [])] (do (replace! (Pond.notes &p) (Array.filter &all (fn [n] (/= @(Note.id n) id)))) (Pond.set-whole! &p true) p)))
+
+  ; Before hand i goes: remember its window and whether it was paused, for when it comes back. A window with nothing but the first page
+  ; closes, unless somebody else is there.
+  (sig keep (Fn [Pond Int] Pond))
+  (defn keep [p0 i]
+    (let [p p0 id @(Seat.at (Hand.seat (Array.nth (Pond.hands &p) i))) at (Tiles.with-id (Pond.tiles &p) id) name @(Hand.name (Array.nth (Pond.hands &p) i)) paused @(Hand.paused (Array.nth (Pond.hands &p) i))]
+      (if (or (= (Array.length &name) 0) @(Hand.person (Array.nth (Pond.hands &p) i)))
+        p
+        (let [empty (and (>= at 0) (= @(Pane.doc (Array.nth (Tiles.panes (Pond.tiles &p)) at)) 0)) alone (and (/= at @(Tiles.at (Pond.tiles &p))) (= (Array.length &(guests &p id)) 1))
+              q (if (and empty alone) (as-hand p i (fn [q] (with-tiles q (fn [t] (Tiles.close t))))) p) rest (others &q &name)]
+          (Pond.set-left q (Array.push-back rest (Left.init name (if (and empty alone) 0 id) paused false)))))))
+  ; All that is still of use about those who are not here, but this one.
+  (sig others (Fn [(Ref Pond) (Ref (Array Byte))] (Array Left)))
+  (defn others [p name]
+    (Array.filter (Pond.left p) (fn [l] (and (not (String.= (Left.name l) name)) (any (>= (Tiles.with-id (Pond.tiles p) @(Left.at l)) 0) @(Left.paused l) @(Left.away l))))))
+
+  ; Somebody comes in with this name: take over what is known about it.
+  (sig known (Fn [Pond Int] Pond))
+  (defn known [p0 i]
+    (let [p p0 name @(Hand.name (Array.nth (Pond.hands &p) i))]
+      (do (foreach [l &@(Pond.left &p)]
+            (when (String.= (Left.name l) &name)
+              (do (Seat.set-at! (Hand.seat (Array.nth (Pond.hands &p) i)) @(Left.at l)) (Hand.set-paused! (Array.nth (Pond.hands &p) i) @(Left.paused l)))))
+          (let [rest (others &p &name)] (Pond.set-left p rest)))))
+  (sig is-away (Fn [(Ref Pond) (Ref (Array Byte))] Bool))
+  (defn is-away [p name] (Array.reduce (Pond.left p) false (fn [yes l] (or yes (and @(Left.away l) (String.= (Left.name l) name))))))
+
+  ; The person wants this one to go, and not to come back before they say so.
+  (sig send-away (Fn [Pond Int] Pond))
+  (defn send-away [p0 i]
+    (let [name @(Hand.name (Array.nth (Pond.hands &p0) i)) p (leave p0 i) rest (others &p &name) at (let [me &name] (Array.reduce (Pond.left &p) 0 (fn [at l] (if (String.= (Left.name l) me) @(Left.at l) at))))]
+      (Pond.set-left p (Array.push-back rest (Left.init @&name at false true)))))
+
+  ; And goes. What it asked needs no answer any more.
+  (sig leave (Fn [Pond Int] Pond))
+  (defn leave [p0 i]
+    (let [p (keep p0 i) h (replace! (Array.nth (Pond.hands &p) i) (free))]
+      (do (when (> @(Hand.asks &h) 0) (set! p (drop-note p @(Hand.asks &h))))
+          (when (and (> (Array.length (Hand.name &h)) 0) (not @(Hand.person &h))) (set! p (log-that p (Hand.name &h) @(Hand.colour &h) (join "went away"))))
+          (Pond.set-whole! &p true)
+          p)))
+
+  ; Give it its answer. Who does not take that within 2 seconds is gone.
+  (sig reply (Fn [Pond Int Bool (Ref (Array Byte))] Pond))
+  (defn reply [p0 i ok text]
+    (let [p p0 s (Door.answer ok text) n (Array.length &s) at 0 until (+ (Clock.now) 2000000) good true]
+      (do (while (and good (< at n))
+            (match (match-ref (Hand.end (Array.nth (Pond.hands &p) i)) (Maybe.Just e) (End.push e &(String.slice &s at n) until) (Maybe.Nothing) (Result.Err (Problem.Closed)))
+              (Result.Ok took) (set! at (+ at took))
+              (Result.Err _) (set! good false)))
+          (let [h (Array.nth (Pond.hands &p) i)] (do (Hand.set-due! h 0) (Hand.set-asks! h 0)))
+          (if good p (leave p i)))))
+
+  ; Show this at the right. A question stays. Its number is what (Pond.numbers p) was before.
+  (sig note (Fn [Pond (Ref (Array Byte)) Int (Array Byte) Int Bool (Array (Array Byte))] Pond))
+  (defn note [p0 name colour text pane asks options]
+    (let [p p0 id @(Pond.numbers &p) all (replace! (Pond.notes &p) [])]
+      (do (Pond.set-numbers! &p (+ id 1))
+          (replace! (Pond.notes &p) (Array.push-back all (Note.init id @name colour text (if asks 0 (+ (Clock.now) (if (> pane 0) 20000000 8000000))) pane options)))
+          (Pond.set-whole! &p true)
+          p)))
+
+  ; Notes that were there long enough go away.
+  (sig tidy (Fn [Pond] Pond))
+  (defn tidy [p0]
+    (let [p p0 now (Clock.now) old (Array.filter (Pond.notes &p) (fn [n] (and (/= @(Note.until n) 0) (<= @(Note.until n) now))))]
+      (do (foreach [n &old] (set! p (drop-note p @(Note.id n)))) p)))
+  ; When the next one does, or 0.
+  (sig next (Fn [(Ref Pond)] Int))
+  (defn next [p]
+    (Array.reduce (Pond.notes p) 0 (fn [t n] (let [u @(Note.until n)] (if (or (= u 0) (and (> t 0) (< t u))) t u)))))
+
+  ; Remember what an agent did, and show that it is at work.
+  (sig did (Fn [Pond Int (Array Byte)] Pond))
+  (defn did [p0 i text]
+    (let [name @(Hand.name (Array.nth (Pond.hands &p0) i)) colour @(Hand.colour (Array.nth (Pond.hands &p0) i)) p (log-that p0 &name colour @&text)]
+      (do (replace! (Hand.doing (Array.nth (Pond.hands &p) i)) text)
+          (Hand.set-until! (Array.nth (Pond.hands &p) i) (+ (Clock.now) 4000000))
+          (Pond.set-whole! &p true)
+          p)))
+
+  ; What to wait for: whoever is here.
+  (sig watches (Fn [(Ref Pond)] (Array Watch.Watch)))
+  (defn watches [p]
+    (let [all (the (Array Watch.Watch) [])]
+      (do (foreach [h (Pond.hands p)] (match-ref (Hand.end h) (Maybe.Just e) (when (= @(Hand.due h) 0) (set! all (Array.push-back all (End.watch e)))) (Maybe.Nothing) ())) all))))

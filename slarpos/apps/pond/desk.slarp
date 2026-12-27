@@ -1,0 +1,167 @@
+; What somebody from elsewhere can ask of the desktop. ../../lib/door.slarp says how that goes over a channel. The verbs:
+;
+;   hello NAME              an agent with this name is here. Before that it can only look
+;   person                  a person with a terminal: it has the seat of who sits here
+;   look [W [FROM [N]]]     the windows, and what is in window W, from this row on. Without W: the one that it has
+;   open PATH [ROW]         a file or a folder, in a window of its own
+;   do LINE [W]             a command, as behind the :
+;   keys KEYS [W]           letters, and <esc> <enter> <c-w> and so on
+;   set ID VALUE ITEM [W]   use something of a view: press an item, change a switch, a choice or a field, or a key for an item
+;   close W
+;   notify TEXT [W]         tell the person this, and maybe that window W is worth a look
+;   ask TEXT [ANSWER ...]   ask the person something. What comes back is the answer, and that can take a while
+;   did TEXT                it did this in another way, such as writing a file. For the list of what happened
+;   changed PATH            that file is new: read it again if it is open
+;   picture                 the picture on the screen, as Canvas.runs has it
+;   screen N                the same in letters, for a terminal. If that is still number N, only that
+;   raw KEYS                what the terminal of a person sends
+;
+; What an agent does it does in its own seat, with its own cursor. The answer to what changes something comes a moment later, and says what
+; is in its window by then. This is safe code.
+(use OS)
+
+(defmodule Desk
+  (use Pond)
+  (private word number settle room look asked changed goes-to acts)
+
+  (def moment 150000)                                      ; microseconds that an app gets to show what something did
+
+  (sig word (Fn [(Ref (Array (Array Byte))) Int] (Array Byte)))
+  (defn word [texts i] (if (< i (Array.length texts)) @(Array.nth texts i) []))
+  (sig number (Fn [(Ref (Array (Array Byte))) Int Int] Int))
+  (defn number [texts i else] (Maybe.or (String.to-int &(word texts i)) else))
+
+  ; The answer comes later, with what is in its window then.
+  (sig settle (Fn [Pond Int] Pond))
+  (defn settle [p0 i] (let [p p0] (do (when (< i (Array.length (Pond.hands &p))) (Hand.set-due! (Array.nth (Pond.hands &p) i) (+ (Clock.now) moment))) p)))
+
+  ; A pane for something new, unless this one has nothing in it.
+  (sig room (Fn [Pond (Ref (Array Byte))] Pond))
+  (defn room [p path]
+    (let [clean (Disk.clean path) file (find-doc &p file &clean) folder (find-doc &p folder &clean) i (if (>= file 0) (pane-of &p file) (if (>= folder 0) (pane-of &p folder) -1))
+          open (and (>= i 0) (> @(Pane.wide (Array.nth (Tiles.panes (Pond.tiles &p)) i)) 0)) q @(Tiles.here (Pond.tiles &p)) doc @(Pond.doc &p) below (< @(Pane.wide &q) (* 3 (/ @(Pane.high &q) 2)))]
+      (if (or open (= (kind &p) home)) p (with-tiles p (fn [t] (Tiles.split t doc below))))))
+
+  ; From now on it works in window w. False if there is none with that number.
+  (sig goes-to (Fn [(Ref Pond) Int Int] Bool))
+  (defn goes-to [p i w]
+    (cond (= w 0) true
+          (< (Tiles.with-id (Pond.tiles p) w) 0) false
+          (do (Seat.set-at! (Hand.seat (Array.nth (Pond.hands p) i)) w) true)))
+
+  (sig look (Fn [(Ref Pond) Int (Ref (Array (Array Byte)))] (Array Byte)))
+  (defn look [p i texts]
+    (let [w (number texts 1 0) at (Tiles.with-id (Pond.tiles p) w) own @(Seat.at (Hand.seat (Array.nth (Pond.hands p) i)))]
+      (cond (>= at 0) (Tell.window p at (- (number texts 2 0) 1) (Int.max 1 (Int.min 1000 (number texts 3 200))))
+            (> w 0) (join "there is no window " &(Int.to-string w) "\n" &(Tell.desk p i))
+            (>= (Tiles.with-id (Pond.tiles p) own) 0) (join &(Tell.desk p i) &(Tell.seat p i 60))
+            (Tell.desk p i))))
+
+  ; A file that was written by somebody else, or a folder with something new in it. What a person did not save stays.
+  (sig changed (Fn [Pond (Ref (Array Byte))] Pond))
+  (defn changed [p0 path0]
+    (let [p p0 path (Disk.clean path0) doc (find-doc &p file &path) parent (find-doc &p folder &(Disk.parent &path))]
+      (do (when (and (>= doc 0) (not (Page.changed (page-of &p doc))))
+            (match (Folder.read-path (Pond.here &p) &path) (Result.Ok text) (set! p (renew p doc (Page.from-text &text) [])) (Result.Err _) ()))
+          (when (and (>= parent 0) (not (Page.changed (page-of &p parent)))) (set! p (Disk.again p parent)))
+          p)))
+
+  ; What an agent does in its own seat. Nothing, if this is no such verb.
+  (sig acts (Fn [(Ref (Array Byte))] Bool))
+  (defn acts [verb] (Array.reduce &[(join "open") (join "do") (join "keys") (join "set") (join "close")] false (fn [yes v] (or yes (String.= v verb)))))
+
+  ; One question of hand i.
+  (sig asked (Fn [Pond Int (Ref (Array (Array Byte)))] Pond))
+  (defn asked [p0 i texts]
+    (let [p p0 verb (word texts 0) says (let [v &verb] (fn [s] (String.= v &(String.from-cstr s)))) person @(Hand.person (Array.nth (Pond.hands &p) i)) paused @(Hand.paused (Array.nth (Pond.hands &p) i)) known (> (Array.length (Hand.name (Array.nth (Pond.hands &p) i))) 0)
+          a (word texts 1) at (if (says "set") 4 (if (says "close") 1 2)) w (if (or (acts &verb) (says "notify")) (if (says "open") 0 (number texts at 0)) 0)]
+      (cond (says "hello")
+            (let [name (if (= (Array.length &a) 0) (join "agent") (String.slice &(View.row 0 &[] &a &[] &[]) 5 (+ 5 (Int.min 16 (Array.length &a)))))]
+              (if (Hands.is-away &p &name)
+                (Hands.reply p i false &(join "the person here sent you away"))
+                (do (replace! (Hand.name (Array.nth (Pond.hands &p) i)) @&name)
+                    (set! p (Hands.did (Hands.known p i) i (join "came in")))
+                    (let [note (join &name " is here")] (Hands.reply (say p note) i true &(join "welcome"))))))
+            (says "person") (do (Hand.set-person! (Array.nth (Pond.hands &p) i) true) (replace! (Hand.name (Array.nth (Pond.hands &p) i)) (join "terminal")) (Pond.set-whole! &p true) (Hands.reply p i true &[]))
+            (says "picture") (let [s (join &(Int.to-string @(Canvas.w (Look.c (Pond.look &p)))) " " &(Int.to-string @(Canvas.h (Look.c (Pond.look &p)))) "\n" &(Canvas.runs (Look.c (Pond.look &p))))] (Hands.reply p i true &s))
+            (says "screen") (let [n @(Pond.drawn &p) s (if (= n (number texts 1 -1)) (join &(Int.to-string n) "\n") (join &(Int.to-string n) "\n" &(Canvas.letters (Look.c (Pond.look &p)))))] (Hands.reply p i true &s))
+            (says "look") (let [s (look &p i texts)] (Hands.reply p i true &s))
+            (and (says "raw") person) (let [q p] (do (foreach [k &(Input.keys &a)] (when (not @(Pond.done &q)) (set! q (Act.press q @k)))) (Hands.reply q i true &[])))
+            (not known) (Hands.reply p i false &(join "say hello and your name first"))
+            paused (Hands.reply p i false &(join "the person here paused you. Wait until that is over, or stop"))
+            ; What it tells the person about a window does not bring it there itself.
+            (not (if (says "notify") (or (= w 0) (>= (Tiles.with-id (Pond.tiles &p) w) 0)) (goes-to &p i w))) (Hands.reply p i false &(join "there is no window " &(Int.to-string w)))
+            (says "open") (do (set! p (Hands.did p i (join "opened " &a))) (let [row (- (number texts 2 0) 1)] (settle (as-hand p i (fn [q] (Disk.open (room q &a) &a 0 row))) i)))
+            (says "do") (do (set! p (Hands.did p i (join ":" &a))) (settle (as-hand p i (fn [q] (Act.command q &a))) i))
+            (says "keys") (do (set! p (Hands.did p i (join "typed " &(if (> (Array.length &a) 40) (join &(String.slice &a 0 40) "...") @&a))))
+                              (let [keys (Input.written &a)] (settle (as-hand p i (fn [q0] (let [q q0] (do (foreach [k &keys] (set! q (Act.press q @k))) q)))) i)))
+            (says "set") (let [value (word texts 2) item (word texts 3)]
+                           (do (set! p (Hands.did p i (join "used " &a &(if (> (Array.length &value) 0) (join " = " &value) (join "")) &(if (> (Array.length &item) 0) (join " for " &item) (join "")))))
+                               (settle (as-hand p i (fn [q] (use q &a &value &item))) i)))
+            (says "close") (do (set! p (Hands.did p i (join "closed window " &a))) (settle (as-hand p i (fn [q] (Act.command q &(join "q")))) i))
+            (says "notify") (let [name @(Hand.name (Array.nth (Pond.hands &p) i)) colour @(Hand.colour (Array.nth (Pond.hands &p) i))]
+                              (Hands.reply (Hands.did (Hands.note p &name colour @&a w false []) i (join "said: " &a)) i true &(join "shown")))
+            (says "ask") (let [name @(Hand.name (Array.nth (Pond.hands &p) i)) colour @(Hand.colour (Array.nth (Pond.hands &p) i)) id @(Pond.numbers &p)
+                               options (Array.map &(Array.range 2 (Int.max 2 (Array.length texts))) (fn [j] @(Array.nth texts @j))) q (Hands.did (Hands.note p &name colour @&a 0 true options) i (join "asked: " &a))]
+                           (do (Hand.set-asks! (Array.nth (Pond.hands &q) i) id) q))
+            (says "did") (do (set! p (Hands.did p i @&a)) (Hands.reply p i true &[]))
+            (says "changed") (Hands.reply (changed p &a) i true &[])
+            (Hands.reply p i false &(join "the desktop does not know " &verb)))))
+
+  ; Use what has this id in the view that has the focus.
+  (sig use (Fn [Pond (Ref (Array Byte)) (Ref (Array Byte)) (Ref (Array Byte))] Pond))
+  (defn use [p id value item]
+    (let [wrong (let [widgets (Doc.widgets (Array.nth (Pond.docs &p) @(Pond.doc &p))) at (View.find widgets id)]
+                  (if (< at 0) (join "nothing has the id " id " in this window") (View.refuses (Array.nth widgets at) value)))]
+      (cond (/= (kind &p) view) (warn p (join "this window has no view: use keys, or a command"))
+            (> (Array.length &wrong) 0) (warn p wrong)
+            (Act.did p id value item))))
+  (private use)
+
+  ; Whoever has something to ask gets heard, and who waited long enough gets its answer. `door` is where new ones come in.
+  (sig serve (Fn [Pond (Ref (Maybe End.End))] Pond))
+  (defn serve [p0 door]
+    (let [p p0]
+      (do (match-ref door
+            (Maybe.Nothing) ()
+            (Maybe.Just end)
+            (match (End.receive end 1)
+              (Result.Err _) ()
+              (Result.Ok message)
+              (let [m message] (set! p (Hands.come p (End.of-gift (replace! (Message.gift &m) (Gift.none))))))))
+          (for [i 0 (Array.length (Pond.hands &p))]
+            (let [got (if (/= @(Hand.due (Array.nth (Pond.hands &p) i)) 0) (Result.Err (Problem.Late)) (match-ref (Hand.end (Array.nth (Pond.hands &p) i)) (Maybe.Just e) (End.pull e 1) (Maybe.Nothing) (Result.Err (Problem.Late))))]
+              (match got
+                (Result.Err why) (match why (Problem.Late) () _ (set! p (Hands.leave p i)))
+                (Result.Ok s)
+                (if (= (Array.length &s) 0)
+                  (set! p (Hands.leave p i))
+                  (let [all (String.append (replace! (Hand.bytes (Array.nth (Pond.hands &p) i)) []) &s) n (Door.whole &all)]
+                    (cond (< n 0) (set! p (Hands.leave p i))
+                          (or (= n 0) (/= @(Hand.asks (Array.nth (Pond.hands &p) i)) 0)) (do (replace! (Hand.bytes (Array.nth (Pond.hands &p) i)) all) ())
+                          ; It asks one thing at a time, so there is nothing behind this.
+                          (let [texts (Door.read-texts &(String.slice &all 4 n))] (set! p (asked p i &texts)))))))))
+          p)))
+
+  ; Those whose moment is over.
+  (sig answers (Fn [Pond] Pond))
+  (defn answers [p0]
+    (let [p p0 now (Clock.now)]
+      (do (for [i 0 (Array.length (Pond.hands &p))]
+            (let [due @(Hand.due (Array.nth (Pond.hands &p) i))]
+              (when (and (> due 0) (<= due now)) (let [s (Tell.seat &p i 60) wrong (and @(Seat.alarm (Hand.seat (Array.nth (Pond.hands &p) i))) (> (Array.length (Seat.said (Hand.seat (Array.nth (Pond.hands &p) i)))) 0))] (set! p (Hands.reply p i (not wrong) &s))))))
+          p)))
+
+  ; Where this machine is on a network, as `remote` writes it down when that is known.
+  (sig find-address (Fn [Pond] Pond))
+  (defn find-address [p0]
+    (match (Folder.read (Gives.Rights.all (Pond.rights &p0)) "tmp/address")
+      (Result.Err _) p0
+      (Result.Ok text) (if (String.= &text (Pond.address &p0)) p0 (Pond.set-whole (Pond.set-own (Pond.set-address p0 text) true) true))))
+
+  ; When something happens by itself: an answer, or an agent that stops being busy. 0 is never.
+  (sig next (Fn [(Ref Pond)] Int))
+  (defn next [p]
+    (let [now (Clock.now)]
+      (Array.reduce (Pond.hands p) 0
+        (fn [n h] (let [t (if (> @(Hand.due h) 0) @(Hand.due h) (if (> @(Hand.until h) now) @(Hand.until h) 0))] (if (or (= t 0) (and (> n 0) (< n t))) n t)))))))

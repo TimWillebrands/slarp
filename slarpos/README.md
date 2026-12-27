@@ -7,12 +7,12 @@ Make `./slarp` first, as in [Start](../docs/start.md#run-your-first-program). To
 or the package `qemu-system-arm`. Run these from the root of the repository:
 
 ```sh
-./slarpos/build.slarp run        # a window with the screen, and this terminal is the serial port with the keys
-./slarpos/build.slarp serial     # without a window. Ctrl-A x stops the emulator
+./slarpos/build.slarp run        # a window with the desktop, and this terminal is the serial port with the keys
+./slarpos/build.slarp serial     # a shell in this terminal, without a window. Ctrl-A x stops the emulator
 ./slarpos/build.slarp test       # play the sessions in tests/
 ```
 
-Type in the terminal, not in the window: there is no driver for USB.
+Type in the terminal, not in the window: there is no driver for USB. In the shell, try these:
 
 ```text
 /> ls examples
@@ -30,6 +30,53 @@ Type in the terminal, not in the window: there is no driver for USB.
 /> off
 ```
 
+## The desktop
+
+`pond` starts by itself, because `etc/first` names it. `:exit` leaves it for the shell, and `exit` there brings it back. There is no mouse and no cursor for one: all
+of it goes with keys, and they are those of vim. `?` on the first page has them all.
+
+- **The first page** has the apps, from `etc/apps`: a row for each with its key, the number of its sign, its name, what it is and the command, with tabs between them.
+- **Windows** are panes next to and below each other, in ponds. Text, a folder, what a program writes, a program that draws and an app with a view all go in one.
+- **A folder is text.** Change the names, and `:w` moves the files.
+- **An app shows data and no picture.** It writes rows such as `switch`, `field` and `item`, and hears what somebody did. The desktop draws them for a person and
+  tells them to an agent, so each app is there for both. `lib/view.slarp` has the format, and `apps/tasks.slarp` is a short example. An app like that has the word `view`
+  in `etc/gives`.
+
+## Agents
+
+An agent is a user of the desktop, next to the person who sits there. It has a name, a colour, its own windows and its own cursor, so it does not take the
+keys from anybody. Start the machine with `run`, and then give Claude Code, or something else that speaks MCP, this server:
+
+```sh
+claude mcp add slarpos -- ./slarp slarpos/mcp.slarp localhost        # in the root of the repository
+```
+
+Without a host it looks for `slarpos.local`, a real Pi on your network. The server runs on your computer. It has the key of `~/.slarpos/key`, and speaks
+[the protocol of `remote/`](../docs/os.md#over-the-network) to the machine.
+
+| Tools | What they do |
+| --- | --- |
+| `desktop_look`, `desktop_picture` | See the windows as text, or the screen as a picture |
+| `desktop_open`, `desktop_do`, `desktop_keys`, `desktop_use`, `desktop_close` | Open something, a command, keys of vim, and use what an app shows |
+| `tell_person`, `ask_person` | Say something to who sits there, or ask and wait for the answer |
+| `run`, `read_file`, `write_file`, `list_folder`, `remove`, `list_apps`, `stop_app` | Programs and files, also without a desktop |
+
+The person sees who is there and what they did with `space m`, and can pause one or send it away. That holds for its name, also when it comes in again.
+
+**That is an agreement and no lock.** Whoever has the key can do everything, under any name, also past the desktop. To keep somebody out, make another key.
+
+The same without MCP, for a script or for you:
+
+```sh
+export SLARPOS_AT=localhost
+./slarpos/agent.slarp desk                                # the desktop itself, in this terminal. ctrl-] stops
+./slarpos/agent.slarp desk look
+./slarpos/agent.slarp desk do app tasks
+./slarpos/agent.slarp desk set new "water the lilies"     # in the field with the id `new`
+```
+
+`SLARPOS_AGENT` is the name that it has there. The top of `apps/pond/desk.slarp` has all that you can ask.
+
 The design is in [`docs/os.md`](../docs/os.md). That page also says where SlarpOS differs from it, and what is not there yet.
 
 ## What is where
@@ -41,8 +88,12 @@ The design is in [`docs/os.md`](../docs/os.md). That page also says where SlarpO
 | `core/` | What touches the machine: the first instructions, the table of vectors, page tables, serial port, clock, screen. In sealed modules | Yes |
 | `kernel/` | The rest of the kernel: the loop, apps and permissions, messages, files, the console, reading a program | No. It is [safe code](../docs/safe-code.md) |
 | `lib/os.slarp` | What an app can ask of the system, where a permission is a value | Only by its own app |
+| `lib/view.slarp`, `lib/front.slarp` | What an app shows on the desktop, and the side of the app | No |
 | `lib/path.slarp`, `lib/gives.slarp` | Paths, and starting a program with what `etc/gives` says: what the shell and the session of an agent share | No |
-| `remote/` | What the agent and a session on the machine say to each other | No |
+| `remote/`, `lib/door.slarp` | What the agent and a session on the machine say to each other, and that session and the desktop | No |
+| `agent.slarp`, `mcp.slarp` | For your computer: use the machine from a terminal, or over MCP | |
+| `apps/pond/` | The desktop. `state.slarp` has what it knows, `act.slarp` what keys do, `look.slarp` how it looks, and `desk.slarp` what agents ask | No |
+| `graat/` | Makes [the font](graat/README.md) | |
 | `apps/` | `init`, `shell` and the other programs. What draws the cube and most of the shell is safe code too | No |
 | `etc/` | Files for the image. `etc/gives` says which program gets more than keys, text and a folder | |
 | `tests/` | Sessions: what you type, and what has to come back | |
@@ -108,6 +159,7 @@ The tests compile most of the programs of [`tests/`](../tests) on SlarpOS and co
 ## Tests
 
 `./slarpos/build.slarp test`, or `./nob.slarp os-test`, starts the machine for each file in `tests/`, types what is behind the prompts and compares all that comes back.
+`tests/desktop.slarp` is a person and two agents on the desktop, over a network and `mcp.slarp`.
 With a word it only plays the files with that word in their name. The top of `test.slarp` says what else can be in such a file.
 
 If you change what the screen shows on purpose, look at `build/slarpos/screen.ppm`, and put the number of the message in the session.
@@ -116,7 +168,9 @@ If you change what the screen shows on purpose, look at `build/slarpos/screen.pp
 
 - Tests on a real Raspberry Pi. It was tried on one by hand, with a kernel that LLVM made: the network, compiling, `cube` and `diag`. Not the watchdog, and not the restart after a kernel that stops.
   The kernel that Slarp makes now [was not tried there](../docs/os.md#on-a-real-raspberry-pi-4).
-- A disk, USB, network and sound.
+- A disk, USB and sound. So keys only come over the serial port or the network.
+- MCP on the machine itself. The server is a program on your computer.
+- A program that draws by itself, such as `cube`, in the picture that an agent or a terminal gets. They only see its window.
 - More than one core, rings, and lists of what to draw in shared memory. The kernel copies each picture that an app makes.
 - A program can write in the folder where you start it, also in `bin` and `etc` if you start it in `/`.
 - A way to go on without memory. If an app asks for more than there is, the app ends. If the kernel had none left, the machine would stop, so there is a

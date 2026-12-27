@@ -117,6 +117,9 @@
             (assert (= (Pack.kernel-size (Array.unsafe-raw &all) (Array.length &all)) end) "the kernel does not start as Pack says")
             (assert (write-file "build/slarpos/kernel" &all) "cannot write the kernel")))))
 
+; These files, and that the machine starts with the desktop. Without that there is only a shell, as the tests want it.
+(defn with-desktop [all] (Pack.file all &(str "etc/first") &(str "pond\n")))
+
 ; Nobody else may read what has the key in it.
 (defn build []
   (do (must (run mkdir -p "build/slarpos/bin"))
@@ -125,8 +128,14 @@
       (build-kernel)
       (let [kernel (contents &(str "build/slarpos/kernel")) open (files) all (Pack.file @&open &(str "etc/key") &(key))]
         (do (assert (write-file "build/slarpos/test.img" &(Pack.image &kernel &open)) "cannot write the image for the tests")
-            (assert (write-file "build/slarpos/files" &all) "cannot write the files of the image")
-            (assert (write-file "build/slarpos/slarpos.img" &(Pack.image &kernel &all)) "cannot write the image")))))
+            (assert (write-file "build/slarpos/serial.img" &(Pack.image &kernel &all)) "cannot write the image without a desktop")
+            ; For the test of the desktop: everybody can know this key.
+            (let [known (Array.push-back (Bits.hex &(Array.map &(Array.range 0 32) (fn [i] (Int.to-byte @i)))) \newline)]
+              (do (assert (write-file "build/slarpos/test-key" &known) "cannot write the key for the tests")
+                  (assert (write-file "build/slarpos/desktop.img" &(Pack.image &kernel &(with-desktop (Pack.file @&open &(str "etc/key") &known)))) "cannot write the image for the test of the desktop")))
+            (let [whole (with-desktop all)]
+              (do (assert (write-file "build/slarpos/files" &whole) "cannot write the files of the image")
+                  (assert (write-file "build/slarpos/slarpos.img" &(Pack.image &kernel &whole)) "cannot write the image")))))))
 
 ; ------------------------------------------------------------ for a real Pi
 
@@ -227,19 +236,21 @@ That starts SlarpOS once. After any restart it is Linux again.")))
                 (when (/= (Command.run (sh ./slarp test @file)) 0) (set! bad (+ bad 1))))))
         (foreach [file &(lines &(output (sh sh -c "ls slarpos/tests/*.session")))]
           (when (wanted file) (when (not (play file &(contents file))) (set! bad (+ bad 1)))))
+        (when (wanted &(str "desktop"))
+          (do (println "[TEST] the desktop, with a person and two agents")
+              (when (/= (run ./slarp "slarpos/tests/desktop.slarp") 0) (set! bad (+ bad 1)))))
         (when (wanted &(str "programs")) (when (not (play &(str "programs of tests/") &(programs-session))) (set! bad (+ bad 1))))
         (if (= bad 0) (println "ok: SlarpOS does what it should") (do (print-int bad) (println " FAILED")))
         (if (= bad 0) 0 1))))
 
 ; ------------------------------------------------------------ in the emulator
 
-; With a screen the window has that, and this terminal is the serial port. Then it starts with Pond, and not with the shell.
+; With a screen the window has that, and this terminal is the serial port: then it is the desktop, and agents can come in at port 7117 of this
+; computer, and only from there. Without a screen it is a shell.
 (defn machine [screen]
   (if screen
-    (let [all (Pack.file (contents &(str "build/slarpos/files")) &(str "etc/first") &(str "pond\n"))]
-      (do (assert (write-file "build/slarpos/pond.img" &(Pack.image &(contents &(str "build/slarpos/kernel")) &all)) "cannot write the image with Pond")
-          (sh qemu-system-aarch64 -M raspi4b -kernel "build/slarpos/pond.img" -no-reboot -serial stdio)))
-    (sh qemu-system-aarch64 -M raspi4b -kernel "build/slarpos/slarpos.img" -no-reboot -serial "mon:stdio" -display none)))
+    (sh qemu-system-aarch64 -M raspi4b -kernel "build/slarpos/slarpos.img" -no-reboot -serial stdio -nic "user,hostfwd=tcp:127.0.0.1:7117-:7117")
+    (sh qemu-system-aarch64 -M raspi4b -kernel "build/slarpos/serial.img" -no-reboot -serial "mon:stdio" -display none)))
 ; For a test: the serial port is stdin and stdout, and the monitor is two pipes. This image has no key, so it does nothing
 ; with the network. Else `net` says what its address is at any moment, in the middle of what a test looks at.
 (defn tested []
@@ -249,8 +260,8 @@ That starts SlarpOS once. After any restart it is Linux again.")))
 (defn usage []
   (do (eprint "usage: ./slarpos/build.slarp [COMMAND], from the root of the repository
   build     make build/slarpos/slarpos.img (default)
-  run       and start it in QEMU, with a screen, in Pond. Type in this terminal: it is the
-            serial port
+  run       and start it in QEMU with a screen, as a desktop. Type in this terminal: it is
+            the serial port. Agents reach it at localhost, see slarpos/mcp.slarp
   serial    the same without a screen, in the shell
   test [WORD ...]
             play the sessions of slarpos/tests, and run the programs of tests/ there.

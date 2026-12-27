@@ -6,7 +6,8 @@
 (use OS)
 
 (deftype Doc [name (Array Byte) kind Int page Page
-              was (Array Int)])                   ; for a list: the numbers that were in it when it was read
+              was (Array Int)                     ; for a list: the numbers that were in it when it was read
+              widgets (Array Widget)])            ; for a view: what is in it. The tag of a row in the page is its place in here
 ; A program that was started from here, or more with a channel between them. `out` is Nothing when they wrote all that they will.
 (deftype Job [doc Int                            ; where its text goes, or -1: this place in the list is free
               apps (Array App.App) out (Maybe End.End) to (Maybe End.End)
@@ -14,10 +15,29 @@
               waits (Array Byte) ends Bool        ; what was typed before, and that it did not take yet. And whether that was all
               part (Maybe Screen.Screen)          ; its part of the screen, if it draws
               code Int number Int x Int           ; of its Output
-              beat Int box Box])                  ; how far its fish is, and where its part was the last time
+              beat Int box Box                    ; how far its fish is, and where its part was the last time
+              quiet Bool])                        ; an agent started it, so who sits here need not hear how it ends
 (deftype Been [doc Int x Int y Int])
-; What the sheet shows. what: 0 nothing, 1 the menu, 2 files, 3 docs, 4 what will happen to files, 5 the same for apps
+; What the sheet shows. what: 0 nothing, 1 the menu, 2 all that can be opened, 3 docs, 4 what will happen to files, 5 the same for apps, 6 a
+; question of an agent
 (deftype Pick [what Int rows (Array Row) query (Array Byte) found (Array Row) at Int])
+
+; Somebody who works here. The person at the keyboard is one, and each agent is another: so an agent can work in a window while somebody
+; types in the same one. What a seat has is in the fields of Pond with the same names as long as its owner does something.
+(deftype Seat [vim Vim at Int zoom Bool           ; the number of the pane that it looks at, or 0
+               typing Bool literal Bool entry (Array Byte) entering Bool
+               pick Pick said (Array Byte) alarm Bool deeds (Array Deed) ends (Array Int)])
+; Somebody at the other end of a channel: an agent, or a person with a terminal somewhere else, who has the seat of the one at the keyboard.
+(deftype Hand [end (Maybe End.End) bytes (Array Byte)      ; Nothing: this place in the list is free
+               name (Array Byte) person Bool colour Int
+               seat Seat paused Bool
+               doing (Array Byte) until Int       ; what it did last, and how long it shows that
+               due Int asks Int])                 ; when it gets its answer, or 0. And the question that it waits for, or 0
+; What an agent said to who sits here. A question stays until there is an answer.
+(deftype Note [id Int name (Array Byte) colour Int text (Array Byte) until Int pane Int options (Array (Array Byte))])
+(deftype Did [when Int name (Array Byte) colour Int text (Array Byte)])
+; An agent that is not here now: its window, where it goes on when it comes back with that name, and what the person said about it.
+(deftype Left [name (Array Byte) at Int paused Bool away Bool])
 
 (deftype Pond [vim Vim docs (Array Doc) doc Int tiles Tiles
                nouns (Array Noun) deeds (Array Deed) ends (Array Int)
@@ -27,21 +47,29 @@
                look Look size Int day Bool
                whole Bool touched Int beat Int   ; what has to be drawn again: all, or the panes with these docs, a bit for each
                done Bool
+               entry (Array Byte) entering Bool   ; what is typed in a field of a view
+               hands (Array Hand) acting Int      ; and which of them does something now: -1 is who sits here
+               notes (Array Note) log (Array Did) numbers Int     ; the next number for a pane or a question
+               drawn Int own Bool                 ; how many times something was drawn. And whether our own views are old
+               launches (Array Launch) address (Array Byte) left (Array Left)
                here Folder.Folder rights Gives.Rights])
 
 (defmodule Pond
-  (private no-pick)
+  (private Changed change)
   ; The kinds of docs.
-  (def gone -1) (def file 0) (def folder 1) (def apps 2) (def output 3) (def home 4) (def reading 5)
+  (def gone -1) (def file 0) (def folder 1) (def apps 2) (def output 3) (def home 4) (def reading 5) (def view 6)
   (def gap 8)
 
   (sig no-pick (Fn [] Pick))
   (defn no-pick [] (Pick.init 0 [] [] [] 0))
 
-  (sig make (Fn [Look Int Folder.Folder Gives.Rights] Pond))
-  (defn make [look size here rights]
-    (Pond.init (Vim.make) [(Doc.init (join "pond") home (Page.from-rows []) [])] 0 (Tiles.make 0) [] [] [] (no-pick) [] [] [] false false false
-               look size false true 0 0 false here rights))
+  (sig make (Fn [Look Int Folder.Folder Gives.Rights (Array Launch)] Pond))
+  (defn make [look size here rights launches]
+    (Pond.init (Vim.make) [(new-doc (join "pond") home (Page.from-rows []) [])] 0 (Tiles.make 0) [] [] [] (no-pick) [] [] [] false false false
+               look size false true 0 0 false [] false (the (Array Hand) []) -1 [] [] 1 0 true launches [] [] here rights))
+
+  (sig new-doc (Fn [(Array Byte) Int Page (Array Int)] Doc))
+  (defn new-doc [name kind page was] (Doc.init name kind page was []))
 
   (sig say (Fn [Pond (Array Byte)] Pond))
   (defn say [p text] (Pond.set-alarm (Pond.set-said p text) false))
@@ -106,16 +134,17 @@
           (let [own (replace! (Vim.page (Pond.vim &p)) (Page.from-rows []))] (replace! (Doc.page (Array.nth (Pond.docs &p) doc)) own))
           p)))
 
-  ; Where the panes are, in the whole screen but the line at the bottom.
+  ; Where the panes are, in the whole screen but the lines at the top and the bottom.
   (sig lay! (Fn [(Ref Pond)] Unit))
   (defn lay! [p]
     (let [k (Pond.look p) c (Look.c k)]
-      (Tiles.lay! (Pond.tiles p) gap gap (- @(Canvas.w c) (* 2 gap)) (- (- @(Canvas.h c) (Look.bar-high k)) (+ gap 4)) gap)))
+      (Tiles.lay! (Pond.tiles p) gap (+ (Look.bar-high k) 4) (- @(Canvas.w c) (* 2 gap)) (- (- @(Canvas.h c) (* 2 (Look.bar-high k))) 10) gap)))
 
   (sig fetch (Fn [Pond] Pond))
   (defn fetch [p0]
     (let [p p0]
-      (do (lay! &p)
+      (do (Pond.set-numbers! &p (Tiles.number! (Pond.tiles &p) @(Pond.numbers &p)))
+          (lay! &p)
           (let [q @(Tiles.here (Pond.tiles &p)) doc @(Pane.doc &q) own (replace! (Doc.page (Array.nth (Pond.docs &p) doc)) (Page.from-rows []))]
             (do (Page.go! &own @(Pane.x &q) @(Pane.y &q)) (Page.set-top! &own @(Pane.top &q))
                 (Page.set-high! &own (Look.fit-rows (Pond.look &p) @(Pane.high &q))) (Page.set-wide! &own (Look.fit-columns (Pond.look &p) @(Pane.wide &q)))
@@ -123,6 +152,7 @@
                 (replace! (Vim.page (Pond.vim &p)) own)
                 (Pond.set-doc! &p doc)))
           (Pond.set-typing! &p false)
+          (Pond.set-entering! &p false)
           (Pond.set-whole! &p true)
           p)))
 
@@ -184,9 +214,86 @@
   ; Forget a doc. No pane may show it.
   (sig forget (Fn [Pond Int] Pond))
   (defn forget [p0 doc]
-    (let [p p0] (do (replace! (Array.nth (Pond.docs &p) doc) (Doc.init [] gone (Page.from-rows []) [])) p)))
+    (let [p p0] (do (replace! (Array.nth (Pond.docs &p) doc) (new-doc [] gone (Page.from-rows []) [])) p)))
 
   ; Draw the panes with this doc again.
   (sig touch! (Fn [(Ref Pond) Int] Unit))
   (defn touch! [p doc]
-    (foreach [q (Tiles.panes (Pond.tiles p))] (when (= @(Pane.doc q) doc) (Pond.set-touched! p (bit-or @(Pond.touched p) (bit-shift-left 1 (Int.min doc 62))))))))
+    (foreach [q (Tiles.panes (Pond.tiles p))] (when (= @(Pane.doc q) doc) (Pond.set-touched! p (bit-or @(Pond.touched p) (bit-shift-left 1 (Int.min doc 62)))))))
+
+  ; What a doc is called, for a person and for an agent.
+  (sig title (Fn [(Ref Pond) Int] (Array Byte)))
+  (defn title [p doc]
+    (let [d (Array.nth (Pond.docs p) doc) kind @(Doc.kind d) name (Doc.name d) n (Array.length name)]
+      (cond (= kind folder) (join name "/")
+            (and (= kind file) (= n 0)) (join "a new page")
+            (and (is kind 3 6) (String.at name 0 &[\! \space])) (String.slice name 2 n)
+            @name)))
+
+  ; ---- who does something
+
+  (sig new-seat (Fn [] Seat))
+  (defn new-seat [] (Seat.init (Vim.make) 0 false false false [] false (no-pick) [] false [] []))
+
+  ; Let this seat do something from now on. Gives the one that did until now.
+  (deftype Changed (Of [Pond Seat]))
+  (sig change (Fn [Pond Seat] Changed))
+  (defn change [p0 seat0]
+    (let [p (stow p0) seat seat0 at @(Pane.id (Tiles.here (Pond.tiles &p))) to (Tiles.with-id (Pond.tiles &p) @(Seat.at &seat))
+          zoom @(Tiles.zoom (Pond.tiles &p)) typing @(Seat.typing &seat) entering @(Seat.entering &seat)
+          vim (replace! (Seat.vim &seat) (Vim.make)) pick (replace! (Seat.pick &seat) (no-pick)) said (replace! (Seat.said &seat) []) entry (replace! (Seat.entry &seat) [])
+          deeds (replace! (Seat.deeds &seat) []) ends (replace! (Seat.ends &seat) [])]
+      (do (replace! (Seat.vim &seat) (replace! (Pond.vim &p) vim))
+          (replace! (Seat.pick &seat) (replace! (Pond.pick &p) pick))
+          (replace! (Seat.said &seat) (replace! (Pond.said &p) said))
+          (replace! (Seat.entry &seat) (replace! (Pond.entry &p) entry))
+          (replace! (Seat.deeds &seat) (replace! (Pond.deeds &p) deeds))
+          (replace! (Seat.ends &seat) (replace! (Pond.ends &p) ends))
+          (let [literal @(Seat.literal &seat) alarm @(Seat.alarm &seat)]
+            (do (Seat.set-literal! &seat @(Pond.literal &p)) (Pond.set-literal! &p literal)
+                (Seat.set-alarm! &seat @(Pond.alarm &p)) (Pond.set-alarm! &p alarm)))
+          (Seat.set-typing! &seat @(Pond.typing &p))
+          (Seat.set-entering! &seat @(Pond.entering &p))
+          (Tiles.set-zoom! (Pond.tiles &p) @(Seat.zoom &seat))
+          (Seat.set-zoom! &seat zoom)
+          (Seat.set-at! &seat at)
+          (when (>= to 0) (Tiles.set-at! (Pond.tiles &p) to))
+          (set! p (fetch p))
+          (Pond.set-typing! &p typing)
+          (Pond.set-entering! &p entering)
+          (Changed.Of p seat))))
+
+  ; Do this as an agent, with its own cursor in its own window. If it has none, it gets a pond of its own to work in.
+  (sig as-hand (Fn [Pond Int (Fn [Pond] Pond)] Pond))
+  (defn as-hand [p0 i f]
+    (let [p p0 seat (replace! (Hand.seat (Array.nth (Pond.hands &p) i)) (new-seat)) homeless (< (Tiles.with-id (Pond.tiles &p) @(Seat.at &seat)) 0)]
+      (match (change p seat)
+        (Changed.Of q0 mine)
+        (let [q (if homeless (with-tiles q0 (fn [t] (Tiles.pond t 0))) q0)
+              r (f (Pond.set-acting (Pond.set-alarm (Pond.set-said q []) false) i))]            ; what it heard before is over
+          (match (change r mine)
+            (Changed.Of s theirs)
+            (let [t s]
+              (do (replace! (Hand.seat (Array.nth (Pond.hands &t) i)) theirs)
+                  (Pond.set-acting! &t -1)
+                  (Pond.set-done! &t false)
+                  t)))))))
+
+  ; Which agents look at this pane, and where.
+  (sig guests (Fn [(Ref Pond) Int] (Array Guest)))
+  (defn guests [p id]
+    (let [out (the (Array Guest) []) i (Tiles.with-id (Pond.tiles p) id)]
+      (do (foreach [h (Pond.hands p)]
+            (when (all (here-is h) (not @(Hand.person h)) (>= i 0) (= @(Seat.at (Hand.seat h)) id))
+              (set! out (Array.push-back out (Guest.init @(Hand.name h) @(Hand.colour h) @(Pane.y (Array.nth (Tiles.panes (Pond.tiles p)) i)))))))
+          out)))
+  (sig here-is (Fn [(Ref Hand)] Bool))
+  (defn here-is [h] (match-ref (Hand.end h) (Maybe.Just _) (> (Array.length (Hand.name h)) 0) (Maybe.Nothing) false))
+
+  ; Remember that somebody did this.
+  (sig log-that (Fn [Pond (Ref (Array Byte)) Int (Array Byte)] Pond))
+  (defn log-that [p0 name colour text]
+    (let [p p0 all (replace! (Pond.log &p) []) n (Array.length &all) from (if (> n 300) 100 0)]
+      (do (replace! (Pond.log &p) (Array.push-back (if (= from 0) all (Array.map &(Array.range from n) (let [a &all] (fn [i] @(Array.nth a @i))))) (Did.init (Clock.now) @name colour text)))
+          (Pond.set-own! &p true)
+          p))))

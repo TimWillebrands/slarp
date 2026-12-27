@@ -1,13 +1,13 @@
-; Programs in a pane: what they write is a page, what you type goes to them, and one that draws has the pane for a screen. That is all
-; of the machine they can see. This is safe code.
+; Programs in a pane: what they write is a page or a view, what you type goes to them, and one that draws has the pane for a screen. That
+; is all of the machine they can see. This is safe code.
 (use OS)
 
 (defmodule Programs
   (use Pond)
-  (private ended used pane-for free with-job feed finish draws feed-page follow! send add push-keys start)
+  (private feed-text ended used pane-for free with-job feed finish may feed-page feed-view mark follow! send add push-keys start)
 
   (sig free (Fn [] Job))
-  (defn free [] (Job.init -1 (the (Array App.App) []) (the (Maybe End.End) (Maybe.Nothing)) (the (Maybe End.End) (Maybe.Nothing)) [] [] false (the (Maybe Screen.Screen) (Maybe.Nothing)) 0 0 0 0 (Box.init 0 0 0 0)))
+  (defn free [] (Job.init -1 (the (Array App.App) []) (the (Maybe End.End) (Maybe.Nothing)) (the (Maybe End.End) (Maybe.Nothing)) [] [] false (the (Maybe Screen.Screen) (Maybe.Nothing)) 0 0 0 0 (Box.init 0 0 0 0) false))
 
   ; The number of the program that writes this doc, or -1 if it has ended.
   (sig of-doc (Fn [(Ref Pond) Int] Int))
@@ -20,11 +20,11 @@
       (do (for [i 0 (Array.length &jobs)] (when (< @(Job.doc (Array.nth &jobs i)) 0) (set! at i)))
           (if (< at 0) (Pond.set-jobs p (Array.push-back jobs job)) (Pond.set-jobs p (Array.aset jobs at job))))))
 
-  ; Is one of these programs one that draws?
-  (sig draws (Fn [(Ref Pond) (Ref Command)] Bool))
-  (defn draws [p command]
+  ; Does one of these programs get this, as etc/gives says? `screen` if it draws, `view` if what it writes is a view.
+  (sig may (Fn [(Ref Pond) (Ref Command) (Ptr Byte)] Bool))
+  (defn may [p command what]
     (Array.reduce (Command.steps command) false
-      (fn [yes s] (or yes (and (> (Array.length (Step.words s)) 0) (Gives.may (Pond.rights p) (Array.nth (Step.words s) 0) "screen"))))))
+      (fn [yes s] (or yes (and (> (Array.length (Step.words s)) 0) (Gives.may (Pond.rights p) (Array.nth (Step.words s) 0) what))))))
 
   ; A pane in sight with a program that has ended, or -1.
   (sig used (Fn [(Ref Pond)] Int))
@@ -41,23 +41,29 @@
     (let [i (pane-of &p doc) seen (and (>= i 0) (> @(Pane.wide (Array.nth (Tiles.panes (Pond.tiles &p)) i)) 0)) old (used &p)
           wide @(Pane.wide (Tiles.here (Pond.tiles &p))) high @(Pane.high (Tiles.here (Pond.tiles &p)))]
       (cond seen (focus p i)
+            (= (kind &p) Pond.home) (show p doc)
             (>= old 0) (show (focus p old) doc)
             (with-tiles p (fn [t] (Tiles.split t doc (< wide (* 3 (/ high 2)))))))))
 
   ; Start what is in this line. A % in it is the file that has the focus.
   (sig run (Fn [Pond (Ref (Array Byte))] Pond))
   (defn run [p0 line0]
-    (let [line (String.replace line0 &[\%] (name &p0)) command (Command.parse &line) title (join "! " &line) old (find-doc &p0 Pond.output &title)]
+    (let [line (String.replace line0 &[\%] (name &p0)) command (Command.parse &line) title (join "! " &line) kind (if (may &p0 &command "view") Pond.view Pond.output) old (find-doc &p0 kind &title)]
       (cond (= (Array.length (Step.words (Array.nth (Command.steps &command) 0))) 0) (warn p0 (join "which program?"))
-            (and (>= old 0) (>= (of-doc &p0 old) 0)) (say (pane-for p0 old) (join "this still runs: ctrl-c stops it"))
+            (and (>= old 0) (>= (of-doc &p0 old) 0)) (if (= kind Pond.view) (pane-for p0 old) (say (pane-for p0 old) (join "this still runs: ctrl-c stops it")))
             (let [fresh (Output.make) page (replace! (Output.page &fresh) (Page.from-rows []))
-                  p (if (>= old 0) (renew p0 old page []) (add-doc p0 (Doc.init @&title Pond.output page []))) doc (find-doc &p Pond.output &title)
+                  p (if (>= old 0) (renew p0 old page []) (add-doc p0 (new-doc @&title kind page []))) doc (find-doc &p kind &title)
                   p (pane-for p doc)]
               (match (End.channel)
                 (Result.Err why) (because-of p &title &why)
                 (Result.Ok out) (match (End.channel)
                                   (Result.Err why) (because-of p &title &why)
                                   (Result.Ok in) (start p doc &title &command out in)))))))
+
+  ; Does what an agent has to say lie over a place that begins here?
+  (sig covered (Fn [(Ref Pond) Int Int Int] Bool))
+  (defn covered [p x y w]
+    (let [n (Array.length (Pond.notes p)) c (Look.c (Pond.look p))] (and (> n 0) (and (> (+ x w) (- @(Canvas.w c) (* 47 (Look.cw (Pond.look p))))) (< y (* n (* 7 (Look.ch (Pond.look p)))))))))
 
   ; Where a program can draw: in the pane that shows its doc, if that is in sight.
   (sig box-of (Fn [(Ref Pond) Int] Box))
@@ -66,7 +72,7 @@
       (if (< i 0)
         (Box.init 0 0 0 0)
         (let [q (Array.nth (Tiles.panes (Pond.tiles p)) i)]
-          (if (or (= @(Pane.wide q) 0) (/= @(Pick.what (Pond.pick p)) 0))
+          (if (any (= @(Pane.wide q) 0) (/= @(Pick.what (Pond.pick p)) 0) (covered p @(Pane.left q) @(Pane.above q) @(Pane.wide q)))
             (Box.init 0 0 0 0)
             (Look.inside (Pond.look p) @(Pane.left q) @(Pane.above q) @(Pane.wide q) @(Pane.high q)))))))
 
@@ -74,12 +80,12 @@
   (defn start [p doc title command out0 in0]
     (match out0 (End.Ends.Both out writes) (match in0 (End.Ends.Both reads to)
       (let [box (box-of &p doc)
-            part (if (draws &p command) (Result.ok (Screen.part (Gives.Rights.screen (Pond.rights &p)) @(Box.x &box) @(Box.y &box) (Int.max 1 @(Box.w &box)) (Int.max 1 @(Box.h &box)))) (Maybe.Nothing))
+            part (if (may &p command "screen") (Result.ok (Screen.part (Gives.Rights.screen (Pond.rights &p)) @(Box.x &box) @(Box.y &box) (Int.max 1 @(Box.w &box)) (Int.max 1 @(Box.h &box)))) (Maybe.Nothing))
             started (let [r &reads w &writes screen (match-ref &part (Maybe.Just s) s (Maybe.Nothing) (Gives.Rights.screen (Pond.rights &p)))]
                       (Pipes.start (Pond.rights &p) screen command (Pond.here &p) (fn [] (End.gift r)) (fn [] (End.gift w)) true 5))]
         (match started
           (Result.Err why) (because-of p title &why)
-          (Result.Ok apps) (with-job p (Job.init doc apps (Maybe.Just out) (Maybe.Just to) [] [] false part 0 0 0 0 (Box.init 0 0 0 0))))))))
+          (Result.Ok apps) (let [quiet (>= @(Pond.acting &p) 0)] (with-job p (Job.init doc apps (Maybe.Just out) (Maybe.Just to) [] [] false part 0 0 0 0 (Box.init 0 0 0 0) quiet))))))))
 
   ; ---- while they run
 
@@ -99,6 +105,26 @@
   ; Put this text in the page of a program.
   (sig feed (Fn [Pond Int (Ref (Array Byte))] Pond))
   (defn feed [p0 i text]
+    (if (= @(Doc.kind (Array.nth (Pond.docs &p0) @(Job.doc (Array.nth (Pond.jobs &p0) i)))) Pond.view)
+      (feed-view p0 i text)
+      (feed-text p0 i text)))
+  ; Of an app with a view the last one that is whole counts. The start of the next one waits in `line`.
+  (sig feed-view (Fn [Pond Int (Ref (Array Byte))] Pond))
+  (defn feed-view [p0 i text]
+    (let [p p0 doc @(Job.doc (Array.nth (Pond.jobs &p) i)) all (String.append (replace! (Job.line (Array.nth (Pond.jobs &p) i)) []) text) n (Array.length &all) end (mark &all n)]
+      (if (< end 0)
+        (do (replace! (Job.line (Array.nth (Pond.jobs &p) i)) all) p)
+        (do (replace! (Job.line (Array.nth (Pond.jobs &p) i)) (String.slice &all (+ end 2) n))
+            (let [before (mark &all end)] (Views.put p doc (View.read &(String.slice &all (if (< before 0) 0 (+ before 2)) end))))))))
+  ; Where the last row with only a . begins, before this place. -1 if there is none.
+  (sig mark (Fn [(Ref (Array Byte)) Int] Int))
+  (defn mark [s before]
+    (let [k (- before 2) found -1]
+      (do (while (and (< found 0) (>= k 0))
+            (do (when (all (is (Byte.to-int @(Array.nth s k)) \.) (= @(Array.nth s (+ k 1)) \newline) (or (= k 0) (= @(Array.nth s (- k 1)) \newline))) (set! found k)) (set! k (- k 1))))
+          found)))
+  (sig feed-text (Fn [Pond Int (Ref (Array Byte))] Pond))
+  (defn feed-text [p0 i text]
     (let [p p0 doc @(Job.doc (Array.nth (Pond.jobs &p) i)) code @(Job.code (Array.nth (Pond.jobs &p) i))
           number @(Job.number (Array.nth (Pond.jobs &p) i)) x @(Job.x (Array.nth (Pond.jobs &p) i))]
       (feed-page p i doc code number x text)))
@@ -127,14 +153,15 @@
   ; Say how it ended, and make its place free.
   (sig finish (Fn [Pond Int Int] Pond))
   (defn finish [p0 i code]
-    (let [p p0 doc @(Job.doc (Array.nth (Pond.jobs &p) i)) why (String.from-cstr (App.reason code))]
-      (do (cond (> (Array.length &why) 0) (set! p (feed p i &(join "stopped: " &why "\n")))
+    (let [p p0 doc @(Job.doc (Array.nth (Pond.jobs &p) i)) why (String.from-cstr (App.reason code)) quiet @(Job.quiet (Array.nth (Pond.jobs &p) i))]
+      (do (cond (= @(Doc.kind (Array.nth (Pond.docs &p) doc)) Pond.view) ()
+                (> (Array.length &why) 0) (set! p (feed p i &(join "stopped: " &why "\n")))
                 (/= code 0) (set! p (feed p i &(join "ended with " &(Int.to-string code) "\n")))
                 ())
           (replace! (Array.nth (Pond.jobs &p) i) (free))
           (when (= doc @(Pond.doc &p)) (Pond.set-typing! &p false))
           (Pond.set-whole! &p true)
-          (let [note (join (Doc.name (Array.nth (Pond.docs &p) doc)) &(if (= code 0) (join ": done") (join ": went wrong")))] (if (= code 0) (say p note) (warn p note))))))
+          (let [note (join (Doc.name (Array.nth (Pond.docs &p) doc)) &(if (= code 0) (join ": done") (join ": went wrong")))] (cond quiet p (= code 0) (say p note) (warn p note))))))
 
   ; How a program ended that writes nothing any more. -1 if it did not yet.
   (sig ended (Fn [(Ref Pond) Int] Int))
@@ -158,11 +185,12 @@
                     (let [code (ended &p i)] (when (>= code 0) (set! p (finish p i code))))))))
           p)))
 
-  ; Give it what was typed, as far as it takes that now.
+  ; Give it what was typed, as far as it takes that now. A push has to wait for a moment before the other one can take it, so it only
+  ; begins when that one reads: then the moment is short.
   (sig push-keys (Fn [Pond Int] Pond))
   (defn push-keys [p0 i]
     (let [p p0 text (replace! (Job.waits (Array.nth (Pond.jobs &p) i)) []) n (Array.length &text)
-          took (if (= n 0) 0 (match-ref (Job.to (Array.nth (Pond.jobs &p) i)) (Maybe.Just e) (Result.or (End.push e &text 1) 0) (Maybe.Nothing) n))]
+          took (if (= n 0) 0 (match-ref (Job.to (Array.nth (Pond.jobs &p) i)) (Maybe.Just e) (match (Watch.any &[(End.watch-send e)] 1) (Maybe.Just _) (match (End.push e &text (+ (Clock.now) 20000)) (Result.Ok n) n (Result.Err why) (match why (Problem.Late) 0 _ n)) (Maybe.Nothing) 0) (Maybe.Nothing) n))]
       (do (replace! (Job.waits (Array.nth (Pond.jobs &p) i)) (String.slice &text took n))
           (when (and (= took n) @(Job.ends (Array.nth (Pond.jobs &p) i))) (do (replace! (Job.to (Array.nth (Pond.jobs &p) i)) (Maybe.Nothing)) ()))
           p)))
@@ -200,6 +228,16 @@
   (defn stop [p]
     (let [i (of-doc &p @(Pond.doc &p))]
       (if (< i 0) (say p (join "nothing runs here")) (do (foreach [a (Job.apps (Array.nth (Pond.jobs &p) i))] (do (App.stop a) ())) p))))
+
+  ; Tell the app of this doc what somebody did in its view.
+  (sig tell (Fn [Pond Int (Ref (Array Byte))] Pond))
+  (defn tell [p doc event] (let [i (of-doc &p doc)] (if (< i 0) (warn p (join "this app has ended. :e! starts it again")) (send p i event))))
+
+  ; Stop what writes this doc, and forget it at once: nobody looks at it any more.
+  (sig drop (Fn [Pond Int] Pond))
+  (defn drop [p0 doc]
+    (let [p p0 i (of-doc &p doc)]
+      (do (when (>= i 0) (let [job (replace! (Array.nth (Pond.jobs &p) i) (free))] (foreach [a (Job.apps &job)] (do (App.stop a) ())))) p)))
 
   ; Put the screen of each program where its pane is now, or nowhere if that is not in sight. Gives the places that are new: what
   ; was there before has to go once, and after that nobody draws there but the program.

@@ -16,7 +16,7 @@ The results are in the repository, so only who changes Graat needs this.
 - Letters that Dosis has too thin for a grid are drawn again: `i j l 1 I t f`, and `(` and `)`, which are almost `[` and `]` in Dosis. The
   zero has a seed in it.
 - New are lines and blocks, braille, the round ends U+E0B4 and U+E0B6, and the signs of the system from U+E100 on: fish, folder, file,
-  program, clock, ripple and leaf.
+  program, clock, ripple, leaf, pulse, sliders, cube and tasks.
 
 | File | What |
 | --- | --- |

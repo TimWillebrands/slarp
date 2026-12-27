@@ -1,0 +1,178 @@
+; The desktop with a person and two agents: it starts in the emulator, the person types at the serial port, and the agents come in over the
+; network through mcp.slarp, as they do in use. For ./slarpos/build.slarp test desktop, that makes the image: it has a key that everybody
+; knows, and only this computer can reach the machine.
+(include "std.slarp")
+(include "process.slarp")
+(include "../../modules/unix.slarp")
+(include-safe "../../modules/json.slarp")
+
+(sig str (Fn [(Ptr Byte)] (Array Byte)))
+(defn str [s] (String.from-cstr s))
+(sig join (Fn [(Ref (Array (Array Byte)))] (Array Byte)))
+(defn join [parts] (Array.reduce parts (str "") (fn [all p] (String.append all p))))
+(sig write (Fn [Int (Ref (Array Byte))] Unit))
+(defn write [fd s] (do (write-bytes fd (Array.unsafe-raw s) (Array.length s)) ()))
+
+(def bad 0)
+(sig check (Fn [(Ptr Byte) Bool] Unit))
+(defn check [what good] (when (not good) (do (set! bad (+ bad 1)) (print "FAILED: ") (println what))))
+
+; ------------------------------------------------------------ an agent
+
+(deftype Agent [to Int from Int pids (Array Int)])
+; What a tool gave: its text, or the data of a picture.
+(deftype Said [wrong Bool text (Array Byte)])
+
+(sig agent (Fn [(Ptr Byte) (Ref (Array Byte))] Agent))
+(defn agent [name at]
+  (do (pipe-open)
+      (let [in pipe-out to pipe-in]
+        (do (pipe-open)
+            (let [from pipe-out out pipe-in pids (Command.start &(sh env "SLARPOS_KEY=build/slarpos/test-key" (join &[(str "SLARPOS_AGENT=") (str name)]) ./slarp "slarpos/mcp.slarp" @at) in out to)]
+              (do (os-close in)
+                  (os-close out)
+                  (write to &(str "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"))
+                  (let [a (Agent.init to from pids) hello (answer &a)] (do (check "the server says who it is" (>= (String.find &hello &(str "\"serverInfo\"") 0) 0)) a))))))))
+
+; Its next line, or nothing if that does not come within a minute. It says one thing at a time, so what comes ends with that line.
+(sig answer (Fn [(Ref Agent)] (Array Byte)))
+(defn answer [a]
+  (let [until (+ (Unix.now) 60000000) going true line (str "")]
+    (do (while going
+          (if (= (Unix.wait &[@(Agent.from a)] 0 (Int.max 0 (/ (- until (Unix.now)) 1000))) 0)
+            (set! going false)
+            (let [part (Unix.read @(Agent.from a) 65536) n (Array.length &part)]
+              (do (set! line (String.append line &part))
+                  (when (or (= n 0) (= @(Array.nth &part (- n 1)) \newline)) (set! going false))))))
+        line)))
+
+(sig asks (Fn [(Ref Agent) (Ptr Byte) (Ptr Byte)] Unit))
+(defn asks [a tool input] (write @(Agent.to a) &(join &[(str "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"") (str tool) (str "\",\"arguments\":{") (str input) (str "}}}\n")])))
+(sig hears (Fn [(Ref Agent)] Said))
+(defn hears [a]
+  (let [s (answer a) result (Json.field &s (Json.begin &s 0) "result") first (Json.first &s (Json.field &s result "content")) picture (Json.text &s (Json.field &s first "data"))]
+    (Said.init (or (< result 0) (Json.is-true &s (Json.field &s result "isError"))) (if (> (Array.length &picture) 0) picture (Json.text &s (Json.field &s first "text"))))))
+(sig use (Fn [(Ref Agent) (Ptr Byte) (Ptr Byte)] Said))
+(defn use [a tool input] (do (asks a tool input) (hears a)))
+
+(sig has (Fn [(Ref Said) (Ptr Byte)] Bool))
+(defn has [s text] (>= (String.find (Said.text s) &(str text) 0) 0))
+; It worked, and this is in what it says.
+(sig gives (Fn [(Ptr Byte) Said (Ptr Byte)] Unit))
+(defn gives [what s text]
+  (let [good (and (not @(Said.wrong &s)) (has &s text))] (do (check what good) (when (not good) (do (print "  not there: ") (println text) (print "  it said: ") (String.print (Said.text &s)) (println ""))))))
+(sig refuses (Fn [(Ptr Byte) Said (Ptr Byte)] Unit))
+(defn refuses [what s text]
+  (let [good (and @(Said.wrong &s) (has &s text))] (do (check what good) (when (not good) (do (print "  it said: ") (String.print (Said.text &s)) (println ""))))))
+; What a person does shows a moment later: look until this is there, for at most 20 seconds.
+(sig comes (Fn [(Ptr Byte) (Ref Agent) (Ptr Byte) (Ptr Byte) (Ptr Byte)] Unit))
+(defn comes [what a tool input text]
+  (let [until (+ (Unix.now) 20000000) s (use a tool input)]
+    (do (while (and (not (has &s text)) (< (Unix.now) until)) (do (run sleep "0.2") (set! s (use a tool input))))
+        (check what (has &s text))
+        (when (not (has &s text)) (do (print "  not there: ") (println text) (print "  it said: ") (String.print (Said.text &s)) (println ""))))))
+
+; Stop it, as an agent that crashes. The end of its input is not enough: an agent that started later has the other end of that pipe too.
+(sig leave (Fn [Agent] Unit))
+(defn leave [a] (do (foreach [pid (Agent.pids &a)] (run kill (Int.to-string @pid))) (Command.wait (Agent.pids &a)) (os-close @(Agent.to &a)) (os-close @(Agent.from &a)) ()))
+
+; ------------------------------------------------------------ what happens
+
+(sig play (Fn [Int (Ref (Array Byte))] Unit))
+(defn play [keys at]
+  (let [press (fn [s] (write keys &(String.replace &(str s) &(str "\n") &[13u8])))             ; what enter sends
+         a (agent "ann" at) b (agent "bo" at)]
+    (do
+      ; The desktop starts by itself, and an agent sees it.
+      (comes "the desktop is there" &a "desktop_look" "" "first page pond")
+      (gives "all that can be started is on the first page" (use &a "desktop_look" "\"window\":1") "monitor  how the machine is")
+
+      ; Each works in a window of its own, and the person stays where they are.
+      (gives "ann opens an app" (use &a "desktop_do" "\"command\":\"app tasks\"") "field new \"new task\" = \"\"")
+      (gives "bo opens another one" (use &b "desktop_open" "\"path\":\"examples\"") "primes.slarp")
+      (gives "ann is still in the first one" (use &a "desktop_use" "\"id\":\"new\",\"value\":\"water the lilies\"") "switch t1 \"water the lilies\" = off")
+      (gives "what an app keeps is a file" (use &b "read_file" "\"path\":\"home/tasks.txt\"") "- water the lilies\n")
+      (gives "a switch" (use &a "desktop_use" "\"id\":\"t1\",\"value\":\"on\"") "switch t1 \"water the lilies\" = on")
+      (refuses "a switch is on or off" (use &a "desktop_use" "\"id\":\"t1\",\"value\":\"maybe\"") "refused")
+      (refuses "nothing has that id" (use &a "desktop_use" "\"id\":\"t9\",\"value\":\"on\"") "nothing has the id t9")
+      (gives "a key for an item" (use &a "desktop_use" "\"id\":\"remove\",\"item\":\"t1\"") "0 to do, 0 done")
+      (gives "the person did not move" (use &b "desktop_look" "") "the person is in 1")
+
+      ; The person has the same apps, with keys.
+      (press "t")
+      (comes "the person opens an app" &a "desktop_look" "\"window\":1" "field new")
+      (press "ifeed the fish\n")
+      (comes "and types in it" &a "desktop_look" "\"window\":1" "switch t1 \"feed the fish\" = off")
+      (press ":app monitor\n")
+      (comes "the monitor" &a "desktop_look" "" "app monitor")
+      (run sleep "2.5")
+      (gives "it still knows what runs a few seconds later" (use &a "desktop_look" "\"window\":4") "\"bin/pond\"")
+
+      ; Files and programs.
+      (gives "ann writes a file" (use &a "write_file" "\"path\":\"home/hello.slarp\",\"text\":\"(include \\\"std.slarp\\\")\\n(defn main [] (do (println \\\"hello\\\") 7))\\n\"") "done")
+      (refuses "and runs it" (use &a "run" "\"words\":[\"slarp\",\"home/hello.slarp\"]") "hello\nended with 7")
+      (gives "bo opens it" (use &b "desktop_open" "\"path\":\"home/hello.slarp\",\"row\":2") ">2\t(defn main []")
+      (gives "and changes it with the keys of vim" (use &b "desktop_keys" "\"keys\":\"f7r0:w<enter>\"") "0))")
+      (gives "ann sees that" (use &a "read_file" "\"path\":\"home/hello.slarp\"") "(println \"hello\") 0))")
+      (gives "ann changes it, and it changes where bo looks" (use &a "write_file" "\"path\":\"home/hello.slarp\",\"text\":\"; new\\n\"") "done")
+      (gives "bo has the new one" (use &b "desktop_look" "") "; new")
+      (refuses "a file that is not there" (use &a "read_file" "\"path\":\"home/nothing\"") "there is nothing with that name")
+      (gives "text without the colours of a terminal" (use &a "run" "\"words\":[\"ls\",\"home\"]") "hello.slarp")
+      (let [s (use &a "desktop_picture" "")] (check "a picture is a PNG" (and (not @(Said.wrong &s)) (String.at (Said.text &s) 0 &(str "iVBORw0KGgo")))))
+
+      ; Talk with the person.
+      (gives "tell" (use &a "tell_person" "\"text\":\"it is ready\",\"window\":1") "shown")
+      (gives "that did not move ann" (use &a "desktop_look" "") "app tasks, ann is here")
+      (asks &a "ask_person" "\"question\":\"Shall I go on?\",\"answers\":[\"yes\",\"no\"]")
+      (comes "the question waits" &b "desktop_look" "" "ann waits for an answer: Shall I go on?")
+      (write keys &[7u8])                                      ; ctrl-g
+      (run sleep "0.5")
+      (press "2")
+      (gives "the answer" (hears &a) "no")
+
+      ; Who sits there is in charge.
+      (refuses "an agent cannot turn it off" (use &a "desktop_do" "\"command\":\"off\"") "only who sits here can do that")
+      (press ":agents\n")
+      (comes "the list of agents" &b "desktop_look" "" "app agents")
+      (press "p")
+      (comes "paused" &b "desktop_look" "\"window\":4" "item 0 \"ann\" paused")
+      (refuses "no command" (use &a "desktop_do" "\"command\":\"app tasks\"") "paused you")
+      (refuses "no file" (use &a "write_file" "\"path\":\"home/x\",\"text\":\"x\"") "paused you")
+      (gives "looking is fine" (use &a "desktop_look" "") "ann is here")
+      (leave a)
+      (let [again (agent "ann" at)]
+        (do (refuses "another connection does not help" (use &again "desktop_do" "\"command\":\"app tasks\"") "paused you")
+            (press "gg")
+            (comes "it is in the list again" &b "desktop_look" "\"window\":4" "item 0 \"ann\" paused")
+            (press "p")
+            (comes "it can go on" &b "desktop_look" "\"window\":4" "item 0 \"ann\" came in")
+            (gives "in the window that it had" (use &again "desktop_look" "") "app tasks, ann is here")
+            (press "x")
+            (comes "sent away" &b "desktop_look" "\"window\":4" "sent away")
+            (use &again "desktop_look" "")
+            (refuses "and it cannot come back" (use &again "desktop_do" "\"command\":\"app tasks\"") "sent you away")
+            (leave again)))
+
+      ; Without the desktop there is a shell, and with that an agent still has files and programs.
+      (press ":exit\n")
+      (comes "the shell" &b "desktop_look" "" "there is no desktop")
+      (gives "files are still there" (use &b "list_folder" "\"path\":\"home\"") "tasks.txt")
+      (press "exit\n")
+      (comes "the desktop comes back" &b "desktop_look" "" "first page pond")
+      (leave b))))
+
+(defn main []
+  (let [port (+ 20000 (let [r (Unix.random 2)] (mod (+ (* 256 (cast Int @(Array.nth &r 0))) (cast Int @(Array.nth &r 1))) 20000))) log (file-create "build/slarpos/desktop.log")]
+    (do (Unix.outlive-others!)
+        (pipe-open)
+        (let [keys-out pipe-out keys-in pipe-in]
+          (do (set! cmd-timeout 240)
+              (let [pids (Command.start &(sh qemu-system-aarch64 -M raspi4b -kernel "build/slarpos/desktop.img" -no-reboot -display none -monitor none -serial stdio
+                                             -nic (join &[(str "user,restrict=on,hostfwd=tcp:127.0.0.1:") (Int.to-string port) (str "-:7117")])) keys-out log keys-in)]
+                (do (os-close keys-out)
+                    (set! cmd-timeout 0)
+                    (play keys-in &(join &[(str "127.0.0.1:") (Int.to-string port)]))
+                    (write keys-in &(join &[(str ":off") [13u8]]))
+                    (check "the machine turns off" (= (Command.wait &pids) 0))
+                    (os-close keys-in)))))
+        (if (= bad 0) 0 (do (println "what the machine wrote is in build/slarpos/desktop.log") 1)))))

@@ -17,6 +17,9 @@ library, a program uses as little of it as it can: none on Linux, unless it regi
 
 For now all of it runs in QEMU, as `raspi4b`. Programs made for Linux do not have to work.
 
+People and agents use it together: it is an operating system for agents first. Each has a seat on the same desktop, over the network, over MCP or at the machine. An app says what it shows as data,
+so that it is there for both without more work. The desktop has no mouse, only keys.
+
 The console tests the rest of the system. It needs an app that starts another, permissions, messages, processor time that is shared well, and safe code that is fast.
 
 ## The design to get there
@@ -34,16 +37,17 @@ The console tests the rest of the system. It needs an app that starts another, p
 - **Drivers.** Small ones in the kernel: serial port, timer, screen. Large ones are apps: USB, network.
 - **Network.** An agent on another computer works on SlarpOS over Ethernet, and can replace the kernel. That is how a real Pi is reached at all: there is no screen, keyboard or serial cable. With `apps/tailnet` it is on a tailnet too, so the agent can be anywhere.
   So whatever goes wrong has to end in a restart that brings back something that can be reached.
+- **Agents.** An agent is a user of the desktop, and the person there sees what it does and can pause it. That is an agreement: the key gives everything. A permission for each agent is an open question.
 - **More cores.** One first. Later a loop on each, with one lock around the kernel.
 
 ## How sure is it
 
 | | |
 | --- | --- |
-| Works in the emulator, in `slarpos/` | The loop, turns and ranks, faults, page tables, permissions, messages, apps as files, a screen, a shell, the compiler on top of it |
+| Works in the emulator, in `slarpos/` | The loop, turns and ranks, faults, page tables, permissions, messages, apps as files, a screen, a shell, the compiler on top of it, a desktop for a person and agents |
 | Only on paper | Shared memory: rings, and lists for a renderer that is an app. More cores |
 | Worked on a real Pi 4, tried by hand with a kernel that LLVM made | The network, compiling and running there, another kernel in place of this one, a picture on a screen |
-| Not tried on a real Pi | The kernel that the own back end makes. It runs in the emulator |
+| Not tried on a real Pi | The kernel that the own back end makes, and the desktop. They run in the emulator |
 | Never seen | The times in the design, measured on a real Pi |
 | Open | `docs/os.md#open-questions` |
 

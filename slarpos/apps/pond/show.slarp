@@ -3,7 +3,7 @@
 
 (defmodule Show
   (use Pond)
-  (private title-of focus-of kind-of present! pane! bar! sheet! status letters-of busy-of)
+  (private title-of focus-of kind-of present! pane! bar! sheet! status letters-of busy-of sign-of hints head! notices! two)
 
   ; ---- what the panes say
 
@@ -15,22 +15,27 @@
   (sig busy-of (Fn [(Ref Pond) Int] Int))
   (defn busy-of [p doc] (let [i (Programs.of-doc p doc)] (if (< i 0) -1 @(Job.beat (Array.nth (Pond.jobs p) i)))))
 
-  (sig title-of (Fn [(Ref Pond) Int] Title))
-  (defn title-of [p doc]
-    (let [d (Array.nth (Pond.docs p) doc) kind @(Doc.kind d) name (Doc.name d) changed (and (is kind 0 1 2) (Page.changed (page-of p doc)))]
-      (cond (= kind file) (Title.init 0xE103 (if (= (Array.length name) 0) (join "a new page") @name) changed (kind-of name) true false -1)
-            (= kind folder) (Title.init 0xE102 (join name "/") changed 4 false false -1)
-            (= kind apps) (Title.init 0xE105 (join "apps") changed 0 false false -1)
-            (= kind output) (Title.init 0xE104 (String.slice name 2 (Array.length name)) false 0 false (Programs.has-screen p doc) (busy-of p doc))
-            (= kind home) (Title.init 0xE106 @name false 3 false false -1)
-            (Title.init 0xE107 @name false (kind-of name) false false -1))))
+  ; The sign that an app has on the first page too, or that of a program.
+  (sig sign-of (Fn [(Ref Pond) (Ref (Array Byte))] Int))
+  (defn sign-of [p name] (Array.reduce (Pond.launches p) 0xE104 (fn [s e] (if (or (String.= (Launch.run e) name) (String.= (Launch.run e) &(join "app " name))) @(Launch.sign e) s))))
+
+  (sig title-of (Fn [(Ref Pond) Int Int] Title))
+  (defn title-of [p doc id]
+    (let [d (Array.nth (Pond.docs p) doc) kind @(Doc.kind d) name (title p doc) changed (and (is kind 0 1 2) (Page.changed (page-of p doc))) guests (guests p id)]
+      (cond (= kind file) (Title.init 0xE103 name changed (kind-of (Doc.name d)) true false -1 guests)
+            (= kind folder) (Title.init 0xE102 name changed 4 false false -1 guests)
+            (= kind apps) (Title.init 0xE105 name changed 0 false false -1 guests)
+            (= kind output) (Title.init 0xE104 name false 0 false (Programs.has-screen p doc) (busy-of p doc) guests)
+            (= kind home) (Title.init 0xE106 name false 3 false false -1 guests)
+            (= kind view) (let [sign (sign-of p &name)] (Title.init sign name false 5 false false -1 guests))
+            (Title.init 0xE107 name false (kind-of (Doc.name d)) false false -1 guests))))
 
   (sig focus-of (Fn [(Ref Pond)] Focus))
   (defn focus-of [p]
     (let [v (Pond.vim p) q (Vim.page v) here (Page.here q) begin (Page.place @(Vim.ax v) @(Vim.ay v)) sel (Vim.is-visual v) mode @(Vim.mode v)
           on (Byte.to-int (Page.byte q here))]
       (Focus.init mode (or (/= @(Vim.op v) 0) (is @(Vim.prefix v) \r)) (if sel (Int.min begin here) -1) (if sel (Int.max begin here) -1) (= mode Vim.rows)
-                  (if @(Vim.lit v) @(Vim.search v) []) (if (is on \( \) \[ \] \{ \}) (Vim.pair q here) -1) @(Pond.typing p))))
+                  (if @(Vim.lit v) @(Vim.search v) []) (if (is on \( \) \[ \] \{ \}) (Vim.pair q here) -1) (or @(Pond.typing p) @(Pond.entering p)))))
 
   ; Keys as somebody reads them.
   (sig letters-of (Fn [(Ref (Array Int))] (Array Byte)))
@@ -38,18 +43,35 @@
     (Array.reduce keys (the (Array Byte) [])
       (fn [s k] (cond (and (> @k 32) (< @k 127)) (Array.push-back s (cast Byte @k)) (and (> @k 0) (< @k 27)) (String.append s &[\^ (cast Byte (+ @k 64))]) s))))
 
+  ; What some keys do here: a key, its word, a key, its word.
+  (sig hints (Fn [(Ref Pond)] (Array (Array Byte))))
+  (defn hints [p]
+    (let [kind (Pond.kind p) what @(Pick.what (Pond.pick p)) out (the (Array (Array Byte)) [])
+          add (fn [all k w] (Array.push-back (Array.push-back all (String.from-cstr k)) (String.from-cstr w)))]
+      (cond @(Pond.typing p) (add out "esc" "enough")
+            @(Pond.entering p) (add (add out "enter" "done") "esc" "not")
+            (= what 6) (add out "esc" "later")
+            (/= what 0) (add out "esc" "close")
+            (/= @(Vim.mode (Pond.vim p)) 0) out
+            (= kind home) (add (add out "enter" "start") "space" "menu")
+            (= kind view)
+            (let [doc (Array.nth (Pond.docs p) @(Pond.doc p))]
+              (do (foreach [w (Doc.widgets doc)] (when (= @(Widget.kind w) View.key) (set! out (Array.push-back (Array.push-back out @(Widget.value w)) @(Widget.label w)))))
+                  (add out "space" "menu")))
+            (add (add out "alt-hjkl" "windows") "space" "menu"))))
+
   (sig status (Fn [(Ref Pond)] Status))
   (defn status [p]
-    (let [v (Pond.vim p) mode @(Vim.mode v) what @(Pick.what (Pond.pick p)) t (Pond.tiles p) asks (= mode Vim.ask)
+    (let [v (Pond.vim p) mode @(Vim.mode v) what @(Pick.what (Pond.pick p)) asks (= mode Vim.ask)
           taping (if (/= @(Vim.taping v) 0) [\@ (cast Byte @(Vim.taping v))] []) waits (if (or (Vim.idle v) (is mode 1 4)) [] (letters-of (Vim.keys v)))]
-      (Status.init (cond @(Pond.typing p) (join "typing") (= what 1) (join "space") (is what 2 3) (join "choose") (is what 4 5) (join "sure?")
+      (Status.init (cond (or @(Pond.typing p) @(Pond.entering p)) (join "typing") (= what 1) (join "space") (is what 2 3) (join "choose") (is what 4 5) (join "sure?") (= what 6) (join "answer")
                          (= mode 1) (join "insert") (= mode 2) (join "visual") (= mode 3) (join "rows") asks (join "command") (join "normal"))
-                   (cond (or @(Pond.typing p) (or (= mode 1) (is what 4 5))) Colour.koi (is mode 2 3) Colour.gold (or asks (/= what 0)) Colour.sky Colour.lily)
+                   (cond (any @(Pond.typing p) @(Pond.entering p) (= mode 1) (is what 4 5 6)) Colour.koi (is mode 2 3) Colour.gold (or asks (/= what 0)) Colour.sky Colour.lily)
                    (cond asks (String.append [(cast Byte @(Vim.kind v))] (Vim.line v))
                          (> (Array.length (Pond.said p)) 0) @(Pond.said p)
-                         (= (Pond.kind p) home) (join "space is where to begin")
+                         (is (Pond.kind p) 4 6) (join "")
                          (let [n (Page.count (page p))] (if (= n 1) (join "1 row") (join &(Int.to-string n) " rows"))))
-                   @(Pond.alarm p) asks (String.append taping &waits) (Tiles.ponds t) @(Pane.pond (Tiles.here t)))))
+                   @(Pond.alarm p) asks (String.append taping &waits) (hints p))))
 
   ; ---- to the screen
 
@@ -73,28 +95,59 @@
   (defn pane! [p i]
     (let [q (Array.nth (Tiles.panes (Pond.tiles p)) i) doc @(Pane.doc q) near (= i @(Tiles.at (Pond.tiles p)))]
       (when (> @(Pane.wide q) 0)
-        (Look.pane! (Pond.look p) &(title-of p doc) (page-of p doc) q &(if near (focus-of p) (Focus.init -1 false -1 -1 false [] -1 false))))))
+        (Look.pane! (Pond.look p) &(title-of p doc @(Pane.id q)) (page-of p doc) q &(if near (focus-of p) (Focus.init -1 false -1 -1 false [] -1 false))
+                    (Doc.widgets (Array.nth (Pond.docs p) doc)) (Pond.entry p) (Pond.launches p)))))
 
   (sig bar! (Fn [(Ref Pond)] Box))
   (defn bar! [p] (Look.bar! (Pond.look p) &(status p)))
 
+  (sig two (Fn [Int] (Array Byte)))
+  (defn two [n] (join &(if (< n 10) (join "0") (join "")) &(Int.to-string n)))
+
+  ; What is open, who is here, and how long the machine is on.
+  (sig head! (Fn [(Ref Pond)] Box))
+  (defn head! [p]
+    (let [t (Pond.tiles p) here @(Pane.pond (Tiles.here t)) now (Clock.now) minutes (/ now 60000000) chips (the (Array Chip) []) all (the (Array Guest) []) far 0]
+      (do (for [i 0 (Tiles.ponds t)]
+            (let [first (if (= i here) @(Tiles.at t) (Tiles.first-of t i)) name (title p @(Pane.doc (Array.nth (Tiles.panes t) first))) n (Array.length &name) colour Colour.soft]
+              (do (for [j 0 (Tiles.count t)]
+                    (let [q (Array.nth (Tiles.panes t) j)] (when (= @(Pane.pond q) i) (foreach [g &(guests p @(Pane.id q))] (set! colour @(Guest.colour g))))))
+                  (set! chips (Array.push-back chips (Chip.init (Int.to-string (+ i 1)) (if (> n 18) (join ".." &(String.slice &name (- n 16) n)) name) (= i here) colour))))))
+          (foreach [h (Pond.hands p)]
+            (when (here-is h) (if @(Hand.person h) (set! far (+ far 1)) (set! all (Array.push-back all (Guest.init (if @(Hand.paused h) (join (Hand.name h) " zz") @(Hand.name h)) @(Hand.colour h) (if (> @(Hand.until h) now) 1 0)))))))
+          (Look.head! (Pond.look p) &(Top.init chips all (join &(if (> far 0) (join "watched  ") (join "")) &(if (> (Array.length (Pond.address p)) 0) (join (Pond.address p) "  ") (join "")) &(Int.to-string (/ minutes 60)) ":" &(two (mod minutes 60))))))))
+
+  ; What agents have to say, over the panes at the right.
+  (sig notices! (Fn [(Ref Pond)] Unit))
+  (defn notices! [p]
+    (let [y (+ (Look.bar-high (Pond.look p)) 10)]
+      (foreach [n (Pond.notes p)]
+        (when (< y 500)
+          (let [b (Look.notice! (Pond.look p) y &(Notice.init (if (= @(Note.until n) 0) (join (Note.name n) " asks") @(Note.name n)) @(Note.colour n) @(Note.text n) (if (or (= @(Note.until n) 0) (> @(Note.pane n) 0)) (join "ctrl-g") (join ""))))]
+            (set! y (sum y @(Box.h &b) 8)))))))
+
   (sig sheet! (Fn [(Ref Pond)] Unit))
   (defn sheet! [p]
-    (let [k (Pond.pick p) what @(Pick.what k)
-          title (cond (= what 1) (join "what now?") (= what 2) (join "find a file") (= what 3) (join "pages that are open") (join "this will happen: y for yes, n for no"))]
+    (let [k (Pond.pick p) what @(Pick.what k) q (if (= what 6) (Act.question p @(Pick.at k)) -1) says (if (< q 0) [] @(Note.text (Array.nth (Pond.notes p) q)))
+          rows (if (= what 6) (Array.map &(Array.range 0 (Int.min 9 (Array.length (Pick.found k)))) (let [f (Pick.found k)] (fn [i] (Row.init @(Row.text (Array.nth f @i)) (+ 49 @i))))) @(Pick.found k))
+          title (cond (>= q 0) (join (Note.name (Array.nth (Pond.notes p) q)) " asks") (= what 1) (join "what now?") (= what 2) (join "open") (= what 3) (join "windows that are open") (join "this will happen: y for yes, n for no"))]
       (when (/= what 0)
-        (do (Look.sheet! (Pond.look p) &(Sheet.init title @(Pick.found k) (if (= what 1) 3 1) (if (is what 4 5) -1 @(Pick.at k)) (is what 2 3) @(Pick.query k))) ()))))
+        (do (Look.sheet! (Pond.look p) &(Sheet.init title says rows (if (= what 1) 3 1) (if (is what 4 5 6) -1 @(Pick.at k)) (is what 2 3 6) @(Pick.query k))) ()))))
 
   ; All that is different since the last time.
   (sig draw! (Fn [(Ref Pond)] Unit))
   (defn draw! [p]
     (let [k (Pond.look p) c (Look.c k) panes (Tiles.panes (Pond.tiles p)) n (Array.length panes)]
-      (do (if @(Pond.whole p)
+      (do (when (and (> (Array.length (Pond.notes p)) 0) (/= @(Pond.touched p) 0)) (Pond.set-whole! p true))     ; they lie over the panes
+          (Pond.set-drawn! p (+ @(Pond.drawn p) 1))
+          (if @(Pond.whole p)
             (let [places (Programs.place! p)]
               (do (Canvas.all! c)
                 (Look.water! k)
                 (for [i 0 n] (pane! p i))
+                (head! p)
                 (bar! p)
+                (notices! p)
                 (sheet! p)
                 (present! p 0 0 @(Canvas.w c) @(Canvas.h c) 0)
                 (foreach [b &places] (present! p @(Box.x b) @(Box.y b) @(Box.w b) @(Box.h b) (Array.length (Pond.jobs p))))))
@@ -102,6 +155,7 @@
                   (let [q (Array.nth panes i)]
                     (when (and (> @(Pane.wide q) 0) (/= (bit-and @(Pond.touched p) (bit-shift-left 1 (Int.min @(Pane.doc q) 62))) 0))
                       (do (pane! p i) (present! p @(Pane.left q) @(Pane.above q) @(Pane.wide q) @(Pane.high q) 0)))))
+                (let [b (head! p)] (present! p @(Box.x &b) @(Box.y &b) @(Box.w &b) @(Box.h &b) 0))
                 (let [b (bar! p)] (present! p @(Box.x &b) @(Box.y &b) @(Box.w &b) @(Box.h &b) 0))))
           (Pond.set-whole! p false)
           (Pond.set-touched! p 0))))
@@ -113,61 +167,51 @@
       (do (when (= @(Pick.what (Pond.pick p)) 0)
             (foreach [j (Pond.jobs p)]
               (let [i (if (< @(Job.doc j) 0) -1 (pane-of p @(Job.doc j)))]
-                (when (and (>= i 0) (> @(Pane.wide (Array.nth (Tiles.panes (Pond.tiles p)) i)) 0))
+                (when (all (>= i 0) (/= @(Doc.kind (Array.nth (Pond.docs p) @(Job.doc j))) view) (> @(Pane.wide (Array.nth (Tiles.panes (Pond.tiles p)) i)) 0)
+                           (not (Programs.covered p @(Pane.left (Array.nth (Tiles.panes (Pond.tiles p)) i)) @(Pane.above (Array.nth (Tiles.panes (Pond.tiles p)) i)) @(Pane.wide (Array.nth (Tiles.panes (Pond.tiles p)) i)))))
                   (let [q (Array.nth (Tiles.panes (Pond.tiles p)) i) near (= i @(Tiles.at (Pond.tiles p)))]
                     (do (set! any-one true)
                         (Job.set-beat! j (+ @(Job.beat j) 3))
-                        (Look.top! k &(title-of p @(Job.doc j)) (page-of p @(Job.doc j)) q &(if near (focus-of p) (Focus.init -1 false -1 -1 false [] -1 false)))
+                        (Look.top! k &(title-of p @(Job.doc j) @(Pane.id q)) (page-of p @(Job.doc j)) q &(if near (focus-of p) (Focus.init -1 false -1 -1 false [] -1 false)))
                         (present! p @(Pane.left q) @(Pane.above q) @(Pane.wide q) (Look.title-high k) 0)))))))
           any-one))))
 
-; The keys as the serial port has them: some are more than one letter, with an escape before them.
-(defmodule Input
-  (private after-escape)
-
-  ; What this letter means together with those that come right after it.
-  (sig read (Fn [(Ref Keys.Keys) Int] (Array Int)))
-  (defn read [keys c]
-    (if (/= c 27)
-      [c]
-      (match (Keys.next keys (+ (Clock.now) 30000))
-        (Maybe.Nothing) [27]
-        (Maybe.Just b) (let [n (Byte.to-int b)]
-                         (cond (is n \[ \O) (after-escape keys)
-                               ; Somebody was fast: an escape, and then another key.
-                               (Array.reduce &(read keys n) [27] (fn [all k] (Array.push-back all @k))))))))
-
-  (sig after-escape (Fn [(Ref Keys.Keys)] (Array Int)))
-  (defn after-escape [keys]
-    (let [number 0 end 0 going true]
-      (do (while going
-            (match (Keys.next keys (+ (Clock.now) 30000))
-              (Maybe.Nothing) (set! going false)
-              (Maybe.Just b) (let [n (Byte.to-int b)]
-                               (cond (and (>= n 48) (<= n 57)) (set! number (+ (* number 10) (- n 48)))
-                                     (= n 59) (set! number 0)
-                                     (do (set! end n) (set! going false))))))
-          (cond (is end \A) [Vim.key-up] (is end \B) [Vim.key-down] (is end \C) [Vim.key-right] (is end \D) [Vim.key-left] (is end \H) [Vim.key-home] (is end \F) [Vim.key-end]
-                (is end \~) (cond (is number 1 7) [Vim.key-home] (is number 4 8) [Vim.key-end] (= number 3) [Vim.key-delete] (= number 5) [Vim.key-page-up] (= number 6) [Vim.key-page-down]
-                                  (the (Array Int) []))
-                (the (Array Int) []))))))
-
 (defmodule Live
-  ; Until somebody closes the last pane.
-  (sig run (Fn [Pond (Ref Keys.Keys)] Unit))
-  (defn run [p0 keys]
-    (let [p p0 swims false]
+  (private read)
+
+  ; The keys that are there now, as a person means them: some are more than one letter, that come right after each other.
+  (sig read (Fn [(Ref Keys.Keys) Byte] (Array Int)))
+  (defn read [keys c]
+    (let [s [c]]
+      (do (when (= c 27u8)
+            (while (Input.unfinished &s)
+              (match (Keys.next keys (+ (Clock.now) 30000)) (Maybe.Just b) (set! s (Array.push-back s b)) (Maybe.Nothing) (set! s (if (= (Array.length &s) 1) [27u8 0u8] (Array.push-back s 0u8))))))
+          (Array.filter &(Input.keys &s) (fn [k] (/= @k 0))))))
+
+  ; Until somebody leaves. New agents come in through `door`.
+  (sig run (Fn [Pond (Ref Keys.Keys) (Ref (Maybe End.End))] Unit))
+  (defn run [p0 keys door]
+    (let [p p0 swims false soon (fn [a b] (cond (= a 0) b (= b 0) a (Int.min a b)))]
       (while (not @(Pond.done &p))
-        (do (Show.draw! &p)
-            (let [first (Watch.any &(Array.reduce &(Programs.watches &p) [(Keys.watch keys)] (fn [all w] (Array.push-back all @w))) (if swims (+ (Clock.now) 100000) 0))
-                  key (Keys.next keys 1) none (match-ref &key (Maybe.Just _) false (Maybe.Nothing) true) going true]
-              ; The keys are ready but there is none: nobody has the other end any more.
-              (if (and none (match first (Maybe.Just i) (= i 0) (Maybe.Nothing) false))
-                (Pond.set-done! &p true)
-                (do (while going
-                      (match key
-                        (Maybe.Nothing) (set! going false)
-                        (Maybe.Just c) (do (foreach [k &(Input.read keys (Byte.to-int c))] (set! p (Act.press p @k)))
-                                           (set! key (if @(Pond.done &p) (Maybe.Nothing) (Keys.next keys 1))))))
-                    (set! p (Programs.pump p))
-                    (set! swims (Show.beat! &p))))))))))
+        (do (when @(Pond.own &p) (set! p (Own.renew p)))
+            (set! p (Hands.tidy p))
+            (let [next (Hands.next &p)]
+              (do (Show.draw! &p)
+                  (let [now (Clock.now) minute (* 60000000 (+ 1 (/ now 60000000))) until (soon (soon (soon next (Desk.next &p)) (if swims (+ now 100000) 0)) (if (= (Array.length (Pond.address &p)) 0) (Int.min minute (+ now 3000000)) minute))
+                        list (match-ref door (Maybe.Just e) [(Keys.watch keys) (End.watch e)] (Maybe.Nothing) [(Keys.watch keys)])
+                        list (Array.reduce &(Hands.watches &p) list (fn [all w] (Array.push-back all @w)))
+                        first (Watch.any &(Array.reduce &(Programs.watches &p) list (fn [all w] (Array.push-back all @w))) until)
+                        key (Keys.next keys 1) none (match-ref &key (Maybe.Just _) false (Maybe.Nothing) true) going true]
+                    ; The keys are ready but there is none: nobody has the other end any more.
+                    (if (and none (match first (Maybe.Just i) (= i 0) (Maybe.Nothing) false))
+                      (Pond.set-done! &p true)
+                      (do (while going
+                            (match key
+                              (Maybe.Nothing) (set! going false)
+                              (Maybe.Just c) (do (foreach [k &(read keys c)] (when (not @(Pond.done &p)) (set! p (Act.press p @k))))
+                                                 (set! key (if @(Pond.done &p) (Maybe.Nothing) (Keys.next keys 1))))))
+                          (when (not @(Pond.done &p))
+                            (do (set! p (Desk.serve (Desk.find-address p) door))
+                                (set! p (Programs.pump p))
+                                (set! p (Desk.answers p))
+                                (set! swims (Show.beat! &p))))))))))))))
