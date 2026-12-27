@@ -20,6 +20,7 @@ what its functions do, and has their types.
 | `queue.slarp` | `Queue` | Messages that wait, in memory of a fixed size. What does not fit is lost |
 | `json.slarp` | `Json` | Reads JSON where it stands, without making anything of it. And writes a text as a string of it |
 | `png.slarp` | `Png` | Writes a picture of a screen as a PNG |
+| `curves.slarp` | `Curves` | Sine, cosine and powers of two, for a system without a library for them |
 | [`music.slarp`](music.md) | `Music` | Choose phrases and tempo at bar lines and turn a score into timed notes |
 | `unix.slarp` | `Unix` | **Trusted.** Time, random numbers and sockets of macOS and Linux. Not for SlarpOS |
 | `crypto/sha.slarp` | `Sha` `Hmac` | SHA-256, and HMAC with it |

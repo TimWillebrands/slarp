@@ -227,8 +227,28 @@ Safe code cannot break memory. It can still stop on a bad index, or loop forever
 | It loops forever | The whole system hangs | The others go on |
 | To use it | A function call | A message |
 
-So the large drivers, such as USB and network, are apps. The small ones are in the kernel: serial port, timer, screen. They have little
+So the large drivers, such as USB and network, are apps. The small ones are in the kernel: serial port, timer, screen, sound. They have little
 code that can go wrong. The driver of the screen only asks for the memory of the screen, and an app with that permission draws in it.
+
+### Sound
+
+Sound goes to the screen, over the same cable as the picture. An app with `sound` in `etc/gives` hands over numbers, 48000 a second for left and for right, and hears how many fitted:
+
+    app        works out what comes next, a little ahead
+      |  a call with numbers, and the app waits when there is no room
+    kernel     makes a word for the wire of each number, in a ring of 384 ms
+      |  a DMA channel reads the ring round and round, at the speed of the screen
+    screen     gets sound in the pauses between the lines of the picture
+
+- **The kernel only fills a ring.** Nothing interrupts it. While something plays it wakes up each 10 ms, looks how far the channel is, and makes silent what was
+  played. So an app that is too late gives silence, and never the same piece over and over.
+- **An app says how long it wants to run ahead.** `Sound.waiting` says how much still has to be heard. A game wants little of that, and music can have more.
+- **One app plays.** Another one hears that it is busy. When the player ends, what it had made still sounds, but not if it was stopped with Ctrl-C or by a mistake.
+- **The firmware is not asked to do it.** The driver sets the registers itself, as Linux does. The firmware has already made the picture, and the driver works out from
+  the registers how fast the pixels go: a screen needs that to find the speed of the sound.
+- **The channel reads memory by itself**, so where the ring is belongs in the trusted core, as with [Ethernet](#over-the-network).
+
+[No real Pi has played this yet](#on-a-real-raspberry-pi-4).
 
 ## Over the network
 
@@ -321,6 +341,10 @@ Pi. Connect the Pi to your router and start it. It says its address over mDNS as
 `diag` shows what the kernel found when it started, such as the screen and the Ethernet port, and `diag screen` shows a test picture. To try another kernel you do not need the card:
 `put` an image there and `restart` it. That one is gone when the power is.
 
+**Sound has not been tried on a real Pi either.** `tone` plays a second of 440 Hz, on the port of the screen that the kernel draws on. If you hear nothing, `diag` says which port and
+which channel the driver took, how fast it thinks that the pixels go, and whether the channel stopped. If it says that the screen gets a picture without room for sound,
+put `hdmi_drive=2` in `config.txt`.
+
 The kernel made with LLVM was tried on a Pi 4 Model B with 2 GB. Its differences from the emulator:
 
 - **There are two ports for a screen.** The firmware makes a picture for both, and the kernel draws on the first one where a screen answers. It looks only when it starts.
@@ -369,7 +393,7 @@ The way there:
 1. **[Uxn](https://wiki.xxiivv.com/site/varvara.html).** A small virtual machine with 64 KB of memory. Its interpreter in safe Slarp keeps a game inside without help from the
    hardware, and can return to the loop after 10,000 instructions. So there can be games before there are page tables.
 2. **The renderer as an app**, with the lists and pictures of [frames](#frames).
-3. **The console**: games that start, stop and get keys. Sound comes later.
+3. **The console**: games that start, stop and get keys. There is [sound](#sound) for them.
 4. **A renderer for each core**, each with its own strip of the picture and the same list to read. No app needs a second thread for that.
 5. **The graphics chip.** It has [page tables of its own](https://docs.kernel.org/gpu/v3d.html), and the trusted core has to set those. This needs a real Pi.
 
@@ -393,6 +417,7 @@ A renderer has the most to gain. The lock costs little as long as apps seldom ne
 - Page tables for each app, and [apps as files](#apps-are-actors). A mistake ends one app, and the kernel says which mistake.
 - Permissions in a table for each app, and messages where the sender waits. The sender no longer has what it sends along with a message.
 - For an app, a permission is a value of an [opaque type](modules.md#opaque-types). So the ownership rules hold for it: lend it, or give it away.
+- [Sound over HDMI](#sound), which no real Pi has played yet.
 - Files in memory, which the image starts with, a console with colours, and a shell with pipes, all of it safe code.
 - The compiler. It compiles programs there, also itself.
 
@@ -533,9 +558,10 @@ and a list of instructions with the numbers that LLVM gave them.
 10. Uxn, if the console wants games that are not compiled
 11. More cores
 12. Rings
-13. Sound, and the graphics chip
+13. [Sound over HDMI](#sound), once a real Pi has played it
+14. The graphics chip
 
-The last one needs a real Raspberry Pi 4. The emulator [has no PWM](https://www.qemu.org/docs/master/system/arm/raspi.html), which makes the sound of the headphone jack, and no graphics chip. But the whole
+The last two need a real Raspberry Pi 4. The emulator has no sound over HDMI and no graphics chip, and also [no PWM](https://www.qemu.org/docs/master/system/arm/raspi.html), which makes the sound of the headphone jack. But the whole
 system is meant for a real Pi, and trying it there earlier finds mistakes earlier.
 
 ## Where this comes from

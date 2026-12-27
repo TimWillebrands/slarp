@@ -1,0 +1,244 @@
+; Sound over the HDMI port of a Raspberry Pi 4 where the screen is.
+;
+; The port takes the words of Hdmi one after the other, at the pace of the sound. A DMA channel of the chip brings them there from a ring in
+; memory, and never stops: what nobody filled is silence. So nobody has to be on time for each word, only within the third of a second that the
+; ring lasts. The DMA channel reads memory by itself, so this module owns the ring and says where it is.
+;
+; The public manual of the BCM2711 has the DMA and leaves HDMI out. What is here was learned from the driver of Linux (vc4_hdmi.c) and from Circle
+; (hdmisoundbasedevice.cpp), which both play on a real one, on both ports. QEMU has no HDMI: there the clock takes the place of the DMA channel, and
+; all but the registers works the same. A test in the emulator does not show that the registers are right.
+(defmodule Sound
+  (sealed)
+  (offer put waiting room look silence busy)
+  (private ring size links piece ahead guard port on tried busy-now channel masks stops pixel bvb played end at moment
+           hdmi packets phy mai dma bus put-word quiet-from place-now begin-ring begin-link begin-hdmi begin-dma settled count-pixels begin ready pause wait-for)
+
+  (def ring 18432)                     ; moments: 96 blocks, 384 ms
+  (def size 147456)                    ; bytes, 8 for each moment
+  (def links 32)                       ; the DMA goes through it in so many pieces, as a small channel cannot count further than 65535
+  (def piece 4608)
+  (def ahead 480)                      ; how far from what is heard now a new sound starts: 10 ms
+  (def guard 960)                      ; what stays free behind it, so that nobody writes where the DMA reads
+
+  (def memory 0)
+  (def port -1)                        ; 0 or 1, and -1 if there is no screen that could have sound
+  (def pixel 0)
+  (def bvb 0)
+  (def masks 0)                        ; which DMA channels the firmware leaves to us
+  (def channel -1)
+  (def on false)
+  (def tried false)
+
+  (def played 0)                       ; moments since the start
+  (def end 0)                          ; and up to which there is sound
+  (def at 0)                           ; where in the ring it was at the last look
+  (def moment 0)                       ; when that was
+  (def busy-now false)
+  (def stops 0)
+
+  ; ---- the ring
+
+  (sig put-word (Fn [Int Int Int] Unit))
+  (defn put-word [n side sample]
+    (let [here (mod n ring)] (Pointer.set! (Pointer.at UInt32 memory) (+ (* 2 here) side) (cast UInt32 (Hdmi.word sample here)))))
+
+  (sig quiet-from (Fn [Int Int] Unit))
+  (defn quiet-from [from to]
+    (let [n from] (while (< n to) (do (put-word n 0 0) (put-word n 1 0) (set! n (+ n 1))))))
+
+  ; Which moment of the ring goes out now.
+  (sig place-now (Fn [] Int))
+  (defn place-now []
+    (if (Firmware.emulated)
+      (mod (/ (* (Clock.now) 6) 125) ring)             ; 48 in a millisecond
+      (let [from (- (bit-and (Register.read (+ (dma) 0xC)) 0x3FFFFFFF) (bit-and memory 0x3FFFFFFF))]
+        (if (and (>= from 0) (< from size)) (/ from 8) at))))              ; between two pieces it can say something else
+
+  ; Count what was played since the last time, and make that silent again: the ring comes round. While there is sound somebody has to call this
+  ; more than once in the time that the ring lasts.
+  (sig look (Fn [] Unit))
+  (defn look []
+    (when on
+      (let [now (Clock.now) here (place-now) new (mod (+ (- here at) ring) ring) late (> (- now moment) 300000)]
+        (do (cond (not busy-now) (do (set! played (+ played new)) (set! end played))
+                  late (do (quiet-from 0 ring) (set! played (+ played new)) (set! end played))
+                  (do (quiet-from played (Int.min (+ played new) end)) (set! played (+ played new))))
+            (when (>= played end) (set! busy-now false))
+            (Register.sync)
+            ; It has to move. If it does not, it stopped on an error.
+            (if (and (= new 0) (and (> (- now moment) 50000) (not (Firmware.emulated))))
+              (do (set! stops (+ stops 1))
+                  (println (if (< stops 5) "the sound stood still, and starts again" "the sound stood still too often, so there is none any more"))
+                  (if (< stops 5) (begin-dma) (stop))
+                  (set! moment (Clock.now)))
+              (when (or (/= new 0) (not busy-now)) (set! moment now)))
+            (set! at here)))))
+
+  ; ---- the registers. Those of the second port are at another place, in the same order.
+
+  (def bus 0xC0000000)                 ; memory, as the DMA sees it: past the cache of the video core
+  (defn hdmi [] (if (= port 0) 0xFEF00700 0xFEF05700))
+  (defn packets [] (if (= port 0) 0xFEF01B00 0xFEF06B00))
+  (defn phy [] (if (= port 0) 0xFEF00F00 0xFEF05F00))
+  (defn mai [] (if (= port 0) 0xFEF20010 0xFEF20030))  ; where the sound comes in: control, thresholds, format, data, rate
+  (defn dma [] (+ 0xFE007000 (* 0x100 channel)))
+
+  (sig pause (Fn [Int] Unit))
+  (defn pause [us] (let [till (+ (Clock.now) us)] (while (< (Clock.now) till) (Register.sync))))
+  (sig wait-for (Fn [Int Int Int] Bool))
+  (defn wait-for [register bits value]
+    (let [till (+ (Clock.now) 100000) good (= (bit-and (Register.read register) bits) value)]
+      (do (while (and (not good) (< (Clock.now) till)) (set! good (= (bit-and (Register.read register) bits) value)))
+          good)))
+
+  ; Pixels in a second, from how long the port takes for four pictures. 0 if it does not count them.
+  (sig count-pixels (Fn [] Int))
+  (defn count-pixels []
+    (let [counter (if (= port 0) 0xFEF20060 0xFEF20064) from 0 limit (+ (Clock.now) 300000) seen (Register.read counter) n 0
+          all (Hdmi.whole (Register.read (+ (hdmi) 0xE4)) (Register.read (+ (hdmi) 0xE8)) (Register.read (+ (hdmi) 0xEC)) (Register.read (+ (hdmi) 0xF0)))]
+      (do (while (and (< n 5) (< (Clock.now) limit))
+            (let [now (Register.read counter)]
+              (when (/= now seen) (do (when (= n 0) (set! from (Clock.now))) (set! n (+ n 1)) (set! seen now)))))
+          (let [took (- (Clock.now) from)] (if (and (= n 5) (> took 0)) (/ (* (* all 4) 1000000) took) 0)))))
+
+  ; What the port has to know, and the packet that says to the screen what comes: two channels.
+  (sig begin-hdmi (Fn [Int] Unit))
+  (defn begin-hdmi [pixels]
+    (do (Register.write (mai) 0x8207)                  ; start again, and forget what is in there and what went wrong
+        (Register.write (+ (mai) 0x10) 0x8CA00)        ; its clock of 108 MHz goes 2250 times in a moment
+        (Register.write (+ (mai) 8) 0x20900)           ; samples as they are, 48000
+        (Register.write (+ (mai) 4) 0x10101010)        ; ask for more when 16 are left
+        (Register.write (+ (hdmi) 0xA0) 0xC000003)     ; left and right, the lowest bit first
+        (Register.write (+ (hdmi) 0x9C) 0x10)
+        (Register.write (+ (hdmi) 0xB8) 0x21003C03)    ; where the message starts is 15 in the lowest bits
+        (Register.write (+ (hdmi) 0xC8) (bit-or 0x1000000 Hdmi.n))
+        (Register.write (+ (hdmi) 0xCC) (Hdmi.cts pixels))
+        (Register.write (+ (hdmi) 0xD0) (Hdmi.cts pixels))
+        (let [config (+ (hdmi) 0xBC) status (+ (hdmi) 0xC4) i 0x98]
+          (do (Register.write config (bit-and (Register.read config) (bit-not 0x10)))
+              (wait-for status 0x10 0)
+              (Register.write (+ (packets) 0x90) 0x0A0184)
+              (Register.write (+ (packets) 0x94) 0x0170)
+              (while (<= i 0xB0) (do (Register.write (+ (packets) i) 0) (set! i (+ i 4))))
+              (Register.write config (bit-or (Register.read config) 0x10))
+              (when (not (wait-for status 0x10 0x10)) (println "the packet about the sound does not go out"))))))
+
+  ; The ring as pieces that each say which one is next, and the last one says the first.
+  (sig begin-link (Fn [Int] Unit))
+  (defn begin-link [i]
+    (let [here (Pointer.at UInt32 (+ (+ memory size) (* 32 i))) set (fn [n value] (Pointer.set! here n (cast UInt32 value)))]
+      (do (set 0 (bit-or (bit-shift-left (if (= port 0) 10 17) 16) 0x348))         ; wait for the port to ask before each write
+          (set 1 (bit-or bus (+ memory (* i piece))))
+          (set 2 (+ 0x7EF2000C (- (mai) 0xFEF20000)))
+          (set 3 piece)
+          (set 4 0)
+          (set 5 (bit-or bus (+ (+ memory size) (* 32 (mod (+ i 1) links)))))
+          (set 6 0)
+          (set 7 0))))
+
+  (sig begin-dma (Fn [] Unit))
+  (defn begin-dma []
+    (do (Register.write 0xFE007FF0 (bit-or (Register.read 0xFE007FF0) (bit-shift-left 1 channel)))
+        (pause 1000)
+        (Register.write (dma) 0x80000000)
+        (wait-for (dma) 0x80000000 0)
+        (Register.write (+ (dma) 4) (bit-or bus (+ memory size)))
+        (Register.write (dma) 0x10F10001)))
+
+  (sig begin-ring (Fn [] Unit))
+  (defn begin-ring []
+    (let [i 0]
+      (do ; Another kernel may have had this memory behind the caches, and what is still in there would end up in the sound.
+          (Register.forget memory (+ size (* 32 links)))
+          (quiet-from 0 ring)
+          (while (< i links) (do (begin-link i) (set! i (+ i 1))))
+          (Register.sync))))
+
+  ; A register that is not there answers with an error, and nobody else should get that.
+  (sig settled (Fn [] Bool))
+  (defn settled [] (if (Register.failed) (do (println "the HDMI port answered with an error, so there is no sound") false) true))
+
+  (sig begin (Fn [] Bool))
+  (defn begin []
+    (cond (Firmware.emulated) (do (begin-ring) true)
+          (< port 0) false
+          (< channel 0) (do (println "no DMA channel is free, so there is no sound") false)
+          (= (bit-and (Register.read (+ (hdmi) 0xBC)) 0x10000) 0)
+          (do (println "the screen gets a picture as over DVI, so there is no sound. hdmi_drive=2 in config.txt can change that") (settled) false)
+          (let [counted (count-pixels) pixels (Hdmi.pixels counted bvb pixel)]
+            (do (print "sound on HDMI") (print-int port) (print ", DMA channel ") (print-int channel) (print ", pixels in a second ")
+                (print-int pixels) (print ", counted ") (print-int counted) (print ", the firmware says ") (print-int bvb) (print " and ") (print-int pixel)
+                (println "")
+                (if (< pixels 1000000)
+                  (do (println "that cannot be, so there is no sound") false)
+                  (do (begin-ring)
+                      (begin-hdmi pixels)
+                      (begin-dma)
+                      (Register.write (+ (phy) 4) (bit-and (Register.read (+ (phy) 4)) (bit-not 0x10)))
+                      (Register.write (mai) 0x3028)    ; on, for two channels, and only whole samples
+                      (settled)))))))
+
+  ; Only when somebody wants to play: a machine that nobody hears stays as it was. If there is no sound now there will be none later.
+  (sig ready (Fn [] Bool))
+  (defn ready []
+    (do (when (not tried)
+          (do (set! tried true)
+              (set! on (begin))
+              (when on (do (set! at (place-now)) (set! moment (Clock.now)) (set! played at) (set! end at)))))
+        on))
+
+  ; ---- for the kernel
+
+  ; Before the caches are on, because the firmware is asked here. `start` is memory that no cache will be in front of.
+  (sig open (Fn [Int] Unit))
+  (defn open [start]
+    (do (set! memory start)
+        (set! on false) (set! tried false) (set! busy-now false) (set! stops 0) (set! channel -1)
+        (set! port (cond (= Firmware.port 2) 0 (= Firmware.port 7) 1 -1))
+        (when (and (>= port 0) (not (Firmware.emulated)))
+          (let [i 0]
+            (do (set! bvb (Firmware.clock-rate 14))
+                (set! pixel (Firmware.clock-rate 9))
+                (set! masks (Firmware.dma-channels))
+                ; The highest of the first eleven: those above can do more, and work in another way.
+                (while (< i 11) (do (when (/= (bit-and (bit-shift-right masks i) 1) 0) (set! channel i)) (set! i (+ i 1)))))))))
+
+  ; How much sound still has to be heard, in moments. -1 if there is no way to hear any.
+  (sig waiting (Fn [] Int))
+  (defn waiting [] (if (ready) (do (look) (if busy-now (- end played) 0)) -1))
+  (sig busy (Fn [] Bool))
+  (defn busy [] busy-now)
+  (sig room (Fn [] Int))
+  (defn room [] (- (- ring guard) (Int.max 0 (waiting))))
+
+  ; Play these after what is there: for each moment 16 bits for the left, the lowest byte first, and then the right. Returns how many moments
+  ; there was room for.
+  (sig put (Fn [(Ref (Array Byte))] Int))
+  (defn put [bytes]
+    (if (not (ready))
+      0
+      (let [many (Int.min (/ (Array.length bytes) 4) (room)) n 0 from (Array.unsafe-raw bytes)
+            sample (fn [i] (bit-or (Byte.to-int (Pointer.get from i)) (bit-shift-left (Byte.to-int (Pointer.get from (+ i 1))) 8)))]
+        (do (when (and (not busy-now) (> many 0)) (do (set! end (+ played ahead)) (set! busy-now true)))
+            (while (< n many)
+              (do (put-word (+ end n) 0 (sample (* 4 n)))
+                  (put-word (+ end n) 1 (sample (+ (* 4 n) 2)))
+                  (set! n (+ n 1))))
+            (set! end (+ end many))
+            (Register.sync)
+            many))))
+
+  ; Forget what still has to be heard.
+  (sig silence (Fn [] Unit))
+  (defn silence []
+    (when busy-now (do (quiet-from 0 ring) (Register.sync) (set! busy-now false) (set! end played))))
+
+  ; Leave the memory alone from now on, before another kernel starts there.
+  (sig stop (Fn [] Unit))
+  (defn stop []
+    (when (and on (not (Firmware.emulated)))
+      (do (Register.write (mai) 0x8006)
+          (Register.write (dma) 0x80000000)
+          (wait-for (dma) 0x80000000 0)
+          (set! busy-now false)
+          (set! on false)))))

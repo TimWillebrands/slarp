@@ -1,0 +1,56 @@
+; What HDMI wants to have of sound, as numbers. Nothing here touches the machine, so slarpos/tests/sound-test.slarp runs on any computer.
+;
+; Sound goes over the cable as IEC 60958, the format of a digital audio cable: for each moment a word of 32 bits for the left and one for the
+; right. Bits 4 to 27 are the sample, 30 is one bit of a message about the sound that takes 192 moments, 31 makes the number of ones even, and
+; the lowest four say whether that message starts here.
+(defmodule Hdmi
+  (private even)
+  (def rate 48000)                     ; moments in a second. Every screen with sound takes this
+  (def block 192)
+
+  ; The first 40 bits of that message, the rest is 0: for a consumer, samples as they are, may be copied, 48000 Hz, at most 24 bits.
+  (def about 0xDB02000004)
+
+  ; With bit 31 when the number of ones is odd without it.
+  (sig even (Fn [Int] Int))
+  (defn even [w]
+    (let [a (bit-xor w (bit-shift-right w 16)) b (bit-xor a (bit-shift-right a 8)) c (bit-xor b (bit-shift-right b 4))
+          d (bit-xor c (bit-shift-right c 2)) e (bit-xor d (bit-shift-right d 1))]
+      (bit-or w (bit-shift-left (bit-and e 1) 31))))
+
+  ; The word for a sample of 16 bits at this moment.
+  (sig word (Fn [Int Int] Int))
+  (defn word [sample moment]
+    (let [n (mod moment block) told (if (< n 40) (bit-and (bit-shift-right about n) 1) 0)
+          w (even (bit-or (bit-shift-left (bit-and sample 0xFFFF) 12) (bit-shift-left told 30)))]
+      (if (= n 0) (bit-or w 15) w)))
+
+  ; ---- the clock. A screen makes its clock for sound from the one for pixels: that divided by `cts`, times 6144, is 128 for each moment.
+  (def n 6144)
+  (sig cts (Fn [Int] Int))
+  (defn cts [pixels] (/ pixels 1000))
+
+  ; Pixels in a second. The firmware knows two clocks that can be it, or half of it as some parts do two at a time, and does not say which. So the
+  ; driver also counts: `counted` is right to some millionths, or 0 if that did not work. 59.94 and 60 pictures in a second are a thousandth
+  ; apart, and with the wrong one there is a tick in the sound every few seconds.
+  (sig pixels (Fn [Int Int Int] Int))
+  (defn pixels [counted bvb pixel]
+    (let [best 0 near (fn [a part] (<= (* (Int.abs (- a counted)) part) counted))]
+      (do (when (> counted 0)
+            (foreach [a &[bvb pixel (* 2 bvb) (* 2 pixel)]]
+              (when (and (near @a 50) (or (= best 0) (< (Int.abs (- @a counted)) (Int.abs (- best counted))))) (set! best @a))))
+          (cond (and (> best 0) (near best 3000)) best
+                (> best 0) counted                     ; it is one of those, but not exactly
+                (sensible bvb) bvb                     ; Circle always takes this one, and it was heard on real ones
+                (sensible pixel) pixel
+                counted))))
+  (sig sensible (Fn [Int] Bool))
+  (defn sensible [a] (and (>= a 25000000) (<= a 600000000)))
+  (private sensible)
+
+  ; All pixels of a picture with what is around it, from the registers HORZA, HORZB, VERTA0 and VERTB0.
+  (sig whole (Fn [Int Int Int Int] Int))
+  (defn whole [ha hb va vb]
+    (let [part (fn [w low bits] (bit-and (bit-shift-right w low) (- (bit-shift-left 1 bits) 1)))]
+      (* (+ (+ (part ha 0 14) (part ha 16 13)) (+ (part hb 16 11) (part hb 0 11)))
+         (+ (+ (part va 0 13) (part va 16 7)) (+ (part va 24 5) (part vb 0 9)))))))
