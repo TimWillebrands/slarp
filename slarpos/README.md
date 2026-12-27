@@ -38,6 +38,8 @@ Type in the terminal, not in the window: there is no driver for USB. In the shel
 of it goes with keys, and they are those of vim. `?` on the first page has them all.
 
 - **The first page** has the apps, from `etc/apps`: a row for each with its key, the number of its sign, its name, what it is and the command, with tabs between them.
+- **A program that draws has a window for a screen**, such as `cube` and `muziekkamer`. If it also has the word `typed` in `etc/gives`, what you type goes to it as soon as you start it.
+  Escape gives the keys back to the desktop, `i` gives them to the program again, and Ctrl-C stops it. It has to show its picture again now and then: that is gone when a window moves.
 - **Windows** are panes next to and below each other, in ponds. Text, a folder, what a program writes, a program that draws and an app with a view all go in one.
 - **A folder is text.** Change the names, and `:w` moves the files.
 - **An app shows data and no picture.** It writes rows such as `switch`, `field` and `item`, and hears what somebody did. The desktop draws them for a person and

@@ -7,6 +7,8 @@ You see the score, with a line at what plays now.
 You hear it from the screen, [over HDMI](../../../docs/os.md#sound). No real Pi has played it yet: only the emulator, where a test reads what would go to the screen. If
 there is no sound, or if another app plays when it starts, it says `zonder geluid` and you only see the score.
 
+On the desktop, press `p` on the first page. Escape gives the keys back to the desktop there, while the music goes on, and Ctrl-C stops it. Or from a shell:
+
 ```text
 /> muziekkamer                   zomeravond. Or dwaallicht, windeken or gildehof
 /> muziekkamer windeken -20      only the middle of bar 20, which stays until ctrl-c
@@ -23,7 +25,7 @@ there is no sound, or if another app plays when it starts, it says `zonder gelui
 | `+` `-` | Louder, softer |
 | `o` | All parts of the act, or only those that play |
 | `a` | No part is silent any more |
-| Escape | Leave |
+| Escape | Leave. On the desktop: give the keys back |
 
 Notes in red answer an event. A busy bar shows only the highest and the lowest voice. The game and the
 browser version, `tools/muziek/web` in Colvekerels, also have a piano, which is not here.
