@@ -20,6 +20,7 @@ Type in the terminal, not in the window: there is no driver for USB. In the shel
 /> cube                          a cube with textures. Ctrl-C stops it
 /> tic80 apps/tic80/carts/wasmmark.tic
                                  a TIC-80 cartridge. The up arrow makes rabbits, Escape stops it
+/> muziekkamer                   adaptive music as a score that writes itself. Without sound. Space plays, Escape stops it
 /> diag                          what the kernel found when it started. diag screen shows a test picture
 /> crash null                    an app that does what it cannot do. Only that app ends
 /> cat > tmp/a.slarp             what you type now goes in that file, until Ctrl-D on an empty line
@@ -127,6 +128,8 @@ Any Slarp program is an app. `examples/fizzbuzz.slarp` runs on SlarpOS as it is.
 - **Safe code can hold permissions**, and do what they allow. `apps/shell/run.slarp` starts all your programs, and is safe code.
 - **What the hardware does not allow ends the app.** The kernel says why, because each [reason to stop](../docs/freestanding.md#when-it-stops) has its own
   instruction.
+
+[`apps/muziekkamer/`](apps/muziekkamer/README.md) is a larger example: all but its keys, clock and screen is safe code, and is tested without a machine.
 
 To have the machine on your Tailscale network when it starts, see [`apps/tailnet/`](../apps/tailnet/README.md).
 
