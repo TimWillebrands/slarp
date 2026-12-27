@@ -67,6 +67,7 @@ time, and only the steps that [matter for Slarp](os.md#without-llvm). Each is a 
 | Take the text of `asm`, also as numbers | `assembler` |
 | Give everything an address, and make the file | `parts`, `image`, `elf` for Linux, SlarpOS and the Pi, `macho` and `sha` for macOS, `file` |
 | Or write it as text | `listing` |
+| Or write it as [WebAssembly](webassembly.md), right after `chain`: there are no registers to choose | `wasm` for a function, `module` for what is around them |
 
 `program` says in which order. A program is made of units: the first is yours, the second is the runtime. Names that start with `.` or `slarp.` belong to one
 unit. If both define another name, yours counts.
@@ -83,6 +84,7 @@ unit. If both define another name, yours counts.
 | `libc` | Only how a program starts with the C library of Linux. It takes the place of `linux` for a program that [needs more of C](c.md#where-c-functions-come-from) |
 | `macos` | How a script starts. The rest is in the C library of macOS |
 | `slarpos` | The same C functions, made of calls of SlarpOS |
+| `wasm` | An allocator that lets the memory grow. The host has the rest |
 | `pi4` | Nothing but `wide` |
 | `c`, `memory`, `wide` | What the others share: C functions that need no system, an allocator, and the large numbers that `show` of a float counts in |
 
@@ -332,6 +334,8 @@ that it needs.
 | `./nob.slarp lean` | Whether the [proof](ownership.md#is-it-true) holds, and the compiler agrees with it |
 | `./nob.slarp docs-test` | Whether the examples in these pages work |
 | `./nob.slarp check-bootstrap` | Whether the bootstrap is what the one before it makes of the source |
+| `./nob.slarp native-test` | Whether programs do the same with and without the steps of the back end that only make them better |
+| `./nob.slarp wasm-test` | Whether programs, and the front end itself, do the same as [WebAssembly](webassembly.md). It needs Node.js |
 | `./nob.slarp os-test` | Whether [SlarpOS](../slarpos) works, in the emulator. That also runs the compiler and most test programs on it |
 
 `./nob.slarp test Modules` runs only the checks with that word in their name, and

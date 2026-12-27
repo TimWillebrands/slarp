@@ -17,20 +17,21 @@ A new worktree has no `./slarp` yet: copy one of `bootstrap/`, as in `README.md`
 | 5 | `./nob.slarp docs-test` | `ok: N programs in N pages` |
 | 6 | `./nob.slarp os-test` (4 min in CI, `qemu`) | `ok: SlarpOS does what it should` |
 | 7 | `./nob.slarp native-test 1 2000` (25 s) | `ok: N programs, 2000 random ones and itself, 0 failed` |
-| 8 | `./slarp x.slarp; echo $?` | The output and exit code you expect from a program that uses your change |
+| 8 | `./nob.slarp wasm-test` (10 s, `node`) | `ok: N programs, 1000 random ones and the compiler as WebAssembly, 0 failed` |
+| 9 | `./slarp x.slarp; echo $?` | The output and exit code you expect from a program that uses your change |
 
 Step 6 compiles and runs programs in the emulator, so it takes much longer on a laptop that runs on its battery, and stops while that sleeps. Plug it in
 and keep it awake, on macOS with `caffeinate -i ./nob.slarp os-test`. While you work, play one session with `./nob.slarp os-test shell`.
 
-CI runs `./nob.slarp` with `test`, `mutants`, `lean`, `docs-test`, `check-bootstrap`, `os-test` and `native-test` on arm64 Linux.
-Steps 6 and 7 are for changes to `slarpos/`, `runtime/`, `src/native/`, to the code that the compiler generates, and to `std/`. The back end in `src/native/` reads that code as text.
+CI runs `./nob.slarp` with `test`, `mutants`, `lean`, `docs-test`, `check-bootstrap`, `os-test`, `native-test` and `wasm-test` on arm64 Linux.
+Steps 6, 7 and 8 are for changes to `slarpos/`, `runtime/`, `src/native/`, to the code that the compiler generates, and to `std/`. The back end in `src/native/` reads that code as text.
 If the compiler generates an instruction that it did not generate before, add it in `reader.slarp`.
 After a change to `src/native/` or `runtime/`, try both systems: `./slarp com x.slarp --target linux` works on macOS too.
 Steps 3 and 4 are for changes to types, moves, borrows, scopes, drops, their tests or `formal/`.
 
 ## Run a part
 
-While you work on one thing, run only what is about it. Run all eight steps before you say it works.
+While you work on one thing, run only what is about it. Run all nine steps before you say it works.
 
 | Run | Runs only |
 | --- | --- |
@@ -65,6 +66,7 @@ The tests are programs in `tests/`, and what they check is mostly data.
 - What safe code can do with a `Files` or `Programs`: `tests/safe/agent.slarp`, which `tests/capabilities.slarp` runs.
 - Something about the `slarp` command: `special-checks` in `tests/run.slarp`. About `check`, `sigs`, `eval` or `test`: `tests/commands.slarp`, whose output has to be `tests/commands.out`.
 - Something that the back end got wrong: a line in `tests/machine.slarp`. Let the numbers come out of memory, or they are worked out while compiling.
+- What a WebAssembly module and its host give each other, or what cannot be a module: `boundary-source` or `refusals` in `tests/wasm.slarp`.
 - An instruction for the assembler: a line in `tests/assembler.txt`, with its number from the manual of ARM or from another assembler.
 - Something about SlarpOS: a session in `slarpos/tests/`, exactly as you would see it. The top of `slarpos/test.slarp` says how.
 
@@ -83,6 +85,8 @@ A new checker rule also needs an entry in `tests/mutants.md` that removes the ru
 - A failure in `./nob.slarp docs-test`. The page and the compiler disagree. Find out which one is right before you change the page.
 - A random program that `./nob.slarp native-test` says is wrong. Run that one alone with the command that it gives. The program is in `build/run-native/`, with what it
   said in the `.txt` files. Make it smaller by hand, or with a script that tries each expression without what is around it, as long as the two still differ.
+- `./nob.slarp wasm-test` says that a program is wrong. If `CompileError` is in its text, the module is not valid: Node.js says at which byte. The files are
+  in `build/run-wasm/`: `node build/run-wasm/host.js build/run-wasm/NAME.wasm` runs one again. Those with `-plain` went through `Wasm.dispatch`.
 - `slarp:` with a line of MLIR. The back end does not take what the front end made. One of the two is wrong, never the program.
 - `./slarp` crashes or is missing. Copy one of `bootstrap/` again, as in `README.md`.
 

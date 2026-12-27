@@ -1,0 +1,223 @@
+; Usage: wasm [FIRST [COUNT]], from the root of the repository. It needs Node.js, that also checks every module before it runs one.
+; Do programs do the same as a WebAssembly module as they do here? This compares
+; - the programs of tests/ and examples/ that need nothing of a system but to read, write and stop, with their .out file
+; - COUNT random programs of random.slarp from number FIRST on
+; - the front end of the compiler: as a module it has to make the same MLIR of the compiler as ./slarp makes
+; and all of it also without the steps of the back end that only make a program faster. Then every function goes through
+; Wasm.dispatch, that hardly any program needs otherwise.
+; It also looks at what a module and its host give each other, and at what cannot be a module.
+(include "lib.slarp")
+(include "programs.slarp")
+(include "random.slarp")
+(include "native-lib.slarp")
+(use Native)
+
+; ------------------------------------------------------------ the host
+
+; node host.js MODULE [CODE]: run main, or this code with the exports in x. An import that nobody made is an error once it is called.
+(defn host [] (str "
+const fs = require('fs'), module_ = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
+let x, last = [], wrote;
+const at = (p, n) => Buffer.from(x.memory.buffer, p, Number(n));
+const text = p => { const all = Buffer.from(x.memory.buffer); return all.toString('latin1', p, all.indexOf(0, p)); };
+const try_ = f => { try { return BigInt(f()); } catch (e) { return -1n; } };
+class Exit { constructor(code) { this.code = Number(code) & 255; } }
+const scale = (a, n) => a * 2 ** Number(n);
+const known = {
+  write: (fd, p, n) => { let done = 0; wrote = typeof fd; while (done < n) done += fs.writeSync(Number(fd), at(p + done, Number(n) - done)); return n; },
+  read: (fd, p, n) => try_(() => fs.readSync(Number(fd), at(p, n))),
+  open: (path, flags) => try_(() => fs.openSync(text(path), 'r')),
+  close: fd => try_(() => { fs.closeSync(Number(fd)); return 0; }),
+  exit: code => { throw new Exit(code); },
+  fabs: Math.abs, isascii: c => c >= 0 && c < 128 ? 1 : 0, scalbn: scale, ldexp: scale, ldexpf: scale,
+  mix: (...all) => { last = all; return -2; }, small: n => { last = [n]; return 0x1FF; }, half: a => a / 2 };
+const env = {}, names = WebAssembly.Module.imports(module_).map(i => i.name);
+for (const name of names) env[name] = known[name] || (() => { throw new Error('no import ' + name); });
+x = new WebAssembly.Instance(module_, { env }).exports;
+let end = 'exit 0';
+try { if (process.argv[3]) eval(process.argv[3]); else end = 'exit ' + (Number(x.main(0, 0)) & 255); }
+catch (e) { if (e instanceof Exit) end = 'exit ' + e.code; else if (String(e).includes('unreachable')) end = 'trapped'; else throw e; }
+fs.writeSync(1, end + '\\n');
+"))
+
+; SOURCE.slarp to NAME, with ./slarp or with native-plain.
+(defn module [source name fast]
+  (if fast
+    (do (cmd "./slarp com --target wasm") (arg source) (cmd-more ".slarp") (cmd "-o") (arg &(in-run name)) (goes-well &(with-end name ".log") both))
+    (plainly source name)))
+; What the host says when it runs that.
+(defn host-says [name code input]
+  (do (cmd "node") (arg &(in-run &(str "host.js"))) (arg &(in-run name))
+      (when (> (Array.length code) 0) (arg code))
+      @(Output.text &(capture input &(with-end name ".txt") both))))
+
+; Compile it in this way, run it, and compare what it says.
+(defn same-as [expected source name fast input]
+  (if (not (module source name fast))
+    1
+    (let [actual (host-says name &(str "") input)] (if (String.= &actual expected) 0 (fail name expected &actual)))))
+(defn way-name [name fast] (String.append-cstr @name (if fast ".wasm" "-plain.wasm")))
+
+; ------------------------------------------------------------ the programs of tests/
+
+(defn known-programs []
+  ["tests/basics" "tests/ownership" "tests/sums" "tests/replace" "tests/closures" "tests/functions" "tests/infer" "tests/generics" "tests/borrows"
+   "tests/resources" "tests/numbers" "tests/machine" "tests/systems" "tests/modules" "tests/sealed" "tests/macros" "tests/linkage" "tests/include"
+   "tests/together" "tests/loud" "tests/show" "tests/bounds-high" "tests/bounds-low" "tests/bounds-moved" "examples/fizzbuzz"])
+(defn known-check [path fast]
+  (let [name (way-name &(String.replace &(str path) &(str "/") &(str "-")) fast)]
+    (same-as &(read-text &(String.append-cstr (str path) ".out")) &(str path) &name fast &(str "/dev/null"))))
+
+; ------------------------------------------------------------ random programs
+
+(def at-once 40)
+(defn random-check [first end]
+  (let [name (String.append (str "random-") &(Int.to-string first)) source (in-run &name)]
+    (do (write-text &(String.append-cstr @&source ".slarp") &(Random.program first end))
+        (if (not (by "./slarp" &source &name))
+          1
+          (let [output (do (arg &source) (capture &(str "/dev/null") &(with-end &name ".txt") both))
+                expected (String.append @(Output.text &output) &(exit-line @(Output.code &output)))]
+            (Int.max (same-as &expected &source &(way-name &name true) true &(str "/dev/null"))
+                     (same-as &expected &source &(way-name &name false) false &(str "/dev/null"))))))))
+
+; ------------------------------------------------------------ the compiler
+
+; It reads itself, with a main around it. The answer is some megabytes, so this does not print it.
+(defn front-end [fast]
+  (let [name (way-name &(str (if fast "front" "front-slow")) fast) source (in-run &(str (if fast "front" "front-slow"))) input (in-run &(str "whole.slarp"))]
+    (do (write-text &(String.append-cstr @&source ".slarp") &(str "(include \"../../src/slarpc.slarp\") (defn main [] (do (compile) 0))"))
+        (if (not (module &source &name fast))
+          1
+          (let [expected (do (cmd "./slarp mlir") (capture &input &(with-end &name ".mlir") both)) actual (host-says &name &(str "") &input)]
+            (if (String.= &actual &(String.append-cstr @(Output.text &expected) "exit 0\n"))
+              0
+              (do (say (join &[(str "FAIL the compiler as a module: compare build/run-wasm/") @&name (str ".txt and .mlir")])) 1)))))))
+
+; ------------------------------------------------------------ what goes in and out
+
+(defn boundary-source [] (str "
+(register alloc (Fn [Int] (Ptr Byte)) \"malloc\") (register dealloc (Fn [(Ptr Byte)] Unit) \"free\")
+(register mix (Fn [Int8 UInt8 Int32 UInt32 Int Bool Float32 Float64 (Ptr Int)] Int32) \"mix\")
+(register small (Fn [Int16] Byte) \"small\")
+(register halve (Fn [Float32] Float32) \"half\")
+(register put (Fn [Int32 (Ptr Byte) Int] Int) \"write\")
+(sig told (Fn [] Int)) (defn told [] (put 1i32 \"said\\n\" 5)) (export told \"groß\")
+(def table (static Float32 4))
+(def calls 0)
+(sig count (Fn [Int32] Int32)) (defn count [n] (do (set! calls (+ calls (cast Int n))) (cast Int32 calls))) (export count)
+(sig narrow (Fn [UInt16] Int8)) (defn narrow [n] (cast Int8 n)) (export narrow)
+(sig wide (Fn [Int UInt64] Int)) (defn wide [a b] (+ a (cast Int b))) (export wide)
+(defn flip [b] (not b)) (export flip)
+(sig third (Fn [Float64 Float32] Float64)) (defn third [a b] (/ (+ a (cast Float64 b)) 3.0)) (export third)
+(sig fill (Fn [Float32] (Ptr Float32)))
+(defn fill [x] (let [i 0] (do (while (< i 4) (do (Pointer.set! table i (* x (cast Float32 i))) (set! i (+ i 1)))) table))) (export fill \"fill_table\")
+(sig sum (Fn [(Ptr Int) Int32] Int)) (defn sum [p n] (let [i 0 all 0] (do (while (< i (cast Int n)) (do (set! all (+ all (Pointer.get p i))) (set! i (+ i 1)))) all))) (export sum)
+(sig out (Fn [] Int32)) (defn out [] (mix -1i8 255u8 -2i32 4000000000u32 -3 true 0.5f32 0.25 (Pointer.at Int 64))) (export out)
+(sig back (Fn [] Int)) (defn back [] (cast Int (small -5i16))) (export back)
+(sig again (Fn [] Float32)) (defn again [] ((the (Fn [Float32] Float32) halve) 5.0f32)) (export again)
+(sig get (Fn [Int32] (Ptr Byte))) (defn get [n] (alloc (cast Int n))) (export get)
+(sig divide (Fn [Int32 Int32] Int32)) (defn divide [a b] (/ a b)) (export divide)
+(sig deep (Fn [Int] Int)) (defn deep [n] (let [xs [n 1]] (if (= n 0) 0 (+ @(Array.nth &xs 1) (deep (- n 1)))))) (export deep)
+"))
+(defn boundary-code [] (str "
+const show = (...all) => fs.writeSync(1, all.map(a => typeof a == 'bigint' ? a + 'n' : String(a)).join(' ') + '\\n');
+show(names.sort().join(), Object.keys(x).sort().join());
+show(x.count(5), x.count(-7), x.narrow(65533), x.wide(-5n, 3n), x.flip(0), x.flip(1), x.third(2, 1));
+show(new Float32Array(x.memory.buffer, x.fill_table(1.5), 4).join());
+show(x.out(), ...last); show(x.back(), last[0], x.again());
+const big = x.get(3000000); show(x.memory.buffer.byteLength > 3000000, x.get(-1));
+new BigInt64Array(x.memory.buffer, big, 3).set([1n, 2n, -30n]); show(x.sum(big, 3), x.deep(1000n));
+show(x.groß(), wrote);
+show(x.divide(-7, 2), x.divide(1, 0), x.divide(-2147483648, -1));
+"))
+(defn boundary-says [] (str "half,mix,small,write again,back,count,deep,divide,fill_table,flip,get,groß,memory,narrow,out,sum,third,wide
+5 -2 -3 -2n 1 0 1
+0,1.5,3,4.5
+-2 -1 255 -2 -294967296 -3n 1 0.5 0.25 64
+255n -5 2.5
+true 0
+-27n 1000n
+said
+5n number
+-3 0 -2147483648
+exit 0
+"))
+(defn boundary [fast]
+  (let [source (in-run &(str (if fast "boundary" "boundary-slow"))) name (way-name &(str (if fast "boundary" "boundary-slow")) fast)]
+    (do (write-text &(String.append-cstr @&source ".slarp") &(boundary-source))
+        (if (not (module &source &name fast))
+          1
+          (let [actual (host-says &name &(boundary-code) &(str "/dev/null")) expected (boundary-says)]
+            (if (String.= &actual &expected) 0 (fail &name &expected &actual)))))))
+
+; ------------------------------------------------------------ the example in the documentation
+
+; What is between this line and the first ``` after it, in docs/webassembly.md.
+(defn page-block [start]
+  (let [page (read-text &(str "docs/webassembly.md")) mark (str start) from (+ (String.find &page &mark 0) (Array.length &mark))]
+    (String.slice &page from (String.find &page &(str "```") from))))
+; Runs it from the folder that has the module. `f(1);  // 2` has to give 2.
+(defn page-runner [] (str "
+process.chdir(__dirname);
+const code = require('fs').readFileSync('page.txt', 'utf8');
+let checks = 0;
+const check = (is, wanted) => { checks++; if (String(is) != wanted) console.log(`${is} instead of ${wanted}`); };
+new Function('require', 'check', code.replace(/^(.*);\\s+\\/\\/ (.*)$/gm, 'check($1, \"$2\");'))(require, check);
+console.log(checks + ' checks');
+"))
+(defn page []
+  (let [source (in-run &(str "notes")) runner (in-run &(str "page.js")) expected (str "3 checks\n")]
+    (do (write-text &(String.append-cstr @&source ".slarp") &(page-block "```clojure\n"))
+        (write-text &(in-run &(str "page.txt")) &(page-block "```js\n"))
+        (write-text &runner &(page-runner))
+        (if (not (module &source &(str "notes.wasm") true))
+          1
+          (do (cmd "node") (arg &runner)
+              (let [out (capture &(str "/dev/null") &(in-run &(str "page.out")) both)]
+                (if (String.= (Output.text &out) &expected) 0
+                  (fail &(str "docs/webassembly.md") &expected (Output.text &out)))))))))
+
+; ------------------------------------------------------------ what cannot be a module
+
+(defn refused [i name code expected]
+  (let [base (in-run &(String.append (str "refused-") &(Int.to-string i)))]
+    (do (write-text &(String.append-cstr @&base ".slarp") &(str code))
+        (cmd "./slarp com --target wasm") (arg &(String.append-cstr @&base ".slarp")) (cmd "-o") (arg &(String.append-cstr @&base ".wasm"))
+        (let [out (capture &(str "/dev/null") &(String.append-cstr @&base ".txt") both) wanted (str expected)]
+          (if (and (= @(Output.code &out) 1) (String.= (Output.text &out) &wanted)) 0 (fail &(str name) &wanted (Output.text &out)))))))
+(defn refusals []
+  (+ (refused 0 "asm of ARM" "(sig f (Fn [] Unit)) (defn f [] (asm \"dsb sy\")) (export f)"
+        "slarp: asm for WebAssembly can only be memory.grow, not \"dsb sy\", \"~{memory},~{cc}\"\n")
+  (+ (refused 1 "asm outside a function" "(asm \"nop\") (defn f [] 1) (export f)" "slarp: asm outside a function is not possible in WebAssembly\n")
+  (+ (refused 2 "no exports" "(defn f [] 1)" "slarp: this program exports nothing, so nobody can use the module\n")
+  (+ (refused 4 "its memory" "(defn f [] 1) (export f \"memory\")" "slarp: a module already has something with this name: memory\n")
+  (+ (refused 5 "too much" "(def big (static Int 536870912)) (defn f [] big) (export f)" "slarp: the globals do not fit in the 4 GB of WebAssembly\n")
+     (refused 3 "another type" "(register f (Fn [Float64] Int) \"labs\") (defn g [] (f 1.0)) (export g)"
+        "slarp: this is registered with another type than it has: labs\n")))))))
+
+; ------------------------------------------------------------ all of it
+
+(sig main (Fn [Int (Ptr (Ptr Byte))] Int))
+(defn main [c-argc argv]
+  (let [argc (cmd-int c-argc) number (fn [i default] (if (> argc i) (count-of &(str (Pointer.get argv i))) default))
+        first (number 1 1) count (number 2 1000) known (known-programs)]
+    (do (main-setup)
+        (Native.start "build/run-wasm/")
+        (Native.start-plain "wasm")
+        (write-text &(in-run &(str "host.js")) &(host))
+        (write-text &(in-run &(str "whole.slarp")) &(str "(include \"src/slarpc.slarp\") (defn main [] (do (compile) 0))"))
+        (let [some (* 2 (Array.length &known)) chunks (/ (+ count (- at-once 1)) at-once)
+              failed (count-failures
+                       &(fork-map (+ (+ some 6) chunks) (job-count)
+                          (fn [i]
+                            (cond (< i some) (known-check @(Array.nth &known (/ i 2)) (= (mod i 2) 0))
+                                  (< i (+ some 2)) (front-end (= i some))
+                                  (< i (+ some 4)) (boundary (= i (+ some 2)))
+                                  (= i (+ some 4)) (refusals)
+                                  (= i (+ some 5)) (page)
+                                  (let [from (+ first (* at-once (- i (+ some 6))))]
+                                    (random-check from (Int.min (+ from at-once) (+ first count))))))))]
+          (do (say (join &[(str (if (= failed 0) "ok: " "FAILED: ")) (Int.to-string (/ some 2)) (str " programs, ") (Int.to-string count)
+                           (str " random ones and the compiler as WebAssembly, ") (Int.to-string failed) (str " failed")]))
+              (if (= failed 0) 0 1))))))
