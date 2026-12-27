@@ -2,7 +2,7 @@
 ; call that has to wait is asked again whenever something happened, from the start, and nobody
 ; keeps a list of who waits for what.
 (defmodule Answers
-  (private later text-at from-text from-file read-keys newest-reader sender take! read receive write-text write-file write send
+  (private area part later text-at from-text from-file read-keys newest-reader sender take! read receive write-text write-file write send
            open valid make start wait stop picture remove simple seek size close channel path less gift numbers-at
            other-side reader ready any read-wire write-wire write-machine power)
 
@@ -33,12 +33,13 @@
 
   ; ------------------------------------------------------------ read and write
 
-  ; Give the app what is in `text` from the place of its thing on, and move that place.
+  ; Give the app what is in `text` from the place of its thing on, and move that place. At the end that is the begin again: who
+  ; has the list of the apps can read it as often as it wants, and gets the new one each time.
   (sig from-text (Fn [(Ref Kernel) Int Int (Ref (Array Byte)) Int Int] Int))
   (defn from-text [k who h text address len]
     (let [t (Array.nth (Kernel.things k who) h) place @(Thing.place t)
           n (Int.min (Int.min len 65536) (- (Array.length text) place))]
-      (cond (<= n 0) 0
+      (cond (<= n 0) (do (Thing.set-place! t 0) 0)
             (not (reach! (Kernel.space k who) address n)) Call.wrong
             (do (Space.put! (Kernel.space k who) address text place n)
                 (Thing.set-place! t (+ place n))
@@ -416,16 +417,56 @@
                 (< b 0) (do (Array.aset! (Kernel.things k who) a (Thing.none)) b)
                 (+ a (* 256 b))))))
 
+  ; Which pixels of the screen this thing stands for. A hidden part has none.
+  (deftype Area [x Int y Int w Int h Int])
+  (sig area (Fn [(Ref Thing)] Area))
+  (defn area [t]
+    (let [from @(Thing.what t) size @(Thing.place t)]
+      (cond (= size 0) (Area.init 0 0 Screen.width Screen.height)
+            (< size 0) (Area.init 0 0 0 0)
+            (Area.init (mod from 65536) (/ from 65536) (mod size 65536) (/ size 65536)))))
+
+  ; A thing for a part of what this one stands for, never for more. Or another place for a part that there is already: everybody
+  ; who has that part then has it there, because who got it was told nothing about places.
+  (def last-part 1)
+  (sig part (Fn [(Ref Kernel) Int] Int))
+  (defn part [k who]
+    (let [t (Kernel.thing k who (Kernel.argument k who 0)) a (area &t) x (Kernel.argument k who 1) y (Kernel.argument k who 2)
+          w (Kernel.argument k who 3) h (Kernel.argument k who 4) old (Kernel.argument k who 5) moved (Kernel.thing k who old)
+          fits (fn [from size all] (and (and (>= from 0) (<= from all)) (and (> size 0) (<= size (- all from)))))
+          hide (and (= w 0) (>= old 0)) from (if hide 0 (+ (+ @(Area.x &a) x) (* 65536 (+ @(Area.y &a) y)))) size (if hide -1 (+ w (* 65536 h)))]
+      (cond (not (Kernel.is-kind &t Call.screen false)) Call.not-yours
+            ; A piece of a part that somebody else can move would stay where it was.
+            (not (or @(Thing.full &t) (= @(Thing.place &t) 0))) Call.not-yours
+            (not (or hide (and (fits x w @(Area.w &a)) (fits y h @(Area.h &a))))) Call.wrong
+            (< old 0) (do (set! last-part (+ last-part 1))
+                          (Kernel.give! k who (Thing.init (Kind.Screen) from last-part size true)))
+            (or (not (Kernel.is-kind &moved Call.screen true)) (= @(Thing.place &moved) 0)) Call.not-yours
+            (do (Kernel.each-app k
+                  (let [number @(Thing.side &moved)]
+                    (fn [other]
+                      (Array.each (Kernel.things k other)
+                        (fn [t] (when (and (Kernel.is-kind t Call.screen false) (and (= @(Thing.side t) number) (/= @(Thing.place t) 0)))
+                                  (do (Thing.set-what! t from) (Thing.set-place! t size))))))))
+                0))))
+
+  ; Who has the whole screen takes it from the console, until that app ends. Who has a part draws in what that one shows, so
+  ; when nobody does there is nothing to draw in. What is hidden or too large for its part is no mistake of the one who draws.
   (sig picture (Fn [(Ref Kernel) Int] Int))
   (defn picture [k who]
     (let [t (Kernel.thing k who (Kernel.argument k who 0)) address (Kernel.argument k who 1)
-          w (Kernel.argument k who 2) h (Kernel.argument k who 3) space (Kernel.space k who)]
+          w (Kernel.argument k who 2) h (Kernel.argument k who 3) next (Kernel.argument k who 4) stride (if (= next 0) w next)
+          space (Kernel.space k who) a (area &t) whole (= @(Thing.place &t) 0)]
       (cond (not (Kernel.is-kind &t Call.screen false)) Call.not-yours
-            (= (Screen.picture-room w h) 0) Call.wrong
-            (not (reach! space address (* 4 (* w h)))) Call.wrong
-            (do (Console.hide! (Kernel.console k) true)
-                (Kernel.set-painter! k @(App.id (Kernel.app k who)))
-                (Space.picture space address w h)
+            (or (or (or (< w 1) (< h 1)) (or (> w Screen.width) (> h 4096))) (or (< stride w) (> stride 65536))) Call.wrong
+            (and whole (> h Screen.height)) Call.wrong
+            (not (reach! space address (* 4 (+ (* stride (- h 1)) w)))) Call.wrong
+            (and (not whole) (= @(Kernel.painter k) 0)) Call.closed
+            (= @(Area.w &a) 0) 0
+            (do (when whole
+                  (do (Console.hide! (Kernel.console k) true)
+                      (Kernel.set-painter! k @(App.id (Kernel.app k who)))))
+                (Space.picture space address w h stride @(Area.x &a) @(Area.y &a) @(Area.w &a) @(Area.h &a))
                 0))))
 
   (sig close (Fn [(Ref Kernel) Int Int] Int))
@@ -474,6 +515,7 @@
             (= call Call.copy) (let [new (gift k who a)]
                                  (if (= (Thing.number &new) Call.nothing) Call.not-yours (Kernel.give! k who new)))
             (= call Call.picture) (picture k who)
+            (= call Call.part) (part k who)
             (= call Call.any) (any k who)
             (= call Call.random) (bit-and (Random.next) 0x7FFFFFFFFFFFFFFF)
             (= call Call.power) (if (Kernel.is-kind &t Call.machine true)

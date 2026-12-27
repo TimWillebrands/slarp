@@ -4,8 +4,8 @@
 
 (defmodule Screen
   (sealed)
-  (private base pitch other other-pitch swap letters load-letters hex row-of put-letter fill put-line)
-  (offer letter picture-room columns rows present blank)
+  (private base pitch other other-pitch swap cw ch size letters load-letters hex mix row-of put-letter fill put-line)
+  (offer letter columns rows present blank width height)
 
   (def width 1024)
   (def height 768)
@@ -17,9 +17,12 @@
   (def other-pitch 0)
   (sig swap (Fn [] Unit))
   (defn swap [] (let [b base p pitch] (do (set! base other) (set! pitch other-pitch) (set! other b) (set! other-pitch p))))
-  ; A letter is 5 by 7 pixels in a box of 6 by 8, and each of those is 2 by 2 on the screen.
-  (def columns 85)
-  (def rows 48)
+  ; A letter of Graat is in a box of 10 by 20 pixels, and 16 steps say how much of each it covers.
+  (def cw 10)
+  (def ch 20)
+  (def size 200)
+  (def columns 102)
+  (def rows 38)
 
   (sig open (Fn [] Unit))
   (defn open []
@@ -38,15 +41,21 @@
   (sig hex (Fn [Byte] Int))
   (defn hex [c] (- (Byte.to-int c) (if (<= c \9) 48 55)))
 
-  (def letters (static Byte 512))      ; five columns for each
+  (def letters (static Byte 19000))
   (sig load-letters (Fn [] Unit))
   (defn load-letters []
     (let [text (Screen-font) i 0]
-      (while (< i 475)
-        (let [at (+ (* 12 (/ i 5)) (+ 1 (* 2 (mod i 5))))]
-          (do (Pointer.set! letters i
-                            (Int.to-byte (+ (* 16 (hex (Pointer.get text at))) (hex (Pointer.get text (+ at 1))))))
-              (set! i (+ i 1)))))))
+      (while (< i 19000)
+        (do (Pointer.set! letters i (Int.to-byte (hex (Pointer.get text (+ i (/ i size))))))      ; a newline after each letter
+            (set! i (+ i 1))))))
+
+  ; Between two colours, in 15 steps.
+  (sig mix (Fn [Int Int Int] Int))
+  (defn mix [a b step]
+    (let [part (+ (* step 17) (/ step 8)) rest (- 256 part)
+          rb (bit-and (bit-shift-right (+ (* (bit-and a 0xFF00FF) rest) (* (bit-and b 0xFF00FF) part)) 8) 0xFF00FF)
+          g (bit-and (bit-shift-right (+ (* (bit-and a 0x00FF00) rest) (* (bit-and b 0x00FF00) part)) 8) 0x00FF00)]
+      (bit-or rb g)))
 
   (sig row-of (Fn [Int] (Ptr UInt32)))
   (defn row-of [y] (Pointer.at UInt32 (+ base (* y pitch))))
@@ -61,12 +70,11 @@
     (when (and (/= base 0)
                (and (and (>= column 0) (< column columns)) (and (>= row 0) (< row rows))))
       (let [index (if (and (>= c \space) (<= c \~)) (- (Byte.to-int c) 32) 0) y 0]
-        (while (< y 16)
-          (let [line (Pointer.add (row-of (+ (* row 16) y)) (* column 12)) x 0]
-            (do (while (< x 12)
-                  (let [column-bits (if (< x 10) (Byte.to-int (Pointer.get letters (+ (* index 5) (/ x 2)))) 0)
-                        on (/= (bit-and (bit-shift-right column-bits (/ y 2)) 1) 0)]
-                    (do (Pointer.set! line x (cast UInt32 (if on ink paper)))
+        (while (< y ch)
+          (let [line (Pointer.add (row-of (+ (+ (* row ch) 4) y)) (+ (* column cw) 2)) from (+ (* index size) (* y cw)) x 0]
+            (do (while (< x cw)
+                  (let [step (Byte.to-int (Pointer.get letters (+ from x)))]
+                    (do (Pointer.set! line x (cast UInt32 (cond (= step 0) paper (= step 15) ink (mix paper ink step))))
                         (set! x (+ x 1)))))
                 (set! y (+ y 1))))))))
 
@@ -81,27 +89,28 @@
             (do (while (< x width) (do (Pointer.set! line x (cast UInt32 color)) (set! x (+ x 1))))
                 (set! y (+ y 1))))))))
 
-  ; How often a picture of this size fits in both directions, or 0 if it does not.
-  (sig picture-room (Fn [Int Int] Int))
-  (defn picture-room [w h]
-    (if (or (or (< w 1) (< h 1)) (or (> w width) (> h height)))
-      0
-      (Int.min (/ width w) (/ height h))))
-
-  ; Row y of a picture of w by h pixels, that is at `from`, in the middle of the screen and as large as fits. Not
-  ; for safe code: Space.picture calls it, which knows that these addresses are those of an app.
-  (sig line (Fn [(Ptr UInt32) Int Int Int] Unit))
-  (defn line [from y w h]
-    (do (put-line from y w h) (when (/= other 0) (do (swap) (put-line from y w h) (swap)))))
-  (sig put-line (Fn [(Ptr UInt32) Int Int Int] Unit))
-  (defn put-line [from y w h]
-    (let [scale (picture-room w h)]
-      (when (and (and (/= base 0) (> scale 0)) (and (>= y 0) (< y h)))
-        (let [left (/ (- width (* w scale)) 2) top (+ (/ (- height (* h scale)) 2) (* y scale)) i 0]
-          (while (< i scale)
-            (let [to (Pointer.add (row-of (+ top i)) left) x 0]
-              (do (while (< x w)
-                    (let [color (Pointer.get from x) at (* x scale) j 0]
-                      (do (while (< j scale) (do (Pointer.set! to (+ at j) color) (set! j (+ j 1))))
-                          (set! x (+ x 1)))))
-                  (set! i (+ i 1))))))))))
+  ; Row y of a picture of w by h pixels, that is at `from`, in the middle of a part of the screen and as large as fits: each
+  ; pixel some times in both directions. In a part that is too small only one in so many rows and columns is there. Not for safe code:
+  ; Space.picture calls it, which knows that these addresses are those of an app.
+  (sig line (Fn [(Ptr UInt32) Int Int Int Int Int Int Int] Unit))
+  (defn line [from y w h left-of top-of wide high]
+    (do (put-line from y w h left-of top-of wide high) (when (/= other 0) (do (swap) (put-line from y w h left-of top-of wide high) (swap)))))
+  (sig put-line (Fn [(Ptr UInt32) Int Int Int Int Int Int Int] Unit))
+  (defn put-line [from y w h left-of top-of wide high]
+    (when (and (and (/= base 0) (and (> w 0) (and (>= y 0) (< y h))))
+               (and (and (and (>= left-of 0) (> wide 0)) (<= (+ left-of wide) width))
+                    (and (and (>= top-of 0) (> high 0)) (<= (+ top-of high) height))))
+      (let [scale (Int.min (/ wide w) (/ high h)) skip (if (> scale 0) 1 (Int.max (/ (+ w (- wide 1)) wide) (/ (+ h (- high 1)) high)))
+            many (Int.max scale 1) shown-w (* many (/ (+ w (- skip 1)) skip)) shown-h (* many (/ (+ h (- skip 1)) skip))
+            left (+ left-of (/ (- wide shown-w) 2)) top (+ (+ top-of (/ (- high shown-h) 2)) (* (/ y skip) many)) i 0]
+        (cond (/= (mod y skip) 0) ()
+              (and (= many 1) (= skip 1))
+              (do (Bytes.copy (Pointer.at Byte (+ (Pointer.address (row-of top)) (* 4 left))) (Pointer.at Byte (Pointer.address from)) (* 4 w)) ())
+              (while (< i many)
+                (let [to (Pointer.add (row-of (+ top i)) left) x 0 at 0]
+                  (do (while (< x w)
+                        (let [color (Pointer.get from x) j 0]
+                          (do (while (< j many) (do (Pointer.set! to (+ at j) color) (set! j (+ j 1))))
+                              (set! at (+ at many))
+                              (set! x (+ x skip)))))
+                      (set! i (+ i 1))))))))))

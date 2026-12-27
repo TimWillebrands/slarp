@@ -1,0 +1,125 @@
+; A view: what an app shows, as data and not as a picture. The desktop draws it for a person, and tells it to an agent in words, and both do
+; the same things with it. So an app that somebody can use is one that an agent can use, without a line more.
+;
+; An app writes a view as text, a row for each thing, and a row with only a . when it is whole. The parts of a row have a tab between them:
+;
+;   KIND  ID  LABEL  VALUE  MORE
+;
+;   text                 LABEL
+;   head                 LABEL, above what belongs together
+;   item     ID          LABEL, and VALUE at the right. Somebody can press it
+;   switch   ID          LABEL, and VALUE is on or off
+;   choice   ID          LABEL, VALUE is what it is now, and MORE all that it can be, with a | between them
+;   field    ID          LABEL, and VALUE is a text that somebody can change
+;   meter                LABEL, VALUE is 0 to 100, and MORE says it in words
+;   graph                LABEL, VALUE is some numbers of 0 to 100 with a space between them, and MORE says the last one in words
+;   key      ID          LABEL. This is no row: VALUE is a letter that does this for the item that the cursor is on
+;   gap                  nothing
+;
+; What somebody did comes back as a row: ID, the new VALUE, and for a key the ID of the item. Safe code, and it knows nothing of SlarpOS.
+(deftype Widget [kind Int id (Array Byte) label (Array Byte) value (Array Byte) more (Array Byte)])
+
+; What somebody did.
+(deftype Event [id (Array Byte) value (Array Byte) item (Array Byte)])
+
+(defmodule View
+  (private names str clean part piece quoted)
+  (def gap 0) (def text 1) (def head 2) (def item 3) (def switch 4) (def choice 5) (def field 6) (def meter 7) (def graph 8) (def key 9)
+
+  (sig str (Fn [(Ptr Byte)] (Array Byte)))
+  (defn str [s] (String.from-cstr s))
+  (sig names (Fn [] (Array (Array Byte))))
+  (defn names [] (String.split &(str "gap text head item switch choice field meter graph key") \space))
+
+  ; A tab or a newline in a part would make another row of it.
+  (sig clean (Fn [(Ref (Array Byte))] (Array Byte)))
+  (defn clean [s] (Array.map s (fn [c] (if (< @c \space) \space @c))))
+
+  ; One row, for an app to write.
+  (sig row (Fn [Int (Ref (Array Byte)) (Ref (Array Byte)) (Ref (Array Byte)) (Ref (Array Byte))] (Array Byte)))
+  (defn row [kind id label value more]
+    (let [out @(Array.nth &(names) kind)]
+      (do (foreach [p &[(clean id) (clean label) (clean value) (clean more)]] (set! out (String.append (Array.push-back out \tab) p)))
+          (Array.push-back out \newline))))
+
+  ; Part n of a row.
+  (sig part (Fn [(Ref (Array (Array Byte))) Int] (Array Byte)))
+  (defn part [parts n] (if (< n (Array.length parts)) @(Array.nth parts n) (str "")))
+
+  ; What these rows say. A row of a kind that nobody knows is a text, so that nothing gets lost.
+  (sig read (Fn [(Ref (Array Byte))] (Array Widget)))
+  (defn read [s]
+    (let [out (the (Array Widget) []) all (names)]
+      (do (foreach [line &(String.split s \newline)]
+            (when (> (Array.length line) 0)
+              (let [parts (String.split line \tab) kind -1]
+                (do (for [i 0 (Array.length &all)] (when (String.= (Array.nth &all i) (Array.nth &parts 0)) (set! kind i)))
+                    (set! out (Array.push-back out
+                      (if (< kind 0)
+                        (Widget.init text (str "") (clean line) (str "") (str ""))
+                        (Widget.init kind (part &parts 1) (part &parts 2) (part &parts 3) (part &parts 4)))))))))
+          out)))
+
+  ; Can the cursor do something here?
+  (sig is-for-hands (Fn [(Ref Widget)] Bool))
+  (defn is-for-hands [w] (let [k @(Widget.kind w)] (and (>= k item) (<= k field))))
+
+  ; The same as plain text, to search in.
+  (sig plain (Fn [(Ref Widget)] (Array Byte)))
+  (defn plain [w]
+    (let [k @(Widget.kind w) s @(Widget.label w)]
+      (cond (or (= k meter) (= k graph)) (String.append (String.append s &(str "  ")) (Widget.more w))
+            (= (Array.length (Widget.value w)) 0) s
+            (String.append (String.append s &(str "  ")) (Widget.value w)))))
+
+  (sig quoted (Fn [(Ref (Array Byte))] (Array Byte)))
+  (defn quoted [s] (String.append (String.append (str "\"") s) &(str "\"")))
+  (sig piece (Fn [(Array Byte) (Ptr Byte) (Ref (Array Byte))] (Array Byte)))
+  (defn piece [all between s] (if (= (Array.length s) 0) all (String.append (String.append all &(str between)) s)))
+
+  ; For an agent: what it is, the id to use, what it says now and what it can be.
+  (sig tell (Fn [(Ref Widget)] (Array Byte)))
+  (defn tell [w]
+    (let [k @(Widget.kind w) begin (fn [] (String.append (String.append (String.append (String.append @(Array.nth &(names) @(Widget.kind w)) &(str " ")) (Widget.id w)) &(str " ")) &(quoted (Widget.label w))))]
+      (cond (= k gap) (str "")
+            (= k text) @(Widget.label w)
+            (= k head) (String.append (str "# ") (Widget.label w))
+            (= k item) (piece (begin) " " (Widget.value w))
+            (= k choice) (piece (piece (begin) " = " (Widget.value w)) " of " (Widget.more w))
+            (= k field) (String.append (String.append (begin) &(str " = ")) &(quoted (Widget.value w)))
+            (= k switch) (piece (begin) " = " (Widget.value w))
+            (= k key) (String.append (String.append (String.append (String.append (str "key ") (Widget.id w)) &(str " ")) &(quoted (Widget.label w))) &(str " for an item"))
+            (piece (piece @(Widget.label w) ": " (Widget.value w)) ", " (Widget.more w)))))
+
+  ; The first one with this id, or -1.
+  (sig find (Fn [(Ref (Array Widget)) (Ref (Array Byte))] Int))
+  (defn find [all id]
+    (let [found -1]
+      (do (for [i 0 (Array.length all)]
+            (when (and (< found 0) (and (> (Array.length id) 0) (String.= (Widget.id (Array.nth all i)) id))) (set! found i)))
+          found)))
+
+  ; What a choice becomes, so many further on and around. A switch is a choice of two.
+  (sig turned (Fn [(Ref Widget) Int] (Array Byte)))
+  (defn turned [w by]
+    (let [all (String.split &(if (= @(Widget.kind w) switch) (str "off|on") @(Widget.more w)) \|) n (Array.length &all) at 0]
+      (do (for [i 0 n] (when (String.= (Array.nth &all i) (Widget.value w)) (set! at i)))
+          @(Array.nth &all (mod (+ (+ at by) n) n)))))
+
+  ; Can this become that? Not why, as somebody reads it, or [] if it can.
+  (sig refuses (Fn [(Ref Widget) (Ref (Array Byte))] (Array Byte)))
+  (defn refuses [w value]
+    (let [k @(Widget.kind w) all (String.split &(if (= k switch) (str "off|on") @(Widget.more w)) \|)]
+      (if (and (or (= k switch) (= k choice)) (not (Array.reduce &all false (fn [yes o] (or yes (String.= o value))))))
+        (String.append (str "it can only be one of ") &(if (= k switch) (str "off|on") @(Widget.more w)))
+        (str ""))))
+
+  ; ---- what somebody did
+
+  (sig event (Fn [(Ref (Array Byte)) (Ref (Array Byte)) (Ref (Array Byte))] (Array Byte)))
+  (defn event [id value item]
+    (let [tab [\tab]] (Array.push-back (String.append (String.append (String.append (String.append (clean id) &tab) &(clean value)) &tab) &(clean item)) \newline)))
+  (sig events (Fn [(Ref (Array Byte))] (Array Event)))
+  (defn events [s]
+    (Array.map &(Array.filter &(String.split s \newline) (fn [l] (> (Array.length l) 0)))
+      (fn [l] (let [parts (String.split l \tab)] (Event.init (part &parts 0) (part &parts 1) (part &parts 2)))))))

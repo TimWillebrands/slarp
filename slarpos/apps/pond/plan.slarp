@@ -1,0 +1,68 @@
+; What somebody means who edits a list of files: from the rows to what has to happen. Safe code, and it does nothing itself.
+;
+; Each row has the number of what it stands for, wherever it went. So a name that is different now is a move, a row that is
+; there twice is a copy, and one that is nowhere any more is something to remove.
+(deftype Noun [path (Array Byte) folder Bool])
+(deftype Listing [folder (Array Byte) was (Array Int) rows (Array Row)])      ; `was`: the numbers that were in it at first
+; what: 0 a new file, 1 a new folder, 2 a copy from there to there, 3 the same but the old one goes away, 4 remove
+(deftype Deed [what Int from (Array Byte) to (Array Byte)])
+(deftype Plan [deeds (Array Deed) wrong (Array Byte)])                       ; nothing may happen if `wrong` says something
+
+(defmodule Plan
+  (private name-of)
+
+  (sig in-folder (Fn [(Ref (Array Byte)) (Ref (Array Byte))] (Array Byte)))
+  (defn in-folder [folder name] (if (= (Array.length folder) 0) @name (join folder "/" name)))
+
+  ; The name in a row, without the / of a folder and without spaces around it.
+  (sig name-of (Fn [(Ref (Array Byte))] (Array Byte)))
+  (defn name-of [s]
+    (let [from 0 to (Array.length s)]
+      (do (while (and (< from to) (Byte.is-space @(Array.nth s from))) (set! from (+ from 1)))
+          (while (and (< from to) (or (Byte.is-space @(Array.nth s (- to 1))) (= @(Array.nth s (- to 1)) \/))) (set! to (- to 1)))
+          (String.slice s from to))))
+
+  (sig is-folder (Fn [(Ref (Array Byte))] Bool))
+  (defn is-folder [s] (> (String.find s &[\/] 0) 0))
+
+  (sig of (Fn [(Ref (Array Listing)) (Ref (Array Noun))] Plan))
+  (defn of [listings nouns]
+    (let [deeds (the (Array Deed) []) wrong (the (Array Byte) [])
+          stays (the (Array Int) [])                       ; what still is where it was
+          targets (the (Array (Array Byte)) []) has (fn [list s] (Array.reduce list false (fn [yes x] (or yes (String.= x s)))))]
+      (do (foreach [l listings]
+            (foreach [r (Listing.rows l)]
+              (let [name (name-of (Row.text r)) path (in-folder (Listing.folder l) &name) tag @(Row.tag r)]
+                (when (> (Array.length &name) 0)
+                  (do (cond (>= (String.find &name &[\/] 0) 0) (set! wrong (join "a name cannot have a / inside: " &name))
+                            (or (String.= &name &[\.]) (String.= &name &[\. \.])) (set! wrong (join "that is no name: " &name))
+                            (has &targets &path) (set! wrong (join "there would be two of " &path))
+                            ())
+                      (set! targets (Array.push-back targets @&path))
+                      (cond (< tag 0) (set! deeds (Array.push-back deeds (Deed.init (if (is-folder (Row.text r)) 1 0) [] path)))
+                            (String.= &path (Noun.path (Array.nth nouns tag))) (set! stays (Array.push-back stays tag))
+                            (set! deeds (Array.push-back deeds (Deed.init 2 @(Noun.path (Array.nth nouns tag)) path)))))))))
+          ; What is gone from where it was: the first copy of it is a move.
+          (foreach [l listings]
+            (foreach [tag (Listing.was l)]
+              (when (not (Array.reduce &stays false (fn [yes s] (or yes (= @s @tag)))))
+                (let [path (Noun.path (Array.nth nouns @tag)) i 0 n (Array.length &deeds)]
+                  (do (while (and (< i n) (not (and (= @(Deed.what (Array.nth &deeds i)) 2) (String.= (Deed.from (Array.nth &deeds i)) path)))) (set! i (+ i 1)))
+                      (if (< i n)
+                        (Deed.set-what! (Array.nth &deeds i) 3)
+                        (set! deeds (Array.push-back deeds (Deed.init 4 @path [])))))))))
+          ; A folder cannot go into itself.
+          (foreach [d &deeds]
+            (when (and (is @(Deed.what d) 2 3) (String.at (Deed.to d) 0 &(join (Deed.from d) "/")))
+              (set! wrong (join "this cannot go into itself: " (Deed.from d)))))
+          (Plan.init deeds wrong))))
+
+  ; One of them for a person.
+  (sig tell (Fn [(Ref Deed)] (Array Byte)))
+  (defn tell [d]
+    (let [what @(Deed.what d)]
+      (cond (= what 0) (join "new     " (Deed.to d))
+            (= what 1) (join "new     " (Deed.to d) "/")
+            (= what 2) (join "copy    " (Deed.from d) "  to  " (Deed.to d))
+            (= what 3) (join "move    " (Deed.from d) "  to  " (Deed.to d))
+            (join "remove  " (Deed.from d))))))

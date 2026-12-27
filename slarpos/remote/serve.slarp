@@ -3,11 +3,12 @@
 (use OS)
 
 ; One connection. `waiting` was not sent yet, and is only used while a program runs. `scratch` is a folder of this connection.
-(deftype Line [in End.End out End.End link Link open Bool spoke Int scratch (Array Byte)])
+; `door` is where the desktop hears of somebody new, and `desk` is what this connection has with it.
+(deftype Line [in End.End out End.End link Link open Bool spoke Int scratch (Array Byte) door End.End desk (Maybe End.End)])
 
 (defmodule Session
   (private str push-all say say-data done refused deny Asked ask pull-in take prove path-in parents do-put do-get do-list do-make
-           remove-all do-scratch do-info do-apps do-kill Flow do-run running answer)
+           remove-all do-scratch do-info do-apps do-kill do-desk greet Flow do-run running answer)
 
   (sig str (Fn [(Ptr Byte)] (Array Byte)))
   (defn str [s] (String.from-cstr s))
@@ -102,8 +103,8 @@
   (private other-version)
 
   ; Does the other side have the key? The agent does not say more before it heard the answer to its first message.
-  (sig prove (Fn [End.End End.End (Ref (Array Byte))] (Maybe Line)))
-  (defn prove [in out key]
+  (sig prove (Fn [End.End End.End End.End (Ref (Array Byte))] (Maybe Line)))
+  (defn prove [in out door key]
     (let [until (+ (Clock.now) Proto.patience)]
       (match (take &in until)
         (Maybe.Nothing) (Maybe.Nothing)
@@ -122,7 +123,7 @@
                   (Maybe.Nothing)
                   ; Its first frames may have come in the same piece.
                   (let [link (Link.feed (Hello.session-link key &a &b) &(String.slice &s Hello.proof-size (Array.length &s)))]
-                    (Maybe.Just (Line.init in out link true (Clock.now) (str ""))))))))))))
+                    (Maybe.Just (Line.init in out link true (Clock.now) (str "") door (the (Maybe End.End) (Maybe.Nothing)))))))))))))
 
   ; The proof, and what came with it.
   (sig take-proof (Fn [(Ref End.End) Int] (Maybe (Array Byte))))
@@ -247,6 +248,47 @@
              (Apps.stop apps id))
       (Result.Ok _) (done line 0 (str ""))
       (Result.Err why) (refused line (str (match-ref &why (Problem.Missing) "there is no app with that id" _ (because &why))))))
+
+  ; ------------------------------------------------------------ the desktop
+
+  ; Come in at the desktop, if this connection did not do that yet. False if there is none.
+  (sig greet (Fn [Line] Line))
+  (defn greet [line0]
+    (let [line line0 has (match-ref (Line.desk &line) (Maybe.Just _) true (Maybe.Nothing) false)]
+      (do (when (not has)
+            (match (End.channel)
+              (Result.Err _) ()
+              (Result.Ok ends) (match ends
+                                 (End.Ends.Both ours theirs)
+                                 (match (End.send-by (Line.door &line) &(str "somebody") (End.gift &theirs) (+ (Clock.now) 1000000))
+                                   (Result.Ok _) (do (replace! (Line.desk &line) (Maybe.Just ours)) ())
+                                   (Result.Err _) ()))))
+          line)))
+
+  ; Pass on one question and its answer. A person may have to give that, so it can take long: meanwhile the agent hears that this side is here,
+  ; and the desktop hears when the agent is not.
+  (sig do-desk (Fn [Line (Ref (Array Byte))] Line))
+  (defn do-desk [line0 payload]
+    (let [had (match-ref (Line.desk &line0) (Maybe.Just _) true (Maybe.Nothing) false) line (greet line0) got (str "") going true asked (match-ref (Line.desk &line) (Maybe.Just e) (push-all e &(Door.frame payload) (+ (Clock.now) 10000000)) (Maybe.Nothing) false)]
+      (do (when (not asked) (set! going false))
+          (while (and going @(Line.open &line))
+            (let [list [(End.watch (Line.in &line))] list (match-ref (Line.desk &line) (Maybe.Just e) (Array.push-back list (End.watch e)) (Maybe.Nothing) list) what (Watch.any &list (+ @(Line.spoke &line) Proto.quiet))]
+              (match what
+                (Maybe.Nothing) (say &line Proto.here &(str ""))
+                (Maybe.Just i)
+                (if (= i 0)
+                  (set! line (pull-in line))
+                  (match (match-ref (Line.desk &line) (Maybe.Just e) (End.pull e (+ (Clock.now) 1000000)) (Maybe.Nothing) (Result.Err (Problem.Closed)))
+                    (Result.Err why) (when (not (is-late &why)) (set! going false))
+                    (Result.Ok s) (if (= (Array.length &s) 0)
+                                    (set! going false)
+                                    (do (set! got (String.append got &s)) (when (/= (Door.whole &got) 0) (set! going false)))))))))
+          (let [n (Door.whole &got)]
+            (if (< n 5)
+              (do (replace! (Line.desk &line) (Maybe.Nothing))
+                  (refused &line (str (if (or had asked) "the desktop ended, or sent you away" "there is no desktop on the screen now"))))
+              (do (say-data &line &(String.slice &got 5 n)) (done &line (Byte.to-int @(Array.nth &got 4)) (str "")))))
+          line)))
 
   ; ------------------------------------------------------------ run a program
 
@@ -425,15 +467,16 @@
                 (= type Proto.apps) (do-apps &line (Gives.Rights.apps rights))
                 (= type Proto.kill) (do-kill &line (Gives.Rights.apps rights) &texts)
                 (= type Proto.info) (do-info &line all)
+                (= type Proto.desk) (set! line (do-desk line &payload))
                 ; These crossed the end of what they were for.
                 (or (= type Proto.input) (or (= type Proto.stop) (= type Proto.data))) ()
                 (refused &line (str "this session does not know that")))
           line)))
 
   ; Do what the one at the other side of these asks, if it has the key. False if it has not.
-  (sig run (Fn [(Ref Gives.Rights) End.End End.End (Ref (Array Byte))] Bool))
-  (defn run [rights in out key]
-    (match (prove in out key)
+  (sig run (Fn [(Ref Gives.Rights) End.End End.End End.End (Ref (Array Byte))] Bool))
+  (defn run [rights in out door key]
+    (match (prove in out door key)
       (Maybe.Nothing) false
       (Maybe.Just proved)
       (let [line proved]

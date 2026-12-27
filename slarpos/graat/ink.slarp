@@ -1,0 +1,78 @@
+; From the shape of a letter to how much of each pixel it covers. Safe code.
+;
+; Each line of the shape says for the pixels that it crosses how much of them is to its right. The sum of that along a row
+; is the coverage, so nothing has to be sorted. Parts that lie over each other count once, as long as they turn the same way.
+(defmodule Ink
+  (private edge curve)
+
+  ; `sum` has a number more in each row than there are pixels.
+  (sig edge (Fn [(Ref (Array Float64)) Int Int Float64 Float64 Float64 Float64] Unit))
+  (defn edge [sum w h x0 y0 x1 y1]
+    (when (/= y0 y1)
+      (let [down (< y0 y1) dir (if down 1.0 -1.0) top (if down y0 y1) bottom (if down y1 y0) x-top (if down x0 x1)
+            slope (/ (- x1 x0) (- y1 y0)) limit (cast Float64 w)
+            row (cast Int (if (< top 0.0) 0.0 top)) end (cast Float64 h)
+            keep (fn [x] (cond (< x 0.0) 0.0 (> x limit) limit x))]
+        (while (and (< row h) (< (cast Float64 row) bottom))
+          (let [y (cast Float64 row)
+                from (if (> top y) top y) to (if (< bottom (+ y 1.0)) bottom (+ y 1.0)) part (* dir (- to from))
+                xa (keep (+ x-top (* (- from top) slope))) xb (keep (+ x-top (* (- to top) slope)))
+                left (if (< xa xb) xa xb) right (if (< xa xb) xb xa)
+                first (cast Int left) last (cast Int right) base (* row (+ w 2))
+                add (fn [i v] (Array.aset! sum (+ base i) (+ @(Array.nth sum (+ base i)) v)))]
+            (do (when (> part 0.0) ())
+                (if (= first last)
+                  (let [middle (- (/ (+ left right) 2.0) (cast Float64 first))]
+                    (do (add first (* part (- 1.0 middle))) (add (+ first 1) (* part middle))))
+                  ; It crosses more pixels: each gets what lies to the right of the line there.
+                  (let [per (/ part (- right left)) i first before 0.0]
+                    (do (while (<= i last)
+                          (let [x (cast Float64 i) a (if (> left x) left x) b (if (< right (+ x 1.0)) right (+ x 1.0))
+                                long (- b a) share (* per long) middle (- (/ (+ a b) 2.0) x)]
+                            (do (add i (* share (- 1.0 middle)))
+                                (add (+ i 1) (* share middle))
+                                (set! i (+ i 1)))))
+                        ())))
+                (set! row (+ row 1))))))))
+
+  (sig curve (Fn [(Ref (Array Float64)) Int Int Float64 Float64 Float64 Float64 Float64 Float64] Unit))
+  (defn curve [sum w h x0 y0 cx cy x1 y1]
+    (let [bend (+ (abs (- (+ x0 x1) (* 2.0 cx))) (abs (- (+ y0 y1) (* 2.0 cy))))
+          steps (cond (< bend 0.5) 2 (< bend 4.0) 4 (< bend 40.0) 8 16) px x0 py y0]
+      (for [i 1 (+ steps 1)]
+        (let [t (/ (cast Float64 i) (cast Float64 steps)) u (- 1.0 t)
+              x (+ (* (* u u) x0) (+ (* (* 2.0 (* u t)) cx) (* (* t t) x1)))
+              y (+ (* (* u u) y0) (+ (* (* 2.0 (* u t)) cy) (* (* t t) y1)))]
+          (do (edge sum w h px py x y) (set! px x) (set! py y))))))
+
+  (sig abs (Fn [Float64] Float64))
+  (defn abs [x] (if (< x 0.0) (- 0.0 x) x))
+
+  ; The letter in a box of w by h pixels, 0 to 255 for each. A font unit is `scale` pixels, and the point 0 0 of the
+  ; letter comes at x and y in the box, where y goes down.
+  (sig draw (Fn [(Ref Outline) Float64 Float64 Float64 Int Int] (Array Byte)))
+  (defn draw [o scale x y w h]
+    (let [sum (Array.map &(Array.range 0 (* (+ w 2) h)) (fn [i] 0.0)) xs (Outline.xs o) ys (Outline.ys o) on (Outline.on o)
+          px (fn [i] (+ x (* scale @(Array.nth xs i)))) py (fn [i] (- y (* scale @(Array.nth ys i))))
+          first 0 all (the (Array Byte) [])]
+      (do (foreach [end (Outline.ends o)]
+            (let [n (- @end first) base first at (fn [i] (+ base (mod i n))) start 0]
+              (do (while (and (< start n) (not @(Array.nth on (+ base start)))) (set! start (+ start 1)))
+                  (when (and (> n 1) (< start n))          ; a line without any point on it does not exist in Graat
+                    (let [ax (px (at start)) ay (py (at start)) i 1]
+                      (while (<= i n)
+                        (let [p (at (+ start i))]
+                          (if @(Array.nth on p)
+                            (do (edge &sum w h ax ay (px p) (py p)) (set! ax (px p)) (set! ay (py p)) (set! i (+ i 1)))
+                            (let [q (at (+ (+ start i) 1)) real @(Array.nth on q)
+                                  bx (if real (px q) (/ (+ (px p) (px q)) 2.0)) by (if real (py q) (/ (+ (py p) (py q)) 2.0))]
+                              (do (curve &sum w h ax ay (px p) (py p) bx by)
+                                  (set! ax bx) (set! ay by)
+                                  (set! i (+ i (if real 2 1))))))))))
+                  (set! first @end))))
+          (for [row 0 h]
+            (let [cover 0.0 base (* row (+ w 2))]
+              (for [i 0 w]
+                (do (set! cover (+ cover @(Array.nth &sum (+ base i))))
+                    (let [c (abs cover)] (set! all (Array.push-back all (cast Byte (cast Int (* 255.0 (if (> c 1.0) 1.0 c)))))))))))
+          all))))

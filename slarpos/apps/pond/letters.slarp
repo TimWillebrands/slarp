@@ -1,0 +1,71 @@
+; The letters of Graat at one size, each made when it is needed first. Safe code.
+;
+; A cell is half as wide as it is high. Heights that all letters share, such as the top of an x, are moved to whole pixels:
+; else each row of text would have a grey line there.
+(deftype Letters [faces (Array Face)                 ; light, regular and bold
+                  w Int h Int
+                  names (Array Int) places (Array Int)     ; which letter is where in the sheet: a table with a hash
+                  sheet (Array Byte) used Int])
+
+(defmodule Letters
+  (private slots room fit place)
+  (def light 0) (def regular 1) (def bold 2)
+  (def slots 2048)
+  (def room 700)                                           ; so many letters fit in the sheet
+
+  (sig make (Fn [(Array Face) Int] Letters))
+  (defn make [faces h0]
+    (let [h (* 2 (/ h0 2)) w (/ h 2)]
+      (Letters.init faces w h (Array.map &(Array.range 0 slots) (fn [i] -1)) (Array.map &(Array.range 0 slots) (fn [i] 0))
+                    (Array.map &(Array.range 0 (* room (* w h))) (fn [i] 0u8)) 0)))
+
+  ; Another height in font units, so that the base line, the top of an x and that of a capital are whole pixels.
+  (sig fit (Fn [Float64 Float64] Float64))
+  (defn fit [y scale]
+    (let [whole (fn [v] (/ (cast Float64 (cast Int (+ (* v scale) 0.6))) scale)) x (whole 472.0) cap (whole 731.0)]
+      (cond (<= y 0.0) y
+            (<= y 472.0) (/ (* y x) 472.0)
+            (<= y 731.0) (+ x (/ (* (- y 472.0) (- cap x)) 259.0))
+            (+ cap (- y 731.0)))))
+
+  ; Where in the sheet this letter begins.
+  (sig place (Fn [(Ref Letters) Int Int] Int))
+  (defn place [l code weight]
+    (let [name (+ (* code 4) weight) i (mod (* name 40503) slots) size (* @(Letters.w l) @(Letters.h l))]
+      (do (while (and (/= @(Array.nth (Letters.names l) i) name) (/= @(Array.nth (Letters.names l) i) -1)) (set! i (mod (+ i 1) slots)))
+          (if (= @(Array.nth (Letters.names l) i) name)
+            @(Array.nth (Letters.places l) i)
+            (do (when (= @(Letters.used l) room)           ; full: start again
+                  (do (for [j 0 slots] (Array.aset! (Letters.names l) j -1)) (Letters.set-used! l 0) (set! i (mod (* name 40503) slots))))
+                (let [from (* @(Letters.used l) size) h @(Letters.h l) scale (/ (cast Float64 h) 1000.0)
+                      face (Array.nth (Letters.faces l) (Int.min weight (- (Array.length (Letters.faces l)) 1)))
+                      o (Face.outline face (Face.glyph face code))
+                      ; What is drawn to fill the cell has to do that exactly, so it is not moved.
+                      whole (or (and (>= code 0x2500) (< code 0x25A0)) (and (>= code 0xE0B0) (< code 0xE0C0)))
+                      o (if whole o (let [ys (Array.map (Outline.ys &o) (fn [y] (fit @y scale)))] (Outline.set-ys o ys)))
+                      base (if whole (* 770.0 scale) (cast Float64 (cast Int (+ (* 770.0 scale) 0.5))))
+                      ink (Ink.draw &o scale 0.0 base @(Letters.w l) h)]
+                  (do (for [j 0 size] (Array.aset! (Letters.sheet l) (+ from j) @(Array.nth &ink j)))
+                      (Array.aset! (Letters.names l) i name)
+                      (Array.aset! (Letters.places l) i from)
+                      (Letters.set-used! l (+ @(Letters.used l) 1))
+                      from)))))))
+
+  ; One letter, with the top left of its cell there.
+  (sig put! (Fn [(Ref Letters) (Ref Canvas) Int Int Int Int Int] Unit))
+  (defn put! [l c x y code weight colour]
+    (when (/= code 32) (do (Canvas.note! c x y code colour) (Canvas.stamp! c (Letters.sheet l) (place l code weight) x y @(Letters.w l) @(Letters.h l) colour))))
+
+  ; A text. Gives the x behind it.
+  (sig write! (Fn [(Ref Letters) (Ref Canvas) Int Int (Ref (Array Byte)) Int Int] Int))
+  (defn write! [l c x y text weight colour]
+    (let [w @(Letters.w l) n (Array.length text)]
+      (do (for [i 0 n] (put! l c (+ x (* i w)) y (Byte.to-int @(Array.nth text i)) weight colour)) (+ x (* n w)))))
+
+  ; Large letters, of so many pixels high. They are not kept.
+  (sig large! (Fn [(Ref Letters) (Ref Canvas) Int Int (Ref (Array Byte)) Int Int Int] Unit))
+  (defn large! [l c x y text h weight colour]
+    (let [face (Array.nth (Letters.faces l) weight) scale (/ (cast Float64 h) 1000.0) w (/ h 2)]
+      (for [i 0 (Array.length text)]
+        (let [ink (Ink.draw &(Face.outline face (Face.glyph face (Byte.to-int @(Array.nth text i)))) scale 0.0 (* 770.0 scale) w h)]
+          (Canvas.stamp! c &ink 0 (+ x (* i w)) y w h colour))))))

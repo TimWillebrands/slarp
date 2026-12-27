@@ -1,0 +1,88 @@
+; A picture as a PNG. Safe code. It is made for pictures of a screen: long pieces of one colour, and rows that look like the
+; one above. For a photo others make smaller files.
+(include-safe "bits.slarp")
+
+(deftype PngBits [out (Array Byte) hold Int count Int])      ; bits that make no whole byte yet
+
+(defmodule Png
+  (private word turned bits! literal pair crc-table crc chunk adler deflate same)
+
+  ; n in 4 bytes, the highest first.
+  (sig word (Fn [Int] (Array Byte)))
+  (defn word [n] (Array.map &(Array.range 0 4) (fn [i] (cast Byte (bit-and (bit-shift-right n (- 24 (* 8 @i))) 255)))))
+
+  (sig turned (Fn [Int Int] Int))
+  (defn turned [code n] (let [out 0 c code] (do (for [i 0 n] (do (set! out (bit-or (bit-shift-left out 1) (bit-and c 1))) (set! c (bit-shift-right c 1)))) out)))
+
+  ; Add the n low bits of v, the lowest first.
+  (sig bits! (Fn [PngBits Int Int] PngBits))
+  (defn bits! [b0 v n]
+    (let [b b0 hold (bit-or @(PngBits.hold &b) (bit-shift-left v @(PngBits.count &b))) count (+ @(PngBits.count &b) n) out (replace! (PngBits.out &b) (the (Array Byte) []))]
+      (do (while (>= count 8) (do (set! out (Array.push-back out (cast Byte (bit-and hold 255)))) (set! hold (bit-shift-right hold 8)) (set! count (- count 8))))
+          (PngBits.init out hold count))))
+
+  ; The codes that everybody knows, of RFC 1951: no table has to go along.
+  (sig literal (Fn [PngBits Int] PngBits))
+  (defn literal [b c]
+    (cond (< c 144) (bits! b (turned (+ 0x30 c) 8) 8)
+          (< c 256) (bits! b (turned (+ 0x190 (- c 144)) 9) 9)
+          (< c 280) (bits! b (turned (- c 256) 7) 7)
+          (bits! b (turned (+ 0xC0 (- c 280)) 8) 8)))
+
+  ; `n` bytes that are the same as those `far` bytes back.
+  (sig pair (Fn [PngBits Int Int] PngBits))
+  (defn pair [b n far]
+    (let [k (- n 3) d (- far 1) extra 0 code 0]
+      (let [b1 (cond (= n 258) (literal b 285)
+                     (< k 8) (literal b (+ 257 k))
+                     (do (set! extra 1)
+                         (while (>= k (bit-shift-left 8 extra)) (set! extra (+ extra 1)))
+                         (bits! (literal b (+ (+ 257 (* 4 (+ extra 1))) (- (bit-shift-right k extra) 4))) (bit-and k (- (bit-shift-left 1 extra) 1)) extra)))]
+        (if (< d 4)
+          (bits! b1 (turned d 5) 5)
+          (do (set! extra 1)
+              (while (>= d (bit-shift-left 4 extra)) (set! extra (+ extra 1)))
+              (set! code (+ (* 2 (+ extra 1)) (- (bit-shift-right d extra) 2)))
+              (bits! (bits! b1 (turned code 5) 5) (bit-and d (- (bit-shift-left 1 extra) 1)) extra))))))
+
+  ; How many bytes from i on are the same as those `far` back, up to 258.
+  (sig same (Fn [(Ref (Array Byte)) Int Int] Int))
+  (defn same [s i far]
+    (if (< i far) 0
+      (let [n 0 most (Int.min 258 (- (Array.length s) i))] (do (while (and (< n most) (= @(Array.nth s (+ i n)) @(Array.nth s (- (+ i n) far)))) (set! n (+ n 1))) n))))
+
+  ; Looks at the pixel before it, at the row above, and at the last place that began with the same 6 bytes.
+  (sig deflate (Fn [(Ref (Array Byte)) Int] (Array Byte)))
+  (defn deflate [s row]
+    (let [b (bits! (PngBits.init [120u8 1u8] 0 0) 3 3) i 0 n (Array.length s) last (Array.map &(Array.range 0 65536) (fn [k] -40000))
+          name (fn [k] (let [h 0] (do (for [j k (+ k 6)] (set! h (bit-and (+ (* h 131) (cast Int @(Array.nth s j))) 0xFFFFFFFF))) (bit-and (bit-shift-right (* h 40503) 12) 65535))))]
+      (do (while (< i n)
+            (let [a (same s i 3) c (same s i row) here (if (< (+ i 6) n) (name i) -1) back (if (< here 0) 0 (- i @(Array.nth &last here)))
+                  d (if (and (> back 0) (<= back 32768)) (same s i back) 0) best (Int.max a (Int.max c d))]
+              (do (when (>= here 0) (Array.aset! &last here i))
+                  (if (< best 3)
+                    (do (set! b (literal b (cast Int @(Array.nth s i)))) (set! i (+ i 1)))
+                    (do (set! b (pair b best (cond (= best a) 3 (= best c) row back))) (set! i (+ i best)))))))
+          (set! b (literal b 256))
+          (set! b (bits! b 0 7))
+          (String.append (replace! (PngBits.out &b) (the (Array Byte) [])) &(word (adler s))))))
+
+  (sig adler (Fn [(Ref (Array Byte))] Int))
+  (defn adler [s] (let [a 1 b 0] (do (foreach [c s] (do (set! a (mod (+ a (cast Int @c)) 65521)) (set! b (mod (+ b a) 65521)))) (bit-or (bit-shift-left b 16) a))))
+
+  (sig crc-table (Fn [] (Array Int)))
+  (defn crc-table []
+    (Array.map &(Array.range 0 256) (fn [i] (let [c @i] (do (for [k 0 8] (set! c (if (= (bit-and c 1) 1) (bit-xor 0xEDB88320 (bit-shift-right c 1)) (bit-shift-right c 1)))) c)))))
+  (sig crc (Fn [(Ref (Array Byte))] Int))
+  (defn crc [s]
+    (let [table (crc-table) c 0xFFFFFFFF] (do (foreach [b s] (set! c (bit-xor @(Array.nth &table (bit-and (bit-xor c (cast Int @b)) 255)) (bit-shift-right c 8)))) (bit-xor c 0xFFFFFFFF))))
+  (sig chunk (Fn [(Array Byte) (Ptr Byte) (Ref (Array Byte))] (Array Byte)))
+  (defn chunk [out name data]
+    (let [body (String.append (String.from-cstr name) data)] (String.append (String.append (String.append out &(word (Array.length data))) &body) &(word (crc &body)))))
+
+  ; w by h pixels, of 3 bytes each.
+  (sig of (Fn [(Ref (Array Byte)) Int Int] (Array Byte)))
+  (defn of [rgb w h]
+    (let [rows (the (Array Byte) []) head (String.append (String.append (word w) &(word h)) &[8u8 2u8 0u8 0u8 0u8])]
+      (do (for [y 0 h] (do (set! rows (Array.push-back rows 0u8)) (for [i (* y (* 3 w)) (* (+ y 1) (* 3 w))] (set! rows (Array.push-back rows @(Array.nth rgb i))))))
+          (chunk (chunk (chunk [137u8 80u8 78u8 71u8 13u8 10u8 26u8 10u8] "IHDR" &head) "IDAT" &(deflate &rows (+ 1 (* 3 w)))) "IEND" &(the (Array Byte) []))))))

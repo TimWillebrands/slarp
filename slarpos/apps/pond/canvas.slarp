@@ -1,0 +1,152 @@
+; A picture to draw on: 0xRRGGBB for each pixel. All of it goes through a frame, and what falls outside is not drawn. Safe code.
+(deftype Canvas [px (Array UInt32) w Int h Int
+                 x0 Int y0 Int x1 Int y1 Int           ; the frame: from x0 and y0 up to, not including, x1 and y1
+                 ; Which letters are in it, for a screen that has only letters: a cell for each, of cw by ch pixels, with the code,
+                 ; its colour and that of the paper. 0 where there is no letter.
+                 cells (Array Int) cw Int ch Int])
+
+(defmodule Canvas
+  (private corner tone utf colour-of as-seen)
+
+  (sig make (Fn [Int Int Int Int] Canvas))
+  (defn make [w h cw ch]
+    (Canvas.init (Array.map &(Array.range 0 (* w h)) (fn [i] 0u32)) w h 0 0 w h
+                 (Array.map &(Array.range 0 (* (/ w cw) (/ h ch))) (fn [i] 0)) cw ch))
+
+  ; From now on only in here.
+  (sig frame! (Fn [(Ref Canvas) Int Int Int Int] Unit))
+  (defn frame! [c x y w h]
+    (do (Canvas.set-x0! c (Int.max 0 x)) (Canvas.set-y0! c (Int.max 0 y))
+        (Canvas.set-x1! c (Int.min @(Canvas.w c) (+ x w))) (Canvas.set-y1! c (Int.min @(Canvas.h c) (+ y h)))))
+  (sig all! (Fn [(Ref Canvas)] Unit))
+  (defn all! [c] (frame! c 0 0 @(Canvas.w c) @(Canvas.h c)))
+
+  ; Between two colours: 0 is the first, 255 the second.
+  (sig mix (Fn [Int Int Int] Int))
+  (defn mix [a b part]
+    (let [p (+ part (bit-shift-right part 7)) q (- 256 p)      ; 0 to 256, so that both ends are exact
+          rb (bit-and (bit-shift-right (+ (* (bit-and a 0xFF00FF) q) (* (bit-and b 0xFF00FF) p)) 8) 0xFF00FF)
+          g (bit-and (bit-shift-right (+ (* (bit-and a 0x00FF00) q) (* (bit-and b 0x00FF00) p)) 8) 0x00FF00)]
+      (bit-or rb g)))
+
+  ; One pixel, covered for so much of 255.
+  (sig dot! (Fn [(Ref Canvas) Int Int Int Int] Unit))
+  (defn dot! [c x y colour part]
+    (when (and (and (>= x @(Canvas.x0 c)) (< x @(Canvas.x1 c))) (and (and (>= y @(Canvas.y0 c)) (< y @(Canvas.y1 c))) (> part 0)))
+      (let [i (+ (* y @(Canvas.w c)) x)]
+        (Array.aset! (Canvas.px c) i
+          (cast UInt32 (if (>= part 255) colour (mix (cast Int @(Array.nth (Canvas.px c) i)) colour part)))))))
+
+  (sig fill! (Fn [(Ref Canvas) Int Int Int Int Int] Unit))
+  (defn fill! [c x y w h colour]
+    (let [left (Int.max x @(Canvas.x0 c)) right (Int.min (+ x w) @(Canvas.x1 c)) wide @(Canvas.w c) k (cast UInt32 colour) px (Canvas.px c)]
+      (for [j (Int.max y @(Canvas.y0 c)) (Int.min (+ y h) @(Canvas.y1 c))]
+        (let [row (* j wide)] (for [i left right] (Array.aset! px (+ row i) k))))))
+
+  ; How much of a pixel lies in a circle around 0 0: the pixel goes from i and j on, and is cut in 4 by 4.
+  (sig corner (Fn [Int Int Int] Int))
+  (defn corner [i j r]
+    (let [n 0 rr (* 64 (* r r))]
+      (do (for [a 0 4] (for [b 0 4]
+            (let [x (+ (* 8 i) (+ 1 (* 2 a))) y (+ (* 8 j) (+ 1 (* 2 b)))] (when (<= (+ (* x x) (* y y)) rr) (set! n (+ n 1))))))
+          (/ (* n 255) 16))))
+
+  ; A box with round corners.
+  (sig round! (Fn [(Ref Canvas) Int Int Int Int Int Int] Unit))
+  (defn round! [c x y w h r0 colour]
+    (let [r (Int.min r0 (Int.min (/ w 2) (/ h 2)))]
+      (do (fill! c x (+ y r) w (- h (* 2 r)) colour)
+          (fill! c (+ x r) y (- w (* 2 r)) r colour)
+          (fill! c (+ x r) (- (+ y h) r) (- w (* 2 r)) r colour)
+          (for [j 0 r] (for [i 0 r]
+            (let [part (corner i j r) left (- (- (+ x r) 1) i) right (+ (- (+ x w) r) i) up (- (- (+ y r) 1) j) down (+ (- (+ y h) r) j)]
+              (when (> part 0)
+                (do (dot! c left up colour part) (dot! c right up colour part) (dot! c left down colour part) (dot! c right down colour part)))))))))
+
+  ; A letter: `cover` has w by h numbers from `from` on, how much of each pixel it takes.
+  (sig stamp! (Fn [(Ref Canvas) (Ref (Array Byte)) Int Int Int Int Int Int] Unit))
+  (defn stamp! [c cover from x y w h colour]
+    (for [j (Int.max 0 (- @(Canvas.y0 c) y)) (Int.min h (- @(Canvas.y1 c) y))]
+      (for [i (Int.max 0 (- @(Canvas.x0 c) x)) (Int.min w (- @(Canvas.x1 c) x))]
+        (let [part (cast Int @(Array.nth cover (+ from (+ (* j w) i))))]
+          (when (> part 0) (dot! c (+ x i) (+ y j) colour part))))))
+
+  ; ---- the same in letters, for a terminal somewhere else
+
+  ; A letter comes here, on the paper that is there now.
+  (sig note! (Fn [(Ref Canvas) Int Int Int Int] Unit))
+  (defn note! [c x y code ink]
+    (let [cw @(Canvas.cw c) ch @(Canvas.ch c) col (/ (+ x (/ cw 2)) cw) row (/ (+ y (/ ch 2)) ch) cols (/ @(Canvas.w c) cw) rows (/ @(Canvas.h c) ch)]
+      (when (and (and (>= x @(Canvas.x0 c)) (< x @(Canvas.x1 c))) (and (and (>= y @(Canvas.y0 c)) (< y @(Canvas.y1 c))) (and (< col cols) (< row rows))))
+        (Array.aset! (Canvas.cells c) (+ (* row cols) col)
+          (bit-or (bit-shift-left code 48) (bit-or (bit-shift-left ink 24) (cast Int @(Array.nth (Canvas.px c) (+ (* y @(Canvas.w c)) x)))))))))
+
+  ; No letters here any more: something else is drawn there.
+  (sig forget! (Fn [(Ref Canvas) Int Int Int Int] Unit))
+  (defn forget! [c x y w h]
+    (let [cw @(Canvas.cw c) ch @(Canvas.ch c) cols (/ @(Canvas.w c) cw) rows (/ @(Canvas.h c) ch) half (/ ch 2) wide (/ cw 2)]
+      (for [row 0 rows]
+        (let [my (+ (* row ch) half)]
+          (when (and (>= my y) (< my (+ y h)))
+            (for [col 0 cols] (let [mx (+ (* col cw) wide)] (when (and (>= mx x) (< mx (+ x w))) (Array.aset! (Canvas.cells c) (+ (* row cols) col) 0)))))))))
+
+  ; The colour of a piece of the picture, from some of its pixels.
+  (sig tone (Fn [(Ref Canvas) Int Int Int Int] Int))
+  (defn tone [c x y w h]
+    (let [r 0 g 0 b 0 n 0 j 1]
+      (do (while (< j h)
+            (let [i 1]
+              (do (while (< i w)
+                    (let [p (cast Int @(Array.nth (Canvas.px c) (+ (* (+ y j) @(Canvas.w c)) (+ x i))))]
+                      (do (set! r (+ r (bit-shift-right p 16))) (set! g (+ g (bit-and (bit-shift-right p 8) 255))) (set! b (+ b (bit-and p 255)))
+                          (set! n (+ n 1)) (set! i (+ i 3)))))
+                  (set! j (+ j 3)))))
+          (let [m (Int.max n 1)] (bit-or (bit-shift-left (/ r m) 16) (bit-or (bit-shift-left (/ g m) 8) (/ b m)))))))
+
+  ; The signs of the system are only in Graat. Elsewhere these come close.
+  (sig as-seen (Fn [Int] Int))
+  (defn as-seen [code]
+    (cond (= code 0xE100) 0xBB (= code 0xE101) 0xAB (= code 0xE102) 0x25A3 (= code 0xE103) 0x25A4 (= code 0xE104) 0x25B6 (= code 0xE105) 0x25F7 (= code 0xE106) 0x25CE
+          (>= code 0xE000) 0x25C6 (< code 32) 32 code))
+  (sig utf (Fn [(Array Byte) Int] (Array Byte)))
+  (defn utf [out code]
+    (let [put (fn [x] (cast Byte x))]
+      (cond (< code 0x80) (Array.push-back out (put code))
+            (< code 0x800) (Array.push-back (Array.push-back out (put (+ 0xC0 (bit-shift-right code 6)))) (put (+ 0x80 (bit-and code 63))))
+            (Array.push-back (Array.push-back (Array.push-back out (put (+ 0xE0 (bit-shift-right code 12)))) (put (+ 0x80 (bit-and (bit-shift-right code 6) 63)))) (put (+ 0x80 (bit-and code 63)))))))
+  (sig colour-of (Fn [(Array Byte) (Ptr Byte) Int] (Array Byte)))
+  (defn colour-of [out what c]
+    (let [s (String.append-cstr out what)]
+      (do (set! s (Array.push-back (String.append s &(Int.to-string (bit-shift-right c 16))) \;))
+          (set! s (Array.push-back (String.append s &(Int.to-string (bit-and (bit-shift-right c 8) 255))) \;))
+          (Array.push-back (String.append s &(Int.to-string (bit-and c 255))) \m))))
+
+  ; All of it for a terminal with 24 bits of colour. Where there is no letter, half a block has the colours of what is there: so even a
+  ; picture comes across, with very large pixels.
+  (sig letters (Fn [(Ref Canvas)] (Array Byte)))
+  (defn letters [c]
+    (let [cw @(Canvas.cw c) ch @(Canvas.ch c) cols (/ @(Canvas.w c) cw) rows (/ @(Canvas.h c) ch) half (/ ch 2) out (the (Array Byte) [])]
+      (do (for [row 0 rows]
+            (let [ink -1 paper -1]
+              (do (set! out (Array.push-back (String.append (String.append-cstr out "\e[") &(Int.to-string (+ row 1))) \H))
+                  (for [col 0 cols]
+                    (let [cell @(Array.nth (Canvas.cells c) (+ (* row cols) col)) code (bit-and (bit-shift-right cell 48) 0xFFFF) x (* col cw) y (* row ch)
+                          up (if (= code 0) (bit-and (tone c x y cw half) 0xFCFCFC) (bit-and (bit-shift-right cell 24) 0xFFFFFF))
+                          down (if (= code 0) (bit-and (tone c x (+ y half) cw half) 0xFCFCFC) (bit-and cell 0xFFFFFF)) flat (and (= code 0) (= up down))]
+                      (do (when (/= down paper) (do (set! out (colour-of out "\e[48;2;" down)) (set! paper down)))
+                          (when (and (not flat) (/= up ink)) (do (set! out (colour-of out "\e[38;2;" up)) (set! ink up)))
+                          (set! out (utf out (cond flat 32 (= code 0) 0x2580 (as-seen code)))))))
+                  (set! out (String.append-cstr out "\e[0m")))))
+          out)))
+
+  ; The picture as pieces of one colour: how many pixels, 1 to 255, and then red, green and blue.
+  (sig runs (Fn [(Ref Canvas)] (Array Byte)))
+  (defn runs [c]
+    (let [px (Canvas.px c) n (Array.length px) i 0 out (the (Array Byte) [])]
+      (do (while (< i n)
+            (let [p @(Array.nth px i) j (+ i 1) end (Int.min n (+ i 255)) v (cast Int p)]
+              (do (while (and (< j end) (= @(Array.nth px j) p)) (set! j (+ j 1)))
+                  (set! out (Array.push-back (Array.push-back (Array.push-back (Array.push-back out (cast Byte (- j i))) (cast Byte (bit-shift-right v 16)))
+                                                              (cast Byte (bit-and (bit-shift-right v 8) 255))) (cast Byte (bit-and v 255))))
+                  (set! i j))))
+          out))))
