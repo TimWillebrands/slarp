@@ -1,0 +1,101 @@
+; Draw letters with a round pen, for what Dosis does not have. Dosis is already a font of strokes with one width and
+; round ends, so what is drawn like this looks as if it belongs there. Safe code.
+
+; The middle of one stroke, from point to point. A single point is a dot.
+(deftype Line [xs (Array Float64) ys (Array Float64)])
+
+(defmodule Pen
+  (private root clean)
+
+  (def pi 3.141592653589793)
+  (sig sine (Fn [Float64] Float64))
+  (defn sine [angle]
+    (let [x angle]
+      (do (while (> x pi) (set! x (- x (* 2.0 pi))))
+          (while (< x (- 0.0 pi)) (set! x (+ x (* 2.0 pi))))
+          (let [term x sum x n 1.0]
+            (do (while (< n 24.0)
+                  (do (set! term (/ (* term (- 0.0 (* x x))) (* (+ n 1.0) (+ n 2.0))))
+                      (set! sum (+ sum term))
+                      (set! n (+ n 2.0))))
+                sum)))))
+  (sig cosine (Fn [Float64] Float64))
+  (defn cosine [x] (sine (+ x (/ pi 2.0))))
+  (sig root (Fn [Float64] Float64))
+  (defn root [x]
+    (if (<= x 0.0)
+      0.0
+      (let [r (if (> x 1.0) x 1.0)] (do (for [i 0 40] (set! r (/ (+ r (/ x r)) 2.0))) r))))
+
+  (sig start (Fn [Float64 Float64] Line))
+  (defn start [x y] (Line.init [x] [y]))
+
+  (sig to (Fn [Line Float64 Float64] Line))
+  (defn to [l0 x y]
+    (let [l l0 xs (replace! (Line.xs &l) []) ys (replace! (Line.ys &l) [])]
+      (Line.init (Array.push-back xs x) (Array.push-back ys y))))
+
+  ; Go on along a part of an ellipse: from this angle to that one, in quarter turns. 0 is to the right, 1 is up.
+  (sig around (Fn [Line Float64 Float64 Float64 Float64 Float64 Float64] Line))
+  (defn around [l0 cx cy rx ry from until]
+    (let [l l0]
+      (do (for [i 0 13]
+            (let [a (* (/ pi 2.0) (+ from (* (- until from) (/ (cast Float64 i) 12.0))))]
+              (set! l (to l (+ cx (* rx (cosine a))) (+ cy (* ry (sine a)))))))
+          l)))
+
+  ; Go on along a curve that is pulled by one point.
+  (sig bend (Fn [Line Float64 Float64 Float64 Float64] Line))
+  (defn bend [l0 cx cy x1 y1]
+    (let [l l0 n (Array.length (Line.xs &l)) x0 @(Array.nth (Line.xs &l) (- n 1)) y0 @(Array.nth (Line.ys &l) (- n 1))]
+      (do (for [i 1 17]
+            (let [t (/ (cast Float64 i) 16.0) u (- 1.0 t)
+                  at (fn [a c b] (+ (* (* u u) a) (+ (* (* 2.0 (* u t)) c) (* (* t t) b))))]
+              (set! l (to l (at x0 cx x1) (at y0 cy y1)))))
+          l)))
+
+  ; Without points that are on top of each other: those have no direction.
+  (sig clean (Fn [(Ref Line)] Line))
+  (defn clean [l]
+    (let [out (start @(Array.nth (Line.xs l) 0) @(Array.nth (Line.ys l) 0)) px @(Array.nth (Line.xs l) 0) py @(Array.nth (Line.ys l) 0)]
+      (do (for [i 1 (Array.length (Line.xs l))]
+            (let [x @(Array.nth (Line.xs l) i) y @(Array.nth (Line.ys l) i) dx (- x px) dy (- y py)]
+              (when (> (+ (* dx dx) (* dy dy)) 0.01) (do (set! out (to out x y)) (set! px x) (set! py y)))))
+          out)))
+
+  ; The shape of a stroke that is 2 * half wide, with a round end on both sides.
+  (sig stroke (Fn [(Ref Line) Float64] Outline))
+  (defn stroke [l half]
+    (let [c (clean l) xs (Line.xs &c) ys (Line.ys &c) n (Array.length xs) ox (the (Array Float64) []) oy (the (Array Float64) [])
+          ; The direction from point i to the next one.
+          dir (fn [i] (let [dx (- @(Array.nth xs (+ i 1)) @(Array.nth xs i)) dy (- @(Array.nth ys (+ i 1)) @(Array.nth ys i))
+                            long (root (+ (* dx dx) (* dy dy)))]
+                        (Spot.init (/ dx long) (/ dy long))))
+          first (if (= n 1) (Spot.init 1.0 0.0) (dir 0)) last (if (= n 1) first (dir (- n 2)))]
+      (do (for [pass 0 2]
+            (do (for [k 0 n]
+                  (let [i (if (= pass 0) k (- (- n 1) k)) s (if (= pass 0) 1.0 -1.0)
+                        a (if (= i 0) first (dir (- i 1))) b (if (= i (- n 1)) last (dir i))
+                        mx (+ @(Spot.x &a) @(Spot.x &b)) my (+ @(Spot.y &a) @(Spot.y &b)) len (root (+ (* mx mx) (* my my)))
+                        ux (/ mx len) uy (/ my len) cos (+ (* ux @(Spot.x &a)) (* uy @(Spot.y &a)))
+                        far (/ (* s half) (if (< cos 0.5) 0.5 cos))]
+                    (do (set! ox (Array.push-back ox (- @(Array.nth xs i) (* far uy))))
+                        (set! oy (Array.push-back oy (+ @(Array.nth ys i) (* far ux)))))))
+                ; Half a circle around the end.
+                (let [d (if (= pass 0) last first) s (if (= pass 0) half (- 0.0 half)) e (if (= pass 0) (- n 1) 0)
+                      ex @(Array.nth xs e) ey @(Array.nth ys e)]
+                  (for [j 1 12]
+                    (let [a (* pi (/ (cast Float64 j) 12.0)) c (cosine a) q (sine a)]
+                      (do (set! ox (Array.push-back ox (+ ex (* s (- (* q @(Spot.x &d)) (* c @(Spot.y &d)))))))
+                          (set! oy (Array.push-back oy (+ ey (* s (+ (* q @(Spot.y &d)) (* c @(Spot.x &d)))))))))))))
+          (let [count (Array.length &ox) on (Array.map &ox (fn [x] true))] (Outline.init ox oy on [count])))))
+
+  ; All of these strokes as one letter. They may lie over each other.
+  (sig strokes (Fn [(Ref (Array Line)) Float64] Outline))
+  (defn strokes [list half] (Array.reduce list (Face.none) (fn [all l] (Face.join all &(stroke l half) 0.0 0.0))))
+
+  ; A box from corner to corner, with sharp corners: these have to meet those of the next letter.
+  (sig box (Fn [Float64 Float64 Float64 Float64] Outline))
+  (defn box [x0 y0 x1 y1] (Outline.init [x0 x0 x1 x1] [y0 y1 y1 y0] [true true true true] [4])))
+
+(deftype Spot [x Float64 y Float64])

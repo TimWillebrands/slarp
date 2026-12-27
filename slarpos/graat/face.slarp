@@ -1,0 +1,238 @@
+; Read the letters of a TrueType font. This is safe code: a font is a file like any other, and a wrong one only gives
+; wrong letters or stops the program.
+;
+; Enough for Graat, and for a font with one variable axis, which is what Graat is made of. No hints and no kerning.
+
+; The shape of a letter: points in font units with y going up, and for each whether the line goes through it (`on`) or it
+; only pulls at a curve. `ends` has the number after the last point of each closed line.
+(deftype Outline [xs (Array Float64) ys (Array Float64) on (Array Bool) ends (Array Int)])
+
+(deftype Face [data (Array Byte) cmap Int glyf Int loca Int long Bool gvar Int glyphs Int])
+
+(defmodule Face
+  (private table piece simple shifts numbers packed between fill!)
+
+  (sig byte (Fn [(Ref (Array Byte)) Int] Int))
+  (defn byte [d at] (cast Int @(Array.nth d at)))
+  (sig u16 (Fn [(Ref (Array Byte)) Int] Int))
+  (defn u16 [d at] (+ (* 256 (byte d at)) (byte d (+ at 1))))
+  (sig i16 (Fn [(Ref (Array Byte)) Int] Int))
+  (defn i16 [d at] (let [n (u16 d at)] (if (> n 32767) (- n 65536) n)))
+  (sig u32 (Fn [(Ref (Array Byte)) Int] Int))
+  (defn u32 [d at] (+ (* 65536 (u16 d at)) (u16 d (+ at 2))))
+
+  (sig none (Fn [] Outline))
+  (defn none [] (Outline.init [] [] [] []))
+
+  ; Where the table with this name starts, or 0.
+  (sig table (Fn [(Ref (Array Byte)) (Ptr Byte)] Int))
+  (defn table [d name]
+    (let [found 0 tag (String.from-cstr name)]
+      (do (for [i 0 (u16 d 4)]
+            (when (String.at d (+ 12 (* 16 i)) &tag) (set! found (u32 d (+ 20 (* 16 i))))))
+          found)))
+
+  ; Nothing if this is not a font, or one without what is needed here.
+  (sig open (Fn [(Array Byte)] (Maybe Face)))
+  (defn open [d]
+    (if (or (< (Array.length &d) 200) (/= (u32 &d 0) 65536))
+      (Maybe.Nothing)
+      (let [cmap (table &d "cmap") glyf (table &d "glyf") loca (table &d "loca") head (table &d "head") maxp (table &d "maxp")
+            gvar (table &d "gvar") sub 0]
+        (if (or (or (= cmap 0) (= glyf 0)) (or (= loca 0) (or (= head 0) (= maxp 0))))
+          (Maybe.Nothing)
+          (do ; The first list of characters in format 4: a font for the screen always has one.
+              (for [i 0 (u16 &d (+ cmap 2))]
+                (let [at (+ cmap (u32 &d (+ cmap (+ 8 (* 8 i)))))]
+                  (when (and (= sub 0) (= (u16 &d at) 4)) (set! sub at))))
+              (if (= sub 0)
+                (Maybe.Nothing)
+                (let [long (/= (u16 &d (+ head 50)) 0) glyphs (u16 &d (+ maxp 4))]
+                  (Maybe.Just (Face.init d sub glyf loca long gvar glyphs)))))))))
+
+  ; The number of the letter for a character, 0 if the font does not have it.
+  (sig glyph (Fn [(Ref Face) Int] Int))
+  (defn glyph [f c]
+    (let [d (Face.data f) at @(Face.cmap f) double (u16 d (+ at 6)) i 0 found 0 ends (+ at 14) going true]
+      (do (while (and going (< i double))
+            (if (<= c (u16 d (+ ends i)))
+              (let [starts (+ ends (+ double 2)) start (u16 d (+ starts i)) deltas (+ starts double) offsets (+ deltas double)
+                    delta (u16 d (+ deltas i)) offset (u16 d (+ offsets i))]
+                (do (set! going false)
+                    (when (>= c start)
+                      (set! found (if (= offset 0)
+                                    (mod (+ c delta) 65536)
+                                    (let [g (u16 d (+ (+ (+ offsets i) offset) (* 2 (- c start))))]
+                                      (if (= g 0) 0 (mod (+ g delta) 65536))))))))
+              (set! i (+ i 2))))
+          found)))
+
+  ; Where the data of a letter starts, and where that of the next one does.
+  (sig piece (Fn [(Ref Face) Int] Int))
+  (defn piece [f g]
+    (let [d (Face.data f) at @(Face.loca f)]
+      (+ @(Face.glyf f) (if @(Face.long f) (u32 d (+ at (* 4 g))) (* 2 (u16 d (+ at (* 2 g))))))))
+
+  ; ---- how the points move with the axis
+
+  ; Numbers of points, packed: only the distance to the one before. An empty list is all points.
+  (deftype Packed (At [Int (Array Int)]))
+  (sig numbers (Fn [(Ref (Array Byte)) Int] Packed))
+  (defn numbers [d start]
+    (let [at start list (the (Array Int) []) n (byte d at) last 0]
+      (do (set! at (+ at 1))
+          (when (>= n 128) (do (set! n (+ (* 256 (- n 128)) (byte d at))) (set! at (+ at 1))))
+          (while (< (Array.length &list) n)
+            (let [run (byte d at) wide (>= run 128)]
+              (do (set! at (+ at 1))
+                  (for [i 0 (+ (mod run 128) 1)]
+                    (do (set! last (+ last (if wide (u16 d at) (byte d at))))
+                        (set! at (+ at (if wide 2 1)))
+                        (set! list (Array.push-back list last)))))))
+          (Packed.At at list))))
+
+  (sig packed (Fn [(Ref (Array Byte)) Int Int] Packed))
+  (defn packed [d start n]
+    (let [at start list (the (Array Int) [])]
+      (do (while (< (Array.length &list) n)
+            (let [run (byte d at) count (+ (mod run 64) 1)]
+              (do (set! at (+ at 1))
+                  (for [i 0 count]
+                    (cond (>= run 128) (set! list (Array.push-back list 0))
+                          (>= run 64) (do (set! list (Array.push-back list (i16 d at))) (set! at (+ at 2)))
+                          (let [b (byte d at)] (do (set! list (Array.push-back list (if (> b 127) (- b 256) b))) (set! at (+ at 1)))))))))
+          (Packed.At at list))))
+
+  ; How far each of n points moves from the lightest weight to the heaviest. `known` says which ones the font has a number for.
+  (deftype Moves [dx (Array Float64) dy (Array Float64) known (Array Bool)])
+  (sig shifts (Fn [(Ref Face) Int Int] Moves))
+  (defn shifts [f g n]
+    (let [d (Face.data f) at @(Face.gvar f)
+          dx (Array.map &(Array.range 0 n) (fn [i] 0.0)) dy @&dx known (Array.map &(Array.range 0 n) (fn [i] false))
+          long (/= (mod (u16 d (+ at 14)) 2) 0) offsets (+ at 20)
+          from (if long (u32 d (+ offsets (* 4 g))) (* 2 (u16 d (+ offsets (* 2 g)))))
+          to (if long (u32 d (+ offsets (* 4 (+ g 1)))) (* 2 (u16 d (+ offsets (* 2 (+ g 1))))))]
+      (do (when (> to from)
+            (let [start (+ (+ at (u32 d (+ at 16))) from) flags (u16 d start) data (+ start (u16 d (+ start 2)))
+                  index (u16 d (+ start 6)) own (/= (bit-and index 0x2000) 0)]
+              (when (or own (/= (bit-and flags 0x8000) 0))
+                (match (numbers d data)
+                  (Packed.At next which)
+                  (let [all (= (Array.length &which) 0) count (if all (+ n 4) (Array.length &which))]    ; 4 more, for how wide the letter is
+                    (match (packed d next count)
+                      (Packed.At next xs)
+                      (match (packed d next count)
+                        (Packed.At _ ys)
+                        (for [i 0 count]
+                          (let [p (if all i @(Array.nth &which i))]
+                            (when (< p n)
+                              (do (Array.aset! &dx p (cast Float64 @(Array.nth &xs i)))
+                                  (Array.aset! &dy p (cast Float64 @(Array.nth &ys i)))
+                                  (Array.aset! &known p true))))))))))))
+          (Moves.init dx dy known))))
+
+  ; A point without a number moves with the known ones next to it on the same line.
+  (sig between (Fn [Float64 Float64 Float64 Float64 Float64] Float64))
+  (defn between [v a b da db]
+    (let [low (if (< a b) a b) high (if (< a b) b a) dlow (if (< a b) da db) dhigh (if (< a b) db da)]
+      (cond (= a b) (if (= da db) da 0.0)
+            (<= v low) dlow
+            (>= v high) dhigh
+            (+ dlow (/ (* (- v low) (- dhigh dlow)) (- high low))))))
+
+  (sig fill! (Fn [(Ref Moves) (Ref Outline)] Unit))
+  (defn fill! [m o]
+    (let [first 0 dx (Moves.dx m) dy (Moves.dy m) xs (Outline.xs o) ys (Outline.ys o)]
+      (foreach [end (Outline.ends o)]
+        (let [n (- @end first) base first
+              step (let [known (Moves.known m)]      ; the next known one from i on in this direction, or -1
+                     (fn [i by] (let [j (mod (+ (+ i by) n) n) left n]
+                                  (do (while (and (> left 0) (not @(Array.nth known (+ base j))))
+                                        (do (set! j (mod (+ (+ j by) n) n)) (set! left (- left 1))))
+                                      (if (= left 0) -1 (+ base j))))))]
+          (do (for [i 0 n]
+                (let [p (+ base i)]
+                  (when (not @(Array.nth (Moves.known m) p))
+                    (let [a (step i -1) b (step i 1)]
+                      (when (>= a 0)
+                        (do (Array.aset! dx p (between @(Array.nth xs p) @(Array.nth xs a) @(Array.nth xs b) @(Array.nth dx a) @(Array.nth dx b)))
+                            (Array.aset! dy p (between @(Array.nth ys p) @(Array.nth ys a) @(Array.nth ys b) @(Array.nth dy a) @(Array.nth dy b)))))))))
+              (set! first @end))))))
+
+  ; ---- the points
+
+  (sig simple (Fn [(Ref (Array Byte)) Int Int] Outline))
+  (defn simple [d start contours]
+    (let [ends (Array.map &(Array.range 0 contours) (fn [i] (+ (u16 d (+ start (+ 10 (* 2 @i)))) 1)))
+          n (if (= contours 0) 0 @(Array.nth &ends (- contours 1)))
+          at (+ start (+ 10 (* 2 contours))) flags (the (Array Int) [])
+          xs (the (Array Float64) []) ys (the (Array Float64) []) v 0]
+      (do (set! at (+ at (+ 2 (u16 d at))))              ; not the hints
+          (while (< (Array.length &flags) n)
+            (let [flag (byte d at) again (if (/= (bit-and flag 8) 0) (byte d (+ at 1)) 0)]
+              (do (for [i 0 (+ again 1)] (set! flags (Array.push-back flags flag)))
+                  (set! at (+ at (if (/= (bit-and flag 8) 0) 2 1))))))
+          (for [pass 0 2]
+            (let [short (if (= pass 0) 2 4) same (if (= pass 0) 16 32)]
+              (do (set! v 0)
+                  (for [i 0 n]
+                    (let [flag @(Array.nth &flags i) up (/= (bit-and flag same) 0)]
+                      (do (cond (/= (bit-and flag short) 0) (do (set! v (if up (+ v (byte d at)) (- v (byte d at)))) (set! at (+ at 1)))
+                                up ()
+                                (do (set! v (+ v (i16 d at))) (set! at (+ at 2))))
+                          (if (= pass 0)
+                            (set! xs (Array.push-back xs (cast Float64 v)))
+                            (set! ys (Array.push-back ys (cast Float64 v))))))))))
+          (Outline.init xs ys (Array.map &flags (fn [flag] (/= (bit-and @flag 1) 0))) ends))))
+
+  ; Add the points of b to those of a, moved.
+  (sig join (Fn [Outline (Ref Outline) Float64 Float64] Outline))
+  (defn join [a b dx dy]
+    (let [o a n (Array.length (Outline.xs &o)) xs (replace! (Outline.xs &o) []) ys (replace! (Outline.ys &o) [])
+          on (replace! (Outline.on &o) []) ends (replace! (Outline.ends &o) [])]
+      (do (foreach [x (Outline.xs b)] (set! xs (Array.push-back xs (+ @x dx))))
+          (foreach [y (Outline.ys b)] (set! ys (Array.push-back ys (+ @y dy))))
+          (foreach [f (Outline.on b)] (set! on (Array.push-back on @f)))
+          (foreach [e (Outline.ends b)] (set! ends (Array.push-back ends (+ @e n))))
+          (Outline.init xs ys on ends))))
+
+  ; A letter can be put together from others, such as an e with an accent.
+  (deftype Part [glyph Int x Float64 y Float64])
+  (sig parts (Fn [(Ref Face) Int Float64] (Array Part)))
+  (defn parts [f g weight]
+    (let [d (Face.data f) at (piece f g) all (the (Array Part) []) going (< at (piece f (+ g 1)))]
+      (do (when going (set! going (< (i16 d at) 0)))
+          (set! at (+ at 10))
+          (while going
+            (let [flags (u16 d at) wide (/= (bit-and flags 1) 0) s (fn [i] (let [b (byte d i)] (if (> b 127) (- b 256) b)))]
+              (do (set! all (Array.push-back all (Part.init (u16 d (+ at 2))
+                                                            (cast Float64 (if wide (i16 d (+ at 4)) (s (+ at 4))))
+                                                            (cast Float64 (if wide (i16 d (+ at 6)) (s (+ at 5)))))))
+                  (set! at (+ at (+ (if wide 8 6) (cond (/= (bit-and flags 8) 0) 2 (/= (bit-and flags 64) 0) 4 (/= (bit-and flags 128) 0) 8 0))))
+                  (set! going (/= (bit-and flags 32) 0)))))
+          (when (and (> @(Face.gvar f) 0) (> (Array.length &all) 0))
+            (let [m (shifts f g (Array.length &all))]
+              (for [i 0 (Array.length &all)]
+                (let [p @(Array.nth &all i)]
+                  (Array.aset! &all i (Part.init @(Part.glyph &p) (+ @(Part.x &p) (* weight @(Array.nth (Moves.dx &m) i)))
+                                                 (+ @(Part.y &p) (* weight @(Array.nth (Moves.dy &m) i)))))))))
+          all)))
+
+  ; The shape of a letter that is not put together, at the lightest weight, and how it moves to the heaviest.
+  (deftype Shape [outline Outline moves Moves])
+  (sig shape (Fn [(Ref Face) Int] Shape))
+  (defn shape [f g]
+    (let [d (Face.data f) at (piece f g) n (if (< at (piece f (+ g 1))) (i16 d at) 0)
+          o (if (> n 0) (simple d at n) (none)) count (Array.length (Outline.xs &o))
+          m (if (and (> @(Face.gvar f) 0) (> n 0)) (shifts f g count) (Moves.init [] [] []))]
+      (do (when (> (Array.length (Moves.dx &m)) 0) (fill! &m &o))
+          (Shape.init o m))))
+
+  ; The shape of any letter of a font without an axis.
+  (sig outline (Fn [(Ref Face) Int] Outline))
+  (defn outline [f g]
+    (let [list (parts f g 0.0) all (none)]
+      (if (= (Array.length &list) 0)
+        (let [s (shape f g)] (replace! (Shape.outline &s) (none)))
+        (do (foreach [p &list] (set! all (join all &(outline f @(Part.glyph p)) @(Part.x p) @(Part.y p))))
+            all)))))

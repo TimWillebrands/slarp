@@ -1,0 +1,224 @@
+; How Pond looks: panes in water, a line at the bottom, and a sheet that comes up when it asks something. Safe code, and all it
+; does is draw. A pane that has the focus lies at the surface, and the others are deeper.
+(deftype Look [c Canvas l Letters colours (Array Int) scales (Array Int) keys (Array Byte)])
+
+; What a pane says about itself.
+(deftype Title [sign Int name (Array Byte) changed Bool kind Int      ; the kind of Colour.of-row, or 3 for the first page
+                numbers Bool                                          ; does it have a number before each row?
+                screen Bool                                           ; a program draws there, so there is no text
+                busy Int])                                            ; -1, or how far along: a program runs, and its fish swims
+; What only the pane with the focus has. The cursor is that of the page.
+(deftype Focus [mode Int op Bool from Int to Int rows Bool            ; what is selected: from here up to and with there, or -1
+                search (Array Byte) pair Int typing Bool])
+
+; A place in pixels.
+(deftype Box [x Int y Int w Int h Int])
+
+(defmodule Look
+  (private selected found-in tail)
+
+  (sig make (Fn [(Array Face) Int Int Int Bool] Look))
+  (defn make [faces size w h day]
+    (Look.init (Canvas.make w h) (Letters.make faces size) (if day (Colour.day) (Colour.night)) (Water.make) (Colour.words)))
+
+  (sig cw (Fn [(Ref Look)] Int))
+  (defn cw [k] @(Letters.w (Look.l k)))
+  (sig ch (Fn [(Ref Look)] Int))
+  (defn ch [k] @(Letters.h (Look.l k)))
+  (sig colour (Fn [(Ref Look) Int] Int))
+  (defn colour [k i] @(Array.nth (Look.colours k) i))
+
+  (sig write! (Fn [(Ref Look) Int Int (Ref (Array Byte)) Int Int] Int))
+  (defn write! [k x y s weight c] (Letters.write! (Look.l k) (Look.c k) x y s weight (colour k c)))
+  (sig sign! (Fn [(Ref Look) Int Int Int Int] Unit))
+  (defn sign! [k x y code c] (Letters.put! (Look.l k) (Look.c k) x y code 1 (colour k c)))
+  (sig round! (Fn [(Ref Look) Int Int Int Int Int Int] Unit))
+  (defn round! [k x y w h r c] (Canvas.round! (Look.c k) x y w h r (colour k c)))
+
+  ; ---- the parts of a pane. The text is under the title, and has some space around it.
+  (def pad 10)
+  (sig title-high (Fn [(Ref Look)] Int))
+  (defn title-high [k] (+ (ch k) 12))
+  (sig bar-high (Fn [(Ref Look)] Int))
+  (defn bar-high [k] (+ (ch k) 8))
+  ; Where the text of a pane is.
+  (sig inside (Fn [(Ref Look) Int Int Int Int] Box))
+  (defn inside [k x y w h] (Box.init (+ x pad) (+ y (title-high k)) (- w (* 2 pad)) (- (- h (title-high k)) 8)))
+  (sig fit-rows (Fn [(Ref Look) Int] Int))
+  (defn fit-rows [k h] (Int.max 1 (/ (- (- h (title-high k)) 8) (ch k))))
+  (sig fit-columns (Fn [(Ref Look) Int] Int))
+  (defn fit-columns [k w] (Int.max 1 (/ (- w (* 2 pad)) (cw k))))
+
+  ; So many letters before each row, for its number.
+  (sig gutter (Fn [(Ref Title) (Ref Page)] Int))
+  (defn gutter [t p] (if @(Title.numbers t) (+ (Int.max 3 (Array.length &(Int.to-string (Page.count p)))) 2) 0))
+
+  (sig water! (Fn [(Ref Look)] Unit))
+  (defn water! [k] (Water.draw! (Look.c k) (Look.scales k) (colour k Colour.water) (colour k Colour.deep) (colour k Colour.wave)))
+
+  ; Is this letter in what is selected? Gives 0, or 1, and 2 more if it is the first of the row and 4 if it is the last.
+  (sig selected (Fn [(Ref Focus) Int Int Int] Int))
+  (defn selected [f x y size]
+    (let [from @(Focus.from f) to @(Focus.to f) ya (Page.row-of from) yb (Page.row-of to)
+          first (if (or @(Focus.rows f) (> y ya)) 0 (Page.column-of from)) last (if (or @(Focus.rows f) (< y yb)) (Int.max 0 (- size (if (= size 0) 0 1))) (Page.column-of to))]
+      (if (any (< from 0) (< y ya) (> y yb) (< x first) (> x last)) 0 (sum 1 (if (= x first) 2 0) (if (= x last) 4 0)))))
+
+  ; Where what is searched for is in this row: a 1 for each letter of it.
+  (sig found-in (Fn [(Ref (Array Byte)) (Ref (Array Byte))] (Array Byte)))
+  (defn found-in [s what]
+    (let [out (Array.map s (fn [c] 0u8)) n (Array.length what) at (if (> n 0) (String.find s what 0) -1)]
+      (do (while (>= at 0) (do (for [i at (+ at n)] (Array.aset! &out i 1u8)) (set! at (String.find s what (+ at n))))) out)))
+
+  ; The last part of a text that is too long.
+  (sig tail (Fn [(Ref (Array Byte)) Int] (Array Byte)))
+  (defn tail [s n] (let [size (Array.length s)] (if (<= size n) @s (String.append (String.from-cstr "..") &(String.slice s (- size (Int.max 0 (- n 2))) size)))))
+
+  ; ---- a pane
+
+  ; `view` says how the page was left, for a pane that does not have the focus. `f` has a mode of -1 for those.
+  (sig pane! (Fn [(Ref Look) (Ref Title) (Ref Page) (Ref Pane) (Ref Focus)] Unit))
+  (defn pane! [k t p view f]
+    (let [x @(Pane.left view) y @(Pane.above view) w @(Pane.wide view) h @(Pane.high view) c (Look.c k) cw (cw k) ch (ch k)
+          near (>= @(Focus.mode f) 0) home (= @(Title.kind t) 3) ground (if near Colour.surface Colour.sunk)]
+      (do (Canvas.frame! c x y w h)
+          (water! k)
+          (when (not home) (round! k x y w h 12 ground))
+          (when (not home) (title! k t p view f ground))
+          (let [box (inside k x y w h) n (fit-rows k h) tx @(Box.x &box) ty @(Box.y &box) g (gutter t p) cols (- (fit-columns k w) g)
+                cx (if near @(Page.x p) @(Pane.x view)) cy (if near @(Page.y p) @(Pane.y view)) top (if near @(Page.top p) @(Pane.top view))
+                ; A row that is too long moves to the left as far as the cursor needs.
+                shift (Int.max 0 (- cx (- cols 6)))]
+            (do (Canvas.frame! c x ty w (- (+ y h) ty))
+                (for [i 0 n]
+                  (let [r (+ top i) py (+ ty (* i ch))]
+                    (when (and (< r (Page.count p)) (not @(Title.screen t))) (row! k t p f r (+ tx (* g cw)) py cols shift near (and near (= r cy))))))
+                (when (and home (= top 0)) (do (Canvas.frame! c x y w h) (home! k x y w h)))))
+          (Canvas.all! c))))
+
+  ; Only the title again, for a fish that swims.
+  (sig top! (Fn [(Ref Look) (Ref Title) (Ref Page) (Ref Pane) (Ref Focus)] Unit))
+  (defn top! [k t p view f]
+    (let [x @(Pane.left view) y @(Pane.above view) w @(Pane.wide view) c (Look.c k) ground (if (>= @(Focus.mode f) 0) Colour.surface Colour.sunk)]
+      (do (Canvas.frame! c x y w (title-high k)) (water! k) (round! k x y w @(Pane.high view) 12 ground) (title! k t p view f ground) (Canvas.all! c))))
+
+  ; The name, and a line on which a fish swims. It is as far as the cursor is in the text.
+  (sig title! (Fn [(Ref Look) (Ref Title) (Ref Page) (Ref Pane) (Ref Focus) Int] Unit))
+  (defn title! [k t p view f ground]
+    (let [x (+ @(Pane.left view) pad) y (+ @(Pane.above view) 6) w (- @(Pane.wide view) (* 2 pad)) cw (cw k) ch (ch k) near (>= @(Focus.mode f) 0)
+          cy (if near @(Page.y p) @(Pane.y view)) cx (if near @(Page.x p) @(Pane.x view))
+          place (join &(Int.to-string (+ cy 1)) ":" &(Int.to-string (+ cx 1)))
+          name (tail (Title.name t) (Int.max 4 (- (/ w cw) 14)))
+          after (write! k (+ x (* 2 cw)) y &name 2 (if near Colour.text Colour.soft))
+          from (+ after (* cw (if @(Title.changed t) 3 1))) to (- (- (+ x w) (* cw (Array.length &place))) cw) long (- to from)
+          line (+ y (/ ch 2)) rows (Int.max 1 (- (Page.count p) 1)) swims (>= @(Title.busy t) 0)
+          back (and swims (>= (mod @(Title.busy t) 200) 100)) far (mod @(Title.busy t) 100)
+          at (+ from (/ (* (- long (* 2 cw)) (if swims (if back (- 100 far) far) (Int.min 100 (/ (* 100 cy) rows)))) 100))]
+      (do (sign! k x y @(Title.sign t) (if near Colour.lily Colour.faint))
+          (when @(Title.changed t) (sign! k (+ after cw) y 0x25CF Colour.koi))
+          (write! k (+ to cw) y &place 0 Colour.soft)
+          (when (> long (* 6 cw))
+            (do (Canvas.fill! (Look.c k) from line long 1 (colour k Colour.faint))
+                (when (not swims) (Canvas.fill! (Look.c k) from line (- at from) 1 (colour k (if near Colour.koi Colour.soft))))
+                (Canvas.fill! (Look.c k) (- at 3) (- line 3) (+ (* 2 cw) 6) 7 (colour k ground))
+                ; The sign is one cell wide. For a fish it is drawn at twice the size of the text around it.
+                (fish! k (if back 0xE101 0xE100) at y (if near Colour.koi Colour.soft)))))))
+
+  (sig fish! (Fn [(Ref Look) Int Int Int Int] Unit))
+  (defn fish! [k code x y c]
+    (let [h (* 2 (ch k)) face (Array.nth (Letters.faces (Look.l k)) 1) scale (/ (cast Float64 h) 1000.0) w (/ h 2)
+          ink (Ink.draw &(Face.outline face (Face.glyph face code)) scale 0.0 (* 0.86 (cast Float64 h)) w h)]
+      (Canvas.stamp! (Look.c k) &ink 0 x (- y (/ (ch k) 2)) w h (colour k c))))
+
+  ; One row of the text.
+  (sig row! (Fn [(Ref Look) (Ref Title) (Ref Page) (Ref Focus) Int Int Int Int Int Bool Bool] Unit))
+  (defn row! [k t p f r x y cols shift near here]
+    (let [s (Page.line p r) n (Array.length s) c (Look.c k) l (Look.l k) cw (cw k) ch (ch k) colours (Colour.of-row s @(Title.kind t) (Look.keys k))
+          found (found-in s (Focus.search f)) mode @(Focus.mode f) cx @(Page.x p) many (Int.min cols (+ (- n shift) 1))]
+      (do (when (all here (< mode 2) (< @(Focus.from f) 0) (/= @(Title.kind t) 3))
+            (round! k (- x (if @(Title.numbers t) (* cw 1) 5)) y (+ (* cols cw) (if @(Title.numbers t) (* cw 1) 10)) ch 5 Colour.row))
+          (when @(Title.numbers t)
+            (let [number (Int.to-string (+ r 1))]
+              (write! k (- x (* cw (+ 2 (Array.length &number)))) y &number 0 (if here Colour.gold Colour.faint))))
+          (for [i 0 many]
+            (let [at (+ shift i) px (+ x (* i cw)) sel (selected f at r n) on (and here (= at cx))]
+              (do (when (/= sel 0)
+                    (do (Canvas.fill! c (+ px (if (/= (bit-and sel 2) 0) 5 0)) y (- cw (+ (if (/= (bit-and sel 2) 0) 5 0) (if (/= (bit-and sel 4) 0) 5 0))) ch (colour k Colour.held))
+                        (when (/= (bit-and sel 2) 0) (round! k px y cw ch 5 Colour.held))
+                        (when (/= (bit-and sel 4) 0) (round! k px y cw ch 5 Colour.held))))
+                  (when (and (< at n) (= @(Array.nth &found at) 1u8)) (Canvas.fill! c px (- (+ y ch) 3) cw 2 (colour k Colour.gold)))
+                  (when (and near (= (Page.place at r) @(Focus.pair f))) (round! k px y cw ch 4 Colour.held))
+                  (when (< at n)
+                    (let [style (Byte.to-int @(Array.nth &colours at)) b (Byte.to-int @(Array.nth s at))]
+                      (Letters.put! l c px y (if (< b 32) 0xB7 b) (if (>= style 64) 2 1) (let [own (colour k (mod style 64))] (if near own (Canvas.mix own (colour k Colour.sunk) 90))))))
+                  (when on (cursor! k f s at px y)))))
+          (when (and (> (- n shift) cols) near) (sign! k (+ x (* cols cw)) y 0x25B8 Colour.faint)))))
+
+  (sig cursor! (Fn [(Ref Look) (Ref Focus) (Ref (Array Byte)) Int Int Int] Unit))
+  (defn cursor! [k f s at x y]
+    (let [mode @(Focus.mode f) cw (cw k) ch (ch k) b (if (< at (Array.length s)) (Byte.to-int @(Array.nth s at)) 32)]
+      (cond (or (= mode 1) @(Focus.typing f)) (round! k (- x 1) y 3 ch 1 Colour.koi)
+            @(Focus.op f) (do (round! k x (+ y (/ ch 2)) cw (/ ch 2) 4 Colour.text)
+                              (Letters.put! (Look.l k) (Look.c k) x y (if (< b 32) 32 b) 1 (colour k Colour.dark)))
+            (do (round! k x y cw ch 4 (if (is mode 2 3) Colour.gold Colour.text))
+                (Letters.put! (Look.l k) (Look.c k) x y (if (< b 32) 32 b) 2 (colour k Colour.dark))))))
+
+  ; ---- the first page: the name in large letters above its rows
+  (sig home! (Fn [(Ref Look) Int Int Int Int] Unit))
+  (defn home! [k x y w h]
+    (let [high (Int.min 200 (* 9 (ch k))) l (Look.l k) c (Look.c k) cell (/ high 2) fish (/ (* high 13) 10)]
+      (when (> w (* 5 cell))
+        (do (Letters.large! l c (+ x 4) (+ y 6) &(String.from-cstr "pond") high Letters.light (colour k Colour.text))
+            (let [face (Array.nth (Letters.faces l) Letters.light) scale (/ (cast Float64 fish) 1000.0)
+                  ink (Ink.draw &(Face.outline face (Face.glyph face 0xE100)) scale 0.0 (* 0.77 (cast Float64 fish)) (/ fish 2) fish)]
+              (when (> w (+ (* 4 cell) (+ fish 40))) (Canvas.stamp! c &ink 0 (+ x (+ (* 4 cell) 40)) (- y 4) (/ fish 2) fish (colour k Colour.koi))))))))
+
+  ; ---- the line at the bottom
+  (sig bar! (Fn [(Ref Look) (Ref Status)] Box))
+  (defn bar! [k s]
+    (let [c (Look.c k) cw (cw k) ch (ch k) h (bar-high k) y (- @(Canvas.h c) h) w @(Canvas.w c) accent @(Status.colour s) name (Status.mode s) ty (+ y 2)
+          x (+ pad 2) after (+ x (* cw (+ 2 (Array.length name))))]
+      (do (Canvas.frame! c 0 (- y 2) w (+ h 2))
+          (water! k)
+          (round! k x ty (- after x) ch 20 accent)
+          (write! k (+ x cw) ty name 2 Colour.dark)
+          (if @(Status.asks s)
+            (let [end (write! k (+ after cw) ty (Status.text s) 1 Colour.text)] (round! k (- end 1) ty 3 ch 1 Colour.koi))
+            (let [room (- (/ (- w after) cw) (+ 14 (* 2 @(Status.ponds s)))) text (Status.text s)]
+              (do (write! k (+ after cw) ty &(if (> (Array.length text) room) (String.slice text 0 (Int.max 0 room)) @text) 1 (if @(Status.alarm s) Colour.koi Colour.soft)) ())))
+          ; The ponds, one of them full, and before that the keys that wait for more.
+          (let [n @(Status.ponds s) px (- (- w pad) (* cw (* 2 n)))]
+            (do (write! k (- px (* cw (+ 2 (Array.length (Status.keys s))))) ty (Status.keys s) 2 Colour.gold)
+                (for [i 0 n] (sign! k (+ px (* i (* 2 cw))) ty (if (= i @(Status.pond s)) 0x25CF 0x25CB) (if (= i @(Status.pond s)) Colour.koi Colour.soft)))))
+          (Canvas.all! c)
+          (Box.init 0 (- y 2) w (+ h 2)))))
+
+  ; ---- a sheet: rows to choose from, or to read. It comes up from the bottom, above the line.
+  (sig sheet! (Fn [(Ref Look) (Ref Sheet)] Box))
+  (defn sheet! [k s]
+    (let [c (Look.c k) cw (cw k) ch (ch k) n (Array.length (Sheet.rows s)) cols (Int.max 1 @(Sheet.columns s)) lines (Int.min 14 (/ (+ n (- cols 1)) cols))
+          asks (Sheet.asks s) extra (if @(Sheet.typed s) 1 0) w (Int.min (- @(Canvas.w c) 80) (* cw (if (> cols 1) 90 76))) h (+ (* ch (sum lines extra 1)) 34)
+          x (/ (- @(Canvas.w c) w) 2) y (- (- (- @(Canvas.h c) (bar-high k)) h) 10) at @(Sheet.at s) first (Int.max 0 (Int.min (- at (- lines 3)) (- n lines))) wide (/ (- w 40) cols)
+          ty (sum y 12 ch 4)]
+      (do (Canvas.frame! c x y w h)
+          (round! k x y w h 14 Colour.raised)
+          (sign! k (+ x 18) (+ y 12) 0xE106 Colour.lily)
+          (write! k (sum x 18 (* 2 cw)) (+ y 12) (Sheet.title s) 2 Colour.text)
+          (when @(Sheet.typed s)
+            (let [end (write! k (+ x 18) ty asks 1 Colour.text)] (round! k (- end 1) ty 3 ch 1 Colour.koi)))
+          (for [i 0 (* lines cols)]
+            (let [j (if (= cols 1) (+ first i) i)]
+              (when (< j n)
+                (let [r (Array.nth (Sheet.rows s) j) px (sum x 18 (* wide (/ i lines))) py (sum ty (* extra (+ ch 4)) (* ch (mod i lines))) key @(Row.tag r)]
+                  (do (when (= j at) (round! k (- px 6) py (- w 24) ch 6 Colour.held))
+                      (if (> key 32)
+                        (do (Letters.put! (Look.l k) c px py key 2 (colour k Colour.gold))
+                            (write! k (+ px (* 3 cw)) py (Row.text r) 1 Colour.text) ())
+                        (do (write! k px py (Row.text r) 1 (if (or (= j at) (< at 0)) Colour.text Colour.soft)) ())))))))
+          (Canvas.all! c)
+          (Box.init x y w h))))
+)
+
+; The line at the bottom. `asks` when somebody types a command in it.
+(deftype Status [mode (Array Byte) colour Int text (Array Byte) alarm Bool asks Bool keys (Array Byte) ponds Int pond Int])
+; Rows with a tag above 32 show that as the key to press.
+(deftype Sheet [title (Array Byte) rows (Array Row) columns Int at Int typed Bool asks (Array Byte)])

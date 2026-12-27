@@ -1,0 +1,192 @@
+; All that Pond knows, and how its parts hang together. This is safe code.
+;
+; What you look at is a doc: a file, a folder, what a program wrote. A pane shows one, and more panes can show the same one. The page of
+; the doc that has the focus is in `vim`, where the keys go. `stow` puts it back, and `fetch` takes the one that has the focus now. Whatever
+; changes panes does that in between.
+(use OS)
+
+(deftype Doc [name (Array Byte) kind Int page Page
+              was (Array Int)])                   ; for a list: the numbers that were in it when it was read
+; A program that was started from here, or more with a channel between them. `out` is Nothing when they wrote all that they will.
+(deftype Job [doc Int                            ; where its text goes, or -1: this place in the list is free
+              apps (Array App.App) out (Maybe End.End) to (Maybe End.End)
+              line (Array Byte)                   ; what is typed now. It goes to the program after an enter, so that you can still change it
+              waits (Array Byte) ends Bool        ; what was typed before, and that it did not take yet. And whether that was all
+              part (Maybe Screen.Screen)          ; its part of the screen, if it draws
+              code Int number Int x Int           ; of its Output
+              beat Int box Box])                  ; how far its fish is, and where its part was the last time
+(deftype Been [doc Int x Int y Int])
+; What the sheet shows. what: 0 nothing, 1 the menu, 2 files, 3 docs, 4 what will happen to files, 5 the same for apps
+(deftype Pick [what Int rows (Array Row) query (Array Byte) found (Array Row) at Int])
+
+(deftype Pond [vim Vim docs (Array Doc) doc Int tiles Tiles
+               nouns (Array Noun) deeds (Array Deed) ends (Array Int)
+               pick Pick jobs (Array Job) been (Array Been)
+               said (Array Byte) alarm Bool
+               typing Bool literal Bool           ; keys go to a program, and the next one does so whatever it is
+               look Look size Int day Bool
+               whole Bool touched Int beat Int   ; what has to be drawn again: all, or the panes with these docs, a bit for each
+               done Bool
+               here Folder.Folder rights Gives.Rights])
+
+(defmodule Pond
+  (private no-pick)
+  ; The kinds of docs.
+  (def gone -1) (def file 0) (def folder 1) (def apps 2) (def output 3) (def home 4) (def reading 5)
+  (def gap 8)
+
+  (sig no-pick (Fn [] Pick))
+  (defn no-pick [] (Pick.init 0 [] [] [] 0))
+
+  (sig make (Fn [Look Int Folder.Folder Gives.Rights] Pond))
+  (defn make [look size here rights]
+    (Pond.init (Vim.make) [(Doc.init (join "pond") home (Page.from-rows []) [])] 0 (Tiles.make 0) [] [] [] (no-pick) [] [] [] false false false
+               look size false true 0 0 false here rights))
+
+  (sig say (Fn [Pond (Array Byte)] Pond))
+  (defn say [p text] (Pond.set-alarm (Pond.set-said p text) false))
+  (sig warn (Fn [Pond (Array Byte)] Pond))
+  (defn warn [p text] (Pond.set-alarm (Pond.set-said p text) true))
+  ; That did not work, for this reason.
+  (sig because-of (Fn [Pond (Ref (Array Byte)) (Ref Problem)] Pond))
+  (defn because-of [p what why] (warn p (join what ": " &(String.from-cstr (because why)))))
+
+  (sig close-pick (Fn [Pond] Pond))
+  (defn close-pick [p] (Pond.set-whole (Pond.set-pick p (no-pick)) true))
+
+  ; ---- docs
+
+  (sig kind (Fn [(Ref Pond)] Int))
+  (defn kind [p] @(Doc.kind (Array.nth (Pond.docs p) @(Pond.doc p))))
+  (sig name (Fn [(Ref Pond)] (Ref (Array Byte))))
+  (defn name [p] (Doc.name (Array.nth (Pond.docs p) @(Pond.doc p))))
+  (sig page (Fn [(Ref Pond)] (Ref Page)))
+  (defn page [p] (Vim.page (Pond.vim p)))
+  (sig page-of (Fn [(Ref Pond) Int] (Ref Page)))
+  (defn page-of [p i] (if (= i @(Pond.doc p)) (Vim.page (Pond.vim p)) (Doc.page (Array.nth (Pond.docs p) i))))
+
+  (sig find-doc (Fn [(Ref Pond) Int (Ref (Array Byte))] Int))
+  (defn find-doc [p kind name]
+    (let [found -1]
+      (do (for [i 0 (Array.length (Pond.docs p))]
+            (let [d (Array.nth (Pond.docs p) i)] (when (and (= @(Doc.kind d) kind) (String.= (Doc.name d) name)) (set! found i))))
+          found)))
+
+  ; Is this doc in a pane, and in which? -1 if it is in none. The one with the focus comes first, and then those in sight.
+  (sig pane-of (Fn [(Ref Pond) Int] Int))
+  (defn pane-of [p doc]
+    (let [t (Pond.tiles p) found -1 best 9]
+      (do (for [i 0 (Tiles.count t)]
+            (let [q (Array.nth (Tiles.panes t) i) far (cond (= i @(Tiles.at t)) 0 (> @(Pane.wide q) 0) 1 2)]
+              (when (and (= @(Pane.doc q) doc) (< far best)) (do (set! found i) (set! best far)))))
+          found)))
+
+  ; Another doc, in a place that is free. find-doc says where.
+  (sig add-doc (Fn [Pond Doc] Pond))
+  (defn add-doc [p0 d]
+    (let [p p0 free -1 docs (replace! (Pond.docs &p) [])]
+      (do (for [i 0 (Array.length &docs)] (when (and (= @(Doc.kind (Array.nth &docs i)) gone) (< free 0)) (set! free i)))
+          (if (< free 0)
+            (do (set! docs (Array.push-back docs d)) (Pond.set-docs p docs))
+            (do (set! docs (Array.aset docs free d)) (Pond.set-docs p docs))))))
+
+  ; Docs that somebody changed and did not save. A page that only a program writes is not one.
+  (sig unsaved (Fn [(Ref Pond)] (Array Int)))
+  (defn unsaved [p]
+    (Array.filter &(Array.range 0 (Array.length (Pond.docs p)))
+      (fn [i] (and (is @(Doc.kind (Array.nth (Pond.docs p) @i)) 0 1 2) (Page.changed (page-of p @i))))))
+
+  ; ---- the focus
+
+  (sig stow (Fn [Pond] Pond))
+  (defn stow [p0]
+    (let [p p0 i @(Tiles.at (Pond.tiles &p)) doc @(Pond.doc &p) x @(Page.x (page &p)) y @(Page.y (page &p)) top @(Page.top (page &p))]
+      (do (when (> (Tiles.count (Pond.tiles &p)) i)
+            (let [q @(Array.nth (Tiles.panes (Pond.tiles &p)) i)] (Array.aset! (Tiles.panes (Pond.tiles &p)) i (Pane.set-top (Pane.set-y (Pane.set-x q x) y) top))))
+          (let [own (replace! (Vim.page (Pond.vim &p)) (Page.from-rows []))] (replace! (Doc.page (Array.nth (Pond.docs &p) doc)) own))
+          p)))
+
+  ; Where the panes are, in the whole screen but the line at the bottom.
+  (sig lay! (Fn [(Ref Pond)] Unit))
+  (defn lay! [p]
+    (let [k (Pond.look p) c (Look.c k)]
+      (Tiles.lay! (Pond.tiles p) gap gap (- @(Canvas.w c) (* 2 gap)) (- (- @(Canvas.h c) (Look.bar-high k)) (+ gap 4)) gap)))
+
+  (sig fetch (Fn [Pond] Pond))
+  (defn fetch [p0]
+    (let [p p0]
+      (do (lay! &p)
+          (let [q @(Tiles.here (Pond.tiles &p)) doc @(Pane.doc &q) own (replace! (Doc.page (Array.nth (Pond.docs &p) doc)) (Page.from-rows []))]
+            (do (Page.go! &own @(Pane.x &q) @(Pane.y &q)) (Page.set-top! &own @(Pane.top &q))
+                (Page.set-high! &own (Look.fit-rows (Pond.look &p) @(Pane.high &q))) (Page.set-wide! &own (Look.fit-columns (Pond.look &p) @(Pane.wide &q)))
+                (Page.settle! &own false)
+                (replace! (Vim.page (Pond.vim &p)) own)
+                (Pond.set-doc! &p doc)))
+          (Pond.set-typing! &p false)
+          (Pond.set-whole! &p true)
+          p)))
+
+  ; Do something with the panes.
+  (sig with-tiles (Fn [Pond (Fn [Tiles] Tiles)] Pond))
+  (defn with-tiles [p0 f]
+    (let [p (stow p0) t (replace! (Pond.tiles &p) (Tiles.make 0))] (do (replace! (Pond.tiles &p) (f t)) (fetch p))))
+
+  ; Letters of this height, by day or by night.
+  (sig look-like (Fn [Pond Int Bool] Pond))
+  (defn look-like [p0 size day]
+    (let [p (stow p0) k (replace! (Pond.look &p) (Look.make [] 4 1 1 day)) l (replace! (Look.l &k) (Letters.make [] 4)) w @(Canvas.w (Look.c &k)) h @(Canvas.h (Look.c &k))]
+      (do (replace! (Pond.look &p) (Look.make (replace! (Letters.faces &l) []) size w h day))
+          (Pond.set-size! &p size) (Pond.set-day! &p day)
+          (fetch p))))
+
+  (sig focus (Fn [Pond Int] Pond))
+  (defn focus [p0 i] (if (< i 0) p0 (let [p (stow p0)] (do (Tiles.set-at! (Pond.tiles &p) i) (fetch p)))))
+
+  ; Put this doc in the pane with the focus, where it was when it was last seen.
+  (sig show (Fn [Pond Int] Pond))
+  (defn show [p0 doc]
+    (if (= doc @(Pond.doc &p0))
+      p0
+      (let [old @(Pond.doc &p0) x @(Page.x (page &p0)) y @(Page.y (page &p0)) p (stow p0) been (replace! (Pond.been &p) [])
+            nx @(Page.x (page-of &p doc)) ny @(Page.y (page-of &p doc)) top @(Page.top (page-of &p doc))]
+        (do (replace! (Pond.been &p) (Array.push-back been (Been.init old x y)))
+            (place! &p doc nx ny top)
+            (fetch p)))))
+  (sig place! (Fn [(Ref Pond) Int Int Int Int] Unit))
+  (defn place! [p doc x y top]
+    (let [t (Pond.tiles p) q @(Tiles.here t)] (Array.aset! (Tiles.panes t) @(Tiles.at t) (Pane.set-doc (Pane.set-x (Pane.set-y (Pane.set-top q top) y) x) doc))))
+
+  ; What was in this pane before, or in the one before that.
+  (sig back (Fn [Pond] Pond))
+  (defn back [p0]
+    (let [p p0 been (replace! (Pond.been &p) []) n (Array.length &been)]
+      (do (while (and (> n 0) (let [d @(Been.doc (Array.nth &been (- n 1)))] (or (= d @(Pond.doc &p)) (= @(Doc.kind (Array.nth (Pond.docs &p) d)) gone)))) (set! n (- n 1)))
+          (if (= n 0)
+            (say p (join "there was nothing before this"))
+            (let [b @(Array.nth &been (- n 1)) q (stow p)]
+              (do (replace! (Pond.been &q) (Array.map &(Array.range 0 (- n 1)) (let [all &been] (fn [i] @(Array.nth all @i)))))
+                  (place! &q @(Been.doc &b) @(Been.x &b) @(Been.y &b) (Int.max 0 (- @(Been.y &b) 10)))
+                  (fetch q)))))))
+
+  ; Another page for a doc, such as a list that was read again. Every pane that shows it goes along.
+  (sig renew (Fn [Pond Int Page (Array Int)] Pond))
+  (defn renew [p0 doc page0 was]
+    (let [p p0 new page0 x @(Page.x (page-of &p doc)) y @(Page.y (page-of &p doc)) top @(Page.top (page-of &p doc))
+          high @(Page.high (page-of &p doc)) wide @(Page.wide (page-of &p doc))]
+      (do (Page.go! &new x y) (Page.set-top! &new top) (Page.set-high! &new high) (Page.set-wide! &new wide) (Page.settle! &new false)
+          (if (= doc @(Pond.doc &p))
+            (do (replace! (Vim.page (Pond.vim &p)) new) ())
+            (do (replace! (Doc.page (Array.nth (Pond.docs &p) doc)) new) ()))
+          (replace! (Doc.was (Array.nth (Pond.docs &p) doc)) was)
+          (Pond.set-whole! &p true)
+          p)))
+
+  ; Forget a doc. No pane may show it.
+  (sig forget (Fn [Pond Int] Pond))
+  (defn forget [p0 doc]
+    (let [p p0] (do (replace! (Array.nth (Pond.docs &p) doc) (Doc.init [] gone (Page.from-rows []) [])) p)))
+
+  ; Draw the panes with this doc again.
+  (sig touch! (Fn [(Ref Pond) Int] Unit))
+  (defn touch! [p doc]
+    (foreach [q (Tiles.panes (Pond.tiles p))] (when (= @(Pane.doc q) doc) (Pond.set-touched! p (bit-or @(Pond.touched p) (bit-shift-left 1 (Int.min doc 62))))))))

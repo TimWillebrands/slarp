@@ -5,46 +5,10 @@
 (deftype Given [keys Keys.Keys text Text.Text rights Gives.Rights])
 
 (defmodule Shell
-  (private is-word program start-all wait-all built-in go help)
+  (private is-word wait-all built-in go help)
 
   (sig is-word (Fn [(Ref (Array Byte)) (Ptr Byte)] Bool))
   (defn is-word [w text] (String.= w &(String.from-cstr text)))
-
-  ; Start one step.
-  (sig program (Fn [(Ref Given) (Ref Step) (Ref Folder.Folder) Gift.Gift Gift.Gift] (Result App.App Problem)))
-  (defn program [mine step here in out]
-    (Gives.start (Given.rights mine) (Step.words step) here in out (Text.gift (Given.text mine)) false))
-
-  ; Start all steps, with a channel between each two. The shell keeps no end of those, so a step sees
-  ; the end when the one before it is done.
-  (sig start-all (Fn [(Ref Given) (Ref Command) (Ref Folder.Folder)] (Result (Array App.App) Problem)))
-  (defn start-all [mine command here]
-    (let [apps (the (Array App.App) []) steps (Command.steps command) n (Array.length steps)
-          from (the (Maybe End.End) (Maybe.Nothing)) wrong (the (Maybe Problem) (Maybe.Nothing)) i 0]
-      (do (while (< i n)
-            (let [step (Array.nth steps i) last (= i (- n 1))
-                  ends (if last (Result.Err (Problem.Closed)) (End.channel))
-                  in (match-ref &from
-                       (Maybe.Just e) (Result.Ok (End.gift e))
-                       (Maybe.Nothing) (if (> (Array.length (Step.in step)) 0)
-                                         (Result.map (File.to-read here (Step.in step)) (fn [f] (File.gift &f)))
-                                         (Result.Ok (if @(Command.background command)
-                                                      (Gift.none)
-                                                      (Gift.less (Keys.gift (Given.keys mine)))))))
-                  out (match-ref &ends
-                        (Result.Ok both) (match-ref both (End.Ends.Both a _) (Result.Ok (End.gift a)))
-                        (Result.Err _) (cond (= (Array.length (Step.out step)) 0) (Result.Ok (Text.gift (Given.text mine)))
-                                             @(Step.add step) (Result.map (File.to-add here (Step.out step)) (fn [f] (File.gift &f)))
-                                             (Result.map (File.to-write here (Step.out step)) (fn [f] (File.gift &f)))))]
-              (do (set! from (match ends
-                               (Result.Ok both) (match both (End.Ends.Both _ b) (Maybe.Just b))
-                               (Result.Err _) (Maybe.Nothing)))
-                  (match (try [a in b out app (program mine step here a b)] (Result.Ok app))
-                    (Result.Ok app) (do (set! apps (Array.push-back apps app)) (set! i (+ i 1)))
-                    (Result.Err why) (do (set! wrong (Maybe.Just why)) (set! i n))))))
-          (match wrong
-            (Maybe.Nothing) (Result.Ok apps)
-            (Maybe.Just why) (Result.Err why)))))
 
   ; Wait for all of them, and say how the last one ended if that was not well.
   (sig wait-all (Fn [(Ref (Array App.App))] Unit))
@@ -87,7 +51,12 @@ Ctrl-C stops a program. The arrows bring back older lines."))
       (cond (Array.reduce steps false (fn [yes s] (or yes (= (Array.length (Step.words s)) 0))))
             (println "a program is missing in this line")
             (built-in mine (Step.words (Array.nth steps 0))) ()
-            (match (start-all mine &command here)
+            (match (let [keys (Given.keys mine) text (Given.text mine) rights (Given.rights mine) screen (Gives.Rights.screen rights) quiet @(Command.background &command)
+                         ; Ctrl-c stops a program, unless etc/gives says that this one gets that as a key.
+                         full (Gives.may rights (Array.nth (Step.words (Array.nth steps 0)) 0) "keys")]
+                     (Pipes.start rights screen &command here
+                                  (fn [] (cond quiet (Gift.none) full (Keys.gift keys) (Gift.less (Keys.gift keys))))
+                                  (fn [] (Text.gift text)) false 5))
               (Result.Err why) (println (because &why))
               (Result.Ok apps) (when (not @(Command.background &command)) (wait-all &apps))))))
 

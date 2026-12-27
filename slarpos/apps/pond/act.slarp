@@ -1,0 +1,368 @@
+; What the keys mean outside a page: panes, the commands behind a :, the sheet of the space bar, and opening what is under the cursor.
+; This is safe code.
+(use OS)
+
+(defmodule Act
+  (use Pond)
+  (private window close-pane quit-all command set-option substitute edit split-open token spot-of definition open-here up menu menu-key pick-key
+           choose fuzzy sift sifted sifted-rows open-found wishes first-word rest-of pond-by ask start-find pages)
+
+  ; ---- the first page
+
+  (sig home-rows (Fn [] Page))
+  (defn home-rows []
+    (let [p (Page.from-text &(String.from-cstr "
+
+
+
+
+
+
+
+
+
+space     what you can do from here
+enter     open what the cursor is on: a file, a folder, a name
+i         type, and esc when you are done
+:w  :q    save, close
+
+etc/pond/help.txt
+etc/welcome.txt
+examples/
+slarpos/apps/
+"))]
+      (do (Page.set-locked! &p true) p)))
+
+  (sig home (Fn [Pond] Pond))
+  (defn home [p0] (let [p (renew p0 0 (home-rows) [])] (do (Page.go! (page &p) 0 15) p)))
+
+  ; ---- opening what is there
+
+  ; What somebody could mean at this place: letters up to a space or a bracket.
+  (sig token (Fn [(Ref Page)] (Array Byte)))
+  (defn token [p]
+    (let [s (Page.line p @(Page.y p)) n (Array.length s) x (Int.min @(Page.x p) (- n 1)) part (fn [c] (not (or (<= c 32) (is c \( \) \[ \] \{ \} \" \; \, \` \' \< \> \| 42 \& \@))))
+          at (fn [i] (Byte.to-int @(Array.nth s i))) from (Int.max x 0) to from]
+      (if (or (= n 0) (not (part (at from))))
+        []
+        (do (while (and (> from 0) (part (at (- from 1)))) (set! from (- from 1)))
+            (while (and (< to n) (part (at to))) (set! to (+ to 1)))
+            ; What ends a sentence is not a part of a name.
+            (while (and (> to from) (is (at (- to 1)) \. \:)) (set! to (- to 1)))
+            (String.slice s from to)))))
+
+  ; src/a.slarp:12:3 or src/a.slarp:12: the path, and the row counted from 0, or -1.
+  (deftype Spotted (At [(Array Byte) Int]))
+  (sig spot-of (Fn [(Ref (Array Byte))] Spotted))
+  (defn spot-of [s]
+    (let [parts (String.split s \:)]
+      (Spotted.At @(Array.nth &parts 0) (if (> (Array.length &parts) 1) (- (Maybe.or (String.to-int (Array.nth &parts 1)) 0) 1) -1))))
+
+  ; The row where this name is made, or -1.
+  (sig definition (Fn [(Ref Page) (Ref (Array Byte))] Int))
+  (defn definition [p name]
+    (let [found -1 dot (String.find name &[\.] 0) short (if (and (> dot 0) (< (+ dot 1) (Array.length name))) (String.slice name (+ dot 1) (Array.length name)) @name)]
+      (do (for [y 0 (Page.count p)]
+            (when (< found 0)
+              (let [words (Array.filter &(String.split &(String.replace (Page.line p y) &[\(] &[\space]) \space) (fn [w] (> (Array.length w) 0)))]
+                (when (all (> (Array.length &words) 1) (String.at (Array.nth &words 0) 0 &(join "def")) (or (String.= (Array.nth &words 1) &short) (String.= (Array.nth &words 1) name)))
+                  (set! found y)))))
+          found)))
+
+  (sig open-here (Fn [Pond] Pond))
+  (defn open-here [p]
+    (let [kind (kind &p) y @(Page.y (page &p)) tag @(Row.tag (Array.nth (Page.rows (page &p)) y)) word (token (page &p)) folder (if (= kind Pond.file) (Disk.parent (name &p)) [])]
+      (cond (= kind Pond.apps) (say p (join "dd and :w stops an app, :e looks again"))
+            (and (= kind Pond.folder) (>= tag 0)) (let [path @(Noun.path (Array.nth (Pond.nouns &p) tag))] (Disk.open p &path -1 -1))
+            (= kind Pond.folder) (say p (join "this is not there yet: :w makes it"))
+            (= (Array.length &word) 0) (say p (join "there is no name here"))
+            (match (spot-of &word)
+              (Spotted.At path row)
+              (let [near (Plan.in-folder &folder &path) here (definition (page &p) &word)]
+                (cond (> (Disk.what-is (Pond.here &p) &path) 0) (Disk.open p &path 0 row)
+                      (> (Disk.what-is (Pond.here &p) &near) 0) (Disk.open p &near 0 row)
+                      (>= here 0) (do (Page.go! (page &p) 0 here) (Page.settle! (page &p) false) p)
+                      (start-find p &(join "(defn " &(let [dot (String.find &word &[\.] 0)] (if (> dot 0) (String.slice &word (+ dot 1) (Array.length &word)) @&word)) " ") true)))))))
+
+  ; All places with this text. If there is one and somebody wants to go there, then go.
+  (sig start-find (Fn [Pond (Ref (Array Byte)) Bool] Pond))
+  (defn start-find [p what go]
+    (let [found (Disk.find (Pond.here &p) what) rows (Array.length &(String.split &found \newline))]
+      (cond (= (Array.length &found) 0) (say p (join "nothing has " what))
+            (and go (= rows 2)) (match (spot-of &found) (Spotted.At path row) (Disk.open p &path 0 row))
+            (say (Disk.open-text p (join "find " what) &found) (join &(Int.to-string (- rows 1)) " places: enter goes there, ctrl-o comes back")))))
+
+  ; The folder that this is in, with the cursor on what we came from.
+  (sig up (Fn [Pond] Pond))
+  (defn up [p0]
+    (let [from (if (is (kind &p0) 0 1) @(name &p0) []) p (Disk.open p0 &(Disk.parent &from) -1 -1) last (Disk.last-name &from)]
+      (do (for [y 0 (Page.count (page &p))]
+            (let [s (Page.line (page &p) y)] (when (and (> (Array.length &last) 0) (or (String.= s &last) (String.= s &(join &last "/")))) (Page.go! (page &p) 0 y))))
+          (Page.settle! (page &p) false)
+          p)))
+
+  ; ---- panes
+
+  (sig window (Fn [Pond Int Int] Pond))
+  (defn window [p0 k n]
+    (let [p p0 doc @(Pond.doc &p) q @(Tiles.here (Pond.tiles &p)) y (+ @(Pane.above &q) (* (Look.ch (Pond.look &p)) (- @(Page.y (page &p)) @(Page.top (page &p)))))]
+      (cond (is k \s) (with-tiles p (fn [t] (Tiles.split t doc true)))
+            (is k \v) (with-tiles p (fn [t] (Tiles.split t doc false)))
+            (is k \h \j \k \l) (let [to (Tiles.beside (Pond.tiles &p) k y)] (focus p to))
+            (is k Vim.key-left) (window p 104 n)
+            (is k Vim.key-down) (window p 106 n)
+            (is k Vim.key-up) (window p 107 n)
+            (is k Vim.key-right) (window p 108 n)
+            (is k \w 23) (let [to (Tiles.next (Pond.tiles &p) 1)] (focus p to))
+            (is k \W \p) (let [to (Tiles.next (Pond.tiles &p) -1)] (focus p to))
+            (is k \H \J \K \L) (with-tiles p (fn [t] (Tiles.move t k)))
+            (is k \= \+ \- \< \>) (with-tiles p (fn [t0] (let [t t0] (do (Tiles.size! &t k n) t))))
+            (is k \o) (with-tiles p Tiles.only)
+            (is k \z \_ \|) (with-tiles p (fn [t0] (let [t t0] (do (Tiles.set-zoom! &t (not @(Tiles.zoom &t))) t))))
+            (is k \n) (Disk.open (with-tiles p (fn [t] (Tiles.split t doc true))) &[] -1 -1)
+            (is k \t) (with-tiles p (fn [t] (Tiles.pond t 0)))
+            (is k \c \q) (close-pane p false)
+            p)))
+
+  ; Another pond: the next one, or that before it.
+  (sig pond-by (Fn [Pond Int] Pond))
+  (defn pond-by [p by]
+    (let [to (let [t (Pond.tiles &p) n (Tiles.ponds t)] (Tiles.first-of t (mod (+ (+ @(Pane.pond (Tiles.here t)) by) n) n)))] (focus p to)))
+
+  ; Close the pane. The doc stays, unless it is only there to read, or `now` says that what changed can go.
+  (sig close-pane (Fn [Pond Bool] Pond))
+  (defn close-pane [p0 now]
+    (let [p p0 doc @(Pond.doc &p) kind (kind &p) last (= (Tiles.count (Pond.tiles &p)) 1) left (Array.length &(unsaved &p)) own (Page.changed (page &p))
+          runs (>= (Programs.of-doc &p doc) 0)]
+      (cond (and last (> (- left (if (and now own) 1 0)) 0)) (quit-all p false)
+            last (Pond.set-done p true)
+            (let [q (stow p) t (replace! (Pond.tiles &q) (Tiles.make 0))]
+              (do (replace! (Pond.tiles &q) (Tiles.close t))
+                  (set! q (fetch q))
+                  ; Nobody sees it any more: forget what can be read again.
+                  (when (all (< (pane-of &q doc) 0) (not runs) (/= doc 0) (or now (or (is kind 3 5) (not own)))) (set! q (forget q doc)))
+                  q)))))
+
+  (sig quit-all (Fn [Pond Bool] Pond))
+  (defn quit-all [p now]
+    (let [left (unsaved &p)]
+      (if (or now (= (Array.length &left) 0))
+        (Pond.set-done p true)
+        (let [note (join "not saved: " (Doc.name (Array.nth (Pond.docs &p) @(Array.nth &left 0))) ". :wa saves all, :qa! does not")] (warn p note)))))
+
+  ; ---- commands
+
+  (sig first-word (Fn [(Ref (Array Byte))] (Array Byte)))
+  (defn first-word [s] (let [i 0 n (Array.length s)] (do (while (and (< i n) (/= @(Array.nth s i) \space)) (set! i (+ i 1))) (String.slice s 0 i))))
+  (sig rest-of (Fn [(Ref (Array Byte)) Int] (Array Byte)))
+  (defn rest-of [s from] (let [i (Int.min from (Array.length s)) n (Array.length s)] (do (while (and (< i n) (= @(Array.nth s i) \space)) (set! i (+ i 1))) (String.slice s i n))))
+
+  ; One command. A number, or two with a comma, or a % can stand before it, for the rows that it is about.
+  (sig command (Fn [Pond (Ref (Array Byte))] Pond))
+  (defn command [p0 line0]
+    (let [p p0 line (rest-of line0 0) n (Array.length &line) i 0 y @(Page.y (page &p)) count (Page.count (page &p))
+          number (let [l &line] (fn [from] (let [j from] (do (while (and (< j (Array.length l)) (Byte.is-digit @(Array.nth l j))) (set! j (+ j 1))) j))))
+          a (number 0) b (if (and (< a n) (= @(Array.nth &line a) \,)) (number (+ a 1)) a)
+          from (if (> a 0) (- (Maybe.or (String.to-int &(String.slice &line 0 a)) 1) 1) y) to (if (> b a) (- (Maybe.or (String.to-int &(String.slice &line (+ a 1) b)) 1) 1) from)
+          all (and (> n 0) (= @(Array.nth &line 0) \%)) body (if all (rest-of &line 1) (rest-of &line b)) name (first-word &body) rest (rest-of &body (Array.length &name))
+          says (let [w &name] (fn [s] (String.= w &(String.from-cstr s))))]
+      (cond (= n 0) p
+            (= (Array.length &body) 0) (do (Page.go! (page &p) 0 (if all y to)) (Page.settle! (page &p) false) p)
+            (= @(Array.nth &body 0) \!) (Programs.run p &(rest-of &body 1))
+            (and (= @(Array.nth &body 0) \s) (and (> (Array.length &body) 1) (is (Byte.to-int @(Array.nth &body 1)) \/ \| \# \,)))
+            (substitute p &body (if all 0 from) (if all (- count 1) to))
+            (or (says "w") (says "write")) (Disk.save p &rest)
+            (or (says "wq") (says "x")) (let [q (if (Page.changed (page &p)) (Disk.save p &rest) p)] (if (or (Page.changed (page &q)) (/= @(Pick.what (Pond.pick &q)) 0)) q (close-pane q false)))
+            (says "wa") (Disk.save-all p)
+            (or (says "wqa") (says "xa")) (quit-all (Disk.save-all p) false)
+            (or (says "q") (says "quit")) (close-pane p false)
+            (says "q!") (close-pane p true)
+            (says "qa") (quit-all p false)
+            (says "qa!") (quit-all p true)
+            (or (says "e") (says "edit")) (edit p &rest)
+            (says "e!") (Disk.read-again p)
+            (or (says "sp") (says "split")) (split-open p &rest true)
+            (or (says "vs") (says "vsplit")) (split-open p &rest false)
+            (or (says "tabe") (says "pond")) (let [q (window p 116 1)] (if (= (Array.length &rest) 0) q (Disk.open q &rest -1 -1)))
+            (or (says "h") (says "help")) (Disk.open p &(join "etc/pond/help.txt") -1 -1)
+            (says "apps") (Disk.open-apps p)
+            (or (says "ls") (says "pages")) (pages p)
+            (or (says "find") (says "grep")) (if (= (Array.length &rest) 0) (warn p (join ":find what?")) (start-find p &rest false))
+            (says "home") (show p 0)
+            (or (says "noh") (says "nohl")) (do (Vim.set-lit! (Pond.vim &p) false) p)
+            (says "set") (set-option p &rest)
+            (or (says "day") (says "night")) (set-option p &name)
+            (says "stop") (Programs.stop p)
+            (or (says "off") (says "restart"))
+            (if (> (Array.length &(unsaved &p)) 0)
+              (warn p (join "some pages are not saved, and files are gone when the machine is off. :qa! and then off, if that is what you want"))
+              (match (Machine.power (Gives.Rights.machine (Pond.rights &p)) (says "restart")) (Result.Ok _) p (Result.Err why) (because-of p &name &why)))
+            (warn p (join "no such command: " &name ". :help has them")))))
+
+  (sig edit (Fn [Pond (Ref (Array Byte))] Pond))
+  (defn edit [p path]
+    (cond (> (Array.length path) 0) (Disk.open p path -1 -1)
+          (Page.changed (page &p)) (warn p (join "this page is not saved. :e! reads the old one"))
+          (Disk.read-again p)))
+
+  (sig split-open (Fn [Pond (Ref (Array Byte)) Bool] Pond))
+  (defn split-open [p path below]
+    (let [doc @(Pond.doc &p) q (with-tiles p (fn [t] (Tiles.split t doc below)))] (if (= (Array.length path) 0) q (Disk.open-in q path))))
+
+  (sig set-option (Fn [Pond (Ref (Array Byte))] Pond))
+  (defn set-option [p what]
+    (let [day (String.= what &(join "day")) size (if (String.at what 0 &(join "size=")) (Maybe.or (String.to-int &(String.slice what 5 (Array.length what))) 0) 0)]
+      (cond (or day (String.= what &(join "night"))) (let [now @(Pond.size &p)] (look-like p now day))
+            (and (>= size 12) (<= size 60)) (let [now @(Pond.day &p)] (look-like p size now))
+            (warn p (join ":set day, :set night, or :set size=20 for the height of a letter, 12 to 60")))))
+
+  ; s/this/that/ in these rows. With a g behind it each one in a row, and else the first.
+  (sig substitute (Fn [Pond (Ref (Array Byte)) Int Int] Pond))
+  (defn substitute [p0 body from to0]
+    (let [p p0 parts (String.split body @(Array.nth body 1)) what (Array.nth &parts 1) by (if (> (Array.length &parts) 2) @(Array.nth &parts 2) []) every (and (> (Array.length &parts) 3) (>= (String.find (Array.nth &parts 3) &[\g] 0) 0))
+          n 0 to (Int.min to0 (- (Page.count (page &p)) 1)) q (Page.from-rows [])]
+      (cond (= (Array.length what) 0) (warn p (join "s/this/that/ puts that in the place of this"))
+            @(Page.locked (page &p)) (warn p (join "nobody can change this page"))
+            (do (set! q (replace! (Vim.page (Pond.vim &p)) (Page.from-rows [])))
+                (Page.step! &q)
+                (for [y (Int.max 0 from) (+ to 1)]
+                  (let [at (String.find (Page.line &q y) what 0) size (Page.size &q y) tag @(Row.tag (Array.nth (Page.rows &q) y))]
+                    (when (>= at 0)
+                      (let [new (if every (String.replace (Page.line &q y) what &by) (join &(String.slice (Page.line &q y) 0 at) &by &(String.slice (Page.line &q y) (+ at (Array.length what)) size)))]
+                        (do (set! q (Page.splice q y 1 [(Row.init new tag)])) (Page.go! &q 0 y) (set! n (+ n 1)))))))
+                (Page.settle! &q false)
+                (replace! (Vim.page (Pond.vim &p)) q)
+                (if (= n 0) (say p (join "nothing has " what)) (say p (join &(Int.to-string n) " rows changed")))))))
+
+  ; ---- the sheet
+
+  (sig menu (Fn [Pond] Pond))
+  (defn menu [p]
+    (let [row (fn [k s] (Row.init (String.from-cstr s) (cast Int k)))
+          rows [(row \f "find a file") (row \b "pages that are open") (row \e "folder of this") (row \/ "find text in all files") (row \n "new page") (row \w "save") (row \! "run a program") (row \a "apps that run")
+                (row \v "pane to the right") (row \s "pane below") (row \o "only this pane") (row \z "zoom") (row \t "new pond") (row \q "close") (row \d "day or night") (row \h "help") (row \. "first page")]]
+      (Pond.set-whole (Pond.set-pick p (Pick.init 1 [] [] rows -1)) true)))
+
+  ; Put this behind the : and let somebody finish it.
+  (sig ask (Fn [Pond (Ptr Byte)] Pond))
+  (defn ask [p0 text]
+    (let [p p0 v (replace! (Pond.vim &p) (Vim.make))] (do (replace! (Pond.vim &p) (Vim.start-ask v 58 &(String.from-cstr text))) p)))
+
+  (sig menu-key (Fn [Pond Int] Pond))
+  (defn menu-key [p0 k]
+    (let [p (close-pick p0) day @(Pond.day &p)]
+      (cond (is k \f 32) (let [rows (Array.map &(Disk.all-files (Pond.here &p) &[]) (fn [s] (Row.init @s -1)))] (choose p 2 rows))
+            (is k \b) (pages p)
+            (is k \e) (up p)
+            (is k \/) (ask p "find ")
+            (is k \n) (Disk.open p &[] -1 -1)
+            (is k \w) (Disk.save p &[])
+            (is k \!) (ask p "!")
+            (is k \a) (Disk.open-apps p)
+            (is k \v \s \o \z \t \q) (window p k 1)
+            (is k \d) (set-option p &(if day (join "night") (join "day")))
+            (is k \h) (command p &(join "help"))
+            (is k \.) (show p 0)
+            p)))
+
+  (sig pages (Fn [Pond] Pond))
+  (defn pages [p]
+    (let [rows (Array.map &(Array.filter (Pond.docs &p) (fn [d] (/= @(Doc.kind d) Pond.gone)))
+                 (fn [d] (Row.init (cond (= @(Doc.kind d) Pond.folder) (join (Doc.name d) "/") (= (Array.length (Doc.name d)) 0) (join "a new page") @(Doc.name d)) -1)))]
+      (choose p 3 rows)))
+
+  (sig choose (Fn [Pond Int (Array Row)] Pond))
+  (defn choose [p what rows] (Pond.set-whole (Pond.set-pick p (Pick.init what @&rows [] rows 0)) true))
+
+  ; How well this fits what was typed: its letters in that order. -1 if it does not.
+  (sig fuzzy (Fn [(Ref (Array Byte)) (Ref (Array Byte))] Int))
+  (defn fuzzy [s query]
+    (let [n (Array.length s) m (Array.length query) low (fn [b] (let [c (Byte.to-int b)] (if (and (>= c 65) (<= c 90)) (+ c 32) c))) score 0 i 0 j 0 last -2
+          name (let [k n] (do (while (and (> k 0) (/= @(Array.nth s (- k 1)) \/)) (set! k (- k 1))) k))]
+      (do (while (and (< i n) (< j m))
+            (do (when (= (low @(Array.nth s i)) (low @(Array.nth query j)))
+                  (do ; Together, at the start of a name, and in the last part of the path are better.
+                      (set! score (sum score 1 (if (= last (- i 1)) 6 0) (if (or (= i 0) (is (Byte.to-int @(Array.nth s (- i 1))) \/ \- \.)) 4 0) (if (>= i name) 2 0)))
+                      (set! last i) (set! j (+ j 1))))
+                (set! i (+ i 1))))
+          (if (< j m) -1 (- (* score 8) (/ n 4))))))
+
+  ; Only what fits, the best first.
+  (sig sift (Fn [Pond (Array Byte)] Pond))
+  (defn sift [p0 query]
+    (let [found (sifted-rows (Pick.rows (Pond.pick &p0)) &query)] (sifted p0 query found)))
+  (sig sifted-rows (Fn [(Ref (Array Row)) (Ref (Array Byte))] (Array Row)))
+  (defn sifted-rows [rows query]
+    (let [scores (Array.map rows (fn [r] (fuzzy (Row.text r) query)))
+          order (Array.sort &(Array.filter &(Array.range 0 (Array.length &scores)) (let [s &scores] (fn [i] (> @(Array.nth s @i) -1)))) (let [s &scores] (fn [a b] (> @(Array.nth s @a) @(Array.nth s @b)))))]
+      (Array.map &order (fn [i] @(Array.nth rows @i)))))
+  (sig sifted (Fn [Pond (Array Byte) (Array Row)] Pond))
+  (defn sifted [p0 query found]
+    (let [p p0 pick (replace! (Pond.pick &p) (Pick.init 0 [] [] [] 0))]
+      (Pond.set-whole (Pond.set-pick p (Pick.set-at (Pick.set-found (Pick.set-query pick query) found) 0)) true)))
+
+  ; Keys for the sheet.
+  (sig pick-key (Fn [Pond Int] Pond))
+  (defn pick-key [p0 k]
+    (let [p p0 what @(Pick.what (Pond.pick &p)) n (Array.length (Pick.found (Pond.pick &p))) at @(Pick.at (Pond.pick &p)) query @(Pick.query (Pond.pick &p)) size (Array.length &query)]
+      (cond (or (is k 27 3) (= what 0)) (close-pick p)
+            (= what 1) (menu-key p k)
+            (is what 4 5) (cond (is k \y 13) (Disk.apply p) (is k \n \q) (say (close-pick p) (join "nothing happened")) p)
+            (is k Vim.key-down 14 9) (do (Pick.set-at! (Pond.pick &p) (Int.max 0 (Int.min (- n 1) (+ at 1)))) (Pond.set-whole! &p true) p)
+            (is k Vim.key-up 16) (do (Pick.set-at! (Pond.pick &p) (Int.max 0 (- at 1))) (Pond.set-whole! &p true) p)
+            (is k 8 127) (if (= size 0) (close-pick p) (sift p (String.slice &query 0 (- size 1))))
+            (is k 21) (sift p [])
+            (is k 13 22 19)
+            (if (= n 0)
+              p
+              (let [name @(Row.text (Array.nth (Pick.found (Pond.pick &p)) at)) q (close-pick p) doc @(Pond.doc &q)
+                    q (if (is k 13) q (with-tiles q (fn [t] (Tiles.split t doc (is k 19)))))]
+                (open-found q what &name)))
+            (and (>= k 32) (< k 127)) (sift p (Array.push-back query (cast Byte k)))
+            p)))
+
+  (sig open-found (Fn [Pond Int (Ref (Array Byte))] Pond))
+  (defn open-found [p what name]
+    (if (= what 2)
+      (Disk.open p name 0 -1)
+      (let [found -1]
+        (do (for [i 0 (Array.length (Pond.docs &p))]
+              (let [d (Array.nth (Pond.docs &p) i)]
+                (when (and (/= @(Doc.kind d) Pond.gone)
+                           (String.= name &(cond (= @(Doc.kind d) Pond.folder) (join (Doc.name d) "/") (= (Array.length (Doc.name d)) 0) (join "a new page") @(Doc.name d)))) (set! found i))))
+            (if (< found 0) p (Disk.show-at p found -1 -1))))))
+
+  ; ---- a key
+
+  (sig wishes (Fn [Pond] Pond))
+  (defn wishes [p0]
+    (let [p p0 wish (replace! (Vim.wish (Pond.vim &p)) (Wish.None))]
+      (match wish
+        (Wish.None) p
+        (Wish.Say text) (say p text)
+        (Wish.Run line) (command p &line)
+        (Wish.Open) (open-here p)
+        (Wish.Up) (up p)
+        (Wish.Back) (back p)
+        (Wish.Menu) (menu p)
+        (Wish.Window k n) (window p k n)
+        (Wish.Pond by) (pond-by p by)
+        (Wish.Type) (let [doc @(Pond.doc &p)]
+                      (if (>= (Programs.of-doc &p doc) 0)
+                        (say (Pond.set-typing p true) (join "what you type goes to the program. esc: enough, ctrl-c: stop it"))
+                        (say p (join "nobody can change this page")))))))
+
+  (sig press (Fn [Pond Int] Pond))
+  (defn press [p0 k]
+    (let [p p0 doc @(Pond.doc &p) kind (kind &p)]
+      (cond (/= @(Pick.what (Pond.pick &p)) 0) (pick-key p k)
+            @(Pond.typing &p) (do (Pond.touch! &p doc) (Programs.type p k))
+            ; A program that runs hears ctrl-c, also from somebody who only reads.
+            (all (= k 3) (= kind Pond.output) (>= (Programs.of-doc &p doc) 0)) (Programs.stop p)
+            (let [v (replace! (Pond.vim &p) (Vim.make))]
+              (do (replace! (Pond.vim &p) (Vim.press v k))
+                  (replace! (Pond.said &p) [])
+                  (Pond.set-alarm! &p false)
+                  (Pond.touch! &p doc)
+                  (wishes p))))))
+)

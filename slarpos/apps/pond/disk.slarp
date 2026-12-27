@@ -1,0 +1,327 @@
+; Docs that come from files and folders, and go back there. This is safe code: it can reach what is in the folder that Pond got.
+(use OS)
+
+; Something that is read, and has to be written elsewhere.
+(deftype Load [to (Array Byte) folder Bool text (Array Byte)])
+
+(defmodule Disk
+  (private read-list bare save-list told gather remove-all has-path apply-files apply-apps list-folder list-apps field
+           ask-ends all-again follow)
+  (use Pond)
+
+  ; A path from the top of the folder that Pond has: without a / or ./ before it, or a / behind it.
+  (sig clean (Fn [(Ref (Array Byte))] (Array Byte)))
+  (defn clean [s]
+    (let [from 0 to (Array.length s)]
+      (do (while (and (> to from) (is (Byte.to-int @(Array.nth s (- to 1))) \/ 32)) (set! to (- to 1)))
+          (while (or (and (< from to) (is (Byte.to-int @(Array.nth s from)) \/ 32)) (and (< (+ from 1) to) (String.at s from &[\. \/]))) (set! from (+ from 1)))
+          (if (and (= (- to from) 1) (= @(Array.nth s from) \.)) [] (String.slice s from to)))))
+
+  ; The folder that this is in, "" for the top.
+  (sig parent (Fn [(Ref (Array Byte))] (Array Byte)))
+  (defn parent [s] (let [i (- (Array.length s) 1)] (do (while (and (>= i 0) (/= @(Array.nth s i) \/)) (set! i (- i 1))) (String.slice s 0 (Int.max 0 i)))))
+  (sig last-name (Fn [(Ref (Array Byte))] (Array Byte)))
+  (defn last-name [s] (let [n (Array.length &(parent s))] (String.slice s (if (= n 0) (if (String.at s 0 &[\/]) 1 0) (+ n 1)) (Array.length s))))
+
+  ; 0 if there is nothing, 1 for a file, 2 for a folder.
+  (sig what-is (Fn [(Ref Folder.Folder) (Ref (Array Byte))] Int))
+  (defn what-is [f path]
+    (if (= (Array.length path) 0)
+      2
+      (match (Folder.under f path)
+        (Result.Ok _) 2
+        (Result.Err _) (match (File.to-read f path) (Result.Ok _) 1 (Result.Err _) 0))))
+
+  ; What kind of text is it? The numbers of Colour.of-row.
+  (sig ends-with (Fn [(Ref (Array Byte)) (Ptr Byte)] Bool))
+  (defn ends-with [s end] (let [e (String.from-cstr end) n (- (Array.length s) (Array.length &e))] (and (>= n 0) (String.at s n &e))))
+
+  ; ---- lists
+
+  (sig bare (Fn [(Ref Entry)] Row))
+  (defn bare [e] (Row.init (if @(Entry.folder e) (join (Entry.name e) "/") @(Entry.name e)) -1))
+
+  ; Read a folder into rows, and give each thing in it a number.
+  (deftype Read (Of [Pond (Array Row) (Array Int)]))
+  (sig read-list (Fn [Pond (Ref (Array Byte)) (Ref (Array Entry))] Read))
+  (defn read-list [p0 path entries]
+    (let [p p0 nouns (replace! (Pond.nouns &p) []) rows (the (Array Row) []) was (the (Array Int) [])]
+      (do (for [pass 0 2]                                  ; folders first
+            (foreach [e entries]
+              (when (= @(Entry.folder e) (= pass 0))
+                (let [n (Array.length &nouns)]
+                  (do (set! rows (Array.push-back rows (Row.set-tag (bare e) n)))
+                      (set! was (Array.push-back was n))
+                      (set! nouns (Array.push-back nouns (Noun.init (Plan.in-folder path (Entry.name e)) @(Entry.folder e)))))))))
+          (Read.Of (Pond.set-nouns p nouns) rows was))))
+
+  (sig entries (Fn [(Ref Folder.Folder) (Ref (Array Byte))] (Result (Array Entry) Problem)))
+  (defn entries [here path]
+    (if (= (Array.length path) 0) (Folder.list here) (try [f (Folder.under here path)] (Folder.list &f))))
+
+  ; Read a list again, of a folder or of the apps.
+  (sig again (Fn [Pond Int] Pond))
+  (defn again [p doc]
+    (let [kind @(Doc.kind (Array.nth (Pond.docs &p) doc)) name @(Doc.name (Array.nth (Pond.docs &p) doc))] (if (= kind Pond.apps) (list-apps p doc) (list-folder p doc name))))
+
+  (sig list-folder (Fn [Pond Int (Array Byte)] Pond))
+  (defn list-folder [p doc name]
+    (match (entries (Pond.here &p) &name)
+      (Result.Err why) (because-of p &name &why)
+      (Result.Ok all) (match (read-list p &name &all) (Read.Of p rows was) (Pond.renew p doc (Page.from-rows rows) was))))
+
+  ; Part i of a line with tabs in it, with spaces up to this width.
+  (sig field (Fn [(Ref (Array Byte)) Int Int] (Array Byte)))
+  (defn field [line i wide]
+    (let [parts (String.split line \tab) s (if (< i (Array.length &parts)) @(Array.nth &parts i) [])]
+      (do (while (< (Array.length &s) wide) (set! s (Array.push-back s \space))) s)))
+
+  (sig list-apps (Fn [Pond Int] Pond))
+  (defn list-apps [p doc]
+    (match (Apps.list (Gives.Rights.apps (Pond.rights &p)))
+      (Result.Err why) (because-of p &(join "the apps") &why)
+      (Result.Ok text)
+      (let [rows (the (Array Row) []) was (the (Array Int) [])]
+        (do (foreach [line &(String.split &text \newline)]
+              (when (> (Array.length line) 0)
+                (let [id (Maybe.or (String.to-int &(field line 0 0)) -1) ms (Maybe.or (String.to-int &(field line 3 0)) 0)]
+                  (do (set! was (Array.push-back was id))
+                      (set! rows (Array.push-back rows (Row.init (join &(field line 5 22) " " &(field &(join &(field line 2 0) " MB") 0 8) " " &(field &(join &(Int.to-string (/ ms 1000)) "." &(Int.to-string (/ (mod ms 1000) 100)) " s") 0 9) &(field line 4 0)) id)))))))
+            (renew p doc (Page.from-rows rows) was)))))
+
+  ; ---- open something
+
+  (sig show-at (Fn [Pond Int Int Int] Pond))
+  (defn show-at [p0 doc x y]
+    (let [i (pane-of &p0 doc) p (if (and (>= i 0) (> @(Pane.wide (Array.nth (Tiles.panes (Pond.tiles &p0)) i)) 0)) (focus p0 i) (show p0 doc))]
+      (do (when (>= y 0) (do (Page.go! (page &p) x y) (Page.settle! (page &p) false))) p)))
+
+  ; Show what has this path, with the cursor in this row if that is not -1. What does not exist becomes a new page.
+  (sig open (Fn [Pond (Ref (Array Byte)) Int Int] Pond))
+  (defn open [p0 path0 x y]
+    (let [path (clean path0) what (what-is (Pond.here &p0) &path) kind (if (= what 2) Pond.folder Pond.file) old (find-doc &p0 kind &path)]
+      (cond (and (>= old 0) (= kind Pond.folder)) (show-at (if (Page.changed (page-of &p0 old)) p0 (again p0 old)) old x y)
+            (>= old 0) (show-at p0 old x y)
+            (= kind Pond.folder)
+            (let [p (add-doc p0 (Doc.init @&path kind (Page.from-rows []) [])) doc (find-doc &p kind &path)] (show-at (again p doc) doc x y))
+            (= what 0)
+            (let [p (add-doc p0 (Doc.init @&path kind (Page.from-rows []) [])) doc (find-doc &p kind &path)]
+              (say (show-at p doc x y) (if (= (Array.length &path) 0) (join "a new page: :w and a name saves it") (join "a new page: " &path))))
+            (match (Folder.read-path (Pond.here &p0) &path)
+              (Result.Err why) (because-of p0 &path &why)
+              (Result.Ok text)
+              (let [p (add-doc p0 (Doc.init @&path kind (Page.from-text &text) [])) doc (find-doc &p kind &path)] (show-at p doc x y))))))
+
+  ; A page that nobody can change, such as help.
+  (sig open-text (Fn [Pond (Array Byte) (Ref (Array Byte))] Pond))
+  (defn open-text [p0 name text]
+    (let [old (find-doc &p0 Pond.reading &name) new (Page.from-text text)]
+      (do (Page.set-locked! &new true)
+          (if (>= old 0)
+            (show-at (renew p0 old new []) old 0 0)
+            (let [p (add-doc p0 (Doc.init @&name Pond.reading new [])) doc (find-doc &p Pond.reading &name)] (show-at p doc 0 0))))))
+
+  (sig open-apps (Fn [Pond] Pond))
+  (defn open-apps [p0]
+    (let [name (join "apps") old (find-doc &p0 Pond.apps &name)]
+      (if (>= old 0)
+        (show-at (if (Page.changed (page-of &p0 old)) p0 (again p0 old)) old -1 -1)
+        (let [p (add-doc p0 (Doc.init @&name Pond.apps (Page.from-rows []) [])) doc (find-doc &p Pond.apps &name)] (show-at (again p doc) doc 0 0)))))
+
+  ; The same in this pane, wherever else it is: somebody asked for a pane with that.
+  (sig open-in (Fn [Pond (Ref (Array Byte))] Pond))
+  (defn open-in [p0 path0]
+    (let [path (clean path0) at @(Tiles.at (Pond.tiles &p0)) p (open p0 &path -1 -1) doc @(Pond.doc &p)]
+      (if (= @(Tiles.at (Pond.tiles &p)) at) p (show (focus p at) doc))))
+
+  ; Read what has the focus again, and forget what was changed in it.
+  (sig read-again (Fn [Pond] Pond))
+  (defn read-again [p]
+    (let [kind (kind &p) doc @(Pond.doc &p) path @(name &p)]
+      (cond (is kind 1 2) (again p doc)
+            (/= kind Pond.file) (say p (join "there is nothing to read again"))
+            (match (Folder.read-path (Pond.here &p) &path)
+              (Result.Err why) (because-of p &path &why)
+              (Result.Ok text) (renew p doc (Page.from-text &text) [])))))
+
+  ; ---- save
+
+  (sig saved! (Fn [(Ref Page)] Unit))
+  (defn saved! [q] (Page.set-saved! q @(Page.version q)))
+
+  ; Save the doc with the focus, as this if there is a name here.
+  (sig save (Fn [Pond (Ref (Array Byte))] Pond))
+  (defn save [p0 as]
+    (let [p p0 kind (kind &p) doc @(Pond.doc &p) path (if (> (Array.length as) 0) (clean as) @(name &p)) other (> (Array.length as) 0)]
+      (cond (and (is kind 1 2) (not other)) (save-list p)
+            (and (/= kind Pond.file) (not other)) (warn p (join "this page is no file: :w and a name makes one of it"))
+            (= (Array.length &path) 0) (warn p (join "this page has no name yet: :w and a name"))
+            (and (not (String.= &path (name &p))) (/= (what-is (Pond.here &p) &path) 0)) (warn p (join "there already is " &path))
+            (match (Folder.write-path (Pond.here &p) &path &(Page.text (page &p)))
+              (Result.Err why) (because-of p &path &why)
+              (Result.Ok n)
+              (do (when (= kind Pond.file) (do (replace! (Doc.name (Array.nth (Pond.docs &p) doc)) @&path) (saved! (page &p))))
+                  (let [note (join "saved " &path ", " &(Int.to-string (Page.count (page &p))) " rows")] (say p note)))))))
+
+  ; All files that are changed.
+  (sig save-all (Fn [Pond] Pond))
+  (defn save-all [p0]
+    (let [p p0 n 0 wrong false]
+      (do (foreach [i &(unsaved &p)]
+            (when (= @(Doc.kind (Array.nth (Pond.docs &p) @i)) Pond.file)
+              (let [path @(Doc.name (Array.nth (Pond.docs &p) @i))]
+                (match (if (= (Array.length &path) 0) (Result.Err (Problem.Missing)) (Folder.write-path (Pond.here &p) &path &(Page.text (page-of &p @i))))
+                  (Result.Ok _) (do (saved! (page-of &p @i)) (set! n (+ n 1)))
+                  (Result.Err why) (do (set! wrong true) (set! p (because-of p &path &why)))))))
+          (if wrong p (say p (join "saved " &(Int.to-string n) &(if (= n 1) (join " file") (join " files"))))))))
+
+  ; Ask first what has to happen: all lists of folders count, because a file can go from one to another.
+  (sig save-list (Fn [Pond] Pond))
+  (defn save-list [p0]
+    (if (= (kind &p0) Pond.apps)
+      (let [ends (let [rows (Page.rows (page &p0)) was (Doc.was (Array.nth (Pond.docs &p0) @(Pond.doc &p0)))]
+                   (Array.filter was (fn [id] (not (Array.reduce rows false (fn [yes r] (or yes (= @(Row.tag r) @id))))))))]
+        (ask-ends p0 ends))
+      (let [lists (the (Array Listing) [])]
+        (do (for [i 0 (Array.length (Pond.docs &p0))]
+              (let [d (Array.nth (Pond.docs &p0) i)]
+                (when (and (= @(Doc.kind d) Pond.folder) (Page.changed (page-of &p0 i)))
+                  (set! lists (Array.push-back lists (Listing.init @(Doc.name d) @(Doc.was d) @(Page.rows (page-of &p0 i))))))))
+            (let [plan (Plan.of &lists (Pond.nouns &p0)) n (Array.length (Plan.deeds &plan))]
+              (cond (> (Array.length (Plan.wrong &plan)) 0) (warn p0 @(Plan.wrong &plan))
+                    (= n 0) (say (all-again p0) (join "nothing to do"))
+                    (let [rows (Array.map (Plan.deeds &plan) (fn [d] (Row.init (Plan.tell d) -1)))]
+                      (Pond.set-deeds (Pond.set-pick (Pond.set-whole p0 true) (Pick.init 4 @&rows [] rows 0)) @(Plan.deeds &plan)))))))))
+  (sig ask-ends (Fn [Pond (Array Int)] Pond))
+  (defn ask-ends [p ends]
+    (if (= (Array.length &ends) 0)
+      (let [doc @(Pond.doc &p)] (say (again p doc) (join "nothing to do")))
+      (let [text (String.split &(match (Apps.list (Gives.Rights.apps (Pond.rights &p))) (Result.Ok s) s (Result.Err _) (the (Array Byte) [])) \newline)
+            rows (Array.map &ends (let [lines &text] (fn [id] (Row.init (Array.reduce lines (join "app " &(Int.to-string @id))
+                                                                         (fn [s l] (if (String.= &(field l 0 0) &(Int.to-string @id)) (join "stop    " &(field l 5 0)) s))) -1))))]
+        (Pond.set-ends (Pond.set-pick (Pond.set-whole p true) (Pick.init 5 @&rows [] rows 0)) ends))))
+
+  ; Read all lists of folders again.
+  (sig all-again (Fn [Pond] Pond))
+  (defn all-again [p0]
+    (let [p p0] (do (for [i 0 (Array.length (Pond.docs &p))] (when (= @(Doc.kind (Array.nth (Pond.docs &p) i)) Pond.folder) (set! p (again p i)))) p)))
+
+  ; ---- and then do it
+
+  (sig apply (Fn [Pond] Pond))
+  (defn apply [p] (if (= @(Pick.what (Pond.pick &p)) 5) (apply-apps p) (apply-files p)))
+
+  (sig apply-apps (Fn [Pond] Pond))
+  (defn apply-apps [p0]
+    (let [p (close-pick p0) wrong false doc @(Pond.doc &p) ends (replace! (Pond.ends &p) [])]
+      (do (foreach [id &ends]
+            (match (Apps.stop (Gives.Rights.apps (Pond.rights &p)) @id)
+              (Result.Ok _) ()
+              (Result.Err why) (do (set! wrong true) (set! p (because-of p &(join "app " &(Int.to-string @id)) &why)))))
+          (set! p (again p doc))
+          (if wrong p (say p (join "done"))))))
+
+  ; This and all that is in it, to write it somewhere else.
+  (sig gather (Fn [(Ref Folder.Folder) (Ref (Array Byte)) (Ref (Array Byte))] (Result (Array Load) Problem)))
+  (defn gather [here from to]
+    (if (= (what-is here from) 2)
+      (try [list (entries here from)]
+        (let [all [(Load.init @to true [])] wrong (the (Maybe Problem) (Maybe.Nothing))]
+          (do (foreach [e &list]
+                (match (gather here &(join from "/" (Entry.name e)) &(join to "/" (Entry.name e)))
+                  (Result.Ok more) (foreach [l &more] (set! all (Array.push-back all @l)))
+                  (Result.Err why) (set! wrong (Maybe.Just why))))
+              (match wrong (Maybe.Nothing) (Result.Ok all) (Maybe.Just why) (Result.Err why)))))
+      (try [text (Folder.read-path here from)] (Result.Ok [(Load.init @to false text)]))))
+
+  (sig remove-all (Fn [(Ref Folder.Folder) (Ref (Array Byte))] (Result Int Problem)))
+  (defn remove-all [here path]
+    (do (when (= (what-is here path) 2)
+          (match (entries here path) (Result.Ok list) (foreach [e &list] (do (remove-all here &(join path "/" (Entry.name e))) ())) (Result.Err _) ()))
+        (Folder.remove-path here path)))
+
+  (sig has-path (Fn [(Ref (Array Deed)) (Ref (Array Byte)) Bool] Bool))
+  (defn has-path [deeds path target]
+    (Array.reduce deeds false (fn [yes d] (or yes (if target (and (/= @(Deed.what d) 4) (String.= (Deed.to d) path)) (and (is @(Deed.what d) 3 4) (String.= (Deed.from d) path)))))))
+
+  ; Everything is read before anything is written, and what goes away goes last: if something fails halfway, nothing is lost.
+  ; Only what changes places with something else has to go before.
+  (sig apply-files (Fn [Pond] Pond))
+  (defn apply-files [p0]
+    (let [p (close-pick p0) deeds (replace! (Pond.deeds &p) []) loads (the (Array Load) []) wrong (the (Array Byte) [])
+          fail (fn [what why] (join what ": " &(String.from-cstr (because why))))]
+      (do (foreach [d &deeds]
+            (let [what @(Deed.what d)]
+              (do (when (all (/= what 4) (/= (what-is (Pond.here &p) (Deed.to d)) 0) (not (has-path &deeds (Deed.to d) false)))
+                    (set! wrong (join "there already is " (Deed.to d))))
+                  (cond (is what 0 1) (set! loads (Array.push-back loads (Load.init @(Deed.to d) (= what 1) [])))
+                        (is what 2 3) (match (gather (Pond.here &p) (Deed.from d) (Deed.to d))
+                                        (Result.Ok more) (foreach [l &more] (set! loads (Array.push-back loads @l)))
+                                        (Result.Err why) (set! wrong (fail (Deed.from d) &why)))
+                        ()))))
+          (when (= (Array.length &wrong) 0)
+            (do (foreach [d &deeds]
+                  (when (and (is @(Deed.what d) 3 4) (has-path &deeds (Deed.from d) true)) (do (remove-all (Pond.here &p) (Deed.from d)) ())))
+                (foreach [l &loads]
+                  (when (= (Array.length &wrong) 0)
+                    (match (if @(Load.folder l) (Folder.make-path (Pond.here &p) (Load.to l)) (Folder.write-path (Pond.here &p) (Load.to l) (Load.text l)))
+                      (Result.Ok _) () (Result.Err why) (set! wrong (fail (Load.to l) &why)))))
+                (when (= (Array.length &wrong) 0)
+                  (foreach [d &deeds]
+                    (when (and (is @(Deed.what d) 3 4) (not (has-path &deeds (Deed.from d) true)))
+                      (match (remove-all (Pond.here &p) (Deed.from d))
+                        (Result.Ok _) () (Result.Err why) (set! wrong (fail (Deed.from d) &why))))))
+                (when (= (Array.length &wrong) 0) (set! p (follow p &deeds)))))
+          (if (= (Array.length &wrong) 0) (say (all-again p) (join "done: " &(told &deeds))) (warn p wrong)))))
+
+  (sig told (Fn [(Ref (Array Deed))] (Array Byte)))
+  (defn told [deeds] (if (= (Array.length deeds) 1) (Plan.tell (Array.nth deeds 0)) (join &(Int.to-string (Array.length deeds)) " things")))
+
+  ; A file that is open keeps its page when it gets another name.
+  (sig follow (Fn [Pond (Ref (Array Deed))] Pond))
+  (defn follow [p0 deeds]
+    (let [p p0 names (Array.map (Pond.docs &p) (fn [d] @(Doc.name d)))]
+      (do (for [i 0 (Array.length &names)]
+            (let [old (Array.nth &names i)]
+              (foreach [d deeds]
+                (when (all (= @(Doc.kind (Array.nth (Pond.docs &p) i)) Pond.file) (= @(Deed.what d) 3)
+                           (or (String.= (Deed.from d) old) (String.at old 0 &(join (Deed.from d) "/"))))
+                  (do (replace! (Doc.name (Array.nth (Pond.docs &p) i)) (join (Deed.to d) &(String.slice old (Array.length (Deed.from d)) (Array.length old)))) ())))))
+          p)))
+
+  ; ---- everything there is
+
+  ; The paths of all files under this folder.
+  (sig all-files (Fn [(Ref Folder.Folder) (Ref (Array Byte))] (Array (Array Byte))))
+  (defn all-files [here path]
+    (match (entries here path)
+      (Result.Err _) (the (Array (Array Byte)) [])
+      (Result.Ok list)
+      (let [out (the (Array (Array Byte)) [])]
+        (do (foreach [e &list]
+              (let [full (Plan.in-folder path (Entry.name e))]
+                (if @(Entry.folder e)
+                  (foreach [f &(all-files here &full)] (set! out (Array.push-back out @f)))
+                  (set! out (Array.push-back out full)))))
+            out))))
+
+  ; Every row of every file with this text in it, as path:row: text. That is what Enter can open.
+  (sig find (Fn [(Ref Folder.Folder) (Ref (Array Byte))] (Array Byte)))
+  (defn find [here what]
+    (let [out (the (Array Byte) []) hits 0]
+      (do (foreach [path &(all-files here &[])]
+            (match (if (< hits 500) (Folder.read-path here path) (Result.Err (Problem.NoRoom)))
+              (Result.Err _) ()
+              (Result.Ok text)
+              (let [at (if (>= (String.find &text &[0u8] 0) 0) -1 (String.find &text what 0)) row 1 seen 0 n (Array.length &text)]   ; no program
+                (while (>= at 0)
+                  (let [begin at end at]
+                    (do (for [i seen at] (when (= @(Array.nth &text i) \newline) (set! row (+ row 1))))
+                        (while (and (> begin 0) (/= @(Array.nth &text (- begin 1)) \newline)) (set! begin (- begin 1)))
+                        (while (and (< begin at) (Byte.is-space @(Array.nth &text begin))) (set! begin (+ begin 1)))
+                        (while (and (< end n) (/= @(Array.nth &text end) \newline)) (set! end (+ end 1)))
+                        (set! out (join &out path ":" &(Int.to-string row) ": " &(String.slice &text begin (Int.min end (+ begin 200))) "\n"))
+                        (set! hits (+ hits 1))
+                        (set! seen at)
+                        (set! at (if (< end n) (String.find &text what end) -1))))))))
+          out))))

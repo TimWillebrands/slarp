@@ -1,0 +1,67 @@
+; A picture to draw on: 0xRRGGBB for each pixel. All of it goes through a frame, and what falls outside is not drawn. Safe code.
+(deftype Canvas [px (Array UInt32) w Int h Int
+                 x0 Int y0 Int x1 Int y1 Int])         ; the frame: from x0 and y0 up to, not including, x1 and y1
+
+(defmodule Canvas
+  (private corner)
+
+  (sig make (Fn [Int Int] Canvas))
+  (defn make [w h] (Canvas.init (Array.map &(Array.range 0 (* w h)) (fn [i] 0u32)) w h 0 0 w h))
+
+  ; From now on only in here.
+  (sig frame! (Fn [(Ref Canvas) Int Int Int Int] Unit))
+  (defn frame! [c x y w h]
+    (do (Canvas.set-x0! c (Int.max 0 x)) (Canvas.set-y0! c (Int.max 0 y))
+        (Canvas.set-x1! c (Int.min @(Canvas.w c) (+ x w))) (Canvas.set-y1! c (Int.min @(Canvas.h c) (+ y h)))))
+  (sig all! (Fn [(Ref Canvas)] Unit))
+  (defn all! [c] (frame! c 0 0 @(Canvas.w c) @(Canvas.h c)))
+
+  ; Between two colours: 0 is the first, 255 the second.
+  (sig mix (Fn [Int Int Int] Int))
+  (defn mix [a b part]
+    (let [p (+ part (bit-shift-right part 7)) q (- 256 p)      ; 0 to 256, so that both ends are exact
+          rb (bit-and (bit-shift-right (+ (* (bit-and a 0xFF00FF) q) (* (bit-and b 0xFF00FF) p)) 8) 0xFF00FF)
+          g (bit-and (bit-shift-right (+ (* (bit-and a 0x00FF00) q) (* (bit-and b 0x00FF00) p)) 8) 0x00FF00)]
+      (bit-or rb g)))
+
+  ; One pixel, covered for so much of 255.
+  (sig dot! (Fn [(Ref Canvas) Int Int Int Int] Unit))
+  (defn dot! [c x y colour part]
+    (when (and (and (>= x @(Canvas.x0 c)) (< x @(Canvas.x1 c))) (and (and (>= y @(Canvas.y0 c)) (< y @(Canvas.y1 c))) (> part 0)))
+      (let [i (+ (* y @(Canvas.w c)) x)]
+        (Array.aset! (Canvas.px c) i
+          (cast UInt32 (if (>= part 255) colour (mix (cast Int @(Array.nth (Canvas.px c) i)) colour part)))))))
+
+  (sig fill! (Fn [(Ref Canvas) Int Int Int Int Int] Unit))
+  (defn fill! [c x y w h colour]
+    (let [left (Int.max x @(Canvas.x0 c)) right (Int.min (+ x w) @(Canvas.x1 c)) wide @(Canvas.w c) k (cast UInt32 colour) px (Canvas.px c)]
+      (for [j (Int.max y @(Canvas.y0 c)) (Int.min (+ y h) @(Canvas.y1 c))]
+        (let [row (* j wide)] (for [i left right] (Array.aset! px (+ row i) k))))))
+
+  ; How much of a pixel lies in a circle around 0 0: the pixel goes from i and j on, and is cut in 4 by 4.
+  (sig corner (Fn [Int Int Int] Int))
+  (defn corner [i j r]
+    (let [n 0 rr (* 64 (* r r))]
+      (do (for [a 0 4] (for [b 0 4]
+            (let [x (+ (* 8 i) (+ 1 (* 2 a))) y (+ (* 8 j) (+ 1 (* 2 b)))] (when (<= (+ (* x x) (* y y)) rr) (set! n (+ n 1))))))
+          (/ (* n 255) 16))))
+
+  ; A box with round corners.
+  (sig round! (Fn [(Ref Canvas) Int Int Int Int Int Int] Unit))
+  (defn round! [c x y w h r0 colour]
+    (let [r (Int.min r0 (Int.min (/ w 2) (/ h 2)))]
+      (do (fill! c x (+ y r) w (- h (* 2 r)) colour)
+          (fill! c (+ x r) y (- w (* 2 r)) r colour)
+          (fill! c (+ x r) (- (+ y h) r) (- w (* 2 r)) r colour)
+          (for [j 0 r] (for [i 0 r]
+            (let [part (corner i j r) left (- (- (+ x r) 1) i) right (+ (- (+ x w) r) i) up (- (- (+ y r) 1) j) down (+ (- (+ y h) r) j)]
+              (when (> part 0)
+                (do (dot! c left up colour part) (dot! c right up colour part) (dot! c left down colour part) (dot! c right down colour part)))))))))
+
+  ; A letter: `cover` has w by h numbers from `from` on, how much of each pixel it takes.
+  (sig stamp! (Fn [(Ref Canvas) (Ref (Array Byte)) Int Int Int Int Int Int] Unit))
+  (defn stamp! [c cover from x y w h colour]
+    (for [j (Int.max 0 (- @(Canvas.y0 c) y)) (Int.min h (- @(Canvas.y1 c) y))]
+      (for [i (Int.max 0 (- @(Canvas.x0 c) x)) (Int.min w (- @(Canvas.x1 c) x))]
+        (let [part (cast Int @(Array.nth cover (+ from (+ (* j w) i))))]
+          (when (> part 0) (dot! c (+ x i) (+ y j) colour part)))))))
