@@ -1,8 +1,8 @@
 ; Code for a call, and for every list: which built-in form it is.
 (defmodule Gen.Forms
-  (use Tables Output Diagnostics Nodes Types Infer.Expressions Instructions Scope Ownership
+  (use Tables Output Diagnostics Nodes Numbers Types Infer.Expressions Instructions Scope Ownership
        Expressions Arrays Data Closures Instances Show Asm)
-  (private gen-call)
+  (private gen-call gen-pointer-of widen check-c-type gen-pointer-call)
 
   (sig gen-call (Fn [Int Int Int] Int))
   (defn gen-call [n s a]
@@ -27,6 +27,71 @@
           (set! arg-count base)
           (emit ") : (") (emit-params t)
           (emit ") -> ") (emit-type ret) (put \newline)
+          r))))
+
+  ; a = an exported function, see infer-pointer-of. C calls it by the same name.
+  (sig gen-pointer-of (Fn [Int Int] Int))
+  (defn gen-pointer-of [n a]
+    (do
+      (arity n 1)
+      (when (or (not (names-export a)) (>= (lookup (value a)) 0))
+        (die (line-of n) "Pointer.of needs an exported function"))
+      (let [t (fn-type-at a (value a)) ptr (make-type ty-ptr t-byte) f (fresh ptr)]
+        (do
+          (emit "func.constant ") (emit-link (value a))
+          (emit " : (") (emit-params t) (emit ") -> ") (emit-type (ty-arg t)) (put \newline)
+          (let [v (fresh ptr)]
+            (do
+              (emit "builtin.unrealized_conversion_cast ") (emit-val f)
+              (emit " : (") (emit-params t) (emit ") -> ") (emit-type (ty-arg t)) (emit " to !llvm.ptr\n")
+              v))))))
+
+  ; C may count on the whole register of a small argument, see emit-c-params. There is no
+  ; declaration here to say so, thus it goes as the int that C makes of it.
+  (sig widen (Fn [Int] Int))
+  (defn widen [x]
+    (let [t (type-of x)]
+      (cond (= t t-bool)
+            (let [v (fresh t-int32)]
+              (do (emit "arith.extui ") (emit-val x) (emit " : i1 to i32\n") v))
+            (and (numeric t) (< (Pointer.get num-bits t) 32)) (convert x t-int32)
+            x)))
+
+  ; Nobody says what is at the other end, so nothing goes in or comes out that has an owner
+  ; or that borrows.
+  (sig check-c-type (Fn [Int Int] Unit))
+  (defn check-c-type [n t]
+    (when (not (is-plain t)) (die-type (line-of n) "cannot be passed to or from C: " t)))
+
+  ; a = type, where the code is, arguments
+  (sig gen-pointer-call (Fn [Int Int] Int))
+  (defn gen-pointer-call [n a]
+    (do
+      (when (< (chain-len a) 2) (die-sym (line-of n) "wrong number of arguments" (value (value n))))
+      (let [t (parse-type a) p (gen (next a)) arg (next (next a)) ret (ty-arg t) base arg-count i 0 r 0]
+        (do
+          (when (/= (ty-kind t) ty-fn) (die (line-of n) "expected (Fn [args] ret)"))
+          (when (/= (ty-kind (type-of p)) ty-ptr)
+            (die-type (line-of n) "expected a pointer, got " (type-of p)))
+          (when (/= (chain-len arg) (params-of t))
+            (die-sym (line-of n) "wrong number of arguments" (value (value n))))
+          (while (< i (params-of t)) (do (check-c-type n (param-of t i)) (set! i (+ i 1))))
+          (when (/= ret t-unit) (check-c-type n ret))
+          (set! i 0)
+          (while (/= arg 0)
+            (do (push-arg (widen (gen-as arg (param-of t i) (line-of n))))
+                (set! arg (next arg)) (set! i (+ i 1))))
+          (if (= ret t-unit) (emit "  ") (set! r (fresh ret)))
+          (emit "llvm.call ") (emit-val p) (put \()
+          (set! i base)
+          (while (< i arg-count)
+            (do (when (> i base) (emit ", ")) (emit-val (Pointer.get arg-val i)) (set! i (+ i 1))))
+          (emit ") : !llvm.ptr, (")
+          (set! i base)
+          (while (< i arg-count)
+            (do (when (> i base) (emit ", ")) (emit-type (type-of (Pointer.get arg-val i))) (set! i (+ i 1))))
+          (emit ") -> ") (emit-type ret) (put \newline)
+          (set! arg-count base)
           r))))
 
   (sig gen-list (Fn [Int] Int))
@@ -57,6 +122,8 @@
           (sym-is h "bit-not") (do (arity n 1) (gen-bit-not n a))
           (sym-is h "Pointer.address") (do (arity n 1) (gen-address n a))
           (sym-is h "Pointer.at") (do (arity n 2) (gen-pointer-at n a))
+          (sym-is h "Pointer.of") (gen-pointer-of n a)
+          (sym-is h "Pointer.call") (gen-pointer-call n a)
           (sym-is h "Byte.to-int") (do (arity n 1) (convert (gen-as a t-byte (line-of n)) t-int))
           (sym-is h "Int.to-byte") (do (arity n 1) (convert (gen-as a t-int (line-of n)) t-byte))
           (sym-is h "Pointer.add") (do (arity n 2) (gen-offset n a))

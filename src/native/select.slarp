@@ -7,6 +7,8 @@
 ;   of a load or a store           0 one + aux, 1 one + three shifted by aux, 2 slot `spot` + aux, 3 symbol `spot` + aux
 ;   of a branch                    0 one is not 0, 1 the flags say num, 2 bit aux of one is set, 3 one is 0, 4 bit aux is not set
 ;   of a choice                    0 one is not 0, 1 the flags say num
+; An x86-64 has less of the first kind: a register that is shifted only as a part of an address, by at most 3, and none with its sign. It
+; has larger numbers, and those also for what a store writes, but no register that is zero.
 (defmodule Native.Select
   (use Text)
   (use Graph)
@@ -77,7 +79,7 @@
           (before v m))))
   ; The same, but a 0 is always there: the register that is zero.
   (sig or-zero (Fn [Int Int] Int))
-  (defn or-zero [v x] (if (and (is-number x) (and (= (num x) 0) (not (is-float x)))) x (in-register v x)))
+  (defn or-zero [v x] (if (all-of (is-number x) (= (num x) 0) (not (is-float x)) (not (Image.is-x64))) x (in-register v x)))
 
   (sig first-in-register (Fn [Int] Unit))
   (defn first-in-register [v] (set-one! v (in-register v (one v))))
@@ -94,7 +96,8 @@
   (sig with-sign (Fn [Int Int] Int))
   (defn with-sign [v n] (if (= (type v) Type.i32) (cast Int (cast Int32 n)) n))
   (sig is-short (Fn [Int] Bool))
-  (defn is-short [n] (any-of (all-of (> n -4096) (< n 4096)) (all-of (> n 0) (< n 0x1000000) (= (bit-and n 4095) 0))))
+  (defn is-short [n]
+    (if (Image.is-x64) (X64.in-half n) (any-of (all-of (> n -4096) (< n 4096)) (all-of (> n 0) (< n 0x1000000) (= (bit-and n 4095) 0)))))
 
   ; This number, for one more that uses it. The tables of this pass know nothing about a value that was not there before.
   (sig used-number (Fn [Int] Int))
@@ -109,23 +112,25 @@
 
   (sig sum (Fn [Int] Unit))
   (defn sum [v]
-    (let [subtract (is v Op.sub) may (fn [x] (and (= (uses x) 1) (= (type x) (type v))))]
-      (do (when (all-of (not subtract) (not (is-number (two v))) (or (is-by (one v) Op.shl) (is (one v) Op.mul)) (may (one v))) (swap v))
+    (let [subtract (is v Op.sub) arm (not (Image.is-x64)) may (fn [x] (and (= (uses x) 1) (= (type x) (type v))))
+          shifts (fn [x] (and (is-by x Op.shl) (or arm (and (not subtract) (< (bit-and (- (num (two x)) 1) 63) 3)))))]
+      (do (when (all-of (not subtract) (not (is-number (two v))) (or (shifts (one v)) (and arm (is (one v) Op.mul))) (may (one v))) (swap v))
           (let [x (one v) y (two v)]
             (cond (and (is-number y) (is-short (with-sign v (num y))))
                   (if (and (is x Op.slot) (not subtract))
                     (do (use x -1) (use y -1) (set-op! v Op.put-place) (set-spot! v (num x)) (set-aux! v (num y)) (set-one! v -1) (set-two! v -1))
                     (do (second-number v (if subtract (- 0 (with-sign v (num y))) (with-sign v (num y)))) (set-op! v Op.add) (first-in-register v)))
-                  (and (is-by y Op.shl) (may y)) (do (second v (one y) 2 (num (two y))) (both-in-registers v))
-                  (and (is y Op.mul) (may y))
+                  (and (shifts y) (may y)) (do (second v (one y) 2 (num (two y))) (both-in-registers v))
+                  (all-of arm (is y Op.mul) (may y))
                   (let [a (one y) b (two y)]
                     (do (use a 1) (use b 1) (use y -1)
                         (set-op! v (if subtract Op.mul-sub Op.mul-add))
                         (set-three! v x) (set-one! v a) (set-two! v b)
                         (set-three! v (or-zero v x))
                         (both-in-registers v)))
-                  (all-of (is y Op.sign) (= (num y) 32) (= (type v) Type.i64) (= (uses y) 1))
+                  (all-of arm (is y Op.sign) (= (num y) 32) (= (type v) Type.i64) (= (uses y) 1))
                   (do (second v (one y) 3 0) (first-in-register v) (set-two! v (or-zero v (two v))))
+                  (all-of subtract (is-number x) (= (num x) 0)) (set-two! v (or-zero v (two v)))
                   (both-in-registers v))))))
 
   (sig logic (Fn [Int] Unit))
@@ -133,17 +138,20 @@
     (let [x (one v) y (two v)]
       (if (is-number y)
         (let [n (num y) width (power (+ n 1))]
-          (cond (all-of (is v Op.and-op) (> width 0) (< width 64) (is-by x Op.shr) (= (uses x) 1))
+          (cond (Image.is-x64)
+                (let [m (with-sign v n)]
+                  (if (or (X64.in-half m) (and (= n 0xFFFFFFFF) (is v Op.and-op))) (do (second-number v m) (first-in-register v)) (both-in-registers v)))
+                (all-of (is v Op.and-op) (> width 0) (< width 64) (is-by x Op.shr) (= (uses x) 1))
                 (do (second-number v 0) (set-op! v Op.field) (set-num! v width) (set-aux! v (num (two x)))
                     (use (one x) 1) (use x -1) (set-one! v (one x)) (first-in-register v))
                 (>= (Code.pattern n (if (= (type v) Type.i32) 32 64)) 0) (do (second-number v n) (first-in-register v))
                 (both-in-registers v)))
-        (do (when (all-of (or (is-by x Op.shl) (is-by x Op.xor)) (= (uses x) 1) (= (type x) (type v))) (swap v))
+        (do (when (all-of (or (is-by x Op.shl) (is-by x Op.xor)) (= (uses x) 1) (= (type x) (type v)) (not (Image.is-x64))) (swap v))
             (let [y (two v)]
-              (when (all-of (is-by y Op.xor) (= (uses y) 1) (= (type y) (type v)) (= (num (two y)) (Simplify.all-bits v)) (is v Op.and-op))
+              (when (all-of (not (Image.is-x64)) (is-by y Op.xor) (= (uses y) 1) (= (type y) (type v)) (= (num (two y)) (Simplify.all-bits v)) (is v Op.and-op))
                 (do (second v (one y) 0 0) (set-op! v Op.and-not))))
             (let [y (two v)]
-              (when (all-of (is-by y Op.shl) (= (uses y) 1) (= (type y) (type v))) (second v (one y) 2 (num (two y)))))
+              (when (all-of (not (Image.is-x64)) (is-by y Op.shl) (= (uses y) 1) (= (type y) (type v))) (second v (one y) 2 (num (two y)))))
             (both-in-registers v)))))
 
   (sig shift (Fn [Int] Unit))
@@ -156,7 +164,9 @@
   (sig product (Fn [Int] Unit))
   (defn product [v]
     (let [n (if (is-number (two v)) (num (two v)) 0) k (power (- n 1)) j (power (+ n 1)) x (one v)]
-      (cond (> k 0) (do (use (two v) -1) (use x 1) (set-two! v x) (set-op! v Op.add) (set-form! v 2) (set-aux! v k) (both-in-registers v))
+      (cond (and (Image.is-x64) (not (all-of (> k 0) (< k 4))))
+            (if (and (is-number (two v)) (X64.in-half (with-sign v n))) (do (second-number v (with-sign v n)) (first-in-register v)) (both-in-registers v))
+            (> k 0) (do (use (two v) -1) (use x 1) (set-two! v x) (set-op! v Op.add) (set-form! v 2) (set-aux! v k) (both-in-registers v))
             (and (> j 1) (< j (if (= (type v) Type.i32) 32 64)))
             (let [n (used-number j) more (value Op.shl (type v) x n -1 0)] ; that one has its turn after this
               (do (use (two v) -1) (use x 1) (set-uses! more 1) (before v more)
@@ -165,11 +175,11 @@
 
   (sig comparison (Fn [Int] Unit))
   (defn comparison [v]
-    (let [y (two v) n (if (is-number y) (with-sign v (num y)) 1000000)]
-      (if (and (> n -4096) (< n 4096)) (do (second-number v n) (first-in-register v)) (both-in-registers v))))
+    (let [y (two v) n (if (is-number y) (with-sign v (num y)) 0x7FFFFFFFFFFFFFFF)]
+      (if (if (Image.is-x64) (X64.in-half n) (and (> n -4096) (< n 4096))) (do (second-number v n) (first-in-register v)) (both-in-registers v))))
   (sig float-comparison (Fn [Int] Unit))
   (defn float-comparison [v]
-    (if (and (is-number (two v)) (= (num (two v)) 0)) (do (second-number v 0) (first-in-register v))
+    (if (all-of (is-number (two v)) (= (num (two v)) 0) (not (Image.is-x64))) (do (second-number v 0) (first-in-register v))
         (do (first-in-register v) (set-two! v (in-register v (two v))))))
 
   ; Compare c again right before v, that only looks at the flags. Gives the condition.
@@ -224,14 +234,14 @@
   ; ---- memory
 
   (sig fits-behind (Fn [Int Int] Bool))
-  (defn fits-behind [n bytes] (or (and (>= n -256) (< n 256)) (all-of (>= n 0) (< n (* 4096 bytes)) (= (bit-and n (- bytes 1)) 0))))
+  (defn fits-behind [n bytes] (any-of (and (Image.is-x64) (X64.in-half n)) (and (>= n -256) (< n 256)) (all-of (>= n 0) (< n (* 4096 bytes)) (= (bit-and n (- bytes 1)) 0))))
 
   (sig address (Fn [Int] Unit))
   (defn address [v]
     (let [a (one v) with-number (is-by a Op.add) base (if with-number (one a) a) n (if with-number (num (two a)) 0) bytes (num v)
           to (fn [f s k] (do (use a -1) (set-one! v -1) (set-form! v f) (set-spot! v s) (set-aux! v k)))]
       (cond (is base Op.slot) (to 2 (num base) n)
-            (all-of (is base Op.symbol) (>= n 0) (= (bit-and n (- bytes 1)) 0)) (to 3 (num base) n)
+            (all-of (is base Op.symbol) (>= n 0) (if (Image.is-x64) (< n 0x10000000) (= (bit-and n (- bytes 1)) 0))) (to 3 (num base) n)
             (and with-number (fits-behind n bytes)) (do (use base 1) (use a -1) (set-one! v base) (set-aux! v n) (first-in-register v))
             (all-of (is a Op.add) (not with-number) (= (in-memory-only a) 1))
             (let [k (shift-of (two a) bytes) i (if (> k 0) (one (two a)) (two a))]
@@ -247,7 +257,8 @@
       (do (address v)
           (when (and (is-number x) (is-float x))                       ; the bits are the same in the other registers
             (let [n (used-number (num x))] (do (use x -1) (set-two! v n) (set-type! v (if (= (num v) 8) Type.i64 Type.i32)))))
-          (set-two! v (or-zero v (two v))))))
+          (let [y (two v)]
+            (when (not (all-of (Image.is-x64) (is-number y) (or (< (num v) 8) (X64.in-half (num y))))) (set-two! v (or-zero v y)))))))
 
 
   (sig instruction (Fn [Int] Unit))

@@ -1,0 +1,499 @@
+; What Emit does for one instruction, for an x86-64. That has two operands where ARM has three: the first one is also where the
+; result goes, and one of them can be in memory. So a value that is in the frame mostly stays there.
+;
+; rax, rcx and rdx are for one instruction at a time, and r11 is for moves that go around: Registers gives none of those to a
+; value. Of the floats there are two like that.
+(defmodule Native.EmitX64
+  (use Text)
+  (use Graph)
+
+  (sig spare-float (Fn [] Int))
+  (defn spare-float [] (if (Image.is-windows) 5 15))
+  (sig other-float (Fn [] Int))
+  (defn other-float [] (- (spare-float) 1))
+
+  ; ---- where things are
+
+  (sig in-frame (Fn [Int] Unit))
+  (defn in-frame [at] (X64.at X64.rsp at))
+  (sig register-of (Fn [Int] Int))
+  (defn register-of [x] (let [r (Registers.where x)] (if (>= r 0) (bit-and r 31) -1)))
+  ; The operand is x, in its register or in the frame.
+  (sig operand (Fn [Int] Unit))
+  (defn operand [x] (let [r (register-of x)] (if (>= r 0) (X64.register r) (in-frame (+ Emit.spills-at (Registers.spill x))))))
+
+  ; The bits of a float, among the constants. Each is there once, as far as this table goes.
+  (def most-floats 4096)
+  (column float-at Int32 4096)         ; 1 + where it is
+  (column float-is Int 4096)
+  (sig float-place (Fn [Int] Int))
+  (defn float-place [n]
+    (let [h (bit-and (bit-xor (bit-shift-right n 52) (bit-xor (bit-shift-right n 40) (bit-xor (bit-shift-right n 20) n))) (- most-floats 1))]
+      (if (and (> (float-at h) 0) (= (float-is h) n))
+        (- (float-at h) 1)
+        (do (while (/= (bit-and Parts.constants-len 7) 0) (Parts.put-constant 0u8))
+            (let [place Parts.constants-len i 0]
+              (do (while (< i 8) (do (Parts.put-constant (cast Byte (bit-shift-right n (* 8 i)))) (set! i (+ i 1))))
+                  (set-float-at! h (+ place 1)) (set-float-is! h n)
+                  place))))))
+  (sig put-float (Fn [Int Int Bool] Unit))
+  (defn put-float [to n double]
+    (if (= n 0)
+      (X64.float-zero to)
+      (let [s (Symbol.named ".floats")]
+        (do (Symbol.define s Symbol.in-constants 0)
+            (X64.at-symbol s (float-place n))
+            (X64.float-load double to)))))
+
+  ; A number or an address in register r.
+  (sig put-free (Fn [Int Int] Unit))
+  (defn put-free [r v]
+    (cond (and (is v Op.number) (>= r 32)) (put-float (- r 32) (num v) (= (type v) Type.f64))
+          (is v Op.number) (X64.load r (num v))
+          (is v Op.symbol) (do (X64.at-symbol (num v) 0) (X64.address true r))
+          (do (in-frame (Emit.slot-at (num v))) (X64.address true r))))
+
+  (sig to-frame (Fn [Int Int] Unit))
+  (defn to-frame [r at] (do (in-frame at) (if (>= r 32) (X64.float-store true (- r 32)) (X64.store 8 r))))
+  (sig from-frame (Fn [Int Int] Unit))
+  (defn from-frame [r at] (do (in-frame at) (if (>= r 32) (X64.float-load true (- r 32)) (X64.take-in true r))))
+
+  ; From any place to any other one. rax is free then.
+  (sig move (Fn [Int Int] Unit))
+  (defn move [to from]
+    (let [frame Emit.frame]
+      (cond (and (< from 0) (< to frame)) (put-free to (- -1 from))
+            (< from 0) (let [v (- -1 from)]
+                         (cond (not (is v Op.number)) (do (put-free X64.rax v) (to-frame X64.rax (- to frame)))
+                               (X64.in-half (num v)) (do (in-frame (- to frame)) (X64.store-number 8 (num v)))
+                               (do (X64.load X64.rax (num v)) (to-frame X64.rax (- to frame)))))
+            (and (>= to frame) (>= from frame)) (do (from-frame X64.rax (- from frame)) (to-frame X64.rax (- to frame)))
+            (>= to frame) (to-frame from (- to frame))
+            (>= from frame) (from-frame to (- from frame))
+            (>= to 32) (X64.float-move (- to 32) (- from 32))
+            (X64.move to from))))
+
+  ; ---- operands and results
+
+  ; The register that x is in. If it is in the frame, it comes to `spare`.
+  (sig in (Fn [Int Int] Int))
+  (defn in [x spare]
+    (let [r (register-of x)]
+      (if (>= r 0) r (do (from-frame (if (is-float x) (+ 32 spare) spare) (+ Emit.spills-at (Registers.spill x))) spare))))
+  (sig out (Fn [Int] Int))
+  (defn out [v] (let [r (register-of v)] (cond (>= r 0) r (is-float v) (spare-float) X64.rax)))
+  (sig done (Fn [Int] Unit))
+  (defn done [v]
+    (when (< (Registers.where v) 0) (to-frame (if (is-float v) (+ 32 (spare-float)) X64.rax) (+ Emit.spills-at (Registers.spill v)))))
+  (sig bring (Fn [Int Int] Unit))
+  (defn bring [to x]
+    (when (/= (register-of x) to) (do (operand x) (if (is-float x) (X64.float-load true to) (X64.take-in true to)))))
+
+  (sig wide (Fn [Int] Bool))
+  (defn wide [v] (Emit.wide v))
+  (sig double (Fn [Int] Bool))
+  (defn double [v] (Emit.double v))
+
+  ; ---- instructions
+
+  ; `f` does to = to op operand. When the second one is where the result goes, they change places, or `f` does it in rax.
+  (sig two-operands (Fn [Int Bool (Fn [Int] Unit)] Unit))
+  (defn two-operands [v changes-places f]
+    (let [d (out v) a (one v) b (two v) spare (if (is-float v) (spare-float) X64.rax)]
+      (do (cond (or (/= (register-of b) d) (= (register-of a) d)) (do (bring d a) (operand b) (f d))
+                changes-places (do (operand a) (f d))
+                (do (bring spare a) (operand b) (f spare) (if (is-float v) (X64.float-move d spare) (X64.move d spare))))
+          (done v))))
+
+  (sig sum (Fn [Int] Unit))
+  (defn sum [v]
+    (let [d (out v) a (one v) b (two v) w (wide v) r (register-of a)]
+      (cond (and (= (form v) 1) (= r d)) (do (X64.register d) (X64.with-number X64.add w (aux v)) (done v))
+            (= (form v) 1) (do (X64.at (in a X64.rax) (aux v)) (X64.address w d) (done v))
+            (= (form v) 2) (let [x (in a X64.rax) i (in b X64.rcx)] (do (X64.at-index x i (aux v) 0) (X64.address w d) (done v)))
+            (all-of (>= r 0) (>= (register-of b) 0) (/= r d) (/= (register-of b) d)) (do (X64.at-index r (register-of b) 0 0) (X64.address w d) (done v))
+            (two-operands v true (fn [to] (X64.arithmetic X64.add w to))))))
+  (sig difference (Fn [Int] Unit))
+  (defn difference [v]
+    (let [d (out v) a (one v) b (two v) w (wide v)]
+      (if (is-number a)                                                ; 0: see Select
+        (do (bring d b) (X64.register d) (X64.negate w) (done v))
+        (if (and (= (register-of b) d) (/= (register-of a) d))
+          (do (X64.register d) (X64.negate w) (operand a) (X64.arithmetic X64.add w d) (done v))
+          (two-operands v false (fn [to] (X64.arithmetic X64.sub w to)))))))
+  (sig logic (Fn [Int Int] Unit))
+  (defn logic [v which]
+    (let [d (out v) w (wide v) n (aux v)]
+      (cond (/= (form v) 1) (two-operands v true (fn [to] (X64.arithmetic which w to)))
+            (all-of (= which X64.and-op) (any-of (= n 0xFF) (= n 0xFFFF) (= n 0xFFFFFFFF)))
+            (do (operand (one v)) (X64.load-part (cond (= n 0xFF) 1 (= n 0xFFFF) 2 4) d) (done v))
+            (do (bring d (one v)) (X64.register d)
+                (if (and (= which X64.xor-op) (= n -1)) (X64.flip w) (X64.with-number which (and w (or (< n 0) (/= which X64.and-op))) n))
+                (done v)))))
+  (sig shift (Fn [Int Int] Unit))
+  (defn shift [v which]
+    (let [d (out v)]
+      (do (if (= (form v) 1)
+            (do (bring d (one v)) (X64.register d) (X64.shift-number which (wide v) (aux v)))
+            (do (operand (two v)) (X64.take-in false X64.rcx) (bring d (one v)) (X64.register d) (X64.shift which (wide v))))
+          (done v))))
+  (sig product (Fn [Int] Unit))
+  (defn product [v]
+    (if (= (form v) 1)
+      (do (operand (one v)) (X64.multiply-number (wide v) (out v) (aux v)) (done v))
+      (two-operands v true (fn [to] (X64.multiply (wide v) to)))))
+
+  ; The processor stops at a division by 0, and at one of the lowest number by -1. Here x/0 is 0 with x left, and the other is the
+  ; lowest number itself with nothing left, on every processor.
+  (sig division (Fn [Int Bool Bool] Unit))
+  (defn division [v signed rest]
+    (let [w (wide v) b (two v) known (and (is b Op.put-number) (not (any-of (= (num b) 0) (= (num b) -1) (= (num b) 0xFFFFFFFF)))) special -1 end -1]
+      (do (bring X64.rcx b)
+          (if signed
+            (do (bring X64.rax (one v))
+                (when (not known)
+                  (do (X64.at X64.rcx 1) (X64.address w X64.rdx)
+                      (X64.register X64.rdx) (X64.with-number X64.cmp w 1)
+                      (set! special (X64.skip X64.not-above))))        ; it is 0 or -1
+                (X64.sign-ahead w)
+                (X64.register X64.rcx) (X64.divide w true)
+                (when (not known)
+                  (do (set! end (X64.skip -1))
+                      (X64.land special)
+                      (if rest
+                        (do (X64.register X64.rcx) (X64.flip w)
+                            (X64.move X64.rdx X64.rax) (X64.register X64.rcx) (X64.arithmetic X64.and-op w X64.rdx))
+                        (do (X64.register X64.rcx) (X64.multiply w X64.rax)))
+                      (X64.land end))))
+            (do (if rest (bring X64.rdx (one v)) (when (not known) (X64.load X64.rax 0)))
+                (when (not known) (do (X64.test w X64.rcx) (set! end (X64.skip X64.equal))))
+                (if rest (X64.move X64.rax X64.rdx) (bring X64.rax (one v)))
+                (X64.load X64.rdx 0)
+                (X64.register X64.rcx) (X64.divide w false)
+                (when (not known) (X64.land end))))
+          (X64.move (out v) (if rest X64.rdx X64.rax))
+          (done v))))
+
+  (sig most (Fn [Int Int] Unit))
+  (defn most [v condition]
+    (let [a (in (one v) X64.rax) b (in (two v) X64.rcx)]
+      (do (X64.register b) (X64.arithmetic X64.cmp (wide v) a) (choose v a b condition))))
+  ; v = a if the condition holds, or else b. A move changes no flags.
+  (sig choose (Fn [Int Int Int Int] Unit))
+  (defn choose [v a b condition]
+    (let [d (out v)]
+      (do (if (= a d)
+            (do (X64.register b) (X64.move-if (bit-xor condition 1) d))
+            (do (X64.move d b) (X64.register a) (X64.move-if condition d)))
+          (done v))))
+
+  (sig compare (Fn [Int] Unit))
+  (defn compare [v]
+    (let [r (register-of (one v)) w (wide v)]
+      (cond (all-of (= (form v) 1) (= (aux v) 0) (>= r 0)) (X64.test w r)
+            (= (form v) 1) (do (operand (one v)) (X64.with-number X64.cmp w (aux v)))
+            (let [a (in (one v) X64.rax)] (do (operand (two v)) (X64.arithmetic X64.cmp w a))))))
+  (sig answer (Fn [Int Int] Unit))
+  (defn answer [v condition]
+    (do (X64.register X64.rax) (X64.set-if condition) (X64.register X64.rax) (X64.load-part 1 (out v)) (done v)))
+
+  ; A comparison of floats says `below` if one is not a number, and also `equal`. So a < b asks if b is above a. Only
+  ; for = and /= there is no other way than to look at two flags. The conditions are those that ARM has after its own.
+  (sig float-compare (Fn [Int] Unit))
+  (defn float-compare [v]
+    (let [turned (turns (num v)) a (in (if turned (two v) (one v)) (spare-float))]
+      (do (operand (if turned (one v) (two v))) (X64.float-compare (double v) a))))
+  (sig turns (Fn [Int] Bool))
+  (defn turns [c] (any-of (= c Code.mi) (= c (+ Code.mi 1)) (= c Code.ls) (= c Code.hi)))
+  (sig float-condition (Fn [Int] Int))
+  (defn float-condition [c]
+    (cond (or (= c Code.mi) (= c Code.gt)) X64.above (or (= c (+ Code.mi 1)) (= c Code.le)) X64.not-above
+          (or (= c Code.ls) (= c Code.ge)) X64.not-below (or (= c Code.hi) (= c Code.lt)) X64.below
+          (= c Code.eq) X64.equal X64.not-equal))
+  (sig float-answer (Fn [Int] Unit))
+  (defn float-answer [v]
+    (let [c (float-condition (num v)) same (= c X64.equal)]
+      (do (when (or same (= c X64.not-equal))
+            (do (X64.register X64.rcx) (X64.set-if (if same X64.ordered X64.unordered))
+                (X64.register X64.rax) (X64.set-if c)
+                (X64.register X64.rcx) (X64.arithmetic (if same X64.and-op X64.or-op) false X64.rax)))
+          (if (or same (= c X64.not-equal))
+            (do (X64.register X64.rax) (X64.load-part 1 (out v)) (done v))
+            (answer v c)))))
+
+  (sig float-two (Fn [Int Int] Unit))
+  (defn float-two [v code] (two-operands v (or (= code X64.float-add) (= code X64.float-mul)) (fn [to] (X64.float-op code (double v) to))))
+  ; The rest of a float register stays as it was, and then has to be waited for: so it is cleared first.
+  (sig fresh (Fn [Int Int] Int))
+  (defn fresh [d x] (do (when (or (not (is-float x)) (/= (register-of x) d)) (X64.float-zero d)) d))
+  (sig resize (Fn [Int Bool] Unit))
+  (defn resize [v from-double] (let [d (fresh (out v) (one v))] (do (operand (one v)) (X64.float-op 0x0F5A from-double d) (done v))))
+
+  (sig from-signed (Fn [Int] Unit))
+  (defn from-signed [v] (let [d (fresh (out v) (one v))] (do (operand (one v)) (X64.from-whole true (double v) d) (done v))))
+  ; From 2 to the power 63 on: half of it, with the last bit so that it rounds the same way, and that twice.
+  (sig from-unsigned (Fn [Int] Unit))
+  (defn from-unsigned [v]
+    (if (= (type (one v)) Type.i32)
+      (from-signed v)
+      (let [d (fresh (out v) (one v)) large -1 end -1]
+        (do (bring X64.rax (one v))
+            (X64.test true X64.rax)
+            (set! large (X64.skip X64.less))
+            (X64.register X64.rax) (X64.from-whole true (double v) d)
+            (set! end (X64.skip -1))
+            (X64.land large)
+            (X64.move X64.rcx X64.rax)
+            (X64.register X64.rcx) (X64.with-number X64.and-op false 1)
+            (X64.register X64.rax) (X64.shift-number X64.shift-right true 1)
+            (X64.register X64.rcx) (X64.arithmetic X64.or-op true X64.rax)
+            (X64.register X64.rax) (X64.from-whole true (double v) d)
+            (X64.register d) (X64.float-op X64.float-add (double v) d)
+            (X64.land end)
+            (done v)))))
+
+  ; What does not fit stops at the nearest number that does, and what is not a number is 0. The processor gives the lowest number for
+  ; all of these.
+  (sig to-signed (Fn [Int] Unit))
+  (defn to-signed [v]
+    (let [w (wide v) d2 (double (one v)) x (in (one v) (spare-float)) fits -1 low -1 none -1 end -1]
+      (do (X64.register x) (X64.to-whole w d2 X64.rax)
+          (X64.register X64.rax) (X64.with-number X64.cmp w 1)
+          (set! fits (X64.skip 1))                                     ; only the lowest number has no room for one less
+          (X64.float-zero (other-float))
+          (X64.register (other-float)) (X64.float-compare d2 x)
+          (set! none (X64.skip X64.unordered))
+          (set! low (X64.skip X64.below))
+          (X64.register X64.rax) (X64.with-number X64.sub w 1)
+          (set! end (X64.skip -1))
+          (X64.land none)
+          (X64.load X64.rax 0)
+          (X64.land fits) (X64.land low) (X64.land end)
+          (X64.move (out v) X64.rax)
+          (done v))))
+  (sig to-unsigned (Fn [Int] Unit))
+  (defn to-unsigned [v]
+    (let [d2 (double (one v)) x (spare-float) t (other-float) none -1 end -1 large -1 all -1 end-2 -1]
+      (do (bring x (one v))
+          (X64.load X64.rax 0)
+          (X64.float-zero t)
+          (X64.register t) (X64.float-compare d2 x)
+          (set! none (X64.skip X64.not-above))                         ; also for what is not a number
+          (if (not (wide v))
+            (do (X64.register x) (X64.to-whole true d2 X64.rax)
+                (X64.load X64.rcx 0xFFFFFFFF)
+                (X64.register X64.rcx) (X64.arithmetic X64.cmp true X64.rax)
+                (X64.register X64.rcx) (X64.move-if X64.above X64.rax))
+            (do (put-float t (if d2 0x43E0000000000000 0x5F000000) d2) ; 2 to the power 63
+                (X64.register t) (X64.float-compare d2 x)
+                (set! large (X64.skip X64.not-below))
+                (X64.register x) (X64.to-whole true d2 X64.rax)
+                (set! end (X64.skip -1))
+                (X64.land large)
+                (X64.register t) (X64.float-op X64.float-sub d2 x)
+                (X64.register x) (X64.to-whole true d2 X64.rax)
+                (X64.test true X64.rax)
+                (set! all (X64.skip 8))                                ; it is negative: too large
+                (X64.load X64.rcx (bit-shift-left 1 63))
+                (X64.register X64.rcx) (X64.arithmetic X64.or-op true X64.rax)
+                (set! end-2 (X64.skip -1))
+                (X64.land all)
+                (X64.load X64.rax -1)
+                (X64.land end) (X64.land end-2)))
+          (X64.land none)
+          (X64.move (out v) X64.rax)
+          (done v))))
+
+  (sig bits (Fn [Int] Unit))
+  (defn bits [v]
+    (let [large (or (= (type v) Type.f64) (= (type v) Type.i64)) d (out v) x (one v)]
+      (do (cond (= (is-float v) (is-float x)) (bring d x)
+                (is-float v) (do (operand x) (X64.bits-in large d))
+                (>= (register-of x) 0) (do (X64.register d) (X64.bits-out large (register-of x)))
+                (do (operand x) (X64.take-in large d)))
+          (done v))))
+
+  ; Did a comparison of floats come right before v?
+  (sig after-floats (Fn [Int] Bool))
+  (defn after-floats [v] (and (>= (prev v) 0) (is (prev v) Op.fflags)))
+  (sig test-one (Fn [Int] Unit))
+  (defn test-one [x]
+    (let [r (register-of x)] (if (>= r 0) (X64.test true r) (do (operand x) (X64.with-number X64.cmp true 0)))))
+
+  (sig choice (Fn [Int] Unit))
+  (defn choice [v]
+    (let [floats (and (= (form v) 1) (after-floats v)) c (cond (/= (form v) 1) (do (test-one (one v)) X64.not-equal) floats (float-condition (num v)) (X64.condition (num v)))
+          ; Equal is the opposite of not equal: that looks at two flags, and one of them is enough.
+          turned (and floats (= c X64.equal)) two-flags (or turned (and floats (= c X64.not-equal)))
+          x (if turned (three v) (two v)) y (if turned (two v) (three v)) condition (if turned X64.not-equal c)]
+      (cond (is-float v) (float-choice v x y condition two-flags)
+            two-flags (let [a (in x X64.rcx) d X64.rax]
+                        (do (bring d y) (X64.register a) (X64.move-if X64.not-equal d) (X64.move-if X64.unordered d) (X64.move (out v) d) (done v)))
+            (let [a (in x X64.rax) b (in y X64.rcx)] (choose v a b condition)))))
+  ; There is no such instruction for floats, so this jumps over a move.
+  (sig float-choice (Fn [Int Int Int Int Bool] Unit))
+  (defn float-choice [v x y condition two-flags]
+    (let [d (out v) over -1 other -1]
+      (do (if (= (register-of x) d)
+            (do (set! over (X64.skip condition))
+                (when two-flags (set! other (X64.skip X64.unordered)))
+                (bring d y)
+                (when two-flags (X64.land other))
+                (X64.land over))
+            (do (bring d y)
+                (when two-flags (set! other (X64.skip X64.unordered)))
+                (set! over (X64.skip (bit-xor condition 1)))
+                (when two-flags (X64.land other))
+                (bring-again d x)
+                (X64.land over)))
+          (done v))))
+  (sig bring-again (Fn [Int Int] Unit))
+  (defn bring-again [to x] (do (operand x) (X64.float-load true to)))
+
+  ; ---- memory
+
+  ; The operand is what v reads or writes.
+  (sig place (Fn [Int] Unit))
+  (defn place [v]
+    (let [f (form v)]
+      (cond (= f 0) (X64.at (in (one v) X64.rax) (aux v))
+            (= f 1) (let [b (in (one v) X64.rax) i (in (three v) X64.rcx)] (X64.at-index b i (aux v) 0))
+            (= f 2) (in-frame (+ (Emit.slot-at (spot v)) (aux v)))
+            (X64.at-symbol (spot v) (aux v)))))
+  (sig load (Fn [Int Bool] Unit))
+  (defn load [v signed]
+    (do (place v)
+        (cond (is-float v) (X64.float-load (= (num v) 8) (out v)) signed (X64.load-signed (wide v) (num v) (out v)) (X64.load-part (num v) (out v)))
+        (done v)))
+  (sig store (Fn [Int] Unit))
+  (defn store [v]
+    (let [x (two v)]
+      (if (is-number x)
+        (do (place v) (X64.store-number (num v) (num x)))
+        (let [r (in x (if (is-float x) (spare-float) X64.rdx))]
+          (do (place v) (if (is-float x) (X64.float-store (= (num v) 8) r) (X64.store (num v) r)))))))
+
+  ; ---- calls
+
+  ; A function in C with any number of arguments has to know how many of them are floats.
+  (sig say-floats (Fn [Int] Unit))
+  (defn say-floats [v]
+    (when (all-of (not (Image.is-windows)) (> Registers.floats 0) (or (is v Op.call-pointer) (Symbol.is-outside (num v))))
+      (X64.load X64.rax (smaller Registers.floats 8))))
+  (sig call-there (Fn [Int] Unit))
+  (defn call-there [v] (if (is v Op.call) (X64.call (num v)) (do (X64.register X64.r10) (X64.call-operand))))
+
+  ; ---- blocks
+
+  ; Jump to block b if the condition holds, or for -1 always.
+  (sig go-if (Fn [Int Int] Unit))
+  (defn go-if [condition b]
+    (let [place (X64.jump condition (Emit.label b))] (when (>= place 0) (Emit.wait place b))))
+
+  (sig jump-when (Fn [Int Bool Int] Unit))
+  (defn jump-when [v holds to]
+    (let [f (form v) x (one v) n (aux v)]
+      (cond (and (= f 1) (after-floats v))
+            (let [c (float-condition (if holds (num v) (bit-xor (num v) 1)))]
+              (cond (= c X64.equal) (let [over (X64.skip X64.unordered)] (do (go-if c to) (X64.land over)))
+                    (= c X64.not-equal) (do (go-if X64.unordered to) (go-if c to))
+                    (go-if c to)))
+            (= f 1) (go-if (X64.condition (if holds (num v) (bit-xor (num v) 1))) to)
+            (or (= f 0) (= f 3)) (do (test-one x) (go-if (if (= holds (= f 0)) X64.not-equal X64.equal) to))
+            (let [r (in x X64.rax) set (= holds (= f 2))]
+              (do (X64.register r)
+                  (if (< n 31)
+                    (do (if (< n 7)
+                          (do (X64.op 0 false true 0xF6 0 1) (X64.number (bit-shift-left 1 n) 1))
+                          (do (X64.op 0 false false 0xF7 0 4) (X64.number (bit-shift-left 1 n) 4)))
+                        (go-if (if set X64.not-equal X64.equal) to))
+                    (do (X64.op 0 (> n 31) false 0x0FBA 4 1) (X64.number n 1)
+                        (go-if (if set X64.below X64.not-below) to))))))))
+
+  (sig instruction (Fn [Int] Unit))
+  (defn instruction [v]
+    (let [o (op v)]
+      (cond (any-of (= o Op.load) (= o Op.load-volatile)) (load v false)
+            (= o Op.load-signed) (load v true)
+            (or (= o Op.store) (= o Op.store-volatile)) (store v)
+            (= o Op.add) (sum v)
+            (= o Op.sub) (difference v)
+            (= o Op.flags) (compare v)
+            (= o Op.fflags) (float-compare v)
+            (= o Op.put-number) (do (if (is-float v) (put-float (out v) (num v) (double v)) (X64.load (out v) (num v))) (done v))
+            (= o Op.put-address) (do (X64.at-symbol (spot v) 0) (X64.address true (out v)) (done v))
+            (= o Op.put-place) (do (in-frame (+ (Emit.slot-at (spot v)) (aux v))) (X64.address true (out v)) (done v))
+            (= o Op.and-op) (logic v X64.and-op)
+            (= o Op.or-op) (logic v X64.or-op)
+            (= o Op.xor) (logic v X64.xor-op)
+            (= o Op.shl) (shift v X64.shift-left)
+            (= o Op.shr) (shift v X64.shift-right)
+            (= o Op.sar) (shift v X64.shift-signed)
+            (= o Op.sign) (sign v)
+            (= o Op.mul) (product v)
+            (= o Op.compare) (do (compare v) (answer v (X64.condition (num v))))
+            (= o Op.fcompare) (do (float-compare v) (float-answer v))
+            (= o Op.choose) (choice v)
+            (= o Op.sdiv) (division v true false)
+            (= o Op.udiv) (division v false false)
+            (= o Op.srem) (division v true true)
+            (= o Op.urem) (division v false true)
+            (= o Op.smax) (most v X64.greater)
+            (= o Op.smin) (most v X64.less)
+            (= o Op.umax) (most v X64.above)
+            (= o Op.umin) (most v X64.below)
+            (= o Op.fadd) (float-two v X64.float-add)
+            (= o Op.fsub) (float-two v X64.float-sub)
+            (= o Op.fmul) (float-two v X64.float-mul)
+            (= o Op.fdiv) (float-two v X64.float-div)
+            (= o Op.widen) (resize v false)
+            (= o Op.narrow) (resize v true)
+            (= o Op.from-signed) (from-signed v)
+            (= o Op.from-unsigned) (from-unsigned v)
+            (= o Op.to-signed) (to-signed v)
+            (= o Op.to-unsigned) (to-unsigned v)
+            (= o Op.bits) (bits v)
+            (stop "an instruction that the back end does not know"))))
+  (sig sign (Fn [Int] Unit))
+  (defn sign [v]
+    (let [n (num v) d (out v) w (wide v)]
+      (do (if (any-of (= n 8) (= n 16) (= n 32))
+            (do (operand (one v)) (X64.load-signed w (/ n 8) d))
+            (let [places (- (if w 64 32) n)]
+              (do (bring d (one v))
+                  (X64.register d) (X64.shift-number X64.shift-left w places)
+                  (X64.register d) (X64.shift-number X64.shift-signed w places))))
+          (done v))))
+
+  ; ---- the start and the end of a function: what has to be given back is pushed, and below that is the frame
+
+  (sig save-floats (Fn [Bool] Unit))
+  (defn save-floats [is-load]
+    (let [r 0 at Emit.floats-at]
+      (while (< r 16)
+        (do (when (and (Pointer.get Registers.register-used (+ 32 r)) (Registers.stays (+ 32 r)))
+              (do (in-frame at) (if is-load (X64.load-all r) (X64.save-all r)) (set! at (+ at 16))))
+            (set! r (+ r 1))))))
+  (sig enter (Fn [] Unit))
+  (defn enter []
+    (let [i 0 size Emit.rest-size]
+      (do (while (< i Emit.kept) (do (X64.push (Pointer.get Emit.keep-list i)) (set! i (+ i 1))))
+          (when (and (Image.is-windows) (>= size 4096)) (touch-pages size))
+          (when (> size 0) (do (X64.register X64.rsp) (X64.with-number X64.sub true size)))
+          (save-floats false))))
+  ; Windows has one page ready below the stack, and makes the next one when somebody uses that: so none can be left out.
+  (sig touch-pages (Fn [Int] Unit))
+  (defn touch-pages [size]
+    (let [top (do (X64.load X64.r11 (/ size 4096)) (X64.move X64.rax X64.rsp) Code.len)]
+      (do (X64.register X64.rax) (X64.with-number X64.sub true 4096)
+          (X64.at X64.rax 0) (X64.arithmetic X64.cmp true X64.rax)
+          (X64.register X64.r11) (X64.with-number X64.sub true 1)
+          (X64.jump X64.not-equal top)
+          ())))
+  (sig leave (Fn [] Unit))
+  (defn leave []
+    (let [i (- Emit.kept 1)]
+      (do (save-floats true)
+          (when (> Emit.rest-size 0) (do (X64.register X64.rsp) (X64.with-number X64.add true Emit.rest-size)))
+          (while (>= i 0) (do (X64.pop (Pointer.get Emit.keep-list i)) (set! i (- i 1))))
+          (X64.back)))))

@@ -4,6 +4,8 @@
 (include "../std/process.slarp")
 
 (register c-getpid (Fn [] Int32) "getpid")
+(register this-system (Fn [] (Ptr Byte)) "os_name")
+(defn is-x64 [] (cstr= (this-system) "linux-x64"))
 
 (defn str [c] (String.from-cstr c))
 (defn join [a b] (String.append-cstr @a b))
@@ -39,11 +41,32 @@
                 (when (and in (and (>= op 0) (= (bit-and op mask) wanted))) (set! n (+ n 1))))))
         n)))
 
+; On an x86-64 an instruction has no fixed size, and a line is `.byte 72,139,7`. So this looks for some bytes in a row in the
+; function: each is a mask and what it leaves, as 256 * mask + wanted.
+(defn bytes-in [text name]
+  (let [all (the (Array Int) []) in false label (String.append (str name) &(str "\":"))]
+    (do (foreach [line &(String.split text \newline)]
+          (do (when (and (> (Array.length line) 0) (= @(Array.nth line (- (Array.length line) 1)) \:)) (set! in (>= (String.find line &label 0) 0)))
+              (when (and in (String.at line 0 &(str ".byte ")))
+                (foreach [n &(String.split &(String.slice line 6 (Array.length line)) \,)]
+                  (set! all (Array.push-back all (Array.reduce n 0 (fn [n c] (+ (* 10 n) (- (cast Int @c) 48))))))))))
+        all)))
+(defn count-row [bytes row]
+  (let [i 0 n 0]
+    (do (while (<= (+ i (Array.length row)) (Array.length bytes))
+          (let [j 0]
+            (do (while (and (< j (Array.length row))
+                            (= (bit-and @(Array.nth bytes (+ i j)) (/ @(Array.nth row j) 256)) (mod @(Array.nth row j) 256)))
+                  (set! j (+ j 1)))
+                (when (= j (Array.length row)) (set! n (+ n 1)))
+                (set! i (+ i 1)))))
+        n)))
+
 (defn report [name count what]
   (do (print name) (print ": ") (print-int count) (print " ") (println what)))
 
 (defn optimised [base]
-  (do (write-text &(join base ".slarp") &(str "
+  (do (write-text &(join base ".slarp") &(String.append (str (own-instructions)) &(str "
 (sig plain (Fn [(Ptr Int)] Int))
 (defn plain [p]
   (let [a (Pointer.get p 0) b (Pointer.get p 0)]
@@ -53,15 +76,35 @@
   (let [a (Pointer.get-volatile p 0) b (Pointer.get-volatile p 0)]
     (do (Pointer.set-volatile! p 1 1) (Pointer.set-volatile! p 1 2) (+ a b))))
 (sig unused (Fn [(Ptr Int)] Unit))
-(defn unused [p] (do (Pointer.get p 0) (Pointer.get-volatile p 0) (asm \"isb\") (asm \"mrs $0, cntvct_el0\" \"=r\") ()))
-(export plain) (export volatile) (export unused)"))
-      (let [code (output-of (sh ./slarp asm (join base ".slarp"))) reads 0xF9400000 writes 0xF9000000 which 0xFFC00000]
-        (do (report "plain" (count-in &code "plain" which reads) "reads")
-            (report "plain" (count-in &code "plain" which writes) "writes")
-            (report "volatile" (count-in &code "volatile" which reads) "reads")
-            (report "volatile" (count-in &code "volatile" which writes) "writes")
-            (report "unused" (count-in &code "unused" which reads) "reads")
-            (report "unused" (+ (count-in &code "unused" 0xFFFFFFFF 0xD5033FDF) (count-in &code "unused" 0xFFFFFFE0 0xD53BE040)) "instructions")))))
+(defn unused [p] (do (Pointer.get p 0) (Pointer.get-volatile p 0) (barrier) (clock) ()))
+(export plain) (export volatile) (export unused)")))
+      (let [code (output-of (sh ./slarp asm (join base ".slarp")))]
+        (do (report "plain" (reads-in &code "plain") "reads")
+            (report "plain" (writes-in &code "plain") "writes")
+            (report "volatile" (reads-in &code "volatile") "reads")
+            (report "volatile" (writes-in &code "volatile") "writes")
+            (report "unused" (reads-in &code "unused") "reads")
+            (report "unused" (own-in &code "unused") "instructions")))))
+
+; Two instructions that the compiler does not know, and what each of these looks like on this processor. The pointer is in x0 or
+; rdi, and the writes are 8 bytes behind that.
+(defn own-instructions []
+  (if (is-x64)
+    "(defn barrier [] (asm \"lfence\")) (defn clock [] (asm \"rdtsc\" \"={rax},~{rdx}\"))"
+    "(defn barrier [] (asm \"isb\")) (defn clock [] (asm \"mrs $0, cntvct_el0\" \"=r\"))"))
+(defn reads-in [code name]
+  (if (is-x64)
+    (count-row &(bytes-in code name) &[0xFB48 0xFF8B 0xC707])
+    (count-in code name 0xFFC00000 0xF9400000)))
+(defn writes-in [code name]
+  (if (is-x64)
+    (let [bytes (bytes-in code name)]
+      (+ (count-row &bytes &[0xFB48 0xFF89 0xC747 0xFF08]) (count-row &bytes &[0xFB48 0xFFC7 0xC747 0xFF08])))
+    (count-in code name 0xFFC00000 0xF9000000)))
+(defn own-in [code name]
+  (if (is-x64)
+    (let [bytes (bytes-in code name)] (+ (count-row &bytes &[0xFF0F 0xFFAE 0xFFE8]) (count-row &bytes &[0xFF0F 0xFF31])))
+    (+ (count-in code name 0xFFFFFFFF 0xD5033FDF) (count-in code name 0xFFFFFFE0 0xD53BE040))))
 
 ; ------------------------------------------------------------ C calls it
 
@@ -74,10 +117,11 @@ double halve(double);
 void put(long *, long);
 long sum_with(const long *);
 int main(void) {
-  long cell = 1;
+  long cell = 1, now;
   timer_tick(2);
   put(&cell, 40);
-  printf(\"%ld %d %d %d %g %ld\\n\", timer_tick(3), narrow(65533), flip(0), flip(1), halve(3), sum_with(&cell));
+  now = timer_tick(3); /* C calls the arguments of printf in any order */
+  printf(\"%ld %d %d %d %g %ld\\n\", now, narrow(65533), flip(0), flip(1), halve(3), sum_with(&cell));
   return 3;
 }
 ")
@@ -96,6 +140,47 @@ int main(void) {
         (write-text &(join base ".s") &(output-of (sh ./slarp asm (join base ".slarp"))))
         (must (run cc -o @&caller (join &caller ".c") (join base ".s")))
         (print-int (Command.run (sh @&caller))) (println ""))))
+
+; ------------------------------------------------------------ C loads it
+
+; A library has only what it exports, uses the C library, and can call what C gives it. This also calls it by an address that
+; it gives itself.
+(defn loader [] "
+#include <dlfcn.h>
+#include <stdio.h>
+static double seen(signed char a, _Bool b, unsigned short c, float d, double e, long f) {
+  printf(\"%d %d %d %g %g %ld\\n\", a, b, c, d, e, f);
+  return 2.5;
+}
+int main(int argc, char **argv) {
+  void *lib = dlopen(argv[1], RTLD_NOW);
+  if (!lib) { puts(dlerror()); return 1; }
+  int (*twice)(int) = (int (*)(int))dlsym(lib, \"twice\");
+  double (*visit)(void *) = (double (*)(void *))dlsym(lib, \"lib_visit\");
+  void *(*code)(void) = (void *(*)(void))dlsym(lib, \"code\");
+  long (*total)(long) = (long (*)(long))dlsym(lib, \"total\");
+  printf(\"%d %d %d\\n\", twice(-21), code() == (void *)twice, ((int (*)(int))code())(4));
+  printf(\"%g\\n\", visit((void *)seen));
+  printf(\"%ld %d %d\\n\", total(100), dlsym(lib, \"twic\") == 0, dlsym(lib, \"hidden\") == 0);
+  return 0;
+}
+")
+(defn loaded [base]
+  (let [caller (join base "-caller")]
+    (do (write-text &(join base ".slarp") &(str "
+(include \"std.slarp\")
+(register absolute (Fn [Int] Int) \"labs\")
+(sig hidden (Fn [Int32] Int32)) (defn hidden [n] (* 2i32 n))
+(sig twice (Fn [Int32] Int32)) (defn twice [n] (hidden n)) (export twice)
+(defn code [] (Pointer.of twice)) (export code)
+(sig visit (Fn [(Ptr Byte)] Float64))
+(defn visit [f] (+ 1.0 (Pointer.call (Fn [Int8 Bool UInt16 Float32 Float64 Int] Float64) f -3i8 true 65535u16 0.5f32 1.25 (absolute -7))))
+(export visit \"lib_visit\")
+(sig total (Fn [Int] Int)) (defn total [n] (Array.reduce &(Array.range 0 n) 0 (fn [a b] (+ a @b)))) (export total)"))
+        (write-text &(join &caller ".c") &(str (loader)))
+        (must (run ./slarp com (join base ".slarp") --library -o (join base ".so")))
+        (must (run cc -o @&caller (join &caller ".c") -ldl))
+        (must (run @&caller (join base ".so"))))))
 
 ; ------------------------------------------------------------ what it needs
 
@@ -191,14 +276,15 @@ int main(void) {
   (let [names (want-names) codes (want-codes)]
     (cond (= i 0) (optimised base)
           (= i 1) (called base)
-          (= i (+ 2 (Array.length &names))) (stops base)
-          (wants base @(Array.nth &names (- i 2)) @(Array.nth &codes (- i 2))))))
+          (= i 2) (loaded base)
+          (= i (+ 3 (Array.length &names))) (stops base)
+          (wants base @(Array.nth &names (- i 3)) @(Array.nth &codes (- i 3))))))
 
 (defn part-base [base i] (String.append (join base "-") &(Int.to-string i)))
 
 (defn main []
   (let [base (String.append (str "build/outside-") &(Int.to-string (cast Int (c-getpid))))
-        count (+ 3 (Array.length &(want-names))) pids [] i 0]
+        count (+ 4 (Array.length &(want-names))) pids [] i 0]
     (do (while (< i count)
           (let [mine (part-base &base i) pid (cmd-int (os-fork))]
             (do (assert (>= pid 0) "cannot fork")

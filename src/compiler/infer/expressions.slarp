@@ -5,9 +5,10 @@
            f-get-volatile f-set-volatile f-asm f-test f-replace
            f-loop f-and-or
            f-compare f-offset f-pointer-get f-nth f-push-back f-if f-pointer-set f-aset f-aset-ref
+           f-pointer-of
            max-infer-depth infer-depth infer-node infer-symbol infer-ref infer-copy infer-array
            infer-do infer-let infer-cond infer-set infer-replace check-number infer-arith infer-bit-not
-           infer-address infer-pointer-at infer-asm check-comparable
+           infer-address infer-pointer-at infer-pointer-of infer-pointer-call infer-asm check-comparable
            infer-compare infer-offset pointee array-element infer-array-ref infer-aset infer-args
            infer-construct infer-member case-variant bind-case infer-cases match-type infer-match
            infer-fn infer-apply callee infer-call infer-form form-here infer-list)
@@ -34,6 +35,7 @@
   (def f-address 16)
   (def f-show 17)
   (def f-test 18)
+  (def f-pointer-of 19)
   (def f-let 20) ; 2
   (def f-loop 21)
   (def f-set 22)
@@ -55,6 +57,7 @@
   (def f-aset 42)
   (def f-aset-ref 43)
   (def f-set-volatile 44)
+  (def f-pointer-call 50) ; any number again
 
   (sig classify (Fn [Int] Int))
   (defn classify [s]
@@ -73,6 +76,8 @@
           (sym-is s "bit-not") f-bit-not
           (sym-is s "Pointer.address") f-address
           (sym-is s "Pointer.at") f-pointer-at
+          (sym-is s "Pointer.of") f-pointer-of
+          (sym-is s "Pointer.call") f-pointer-call
           (or (or (sym-is s "=") (sym-is s "/="))
               (or (or (sym-is s "<") (sym-is s "<=")) (or (sym-is s ">") (sym-is s ">=")))) f-compare
           (sym-is s "Byte.to-int") f-to-int
@@ -259,6 +264,40 @@
       (do (when (or (= e t-unit) (= (tm-kind-of e) ty-ref)) (ifail (line-of n) "bad type"))
           (expect-term (infer (next a)) t-int (line-of n))
           (tm-make ty-ptr e))))
+
+  ; Is this the name of an exported function? Not whether a local has that name too.
+  (sig names-export (Fn [Int] Bool))
+  (defn names-export [a]
+    (and (= (kind a) k-sym)
+         (let [s (value a)]
+           (and (= (Pointer.get sym-kind s) g-fn)
+                (and (/= (Pointer.get sym-fn s) 0) (/= (Pointer.get sym-link s) 0))))))
+
+  ; a = an exported function, by its name. What C can call it at.
+  (sig infer-pointer-of (Fn [Int Int] Int))
+  (defn infer-pointer-of [n a]
+    (do (if (and (names-export a) (< (ienv-lookup (value a)) 0))
+          (do (fn-ref a (value a)) ())
+          (ifail (line-of n) "Pointer.of needs an exported function"))
+        (make-type ty-ptr t-byte)))
+
+  ; a = type of the function, where its code is, arguments
+  (sig infer-pointer-call (Fn [Int Int] Int))
+  (defn infer-pointer-call [n a]
+    (if (< (chain-len a) 2)
+      (do (ifail-sym (line-of n) "wrong number of arguments" (value (value n))) (new-var))
+      (let [t (tm-find (parse-term a)) p (infer (next a)) arg (next (next a)) i 0]
+        (cond (/= (tm-kind-of t) ty-fn)
+              (do (ifail (line-of n) "expected (Fn [args] ret)") (new-var))
+              (< (tm-open p ty-ptr) 0)
+              (do (ifail-term (line-of n) "expected a pointer, got " p) (new-var))
+              (/= (chain-len arg) (tm-params t))
+              (do (ifail-sym (line-of n) "wrong number of arguments" (value (value n))) (new-var))
+              (do (while (/= arg 0)
+                    (do (expect-term (infer arg) (tm-param t i) (line-of n))
+                        (set! arg (next arg))
+                        (set! i (+ i 1))))
+                  (tm-arg t))))))
 
   ; a = text, constraints, inputs. As in gen-asm.
   (sig infer-asm (Fn [Int Int] Int))
@@ -482,7 +521,7 @@
 
   (sig infer-form (Fn [Int Int Int Int] Int))
   (defn infer-form [n s a f]
-    (let [line (line-of n) need (cond (< f 10) -1 (< f 20) 1 (< f 40) 2 3)]
+    (let [line (line-of n) need (cond (< f 10) -1 (< f 20) 1 (< f 40) 2 (< f 50) 3 -1)]
       (cond
         (and (>= need 0) (/= (chain-len a) need))
         (do (ifail-sym line "wrong number of arguments" s) (new-var))
@@ -505,6 +544,8 @@
         (= f f-bit-not) (infer-bit-not n a)
         (= f f-address) (infer-address n a)
         (= f f-pointer-at) (infer-pointer-at n a)
+        (= f f-pointer-of) (infer-pointer-of n a)
+        (= f f-pointer-call) (infer-pointer-call n a)
         (= f f-asm) (infer-asm n a)
         (= f f-to-int) (do (expect-term (infer a) t-byte line) t-int)
         (= f f-to-byte) (do (expect-term (infer a) t-int line) t-byte)

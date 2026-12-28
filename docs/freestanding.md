@@ -118,7 +118,7 @@ there: the image is linked for that address, and the firmware [may choose anothe
 An image is always for address `0x80000` and for a 64-bit ARM processor. For a machine with another address, change `0x80000` in the function `bare` of
 [`src/native/elf.slarp`](../src/native/elf.slarp). Or put a few instructions in front that copy the image to that address.
 
-Another processor needs [another back end](os.md#open-questions).
+There is no such image for [an x86-64](os.md#open-questions) yet.
 
 ## What it wants from outside
 
@@ -151,7 +151,7 @@ So a kernel supplies these, depending on what it uses:
 
 ### When it stops
 
-Slarp stops a program with an instruction, and without a message. Each reason has its own instruction. On aarch64 that is
+Slarp stops a program with an instruction, and without a message. Each reason has its own instruction. On an x86-64 that is always `int3`. On aarch64 it is
 `brk` with a number, which is then in the lowest 16 bits of `esr_el1`, or `esr_el2`:
 
 | Instruction | Because of |

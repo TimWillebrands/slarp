@@ -35,6 +35,7 @@
   (sig move (Fn [Int Int] Unit))
   (defn move [to from]
     (cond (= to from) ()
+          (Image.is-x64) (EmitX64.move to from)
           (and (< from 0) (< to frame)) (put-free to (- -1 from))
           (< from 0) (let [v (- -1 from)]
                        (if (and (is v Op.number) (= (num v) 0)) (to-frame Code.zero (- to frame)) (do (free-in-16 v) (to-frame 16 (- to frame)))))
@@ -68,7 +69,8 @@
                   (set-move-to! i (move-to moves))
                   (set-move-from! i (move-from moves)))
               ; They go around: keep what the first one writes over in a register that nobody has.
-              (let [to (move-to 0) spare (if (and (>= to 32) (< to 64)) 63 15) j 0]
+              (let [to (move-to 0) float (and (>= to 32) (< to 64)) j 0
+                    spare (cond (not (Image.is-x64)) (if float 63 15) float (+ 32 (EmitX64.spare-float)) X64.r11)]
                 (do (move spare to)
                     (while (< j moves) (do (when (= (move-from j) to) (set-move-from! j spare)) (set! j (+ j 1)))))))))))
 
@@ -177,7 +179,7 @@
   (sig move-arguments (Fn [Int] Unit))
   (defn move-arguments [v]
     (let [i 0]
-      (do (Registers.start-row)
+      (do (Registers.start-row (is v Op.return))
           (while (< i (size v))
             (let [x (nth v i) r (Registers.next-place (is-float x))]
               (do (add-move (if (>= r 0) r (+ frame (* 8 (- (- 0 r) 1)))) (location x)) (set! i (+ i 1))))))))
@@ -191,27 +193,29 @@
             (do (while (< i (size v)) (do (add-move (Assembler.way (+ i first)) (location (nth v i))) (set! i (+ i 1))))
                 (move-all)
                 (Assembler.make s)
-                (when Assembler.with-output (Code.move 0 (Assembler.way 0))))))))
+                (when Assembler.with-output (move 0 (Assembler.way 0))))))))
 
   (sig call (Fn [Int] Unit))
   (defn call [v]
     (let [s (Registers.saved-list v) r (next v)]
       (do (while (>= s 0)
             (let [c (Registers.saved-class s)]
-              (do (to-frame (Registers.register c) (+ spills-at (Registers.frame-place c))) (set! s (Registers.saved-next s)))))
+              (do (move (+ frame (+ spills-at (Registers.frame-place c))) (Registers.register c)) (set! s (Registers.saved-next s)))))
           (if (and (is v Op.call) (Assembler.is-one (num v)))
             (asm-call v)
             (do (move-arguments v)
-                (when (is v Op.call-pointer) (add-move 8 (location (one v))))
+                (when (is v Op.call-pointer) (add-move (Registers.pointer-place) (location (one v))))
                 (move-all)
-                (if (is v Op.call) (Symbol.call (num v)) (Code.put 0xD63F0100))))
+                (cond (Image.is-x64) (do (EmitX64.say-floats v) (EmitX64.call-there v))
+                      (is v Op.call) (Symbol.call (num v))
+                      (Code.put 0xD63F0100))))
           (while (and (>= r 0) (is r Op.result))
-            (do (add-move (location r) (+ (num r) (if (is-float r) 32 0))) (set! r (next r))))
+            (do (add-move (location r) (Registers.result-place (num r) (is-float r))) (set! r (next r))))
           (move-all)
           (set! s (Registers.saved-list v))
           (while (>= s 0)
             (let [c (Registers.saved-class s)]
-              (do (from-frame (Registers.register c) (+ spills-at (Registers.frame-place c))) (set! s (Registers.saved-next s))))))))
+              (do (move (Registers.register c) (+ frame (+ spills-at (Registers.frame-place c)))) (set! s (Registers.saved-next s))))))))
 
   ; ---- blocks
 
@@ -244,38 +248,44 @@
   (defn final [b]
     (let [x b n 0] (do (while (and (= (skips x) 1) (< n 1000)) (do (set! x (yes x)) (set! n (+ n 1)))) (if (= n 1000) -1 x))))
 
-  (sig jump (Fn [Int Int] Unit))
-  (defn jump [instruction to]
+  (sig wait (Fn [Int Int] Unit))
+  (defn wait [at to]
     (do (check-room waiting 100000)
-        (Pointer.set! wait-at waiting (cast Int32 Code.len)) (Pointer.set! wait-for waiting (cast Int32 to)) (set! waiting (+ waiting 1))
-        (Code.put instruction)))
+        (Pointer.set! wait-at waiting (cast Int32 at)) (Pointer.set! wait-for waiting (cast Int32 to)) (set! waiting (+ waiting 1))))
+  (sig jump (Fn [Int Int] Unit))
+  (defn jump [instruction to] (do (wait Code.len to) (Code.put instruction)))
+  (sig jump-always (Fn [Int] Unit))
+  (defn jump-always [to] (if (Image.is-x64) (EmitX64.go-if -1 to) (jump Code.always to)))
 
   (sig jump-when (Fn [Int Bool Int] Unit))
   (defn jump-when [v holds to]
     (let [f (form v)]
-      (cond (= f 1) (jump (Code.jump-if (if holds (num v) (bit-xor (num v) 1))) to)
+      (cond (Image.is-x64) (EmitX64.jump-when v holds to)
+            (= f 1) (jump (Code.jump-if (if holds (num v) (bit-xor (num v) 1))) to)
             (or (= f 0) (= f 3)) (jump (Code.jump-zero true (= holds (= f 3)) (in (one v) 15)) to)
             (jump (Code.jump-bit (= holds (= f 2)) (in (one v) 15) (aux v)) to))))
 
   (sig last (Fn [Int Int Int] Unit))
   (defn last [v b following]
-    (cond (is v Op.jump) (do (phi-moves b (yes b)) (move-all) (let [to (final (yes b))] (when (/= to following) (jump Code.always to))))
+    (cond (is v Op.jump) (do (phi-moves b (yes b)) (move-all) (let [to (final (yes b))] (when (/= to following) (jump-always to))))
           (is v Op.branch)
           (let [y (final (yes b)) n (final (no b))]
-            (cond (= y n) (when (/= y following) (jump Code.always y))
+            (cond (= y n) (when (/= y following) (jump-always y))
                   (= y following) (jump-when v false n)
-                  (do (jump-when v true y) (when (/= n following) (jump Code.always n)))))
-          (is v Op.return) (do (move-arguments v) (move-all) (leave))
+                  (do (jump-when v true y) (when (/= n following) (jump-always n)))))
+          (is v Op.return) (do (move-arguments v) (move-all) (if (Image.is-x64) (EmitX64.leave) (leave)))
+          (Image.is-x64) (X64.stop-here)
           (Code.put (bit-or 0xD4200000 (bit-shift-left (bit-or 0x5500 (num v)) 5)))))
 
   (sig instruction (Fn [Int] Unit))
   (defn instruction [v]
     (let [o (op v)]
       (cond (or (= o Op.phi) (= o Op.result)) ()
+            (or (= o Op.call) (= o Op.call-pointer)) (call v)
+            (Image.is-x64) (EmitX64.instruction v)
             (any-of (= o Op.load) (= o Op.load-volatile)) (load v Code.load-kind)
             (= o Op.load-signed) (load v (if (wide v) Code.load-wide-sign Code.load-sign))
             (or (= o Op.store) (= o Op.store-volatile)) (store v)
-            (or (= o Op.call) (= o Op.call-pointer)) (call v)
             (= o Op.add) (arithmetic v Code.add)
             (= o Op.sub) (arithmetic v Code.sub)
             (= o Op.flags) (compare v)
@@ -344,9 +354,9 @@
               (do (while (>= v 0)
                     (do (when (or (is v Op.call) (is v Op.call-pointer))
                           (let [j 0]
-                            (do (Registers.start-row)
+                            (do (Registers.start-row false)
                                 (while (< j (size v)) (do (Registers.next-place (is-float (nth v j))) (set! j (+ j 1))))
-                                (when (> Registers.beyond outgoing) (set! outgoing Registers.beyond)))))
+                                (set! outgoing (larger outgoing (if (Image.is-windows) (larger Registers.beyond 4) Registers.beyond))))))
                         (set! v (next v))))
                   (set! i (+ i 1)))))
           (set! slots-size (* 8 outgoing))
@@ -363,14 +373,29 @@
           (set! spills-at (Type.round slots-size 8))
           (set! rest-size (Type.round (+ spills-at Registers.spills) 16))
           (set! kept 0)
-          (set! i 19)
+          (if (Image.is-x64) (find-kept-on-x64) (find-kept))
+          (set! saved-size (* 8 kept))
+          ; There the call itself has put 8 bytes on the stack.
+          (when (and (Image.is-x64) (= (mod kept 2) 0)) (when (or (> rest-size 0) (> Registers.calls 0)) (set! rest-size (+ rest-size 8)))))))
+  (def floats-at 0)                    ; the float registers to give back are in the frame, on an x86-64
+  (sig find-kept-on-x64 (Fn [] Unit))
+  (defn find-kept-on-x64 []
+    (let [i 0 all 0]
+      (do (while (< i 16) (do (when (and (Pointer.get Registers.register-used i) (Registers.stays i)) (keep-one i)) (set! i (+ i 1))))
+          (set! i 32)
+          (while (< i 48) (do (when (and (Pointer.get Registers.register-used i) (Registers.stays i)) (set! all (+ all 1))) (set! i (+ i 1))))
+          (set! floats-at rest-size)
+          (set! rest-size (+ rest-size (* 16 all))))))
+  (sig find-kept (Fn [] Unit))
+  (defn find-kept []
+    (let [i 19]
+      (do
           (while (<= i 28) (do (when (Pointer.get Registers.register-used i) (keep-one i)) (set! i (+ i 1))))
           (when (> Registers.calls 0) (keep-one 30))
           (when (= (mod kept 2) 1) (keep-one 31))
           (set! i 40)
           (while (<= i 47) (do (when (Pointer.get Registers.register-used i) (keep-one i)) (set! i (+ i 1))))
-          (when (= (mod kept 2) 1) (keep-one 63))
-          (set! saved-size (* 8 kept)))))
+          (when (= (mod kept 2) 1) (keep-one 63)))))
 
   (sig keep-all (Fn [Bool] Unit))
   (defn keep-all [is-load]
@@ -395,11 +420,11 @@
   (sig take-parameters (Fn [] Unit))
   (defn take-parameters []
     (let [i 0]
-      (do (Registers.start-row)
+      (do (Registers.start-row false)
           (while (< i parameters)
             (let [t (parameter-type i) r (Registers.next-place (>= t Type.f32)) v (free Op.parameter t i)]
               (do (when (>= (Registers.use-list v) 0)
-                    (add-move (location v) (if (>= r 0) r (+ frame (+ rest-size (+ saved-size (* 8 (- (- 0 r) 1))))))))
+                    (add-move (location v) (if (>= r 0) r (+ (+ frame (if (Image.is-x64) 8 0)) (+ rest-size (+ saved-size (* 8 (- (- 0 r) 1))))))))
                   (set! i (+ i 1)))))
           (move-all))))
 
@@ -419,7 +444,9 @@
           (set! waiting 0)
           (find-frame)
           (find-skips)
-          (enter)
+          (while (< i Shape.reached) (do (set-label! (Shape.order i) -1) (set! i (+ i 1))))
+          (set! i 0)
+          (if (Image.is-x64) (EmitX64.enter) (enter))
           (take-parameters)
           (while (< i Shape.reached)
             (let [b (Shape.order i)] (do (when (not (or (= (skips b) 1) (Registers.is-cold b))) (block i)) (set! i (+ i 1)))))
@@ -428,4 +455,5 @@
             (let [b (Shape.order i)] (do (when (Registers.is-cold b) (block i)) (set! i (+ i 1)))))
           (set! i 0)
           (while (< i waiting)
-            (do (Code.aim (cast Int (Pointer.get wait-at i)) (label (cast Int (Pointer.get wait-for i)))) (set! i (+ i 1))))))))
+            (let [at (cast Int (Pointer.get wait-at i)) to (label (cast Int (Pointer.get wait-for i)))]
+              (do (if (Image.is-x64) (X64.aim at to) (Code.aim at to)) (set! i (+ i 1)))))))))

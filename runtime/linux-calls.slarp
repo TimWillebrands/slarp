@@ -1,0 +1,236 @@
+; What C is on other systems: the functions that the library, the compiler and the tools of this repository register from
+; outside, made of the calls of the Linux kernel. A program that only uses these is one file without any library. One that
+; needs another function is linked with the C library instead of this: see libc.slarp.
+;
+; The arguments and the answers are as in C, so an `int` is an Int32 here: the rest of that register says nothing. -1 is
+; for what went wrong, and there is no errno.
+;
+; linux.slarp and linux-x64.slarp have what is not the same for the two processors, in Kernel.
+(include "c.slarp")
+
+(defmodule Runtime
+  (sig call (Fn [Int Int Int Int Int Int Int] Int))
+  (defn call [n a b c d e f] (Kernel.call n a b c d e f))
+  ; The kernel answers with a number from -4095 to -1 that says what is wrong.
+  (sig do-it (Fn [Int Int Int Int Int] Int))
+  (defn do-it [n a b c d] (let [r (call n a b c d 0 0)] (if (and (< r 0) (>= r -4095)) -1 r)))
+  (sig at (Fn [(Ptr Byte)] Int))
+  (defn at [p] (Pointer.address p))
+  (def here -100)                      ; the folder that the program works in
+
+  (sig begin (Fn [(Ptr Int)] Unit))
+  (defn begin [stack] (C.begin (Pointer.address (Pointer.add stack (+ (Pointer.get stack 0) 2)))))
+  (export begin "os_begin")
+  (sig name (Fn [] (Ptr Byte)))
+  (defn name [] (Kernel.name))
+  (export name "os_name")
+
+  (sig exit (Fn [Int32] Unit))
+  (defn exit [code] (while true (call Kernel.exit-group (cast Int code) 0 0 0 0 0)))
+  (export exit "exit")
+  (sig exit-now (Fn [Int32] Unit))
+  (defn exit-now [code] (exit code))
+  (export exit-now "_exit")
+
+  ; ------------------------------------------------------------ memory
+
+  ; Memory comes from the kernel in pieces of at least 64 MB: what nobody uses of that is only a number.
+  (sig take (Fn [Int] (Ptr Byte)))
+  (defn take [size]
+    (let [p (Heap.take size)]
+      (if (or (/= (at p) 0) (or (< size 0) (> size 0x40000000)))
+        p
+        (let [piece (if (> size 0x1000000) (+ (* 2 size) 65536) 0x4000000) new (call Kernel.mmap 0 piece 3 34 -1 0)]
+          (if (and (< new 0) (>= new -4095)) p (do (Heap.open new (+ new piece)) (Heap.take size)))))))
+  (export take "malloc")
+  (sig give (Fn [(Ptr Byte)] Unit))
+  (defn give [p] (Heap.give p))
+  (export give "free")
+
+  ; ------------------------------------------------------------ files
+
+  (sig write (Fn [Int (Ptr Byte) Int] Int))
+  (defn write [fd from size] (do-it Kernel.write fd (at from) size 0))
+  (sig c-write (Fn [Int32 (Ptr Byte) Int] Int))
+  (defn c-write [fd from size] (write (cast Int fd) from size))
+  (export c-write "write")
+  (sig read (Fn [Int32 (Ptr Byte) Int] Int))
+  (defn read [fd to size] (do-it Kernel.read (cast Int fd) (at to) size 0))
+  (export read "read")
+  (sig writev (Fn [Int32 (Ptr Int) Int32] Int))
+  (defn writev [fd parts count] (do-it Kernel.writev (cast Int fd) (Pointer.address parts) (cast Int count) 0))
+  (export writev "writev")
+  (sig readv (Fn [Int32 (Ptr Int) Int32] Int))
+  (defn readv [fd parts count] (do-it Kernel.readv (cast Int fd) (Pointer.address parts) (cast Int count) 0))
+  (export readv "readv")
+  (sig openat (Fn [Int32 (Ptr Byte) Int32 Int32] Int))
+  (defn openat [folder path flags mode] (do-it Kernel.openat (cast Int folder) (at path) (cast Int flags) (cast Int mode)))
+  (export openat "openat")
+  (sig open (Fn [(Ptr Byte) Int32 Int32] Int))
+  (defn open [path flags mode] (openat -100i32 path flags mode))
+  (export open "open")
+  (sig creat (Fn [(Ptr Byte) Int32] Int))
+  (defn creat [path mode] (openat -100i32 path 577i32 mode))          ; to write, make it, and empty it
+  (export creat "creat")
+  (sig close (Fn [Int32] Int))
+  (defn close [fd] (do-it Kernel.close (cast Int fd) 0 0 0))
+  (export close "close")
+  (sig lseek (Fn [Int32 Int Int32] Int))
+  (defn lseek [fd place from] (do-it Kernel.lseek (cast Int fd) place (cast Int from) 0))
+  (export lseek "lseek")
+  (sig faccessat (Fn [Int32 (Ptr Byte) Int32 Int32] Int))
+  (defn faccessat [folder path mode flags] (do-it Kernel.faccessat2 (cast Int folder) (at path) (cast Int mode) (cast Int flags)))
+  (export faccessat "faccessat")
+  (sig access (Fn [(Ptr Byte) Int32] Int))
+  (defn access [path mode] (do-it Kernel.faccessat here (at path) (cast Int mode) 0))
+  (export access "access")
+  (sig readlinkat (Fn [Int32 (Ptr Byte) (Ptr Byte) Int] Int))
+  (defn readlinkat [folder path to size] (do-it Kernel.readlinkat (cast Int folder) (at path) (at to) size))
+  (export readlinkat "readlinkat")
+  (sig unlink (Fn [(Ptr Byte)] Int))
+  (defn unlink [path] (do-it Kernel.unlinkat here (at path) 0 0))
+  (export unlink "unlink")
+  (sig rename (Fn [(Ptr Byte) (Ptr Byte)] Int))
+  (defn rename [from to] (do-it Kernel.renameat here (at from) here (at to)))
+  (export rename "rename")
+  (sig mkdir (Fn [(Ptr Byte) Int32] Int))
+  (defn mkdir [path mode] (do-it Kernel.mkdirat here (at path) (cast Int mode) 0))
+  (export mkdir "mkdir")
+  (sig chdir (Fn [(Ptr Byte)] Int))
+  (defn chdir [path] (do-it Kernel.chdir (at path) 0 0 0))
+  (export chdir "chdir")
+  (sig chmod (Fn [(Ptr Byte) Int32] Int))
+  (defn chmod [path mode] (do-it Kernel.fchmodat here (at path) (cast Int mode) 0))
+  (export chmod "chmod")
+
+  ; The last six letters become others, until nobody has a file with that name.
+  (sig mkstemp (Fn [(Ptr Byte)] Int))
+  (defn mkstemp [path]
+    (let [end (Pointer.add path (- (Bytes.measure path) 6)) letters "abcdefghijklmnopqrstuvwxyz012345" fd -1 tries 0]
+      (do (while (and (< fd 0) (< tries 100))
+            (let [i 0]
+              (do (call Kernel.getrandom (at end) 6 0 0 0 0)                       ; any numbers
+                  (while (< i 6) (do (Pointer.set! end i (Pointer.get letters (cast Int (bit-and (Pointer.get end i) 31u8)))) (set! i (+ i 1))))
+                  (set! fd (openat -100i32 path 194i32 384i32))       ; to read and write, and only a new one
+                  (set! tries (+ tries 1)))))
+          fd)))
+  (export mkstemp "mkstemp")
+
+  (def link (static Byte 32))
+  ; The kernel knows the whole path of what is open.
+  (sig realpath (Fn [(Ptr Byte) (Ptr Byte)] (Ptr Byte)))
+  (defn realpath [path to]
+    (let [fd (openat -100i32 path 2097152i32 0i32)]
+      (if (< fd 0) (Pointer.at Byte 0)
+        (let [into (if (= (at to) 0) (take 4096) to) n (do (descriptor-path fd) (do-it Kernel.readlinkat here (at link) (at into) 4095))]
+          (do (close (cast Int32 fd))
+              (if (< n 0) (Pointer.at Byte 0) (do (Pointer.set! into n 0u8) into)))))))
+  (export realpath "realpath")
+  ; /proc/self/fd/12, in `link`
+  (sig descriptor-path (Fn [Int] Unit))
+  (defn descriptor-path [fd]
+    (let [n 1 i 14]
+      (do (Bytes.copy link "/proc/self/fd/" 14)
+          (while (>= (/ fd n) 10) (set! n (* n 10)))
+          (while (> n 0) (do (Pointer.set! link i (cast Byte (+ 48 (mod (/ fd n) 10)))) (set! i (+ i 1)) (set! n (/ n 10))))
+          (Pointer.set! link i 0u8))))
+
+  ; ------------------------------------------------------------ between programs
+
+  (sig dup (Fn [Int32] Int))
+  (defn dup [fd] (do-it Kernel.dup (cast Int fd) 0 0 0))
+  (export dup "dup")
+  (sig dup2 (Fn [Int32 Int32] Int))
+  (defn dup2 [from to]
+    (if (= from to) (if (< (do-it Kernel.fcntl (cast Int from) 1 0 0) 0) -1 (cast Int to)) (do-it Kernel.dup3 (cast Int from) (cast Int to) 0 0)))
+  (export dup2 "dup2")
+  (sig pipe (Fn [(Ptr Byte)] Int))
+  (defn pipe [ends] (do-it Kernel.pipe2 (at ends) 0 0 0))
+  (export pipe "pipe")
+  (sig socketpair (Fn [Int32 Int32 Int32 (Ptr Int)] Int))
+  (defn socketpair [family kind protocol ends] (do-it Kernel.socketpair (cast Int family) (cast Int kind) (cast Int protocol) (Pointer.address ends)))
+  (export socketpair "socketpair")
+
+  (sig fork (Fn [] Int))
+  (defn fork [] (do-it Kernel.clone 17 0 0 0))
+  (export fork "fork")
+  (sig execv (Fn [(Ptr Byte) (Ptr (Ptr Byte))] Int))
+  (defn execv [path words] (do-it Kernel.execve (at path) (Pointer.address words) C.environment 0))
+  (export execv "execv")
+  ; Look in the folders of PATH, unless there is a / in the name.
+  (sig execvp (Fn [(Ptr Byte) (Ptr (Ptr Byte))] Int))
+  (defn execvp [name words]
+    (let [size (Bytes.measure name) i 0 folders (C.getenv "PATH") whole false]
+      (do (while (< i size) (do (when (= (Pointer.get name i) \/) (set! whole true)) (set! i (+ i 1))))
+          (if (or whole (= size 0)) (execv name words)
+            (let [from (if (= (at folders) 0) "/bin:/usr/bin" folders) going true path (take (+ (Bytes.measure from) (+ size 2)))]
+              (do (while going
+                    (let [n 0]
+                      (do (while (and (/= (Pointer.get from n) \:) (/= (Pointer.get from n) 0u8))
+                            (do (Pointer.set! path n (Pointer.get from n)) (set! n (+ n 1))))
+                          (set! going (= (Pointer.get from n) \:))
+                          (set! from (Pointer.add from (+ n 1)))
+                          (when (= n 0) (do (Pointer.set! path 0 \.) (set! n 1)))
+                          (Pointer.set! path n \/)
+                          (Bytes.copy (Pointer.add path (+ n 1)) name (+ size 1))
+                          (execv path words))))
+                  (give path)
+                  -1))))))
+  (export execvp "execvp")
+  (sig wait4 (Fn [Int32 (Ptr Byte) Int32 (Ptr Byte)] Int))
+  (defn wait4 [pid code how used] (do-it Kernel.wait4 (cast Int pid) (at code) (cast Int how) (at used)))
+  (export wait4 "wait4")
+  (sig waitpid (Fn [Int32 (Ptr Byte) Int32] Int))
+  (defn waitpid [pid code how] (wait4 pid code how (Pointer.at Byte 0)))
+  (export waitpid "waitpid")
+  (sig getpid (Fn [] Int))
+  (defn getpid [] (do-it Kernel.getpid 0 0 0 0))
+  (export getpid "getpid")
+  (sig kill (Fn [Int32 Int32] Int))
+  (defn kill [pid signal] (do-it Kernel.kill (cast Int pid) (cast Int signal) 0 0))
+  (export kill "kill")
+
+  (def new-times (static Int 4))
+  (def old-times (static Int 4))
+  (sig alarm (Fn [UInt32] Int))
+  (defn alarm [seconds]
+    (do (Pointer.set! new-times 0 0) (Pointer.set! new-times 1 0) (Pointer.set! new-times 2 (cast Int seconds)) (Pointer.set! new-times 3 0)
+        (do-it Kernel.setitimer 0 (Pointer.address new-times) (Pointer.address old-times) 0)
+        (+ (Pointer.get old-times 2) (if (> (Pointer.get old-times 3) 0) 1 0))))
+  (export alarm "alarm")
+  (sig usleep (Fn [UInt32] Int))
+  (defn usleep [micros]
+    (do (Pointer.set! new-times 0 (/ (cast Int micros) 1000000)) (Pointer.set! new-times 1 (* 1000 (mod (cast Int micros) 1000000)))
+        (do-it Kernel.nanosleep (Pointer.address new-times) 0 0 0)))
+  (export usleep "usleep")
+  (sig gettimeofday (Fn [(Ptr Int) Int] Int))
+  (defn gettimeofday [to zone] (do-it Kernel.gettimeofday (Pointer.address to) zone 0 0))
+  (export gettimeofday "gettimeofday")
+
+  (def new-way (static Int 4))         ; what to call, how, where that goes when it is done, and what waits meanwhile
+  (def old-way (static Int 4))
+  (sig signal (Fn [Int32 Int] Int))
+  (defn signal [which what]
+    (do (Pointer.set! new-way 0 what) (Pointer.set! new-way 1 Kernel.signal-flags) (Pointer.set! new-way 2 (Kernel.after-signal))
+        (if (< (do-it Kernel.rt-sigaction (cast Int which) (Pointer.address new-way) (Pointer.address old-way) 8) 0) -1 (Pointer.get old-way 0))))
+  (export signal "signal")
+
+  (sig uname (Fn [(Ptr Byte)] Int))
+  (defn uname [to] (do-it Kernel.uname (at to) 0 0 0))
+  (export uname "uname")
+
+  ; Become the program in this file. That may be in a folder from which nothing can run, so it goes to memory first. What
+  ; is still open to write to cannot run either, so then it is opened once more.
+  (sig run (Fn [Int Int (Ptr (Ptr Byte))] Unit))
+  (defn run [fd argc words]
+    (let [size (do-it Kernel.lseek fd 0 2 0) memory (do-it Kernel.memfd-create (at "slarp") 1 0 0) done 0 n 1]
+      (do (do-it Kernel.lseek fd 0 0 0)
+          (while (and (> n 0) (< done size)) (do (set! n (do-it Kernel.sendfile memory fd 0 (- size done))) (set! done (+ done n))))
+          (descriptor-path memory)
+          (let [file (openat -100i32 link 524288i32 0i32)]
+            (do (close (cast Int32 memory))
+                (close (cast Int32 fd))
+                (call Kernel.execveat file (at "") (Pointer.address words) C.environment 0x1000 0)
+                (write 2 "slarp: cannot run the program\n" 30)
+                (exit 126i32))))))
+  (export run "os_run"))

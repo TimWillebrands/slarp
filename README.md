@@ -45,12 +45,12 @@ is no runtime.
 
 ## Get started
 
-You need macOS with Apple silicon, or Linux on a 64-bit ARM processor. There is nothing to install: no LLVM, no C compiler, no assembler and
+You need macOS with Apple silicon, or Linux on an x86-64 or a 64-bit ARM processor. There is nothing to install: no LLVM, no C compiler, no assembler and
 no linker. Take the first `./slarp` from the repository, once per clone:
 
 ```sh
 git clone https://github.com/TimWillebrands/slarp.git && cd slarp
-cp bootstrap/slarp-macos slarp    # or bootstrap/slarp-linux
+cp bootstrap/slarp-macos slarp    # or bootstrap/slarp-linux-x64, or slarp-linux on ARM
 ```
 
 Copy it again if `./nob.slarp` [fails after a `git pull`](docs/compiler.md#bootstrapping).
@@ -73,6 +73,7 @@ And it runs programs:
 ```sh
 ./slarp examples/primes.slarp 60                # as a script
 ./slarp com examples/primes.slarp -o primes     # or as an executable
+./slarp com examples/primes.slarp --target windows-x64    # or for another system
 ./slarpos/build.slarp run                       # or a whole system, in QEMU
 ```
 
@@ -85,7 +86,7 @@ your `PATH`. [Start](docs/start.md) goes through this step by step.
 | --- | --- |
 | `src/` | The compiler, written in Slarp: `compiler/` makes MLIR of a program, and `native/` makes machine code of that. `slarp.slarp` is the command around them |
 | `runtime/` | What a program needs from the system it is for: on Linux the calls of the kernel, on macOS nearly nothing |
-| `bootstrap/` | The compiler, compiled: a program for macOS and one for Linux, made by an earlier version of itself |
+| `bootstrap/` | The compiler, compiled: a program for macOS and two for Linux, made by an earlier version of itself |
 | `nob.slarp` | The build script, also in Slarp |
 | `formal/` | Lean model of the ownership rules for the core of the language, with [a proof](docs/ownership.md#is-it-true) that a program that passes them never uses freed memory or frees twice |
 | `std/` | The standard library, also in Slarp |

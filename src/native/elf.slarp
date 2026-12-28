@@ -11,7 +11,7 @@
   (sig head (Fn [Int Int] Unit))
   (defn head [entry parts]
     (do (File.word 0x00010102464C457F) (File.word 0)                   ; 64 bits, the lowest byte first
-        (File.half 0xB70002) (File.half 1)                             ; a program for this processor
+        (File.half (+ (if (Image.is-x64) 0x3E0000 0xB70000) (if (= entry 0) 3 2))) (File.half 1) ; for this processor, and a library if it has no start
         (File.word entry) (File.word 64) (File.word 0) (File.half 0)
         (File.number 64 2) (File.number 56 2) (File.number parts 2) (File.number 0 6)))
 
@@ -50,62 +50,119 @@
         (when (> Parts.data-len 0) (do (File.to (- Image.writable 0x80000)) (Image.put-data)))
         (File.to (- Image.zeroes-base 0x80000))))
 
-  ; ---- with the C library of Linux: ld.so loads that, and fills in the table
+  ; ---- with the C library of Linux: ld.so loads that, and fills in the table. A library of our own is the same without a
+  ; start, and with names that others look up: Image.exports.
 
-  (sig text (Fn [(Ptr Byte)] Int))
-  (defn text [s]
-    (let [from Parts.constants-len i 0]
-      (do (while (/= (Pointer.get s i) 0u8) (do (Parts.put-constant (Pointer.get s i)) (set! i (+ i 1)))) (Parts.put-constant 0u8) from)))
-  (sig constant (Fn [Int Int] Unit))
-  (defn constant [n size] (let [i 0] (while (< i size) (do (Parts.put-constant (cast Byte (bit-shift-right n (* 8 i)))) (set! i (+ i 1))))))
-  (sig aligned (Fn [] Int))
-  (defn aligned [] (do (while (/= (mod Parts.constants-len 8) 0) (Parts.put-constant 0u8)) Parts.constants-len))
-  (sig set-constant! (Fn [Int Int] Unit))
-  (defn set-constant! [at n] (Pointer.set! (Pointer.at Int (Pointer.address (Pointer.add Parts.constants at))) 0 n))
+  ; Where each part of what ld.so reads is in the constants.
+  (def loader 0) (def strings 0) (def libm 0) (def libc 0) (def own-name 0) (def symbols 0) (def hashes 0) (def fills 0) (def fills-end 0)
+  (def dynamic 0)                      ; and that is in the data
 
-  (sig with-library (Fn [Int Int] Unit))
-  (defn with-library [base page]
+  ; Symbol number i of the file: 0 is none, then what comes from somewhere else, and then what others can find here.
+  (sig symbol-of (Fn [Int] Int))
+  (defn symbol-of [i] (if (<= i Image.imports) (Image.import (- i 1)) (Image.export (- i (+ Image.imports 1)))))
+
+  (sig tables (Fn [Bool] Unit))
+  (defn tables [library]
+    (let [n Image.imports all (+ n (+ Image.exports 1)) i 1 name 0]
+      (do (set! loader (Table.text (if (Image.is-x64) "/lib64/ld-linux-x86-64.so.2" "/lib/ld-linux-aarch64.so.1")))
+          (set! strings (Table.text "")) (set! libm (Table.text "libm.so.6")) (set! libc (Table.text "libc.so.6"))
+          (when library (set! own-name (Table.text (Pointer.get Image.library-name 0))))
+          (set! name (- Parts.constants-len strings))
+          (while (< i all) (do (Table.name-of (symbol-of i)) (set! i (+ i 1))))
+          (set! symbols (Table.aligned))
+          (Table.constant 0 24)
+          (set! i 1)
+          (while (< i all)                                             ; a function: in part 1 of this file, or somewhere else
+            (do (Table.constant name 4) (Table.constant 0x12 2) (Table.constant (if (<= i n) 0 1) 2) (Table.constant 0 16)
+                (set! name (+ name (+ (Pointer.get Symbol.size (symbol-of i)) 1)))
+                (set! i (+ i 1))))
+          (set! hashes (Table.aligned))
+          (put-hashes n all)
+          (set! fills (Table.aligned))
+          (Table.constant 0 (* 24 n))
+          (set! fills-end Parts.constants-len))))
+  ; To find a name: how many rows there are, then the first symbol of each row, and then for each symbol the next one of its row.
+  (sig put-hashes (Fn [Int Int] Unit))
+  (defn put-hashes [n all]
+    (let [rows (bit-or Image.exports 1) i (+ n 1) at (Table.half-at (+ hashes 8))]
+      (do (Table.constant rows 4) (Table.constant all 4) (Table.constant 0 (* 4 (+ rows all)))
+          (while (< i all)
+            (let [row (mod (hash-of (symbol-of i)) rows)]
+              (do (Pointer.set! at (+ rows i) (Pointer.get at row))
+                  (Pointer.set! at row (cast Int32 i))
+                  (set! i (+ i 1))))))))
+  (sig hash-of (Fn [Int] Int))
+  (defn hash-of [s]
+    (let [i 0 h 0]
+      (do (while (< i (Pointer.get Symbol.size s))
+            (let [x (+ (* 16 h) (cast Int (Pointer.get Text.text (+ (Pointer.get Symbol.from s) i)))) top (bit-and x 0xF0000000)]
+              (do (set! h (bit-and (bit-xor x (bit-shift-right top 24)) 0xFFFFFFF)) (set! i (+ i 1)))))
+          h)))
+
+  ; Now that everything has an address.
+  (sig fill-tables (Fn [] Unit))
+  (defn fill-tables []
+    (let [i 0]
+      (do (while (< i Image.imports)
+            (do (Table.set-constant! (+ fills (* 24 i)) (+ Image.writable (* 8 i)))
+                (Table.set-constant! (+ fills (+ 8 (* 24 i))) (bit-or (bit-shift-left (+ i 1) 32) (if (Image.is-x64) 6 1025))) ; the address of that symbol
+                (set! i (+ i 1))))
+          (set! i 0)
+          (while (< i Image.exports)
+            (do (Table.set-constant! (+ symbols (+ 8 (* 24 (+ i (+ Image.imports 1))))) (Image.address (Image.export i))) (set! i (+ i 1)))))))
+
+  (sig say-one (Fn [Int Int] Unit))
+  (defn say-one [what n] (do (Parts.put-number what 8) (Parts.put-number n 8)))
+
+  (sig with-library (Fn [Int Int Bool] Unit))
+  (defn with-library [base page library]
     (do (Image.find-missing true)
-        (let [n Image.imports loader (text "/lib/ld-linux-aarch64.so.1") strings (text "") libm (text "libm.so.6") libc (text "libc.so.6") i 0 names Parts.constants-len]
-          (do (while (< i n)
-                (let [s (Image.import i) j 0]
-                  (do (while (< j (Pointer.get Symbol.size s)) (do (Parts.put-constant (Pointer.get Text.text (+ (Pointer.get Symbol.from s) j))) (set! j (+ j 1))))
-                      (Parts.put-constant 0u8)
-                      (set! i (+ i 1)))))
-              (let [strings-end Parts.constants-len symbols (aligned) name (- names strings)]
-                (do (constant 0 24)
-                    (set! i 0)
-                    (while (< i n)
-                      (do (constant name 4) (constant 0x12 4) (constant 0 16)  ; a function, that is somewhere else
-                          (set! name (+ name (+ (Pointer.get Symbol.size (Image.import i)) 1)))
-                          (set! i (+ i 1))))
-                    (let [hashes (aligned)]                            ; nobody looks for something in here
-                      (do (constant 1 4) (constant (+ n 1) 4) (constant 0 (* 4 (+ n 2)))
-                          (let [fills (aligned)]
-                            (do (constant 0 (* 24 n))
-                                ; What says all this is the last of the data.
-                                (while (/= (mod Parts.data-len 16) 0) (Parts.put-data 0u8))
-                                (let [dynamic Parts.data-len]
-                                  (do (Parts.put-number 0 (* 16 12))
-                                      (Image.lay-out (+ base head-size) page true)
-                                      (Image.link)
-                                      (set! i 0)
-                                      (while (< i n)
-                                        (do (set-constant! (+ fills (* 24 i)) (+ Image.writable (* 8 i)))
-                                            (set-constant! (+ fills (+ 8 (* 24 i))) (bit-or (bit-shift-left (+ i 1) 32) 1025)) ; the address of that symbol
-                                            (set! i (+ i 1))))
-                                      (set! Parts.data-len dynamic)
-                                      (let [say-one (fn [what n] (do (Parts.put-number what 8) (Parts.put-number n 8))) at-constant (fn [n] (+ Image.constants-base n))]
-                                        (do (say-one 1 (- libm strings)) (say-one 1 (- libc strings))
-                                            (say-one 4 (at-constant hashes)) (say-one 5 (at-constant strings)) (say-one 6 (at-constant symbols))
-                                            (say-one 10 (- strings-end strings)) (say-one 11 24)
-                                            (say-one 7 (at-constant fills)) (say-one 8 (* 24 n)) (say-one 9 24)
-                                            (say-one 21 0) (say-one 0 0)))
-                                      (head (entry "_start") 5)
-                                      (part 3 4 (- (at-constants loader) base) (at-constants loader) 27 27 1)
-                                      (parts base page)
-                                      (part 2 6 (+ (Type.round (- Image.constants-end base) 16) (- (+ Image.data-base dynamic) Image.writable)) (+ Image.data-base dynamic) 192 192 8)
-                                      (part 0x6474E551 6 0 0 0 0 16)
-                                      (body)))))))))))))
-  (sig at-constants (Fn [Int] Int))
-  (defn at-constants [n] (+ Image.constants-base n)))
+        (tables library)
+        ; What says all this is the last of the data.
+        (while (/= (mod Parts.data-len 16) 0) (Parts.put-data 0u8))
+        (set! dynamic Parts.data-len)
+        (Parts.put-number 0 (* 16 12))
+        (Image.lay-out (+ base head-size) page true)
+        (Image.link)
+        (fill-tables)
+        (set! Parts.data-len dynamic)
+        (say-one 1 (- libm strings)) (say-one 1 (- libc strings))
+        (say-one 4 (Table.at-constants hashes)) (say-one 5 (Table.at-constants strings)) (say-one 6 (Table.at-constants symbols))
+        (say-one 10 (- symbols strings)) (say-one 11 24)
+        (say-one 7 (Table.at-constants fills)) (say-one 8 (- fills-end fills)) (say-one 9 24)
+        (if library (say-one 14 (- own-name strings)) (say-one 21 0))
+        (say-one 0 0)
+        (head (if library 0 (entry "_start")) (if library 4 5))
+        (when (not library) (part 3 4 (- (Table.at-constants loader) base) (Table.at-constants loader) (- strings loader) (- strings loader) 1))
+        (parts base page)
+        (part 2 6 (dynamic-at base) (+ Image.data-base dynamic) 192 192 8)
+        (part 0x6474E551 6 0 0 0 0 16)
+        (body)
+        (when library (sections base))))
+  ; How far in the file.
+  (sig dynamic-at (Fn [Int] Int))
+  (defn dynamic-at [base] (+ (Type.round (- Image.constants-end base) 16) (- (+ Image.data-base dynamic) Image.writable)))
+
+  ; What a linker and a debugger read, that ld.so does not need: the same parts once more, with names.
+  (sig sections (Fn [Int] Unit))
+  (defn sections [base]
+    (let [names (do (File.to (Type.round File.len 8)) File.len) at 0 i 0
+          one (fn [name kind flags from size link info align each]
+                (do (File.half name) (File.half kind) (File.word flags) (File.word from) (File.word (- from base)) (File.word size)
+                    (File.half link) (File.half info) (File.word align) (File.word each)))]
+      (do (while (< i 48) (do (File.byte (let [c (Pointer.get "~.text~.dynsym~.dynstr~.hash~.rela.dyn~.dynamic~" i)] (if (= c \~) 0u8 c))) (set! i (+ i 1))))
+          (File.to (Type.round File.len 8))
+          (set! at File.len)
+          (File.to (+ at 64))
+          (one 1 1 6 Image.code-base (* (Image.step) Code.len) 0 0 16 0)
+          (one 7 11 2 (Table.at-constants symbols) (* 24 (+ Image.imports (+ Image.exports 1))) 3 1 8 24)
+          (one 15 3 2 (Table.at-constants strings) (- symbols strings) 0 0 1 0)
+          (one 23 5 2 (Table.at-constants hashes) (- fills hashes) 2 0 8 4)
+          (one 29 4 2 (Table.at-constants fills) (- fills-end fills) 2 0 8 24)
+          (File.half 39) (File.half 6) (File.word 3) (File.word (+ Image.data-base dynamic)) (File.word (dynamic-at base)) (File.word 192)
+          (File.half 3) (File.half 0) (File.word 8) (File.word 16)
+          (File.half 0) (File.half 3) (File.word 0) (File.word 0) (File.word names) (File.word 48) (File.word 0) (File.word 1) (File.word 0) ; their names
+          (let [end File.len]
+            (do (set! File.len 40) (File.word at)
+                (set! File.len 58) (File.number 64 2) (File.number 8 2) (File.number 7 2)
+                (set! File.len end)))))))

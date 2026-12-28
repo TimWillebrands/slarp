@@ -130,7 +130,7 @@ A message of your own, from [`macro-error`](macros.md#deciding), has no fixed te
 | --- | --- | --- |
 | `bad top-level form`, `unknown top-level form` | Only [these](syntax.md#top-level) can be there. Or a `defmodule`, `use`, `private`, `offer` or `defmacro` without a name, or `sealed` with one | Put code in a function |
 | `sig without defn` | The program has no function with this name, or there is a typo in one of the two | |
-| `expected (Fn [args] ret)` | A `sig` or `register` needs a function type | |
+| `expected (Fn [args] ret)` | A `sig`, a `register` and a [`Pointer.call`](c.md#functions-behind-a-pointer) need a function type | |
 | `def needs a literal or (static T n)` | A global cannot be computed | Set it in `main` |
 | `bad static` | The size must be a number above 0, and what may come after it a power of two up to 4294967296 | |
 | `bad deftype` | See [Data types](data-types.md) | |
@@ -140,7 +140,8 @@ A message of your own, from [`macro-error`](macros.md#deciding), has no fixed te
 | `registered with another type than` | Two `register` forms give one C function two types | |
 | `bad export` | The linker name is not a string, or empty | |
 | `cannot export a generic function, give it a sig` | C needs one type, and nothing in the function decides it | `(sig f (Fn [Int] Int))` |
-| `cannot be passed to or from C` | An array, a struct, a sum or a closure in the type of an [exported](c.md#export-a-function) function | A `(Ptr T)` or a `(Ref T)` |
+| `cannot be passed to or from C` | An array, a struct, a sum or a closure in the type of an [exported](c.md#export-a-function) function, or of a [`Pointer.call`](c.md#functions-behind-a-pointer), which does not take a reference either | A `(Ptr T)`. For an exported function also a `(Ref T)` |
+| `Pointer.of needs an exported function` | C can only call a function that has a name for the linker, and that is not a closure | `(export f)`, then `(Pointer.of f)` |
 | `already exported` | Two functions with one linker name | |
 | `already has a linker name` | A function that is exported twice, or that comes from C | Define another function that calls it |
 | `exported with another type than` | It takes the place of a C function that is registered with another type | Give both the same `sig` |
@@ -175,7 +176,9 @@ A message of your own, from [`macro-error`](macros.md#deciding), has no fixed te
 | `cannot write to` with a directory | There has to be room for a temporary file in `TMPDIR` or `/tmp` |
 | `cannot fork` | The system is out of processes or memory |
 | `use -o, this is not a .slarp or .mlir file` | Without a known extension to take off, the executable would replace the source |
-| `the targets are macos, linux, slarpos, pi4 and wasm, not` with a name | See [`slarp com --target`](start.md#scripts-and-executables) |
+| `the targets are macos, macos-x64, macos-universal, linux, linux-x64, windows-x64, slarpos, pi4 and wasm, not` with a name | See [`slarp com --target`](start.md#scripts-and-executables) |
+| `there are no shared libraries for` with a target | [`--library`](c.md#make-a-shared-library) is for Linux, macOS and Windows |
+| `this library exports nothing: see docs/c.md` | Nobody could call anything in it. [Export](c.md#export-a-function) a function |
 | `cannot find runtime/, that is next to this program` | `slarp` was copied without it. [Make a symlink](start.md#put-it-in-your-path) instead |
 | `this program has no main` | A program starts there. Only [an image without a system](freestanding.md#an-image) and [WebAssembly](webassembly.md) can do without |
 | `this program exports nothing, so nobody can use the module` | A [WebAssembly](webassembly.md) module needs an `export` or a `main` |

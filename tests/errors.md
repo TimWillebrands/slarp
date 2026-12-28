@@ -2005,6 +2005,8 @@ ___
 | `(defmodule M (def Byte 5) (defn f [] (Pointer.at Byte Byte)))` | accepted |
 | `(defmodule M (deftype T [x Int]) (defn f [n] (Pointer.at T n))) (defn main [] (do (M.f 0) 0))` | accepted |
 | `(defmodule M (def Byte 5) (defn f [] (Pointer.at Bite 0)))` | `bad type` |
+| `(defmodule M (def Byte 5) (defn f [p] (Pointer.call (Fn [] Byte) (the (Ptr Int) p))))` | accepted |
+| `(defmodule M (def Byte 5) (defn f [p] (Pointer.call (Fn [] Bite) (the (Ptr Int) p))))` | `bad type` |
 | `(defmodule M (deftype (Pair a b) [first a second b]) (defn swap [p] (Pair.init @(Pair.second p) @(Pair.first p)))) (use M) (defn main [] @(Pair.first &(swap &(M.Pair.init true 40))))` | accepted |
 | `(defmodule M (private Pair) (deftype (Pair a b) [first a second b])) (sig f (Fn [(M.Pair Int Int)] Int)) (defn f [p] 1)` | `private: M.Pair` |
 | `(defmodule M (deftype a [x Int]) (deftype (Box a) [v a]))` | `bad deftype` |
@@ -2290,6 +2292,8 @@ ___
 | `(deftype Mine [n Int]) (defn f [] (let [p (Mine.init 1)] (replace! (Mine.n &p) 2)))` | accepted |
 | `(defn f [] (Pointer.get-volatile "abc" 0))` | `not allowed in safe code: Pointer.get-volatile` |
 | `(defn f [] (Pointer.set-volatile! "abc" 0 \a))` | `not allowed in safe code: Pointer.set-volatile!` |
+| `(defn f [] (Pointer.call (Fn [Int] Int) "abc" 1))` | `not allowed in safe code: Pointer.call` |
+| `(sig f (Fn [] Int)) (defn f [] 1) (defn g [] (Pointer.of f))` | `not allowed in safe code: Pointer.of` |
 | `(sig f (Fn [] Int)) (defn f [] 1) (export f)` | `not allowed in safe code: export` |
 | `(sig f (Fn [] Int)) (defn f [] 1) (export f "abs")` | `not allowed in safe code: export` |
 | `(defn show [x] 1)` | `not allowed in safe code: show` |
@@ -3886,6 +3890,82 @@ ___
 | `(defn bad [p x] (do (Pointer.get-volatile 1 0) x))` | `expected a pointer, got Int` |
 | `(defn bad [p x] (do (Pointer.set-volatile! p 1.5 x) x))` | `expected Int, got Float64` |
 | `(defn swap [p x] (let [old (Pointer.get-volatile p 0)] (do (Pointer.set-volatile! p 0 x) old))) (def s (static Int 1)) (defn main [] (swap s 1))` | accepted |
+
+## Functions of C that a pointer leads to
+
+`Pointer.of` gives the address of an exported function, and `Pointer.call` calls what is at one.
+
+```clojure
+(sig tick (Fn [Int] Int)) (defn tick [n] (+ n 1)) (export tick)
+(sig ring (Fn [] Unit)) (defn ring [] ()) (export ring "bell")
+(sig own (Fn [Int] Int)) (defn own [n] n)
+(register c-abs (Fn [Int32] Int32) "abs")
+(def level 1)
+(deftype Point [x Int])
+(sig main (Fn [] Int))
+(defn main [] (let [p (Pointer.of ring)] ___))
+```
+
+| Program | Error |
+| --- | --- |
+| `(Pointer.call (Fn [Int] Int) (Pointer.of tick) 4)` | accepted |
+| `(do (Pointer.call (Fn [] Unit) p) 0)` | accepted |
+| `(do (set! p (the (Ptr Byte) (Pointer.of tick))) 0)` | accepted |
+| `(if (Pointer.call (Fn [Int8 Byte UInt32 Float32 Float64 (Ptr Point)] Bool) p 1i8 2u8 3u32 1f32 1f64 (Pointer.at Point 0)) 1 2)` | accepted |
+| `(do (Pointer.of own) 0)` | `Pointer.of needs an exported function` |
+| `(do (Pointer.of c-abs) 0)` | `Pointer.of needs an exported function` |
+| `(do (Pointer.of level) 0)` | `Pointer.of needs an exported function` |
+| `(do (Pointer.of p) 0)` | `Pointer.of needs an exported function` |
+| `(let [tick own] (do (Pointer.of tick) 0))` | `Pointer.of needs an exported function` |
+| `(do (Pointer.of "tick") 0)` | `Pointer.of needs an exported function` |
+| `(do (Pointer.of (fn [x] (+ x 1))) 0)` | `Pointer.of needs an exported function` |
+| `(do (Pointer.of) 0)` | `wrong number of arguments: Pointer.of` |
+| `(do (Pointer.of tick ring) 0)` | `wrong number of arguments: Pointer.of` |
+| `(do (Pointer.call) 0)` | `wrong number of arguments: Pointer.call` |
+| `(do (Pointer.call (Fn [] Int)) 0)` | `wrong number of arguments: Pointer.call` |
+| `(Pointer.call (Fn [Int] Int) p)` | `wrong number of arguments: Pointer.call` |
+| `(Pointer.call (Fn [Int] Int) p 1 2)` | `wrong number of arguments: Pointer.call` |
+| `(Pointer.call Int p 1)` | `expected (Fn [args] ret)` |
+| `(Pointer.call (Fn [Int] Int) 1 1)` | `expected a pointer, got Int` |
+| `(Pointer.call (Fn [Int] Int) tick 1)` | `expected a pointer, got (Fn [Int] Int)` |
+| `(Pointer.call (Fn [Int] Int) p 1.5)` | `expected Int, got Float64` |
+| `(Pointer.call (Fn [Int Bool] Int) p 1 2)` | `expected Bool, got Int` |
+| `(Pointer.call (Fn [Int] Bool) p 1)` | `expected Int, got Bool` |
+| `(Pointer.call (Fn [Nope] Int) p 1)` | `bad type` |
+| `(Pointer.call (Fn [Point] Int) p (Point.init 1))` | `cannot be passed to or from C: Point` |
+| `(Pointer.call (Fn [(Ref Point)] Int) p &(Point.init 1))` | `cannot be passed to or from C: (Ref Point)` |
+| `(Pointer.call (Fn [(Fn [Int] Int)] Int) p tick)` | `cannot be passed to or from C: (Fn [Int] Int)` |
+| `(Point.x (Pointer.call (Fn [] Point) p))` | `cannot be passed to or from C: Point` |
+| `@(Pointer.call (Fn [] (Ref Int)) p)` | `cannot be passed to or from C: (Ref Int)` |
+
+The type in it is a type, also where a variable has that name.
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn main [] (let [Byte 5 p (Pointer.at Int 0)] (do (fn [] (Pointer.call (Fn [] Byte) (Pointer.at Int 0))) 0)))` | accepted |
+| `(defn main [] (let [p (Pointer.at Int 0)] (do (fn [] (Pointer.call (Fn [] Byte) p)) 0)))` | `capturing needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)` |
+| `(defmodule M (deftype T [x Int]) (defn f [p] (Pointer.call (Fn [(Ptr T)] Int) p (Pointer.at T 0)))) (defn main [] (M.f (Pointer.at Int 0)))` | accepted |
+| `(defmodule M (deftype T [x Int])) (defn main [] (Pointer.call (Fn [(Ptr T)] Int) (Pointer.at Int 0) (Pointer.at M.T 0)))` | `bad type` |
+
+They are also checked in a generic function that is never used.
+
+```clojure
+(sig tick (Fn [Int] Int)) (defn tick [n] (+ n 1)) (export tick)
+(defn unused [x] (do ___ x))
+```
+
+| Program | Error |
+| --- | --- |
+| `(Pointer.call (Fn [Int] Int) (Pointer.of tick) 1)` | accepted |
+| `(Pointer.of unused)` | `Pointer.of needs an exported function` |
+| `(let [tick 1] (Pointer.of tick))` | `Pointer.of needs an exported function` |
+| `(Pointer.call (Fn [Int] Int) x 1)` | accepted |
+| `(Pointer.call (Fn [Int] Int) 1.5 1)` | `expected a pointer, got Float64` |
+| `(Pointer.call (Fn [Int] Int) x true)` | `expected Int, got Bool` |
 
 ## Asm
 

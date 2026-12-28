@@ -2,8 +2,26 @@
 ; that can be written, what the system has to fill in, the data, and what starts as 0.
 (defmodule Native.Image
   (use Text)
-  (def macos 1) (def linux 2) (def slarpos 3) (def pi4 4) (def wasm 5)
+  (def macos 1) (def linux 2) (def slarpos 3) (def pi4 4) (def wasm 5) (def linux-x64 6) (def macos-x64 7) (def windows-x64 8)
   (def target 0)
+  ; Which one has this name. 0 is none.
+  (sig named (Fn [(Ptr Byte)] Int))
+  (defn named [name]
+    (let [is (fn [s] (let [i 0] (do (while (and (/= (Pointer.get s i) 0u8) (= (Pointer.get s i) (Pointer.get name i))) (set! i (+ i 1))) (= (Pointer.get s i) (Pointer.get name i)))))]
+      (cond (is "macos") macos (is "macos-x64") macos-x64 (is "linux") linux (is "linux-x64") linux-x64 (is "windows-x64") windows-x64
+            (is "slarpos") slarpos (is "pi4") pi4 (is "wasm") wasm 0)))
+  ; Is this for an x86-64? All the others are ARM, or WebAssembly.
+  (sig is-x64 (Fn [] Bool))
+  (defn is-x64 [] (>= target linux-x64))
+  (sig is-windows (Fn [] Bool))
+  (defn is-windows [] (= target windows-x64))
+  (sig is-macos (Fn [] Bool))
+  (defn is-macos [] (or (= target macos) (= target macos-x64)))
+  (sig is-linux (Fn [] Bool))
+  (defn is-linux [] (or (= target linux) (= target linux-x64)))
+  ; How many bytes there are in one place of the code.
+  (sig step (Fn [] Int))
+  (defn step [] (if (is-x64) 1 4))
 
   ; Names that every program has. `C.of` and so on are not possible in C or in Slarp.
   (def bss-start 0) (def bss-end 1) (def image-end 2)
@@ -15,7 +33,7 @@
     (let [s (Symbol.named name)] (when (and (= (Pointer.get Symbol.part s) Symbol.unknown) (= (Symbol.body s) 0)) (Symbol.define s Symbol.in-image which))))
 
   ; ---- what is in a library of the system: a table has the address of each, that the system fills in when the program
-  ; starts. A call goes to three instructions that jump there.
+  ; starts. A call goes to a few instructions that jump there.
   (def imports 0)
   (column import Int32 65536)
   (sig bring-in (Fn [Int] Unit))
@@ -23,11 +41,31 @@
     (let [table (Symbol.named ".imported")]
       (do (Symbol.define table Symbol.in-table 0)
           (Symbol.define s Symbol.in-code Code.len)
-          (Symbol.fix table (* 8 imports)) (Code.put 0x90000010)       ; adrp x16, table
-          (Symbol.fix table (* 8 imports)) (Code.put 0xF9400210)       ; ldr x16, [x16, :lo12:table]
-          (Code.put 0xD61F0200)                                        ; br x16
+          (if (is-x64)
+            (do (X64.at-symbol table (* 8 imports)) (X64.jump-operand))
+            (do (Symbol.fix table (* 8 imports)) (Code.put 0x90000010) ; adrp x16, table
+                (Symbol.fix table (* 8 imports)) (Code.put 0xF9400210) ; ldr x16, [x16, :lo12:table]
+                (Code.put 0xD61F0200)))                                ; br x16
           (set-import! imports s)
           (set! imports (+ imports 1)))))
+
+  ; ---- a library of our own has names that others can look up: all that the program exports, in the order of those names, as
+  ; Windows wants it.
+  (def library-name (static (Ptr Byte) 1))
+  (def exports 0)
+  (column export Int32 65536)
+  (sig comes-before (Fn [Int Int] Bool))
+  (defn comes-before [a b]
+    (let [i 0 m (Pointer.get Symbol.size a) n (Pointer.get Symbol.size b) of (fn [s i] (Pointer.get text (+ (Pointer.get Symbol.from s) i)))]
+      (do (while (all-of (< i m) (< i n) (= (of a i) (of b i))) (set! i (+ i 1)))
+          (cond (= i m) (< i n) (= i n) false (< (of a i) (of b i))))))
+  (sig show (Fn [Int] Unit))
+  (defn show [s]
+    (let [i exports]
+      (do (check-room i 65000)
+          (while (and (> i 0) (comes-before s (export (- i 1)))) (do (set-export! i (export (- i 1))) (set! i (- i 1))))
+          (set-export! i s)
+          (set! exports (+ exports 1)))))
 
   ; Whatever is used and not here is in a library, or else it is a mistake.
   (sig find-missing (Fn [Bool] Unit))
@@ -62,10 +100,10 @@
   (defn lay-out [from page behind]
     (let [flat (= target pi4)]
       (do (set! code-base from)
-          (set! constants-base (Type.round (+ from (* 4 Code.len)) (if flat 4096 16)))
+          (set! constants-base (Type.round (+ from (* (step) Code.len)) (if flat 4096 16)))
           (set! constants-end (+ constants-base Parts.constants-len))
           (set! writable (+ (Type.round constants-end page) (if behind (mod (Type.round constants-end 16) page) 0)))
-          (set! data-base (Type.round (+ writable (* 8 imports)) 16))
+          (set! data-base (Type.round (+ writable (* 8 (+ imports (if (is-windows) 1 0)))) 16)) ; the table of Windows ends in 0
           (set! data-end (+ data-base Parts.data-len))
           (set! zeroes-base (Type.round data-end (if flat (larger 4096 Parts.zeroes-alignment) Parts.zeroes-alignment)))
           (set! end (Type.round (+ zeroes-base Parts.zeroes) (if flat 4096 16))))))
@@ -73,7 +111,7 @@
   (sig address (Fn [Int] Int))
   (defn address [s]
     (let [part (Pointer.get Symbol.part s) place (Pointer.get Symbol.place s)]
-      (cond (= part Symbol.in-code) (+ code-base (* 4 place))
+      (cond (= part Symbol.in-code) (+ code-base (* (step) place))
             (= part Symbol.in-constants) (+ constants-base place)
             (= part Symbol.in-data) (+ data-base place)
             (= part Symbol.in-zeroes) (+ zeroes-base place)
@@ -87,6 +125,11 @@
   (sig halves (Fn [Int] Int))
   (defn halves [n] (bit-or (bit-shift-left (bit-and n 3) 29) (bit-shift-left (bit-and (bit-shift-right n 2) 0x7FFFF) 5)))
 
+  ; On an x86-64 there is only one kind: how far it is from the place itself, in 4 bytes.
+  (sig link-x64 (Fn [Int] Unit))
+  (defn link-x64 [i]
+    (let [place (Pointer.get Symbol.fix-at i) far (- (+ (address (Pointer.get Symbol.fix-symbol i)) (Pointer.get Symbol.fix-more i)) (+ code-base place))]
+      (do (check-room (if (< far 0) (- 0 far) far) 0x7FFFFFFF) (X64.write place far))))
   (sig link-one (Fn [Int] Unit))
   (defn link-one [i]
     (let [at-code (Pointer.get Symbol.fix-at i) here (+ code-base (* 4 at-code))
@@ -110,14 +153,38 @@
             (do (when (= (bit-and op 0x7C000000) 0x14000000) (check-room (if (< far 0) (- 0 far) far) 0x8000000))
                 (Code.aim-by at-code (/ far 4))))))
   (sig link (Fn [] Unit))
-  (defn link [] (let [i 0] (while (< i Symbol.fixes) (do (link-one i) (set! i (+ i 1))))))
+  (defn link [] (let [i 0] (while (< i Symbol.fixes) (do (if (is-x64) (link-x64 i) (link-one i)) (set! i (+ i 1))))))
 
   ; ---- in the file
 
   (sig put-code (Fn [] Unit))
   (defn put-code []
-    (do (File.all (Pointer.at Byte (Pointer.address Code.code)) (* 4 Code.len))
-        (File.to (+ File.len (- constants-base (+ code-base (* 4 Code.len)))))
+    (do (File.all (Pointer.at Byte (Pointer.address Code.code)) (* (step) Code.len))
+        (File.to (+ File.len (- constants-base (+ code-base (* (step) Code.len)))))
         (File.all Parts.constants Parts.constants-len)))
   (sig put-data (Fn [] Unit))
   (defn put-data [] (do (File.to (+ File.len (- data-base writable))) (File.all Parts.data Parts.data-len))))
+
+; The tables in a file that the system reads to load it. They are the last of the constants. First they get their place, and once
+; everything has an address, what is in them.
+(defmodule Native.Table
+  (use Text)
+  (sig text (Fn [(Ptr Byte)] Int))
+  (defn text [s]
+    (let [from Parts.constants-len i 0]
+      (do (while (/= (Pointer.get s i) 0u8) (do (Parts.put-constant (Pointer.get s i)) (set! i (+ i 1)))) (Parts.put-constant 0u8) from)))
+  (sig name-of (Fn [Int] Unit))
+  (defn name-of [s]
+    (let [i 0]
+      (do (while (< i (Pointer.get Symbol.size s)) (do (Parts.put-constant (Pointer.get Text.text (+ (Pointer.get Symbol.from s) i))) (set! i (+ i 1))))
+          (Parts.put-constant 0u8))))
+  (sig constant (Fn [Int Int] Unit))
+  (defn constant [n size] (let [i 0] (while (< i size) (do (Parts.put-constant (cast Byte (bit-shift-right n (* 8 i)))) (set! i (+ i 1))))))
+  (sig aligned (Fn [] Int))
+  (defn aligned [] (do (while (/= (mod Parts.constants-len 8) 0) (Parts.put-constant 0u8)) Parts.constants-len))
+  (sig set-constant! (Fn [Int Int] Unit))
+  (defn set-constant! [at n] (Pointer.set! (Pointer.at Int (Pointer.address (Pointer.add Parts.constants at))) 0 n))
+  (sig half-at (Fn [Int] (Ptr Int32)))
+  (defn half-at [at] (Pointer.at Int32 (Pointer.address (Pointer.add Parts.constants at))))
+  (sig at-constants (Fn [Int] Int))
+  (defn at-constants [n] (+ Image.constants-base n)))

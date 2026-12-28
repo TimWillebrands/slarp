@@ -1,0 +1,116 @@
+; The programs and libraries of Windows. What they need of C is in ucrtbase.dll, which every Windows has.
+(defmodule Native.PE
+  (use Text)
+  (def base 0x140000000)
+  (def page 4096)                      ; what is in memory starts at a multiple of this,
+  (def block 512)                      ; and in the file at a multiple of this
+  (sig up (Fn [Int] Int))
+  (defn up [n] (Type.round n block))
+  ; Nearly every address in the file is how far from the base it is.
+  (sig from-base (Fn [Int] Int))
+  (defn from-base [address] (- address base))
+  (sig constant-at (Fn [Int] Int))
+  (defn constant-at [n] (from-base (Table.at-constants n)))
+  (sig fill (Fn [Int Int] Unit))
+  (defn fill [at n] (Pointer.set! (Table.half-at at) 0 (cast Int32 n)))
+
+  ; ---- where each table is in the constants
+  (def imported 0) (def lookups 0) (def hints 0) (def dll 0) (def exported 0) (def places 0) (def names 0) (def own-name 0) (def tables-end 0)
+
+  (sig tables (Fn [Bool] Unit))
+  (defn tables [library]
+    (let [n Image.exports i 0]
+      (do (set! imported (Table.aligned))                              ; one library, and an empty one
+          (Table.constant 0 40)
+          (set! lookups (Table.aligned))                               ; for each function where its name is, and 0
+          (Table.constant 0 (* 8 (+ Image.imports 1)))
+          (set! hints Parts.constants-len)                             ; two bytes for a guess, and the name
+          (while (< i Image.imports)
+            (do (Table.constant 0 2) (Table.name-of (Image.import i)) (Table.constant 0 (mod Parts.constants-len 2)) (set! i (+ i 1))))
+          (set! dll (Table.text "ucrtbase.dll"))
+          (when library
+            (do (set! exported (Table.aligned))
+                (Table.constant 0 40)
+                (set! places Parts.constants-len)                      ; for each function where it is, where its name is, and its number
+                (Table.constant 0 (* 8 n))
+                (set! i 0)
+                (while (< i n) (do (Table.constant i 2) (set! i (+ i 1))))
+                (set! names Parts.constants-len)
+                (set! i 0)
+                (while (< i n) (do (Table.name-of (Image.export i)) (set! i (+ i 1))))
+                (set! own-name (Table.text (Pointer.get Image.library-name 0)))
+                (set! tables-end Parts.constants-len))))))
+
+  (sig fill-tables (Fn [Bool] Unit))
+  (defn fill-tables [library]
+    (let [n Image.exports i 0 at hints]
+      (do (when (> Image.imports 0)
+            (do (fill imported (constant-at lookups))
+                (fill (+ imported 12) (constant-at dll))
+                (fill (+ imported 16) (from-base Image.writable))))
+          (while (< i Image.imports)
+            (do (Table.set-constant! (+ lookups (* 8 i)) (constant-at at))
+                (set! at (Type.round (+ at (+ 3 (Pointer.get Symbol.size (Image.import i)))) 2))
+                (set! i (+ i 1))))
+          (when library
+            (do (fill (+ exported 12) (constant-at own-name))
+                (fill (+ exported 16) 1)                               ; their numbers count from 1
+                (fill (+ exported 20) n) (fill (+ exported 24) n)
+                (fill (+ exported 28) (constant-at places)) (fill (+ exported 32) (constant-at (+ places (* 4 n))))
+                (fill (+ exported 36) (constant-at (+ places (* 8 n))))
+                (set! i 0) (set! at names)
+                (while (< i n)
+                  (do (fill (+ places (* 4 i)) (from-base (Image.address (Image.export i))))
+                      (fill (+ places (* 4 (+ n i))) (constant-at at))
+                      (set! at (+ at (+ 1 (Pointer.get Symbol.size (Image.export i)))))
+                      (set! i (+ i 1)))))))))
+
+  ; ---- the file
+
+  (sig section (Fn [(Ptr Byte) Int Int Int Int Int] Unit))
+  (defn section [name from room at size flags]
+    (do (File.field name 8) (File.half room) (File.half from) (File.half size) (File.half at) (File.word 0) (File.half 0) (File.half flags)))
+
+  (sig write (Fn [Bool] Unit))
+  (defn write [library]
+    (do (Image.find-missing true)
+        (when (> Parts.zeroes-alignment 0x10000) (set! Parts.zeroes-alignment 0x10000)) ; the system moves a program by that much
+        (tables library)
+        (Image.lay-out (+ base page) page false)
+        (Image.link)
+        (fill-tables library)
+        (let [code (from-base Image.code-base) code-size (- Image.constants-end Image.code-base)
+              data (from-base Image.writable) data-size (- Image.data-end Image.writable) data-room (- Image.end Image.writable)
+              moves (Type.round (+ data data-room) page)
+              code-at block data-at (+ code-at (up code-size)) moves-at (+ data-at (up data-size))
+              start (Symbol.named "_start")]
+          (do (File.number 0x5A4D 2) (File.to 60) (File.half 64)       ; what is left of DOS
+              (File.half 0x4550)
+              (File.number 0x8664 2) (File.number 3 2) (File.half 0) (File.word 0) (File.number 240 2)
+              (File.number (if library 0x2022 0x22) 2)                 ; it can run, also above 2 GB, and is a library
+              (File.number 0x20B 2) (File.number 1 2)
+              (File.half (up code-size)) (File.half (up data-size)) (File.half 0)
+              (File.half (if library 0 (from-base (Image.address start)))) (File.half code)
+              (File.word base) (File.half page) (File.half block)
+              (File.half 6) (File.half 0) (File.half 6) (File.half 0)  ; Windows 6, as nothing newer is needed
+              (File.half (+ moves page)) (File.half block) (File.half 0)
+              (File.number 3 2) (File.number 0x160 2)                  ; a terminal, any address, and data is not for running
+              (File.word 0x800000) (File.word page) (File.word 0x100000) (File.word page) (File.half 0) (File.half 16)
+              (if library (do (File.half (constant-at exported)) (File.half (- tables-end exported))) (File.word 0))
+              (if (> Image.imports 0) (do (File.half (constant-at imported)) (File.half 40)) (File.word 0))
+              (File.word 0) (File.word 0) (File.word 0)
+              (File.half moves) (File.half 12)
+              (File.to (+ File.len 48))
+              (File.half data) (File.half (* 8 (+ Image.imports 1)))
+              (File.to (+ File.len 24))
+              (section ".text" code code-size code-at (up code-size) 0x60000020)
+              (section ".data" data data-room data-at (up data-size) 0xC0000040)
+              (section ".reloc" moves 12 moves-at block 0x42000040)
+              (File.to code-at)
+              (Image.put-code)
+              (File.to data-at)
+              (Image.put-data)
+              ; Nothing in here has to change when the system moves it: all addresses are relative. It wants to hear that.
+              (File.to moves-at)
+              (File.half code) (File.half 12) (File.half 0)
+              (File.to (+ moves-at block)))))))

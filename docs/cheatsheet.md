@@ -179,7 +179,8 @@ Use `(+ (cast Float64 n) 0.5)` to add half to an integer.
 
 ## Not there yet
 
-- Targets with 32-bit addresses. Slarp is tested on arm64 macOS and arm64 Linux, and as [WebAssembly](webassembly.md), where a pointer still takes 8 bytes
+- Targets with 32-bit addresses. Slarp is tested on arm64 macOS, arm64 Linux and x86-64 Linux, and as [WebAssembly](webassembly.md), where a pointer still takes 8 bytes. It also makes
+  [programs and libraries](start.md#for-another-system) for Windows and for Macs with an Intel processor
 - Calling a method on a type you did not name: `Point.x` and `Point.init` are not values,
   wrap them as `(fn [p] ...)`
 
