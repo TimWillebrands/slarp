@@ -1,0 +1,56 @@
+; Reads the notes of a MIDI file. This is safe code: what is no MIDI file, or a damaged one, gives Nothing.
+(defmodule Midi
+  (private at number)
+
+  ; part: which one it is of the tracks that have notes. start and long are in ticks, 96 to a quarter note.
+  (deftype Note [part Int start Int midi Int long Int])
+
+  ; Outside the file is -1.
+  (sig at (Fn [(Ref (Array Byte)) Int] Int))
+  (defn at [s i] (if (and (>= i 0) (< i (Array.length s))) (cast Int @(Array.nth s i)) -1))
+  ; So many bytes, the largest part first.
+  (sig number (Fn [(Ref (Array Byte)) Int Int] Int))
+  (defn number [s i size] (let [n 0] (do (for [k i (+ i size)] (set! n (+ (* 256 n) (Int.max 0 (at s k))))) n)))
+
+  (sig read (Fn [(Ref (Array Byte))] (Maybe (Array Note))))
+  (defn read [s]
+    (let [notes (the (Array Note) []) good (and (String.at s 0 &(String.from-cstr "MThd")) (>= (Array.length s) 14))
+          quarter (number s 12 2) k (+ 8 (number s 4 4)) part 0]
+      (do (when (or (= quarter 0) (>= quarter 32768)) (set! good false))
+          (while (and good (< k (Array.length s)))
+            (let [end (+ (+ k 8) (number s (+ k 4) 4)) i (+ k 8) now 0 status 0 any false
+                  began (Array.map &(Array.range 0 2048) (fn [x] -1))]
+              (do (when (> end (Array.length s)) (set! good false))
+                  (when (and good (String.at s k &(String.from-cstr "MTrk")))
+                    (while (and good (< i end))
+                      (let [wait 0 more true]
+                        (do ; How long after the one before: 7 bits in each byte, and the highest bit says that there are more.
+                            (while (and more (< i end))
+                              (do (set! wait (+ (* 128 wait) (bit-and (at s i) 127))) (set! more (>= (at s i) 128)) (set! i (+ i 1))))
+                            (set! now (+ now wait))
+                            ; Without a new status it is that of the one before.
+                            (when (>= (at s i) 128) (do (set! status (at s i)) (set! i (+ i 1))))
+                            (let [what (bit-and status 240)]
+                              (cond (< status 128) (set! good false)
+                                    (= what 240)
+                                      (let [size 0 more true]
+                                        (do (when (= status 255) (set! i (+ i 1)))
+                                            (while (and more (< i end))
+                                              (do (set! size (+ (* 128 size) (bit-and (at s i) 127))) (set! more (>= (at s i) 128)) (set! i (+ i 1))))
+                                            (set! i (+ i size))
+                                            (set! status 0)))
+                                    (or (= what 192) (= what 208)) (set! i (+ i 1))
+                                    (let [midi (bit-and (at s i) 127) key (+ (* 128 (bit-and status 15)) midi) from @(Array.nth &began key)]
+                                      (do (when (and (or (= what 128) (= what 144)) (>= from 0))
+                                            (do (set! notes (Array.push-back notes (Note.init part (/ (* 96 from) quarter) midi (/ (* 96 (- now from)) quarter))))
+                                                (Array.aset! &began key -1)
+                                                (set! any true)))
+                                          (when (and (= what 144) (> (at s (+ i 1)) 0)) (Array.aset! &began key now))
+                                          (set! i (+ i 2))))))
+                            (when (> i end) (set! good false))))))
+                  (when any (set! part (+ part 1)))
+                  (set! k end))))
+          (if (and good (> (Array.length &notes) 0))
+            (Maybe.Just (Array.sort &notes (fn [a b] (< @(Note.start a) @(Note.start b)))))
+            (Maybe.Nothing)))))
+)
