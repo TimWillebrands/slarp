@@ -25,7 +25,7 @@ from there.
 | `SLARP_FILE` | The path of a program on stdin, for errors and to find what it includes | `<stdin>`, and the current directory |
 | `TMPDIR` | Where temporary files go | `/tmp` |
 
-`runtime/` and `std/` are next to `slarp`, or next to the folder that it is in. The second is for `build/` and `bootstrap/`.
+`runtime/` and `std/` are next to `slarp`, or next to the folder that it is in. The second is for `build/`.
 
 ## From source to MLIR
 
@@ -301,19 +301,28 @@ in another module. So the front end handles modules and macros, and the back end
 ## Bootstrapping
 
 You need a Slarp compiler to compile the Slarp compiler. As in
-[Porth](https://gitlab.com/tsoding/porth), a compiled copy of itself is checked in: `bootstrap/slarp-macos`,
-`bootstrap/slarp-linux` for ARM and `bootstrap/slarp-linux-x64`. [Copy one](start.md#run-your-first-program) to get a first
-`./slarp`. With that you run `nob.slarp`, which builds the source with the bootstrap, lets the result
-build itself, checks that it reproduces its own output exactly, and puts it in place.
+[Porth](https://gitlab.com/tsoding/porth), a compiled copy of itself is checked in: `bootstrap/slarp.wasm`. It is a [WebAssembly module](webassembly.md), so the same file
+works on every system that has Node.js or Bun. `node bootstrap/slarp.mjs` lets it make a first
+`./slarp` of the source. With that you run `nob.slarp`, which builds the source with the bootstrap once more, lets the result
+build itself, checks that it reproduces its own output exactly, and puts it in place. `JS=bun ./nob.slarp` does that with Bun.
 
-If you break `./slarp`, it cannot run `nob.slarp` either. Then copy the bootstrap again.
+If you break `./slarp`, it cannot run `nob.slarp` either. Then run `node bootstrap/slarp.mjs` again.
 
 Do the same if `./nob.slarp` fails after a `git pull`. Your `./slarp` is then older than the source, and may not know what that uses. One from before
 Slarp had its own back end still looks for LLVM:
 
 ```sh
-cp bootstrap/slarp-macos slarp    # or bootstrap/slarp-linux-x64, or slarp-linux on ARM
+node bootstrap/slarp.mjs
 ./nob.slarp
+```
+
+The module is [`src/bootstrap.slarp`](../src/bootstrap.slarp): both halves of the compiler, without the command around them. A module cannot
+open files or start a second process. [`slarp.mjs`](../bootstrap/slarp.mjs) reads the files for it, and runs the module three times: for the program,
+for its [runtime](#the-runtime), and to make an executable of the two. It can make that for any `--target` but `wasm`, also on a system where
+Slarp itself does not run yet, such as Windows:
+
+```sh
+node bootstrap/slarp.mjs com examples/primes.slarp -o primes.exe --target windows-x64
 ```
 
 So `src/`, `runtime/`, `nob.slarp`, `std/cmd.slarp` and `std/malloc.slarp` can only use what the *bootstrap* knows, not
@@ -321,11 +330,11 @@ everything in these docs. The rest of `std/` and the tests are free to use it al
 To use a new feature in the compiler:
 
 1. Build the feature without using it, with tests. Commit.
-2. Run `./nob.slarp bootstrap`. It makes all three files, on any of these systems. Commit only those.
+2. Run `./nob.slarp bootstrap`. It writes `bootstrap/slarp.wasm`, the same on any system. Commit only that.
 3. Now the compiler may use it.
 
-`./nob.slarp check-bootstrap` checks that these files are what the bootstrap before them makes of
-the source, byte for byte. So you can check that the programs in the repository come from their source. Never edit one by hand, and do not squash a new bootstrap together with a feature
+`./nob.slarp check-bootstrap` checks that this file is what the bootstrap before it makes of
+the source, byte for byte. So you can check that the module in the repository comes from its source. Never edit it by hand, and do not squash a new bootstrap together with a feature
 that it needs.
 
 ## Add something to the language
@@ -354,7 +363,7 @@ that it needs.
 | `./nob.slarp docs-test` | Whether the examples in these pages work |
 | `./nob.slarp check-bootstrap` | Whether the bootstrap is what the one before it makes of the source |
 | `./nob.slarp native-test` | Whether programs do the same with and without the steps of the back end that only make them better |
-| `./nob.slarp wasm-test` | Whether programs, and the front end itself, do the same as [WebAssembly](webassembly.md). It needs Node.js |
+| `./nob.slarp wasm-test` | Whether programs, and the compiler itself, do the same as [WebAssembly](webassembly.md). It needs Node.js |
 | `./nob.slarp os-test` | Whether [SlarpOS](../slarpos) works, in the emulator. That also runs the compiler and most test programs on it |
 
 `./nob.slarp test Modules` runs only the checks with that word in their name, and

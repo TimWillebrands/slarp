@@ -45,15 +45,16 @@ is no runtime.
 
 ## Get started
 
-You need macOS with Apple silicon, or Linux on an x86-64 or a 64-bit ARM processor. There is nothing to install: no LLVM, no C compiler, no assembler and
-no linker. Take the first `./slarp` from the repository, once per clone:
+You need macOS with Apple silicon, or Linux on an x86-64 or a 64-bit ARM processor, and [Node.js](https://nodejs.org) or [Bun](https://bun.sh) to
+build Slarp. There is nothing else to install: no LLVM, no C compiler, no assembler and no linker. The repository has the compiler as a WebAssembly
+module. Let that make the first `./slarp`, once per clone:
 
 ```sh
 git clone https://github.com/TimWillebrands/slarp.git && cd slarp
-cp bootstrap/slarp-macos slarp    # or bootstrap/slarp-linux-x64, or slarp-linux on ARM
+node bootstrap/slarp.mjs    # or bun bootstrap/slarp.mjs
 ```
 
-Copy it again if `./nob.slarp` [fails after a `git pull`](docs/compiler.md#bootstrapping).
+Do that again if `./nob.slarp` [fails after a `git pull`](docs/compiler.md#bootstrapping).
 
 After that Slarp builds itself, with [`nob.slarp`](nob.slarp), a build script in the style of
 [nob.h](https://github.com/tsoding/nob.h):
@@ -86,7 +87,7 @@ your `PATH`. [Start](docs/start.md) goes through this step by step.
 | --- | --- |
 | `src/` | The compiler, written in Slarp: `compiler/` makes MLIR of a program, and `native/` makes machine code of that. `slarp.slarp` is the command around them |
 | `runtime/` | What a program needs from the system it is for: on Linux the calls of the kernel, on macOS nearly nothing |
-| `bootstrap/` | The compiler, compiled: a program for macOS and two for Linux, made by an earlier version of itself |
+| `bootstrap/` | The compiler, compiled: a WebAssembly module, made by an earlier version of itself, and the script that runs it |
 | `nob.slarp` | The build script, also in Slarp |
 | `formal/` | Lean model of the ownership rules for the core of the language, with [a proof](docs/ownership.md#is-it-true) that a program that passes them never uses freed memory or frees twice |
 | `std/` | The standard library, also in Slarp |

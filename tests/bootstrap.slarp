@@ -5,60 +5,46 @@
 
 (defn must-run [what] (assert (= (cmd-wait (cmd-start 0 1 2)) 0) what))
 
-; Write a file as it was in a commit. False if it was not there.
-(defn show [commit path output]
-  (do (cmd "git show") (arg commit) (more path)
-      (= @(Output.code &(capture &(str "/dev/null") output only-stdout)) 0)))
+; Write a file as it was before a commit. False if it was not there.
+(defn from-before [commit path output]
+  (do (cmd "git show") (arg commit) (cmd-more "^:") (cmd-more path)
+      (= @(Output.code &(capture &(str "/dev/null") &(str output) only-stdout)) 0)))
 
-; Run this compiler on the source, to an executable.
-(defn compile-to [compiler system output]
-  (do (cmd-arg compiler) (cmd "com src/slarp.slarp --target") (cmd-arg system) (cmd "-o") (cmd-arg output)
+; Run this compiler on a source, for this target. Without one, for this computer.
+(defn compile-to [compiler source target output]
+  (do (cmd compiler) (cmd "com") (cmd-arg source) (cmd "-o") (cmd-arg output)
+      (when (not (cstr= target "")) (do (cmd "--target") (cmd-arg target)))
       (must-run "a stage does not compile the source")))
 
-; The compiler of before, as an executable. The first ones were MLIR, for LLVM, and could only go from Slarp to MLIR: see
-; from-mlir.
-(defn earlier [commit name]
-  (if (show commit &(join &[(str "^:bootstrap/") @name]) &(str "build/run-bootstrap/stage0"))
-    true
-    (do (assert (show commit &(str "^:bootstrap/slarp.mlir") &(str "build/run-bootstrap/stage0.mlir")) "there is no bootstrap before this one")
-        false)))
-
-; Make stage1 of a bootstrap that is MLIR. ./slarp makes a program of it, and of the MLIR that such a program writes. The last
-; of those bootstraps was older than what the source uses by now, so it first compiles the source from before the commit.
-(defn from-mlir [commit]
-  (do (cmd "mkdir before") (must-run "mkdir failed")
-      (cmd "git -C ../.. archive -o build/run-bootstrap/before.tar") (arg commit) (cmd-more "^") (must-run "git archive failed")
-      (cmd "tar -x -C before -f before.tar") (must-run "tar failed")
-      (cmd "../../slarp com stage0.mlir -o stage0") (must-run "the earlier compiler does not compile")
-      (through-mlir "./stage0" "before/src/slarp.slarp" "between")
-      (through-mlir "./between" "src/slarp.slarp" "stage1")))
-(defn through-mlir [compiler source output]
-  (do (cmd-arg compiler) (cmd "mlir") (cmd-arg source)
-      (assert (= @(Output.code &(capture &(str "/dev/null") &(str "made.mlir") only-stdout)) 0) "a stage cannot compile the source")
-      (cmd "../../slarp com made.mlir -o") (cmd-arg output) (must-run "a stage does not compile")))
+; The compiler of before makes stage1. The first bootstrap that is a module comes after one with a program for each system: from
+; the next one on, that part can go.
+(defn stage-1 [commit]
+  (do (cmd "mkdir build/run-bootstrap/before") (must-run "mkdir failed")
+      (if (from-before commit "bootstrap/slarp.wasm" "build/run-bootstrap/before/slarp.wasm")
+        (do (assert (from-before commit "bootstrap/slarp.mjs" "build/run-bootstrap/before/slarp.mjs") "the bootstrap before this one has nothing to run it")
+            (os-chdir "build/run-bootstrap")
+            (compile-to "node before/slarp.mjs" "src/slarp.slarp" "" "stage1"))
+        (do (assert (from-before commit (Array.unsafe-raw &(terminated &(String.append (str "bootstrap/slarp-") &(str (system-name))))) "build/run-bootstrap/stage0")
+                    "there is no bootstrap before this one")
+            (os-chdir "build/run-bootstrap")
+            (cmd "chmod +x stage0") (must-run "chmod failed")
+            (compile-to "./stage0" "src/slarp.slarp" "" "stage1")))))
 
 (defn main []
-  (let [commit (until &(output-of (sh git log -1 --format=%H -- bootstrap/)) 0 "\n")
-        name (String.append (str "slarp-") &(str (system-name))) whole false]
+  (let [commit (until &(output-of (sh git log -1 --format=%H -- bootstrap/slarp.wasm)) 0 "\n")]
     (do (fresh-directory "build/run-bootstrap")
         (cmd "git archive -o build/run-bootstrap/source.tar") (arg &commit)
         (must-run "git archive failed")
         (cmd "tar -x -C build/run-bootstrap -f build/run-bootstrap/source.tar")
         (must-run "tar failed")
-        (set! whole (earlier &commit &name))
-        (os-chdir "build/run-bootstrap")
-        (if whole
-          (do (cmd "chmod +x stage0") (must-run "chmod failed")
-              (compile-to "./stage0" (system-name) "stage1"))
-          (from-mlir &commit))
-        (compile-to "./stage1" (system-name) "stage2")
-        (compile-to "./stage2" (system-name) "stage3")
+        (stage-1 &commit)
+        (compile-to "./stage1" "src/slarp.slarp" "" "stage2")
+        (compile-to "./stage2" "src/slarp.slarp" "" "stage3")
         (cmd "cmp stage2 stage3") (must-run "the compiler does not reproduce itself")
-        (foreach [system &["macos" "linux" "linux-x64"]]
-          (do (compile-to "./stage2" @system "made")
-              (cmd "cmp made bootstrap/slarp-") (cmd-more @system)
-              (must-run "a file in bootstrap/ is not what './nob.slarp bootstrap' writes")))
-        (say (join &[(str "ok: bootstrap/ matches its source at ") commit]))
+        (compile-to "./stage2" "src/bootstrap.slarp" "wasm" "made")
+        (cmd "cmp made bootstrap/slarp.wasm")
+        (must-run "bootstrap/slarp.wasm is not what './nob.slarp bootstrap' writes")
+        (say (join &[(str "ok: bootstrap/slarp.wasm matches its source at ") commit]))
         0)))
 
 (register system-name (Fn [] (Ptr Byte)) "os_name")

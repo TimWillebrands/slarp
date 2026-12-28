@@ -6,7 +6,7 @@ description: Verify the Slarp compiler, add test cases, and judge failures of ./
 # Verify Slarp
 
 Work in your own worktree. Another session's `./nob.slarp` replaces `./slarp` under your run.
-A new worktree has no `./slarp` yet: copy one of `bootstrap/`, as in `README.md`.
+A new worktree has no `./slarp` yet: make one with `node bootstrap/slarp.mjs`, as in `README.md`.
 
 | Step | Run | Pass |
 | --- | --- | --- |
@@ -45,7 +45,7 @@ While you work on one thing, run only what is about it. Run all nine steps befor
 
 The script keeps what it made, so a second run is quicker than the first.
 
-- `./nob.slarp` keeps `build/stage0` until the bootstrap changes. It skips the last stage when your change leaves the code that the compiler generates as it was.
+- `./nob.slarp` does nothing when the source is the same as the last time. It skips the last stage when your change leaves the code that the compiler generates as it was.
 - `./nob.slarp test` keeps the executable of a test program while its MLIR stays the same.
 - `./nob.slarp mutants` remembers in `build/mutant-memory/` which case noticed each mutant, and tries that one first. It only runs all cases for a mutant that this case no longer notices. The control, which runs all cases on the unchanged compiler, only runs again after the compiler, the library or a test changed.
 - `./nob.slarp clean` forgets all of this.
@@ -91,7 +91,7 @@ A new checker rule also needs an entry in `tests/mutants.md` that removes the ru
 - `./nob.slarp wasm-test` says that a program is wrong. If `CompileError` is in its text, the module is not valid: Node.js says at which byte. The files are
   in `build/run-wasm/`: `node build/run-wasm/host.js build/run-wasm/NAME.wasm` runs one again. Those with `-plain` went through `Wasm.dispatch`.
 - `slarp:` with a line of MLIR. The back end does not take what the front end made. One of the two is wrong, never the program.
-- `./slarp` crashes or is missing. Copy one of `bootstrap/` again, as in `README.md`.
+- `./slarp` crashes or is missing. Run `node bootstrap/slarp.mjs` again, as in `README.md`.
 
 ## Know what is covered
 

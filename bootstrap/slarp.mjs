@@ -17,7 +17,8 @@ if (command !== 'com' || to !== '-o' || !out || (on && on !== '--target') || wor
   stop('usage: slarp.mjs [com FILE -o OUT [--target TARGET]]\n');
 if (!target) stop(`slarp: it does not run on ${process.platform} ${process.arch} yet. It can make a program for another system, with --target\n`);
 
-const beside = name => fileURLToPath(new URL(`../${name}`, import.meta.url));
+const slashes = path => process.platform === 'win32' ? path.replaceAll('\\', '/') : path; // the compiler finds what a file includes by its /
+const beside = name => slashes(fileURLToPath(new URL(`../${name}`, import.meta.url)));
 const compiler = new WebAssembly.Module(fs.readFileSync(new URL('slarp.wasm', import.meta.url)));
 const open = path => ({ data: fs.readFileSync(path), at: 0 });
 
@@ -48,6 +49,6 @@ function step(name, texts, files) {
 
 const read = path => { try { return open(path); } catch { return stop(`slarp: cannot read ${path}\n`); } };
 const front = path => step('front', [path, beside('std')], [read(path)]);
-const program = step('back', [target], [, , , front(source), front(beside(`runtime/${target}.slarp`))]);
+const program = step('back', [target], [, , , front(slashes(source)), front(beside(`runtime/${target}.slarp`))]);
 fs.rmSync(out, { force: true }); // it can be running, and macOS remembers what it knows of a file by its place on the disk
 fs.writeFileSync(out, program.data, { mode: 0o755 });
