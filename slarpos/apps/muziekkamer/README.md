@@ -54,7 +54,8 @@ a sidechain, is not in the orchestra, and not in the browser version either.
 ## The Miserere
 
 The one piece that is not of Colvekerels. It begins as a psalm tone in one voice and ends as post-metal, on the *Miserere mei, Deus* of Gregorio Allegri
-(1582-1652). Voortgang goes through the acts, and Druk brings in the parts of an act.
+(1582-1652). It gets there by itself in seven minutes: Voortgang, that goes through the acts, and Druk,
+that brings in the parts of an act, both rise by 1% after two bars. Move a slider, and they stay where you put them until you choose the piece again.
 
 | Act | You hear |
 | --- | --- |
@@ -85,6 +86,6 @@ game with 4 bits a sample, at most 24000 samples a second, and about an octave a
 
 `midi/miserere.mid` was typeset by Jay Nelsestuen for the Mutopia Project. That file and `scores/miserere.json` are under [CC BY-SA 4.0](miserere-LICENSE.txt).
 The other scores, `room.json` and the look are of Colvekerels, under [De Twaalf Werken Licentie](Colvekerels-LICENSE.txt). The letters are
-pictures of IM Fell English, UnifrakturMaguntia and a part of Bravura, under [the SIL Open Font License](letters-LICENSE.txt).
+pictures of IM Fell English, UnifrakturMaguntia and a part of Bravura (the flat was drawn here), under [the SIL Open Font License](letters-LICENSE.txt).
 Most of `sounds/` was made from FluidR3 GM of Frank Wen, under [the MIT license](sounds-LICENSE.txt). These are of Colvekerels itself: `stamp`, `stamp_hard`, `klap`, `tik`, `sis`, `ketel`,
 `zuiger`, `dreun`, `bastrom`, `ruis_op`, `ruis_neer` and `zaagstapel`.

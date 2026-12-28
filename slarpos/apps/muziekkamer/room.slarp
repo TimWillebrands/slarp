@@ -12,7 +12,7 @@
 (use Match)
 
 (defmodule Room
-  (private str add ids about track-at cue event tell-named ends-with next-bar owe rewind preview begin-play stop pause advance-match
+  (private str add ids about track-at cue event tell-named ends-with next-bar climb owe rewind preview begin-play stop pause advance-match
            by-hand slide change-track columns items place-of press-item step-in-panel background seal rule slider item-text
            draw-panel event-name mix-color shade)
 
@@ -33,12 +33,13 @@
   (deftype Due [at Int long Int bar Measure])
   ; due: what nobody took yet to play it. loud: whether there is sound, and volume how much, of 100.
   ; starts: how often the music went back to its start.
+  ; climbs: whether the piece moves its progress and pressure by itself. That ends when somebody moves a slider.
   ; mode: 0 before it plays, 1 while it does, 2 if it waits. began: when the last of `bars` did, and number the number of
   ; the first. focus: 0 the piece, 1 to 3 the sliders, 4 the panel. replay: which match steers, or -1.
   (deftype Room [read (Fn [(Ref (Array Byte))] (Maybe (Array Byte))) facts (Array Byte) letters Letters paper (Array UInt32)
                  matches (Array Match) track Track which Int baton Baton muted (Array Bool) bars (Array Measure)
                  mode Int number Int began Int beat Int waited Int progress Int pressure Int rest Int
-                 focus Int panel Int pick Int only Bool replay Int speed Int course Course due (Array Due) starts Int loud Bool volume Int])
+                 focus Int panel Int pick Int only Bool replay Int speed Int course Course due (Array Due) starts Int loud Bool volume Int climbs Bool])
 
   (sig str (Fn [(Ptr Byte)] (Array Byte)))
   (defn str [s] (String.from-cstr s))
@@ -134,7 +135,8 @@
   ; From the start again, with nothing on the sheet.
   (sig rewind (Fn [Room] Room))
   (defn rewind [room]
-    (let [r room baton (Conductor.start (Track.piece (Room.track &r)) (/ (cast Float64 @(Room.progress &r)) 100.0))]
+    (let [r (do (when (and @(Room.climbs &room) (< @(Room.replay &room) 0)) (do (Room.set-progress! &room 0) (Room.set-pressure! &room 0))) room)
+          baton (Conductor.start (Track.piece (Room.track &r)) (/ (cast Float64 @(Room.progress &r)) 100.0))]
       (do (for [i 0 (Array.length (Room.muted &r))] (Conductor.silence &baton i @(Array.nth (Room.muted &r) i)))
           (replace! (Room.baton &r) baton)
           (replace! (Room.bars &r) (the (Array Measure) []))
@@ -156,10 +158,18 @@
   (sig stop (Fn [Room] Room))
   (defn stop [room] (do (by-hand &room) (preview room)))
 
+  ; A piece that climbs goes on by 1% after so many bars. Not in a lull, and not while a match steers.
+  (sig climb (Fn [(Ref Room)] Unit))
+  (defn climb [r]
+    (let [every @(Piece.climb (Track.piece (Room.track r))) bar @(Baton.bars (Room.baton r)) more (fn [x] (Int.min 100 (+ x 1)))]
+      (when (and (and @(Room.climbs r) (< @(Room.replay r) 0)) (and (and (> every 0) (< @(Room.rest r) 50)) (and (> bar 0) (= (mod bar every) 0))))
+        (do (Room.set-progress! r (more @(Room.progress r))) (Room.set-pressure! r (more @(Room.pressure r)))))))
+
   (sig next-bar (Fn [Room Int] Room))
   (defn next-bar [room passed]
     (let [r room]
       (do (advance-match &r passed)
+          (climb &r)
           (match (Conductor.next (Room.baton &r) (Track.piece (Room.track &r)) &(cue &r))
             (Maybe.Nothing) (stop r)
             (Maybe.Just m)
@@ -283,7 +293,10 @@
         (Maybe.Nothing) r
         (Maybe.Just t)
         (let [quiet (Array.map (Piece.layers (Track.piece &t)) (fn [l] false))]
-          (do (replace! (Room.track &r) t)
+          (do ; The sliders go back to where they were before a piece that climbs moved them.
+              (when @(Room.climbs &r) (do (Room.set-progress! &r 10) (Room.set-pressure! &r 38)))
+              (Room.set-climbs! &r (> @(Piece.climb (Track.piece &t)) 0))
+              (replace! (Room.track &r) t)
               (replace! (Room.muted &r) quiet)
               (Room.set-which! &r which)
               (Room.set-pick! &r 0)
@@ -292,6 +305,7 @@
   (defn slide [room by]
     (let [f @(Room.focus &room) moved (fn [x] (Int.max 0 (Int.min 100 (+ x by))))]
       (do (by-hand &room)
+          (Room.set-climbs! &room false)
           (cond (= f 1) (Room.set-progress! &room (moved @(Room.progress &room)))
                 (= f 2) (Room.set-pressure! &room (moved @(Room.pressure &room)))
                 (Room.set-rest! &room (moved @(Room.rest &room))))
@@ -426,7 +440,7 @@
           (for [i 0 beats]
             (let [x (+ (- 256 (* 6 (- beats 1))) (* 12 i)) on (and (>= heard 0) (= i (Int.min (- beats 1) (/ heard 96))))]
               (do (diamond &p x 97 3 0x795431) (diamond &p x 97 2 (if on red 0xE4D0A2)))))
-          (Sheet.draw &p l &seen (+ from @(Room.number r)) heard 119)
+          (Sheet.draw &p l &seen (+ from @(Room.number r)) heard 119 (Sheet.flats? (Array.nth (About.keys about) act)))
           (write &p l slanted &(add &[(str "Zin ") @(Array.nth (Piece.names (Track.piece (Room.track r))) @(Measure.phrase m))]) 40 218 ink)
           (centered &p l slanted &(add &[(str "Maat ") (Int.to-string number) (str ", ") (Int.to-string beats) (str "/4")]) 256 218 ink)
           (ending &p l slanted (Array.nth (About.keys about) act) 472 218 ink)
@@ -458,6 +472,6 @@
           (Maybe.Nothing) (Maybe.Nothing)
           (Maybe.Just t)
           (let [matches (Score.list &facts (Json.field &facts (Json.begin &facts 0) "matches") (let [s &facts] (fn [k] (Match.read s k))))
-                baton (Conductor.start (Track.piece &t) 0.1) quiet (Array.map (Piece.layers (Track.piece &t)) (fn [l] false))]
+                baton (Conductor.start (Track.piece &t) 0.1) climbs (> @(Piece.climb (Track.piece &t)) 0) quiet (Array.map (Piece.layers (Track.piece &t)) (fn [l] false))]
             (Maybe.Just (preview (Room.init read facts (Brush.read &letters) (background) matches t which baton quiet [] 0 1 0 0 0 10 38 0
-                                            0 0 0 true -1 1 (Match.begin) [] 0 false 80)))))))))
+                                            0 0 0 true -1 1 (Match.begin) [] 0 false 80 climbs)))))))))

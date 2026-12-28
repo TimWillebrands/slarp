@@ -6,7 +6,7 @@
 (use Conductor)
 
 (defmodule Sheet
-  (private gap ink red left right intro steps staff chord half-bar brace)
+  (private gap ink red left right intro steps black staff chord half-bar brace)
   (def gap 6)                          ; between two lines
   (def ink 0x322217)
   (def red 0x8E2A20)
@@ -15,9 +15,20 @@
   (def intro 88)                       ; where the first bar starts
   (def bars 3)
 
-  ; For each of the twelve tones of an octave on which of the seven steps it stands. The black keys are sharps.
-  (sig steps (Fn [] (Array Int)))
-  (defn steps [] [0 0 1 1 2 3 3 4 4 5 5 6])
+  ; For each of the twelve tones of an octave on which of the seven steps it stands. The black keys are sharps, or with
+  ; `flats` e flat, a flat and b flat, while c sharp and f sharp stay: those lead to d and g.
+  (sig steps (Fn [Bool] (Array Int)))
+  (defn steps [flats] (if flats [0 0 1 2 2 3 3 4 5 5 6 6] [0 0 1 1 2 3 3 4 4 5 5 6]))
+  ; The letter in front of a tone: 35 is a sharp, 98 a flat, and 0 nothing.
+  (sig black (Fn [Int Bool] Int))
+  (defn black [tone flats]
+    (let [t (mod tone 12)] (cond (or (= t 1) (= t 6)) 35 (or (= t 3) (or (= t 8) (= t 10))) (if flats 98 35) 0)))
+  ; Whether a key is written with flats, from what a score says, such as "D harmonisch": its place in the circle of fifths, where c is 0 and g 1.
+  (sig flats? (Fn [(Ref (Array Byte))] Bool))
+  (defn flats? [key]
+    (let [has (fn [word] (>= (String.find key &(String.from-cstr word) 0) 0)) first (if (> (Array.length key) 0) @(Array.nth key 0) \C)
+          place (cond (= first \F) -1 (= first \C) 0 (= first \G) 1 (= first \D) 2 (= first \A) 3 (= first \E) 4 5)]
+      (<= (- place (cond (has "majeur") 0 (has "dorisch") 2 (has "frygisch") 4 3)) 0)))
 
   (sig staff (Fn [(Ref (Array UInt32)) (Ref Letters) Int Byte Int Int] Unit))
   (defn staff [picture l y clef clef-y beats]
@@ -36,10 +47,9 @@
           (do (box picture x (- middle d) w 1 ink 230) (box picture x (+ middle d) w 1 ink 230))))))
 
   ; One chord: `heads` has the tone on each step from 4 below the lowest line to 4 above the highest one, or -1.
-  (sig chord (Fn [(Ref (Array UInt32)) (Ref Letters) (Ref (Array Int)) Int Int Int Bool Int Int] Unit))
-  (defn chord [picture l heads x y duration dense color much]
+  (sig chord (Fn [(Ref (Array UInt32)) (Ref Letters) (Ref (Array Int)) Int Int Int Bool Bool Int Int] Unit))
+  (defn chord [picture l heads x y duration dense flats color much]
     (let [low 99 high -99 before -99 at (fn [step] (+ y (* (- 8 step) (/ gap 2))))
-          sharp (fn [tone] (let [t (mod tone 12)] (or (or (= t 1) (= t 3)) (or (= t 6) (or (= t 8) (= t 10))))))
           head (cond (>= duration 355) \w (>= duration 168) \h \q)]
       (do (for [step -4 13]
             (when (>= @(Array.nth heads (+ step 4)) 0) (do (set! low (Int.min low step)) (set! high (Int.max high step)))))
@@ -49,7 +59,7 @@
             (let [tone @(Array.nth heads (+ step 4))]
               (when (>= tone 0)
                 (let [beside (= step (+ before 1))]
-                  (do (when (and (not dense) (sharp tone)) (letter picture l notes 35 (- x 7) (+ 1 (at step)) color much))
+                  (do (when (and (not dense) (> (black tone flats) 0)) (letter picture l notes (black tone flats) (- x 7) (+ 1 (at step)) color much))
                       (letter picture l notes (cast Int head) (if beside (+ x 6) x) (+ 1 (at step)) color much)
                       (when (not beside) (set! before step)))))))
           (when (< duration 355)
@@ -59,9 +69,9 @@
                     (do (letter picture l notes (cast Int (if up (if (< duration 34) \U \u) (if (< duration 34) \D \d))) sx end color much) ()))))))))
 
   ; One bar on one of the two staves. What comes after tick `heard` is still thin.
-  (sig half-bar (Fn [(Ref (Array UInt32)) (Ref Letters) (Ref Measure) Int Int Int Bool Int] Unit))
-  (defn half-bar [picture l m x span y upper heard]
-    (let [slots (* 8 @(Measure.beats m)) table (steps) count 0
+  (sig half-bar (Fn [(Ref (Array UInt32)) (Ref Letters) (Ref Measure) Int Int Int Bool Bool Int] Unit))
+  (defn half-bar [picture l m x span y upper flats heard]
+    (let [slots (* 8 @(Measure.beats m)) table (steps flats) count 0
           slot-of (fn [n] (Int.min (- slots 1) (Int.max 0 (/ (+ @(Played.tick n) 6) 12))))
           here (fn [n] (= (>= @(Played.midi n) 60) upper))
           ; For each eighth part of a beat: how long its longest note is, and whether there is an answer in it.
@@ -91,13 +101,13 @@
                                   (while (< step -4) (set! step (+ step 7)))
                                   (Array.aset! &heads (+ step 4) (Int.max tone @(Array.nth &heads (+ step 4))))))))
                         (chord picture l &heads (+ x (/ (* s span) slots)) y
-                               (Int.min @(Array.nth &longest s) (* 12 (- after s))) dense
+                               (Int.min @(Array.nth &longest s) (* 12 (- after s))) dense flats
                                (if @(Array.nth &said s) red ink) (if (<= (* 12 s) heard) 256 95)))))))))))
 
   ; The last bars, or the first ones that will come. `heard` is how many ticks of the last one sounded, or -1 if none of them
   ; plays. `number` is that of the first bar.
-  (sig draw (Fn [(Ref (Array UInt32)) (Ref Letters) (Ref (Array Measure)) Int Int Int] Unit))
-  (defn draw [picture l list number heard top]
+  (sig draw (Fn [(Ref (Array UInt32)) (Ref Letters) (Ref (Array Measure)) Int Int Int Bool] Unit))
+  (defn draw [picture l list number heard top flats]
     (let [bottom (+ top (* 8 gap)) end (+ bottom (* 4 gap)) wide (/ (- right intro) bars) n (Int.min bars (Array.length list))]
       (when (> n 0)
         (let [beats @(Measure.beats (Array.nth list (- n 1)))]
@@ -111,8 +121,8 @@
                 (let [m (Array.nth list i) x (+ intro (+ 9 (* i wide))) span (- wide 14) now (and (>= heard 0) (= i (- n 1)))
                       ticks (if now heard 100000)]
                   (do (write picture l slanted &(Int.to-string (+ number i)) (- x 8) (- top 9) 0x795734)
-                      (half-bar picture l m x span top true ticks)
-                      (half-bar picture l m x span bottom false ticks)
+                      (half-bar picture l m x span top true flats ticks)
+                      (half-bar picture l m x span bottom false flats ticks)
                       (when now
                         (box picture (+ x (+ 3 (/ (* (Int.min heard (* 96 @(Measure.beats m))) span) (* 96 @(Measure.beats m))))) (- top 7) 1
                              (+ 14 (- end top)) red 190)))))))))))
