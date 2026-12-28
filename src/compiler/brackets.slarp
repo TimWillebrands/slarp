@@ -1,0 +1,204 @@
+; Where the brackets and the indentation disagree, for the two errors about brackets.
+(defmodule Brackets
+  (use Tables Output Diagnostics Reader Source Linker)
+  (private start error-at token-line depth open-at open-line open-col open-new shut-at shut-line shut-col
+           rewind take column begins-line closes track is-module reaches agrees unit missing tried trust-open trust-shut
+           show-bracket scan is-bracket-error)
+
+  ; The reader finds out about a bracket at the end of the file, or at one that closes nothing. The mistake is
+  ; often far above that. Whoever wrote it did indent as they meant it, so there are two things to look for:
+  ;
+  ; - A line starts at the column of a bracket that is still open, or left of it. That should have been closed.
+  ; - A line starts right of the form before it, which is closed. That should still have been open.
+  ;
+  ; Indentation is no rule of Slarp, so that alone proves nothing. It only counts if the brackets are right again
+  ; with that one change, up to the next top-level form, and no line in there disagrees. Otherwise nothing is said.
+  ;
+  ; This reads the text of the file again, with `pos` and `line` of the reader, which does not go on.
+
+  (def start 0)      ; of the text of the file
+  (def error-at 0)   ; where the reader stopped
+  (def token-line 0)
+
+  (def depth 0)
+  (def open-at (static Int 1001))   ; the brackets that are open
+  (def open-line (static Int 1001))
+  (def open-col (static Int 1001))
+  (def open-new (static Bool 1001)) ; no line started in it yet
+  (def shut-at (static Int 1001))   ; by depth, the last one that was closed in the form that is open there, or -1
+  (def shut-line (static Int 1001))
+  (def shut-col (static Int 1001))
+
+  (sig rewind (Fn [] Unit))
+  (defn rewind []
+    (do (set! pos start)
+        (set! line (+ (* (/ line line-base) line-base) 1))
+        (set! depth 0)
+        (Pointer.set! shut-at 0 -1)))
+
+  ; Go past a bracket, a string, a character or a name. Returns where it starts, or -1 at the end.
+  (sig take (Fn [] Int))
+  (defn take []
+    (do (skip-blank)
+        (set! token-line line)
+        (if (at-end)
+          -1
+          (let [at pos c (peek)]
+            (do (advance)
+                (cond (= c \")
+                      (do (while (and (not (at-end)) (/= (peek) \"))
+                            (do (when (= (peek) \\) (advance)) (advance)))
+                          (advance))
+                      (= c \\)
+                      (let [alpha (is-alpha (peek))]
+                        (do (advance) (while (and alpha (is-alpha (peek))) (advance))))
+                      (or (is-delimiter c) (or (or (= c \&) (= c \@)) (or (= c \%) (or (= c \') (= c \`))))) ()
+                      (while (not (is-delimiter (peek))) (advance)))
+                at)))))
+
+  (sig column (Fn [Int] Int))
+  (defn column [at]
+    (let [i at]
+      (do (while (and (> i start) (/= (Pointer.get src (- i 1)) \newline)) (set! i (- i 1))) (- at i))))
+
+  ; Is this the first of its line, and not a bracket that closes?
+  (sig begins-line (Fn [Int] Bool))
+  (defn begins-line [at]
+    (let [i at]
+      (do (while (and (> i start) (and (is-space (Pointer.get src (- i 1))) (/= (Pointer.get src (- i 1)) \newline)))
+            (set! i (- i 1)))
+          (and (or (= i start) (= (Pointer.get src (- i 1)) \newline)) (not (closes (Pointer.get src at)))))))
+
+  (sig closes (Fn [Byte] Bool))
+  (defn closes [c] (or (= c \)) (= c \])))
+
+  ; Count what take gave. False if it closes something that is not open.
+  (sig track (Fn [Int] Bool))
+  (defn track [at]
+    (let [c (Pointer.get src at) top (- depth 1)]
+      (cond (or (= c \() (= c \[))
+            (if (= depth 1000)
+              false
+              (do (Pointer.set! open-at depth at)
+                  (Pointer.set! open-line depth token-line)
+                  (Pointer.set! open-col depth (column at))
+                  (Pointer.set! open-new depth true)
+                  (set! depth (+ depth 1))
+                  (Pointer.set! shut-at depth -1)
+                  true))
+            (not (closes c)) true
+            (or (= depth 0) (/= c (if (= (Pointer.get src (Pointer.get open-at top)) \() \) \]))) false
+            (do (set! depth top)
+                (Pointer.set! shut-at top (Pointer.get open-at top))
+                (Pointer.set! shut-line top (Pointer.get open-line top))
+                (Pointer.set! shut-col top (Pointer.get open-col top))
+                true))))
+
+  (sig is-module (Fn [Int] Bool))
+  (defn is-module [at] (source-starts at (- src-end at) "(defmodule"))
+
+  ; Is a bracket open at this column, or right of it?
+  (sig reaches (Fn [Int] Bool))
+  (defn reaches [col]
+    (let [i 0]
+      (do (while (and (< i depth) (< (Pointer.get open-col i) col)) (set! i (+ i 1))) (< i depth))))
+
+  ; The outermost bracket that is no module, or 0.
+  (sig unit (Fn [] Int))
+  (defn unit []
+    (let [i 0]
+      (do (while (and (< i depth) (is-module (Pointer.get open-at i))) (set! i (+ i 1))) (if (= i depth) 0 i))))
+
+  ; Are the brackets right from here on, up to the next line that starts at column left or before it? There only `base`
+  ; of them have to be open. If this is such a line itself (other), it is enough that nothing is closed too often.
+  (sig agrees (Fn [Int Int Int Bool] Bool))
+  (defn agrees [first left base other]
+    (let [at first going true good true]
+      (do (while going
+            (if (= at -1)
+              (do (set! good (or other (= depth 0))) (set! going false))
+              (let [col (if (and (/= at first) (begins-line at)) (column at) -1)]
+                (do (cond (= col -1) ()
+                          (<= col left)
+                          (do (set! good (or other (if (= col left) (= depth base) (not (reaches col))))) (set! going false))
+                          (and (not other) (reaches col)) (do (set! good false) (set! going false))
+                          ())
+                    (when going
+                      (if (track at) (set! at (take)) (do (set! good false) (set! going false))))))))
+          good)))
+
+  (def missing true)     ; the error can come from a bracket that is not there
+  (def tried -1)         ; up to here nothing was found
+  (def trust-open true)  ; no line that starts left of an open bracket was right after all
+  (def trust-shut true)  ; and none that is indented further than what is closed
+
+  (sig show-bracket (Fn [Int Int] Unit))
+  (defn show-bracket [at line]
+    (let [end (+ at 1)]
+      (do (while (and (< (- end at) 40) (not (is-delimiter (Pointer.get src end)))) (set! end (+ end 1)))
+          (fact "hint: ") (emit-source at (- end at)) (emit " on line ") (emit-int (mod line line-base)))))
+
+  ; Look for the first line after `tried` that disagrees. Returns whether to look again.
+  (sig scan (Fn [] Bool))
+  (defn scan []
+    (let [at 0 going true again false]
+      (do (rewind)
+          (while going
+            (do (set! at (take))
+                (when (or (= at -1) (= at error-at)) (set! going false))
+                (when (and going (begins-line at))
+                  (let [col (column at) line token-line top (- depth 1) i 0]
+                    (do ; the forms of a module may be at the left margin too
+                        (when (and (>= top 0) (and (Pointer.get open-new top) (is-module (Pointer.get open-at top))))
+                          (when (>= (Pointer.get open-col top) col) (Pointer.set! open-col top -1)))
+                        (while (< i depth) (do (Pointer.set! open-new i false) (set! i (+ i 1))))
+                        (cond (<= at tried) ()
+                              (and (>= top 0) (>= (Pointer.get open-col top) col))
+                              (let [base (unit) left (Pointer.get open-col base) by (Pointer.get open-at top)
+                                    by-line (Pointer.get open-line top)]
+                                (when (and missing (or trust-open (<= col left)))
+                                  (do (set! going false)
+                                      (while (and (> depth 0) (>= (Pointer.get open-col (- depth 1)) col))
+                                        (set! depth (- depth 1)))
+                                      (if (agrees at left base (<= col left))
+                                        (do (show-bracket by by-line) (emit " is still open at line ")
+                                            (emit-int (mod line line-base))
+                                            (emit (if (= col 0) ", which starts at the left margin" ", which is not indented further")))
+                                        (do (set! trust-open false) (set! tried at) (set! again true))))))
+                              (and trust-shut (and (>= (Pointer.get shut-at depth) 0) (not (is-module (Pointer.get shut-at depth)))))
+                              (let [by (Pointer.get shut-at depth) by-line (Pointer.get shut-line depth)]
+                                (when (and (< (Pointer.get shut-col depth) col) (< by-line line))
+                                  (do (set! going false)
+                                      (Pointer.set! open-at depth by)
+                                      (Pointer.set! open-line depth by-line)
+                                      (Pointer.set! open-col depth (Pointer.get shut-col depth))
+                                      (set! depth (+ depth 1))
+                                      (Pointer.set! shut-at depth -1)
+                                      (if (agrees at (Pointer.get open-col (unit)) (unit) false)
+                                        (do (show-bracket by by-line) (emit " is closed before line ")
+                                            (emit-int (mod line line-base))
+                                            (emit ", which is indented as if it is still open"))
+                                        (do (set! trust-shut false) (set! tried at) (set! again true))))))
+                              ()))))
+                (when (and going (not (track at))) (set! going false))))
+          again)))
+
+  ; Is it about a bracket? An "unexpected character" can be something else. At the end of the file no bracket was closed
+  ; too early, and where none is open there is none missing.
+  (sig is-bracket-error (Fn [] Bool))
+  (defn is-bracket-error []
+    (let [at 0]
+      (do (rewind)
+          (set! at (take))
+          (while (and (/= at -1) (track at)) (set! at (take)))
+          (if (= at -1) (set! trust-shut false) (set! missing (> depth 0)))
+          (if (= at -1) (and (> depth 0) (= error-at src-end)) (= at error-at)))))
+
+  ; The reader stopped at `at`, or at the end of the file.
+  (sig note-brackets (Fn [Int] Unit))
+  (defn note-brackets [at]
+    (do (set! error-at (if (< at src-end) at src-end))
+        (set! start error-at)
+        ; the texts in src have a 0 byte between them
+        (while (and (> start 0) (/= (Pointer.get src (- start 1)) (Int.to-byte 0))) (set! start (- start 1)))
+        (when (is-bracket-error) (while (scan) ())))))

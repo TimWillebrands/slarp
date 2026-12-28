@@ -10,8 +10,15 @@
 (include "compiler/tables.slarp")
 (include "compiler/output.slarp")
 (include "compiler/diagnostics.slarp")
+(include "compiler/broken.slarp")
+(include "compiler/blame.slarp")
+(include "compiler/facts.slarp")
+(include "compiler/fixes.slarp")
+(include "compiler/near.slarp")
+(include "compiler/holes.slarp")
 (include "compiler/nodes.slarp")
 (include "compiler/reader.slarp")
+(include "compiler/brackets.slarp")
 (include "compiler/numbers.slarp")
 (include "compiler/source.slarp")
 (include "compiler/types.slarp")
@@ -33,6 +40,7 @@
 (include "compiler/gen/instructions.slarp")
 (include "compiler/gen/scope.slarp")
 (include "compiler/gen/ownership.slarp")
+(include "compiler/gen/lifetimes.slarp")
 (include "compiler/gen/drops.slarp")
 (include "compiler/gen/expressions.slarp")
 (include "compiler/gen/arrays.slarp")
@@ -44,14 +52,31 @@
 (include "compiler/gen/instances.slarp")
 (include "compiler/gen/helpers.slarp")
 (include "compiler/gen/show.slarp")
+(include "compiler/gen/verdict.slarp")
 (include "compiler/declare.slarp")
 (include "compiler/settle.slarp")
 (include "compiler/linker.slarp")
 (include "compiler/ask.slarp")
 (include "compiler/sigs.slarp")
+(include "compiler/look.slarp")
 
-(use Tables Output Nodes Numbers Source Expand Infer.Functions Gen.Asm Gen.Drops Gen.Helpers Gen.Show Declare Settle Linker
-     Ask Sigs)
+(use Tables Output Nodes Broken Blame Numbers Source Types Gen.Closures Expand Infer.Functions Gen.Asm Gen.Drops Gen.Helpers Gen.Show Gen.Verdict Holes Declare Settle
+     Linker Ask Sigs Look)
+
+(sig emit-strings (Fn [] Unit))
+(defn emit-strings []
+  (let [i 0]
+    (while (< i str-count)
+      (do (set! at-string (Pointer.get str-node i))
+          (emit-string-global i (Pointer.get str-node i))
+          (set! i (+ i 1))))))
+
+; Is there an array or a closure, and no alloc? That is an error too, or alloc itself had one.
+(sig lacks-alloc (Fn [] Bool))
+(defn lacks-alloc []
+  (let [bytes (make-type ty-ptr t-byte)]
+    (and (or (/= first-array-line 0) (/= first-capture-line 0))
+         (or (< (find-hook "alloc" t-int bytes) 0) (< (find-hook "dealloc" bytes t-unit) 0)))))
 
 (sig compile (Fn [] Unit))
 (defn compile []
@@ -87,22 +112,30 @@
           (while (/= f 0) (do (declare f) (set! f (next f))))
           (set! f first)
           (while (/= f 0)
-            (do (when (node-is (value f) "defn") (register-defn f)) (set! f (next f))))
+            (do (when (node-is (value f) "defn") (do (register-defn f) (when (is-broken f) (lose-type f))))
+                (set! f (next f))))
           (link-exports)
+          (set! looking true)
           (set! f first)
           (while (/= f 0)
-            (do (when (node-is (value f) "defn") (define-top f)) (set! f (next f)))))))
+            (do (when (node-is (value f) "defn") (define-top f)) (set! f (next f))))
+          (set! at-form 0))))
+    (check-holes)
     (check-exports)
     (check-defined)
     (check-drops)
     (define-instances)
     (check-copies)
+    (set! looking false)
     (check-asked)
+    (when (> broken-count 0) ; no other errors, but no program either
+      (do (emit-strings) (sys-exit (if (or skipped (or (missed-instances) (lacks-alloc))) round-partly round-done))))
     (emit-type-functions)
     (emit-show-functions)
-    (let [i 0]
-      (while (< i str-count)
-        (do (emit-string-global i (Pointer.get str-node i)) (set! i (+ i 1)))))
+    (emit-told)
+    (emit-trap-functions)
+    (emit-strings)
     (emit-module-end)
     (when (= asked for-sigs) (do (set! out-len 0) (emit-sigs))) ; now that it has been checked
+    (when (= asked for-look) (look true))
     (write-all 1 out out-len)))

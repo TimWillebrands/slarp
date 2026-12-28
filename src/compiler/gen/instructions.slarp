@@ -1,7 +1,7 @@
 ; The MLIR instructions that the rest of gen is made of.
 (defmodule Gen.Instructions
   (use Tables Output Nodes Numbers Types Layout Closures Ask)
-  (private emit-load-sized emit-aligned)
+  (private emit-load-sized emit-aligned trap-begin trap-end)
 
   (sig new-val (Fn [Int] Int))
   (defn new-val [t]
@@ -97,14 +97,29 @@
 
   ; Stop the program. On aarch64 this is brk #0x5500 with `why` in the last two digits, which
   ; is what a system without a kernel under it can look at: docs/freestanding.md has the list.
+  ; Right before it is a call of .trap<why>, with two numbers that say more and the line. The back
+  ; end makes the two one instruction, that costs nothing until it is reached, and leaves out the
+  ; call where there is no system to say it on. See emit-trap-functions and runtime/stopped.slarp.
   (def trap-index 1)  ; an index outside an array
   (def trap-memory 2) ; alloc returned null
-  (def trap-divide 3) ; safe code divides by 0, or the smallest number by -1
+  (def trap-divide 3) ; a division by 0, or in safe code of the smallest number by -1
   (def trap-never 4)  ; the compiler was sure that this is not reached
+  (def trap-used (static Bool 5))
 
-  (sig emit-trap (Fn [Int] Unit))
-  (defn emit-trap [why]
-    (do (emit "  \"llvm.intr.ubsantrap\"() <{failureKind = ") (emit-int why)
+  ; what = "%a, %b, %line", the names of three Ints.
+  (sig emit-trap (Fn [Int (Ptr Byte)] Unit))
+  (defn emit-trap [why what] (do (trap-begin why) (emit what) (trap-end why)))
+  ; The same with one number, a value.
+  (sig emit-trap-at (Fn [Int Int Int] Unit))
+  (defn emit-trap-at [why a line]
+    (let [l (emit-const t-int line)]
+      (do (trap-begin why) (emit-val a) (emit ", ") (emit-val a) (emit ", ") (emit-val l) (trap-end why))))
+  (sig trap-begin (Fn [Int] Unit))
+  (defn trap-begin [why]
+    (do (Pointer.set! trap-used why true) (emit "  func.call @\".trap") (emit-int why) (emit "\"(")))
+  (sig trap-end (Fn [Int] Unit))
+  (defn trap-end [why]
+    (do (emit ") : (i64, i64, i64) -> ()\n  \"llvm.intr.ubsantrap\"() <{failureKind = ") (emit-int why)
         (emit " : i8}> : () -> ()\n")))
 
   (sig emit-hex (Fn [Int] Unit))
@@ -186,6 +201,15 @@
       (do (emit "llvm.extractvalue ") (emit-val aggregate)
           (put \[) (emit-int index) (emit "] : ") (emit-type (type-of aggregate))
           (put \newline)
+          v)))
+
+  ; Memory of `bytes` bytes, as a pointer of type t. `line` is where the program asks for it, or
+  ; 0 if that is not known.
+  (sig emit-alloc (Fn [Int Int Int] Int))
+  (defn emit-alloc [bytes line t]
+    (let [l (emit-const t-int line) v (fresh t)]
+      (do (emit "func.call @\".alloc\"(") (emit-val bytes) (emit ", ") (emit-val l)
+          (emit ") : (i64, i64) -> !llvm.ptr\n")
           v)))
 
   ; Layout knows it, so it is a number in the text.

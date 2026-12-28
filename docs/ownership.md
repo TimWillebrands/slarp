@@ -33,7 +33,13 @@ Using a managed variable gives it away. The new owner frees it.
 
 ```text
 x.slarp:8: error: used after move: xs
+  in: (eat xs)
+  moved at x.slarp:7: (eat xs)
+  fix: there, copy it: @&xs, or let eat take a (Ref (Array Int)), as it only looks at it, and give it &xs
+slarp: there may be errors in more functions than these
 ```
+
+The last line is about `eat`: nobody [checked it](errors.md#more-than-one) for the type that only `main` uses it with.
 
 `if` counts too: if one branch moves `xs`, it is gone after both. A loop cannot move a
 variable from outside it, because the second round would have nothing left, unless you
@@ -80,6 +86,8 @@ moved or replaced.
 
 ```text
 x.slarp:5: error: still borrowed: xs
+  in: (Array.push-back xs 4)
+  borrowed by first, at x.slarp:4: (Array.nth &xs 0)
 ```
 
 And a reference cannot outlive what it points to.

@@ -1,6 +1,6 @@
 ; Type inference: the type of every form.
 (defmodule Infer.Expressions
-  (use Tables Diagnostics Nodes Numbers Types Terms Errors Syntax Functions Gen.Expressions Gen.Data Gen.Asm Ask)
+  (use Tables Output Diagnostics Broken Nodes Numbers Types Terms Errors Syntax Functions Facts Near Holes Gen.Expressions Gen.Data Gen.Asm Ask)
   (private f-do f-cond f-true f-false f-not f-to-int f-to-byte f-length f-raw f-bit-not f-address
            f-get-volatile f-set-volatile f-asm f-test f-replace
            f-loop f-and-or
@@ -117,7 +117,8 @@
   (sig infer (Fn [Int] Int))
   (defn infer [n]
     (do (set! infer-depth (+ infer-depth 1))
-        (when (> infer-depth max-infer-depth) (die (line-of n) "calls nest too deeply to infer, add a sig"))
+        ; The rest of the chain would be too deep as well, so this ends it: it is in no function.
+        (when (> infer-depth max-infer-depth) (do (set! at-form 0) (die-in n "calls nest too deeply to infer, add a sig")))
         (let [t (infer-node n)] (do (set! infer-depth (- infer-depth 1)) t))))
 
   (sig infer-node (Fn [Int] Int))
@@ -141,20 +142,21 @@
             (>= e 0) (Pointer.get ienv-term e)
             (or (= k g-var) (= k g-static)) (Pointer.get sym-type s)
             (= k g-fn) (fn-ref n s)
-            (do (ifail-sym (line-of n) "unbound symbol" s) (new-var)))))
+            (is-hole s) (note-hole n s)
+            (do (ifail-unknown n "unbound symbol" s to-use) (new-var)))))
 
   (sig infer-ref (Fn [Int Int] Int))
   (defn infer-ref [n x]
     (let [t (tm-find (infer x))]
-      (do (when (= t t-unit) (ifail (line-of n) "cannot borrow Unit"))
-          (when (= (tm-kind-of t) ty-ref) (ifail (line-of n) "cannot borrow a reference"))
+      (do (when (= t t-unit) (ifail-use n "cannot borrow Unit"))
+          (when (= (tm-kind-of t) ty-ref) (ifail-use n "cannot borrow a reference"))
           (tm-make ty-ref t))))
 
   (sig infer-copy (Fn [Int Int] Int))
   (defn infer-copy [n x]
     (let [r (infer x) t (tm-open r ty-ref)]
       (if (< t 0)
-        (do (ifail-term (line-of n) "expected a reference, got " r) (new-var))
+        (do (ifail-part n "expected a reference, got " r x ty-ref) (new-var))
         t)))
 
   (sig infer-array (Fn [Int Int] Int))
@@ -163,9 +165,9 @@
       (let [t (new-term ty-array (new-var))] (do (record n t) t))
       (let [e (infer first) a (next first)]
         (do (while (/= a 0)
-              (do (expect-term (infer a) e (line-of n)) (set! a (next a))))
+              (do (expect-term (infer a) e n a) (set! a (next a))))
             (when (= (tm-find e) t-unit)
-              (ifail-term (line-of n) "cannot store in an array: " e))
+              (ifail-term n "cannot store in an array: " e))
             (set! inf-line (line-of n))
             (tm-make ty-array e)))))
 
@@ -179,11 +181,11 @@
   (defn infer-let [n bindings]
     (let [depth ienv-count b (value bindings)]
       (if (or (/= (kind bindings) k-arr) (/= (mod (chain-len b) 2) 0))
-        (do (ifail (line-of n) "bad let bindings") (new-var))
+        (do (ifail n "bad let bindings") (new-var))
         (do (while (/= b 0)
-              (do (when (/= (kind b) k-sym) (ifail (line-of n) "expected a name"))
+              (do (when (/= (kind b) k-sym) (ifail n "expected a name"))
                   (let [t (infer (next b))]
-                    (do (when (= (tm-find t) t-unit) (ifail (line-of n) "cannot bind Unit"))
+                    (do (when (= (tm-find t) t-unit) (ifail-use n "cannot bind Unit"))
                         (ienv-push (if (= (kind b) k-sym) (value b) -1) t)))
                   (set! b (next (next b)))))
             (let [t (infer (next bindings))]
@@ -193,21 +195,21 @@
   (sig infer-cond (Fn [Int Int] Int))
   (defn infer-cond [n a]
     (cond (or (= a 0) (= (chain-len a) 2))
-          (do (ifail (line-of n) "cond needs a default") (new-var))
+          (do (ifail n "cond needs a default") (new-var))
           (= (next a) 0) (infer a)
-          (do (expect-term (infer a) t-bool (line-of n))
+          (do (expect-term (infer a) t-bool n a)
               (let [x (infer (next a)) y (infer-cond n (next (next a)))]
-                (do (expect-term y x (line-of n)) x)))))
+                (do (expect-branch y x n a) x)))))
 
   (sig infer-set (Fn [Int Int] Int))
   (defn infer-set [n name]
     (if (/= (kind name) k-sym)
-      (do (ifail (line-of n) "expected a name") t-unit)
+      (do (ifail n "expected a name") t-unit)
       (let [v (infer (next name)) s (value name) e (ienv-lookup s)]
-        (do (cond (>= e 0) (expect-term v (Pointer.get ienv-term e) (line-of n))
+        (do (cond (>= e 0) (expect-term v (Pointer.get ienv-term e) n (next name))
                   (= (Pointer.get sym-kind s) g-var)
-                  (expect-term v (Pointer.get sym-type s) (line-of n))
-                  (ifail-sym (line-of n) "cannot set!" s))
+                  (expect-term v (Pointer.get sym-type s) n (next name))
+                  (ifail-unknown n "cannot set!" s to-set))
             t-unit))))
 
   ; a = place, value. As in gen-replace: gives what was in the place.
@@ -215,83 +217,83 @@
   (defn infer-replace [n a]
     (let [r (infer a) t (tm-open r ty-ref)]
       (if (< t 0)
-        (do (ifail-term (line-of n) "expected a reference, got " r) (new-var))
-        (do (expect-term (infer (next a)) t (line-of n)) t))))
+        (do (ifail-part n "expected a reference, got " r a ty-ref) (new-var))
+        (do (expect-term (infer (next a)) t n (next a)) t))))
 
   ; As for comparisons, an open type is checked again for each instance.
   (sig known-term (Fn [Int] Bool))
   (defn known-term [t] (and (not (is-var t)) (/= (tm-kind-of t) tk-gen)))
 
-  (sig check-number (Fn [Int Int] Unit))
-  (defn check-number [line x]
+  (sig check-number (Fn [Int Int Int] Unit))
+  (defn check-number [n x a]
     (let [t (tm-find x)]
       (when (and (known-term t) (not (numeric t)))
-        (ifail-term line "expected a number, got " t))))
+        (ifail-part n "expected a number, got " t a 0))))
 
   (sig infer-arith (Fn [Int Int Int] Int))
   (defn infer-arith [n a s]
-    (let [x (infer a) y (infer (next a)) line (line-of n)
+    (let [x (infer a) y (infer (next a))
           t (arithmetic-type (tm-find x) (tm-find y))]
-      (do (expect-term x t line)
-          (expect-term y t line)
-          (when (and (sym-is s "mod") (floating t)) (ifail line "mod needs integers"))
-          (when (and (bit-op s) (floating t)) (ifail line "bit operations need integers"))
+      (do (expect-term x t n a)
+          (expect-term y t n (next a))
+          (when (and (sym-is s "mod") (floating t)) (ifail-use n "mod needs integers"))
+          (when (and (bit-op s) (floating t)) (ifail-use n "bit operations need integers"))
           t)))
 
   (sig infer-bit-not (Fn [Int Int] Int))
   (defn infer-bit-not [n a]
     (let [x (infer a) t (arithmetic-type (tm-find x) (tm-find x))]
-      (do (expect-term x t (line-of n))
-          (when (floating t) (ifail (line-of n) "bit operations need integers"))
+      (do (expect-term x t n a)
+          (when (floating t) (ifail-use n "bit operations need integers"))
           t)))
 
   ; The address that a pointer holds.
   (sig infer-address (Fn [Int Int] Int))
   (defn infer-address [n a]
     (let [p (infer a)]
-      (do (when (< (tm-open p ty-ptr) 0) (ifail-term (line-of n) "expected a pointer, got " p))
+      (do (when (< (tm-open p ty-ptr) 0) (ifail-part n "expected a pointer, got " p a ty-ptr))
           t-int)))
 
   ; a = what is there, address. As parse-term-of has it for (Ptr T).
   (sig infer-pointer-at (Fn [Int Int] Int))
   (defn infer-pointer-at [n a]
     (let [e (tm-find (parse-term a))]
-      (do (when (or (= e t-unit) (= (tm-kind-of e) ty-ref)) (ifail (line-of n) "bad type"))
-          (expect-term (infer (next a)) t-int (line-of n))
+      (do (when (or (= e t-unit) (= (tm-kind-of e) ty-ref)) (ifail n "bad type"))
+          (expect-term (infer (next a)) t-int n (next a))
           (tm-make ty-ptr e))))
 
   ; a = text, constraints, inputs. As in gen-asm.
   (sig infer-asm (Fn [Int Int] Int))
   (defn infer-asm [n a]
     (let [need (asm-inputs a) arg (next (next a))]
-      (do (when (/= (kind a) k-str) (ifail (line-of n) "asm needs its text in quotes"))
-          (when (< need 0) (ifail (line-of n) "bad asm constraints"))
+      (do (when (/= (kind a) k-str) (ifail n "asm needs its text in quotes"))
+          (when (< need 0) (ifail n "bad asm constraints"))
           (when (/= (chain-len arg) need)
-            (ifail-sym (line-of n) "wrong number of arguments" (value (value n))))
+            (iarity n (+ need 2) 0))
           (while (/= arg 0)
-            (do (expect-term (infer arg) t-int (line-of n)) (set! arg (next arg))))
+            (do (expect-term (infer arg) t-int n arg) (set! arg (next arg))))
           (asm-result a))))
 
-  (sig check-comparable (Fn [Int Int] Unit))
-  (defn check-comparable [n x]
+  (sig check-comparable (Fn [Int Int Int] Unit))
+  (defn check-comparable [n x a]
     (let [t (tm-find x)]
       (when (and (not (or (= t t-bool) (numeric t))) (known-term t))
-        (ifail-term (line-of n) "cannot compare " t))))
+        (ifail-part n "cannot compare " t a 0))))
 
   (sig infer-compare (Fn [Int Int] Int))
   (defn infer-compare [n a]
     (let [x (infer a) y (infer (next a))]
-      (do (check-comparable n x)
-          (expect-term y x (line-of n))
-          (check-comparable n x)
+      (do (check-comparable n x a)
+          (expect-term y x n (next a))
+          (check-comparable n x a)
           t-bool)))
 
   ; a = pointer, index. Returns the type of the pointer.
   (sig infer-offset (Fn [Int Int] Int))
   (defn infer-offset [n a]
     (let [p (infer a) i (infer (next a))]
-      (do (when (< (tm-open p ty-ptr) 0) (ifail-term (line-of n) "expected a pointer, got " p))
-          (expect-term i t-int (line-of n))
+      (do (when (< (tm-open p ty-ptr) 0) (ifail-part n "expected a pointer, got " p a ty-ptr))
+          (expect-term i t-int n (next a))
           p)))
 
   ; What pointer p points to. Something else was reported by infer-offset.
@@ -301,11 +303,11 @@
       (if (< e 0) (new-var) e)))
 
   ; Element type of x, which has to be an array.
-  (sig array-element (Fn [Int Int] Int))
-  (defn array-element [n x]
+  (sig array-element (Fn [Int Int Int] Int))
+  (defn array-element [n x a]
     (let [e (tm-open x ty-array)]
       (if (< e 0)
-        (do (ifail-term (line-of n) "expected an array, got " x) (new-var))
+        (do (ifail-part n "expected an array, got " x a ty-array) (new-var))
         e)))
 
   ; Element type of the array that a has to be a reference to.
@@ -313,32 +315,32 @@
   (defn infer-array-ref [n a]
     (let [r (infer a) x (tm-open r ty-ref)]
       (if (< x 0)
-        (do (ifail-term (line-of n) "expected a reference, got " r) (new-var))
-        (array-element n x))))
+        (do (ifail-part n "expected a reference, got " r a ty-ref) (new-var))
+        (array-element n x a))))
 
   ; a = array, index, value. The array is a reference for Array.aset!.
   (sig infer-aset (Fn [Int Int Bool] Int))
   (defn infer-aset [n a by-ref]
     (let [x (if by-ref t-unit (infer a))
-          e (if by-ref (infer-array-ref n a) (array-element n x))]
-      (do (expect-term (infer (next a)) t-int (line-of n))
-          (expect-term (infer (next (next a))) e (line-of n))
+          e (if by-ref (infer-array-ref n a) (array-element n x a))]
+      (do (expect-term (infer (next a)) t-int n (next a))
+          (expect-term (infer (next (next a))) e n (next (next a)))
           x)))
 
   ; Arguments of type t1 and, unless that is -1, t2.
   (sig infer-args (Fn [Int Int Int Int Int] Int))
   (defn infer-args [n a t1 t2 result]
-    (do (when (iarity n (if (< t2 0) 1 2))
-          (do (expect-term (infer a) t1 (line-of n))
-              (when (>= t2 0) (expect-term (infer (next a)) t2 (line-of n)))))
+    (do (when (iarity n (if (< t2 0) 1 2) 0)
+          (do (expect-term (infer a) t1 n a)
+              (when (>= t2 0) (expect-term (infer (next a)) t2 n (next a)))))
         result))
 
   (sig infer-construct (Fn [Int Int Int Int] Int))
   (defn infer-construct [n t variant first]
     (let [a first f (Pointer.get variant-field variant)]
-      (do (when (iarity n (Pointer.get variant-fields variant))
+      (do (when (iarity n (Pointer.get variant-fields variant) 0)
             (while (/= a 0)
-              (do (expect-term (infer a) (field-term t f) (line-of n))
+              (do (expect-term (infer a) (field-term t f) n a)
                   (set! a (next a))
                   (set! f (+ f 1)))))
           t)))
@@ -361,10 +363,12 @@
       (do
         (when (is-generic d) (record n t))
         (cond (>= variant 0) (infer-construct n t variant a)
-              (>= field 0) (infer-args n a ref -1 (tm-make ty-ref (field-term t field)))
-              (>= set 0) (infer-args n a t (field-term t set) t)
-              (>= set-ref 0) (infer-args n a ref (field-term t set-ref) t-unit)
-              (do (ifail-sym (line-of n) "unknown function" s) (new-var))))))
+              (or (>= field 0) (or (>= set 0) (>= set-ref 0)))
+              ; In one place, so that infer-args is no frame of its own.
+              (infer-args n a (if (or (>= field 0) (< set 0)) ref t)
+                          (cond (>= field 0) -1 (>= set 0) (field-term t set) (field-term t set-ref))
+                          (cond (>= field 0) (tm-make ty-ref (field-term t field)) (>= set 0) t t-unit))
+              (do (ifail-unknown n "unknown function" s to-call) (new-var))))))
 
   ; Variant that pattern c of sum type t matches, or -1 if it is not one.
   (sig case-variant (Fn [Int Int] Int))
@@ -382,7 +386,7 @@
       (let [v (if (>= t 0) (case-variant c t) -1)
             name (if (= (kind c) k-list) (next (value c)) 0)
             f (if (>= v 0) (Pointer.get variant-field v) -1)]
-        (do (when (and (< v 0) (>= t 0)) (ifail-term (line-of c) "not a pattern for " t))
+        (do (when (and (< v 0) (>= t 0)) (mistake c "not a pattern for " m-pattern t 0 0))
             (while (/= name 0)
               (do (when (and (= (kind name) k-sym) (not (node-is name "_")))
                     (ienv-push (value name)
@@ -396,13 +400,13 @@
   (sig infer-cases (Fn [Int Int Int Bool] Int))
   (defn infer-cases [n c t by-ref]
     (if (or (= c 0) (= (next c) 0))
-      (do (ifail (line-of n) "bad match") (new-var))
+      (do (ifail n "bad match") (new-var))
       (let [depth ienv-count rest (next (next c))]
         (do (bind-case c t by-ref)
             (let [x (infer (next c))]
               (do (set! ienv-count depth)
                   (when (and (/= rest 0) (not (node-is c "_")))
-                    (expect-term (infer-cases n rest t by-ref) x (line-of n)))
+                    (expect-term (infer-cases n rest t by-ref) x n (next rest)))
                   x))))))
 
   ; The sum type that x, the type of what is matched, has to be, or -1. While x
@@ -418,17 +422,17 @@
           (let [t (tm-find x)]
             (cond (is-var t) -1
                   (= (tm-kind-of t) ty-sum) t
-                  (do (ifail-term (line-of n) "cannot match " t) -1))))))
+                  (do (ifail-term n "cannot match " t) -1))))))
 
   (sig infer-match (Fn [Int Int Bool] Int))
   (defn infer-match [n a by-ref]
     (if (= a 0)
-      (do (ifail (line-of n) "bad match") (new-var))
+      (do (ifail n "bad match") (new-var))
       (let [r (infer a) x (if by-ref (tm-open r ty-ref) (tm-find r))]
         (cond (< x 0)
-              (do (ifail-term (line-of n) "match-ref needs a reference, got " r) (new-var))
+              (do (ifail-term n "match-ref needs a reference, got " r) (new-var))
               (and (not by-ref) (= (tm-kind-of x) ty-ref))
-              (do (ifail-term (line-of n) "match needs a value, use match-ref for " r) (new-var))
+              (do (ifail-term n "match needs a value, use match-ref for " r) (new-var))
               (let [t (match-type n (next a) x)]
                 (do ; Nothing follows that could say this better.
                     (when (and (>= t 0) (not defer-errors)) (check-exhaustive n (next a) t))
@@ -439,10 +443,10 @@
   (defn infer-fn [n params]
     (let [depth ienv-count base ts-count p (value params)]
       (if (/= (kind params) k-arr)
-        (do (ifail (line-of n) "bad parameters") (new-var))
+        (do (ifail n "bad parameters") (new-var))
         (do (while (/= p 0)
               (let [t (new-var)]
-                (do (when (/= (kind p) k-sym) (ifail (line-of n) "expected a name"))
+                (do (when (/= (kind p) k-sym) (ifail n "expected a name"))
                     (ts-push t)
                     (ienv-push (if (= (kind p) k-sym) (value p) -1) t)
                     (set! p (next p)))))
@@ -455,13 +459,14 @@
     (let [f (tm-find h) base ts-count arg a i 0]
       (cond (is-var f)
             (do (while (/= arg 0) (do (ts-push (infer arg)) (set! arg (next arg))))
-                (let [result (new-var)]
-                  (do (expect-term (tm-make-fn base result) f (line-of n)) result)))
+                (let [result (new-var) t (tm-make-fn base result)]
+                  ; It can also be a reference to a function: see callee. That matters if the type is only lost.
+                  (do (when (not unsure) (expect-term t f n (value n))) result)))
             (/= (tm-kind-of f) ty-fn)
-            (do (ifail (line-of n) "cannot call this") (new-var))
-            (not (iarity n (tm-params f))) (new-var)
+            (do (mistake n "cannot call this" m-called f 0 0) (new-var))
+            (not (iarity n (tm-params f) f)) (new-var)
             (do (while (/= arg 0)
-                  (do (expect-term (infer arg) (tm-param f i) (line-of n))
+                  (do (expect-term (infer arg) (tm-param f i) n arg)
                       (set! arg (next arg))
                       (set! i (+ i 1))))
                 (tm-arg f)))))
@@ -478,51 +483,52 @@
     (let [e (ienv-lookup s)]
       (cond (>= e 0) (infer-apply n (callee (Pointer.get ienv-term e)) a)
             (= (Pointer.get sym-kind s) g-fn) (infer-apply n (fn-ref (value n) s) a)
-            (do (ifail-sym (line-of n) "unknown function" s) (new-var)))))
+            (is-hole s) (infer-apply n (note-hole (value n) s) a)
+            (do (ifail-unknown n "unknown function" s to-call) (new-var)))))
 
   (sig infer-form (Fn [Int Int Int Int] Int))
   (defn infer-form [n s a f]
     (let [line (line-of n) need (cond (< f 10) -1 (< f 20) 1 (< f 40) 2 3)]
       (cond
         (and (>= need 0) (/= (chain-len a) need))
-        (do (ifail-sym line "wrong number of arguments" s) (new-var))
+        (do (iarity n need 0) (new-var))
         (or (= f f-call) (and (= f f-member) (>= (ienv-lookup s) 0))) (infer-call n s a)
         (= f f-member) (infer-member n s (Pointer.get sym-owner s) a)
         (= f f-do) (infer-do a)
         (= f f-let) (infer-let n a)
         (or (= f f-if) (= f f-cond)) (infer-cond n a)
-        (= f f-loop) (do (expect-term (infer a) t-bool line) (infer (next a)) t-unit)
+        (= f f-loop) (do (expect-term (infer a) t-bool n a) (infer (next a)) t-unit)
         (= f f-set) (infer-set n a)
         (= f f-replace) (infer-replace n a)
         (= f f-and-or)
-        (do (expect-term (infer a) t-bool line) (expect-term (infer (next a)) t-bool line) t-bool)
-        (= f f-not) (do (expect-term (infer a) t-bool line) t-bool)
+        (do (expect-term (infer a) t-bool n a) (expect-term (infer (next a)) t-bool n (next a)) t-bool)
+        (= f f-not) (do (expect-term (infer a) t-bool n a) t-bool)
         (= f f-arith) (infer-arith n a s)
         (= f f-cast)
         (let [to (parse-term a) x (infer (next a))]
-          (do (check-number line to) (check-number line x) to))
+          (do (check-number n to a) (check-number n x (next a)) to))
         (= f f-compare) (infer-compare n a)
         (= f f-bit-not) (infer-bit-not n a)
         (= f f-address) (infer-address n a)
         (= f f-pointer-at) (infer-pointer-at n a)
         (= f f-asm) (infer-asm n a)
-        (= f f-to-int) (do (expect-term (infer a) t-byte line) t-int)
-        (= f f-to-byte) (do (expect-term (infer a) t-int line) t-byte)
+        (= f f-to-int) (do (expect-term (infer a) t-byte n a) t-int)
+        (= f f-to-byte) (do (expect-term (infer a) t-int n a) t-byte)
         (= f f-offset) (infer-offset n a)
         (or (= f f-pointer-get) (= f f-get-volatile)) (pointee (infer-offset n a))
         (or (= f f-pointer-set) (= f f-set-volatile))
         (let [p (infer-offset n a)]
-          (do (expect-term (infer (next (next a))) (pointee p) line) t-unit))
-        (= f f-the) (let [t (parse-term a)] (do (expect-term (infer (next a)) t line) t))
+          (do (expect-term (infer (next (next a))) (pointee p) n (next (next a))) t-unit))
+        (= f f-the) (let [t (parse-term a)] (do (expect-term (infer (next a)) t n (next a)) t))
         (= f f-match) (infer-match n a false)
         (= f f-match-ref) (infer-match n a true)
         (= f f-length) (do (infer-array-ref n a) t-int)
         (= f f-nth)
         (let [e (infer-array-ref n a)]
-          (do (expect-term (infer (next a)) t-int line) (tm-make ty-ref e)))
+          (do (expect-term (infer (next a)) t-int n (next a)) (tm-make ty-ref e)))
         (= f f-push-back)
-        (let [x (infer a) e (array-element n x)]
-          (do (expect-term (infer (next a)) e line) x))
+        (let [x (infer a) e (array-element n x a)]
+          (do (expect-term (infer (next a)) e n (next a)) x))
         (= f f-aset) (infer-aset n a false)
         (= f f-aset-ref) (infer-aset n a true)
         (= f f-raw) (tm-make ty-ptr (infer-array-ref n a))
@@ -545,4 +551,4 @@
           (cond (= (kind h) k-sym) (infer-form n (value h) (next h) (form-here (value h)))
                 (or (= (kind h) k-list) (or (= (kind h) k-ref) (= (kind h) k-copy)))
                 (infer-apply n (callee (infer h)) (next h))
-                (do (ifail (line-of n) "cannot call this") (new-var)))))))
+                (do (ifail n "cannot call this") (new-var)))))))

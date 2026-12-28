@@ -6,14 +6,14 @@
 ; the commands are put together.
 (include "slarpc.slarp")
 (include "../std/cmd.slarp")
+(include "rounds.slarp")
 (include "explain.slarp")
 (include "native.slarp")
 
-(use Tables Output Source)
+(use Tables Output Source Rounds)
 
 (register sys-mkstemp (Fn [(Ptr Byte)] Int) "mkstemp")
 (register sys-unlink (Fn [(Ptr Byte)] Int) "unlink")
-(register sys-lseek (Fn [Int Int Int] Int) "lseek")
 (register sys-access (Fn [(Ptr Byte) Int] Int) "access")
 (register sys-realpath (Fn [(Ptr Byte) (Ptr Byte)] (Ptr Byte)) "realpath")
 ; These two are in runtime/, as each system has its own way. The first is macos or linux. The second becomes the
@@ -35,15 +35,13 @@
        slarp mlir [FILE]           print the MLIR it compiles to, FILE or stdin
        slarp check FILE            only look for errors, with the cause and the fix
        slarp sigs FILE             print what it defines, with the types
+       slarp look FILE PATTERN ... find definitions, also in what it includes: the type, the place, the comment
+                                   and what it reaches outside the program. * is any text, as in 'Array.*'
        slarp eval FILE EXPR ...    print what each expression is, with all that FILE defines
        slarp test FILE             run its test- functions
 FILE is Slarp. To run or compile it can be MLIR, if it ends in .mlir.
 SLARP_STD=/directory picks a standard library.
 "))
-
-(sig fatal-name (Fn [(Ptr Byte) (Ptr Byte)] Unit))
-(defn fatal-name [msg name]
-  (do (sys-write 2 msg (str-len msg)) (sys-write 2 name (str-len name)) (fatal "\n")))
 
 ; ------------------------------------------------------------ paths
 
@@ -56,11 +54,6 @@ SLARP_STD=/directory picks a standard library.
   (let [i (- (str-len s) 1)]
     (do (while (and (>= i 0) (/= (Pointer.get s i) c)) (set! i (- i 1)))
         i)))
-
-(sig ends-in (Fn [(Ptr Byte) (Ptr Byte)] Bool))
-(defn ends-in [s end]
-  (let [at (- (str-len s) (str-len end))]
-    (and (>= at 0) (cstr= (Pointer.add s at) end))))
 
 ; Text that is put together from parts, in one of these.
 (def temp-path (static Byte 5000))
@@ -120,31 +113,6 @@ SLARP_STD=/directory picks a standard library.
 
 ; ------------------------------------------------------------ from Slarp to MLIR
 
-(sig open-source (Fn [(Ptr Byte)] Int))
-(defn open-source [path]
-  (let [fd (file-open path)]
-    (do (when (< fd 0) (fatal-name "slarp: cannot read " path))
-        fd)))
-
-; Compile the source on file descriptor `in`, or if that is -1 the file `path`, in
-; another process, so that it can give up at any time and so that its tables are gone
-; afterwards. All it has to say goes to `err`.
-(sig start-compile (Fn [Int Int Int (Ptr Byte)] Int))
-(defn start-compile [in out err path]
-  (let [pid (from-c-int (os-fork))]
-    (do (when (< pid 0) (fatal "slarp: cannot fork\n"))
-        (when (= pid 0)
-          (do (cmd-streams in out err)
-              (when (< in 0)
-                (do (when (ends-in path ".mlir")
-                      (fatal-name "slarp: this is MLIR, only Slarp can be asked about: " path))
-                    (os-dup2 (open-source path) 0)
-                    ()))
-              (sys-setenv "SLARP_FILE" path 1)
-              (compile)
-              (sys-exit 0)))
-        pid)))
-
 ; A new file, open and still with its name, which is in temp-path.
 (sig make-temp (Fn [] Int))
 (defn make-temp []
@@ -202,7 +170,7 @@ SLARP_STD=/directory picks a standard library.
     (if (ends-in path ".mlir")
       source
       (let [mlir (open-temp)]
-        (do (check-step (cmd-wait (start-compile source mlir 2 path)) "the compiler")
+        (do (let [code (run source mlir path true)] (do (say-all) (check-step code "the compiler")))
             (sys-close source)
             (sys-lseek mlir 0 0)
             mlir)))))
@@ -291,64 +259,121 @@ SLARP_STD=/directory picks a standard library.
       (Native.Program.read-unit runtime-mlir)
       (Native.Program.list (cstr= (sys-name) "linux"))))
 
-; ---- The commands that ask something about a program: see Ask and Sigs. What the
+; slarp mlir [FILE]
+(sig print-mlir (Fn [(Ptr Byte)] Unit))
+(defn print-mlir [path]
+  (let [code (run (if (is-empty path) 0 (open-source path)) 1 path true)]
+    (do (say-all)
+        (when (= code 141) (sys-exit 141)) ; nobody reads it: SIGPIPE
+        (check-step code "the compiler"))))
+
+; ---- The commands that ask something about a program: see Ask, Sigs and Look. What the
 ; compiler says goes through here, to put the cause and the fix below it.
 
 (def page (static Byte 1000000)) ; docs/errors.md
-(def said (static Byte 65536))   ; the start of what the compiler said
-(def said-len 0)
-(def spare (static Byte 65536))
-
-; Read all there is from fd, and give it to the user. What fits is kept in `said`.
-(sig pass-on (Fn [Int] Unit))
-(defn pass-on [fd]
-  (let [n 1]
-    (while (> n 0)
-      (let [to (if (< said-len 65536) (Pointer.add said said-len) spare)
-            room (if (< said-len 65536) (- 65536 said-len) 65536)]
-        (do (set! n (sys-read fd to room))
-            (when (> n 0)
-              (do (sys-write 2 to n)
-                  (when (< said-len 65536) (set! said-len (+ said-len n))))))))))
-
-; Where `text` is in what the compiler said, or -1.
-(sig said-at (Fn [(Ptr Byte)] Int))
-(defn said-at [text]
-  (let [i 0 len (str-len text) found -1]
-    (do (while (and (< found 0) (<= (+ i len) said-len))
+; Where `text` is in what the compiler said, from `from` up to `to`, or -1.
+(sig said-at (Fn [(Ptr Byte) Int Int] Int))
+(defn said-at [text from to]
+  (let [i from len (str-len text) found -1]
+    (do (while (and (< found 0) (<= (+ i len) to))
           (do (when (Nodes.same-bytes (Pointer.add said i) text len) (set! found i))
               (set! i (+ i 1))))
         found)))
 
-; Put the cause and the fix below the error, if there is a docs/errors.md next to this
-; program and the message is in it.
-(sig explain (Fn [(Ptr Byte)] Unit))
-(defn explain [self]
-  (let [mark (said-at ": error: ") start (if (< mark 0) 7 (+ mark 9)) end start]
-    (when (and (or (>= mark 0) (= (said-at "slarp: ") 0)) (path-beside-self self "docs/errors.md"))
-      (let [fd (file-open std-path) len 0 n 1]
-        (when (>= fd 0)
-          (do (while (and (> n 0) (< len 1000000))
-                (do (set! n (sys-read fd (Pointer.add page len) (- 1000000 len)))
-                    (when (> n 0) (set! len (+ len n)))))
-              (sys-close fd)
-              (while (and (< end said-len) (/= (Pointer.get said end) \newline)) (set! end (+ end 1)))
-              (let [row (Explain.find-row page len (Pointer.add said start) (- end start) (< mark 0))]
-                (when (>= row 0) (Explain.write-row 2 page len row)))))))))
+(def page-len -1) ; not read yet
+(sig read-page (Fn [(Ptr Byte)] Unit))
+(defn read-page [self]
+  (do (set! page-len 0)
+      (when (path-beside-self self "docs/errors.md")
+        (let [fd (file-open std-path) n 1]
+          (when (>= fd 0)
+            (do (while (and (> n 0) (< page-len 1000000))
+                  (do (set! n (sys-read fd (Pointer.add page page-len) (- 1000000 page-len)))
+                      (when (> n 0) (set! page-len (+ page-len n)))))
+                (sys-close fd)
+                ()))))))
 
-; Compile a file to `out`, with what was asked about it. Only returns if that went well.
+; Put the cause and the fix below the error, if there is a docs/errors.md next to this
+; program and the message is in it. Not if the compiler says itself what is wrong. The error is
+; what was said from `from` up to `to`.
+(sig explain (Fn [(Ptr Byte) Int Int] Unit))
+(defn explain [self from to]
+  (let [mark (said-at ": error: " from to) start (if (< mark 0) (+ from 7) (+ mark 9)) end start]
+    (when (or (>= mark 0) (= (said-at "slarp: " from to) from))
+      (do (when (< page-len 0) (read-page self))
+          (while (and (< end to) (/= (Pointer.get said end) \newline)) (set! end (+ end 1)))
+          (let [row (Explain.find-row page page-len (Pointer.add said start) (- end start) (< mark 0))]
+            (when (and (>= row 0) (not (Explain.says-more said end to)))
+              (Explain.write-row 2 page page-len row)))))))
+
+; Compile a file to `out`, with what was asked about it. Returns the exit code of that. The process of the compiler
+; says it if there is no such file, or if it is MLIR.
+(sig try-ask (Fn [Int (Ptr Byte) Int Bool] Int))
+(defn try-ask [what path out all]
+  (let [in (if (ends-in path ".mlir") -1 (file-open path))]
+    (do (set! Ask.asked what)
+        (let [code (run in out path all)]
+          (do (when (>= in 0) (do (sys-close in) ())) code)))))
+
+; Say what the compiler said, each error with its cause and fix. Only returns if it went well.
+(sig check-ask (Fn [(Ptr Byte) Int] Unit))
+(defn check-ask [self code]
+  (let [i 0]
+    (do (say 0 notes-end)
+        (when (= code 141) (sys-exit 141)) ; nobody reads what it says: SIGPIPE, as for slarp mlir
+        (when (and (= code 1) (= error-count 0)) (explain self 0 notes-end))
+        (while (< i error-count)
+          (do (say (error-start i) (error-end i))
+              (explain self (error-start i) (error-end i))
+              (set! i (+ i 1))))
+        (say-more)
+        (check-step code "the compiler"))))
+
 (sig ask (Fn [(Ptr Byte) Int (Ptr Byte) Int] Unit))
-(defn ask [self what path out]
-  (do (set! Ask.asked what)
-      (pipe-open)
-      (let [pid (start-compile -1 out pipe-in path)]
-        (do (sys-close pipe-in)
-            (pass-on pipe-out)
-            (sys-close pipe-out)
-            (let [code (cmd-wait pid)]
-              (do (when (= code 141) (sys-exit 141)) ; nobody reads what it says: SIGPIPE, as for slarp mlir
-                  (when (= code 1) (explain self))
-                  (check-step code "the compiler")))))))
+(defn ask [self what path out] (check-ask self (try-ask what path out true)))
+
+; Does the first error say that the compiler does not know a name, or has no allocator? That is what a
+; file has that is only a part. Any other mistake is one in the file itself, above all what safe code
+; may not do: a library in front of it may not change that.
+(sig is-part (Fn [] Bool))
+(defn is-part []
+  (let [mark (if (= error-count 0) -1 (said-at ": error: " (error-start 0) (error-end 0)))]
+    (and (>= mark 0)
+         (or (or (or (says-at mark "unknown function: ") (says-at mark "unknown module: "))
+                 (or (says-at mark "unbound symbol: ") (says-at mark "bad type")))
+             (or (says-at mark "Array needs alloc ") (says-at mark "capturing needs alloc "))))))
+
+; Is `text` what comes after the ": error: " at `mark`?
+(sig says-at (Fn [Int (Ptr Byte)] Bool))
+(defn says-at [mark text]
+  (let [start (+ mark 9) len (str-len text)]
+    (and (<= (+ start len) said-len) (Nodes.same-bytes (Pointer.add said start) text len))))
+
+; Can the file be read once more? Not if it is a pipe, or what is left of a file that is on stdin.
+(sig can-reread (Fn [(Ptr Byte)] Bool))
+(defn can-reread [path]
+  (let [in (file-open path) place (if (< in 0) -1 (sys-lseek in 0 1))]
+    (do (when (>= in 0) (do (sys-close in) ()))
+        (= place 0))))
+
+; The same for a file that may only work as a part of another: see Ask.again. The second try knows a file of
+; the library by the path that the library has. What the first one said does not matter to look, that
+; is no check, and that has one round, as it prints what it knows after an error. But sigs says what check
+; says, unless the second try finds no mistake at all: so it does the first one again.
+(sig ask-twice (Fn [(Ptr Byte) Int (Ptr Byte)] Unit))
+(defn ask-twice [self what path]
+  (let [strict (= what Ask.for-sigs) code (try-ask what path 1 strict)]
+    (do (when (and (and (= code 1) (or (not strict) (is-part))) (can-reread path))
+          (do (set! Ask.again true)
+              (set! code (try-ask what (path-in-library path) 1 strict))
+              (when (and strict (= code 1)) (do (set! Ask.again false) (set! code (try-ask what path 1 true))))))
+        (check-ask self code))))
+
+(sig path-in-library (Fn [(Ptr Byte)] (Ptr Byte)))
+(defn path-in-library [path]
+  (let [std (env-get "SLARP_STD") len (str-len std)]
+    (do (sys-realpath path self-path)
+        (if (and (Nodes.same-bytes std self-path len) (= (Pointer.get self-path len) \/)) self-path path))))
 
 ; Compile a program that was made for this, and become it. It has no arguments.
 (sig ask-and-run (Fn [(Ptr Byte) Int (Ptr Byte)] Unit))
@@ -380,18 +405,20 @@ SLARP_STD=/directory picks a standard library.
               (cstr= command "asm")
               (do (when (/= argc 3) (usage)) (print-asm (Pointer.get argv 0) (Pointer.get argv 2)))
               (cstr= command "mlir")
-              (do (when (> argc 3) (usage))
-                  (when (= argc 3)
-                    (do (os-dup2 (open-source (Pointer.get argv 2)) 0)
-                        (sys-setenv "SLARP_FILE" (Pointer.get argv 2) 1)
-                        ()))
-                  (compile))
+              (do (when (> argc 3) (usage)) (print-mlir (if (= argc 3) (Pointer.get argv 2) "")))
               (cstr= command "check")
               (do (when (/= argc 3) (usage))
                   (ask (Pointer.get argv 0) Ask.for-program (Pointer.get argv 2) (file-create "/dev/null")))
               (cstr= command "sigs")
               (do (when (/= argc 3) (usage))
-                  (ask (Pointer.get argv 0) Ask.for-sigs (Pointer.get argv 2) 1))
+                  (ask-twice (Pointer.get argv 0) Ask.for-sigs (Pointer.get argv 2)))
+              (cstr= command "look")
+              (do (when (< argc 4) (usage))
+                  (set! Ask.expression-count (- argc 3))
+                  (Pointer.set! Ask.expressions 0 (Pointer.add argv 3))
+                  (sys-realpath "." out-path)
+                  (Pointer.set! Look.here 0 out-path)
+                  (ask-twice (Pointer.get argv 0) Ask.for-look (Pointer.get argv 2)))
               (cstr= command "eval")
               (do (when (< argc 4) (usage))
                   (set! Ask.expression-count (- argc 3))

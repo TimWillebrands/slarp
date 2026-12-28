@@ -114,8 +114,9 @@ All take two arguments, except `not` and `bit-not`.
 
 Arithmetic keeps the operand type. Integer addition, subtraction and multiplication
 wrap at its width. Integer division rounds towards zero, so `(/ -7 2)` is `-3` and
-`(mod -7 2)` is `-1`. Avoid a zero divisor and dividing the smallest signed integer
-by `-1`. The compiler does not check these cases, except in [safe code](safe-code.md).
+`(mod -7 2)` is `-1`. An integer divided by zero [stops the program](errors.md#when-it-runs), and a float does not.
+Avoid dividing the smallest signed integer by `-1`: only [safe code](safe-code.md) stops there, and
+in other code the result is not defined.
 
 The `bit-` operators work on the bits of an integer of any width, and keep its type.
 `bit-shift-right` copies the sign of a signed integer into the bits that come free, and

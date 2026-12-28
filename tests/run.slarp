@@ -21,14 +21,16 @@
               (set! i (+ i 1))))
         all)))
 
-(defn deep-calls []
+; f0 calls f1, which calls f2, and so on. Each call is `nest` times inside `form`, as in (+ 1 (+ 1 (f1 x))).
+(sig deep-calls (Fn [Int Int (Ptr Byte)] (Array Byte)))
+(defn deep-calls [count nest form]
   (let [all (str "") i 0]
-    (do (while (< i 40)
+    (do (while (< i count)
           (do (set! all (String.append all
-                &(join &[(str "(defn f") (Int.to-string i) (str " [x] ") (repeat "(+ 1 " 900)
-                         (str "(f") (Int.to-string (+ i 1)) (str " x)") (repeat ")" 900) (str ")")])))
+                &(join &[(str "(defn f") (Int.to-string i) (str " [x] ") (repeat form nest)
+                         (str "(f") (Int.to-string (+ i 1)) (str " x)") (repeat ")" nest) (str ")")])))
               (set! i (+ i 1))))
-        (String.append-cstr all "\n(defn f40 [x] x)"))))
+        (String.append all &(join &[(str "\n(defn f") (Int.to-string count) (str " [x] x)")])))))
 
 (defn here [] (until &(output-of (sh pwd)) 0 "\n"))
 
@@ -61,8 +63,11 @@
                     (join &[(str "(deftype (Box a) [x a]) (sig f (Fn [") (repeat "(Fn [(Box " 32) (str "Int")
                             (repeat ")] Int)" 32) (str "] Int)) (defn f [g] 0)")])
                     (str "exit 0\n") only-stderr)
-        (check "deep calls" "./slarp mlir" (deep-calls)
+        (check "deep calls" "./slarp mlir" (deep-calls 40 900 "(+ 1 ")
                "x.slarp:1: error: calls nest too deeply to infer, add a sig\nexit 1\n")
+        ; Not far from that: inference may not take more of the stack than it says.
+        (Check.init (str "deep calls that fit") (str "./slarp mlir")
+                    (String.append-cstr (deep-calls 160 120 "(do ") " (defn main [] (f0 7))") (str "exit 0\n") only-stderr)
         (check "the same absolute path" "./slarp mlir"
                (join &[@&absolute (str " ") @&absolute (str "\n(def one 2)")])
                "x.slarp:2: error: already defined: one\nexit 1\n")
@@ -164,12 +169,14 @@ func.func @\"h\"() -> () {
 exit 0
 ")
                     only-stdout)
-        ; Only the divisions of safe code are checked. In trusted code this changed nothing.
-        (Check.init (str "division in trusted code") (str "./slarp mlir")
-                    (str "(include-safe \"tests/include/one.slarp\") (sig f (Fn [Int Int] Int)) (defn f [a b] (/ a b)) (defn main [] 0)")
+        ; In trusted code only a 0 is looked for, and not where a literal says that there is none. For the 0 there is
+        ; safe.slarp.
+        (Check.init (str "division by a literal in trusted code") (str "./slarp mlir")
+                    (str "(include-safe \"tests/include/one.slarp\") (sig f (Fn [Int] Int)) (defn f [a] (/ a 7)) (defn main [] 0)")
                     (str "llvm.mlir.global internal @\"slarp.one\"(1 : i64) : i64
-func.func private @\"slarp.f\"(%v1: i64, %v2: i64) -> i64 attributes {llvm.linkage = #llvm.linkage<internal>} {
+func.func private @\"slarp.f\"(%v1: i64) -> i64 attributes {llvm.linkage = #llvm.linkage<internal>} {
   %one = arith.constant 1 : i64
+  %v2 = arith.constant 7 : i64
   %v3 = arith.divsi %v1, %v2 : i64
   func.return %v3 : i64
 }
@@ -221,9 +228,9 @@ exit 0
   (Check.init (str "volatile, export and a bare machine, in the program") (str "./slarp tests/outside.slarp") (str "")
               (read-text &(str "tests/outside.out")) both))
 
-; tests/commands.slarp runs check, sigs, eval and test on small programs.
+; tests/commands.slarp runs check, sigs, look, eval and test on small programs.
 (defn commands-check []
-  (Check.init (str "the commands check, sigs, eval and test") (str "./slarp tests/commands.slarp") (str "")
+  (Check.init (str "the commands check, sigs, look, eval and test") (str "./slarp tests/commands.slarp") (str "")
               (read-text &(str "tests/commands.out")) both))
 
 ; tests/assembler.slarp makes each instruction that the assembler knows.
@@ -261,10 +268,18 @@ exit 0
 (defn script-checks [words]
   (Array.filter
     &(Array.push-back
-       (Array.map &(programs) (fn [p] (program-check-of p "./slarp ")))
+       (Array.reduce &(tested-programs) (Array.map &(programs) (fn [p] (program-check-of p "./slarp ")))
+         (fn [all p] (Array.push-back all (test-check-of p))))
        (check "a script by its own name" "tests/script.slarp a -o" (str "input\n")
               "a\n-o\ninput\nexit 7\n"))
     (fn [check] (wanted (Check.name check) words))))
+
+(defn test-check-of [program]
+  (Check.init (join &[(str "./slarp test ") @(Program.path program)])
+              (join &[(str "./slarp test ") @(Program.path program) (str ".slarp")])
+              @(Program.input program)
+              (read-text &(join &[@(Program.path program) (str ".out")]))
+              both))
 
 (defn run-scripts [words]
   (let [checks (script-checks words)]
@@ -334,11 +349,14 @@ exit 0
         (set! i 0)
         ; An include, so that the results come here and what the program includes is found there.
         (while (< i (Array.length all))
-          (let [path (Program.path (Array.nth all i))]
+          (let [path (Program.path (Array.nth all i)) file (join &[@path (str ".slarp")])
+                ; Only the tests in the file itself run. So that is no include, and batch.slarp gets its name.
+                tested (Array.reduce &(tested-programs) false (fn [yes p] (or yes (String.= (Program.path p) path))))]
             (do (write-text &(join &[@&base @path (str ".slarp")])
-                            &(join &[(str "(include \"") @path (str ".slarp\")")]))
+                            &(if tested (read-text &file) (join &[(str "(include \"") @&file (str "\")")])))
+                (when tested (write-text &(join &[@&base @path (str ".test")]) &file))
                 (set! i (+ i 1)))))
-        (cmd "./slarp batch.slarp")
+        (cmd "env SLARP_STD=std ./slarp batch.slarp")
         (set! i 0)
         (while (< i (Array.length checks))
           (do (arg &base) (more &(Int.to-string i)) (set! i (+ i 1))))
@@ -352,8 +370,9 @@ exit 0
           (if (not (exists &(join &[@&base (Int.to-string i) (str ".err")])))
             (set! stopped true)
             (let [check (Array.nth checks i) err (read-text &(join &[@&base (Int.to-string i) (str ".err")]))
-                  actual (if (= @(Check.keep check) only-stderr) err
-                           (String.append (read-text &(join &[@&base (Int.to-string i) (str ".mlir")])) &err))]
+                  all (if (= @(Check.keep check) only-stderr) err
+                        (String.append (read-text &(join &[@&base (Int.to-string i) (str ".mlir")])) &err))
+                  actual (if (is-short (Check.expected check)) (without-facts &all) @&all)]
               (do (when (not (String.= &actual (Check.expected check)))
                     (do (when (= failed 0) (remember memory "check\n" (Check.input check)))
                         (set! failed (+ failed (fail (Check.name check) (Check.expected check) &actual)))))
@@ -368,7 +387,7 @@ exit 0
                                (join &[(str "./slarp build/batch/") @(Program.path p) (str ".mlir") @(Program.arguments p)])
                                @(Program.input p)
                                (read-text &(join &[@(Program.path p) (str ".out")]))
-                               (if (String.at (Program.path p) 0 &(str "tests/bounds")) only-stdout both))))
+                               both)))
                         &(str "build/run-output"))
                 first 0]
             (do (while (and (< first (Array.length &codes)) (= @(Array.nth &codes first) 0))
@@ -386,9 +405,9 @@ exit 0
 ; that passes now.
 (defn run-mutant [memory]
   (let [checks (Array.filter &(all-error-checks [])
-                 (fn [check] (and (is (Check.words check) "./slarp mlir")
+                 (fn [check] (and (or (is (Check.words check) "./slarp mlir") (is (Check.words check) (compiler)))
                                   (not (is (Check.name check) "deep calls")))))
-        all (all-programs)
+        all (Array.reduce &(tested-programs) (all-programs) (fn [all p] (Array.push-back all @p)))
         known (if (and (not (is memory "")) (exists memory)) (read-text memory) (str ""))
         what (String.slice &known (+ 1 (String.find &known &(str "\n") 0)) (Array.length &known))
         same @&what

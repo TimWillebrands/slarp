@@ -1,0 +1,667 @@
+; Where a definition is, and what it is: slarp look. It knows a program as the compiler does,
+; so also what is in a module, what a macro made, and which C functions a function ends up in.
+;
+; It also has an answer for a file with an error in it, or that needs what another file
+; includes: see Ask.again. Then what the compiler did not get to is as it is written, and it
+; says so where a type was to be inferred.
+(defmodule Look
+  (use Tables Output Diagnostics Nodes Reader Source Types Linker Expand.State Expand.Names Expand.Survey Expand.Walk Expand.Guard
+       Infer.Terms Infer.Expressions Gen.Drops Ask Sigs)
+  (private built-in name-count names def-form sig-form is-library add-name note-forms note-macros note-built-in
+           pattern pattern-end fits is-meant fitted is-wanted emit-node emit-nodes emit-written-def is-known emit-what
+           text-of-file line-file line-number line-start start-of-line first-of-line comment-start emit-comment emit-place
+           use-first use-end reach-seen reach-stamp reach-count reached reach-missing note-uses is-register add-reached
+           outside-name reach-name reach all-raw max-given raw-use raw-fixed is-head let-value let-use note-heads
+           note-let note-changed read-before given-bit text-use local-use choice-use is-inside name-use find-raw brings-seen brings brings-field is-given emit-comma emit-reach emit-entry
+           max-word row lower-case least distance contains word word-len find-word score emit-missing)
+
+  (def here (static (Ptr Byte) 1)) ; the current directory: a path in there is written without it
+
+  ; What the language has itself. Those that are no function, such as let, are not here.
+  ; tests/commands.slarp compares it with what inference says.
+  (def built-in-count 17)
+  (sig built-in (Fn [Int] (Ptr Byte)))
+  (defn built-in [i]
+    (cond (= i 0) "Array.length (Fn [(Ref (Array a))] Int)"
+          (= i 1) "Array.nth (Fn [(Ref (Array a)) Int] (Ref a))"
+          (= i 2) "Array.push-back (Fn [(Array a) a] (Array a))"
+          (= i 3) "Array.aset (Fn [(Array a) Int a] (Array a))"
+          (= i 4) "Array.aset! (Fn [(Ref (Array a)) Int a] Unit)"
+          (= i 5) "Array.unsafe-raw (Fn [(Ref (Array a))] (Ptr a))"
+          (= i 6) "Byte.to-int (Fn [Byte] Int)"
+          (= i 7) "Int.to-byte (Fn [Int] Byte)"
+          (= i 8) "Pointer.add (Fn [(Ptr a) Int] (Ptr a))"
+          (= i 9) "Pointer.address (Fn [(Ptr a)] Int)"
+          (= i 10) "Pointer.get (Fn [(Ptr a) Int] a)"
+          (= i 11) "Pointer.set! (Fn [(Ptr a) Int a] Unit)"
+          (= i 12) "Pointer.get-volatile (Fn [(Ptr a) Int] a)"
+          (= i 13) "Pointer.set-volatile! (Fn [(Ptr a) Int a] Unit)"
+          (= i 14) "replace! (Fn [(Ref a) a] a)"
+          (= i 15) "show (Fn [a] (Array Byte))"
+          "Pointer.at [type address]"))
+
+  ; ---------------------------------------------------------- what there is
+
+  ; All names, in the order of the program: what it defines, then macros, then what is built in.
+  (def name-count 0)
+  (def names (static Int 20000))
+  (def def-form (static Int 20000)) ; by name: the form that defines it, or -1 less its number in built-in
+  (def sig-form (static Int 20000)) ; and its sig, or 0
+
+  ; Is this line in the library that only Ask.again brought?
+  (sig is-library (Fn [Int] Bool))
+  (defn is-library [line]
+    (let [file (/ line line-base)] (and (>= file library-first) (< file library-end))))
+
+  ; Nobody can write a name that a macro made up with a #. And as long as the names are not
+  ; in full, nothing is known of the library but that it was not asked for.
+  (sig add-name (Fn [Int Int] Unit))
+  (defn add-name [q f]
+    (when (and (= (Pointer.get def-form q) 0)
+               (and (= (Pointer.get sym-serial (ns-word q)) 0)
+                    (or expanded (or (< f 0) (not (is-library (line-of f)))))))
+      (do (check-room name-count max-syms)
+          (Pointer.set! def-form q f)
+          (Pointer.set! names name-count q)
+          (set! name-count (+ name-count 1)))))
+
+  (sig note-forms (Fn [] Unit))
+  (defn note-forms []
+    (let [f top-first]
+      (while (/= f 0)
+        (let [name (ns-defined-name f)]
+          (do (when (/= name 0)
+                (if (node-is (value f) "sig")
+                  (Pointer.set! sig-form (value name) f)
+                  (add-name (value name) f)))
+              (set! f (next f)))))))
+
+  (sig note-macros (Fn [] Unit))
+  (defn note-macros []
+    (let [s 0 end sym-count]
+      (while (< s end)
+        (do (when (/= (Pointer.get ns-macro s) 0) (add-name s (Pointer.get ns-macro s)))
+            (set! s (+ s 1))))))
+
+  (sig note-built-in (Fn [] Unit))
+  (defn note-built-in []
+    (let [i 0]
+      (while (< i built-in-count)
+        (let [text (built-in i) off (text-begin) n 0]
+          (do (while (/= (Pointer.get text n) \space)
+                (do (text-put (Pointer.get text n)) (set! n (+ n 1))))
+              (add-name (intern-text off) (- -1 i))
+              (set! i (+ i 1)))))))
+
+  ; ---------------------------------------------------------- patterns
+
+  ; Is the text in src from s up to `end` what the pattern from p up to `last` says? `*` is
+  ; any text, or none. If the text goes wrong after a `*`, that one takes a character more. Those before
+  ; it never have to: what they could leave for the last one is no more than it can have now.
+  (sig fits (Fn [Int Int Int Int] Bool))
+  (defn fits [p last s end]
+    (let [at p i s star -1 taken s ok true]
+      (do (while (and ok (< i end))
+            (cond (and (< at last) (= (Pointer.get src at) \*))
+                  (do (set! star at) (set! taken i) (set! at (+ at 1)))
+                  (and (< at last) (= (Pointer.get src at) (Pointer.get src i)))
+                  (do (set! at (+ at 1)) (set! i (+ i 1)))
+                  (>= star 0)
+                  (do (set! taken (+ taken 1)) (set! i taken) (set! at (+ star 1)))
+                  (set! ok false)))
+          (while (and (< at last) (= (Pointer.get src at) \*)) (set! at (+ at 1)))
+          (and ok (= at last)))))
+
+  ; Does the name of q, from `off` on, fit the pattern? Or if q is a type, does something that it
+  ; provides, such as Point.x or Point.*? The line of the type has that.
+  (sig is-meant (Fn [Int Int Int Int] Bool))
+  (defn is-meant [q off p last]
+    (let [end (+ (Pointer.get sym-off q) (Pointer.get sym-len q)) dot (ns-outer p (- last p)) word (+ p (+ dot 1))]
+      (or (fits p last off end)
+          (and (and (/= (Pointer.get ns-typeform q) 0) (> dot 0))
+               (and (fits p (+ p dot) off end)
+                    (or (source-is word (- last word) "*")
+                        (ns-has-member (Pointer.get ns-typeform q) word (- last word))))))))
+
+  ; The patterns, in src, and whether anything fits them.
+  (def pattern (static Int 10000))
+  (def pattern-end (static Int 10000))
+  (def fitted (static Bool 10000))
+
+  (sig read-patterns (Fn [] Unit))
+  (defn read-patterns []
+    (let [i 0]
+      (while (< i expression-count)
+        (do (check-room i 10000)
+            (Pointer.set! pattern i (text-begin))
+            (text-cstr (Pointer.get (Pointer.get expressions 0) i))
+            (Pointer.set! pattern-end i src-len)
+            (text-end)
+            (set! i (+ i 1))))))
+
+  (sig is-wanted (Fn [Int] Bool))
+  (defn is-wanted [q]
+    (let [i 0 wanted false]
+      (do (while (< i expression-count)
+            (do (when (is-meant q (Pointer.get sym-off q) (Pointer.get pattern i) (Pointer.get pattern-end i))
+                  (do (set! wanted true) (Pointer.set! fitted i true)))
+                (set! i (+ i 1))))
+          wanted)))
+
+  ; ---------------------------------------------------------- what a definition is
+
+  ; A type, or parameters, as they are written.
+  (sig emit-node (Fn [Int] Unit))
+  (defn emit-node [n]
+    (let [k (kind n)]
+      (cond (= k k-sym) (emit-sym (value n))
+            (or (= k k-list) (= k k-arr))
+            (do (put (if (= k k-list) \( \[)) (emit-nodes (value n)) (put (if (= k k-list) \) \])))
+            (put \_))))
+
+  (sig emit-nodes (Fn [Int] Unit))
+  (defn emit-nodes [first]
+    (let [n first]
+      (while (/= n 0)
+        (do (emit-node n)
+            (when (/= (next n) 0) (put \space))
+            (set! n (next n))))))
+
+  ; The type of a def that has not been declared: its value says it.
+  (sig emit-written-def (Fn [Int] Unit))
+  (defn emit-written-def [v]
+    (let [k (kind v)]
+      (cond (= k k-int) (emit "Int")
+            (= k k-byte) (emit "Byte")
+            (= k k-number) (emit-term (Pointer.get node-type v))
+            (or (node-is v "true") (node-is v "false")) (emit "Bool")
+            (and (= k k-list) (and (node-is (value v) "static") (/= (next (value v)) 0)))
+            (do (emit "(Ptr ") (emit-node (next (value v))) (put \)))
+            (emit "type not known"))))
+
+  ; Does the compiler know the type of function or global q?
+  (sig is-known (Fn [Int] Bool))
+  (defn is-known [q]
+    (let [i (Pointer.get sym-fn q)]
+      (and (/= (Pointer.get sym-kind q) g-none) (or (= i 0) (= (Pointer.get fn-state i) 2)))))
+
+  ; The first line: the name, and the type as sigs has it.
+  (sig emit-what (Fn [Int Int] Unit))
+  (defn emit-what [q f]
+    (let [head (value f) name (next head) t (Pointer.get sym-typedef q)]
+      (cond (node-is head "deftype")
+            (if (and (/= t 0) (Pointer.get type-defined t))
+              (emit-type-line t)
+              (do (emit-nodes name) (put \newline)))
+            (or (node-is head "defmacro") (node-is head "defndynamic"))
+            (do (emit-sym q) (put \space) (emit-sym (value head)) (put \space) (emit-node (next name)) (put \newline))
+            (is-known q) (emit-sig-line q)
+            (do (emit-sym q)
+                (put \space)
+                (cond (node-is head "def") (emit-written-def (next name))
+                      (node-is head "register") (emit-node (next name))
+                      (/= (Pointer.get sig-form q) 0) (emit-node (next (next (value (Pointer.get sig-form q)))))
+                      (do (emit-node (next name)) (emit " type not inferred")))
+                (put \newline)))))
+
+  ; ---------------------------------------------------------- where it is
+
+  ; Where in src the text of a file starts: behind its path, see Source.
+  (sig text-of-file (Fn [Int] Int))
+  (defn text-of-file [file]
+    (if (= file 0) 0 (+ (+ (Pointer.get file-path file) (Pointer.get file-path-len file)) 1)))
+
+  ; Where a line starts in src. Mostly that is further on in the file that was asked for last.
+  (def line-file -1)
+  (def line-number 1)
+  (def line-start 0)
+  (sig start-of-line (Fn [Int] Int))
+  (defn start-of-line [line]
+    (let [file (/ line line-base) number (mod line line-base)]
+      (do (when (or (/= file line-file) (< number line-number))
+            (do (set! line-file file) (set! line-number 1) (set! line-start (text-of-file file))))
+          (while (< line-number number)
+            (do (when (= (Pointer.get src line-start) \newline) (set! line-number (+ line-number 1)))
+                (set! line-start (+ line-start 1))))
+          line-start)))
+
+  ; The first character of the line that is not blank.
+  (sig first-of-line (Fn [Int] Int))
+  (defn first-of-line [line]
+    (let [i (start-of-line line)]
+      (do (while (or (= (Pointer.get src i) \space) (= (Pointer.get src i) \tab)) (set! i (+ i 1))) i)))
+
+  ; The first of the lines right above this one that are comments, or this line if there are none.
+  (sig comment-start (Fn [Int] Int))
+  (defn comment-start [line]
+    (let [first line]
+      (do (while (and (> (mod first line-base) 1) (= (Pointer.get src (first-of-line (- first 1))) \;))
+            (set! first (- first 1)))
+          first)))
+
+  ; The comment above a definition, or above its sig.
+  (sig emit-comment (Fn [Int Int] Unit))
+  (defn emit-comment [q f]
+    (let [s (Pointer.get sig-form q)
+          end (if (and (/= s 0) (< (comment-start (line-of s)) (line-of s))) (line-of s) (line-of f))
+          line (comment-start end)]
+      (while (< line end)
+        (let [i (first-of-line line)]
+          (do (emit "  ")
+              (while (and (/= (Pointer.get src i) \newline) (/= (Pointer.get src i) (Int.to-byte 0)))
+                (do (put (Pointer.get src i)) (set! i (+ i 1))))
+              (put \newline)
+              (set! line (+ line 1)))))))
+
+  (sig emit-place (Fn [Int] Unit))
+  (defn emit-place [line]
+    (let [file (/ line line-base) off (Pointer.get file-path file) len (Pointer.get file-path-len file)
+          skip (str-len (Pointer.get here 0))]
+      (do (if (and (> skip 0) (and (source-starts off len (Pointer.get here 0)) (= (Pointer.get src (+ off skip)) \/)))
+            (emit-source (+ off (+ skip 1)) (- len (+ skip 1)))
+            (emit-file file))
+          (put \:)
+          (emit-int (mod line line-base)))))
+
+  ; ---------------------------------------------------------- what it reaches
+  ;
+  ; check-outside in Expand.Guard goes through the same uses, to refuse what safe code may
+  ; not call. This names what is at the end of them, also what is offered to safe code or
+  ; only prints. A function that is mentioned counts as called. So what a function does with
+  ; a function value counts for whoever mentioned that function. If that is the caller, then
+  ; the type says that it can be: see is-given.
+
+  ; The uses of a name, from the first up to the end, in used-node. Those of a type are in its implement.
+  (def use-first (static Int 20000))
+  (def use-end (static Int 20000))
+  (def reach-seen (static Int 20000))
+  (def reach-stamp 0)
+  (def reach-count 0)
+  (def reached (static Int 20000))    ; string nodes
+  (def reach-name (static Int 20000)) ; by name: such a node, or 0
+  (def reach-missing -1) ; a name that nothing defines, in a program with an error
+
+  (sig note-uses (Fn [] Unit))
+  (defn note-uses []
+    (let [i 0]
+      (while (< i used-count)
+        (let [q (used-by (Pointer.get used-in i))]
+          (do (when (>= q 0)
+                (do (when (= (Pointer.get use-end q) 0) (Pointer.set! use-first q i))
+                    (Pointer.set! use-end q (+ i 1))))
+              (set! i (+ i 1)))))))
+
+  (sig is-register (Fn [Int] Bool))
+  (defn is-register [q]
+    (let [f (Pointer.get def-form q)] (and (> f 0) (node-is (value f) "register"))))
+
+  ; The name of r on the other side: what C calls it, or the machine form itself.
+  (sig outside-name (Fn [Int] Int))
+  (defn outside-name [r]
+    (do (when (= (Pointer.get reach-name r) 0)
+          (let [given (if (is-register r) (next (next (next (value (Pointer.get def-form r))))) 0)]
+            (Pointer.set! reach-name r
+                          (cond (/= given 0) given
+                                (is-register r) (name-node (ns-word r) 0)
+                                (name-node r 0)))))
+        (Pointer.get reach-name r)))
+
+  ; Two names can be of one C function.
+  (sig add-reached (Fn [Int] Unit))
+  (defn add-reached [r]
+    (let [i 0 name (outside-name r)]
+      (do (while (and (< i reach-count) (not (same-link name (Pointer.get reached i)))) (set! i (+ i 1)))
+          (when (= i reach-count)
+            (do (Pointer.set! reached i name) (set! reach-count (+ i 1)))))))
+
+  ; Whoever means r reaches what r does. A type stands for its drop function, and what it
+  ; provides for the type.
+  (sig reach (Fn [Int] Unit))
+  (defn reach [r]
+    (when (/= (Pointer.get reach-seen r) reach-stamp)
+      (do (Pointer.set! reach-seen r reach-stamp)
+          (cond (or (is-register r) (or (unsafe-machine r) (sym-is r "Pointer.at"))) (add-reached r)
+                (or (Pointer.get ns-value r) (/= (Pointer.get ns-typeform r) 0))
+                (let [i (Pointer.get use-first r)]
+                  (while (< i (Pointer.get use-end r))
+                    (do (reach (value (Pointer.get used-node i))) (set! i (+ i 1)))))
+                (>= (ns-member-of r) 0) (reach (ns-member-of r))
+                (or (/= (ns-classify r) f-call) (sym-is r "show")) ()
+                (set! reach-missing r)))))
+
+  ; ---------------------------------------------------------- raw memory
+  ;
+  ; A pointer can be to a device, whoever made it: it may come out of memory, or be null with an index that
+  ; is the address. So what counts is Pointer.get and Pointer.set! themselves, wherever the pointer
+  ; came from. They are raw memory, unless the form itself shows that it stays in memory of the program.
+  ;
+  ; Most of what follows a pointer only reads a C string, and most of those are literals. So of every
+  ; function this knows which parameters it does no more with than that. A call with literals there
+  ; is no raw memory.
+
+  (def all-raw 0x1000000000000000)     ; more than a C string that it was given
+  (def max-given 60)                   ; the parameters that have a bit
+  (def raw-use (static Int 20000))     ; by name: that, and a bit for each parameter that it reads as a C string
+  (def raw-fixed (static Bool 20000))  ; by name: that was not worked out here
+  (def is-head (static Bool 500000))   ; by node: it is the first in a list, so what is next to it is what it gets
+  (def let-value (static Int 500000))  ; by node that binds a local in a let: the value
+  (def let-use (static Int 500000))    ; and the text-use of that plus one, or 0 if nobody asked yet
+
+  ; What the forms do not say by themselves: which names are called, and what a local is.
+  (sig note-heads (Fn [Int] Unit))
+  (defn note-heads [first]
+    (let [n first]
+      (while (/= n 0)
+        (let [k (kind n) head (if (= k k-list) (value n) 0)]
+          (do (when (/= head 0) (Pointer.set! is-head head true))
+              (when (and (node-is head "let") (= (kind (next head)) k-arr)) (note-let (value (next head))))
+              (when (or (or (= k k-ref) (= k k-copy)) (or (= k k-list) (= k k-arr))) (note-heads (value n)))
+              (set! n (next n)))))))
+
+  (sig note-let (Fn [Int] Unit))
+  (defn note-let [first]
+    (let [b first]
+      (while (and (/= b 0) (/= (next b) 0))
+        (do (Pointer.set! let-value b (next b)) (set! b (next (next b)))))))
+
+  ; A local that is set! is not what it was bound to.
+  (sig note-changed (Fn [Int] Unit))
+  (defn note-changed [first]
+    (let [n first]
+      (while (/= n 0)
+        (let [k (kind n) head (if (= k k-list) (value n) 0)]
+          (do (when (and (node-is head "set!") (/= (next head) 0)) (Pointer.set! let-value (Pointer.get bound-by (next head)) 0))
+              (when (or (or (= k k-ref) (= k k-copy)) (or (= k k-list) (= k k-arr))) (note-changed (value n)))
+              (set! n (next n)))))))
+
+  ; What someone has to read, as nothing here can follow it: functions of the library that stay in a static
+  ; of their own at any index, and those that read a C string up to the 0 at its end. A program can
+  ; have functions with these names too, that are something else.
+  (sig read-before (Fn [Int] Int))
+  (defn read-before [q]
+    (cond (or (or (sym-is q "Int.format") (sym-is q "print-uint")) (or (sym-is q "print-float") (sym-is q "read-fd"))) 0
+          (or (sym-is q "cstr-length") (sym-is q "cstr-len")) 1
+          (sym-is q "String.append-cstr") 2
+          (sym-is q "cstr=") 3
+          -1))
+
+  (sig given-bit (Fn [Int] Int))
+  (defn given-bit [i] (if (< i max-given) (bit-shift-left 1 i) all-raw))
+
+  ; What it takes to read n as a C string, in a function with these parameters. 0 for a literal, or for a choice
+  ; between literals.
+  (sig text-use (Fn [Int Int] Int))
+  (defn text-use [n params]
+    (let [head (if (= (kind n) k-list) (value n) 0)]
+      (cond (= (kind n) k-str) 0
+            (= (kind n) k-sym) (local-use (Pointer.get bound-by n) params)
+            (or (node-is head "if") (node-is head "cond")) (choice-use (next head) params)
+            (or (node-is head "match") (node-is head "match-ref"))
+            (if (= (next head) 0) all-raw (choice-use (next (next head)) params))
+            all-raw)))
+
+  ; The same for the local that this node binds. 0 is no local.
+  (sig local-use (Fn [Int Int] Int))
+  (defn local-use [b params]
+    (let [p params i 0]
+      (if (and (/= b 0) (/= (Pointer.get let-value b) 0))
+        (do (when (= (Pointer.get let-use b) 0)
+              (Pointer.set! let-use b (+ (text-use (Pointer.get let-value b) params) 1)))
+            (- (Pointer.get let-use b) 1))
+        (do (while (and (/= p 0) (/= p b)) (do (set! p (next p)) (set! i (+ i 1))))
+            (if (or (= b 0) (= p 0)) all-raw (given-bit i))))))
+
+  ; The same for all of test, value, test, value, ... with maybe a value at the end.
+  (sig choice-use (Fn [Int Int] Int))
+  (defn choice-use [first params]
+    (let [n first all (if (= first 0) all-raw 0)]
+      (do (while (/= n 0)
+            (let [v (if (= (next n) 0) n (next n))]
+              (do (set! all (bit-or all (text-use v params))) (set! n (next v)))))
+          all)))
+
+  ; Does (Pointer.get p i ...), with that word in node n, stay inside a static? No static can be set!.
+  (sig is-inside (Fn [Int] Bool))
+  (defn is-inside [n]
+    (let [p (next n) i (next p)
+          f (if (and (= (kind p) k-sym) (= (Pointer.get bound-by p) 0)) (Pointer.get def-form (value p)) 0)
+          v (if (and (> f 0) (node-is (value f) "def")) (next (next (value f))) 0)
+          size (if (and (= (kind v) k-list) (node-is (value v) "static")) (next (next (value v))) 0)]
+      (and (and (/= size 0) (= (kind size) k-int))
+           (and (= (kind i) k-int) (and (>= (value i) 0) (< (value i) (value size)))))))
+
+  ; What a function with these parameters does by the name in node n. What has a name of its own
+  ; in the answer is not asked: C, and the volatile ones.
+  (sig name-use (Fn [Int Int] Int))
+  (defn name-use [n params]
+    (let [s (value n) t (if (or (Pointer.get ns-value s) (/= (Pointer.get ns-typeform s) 0)) s (ns-member-of s))
+          use (if (< t 0) 0 (Pointer.get raw-use t)) a (next n) i 0 all 0]
+      (cond (or (sym-is s "Pointer.get") (sym-is s "Pointer.set!")) (if (is-inside n) 0 all-raw)
+            (= use 0) 0
+            (or (>= use all-raw) (not (Pointer.get is-head n))) all-raw
+            (do (while (/= use 0)
+                  (do (when (= (bit-and use 1) 1) (set! all (bit-or all (if (= a 0) all-raw (text-use a params)))))
+                      (set! use (bit-shift-right use 1))
+                      (set! a (next a))))
+                all))))
+
+  ; Fill raw-use. What a function does can depend on itself, so until nothing changes.
+  (sig find-raw (Fn [] Unit))
+  (defn find-raw []
+    (let [i 0 more true]
+      (do (note-heads top-first)
+          (note-changed top-first)
+          (while (< i name-count)
+            (let [q (Pointer.get names i) f (Pointer.get def-form q) known (read-before q)]
+              (do (when (and (>= known 0) (and (> f 0) (> (std-part (/ (line-of f) line-base)) 0)))
+                    (do (Pointer.set! raw-use q known) (Pointer.set! raw-fixed q true)))
+                  (set! i (+ i 1)))))
+          (while more
+            (do (set! more false)
+                (set! i 0)
+                (while (< i used-count)
+                  (let [f (Pointer.get used-in i) q (used-by f) args (next (next (value f)))]
+                    (do (when (and (>= q 0) (not (Pointer.get raw-fixed q)))
+                          (let [params (if (and (node-is (value f) "defn") (= (kind args) k-arr)) (value args) 0)
+                                before (Pointer.get raw-use q)
+                                now (bit-or before (name-use (Pointer.get used-node i) params))]
+                            (when (/= now before) (do (Pointer.set! raw-use q now) (set! more true)))))
+                        (set! i (+ i 1))))))))))
+
+  ; ---------------------------------------------------------- what it is given
+
+  ; Can a value of type x bring code along: a function, or a drop function? A type variable
+  ; can stand for either. The ones of a deftype are filled in where it is used.
+  (def brings-seen (static Int 10000))
+  (sig brings (Fn [Int Bool] Bool))
+  (defn brings [x inside]
+    (let [t (tm-find x) k (tm-kind-of t) i 0 found false]
+      (cond (or (is-var t) (= k tk-gen)) (not inside)
+            (= k ty-fn) true
+            (or (= k ty-ptr) (or (= k ty-ref) (= k ty-array))) (brings (tm-arg t) inside)
+            (is-data-kind k)
+            (do (while (and (not found) (< i (tm-params t)))
+                  (do (set! found (brings (tm-param t i) inside)) (set! i (+ i 1))))
+                (or found (brings-field (def-of t))))
+            false)))
+
+  (sig brings-field (Fn [Int] Bool))
+  (defn brings-field [d]
+    (let [f (Pointer.get type-field d) end (+ f (Pointer.get type-fields d)) found (has-drop d)]
+      (if (= (Pointer.get brings-seen d) reach-stamp)
+        false
+        (do (Pointer.set! brings-seen d reach-stamp)
+            (while (and (not found) (< f end))
+              (do (set! found (brings (Pointer.get field-type f) true)) (set! f (+ f 1))))
+            found))))
+
+  ; Can the caller of function q give it code to run? If the type is not known: whatever it takes.
+  (sig is-given (Fn [Int] Bool))
+  (defn is-given [q]
+    (let [i (Pointer.get sym-fn q) p 0 params (next (next (value (Pointer.get def-form q))))
+          found (and (not (is-known q)) (/= (value params) 0))
+          t (if (Pointer.get fn-generic i) (tm-find (Pointer.get fn-scheme i)) (Pointer.get sym-type q))]
+      (do (while (and (and (is-known q) (not found)) (< p (tm-params t)))
+            (do (set! found (brings (tm-param t p) false)) (set! p (+ p 1))))
+          found)))
+
+  (sig emit-comma (Fn [Int] Unit))
+  (defn emit-comma [first] (when (> out-len first) (emit ", ")))
+
+  (sig emit-reach (Fn [Int] Unit))
+  (defn emit-reach [q]
+    (do (set! reach-stamp (+ reach-stamp 1))
+        (set! reach-count 0)
+        (set! reach-missing -1)
+        (reach q)
+        (emit "  reaches ")
+        (let [first out-len i 0]
+          (do (while (< i reach-count)
+                (do (emit-comma first)
+                    (emit-source (value (Pointer.get reached i)) (Pointer.get node-len (Pointer.get reached i)))
+                    (set! i (+ i 1))))
+              (when (/= (Pointer.get raw-use q) 0)
+                (do (emit-comma first)
+                    (emit (if (>= (Pointer.get raw-use q) all-raw) "raw memory" "a C string that it is given"))))
+              (when (is-given q) (do (emit-comma first) (emit "what it is given")))
+              (when (>= reach-missing 0)
+                (do (emit-comma first) (emit "unknown: ") (emit-sym reach-missing) (emit " is not defined")))
+              (when (= out-len first) (emit "nothing"))))
+        (put \newline)))
+
+  ; ---------------------------------------------------------- the answer
+
+  (sig emit-entry (Fn [Int] Unit))
+  (defn emit-entry [q]
+    (let [f (Pointer.get def-form q)]
+      (if (< f 0)
+        (do (emit (built-in (- -1 f))) (emit "\n  built in\n"))
+        (do (emit-what q f)
+            (emit "  ")
+            (emit-place (line-of f))
+            (when (> (Pointer.get ns-private q) 0) (emit (if (Pointer.get ns-opaque q) ", opaque" ", private")))
+            (put \newline)
+            (emit-comment q f)
+            (when (and expanded (or (node-is (value f) "defn") (node-is (value f) "register"))) (emit-reach q))))))
+
+  ; ---------------------------------------------------------- nothing fits
+
+  (def max-word 64)
+  (def row (static Int 65))
+  (sig lower-case (Fn [Int] Int))
+  (defn lower-case [at]
+    (let [c (Byte.to-int (Pointer.get src at))] (if (and (>= c 65) (<= c 90)) (+ c 32) c)))
+  (sig least (Fn [Int Int] Int))
+  (defn least [a b] (if (< a b) a b))
+
+  ; How many characters to add, take out or change to make b out of a. Upper case or not is the same.
+  (sig distance (Fn [Int Int Int Int] Int))
+  (defn distance [a alen b blen]
+    (let [i 0 j 0 corner 0 above 0]
+      (do (while (<= j blen) (do (Pointer.set! row j j) (set! j (+ j 1))))
+          (while (< i alen)
+            (do (set! corner i)
+                (Pointer.set! row 0 (+ i 1))
+                (set! j 1)
+                (while (<= j blen)
+                  (do (set! above (Pointer.get row j))
+                      (Pointer.set! row j
+                                    (least (+ (least above (Pointer.get row (- j 1))) 1)
+                                           (+ corner (if (= (lower-case (+ a i)) (lower-case (+ b (- j 1)))) 0 1))))
+                      (set! corner above)
+                      (set! j (+ j 1))))
+                (set! i (+ i 1))))
+          (Pointer.get row blen))))
+
+  ; Is b in a?
+  (sig contains (Fn [Int Int Int Int] Bool))
+  (defn contains [a alen b blen]
+    (let [i 0]
+      (do (while (and (<= (+ i blen) alen) (not (same-bytes (Pointer.add src (+ a i)) (Pointer.add src b) blen)))
+            (set! i (+ i 1)))
+          (<= (+ i blen) alen))))
+
+  ; The last word of a pattern without a dot or a star in it: that is what to look for.
+  (def word 0)
+  (def word-len 0)
+  (sig find-word (Fn [Int Int] Unit))
+  (defn find-word [p last]
+    (let [at p]
+      (do (set! word p)
+          (set! word-len 0)
+          (while (< at last)
+            (let [start at]
+              (do (while (and (< at last) (not (or (= (Pointer.get src at) \.) (= (Pointer.get src at) \*))))
+                    (set! at (+ at 1)))
+                  (when (> at start) (do (set! word start) (set! word-len (- at start))))
+                  (set! at (+ at 1))))))))
+
+  ; How close is name q to the pattern from p up to `last`? 0: without the modules around it, it
+  ; fits. Then: a part of it looks like that word. 4 or more is something else.
+  (sig score (Fn [Int Int Int] Int))
+  (defn score [q p last]
+    (let [off (Pointer.get sym-off q) end (+ off (Pointer.get sym-len q)) best 9]
+      (do (while (< off end)
+            (let [stop off]
+              (do (when (is-meant q off p last) (set! best 0))
+                  (while (and (< stop end) (/= (Pointer.get src stop) \.)) (set! stop (+ stop 1)))
+                  (let [len (- stop off)]
+                    (when (and (and (> len 0) (<= len max-word)) (and (> word-len 0) (<= word-len max-word)))
+                      (let [d (distance word word-len off len)]
+                        (set! best (least best
+                                          (cond (= d 0) 0
+                                                (and (> word-len 2) (contains off len word word-len)) 1
+                                                (and (<= d 2) (<= (* d 2) word-len)) (+ d 1)
+                                                9))))))
+                  (set! off (+ stop 1)))))
+          best)))
+
+  ; Say that nothing fits pattern i, and which names are the closest to it.
+  (sig emit-missing (Fn [Int] Unit))
+  (defn emit-missing [i]
+    (let [p (Pointer.get pattern i) last (Pointer.get pattern-end i) level 0 count 0 n 0]
+      (do (emit "slarp: nothing here is called ")
+          (emit-source p (- last p))
+          (find-word p last)
+          (while (< level 4)
+            (do (set! n 0)
+                (while (and (< n name-count) (< count 5))
+                  (do (when (= (score (Pointer.get names n) p last) level)
+                        (do (emit (if (= count 0) ". Close: " ", "))
+                            (emit-sym (Pointer.get names n))
+                            (set! count (+ count 1))))
+                      (set! n (+ n 1))))
+                (set! level (if (> count 0) 4 (+ level 1)))))
+          (put \newline))))
+
+  ; ---------------------------------------------------------- the answer to slarp look
+
+  ; `done` says whether the compiler has seen all of the program. If not, it stopped at an
+  ; error, and has said which. Exit code 3 is for slarp.slarp: a pattern that nothing fits.
+  (sig look (Fn [Bool] Unit))
+  (defn look [done]
+    (let [i 0 missing false found false]
+      (do (set! asked for-program) ; or an error in here would come back to it
+          (set! to-body false)
+          (set! out-len 0)
+          (read-patterns)
+          (note-forms)
+          (note-macros)
+          (note-built-in)
+          (note-uses)
+          (when expanded (find-raw))
+          (while (< i name-count)
+            (do (when (is-wanted (Pointer.get names i))
+                  (do (set! found true) (emit-entry (Pointer.get names i))))
+                (set! i (+ i 1))))
+          (write-all 1 out out-len)
+          (set! to-body true)
+          (set! body-len 0)
+          (when (and found (not done))
+            (emit "slarp: because of this error, some types or what a function reaches can be missing here\n"))
+          (set! i 0)
+          (while (< i expression-count)
+            (do (when (not (Pointer.get fitted i)) (do (set! missing true) (emit-missing i)))
+                (set! i (+ i 1))))
+          (write-all 2 body body-len)
+          (sys-exit (if missing 3 0))))))

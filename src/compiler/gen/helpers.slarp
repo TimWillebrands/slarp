@@ -1,7 +1,7 @@
 ; The functions that the compiler writes itself: drop, copy, and the strings.
 (defmodule Gen.Helpers
-  (use Tables Output Diagnostics Nodes Types Instructions Layout Drops Closures)
-  (private emit-drop-fn emit-copy-array emit-copy-fn unescape)
+  (use Tables Output Diagnostics Nodes Source Types Instructions Layout Drops Closures)
+  (private emit-drop-fn emit-copy-array emit-copy-fn unescape emit-trap-function)
 
   ; Every managed type t gets .drop<t> and .copy<t>, which take a pointer to the
   ; value. For a sum both look at the tag: only the fields of that variant exist.
@@ -43,9 +43,8 @@
     (let [et (ty-arg t) ptr (make-type ty-ptr et) array (emit-load p t)
           data (emit-extract array 0 ptr) len (emit-extract array 1 t-int)
           bytes (emit-binary t-int "arith.muli" "" len (emit-size et))
-          new (fresh ptr)]
+          new (emit-alloc bytes 0 ptr)]
       (do
-        (emit "func.call @\".alloc\"(") (emit-val bytes) (emit ") : (i64) -> !llvm.ptr\n")
         (let [i (emit-for-elements len)]
           (do (emit-store (emit-copy (emit-element data i et ptr) et) (emit-element new i et ptr))
               (emit "  }\n")))
@@ -81,7 +80,7 @@
         (when (or (< alloc 0) (< dealloc 0))
           (die first-array-line "Array needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)"))
         ; Null for 0 bytes, trap when out of memory.
-        (emit "func.func private @\".alloc\"(%n: i64) -> !llvm.ptr") (emit-internal)
+        (emit "func.func private @\".alloc\"(%n: i64, %line: i64) -> !llvm.ptr") (emit-internal)
         (emit "  %zero = arith.constant 0 : i64
   %null = llvm.mlir.zero : !llvm.ptr
   %empty = arith.cmpi eq, %n, %zero : i64
@@ -91,7 +90,7 @@
     %p = func.call ") (emit-link alloc) (emit "(%n) : (i64) -> !llvm.ptr
     %failed = llvm.icmp \"eq\" %p, %null : !llvm.ptr
     scf.if %failed {
-") (emit-trap trap-memory) (emit "    }
+") (emit-trap trap-memory "%n, %zero, %line") (emit "    }
     scf.yield %p : !llvm.ptr
   }
   func.return %r : !llvm.ptr
@@ -107,21 +106,21 @@
 }
 ")
         ; Address of an element, trap when out of bounds.
-        (emit "func.func private @\".nth\"(%a: !llvm.ptr, %i: i64, %size: i64) -> !llvm.ptr")
+        (emit "func.func private @\".nth\"(%a: !llvm.ptr, %i: i64, %size: i64, %line: i64) -> !llvm.ptr")
         (emit-internal)
         (emit "  %array = llvm.load %a : !llvm.ptr -> !llvm.struct<(ptr, i64, i64)>
   %data = llvm.extractvalue %array[0] : !llvm.struct<(ptr, i64, i64)>
   %len = llvm.extractvalue %array[1] : !llvm.struct<(ptr, i64, i64)>
   %bad = arith.cmpi uge, %i, %len : i64
   scf.if %bad {
-") (emit-trap trap-index) (emit "  }
+") (emit-trap trap-index "%i, %len, %line") (emit "  }
   %offset = arith.muli %i, %size : i64
   %p = llvm.getelementptr %data[%offset] : (!llvm.ptr, i64) -> !llvm.ptr, i8
   func.return %p : !llvm.ptr
 }
 ")
         ; Make room for one more element.
-        (emit "func.func private @\".grow\"(%a: !llvm.struct<(ptr, i64, i64)>, %size: i64) -> !llvm.struct<(ptr, i64, i64)>")
+        (emit "func.func private @\".grow\"(%a: !llvm.struct<(ptr, i64, i64)>, %size: i64, %line: i64) -> !llvm.struct<(ptr, i64, i64)>")
         (emit-internal)
         (emit "  %data = llvm.extractvalue %a[0] : !llvm.struct<(ptr, i64, i64)>
   %len = llvm.extractvalue %a[1] : !llvm.struct<(ptr, i64, i64)>
@@ -132,7 +131,7 @@
     %double = arith.addi %cap, %cap : i64
     %new_cap = arith.maxsi %double, %min : i64
     %bytes = arith.muli %new_cap, %size : i64
-    %new = func.call @\".alloc\"(%bytes) : (i64) -> !llvm.ptr
+    %new = func.call @\".alloc\"(%bytes, %line) : (i64, i64) -> !llvm.ptr
     %used = arith.muli %len, %size : i64
     \"llvm.intr.memcpy\"(%new, %data, %used) <{isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i64) -> ()
     func.call @\".free\"(%data) : (!llvm.ptr) -> ()
@@ -145,6 +144,32 @@
   func.return %r : !llvm.struct<(ptr, i64, i64)>
 }
 "))))
+
+  ; What the program does when it stops, one function for each reason that is in it. It says so on
+  ; stderr: os_stopped is in runtime/, and gets the names of the files too, each ending in a 0.
+  (sig emit-trap-function (Fn [Int] Unit))
+  (defn emit-trap-function [why]
+    (do (emit "func.func private @\".trap") (emit-int why) (emit "\"(%a: i64, %b: i64, %line: i64)") (emit-internal)
+        (emit "  %why = arith.constant ") (emit-int why)
+        (emit " : i64
+  %files = llvm.mlir.addressof @\".files\" : !llvm.ptr
+  func.call @\"os_stopped\"(%why, %a, %b, %line, %files) : (i64, i64, i64, i64, !llvm.ptr) -> ()
+  func.return
+}
+")))
+  (sig emit-trap-functions (Fn [] Unit))
+  (defn emit-trap-functions []
+    (let [why 1 any false file 0]
+      (do (while (<= why trap-never)
+            (do (when (Pointer.get trap-used why) (do (emit-trap-function why) (set! any true))) (set! why (+ why 1))))
+          (when any
+            (do (emit "func.func private @\"os_stopped\"(i64, i64, i64, i64, !llvm.ptr) -> ()\n")
+                (emit "llvm.mlir.global internal constant @\".files\"(\"")
+                (while (< file file-count)
+                  (let [off (text-begin)]
+                    (do (text-file file) (emit-escaped-source off (- src-len off)) (emit "\\00") (text-drop off)
+                        (set! file (+ file 1)))))
+                (emit "\")\n"))))))
 
   (sig emit-type-functions (Fn [] Unit))
   (defn emit-type-functions []

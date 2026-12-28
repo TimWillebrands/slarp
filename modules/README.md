@@ -11,7 +11,7 @@ Slarp to use in more than one program: ciphers, a network, JSON. The programs in
 ```
 
 That prints `ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad`. Each file includes what it needs itself, except `std.slarp`. The file says
-what its functions do, and has their types.
+what its functions do, and has their types. `./slarp look modules/json.slarp 'Json.*'` prints both.
 
 | File | Modules | What |
 | --- | --- | --- |

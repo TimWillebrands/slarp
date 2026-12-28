@@ -1,0 +1,269 @@
+; All the errors of a program, one for each function that has one. An error ends the compiler: see Broken. So this
+; compiles the program again and again, each time without the functions that had an error before, until there is
+; nothing new. Every round is a process of its own, that starts with empty tables. A program that is right takes one.
+;
+; For slarp.slarp and tests/batch.slarp. It wants slarpc.slarp and std/cmd.slarp in front of it.
+(defmodule Rounds
+  (use Output)
+  (private said-limit spare max-found found-count index-at node-at start-at end-at blames-at hidden max-shown order
+           begins-at number-at number-end blames share-blame follows hide arrange is-known is-said same-text note-error
+           read-round one-round)
+
+  (register sys-lseek (Fn [Int Int Int] Int) "lseek")
+
+  (sig fatal-name (Fn [(Ptr Byte) (Ptr Byte)] Unit))
+  (defn fatal-name [msg name]
+    (do (sys-write 2 msg (str-len msg)) (sys-write 2 name (str-len name)) (fatal "\n")))
+
+  (sig ends-in (Fn [(Ptr Byte) (Ptr Byte)] Bool))
+  (defn ends-in [s end]
+    (let [at (- (str-len s) (str-len end))]
+      (and (>= at 0) (cstr= (Pointer.add s at) end))))
+
+  (sig open-source (Fn [(Ptr Byte)] Int))
+  (defn open-source [path]
+    (let [fd (file-open path)]
+      (do (when (< fd 0) (fatal-name "slarp: cannot read " path))
+          fd)))
+
+  (def time-limit 0) ; how many seconds one round can take, or 0
+
+  ; Compile the source on file descriptor `in`, or if that is -1 the file `path`, in
+  ; another process, so that it can give up at any time and so that its tables are gone
+  ; afterwards. All it has to say goes to `err`. Without a path, SLARP_FILE stays what it is.
+  (sig start-compile (Fn [Int Int Int (Ptr Byte)] Int))
+  (defn start-compile [in out err path]
+    (let [pid (cmd-int (os-fork))]
+      (do (when (< pid 0) (fatal "slarp: cannot fork\n"))
+          (when (= pid 0)
+            (do (cmd-streams in out err)
+                (os-alarm time-limit)
+                (when (< in 0)
+                  (do (when (ends-in path ".mlir")
+                        (fatal-name "slarp: this is MLIR, only Slarp can be asked about: " path))
+                      (os-dup2 (open-source path) 0)
+                      ()))
+                (when (/= (str-len path) 0) (do (os-setenv "SLARP_FILE" path 1) ()))
+                (compile)
+                (sys-exit 0)))
+          pid)))
+
+  ; ---------------------------------------------------------- what was said
+
+  (def said-limit 1048576)
+  (def said (static Byte 1048576)) ; all rounds one after another
+  (def said-len 0)
+  (def spare (static Byte 4096))
+
+  ; The errors, in the order that they were found.
+  (def max-found 21)                ; one more than Broken.max-broken
+  (def found-count 0)
+  (def index-at (static Int 21))    ; which of the top-level forms it is in
+  (def node-at (static Int 21))     ; and the node of that
+  (def start-at (static Int 21))    ; the text, in said
+  (def end-at (static Int 21))
+  (def blames-at (static Int 21))   ; what it can be the fault of, as numbers in said from here up to start-at
+  (def hidden (static Bool 21))     ; it can be a consequence
+
+  ; Those to show, in the order of the program.
+  (def max-shown 10)
+  (def error-count 0)
+  (def order (static Int 21))
+  (def more false)                  ; there may be others
+
+  (sig error-start (Fn [Int] Int))
+  (defn error-start [i] (Pointer.get start-at (Pointer.get order i)))
+  (sig error-end (Fn [Int] Int))
+  (defn error-end [i] (Pointer.get end-at (Pointer.get order i)))
+
+  ; ---------------------------------------------------------- one round
+
+  ; Read all there is from fd. What does not fit is lost.
+  (sig read-round (Fn [Int] Unit))
+  (defn read-round [fd]
+    (let [n 1]
+      (while (> n 0)
+        (if (< said-len said-limit)
+          (do (set! n (sys-read fd (Pointer.add said said-len) (- said-limit said-len)))
+              (when (> n 0) (set! said-len (+ said-len n))))
+          (set! n (sys-read fd spare 4096))))))
+
+  ; Returns the exit code.
+  (sig one-round (Fn [Int Int (Ptr Byte)] Int))
+  (defn one-round [in out path]
+    (do (pipe-open)
+        (let [pid (start-compile in out pipe-in path)]
+          (do (os-close pipe-in)
+              (read-round pipe-out)
+              (os-close pipe-out)
+              (cmd-wait pid)))))
+
+  ; ---------------------------------------------------------- the error of a round
+
+  ; Where the compiler says where the error is, from `from` on: see Diagnostics.tell-where. Or -1.
+  (sig begins-at (Fn [Int] Int))
+  (defn begins-at [from]
+    (let [i from]
+      (do (while (and (< i said-len) (/= (Pointer.get said i) (Int.to-byte 0))) (set! i (+ i 1)))
+          (if (= i said-len) -1 i))))
+
+  (def number-end 0) ; behind the number that number-at read, and what comes after that
+  (sig number-at (Fn [Int] Int))
+  (defn number-at [from]
+    (let [minus (= (Pointer.get said from) \-) i (if minus (+ from 1) from) n 0]
+      (do (while (and (>= (Pointer.get said i) \0) (<= (Pointer.get said i) \9))
+            (do (set! n (+ (* n 10) (- (Byte.to-int (Pointer.get said i)) 48))) (set! i (+ i 1))))
+          (set! number-end (+ i 1))
+          (if minus (- 0 n) n))))
+
+  ; Is node f one of what error e can be the fault of?
+  (sig blames (Fn [Int Int] Bool))
+  (defn blames [e f]
+    (let [i (Pointer.get blames-at e) found false]
+      (do (while (< i (Pointer.get start-at e))
+            (do (when (= (number-at i) f) (set! found true)) (set! i number-end)))
+          found)))
+
+  ; Can errors a and b be the fault of the same function or macro? A 0 is for one that can be the fault of anything.
+  (sig share-blame (Fn [Int Int] Bool))
+  (defn share-blame [a b]
+    (let [i (Pointer.get blames-at a) found false]
+      (do (while (< i (Pointer.get start-at a))
+            (let [f (number-at i) after number-end]
+              (do (when (blames b f) (set! found true)) (set! i after))))
+          found)))
+
+  ; Can error e follow from the one that error i is about?
+  (sig follows (Fn [Int Int] Bool))
+  (defn follows [e i] (blames e (Pointer.get node-at i)))
+
+  ; Hide what can follow from another error: one that can be the fault of a function that has an error itself, and all
+  ; but the first of those that can be the fault of one function or macro. If two can follow from each other, the first
+  ; stays. If two functions have the same error at one line, it is said once. The very first is what the compiler said
+  ; when it stopped at one error, and that is always said.
+  (sig hide (Fn [] Unit))
+  (defn hide []
+    (let [e 1]
+      (while (< e found-count)
+        (let [i 0 hide-it (is-said e)]
+          (do (while (< i found-count)
+                (do (when (or (and (/= i e) (and (follows e i) (or (< i e) (not (follows i e)))))
+                              (or (and (= i 0) (follows 0 e))
+                                  (and (< i e) (and (not (Pointer.get hidden i)) (share-blame e i)))))
+                      (set! hide-it true))
+                    (set! i (+ i 1))))
+              (Pointer.set! hidden e hide-it)
+              (when hide-it (set! more true))
+              (set! e (+ e 1)))))))
+
+  ; Put those that are left in the order of the program. What is not in a form goes last.
+  (sig arrange (Fn [] Unit))
+  (defn arrange []
+    (let [e 0]
+      (do (set! error-count 0)
+          (while (< e found-count)
+            (let [i error-count index (Pointer.get index-at e)]
+              (do (when (not (Pointer.get hidden e))
+                    (do (while (and (and (> i 0) (>= index 0))
+                                    (let [before (Pointer.get index-at (Pointer.get order (- i 1)))]
+                                      (or (< before 0) (> before index))))
+                          (do (Pointer.set! order i (Pointer.get order (- i 1))) (set! i (- i 1))))
+                        (Pointer.set! order i e)
+                        (set! error-count (+ error-count 1))))
+                  (set! e (+ e 1))))))))
+
+  ; Was there an error in the function of error e before? It was left out since, so that cannot be. If it is, this
+  ; would go on for ever.
+  (sig is-known (Fn [Int] Bool))
+  (defn is-known [e]
+    (let [i 0 known false]
+      (do (while (< i e)
+            (do (when (and (>= (Pointer.get index-at e) 0) (= (Pointer.get index-at i) (Pointer.get index-at e))) (set! known true))
+                (set! i (+ i 1))))
+          known)))
+
+  ; Is it, to the letter, what an error before it says?
+  (sig is-said (Fn [Int] Bool))
+  (defn is-said [e]
+    (let [i 0 found false]
+      (do (while (< i e) (do (when (same-text i e) (set! found true)) (set! i (+ i 1))))
+          found)))
+
+  (sig same-text (Fn [Int Int] Bool))
+  (defn same-text [a b]
+    (let [i (Pointer.get start-at a) j (Pointer.get start-at b) end (Pointer.get end-at a)]
+      (do (while (and (< i end) (and (< j said-len) (= (Pointer.get said i) (Pointer.get said j))))
+            (do (set! i (+ i 1)) (set! j (+ j 1))))
+          (and (= i end) (= j (Pointer.get end-at b))))))
+
+  ; The error that is told from `from` on. Returns whether there is a reason to go on without the function that it is in.
+  (sig note-error (Fn [Int] Bool))
+  (defn note-error [from]
+    (let [e found-count index (number-at (+ from 1)) node (number-at number-end) how (number-at number-end) start number-end]
+      (do (Pointer.set! index-at e index)
+          (Pointer.set! node-at e node)
+          (Pointer.set! blames-at e start)
+          (while (and (< start said-len) (/= (Pointer.get said (- start 1)) \newline)) (do (number-at start) (set! start number-end)))
+          (Pointer.set! start-at e start)
+          (Pointer.set! end-at e said-len)
+          (when (= how Broken.ends) (set! more true))
+          (if (is-known e)
+            (do (set! more true) false)
+            (do (set! found-count (+ e 1))
+                (hide)
+                (arrange)
+                (cond (> error-count max-shown)
+                      (do (set! found-count e) (hide) (arrange) (set! more true) false)
+                      (or (= how Broken.ends) (= how Broken.ends-apart)) false
+                      (= Broken.broken-count Broken.max-broken) (do (set! more true) false)
+                      (do (Pointer.set! Broken.broken-index Broken.broken-count index)
+                          (set! Broken.broken-count (+ Broken.broken-count 1))
+                          true)))))))
+
+  ; ---------------------------------------------------------- all of them
+
+  ; Compile `path`, or what is on `in`, and give the exit code. What the compiler said is in `said` then, up to
+  ; notes-end, and after that the errors: from error-start to error-end. With `all`, those of every function. Source
+  ; that can be read only once, as from a pipe, has one round.
+  (def notes-end 0)
+  (sig run (Fn [Int Int (Ptr Byte) Bool] Int))
+  (defn run [in out path all]
+    (let [begin (if (< in 0) -1 (sys-lseek in 0 1)) code 0 round 0 going true]
+      (do (set! said-len 0)
+          (set! found-count 0)
+          (set! error-count 0)
+          (set! more false)
+          (set! Broken.telling all)
+          (while going
+            (let [mark (do (when (> round 0) (do (sys-lseek in begin 0) ())) said-len)
+                  now (one-round in out path) from (begins-at mark)]
+              (do (when (= round 0) (do (set! code now) (set! notes-end (if (< from 0) said-len from))))
+                  (set! going false)
+                  (cond (and (= now 1) (>= from 0))
+                        (do (set! going (note-error from))
+                            ; it cannot be read again
+                            (when (and going (< begin 0)) (do (set! more true) (set! going false))))
+                        (= round 0) ()
+                        ; There was something that it did not look for, or it ran into something else, such as a table that is
+                        ; full. That was not about this program as it is.
+                        (when (or (/= now Broken.round-done) (/= said-len mark)) (do (set! more true) (set! said-len mark))))
+                  (set! round (+ round 1)))))
+          (set! Broken.telling false)
+          (set! Broken.broken-count 0)
+          code)))
+
+  (sig say (Fn [Int Int] Unit))
+  ; Nothing is not written: if nobody reads stderr, also that would end this by signal 13.
+  (defn say [from to] (when (> to from) (do (sys-write 2 (Pointer.add said from) (- to from)) ())))
+  (sig more-text (Fn [] (Ptr Byte)))
+  (defn more-text [] "slarp: there may be errors in more functions than these\n")
+  (sig say-more (Fn [] Unit))
+  (defn say-more [] (when more (do (sys-write 2 (more-text) (str-len (more-text))) ())))
+
+  ; What a compiler says that has nothing to add from docs/errors.md.
+  (sig say-all (Fn [] Unit))
+  (defn say-all []
+    (let [i 0]
+      (do (say 0 notes-end)
+          (while (< i error-count) (do (say (error-start i) (error-end i)) (set! i (+ i 1))))
+          (say-more)))))

@@ -79,7 +79,7 @@ A module that needs none of this has no imports.
 
 ## When it stops
 
-A bad index, no memory left, a division by zero in [safe code](safe-code.md) and a stack that is full stop the module with a trap. JavaScript
+A bad index, no memory left, a division by zero and a stack that is full stop the module with a trap, without the message that a program [has elsewhere](errors.md#when-it-runs). JavaScript
 gets that as a `WebAssembly.RuntimeError`, or as a `RangeError` if calls went too deep. The function did not get to its end then, and nothing was dropped. So after a trap, or an `exit` that threw, make a new instance.
 
 ## What is different

@@ -1,7 +1,7 @@
 ; Code for structs, sums and match.
 (defmodule Gen.Data
-  (use Tables Diagnostics Nodes Types Infer.Terms Infer.Errors Instructions Scope Ownership
-       Drops Expressions Arrays Layout)
+  (use Tables Output Diagnostics Broken Nodes Types Infer.Terms Infer.Errors Instructions Scope Ownership
+       Drops Lifetimes Facts Near Expressions Arrays Layout)
   (private field-index gen-construct gen-field gen-set-field gen-set-field-ref shape-of
            pattern-variant bind-pattern gen-case gen-cases)
 
@@ -73,7 +73,7 @@
       (do
         (arity n len)
         (while (/= a 0)
-          (do (push-arg (gen-as a (Pointer.get field-type (+ f (- arg-count base))) (line-of n)))
+          (do (push-arg (gen-as a (Pointer.get field-type (+ f (- arg-count base))) n) a)
               (set! a (next a))))
         (if (= (ty-kind t) ty-sum)
           (absorb-args (emit-sum t variant base) base)
@@ -88,7 +88,7 @@
   (sig gen-field (Fn [Int Int Int Int] Int))
   (defn gen-field [n t f a]
     (do (arity n 1)
-        (let [r (gen-as a (make-type ty-ref t) (line-of n))
+        (let [r (gen-as a (make-type ty-ref t) n)
               v (emit-member r t (field-index t f) (make-type ty-ref (Pointer.get field-type f)))]
           (do (borrow-from v r) v))))
 
@@ -98,8 +98,8 @@
     (do (arity n 2)
         (let [ft (Pointer.get field-type f)
               base arg-count
-              v (push-arg (gen-as a t (line-of n)))
-              x (push-arg (gen-as (next a) ft (line-of n)))
+              v (push-arg (gen-as a t n) a)
+              x (push-arg (gen-as (next a) ft n) (next a))
               slot (spill v)
               p (emit-member slot t (field-index t f) (make-type ty-ref ft))]
           (do (emit-drop p ft) (emit-store x p) (absorb-args (emit-load slot t) base)))))
@@ -110,8 +110,8 @@
     (do (arity n 2)
         (check-in-place n (Pointer.get field-type f))
         (let [base arg-count
-              r (push-arg (gen-as a (make-type ty-ref t) (line-of n)))
-              x (gen-as (next a) (Pointer.get field-type f) (line-of n))]
+              r (push-arg (gen-as a (make-type ty-ref t) n) a)
+              x (gen-as (next a) (Pointer.get field-type f) n)]
           (do (emit-store x (emit-member r t (field-index t f) (type-of r)))
               (set! arg-count base)
               0))))
@@ -135,7 +135,7 @@
             (>= field 0) (gen-field n t field a)
             (>= set 0) (gen-set-field n t set a)
             (>= set-ref 0) (gen-set-field-ref n t set-ref a)
-            (do (die-sym (line-of n) "unknown function" s) 0))))
+            (do (die-unknown n "unknown function" s to-call) 0))))
 
   ; The type that has the variants of t: t itself, or while it is an open term its
   ; definition.
@@ -157,7 +157,12 @@
   (defn pattern-variant [p t]
     (let [variant (find-pattern p t)]
       (do
-        (when (< variant 0) (die-type (line-of p) "not a pattern for " t))
+        (when (< variant 0)
+          (do (error-begin (line-of p))
+              (emit "not a pattern for ") (emit-term t)
+              (note-form p)
+              (note-near-variant p (def-of t))
+              (error-end)))
         (arity p (Pointer.get variant-fields variant))
         variant)))
 
@@ -166,7 +171,7 @@
     (let [i (Pointer.get type-variant (shape-of t))
           end (+ i (Pointer.get type-variants (shape-of t)))]
       (do
-        (when (or (= cases 0) (/= (mod (chain-len cases) 2) 0)) (die (line-of n) "bad match"))
+        (when (or (= cases 0) (/= (mod (chain-len cases) 2) 0)) (die-in n "bad match"))
         (while (< i end)
           (let [c cases covered false]
             (do
@@ -175,7 +180,12 @@
                       (set! covered true))
                     (set! c (next (next c)))))
               (when (not covered)
-                (die-sym (line-of n) "match does not cover" (Pointer.get variant-sym i)))
+                (do (error-begin (line-of n))
+                    (emit "match does not cover: ") (emit-sym (Pointer.get variant-sym i))
+                    (note-form n)
+                    (note-missing-case n t i)
+                    (set! at-part only-form)
+                    (error-end)))
               (set! i (+ i 1))))))))
 
   ; Bind the fields of the value of type t at p. By reference if r is a reference
@@ -193,14 +203,15 @@
               (let [ft (Pointer.get field-type f)
                     fp (emit-field p t variant f)]
                 (if (is-ref (type-of r))
-                  (do (borrow-from fp r) (bind-value (value name) fp))
+                  (do (borrow-from fp r) (bind-value (value name) fp) (bound-at (- env-count 1) pattern))
                   (let [v (emit-load fp ft)]
                     (do ; Its drop function wants all of it.
                         (when (and (managed ft) (has-drop t))
-                          (die-type (line-of pattern) "cannot take apart what has a drop function: " t))
+                          (die-type-in pattern "cannot take apart what has a drop function: " t))
                         (when (managed ft) (emit-store (emit-zero ft) fp))
                         (absorb-value v r)
-                        (bind-value (value name) v))))))
+                        (bind-value (value name) v)
+                        (bound-at (- env-count 1) pattern))))))
             (set! name (next name))
             (set! f (+ f 1)))))))
 
@@ -213,31 +224,31 @@
     (let [depth env-count rest (next (next c))]
       (if (or (= rest 0) (node-is c "_"))
         ; Exhaustive, so the last case needs no test.
-        (let [v (gen-case c t p r)] (do (scope-end depth v (line-of n)) v))
+        (let [v (gen-case c t p r)] (do (scope-end depth v n) v))
         (let [index (emit-const (tag-type t) (tag-of t (pattern-variant c t)))]
           (do
             (emit-if (emit-binary t-bool "arith.cmpi " "eq," tag index))
             (moves-push)
             (let [x (gen-case c t p r)
-                  s (branch-else depth x (line-of n))
+                  s (branch-else depth x n)
                   y (gen-cases n rest t p r tag)]
-              (branch-end depth x y s (line-of n))))))))
+              (branch-end depth x y s n (next rest))))))))
 
   (sig gen-match (Fn [Int Int Bool] Int))
   (defn gen-match [n a by-ref]
     (let [r (gen a) t (type-of r)]
       (do
         (when (/= by-ref (is-ref t))
-          (die-type (line-of n) (if by-ref "match-ref needs a reference, got "
+          (die-type-in n (if by-ref "match-ref needs a reference, got "
                                            "match needs a value, use match-ref for ") t))
         (when by-ref (set! t (ty-arg t)))
-        (when (/= (ty-kind t) ty-sum) (die-type (line-of n) "cannot match " t))
+        (when (/= (ty-kind t) ty-sum) (die-type-in n "cannot match " t))
         (check-exhaustive n (next a) t)
         (let [depth env-count p r]
           (do
             ; Whatever the patterns do not take out is dropped with this temporary.
             (when (not by-ref)
-              (do (bind-value -1 r) (set! p (Pointer.get env-val depth))))
+              (do (bind-value -1 r) (bound-at depth a) (set! p (Pointer.get env-val depth))))
             (let [tag (emit-load p (tag-type t))
                   v (gen-cases n (next a) t p r tag)]
-              (do (scope-end depth v (line-of n)) v))))))))
+              (do (scope-end depth v n) v))))))))

@@ -1,20 +1,20 @@
 ; Type inference: its errors, which wait for the ones of gen.
 (defmodule Infer.Errors
-  (use Tables Output Diagnostics Nodes Terms)
-  (private ierr ierr-end)
+  (use Tables Output Diagnostics Broken Facts Near Nodes Terms Functions Gen.Expressions)
 
-  ; Start an error of inference. False when it is not wanted, see defer-errors.
+  ; Start an error of inference in form n. False when it is not wanted, see defer-errors.
   (sig ierr (Fn [Int] Bool))
-  (defn ierr [line]
+  (defn ierr [n]
     (if (and defer-errors (> deferred-len 0))
       false
-      (do (error-begin line) true)))
+      (do (error-begin (line-of n)) true)))
 
   (sig ierr-end (Fn [] Unit))
   (defn ierr-end []
     (if defer-errors
       (let [i 0]
-        (do (check-room body-len max-deferred)
+        (do (error-done)
+            (check-room body-len max-deferred)
             (while (< i body-len)
               (do (Pointer.set! deferred i (Pointer.get body i)) (set! i (+ i 1))))
             (set! deferred-len body-len)
@@ -29,34 +29,85 @@
         (do (set! to-body true)
             (set! body-len 0)
             (while (< i deferred-len) (do (put (Pointer.get deferred i)) (set! i (+ i 1))))
-            (error-end)))))
+            (error-stop)))))
+
+  ; Which facts go below an error, see mistake.
+  (def m-form 0)     ; only the form
+  (def m-term 2)     ; the type x is in the message
+  (def m-part 3)     ; part a of type x has to be of kind k
+  (def m-unknown 4)  ; the name x means nothing: what is like it, in place k
+  (def m-type 5)     ; it is no type
+  (def m-mismatch 6) ; no error if type x of part a can be made the same as k, which it has to be
+  (def m-branch 7)   ; the same for what a cond gives after the test and value at a
+  (def m-called 8)   ; the head is of type x, which is no function
+  (def m-pattern 9)  ; it is no pattern for a value of type x
+  (def m-use 10)     ; only the form, but it is wrong because of the types in it
+
+  ; Report `msg` about form n. All errors of inference are in this one function, and so is the
+  ; question if two types fit. That is for the stack: inference goes as deep as the calls in a
+  ; program do, and a small function goes in the place of each call to it, where it makes the
+  ; frames of inference larger. This one is too large for that.
+  (sig mistake (Fn [Int (Ptr Byte) Int Int Int Int] Unit))
+  (defn mistake [n msg what x a k]
+    (when (and (not (and (or (= what m-mismatch) (= what m-branch)) (unify x k))) (ierr n))
+      (do (emit msg)
+          (cond (= what m-form) (do (note-form n) (set! at-part only-form))
+                (= what m-use) (note-form n)
+                (= what m-term) (do (emit-term x) (note-form n))
+                (= what m-part) (do (emit-term x) (note-part n a x k))
+                (= what m-unknown) (do (emit ": ") (emit-sym x) (note-form n) (note-near n x k false))
+                (= what m-type) (note-no-type n)
+                (= what m-mismatch)
+                (do (emit-term k) (emit ", got ") (emit-term x) (note-mismatch n a x k))
+                (= what m-branch)
+                (do (emit-term k) (emit ", got ") (emit-term x) (note-mismatch n (first-value (next (next a))) x k))
+                (= what m-called) (note-not-called n x)
+                (do (emit-term x) (note-no-pattern n x)))
+          (ierr-end))))
 
   (sig ifail (Fn [Int (Ptr Byte)] Unit))
-  (defn ifail [line msg]
-    (when (ierr line) (do (emit msg) (ierr-end))))
+  (defn ifail [n msg] (mistake n msg m-form 0 0 0))
 
-  (sig ifail-sym (Fn [Int (Ptr Byte) Int] Unit))
-  (defn ifail-sym [line msg s]
-    (when (ierr line) (do (emit msg) (emit ": ") (emit-sym s) (ierr-end))))
+  ; The same if nothing is wrong with the form itself, but with the type of something in it: see Blame.
+  (sig ifail-use (Fn [Int (Ptr Byte)] Unit))
+  (defn ifail-use [n msg] (mistake n msg m-use 0 0 0))
 
   (sig ifail-term (Fn [Int (Ptr Byte) Int] Unit))
-  (defn ifail-term [line msg t]
-    (when (ierr line) (do (emit msg) (emit-term t) (ierr-end))))
+  (defn ifail-term [n msg t] (mistake n msg m-term t 0 0))
 
-  (sig expect-term (Fn [Int Int Int] Unit))
-  (defn expect-term [got want line]
-    (when (not (unify got want))
-      (when (ierr line)
-        (do (emit "expected ") (emit-term want) (emit ", got ") (emit-term got) (ierr-end)))))
+  ; As die-part, die-unknown and die-no-type.
+  (sig ifail-part (Fn [Int (Ptr Byte) Int Int Int] Unit))
+  (defn ifail-part [n msg t a k] (mistake n msg m-part t a k))
 
-  ; Does list n have k arguments after its head?
-  (sig iarity (Fn [Int Int] Bool))
-  (defn iarity [n k]
+  (sig ifail-unknown (Fn [Int (Ptr Byte) Int Int] Unit))
+  (defn ifail-unknown [n msg s place] (mistake n msg m-unknown s 0 place))
+
+  (sig ifail-no-type (Fn [Int] Unit))
+  (defn ifail-no-type [n] (mistake n "bad type" m-type 0 0 0))
+
+  ; Part a of form n has type `got`, and has to have type `want`.
+  (sig expect-term (Fn [Int Int Int Int] Unit))
+  (defn expect-term [got want n a] (mistake n "expected " m-mismatch got a want))
+
+  ; What the cond n gives if the test at a does not hold has to have type `want` too.
+  (sig expect-branch (Fn [Int Int Int Int] Unit))
+  (defn expect-branch [got want n a] (mistake n "expected " m-branch got a want))
+
+  ; Is the head of n a name, and not that of a local?
+  (sig is-global-head (Fn [Int] Bool))
+  (defn is-global-head [n]
+    (and (= (kind (value n)) k-sym) (< (ienv-lookup (value (value n))) 0)))
+
+  ; Does list n have k arguments after its head? t is the type of what is called, or 0 if the
+  ; head is no value.
+  (sig iarity (Fn [Int Int Int] Bool))
+  (defn iarity [n k t]
     (if (= (chain-len (next (value n))) k)
       true
-      (do (when (ierr (line-of n))
+      (do (when (ierr n)
             (do (emit "wrong number of arguments")
                 (when (= (kind (value n)) k-sym) (do (emit ": ") (emit-sym (value (value n)))))
+                (note-count n k (if (or (= t 0) (is-global-head n)) 0 t))
                 (ierr-end)))
           false)))
 
@@ -65,5 +116,5 @@
   (defn node-type-of [n]
     (let [t (Pointer.get node-type n)]
       (do (when (= t 0)
-            (do (report-deferred) (die (line-of n) "cannot infer type, use the")))
+            (do (report-deferred) (die-use n "cannot infer type, use the")))
           t))))

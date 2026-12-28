@@ -1,0 +1,303 @@
+; Holes: a ? where an expression goes. The program does not compile, but says what fits there.
+(defmodule Holes
+  (use Tables Output Diagnostics Broken Facts Near Nodes Linker Source Types Infer.Terms Expand.State Expand.Names Gen.Data Gen.Closures Ask Fixes)
+  (private max-hole-locals hole-node hole-sym hole-type hole-count hole-local hole-term hole-context hole-safe
+           max-fits fit-count fit-sym fit-score fit-ref fill max-fill keep-fit how-local is-shadowed may-hold can-exist is-operand emit-local use-local
+           is-plain try-call consider consider-members consider-all in-library emit-call note-locals
+           note-fits)
+
+  ; Inference takes a hole for something of a type that is not known yet, and goes on. So an
+  ; error in the types comes first, wherever it is. From the first hole on nothing is generated,
+  ; see define-top, and check-holes reports it when every function has been inferred.
+
+  (def hole-node 0)    ; the first one, or 0
+  (def hole-sym 0)
+  (def hole-type 0)    ; the term that it has to be
+  (def max-hole-locals 100)
+  (def hole-count 0)   ; the locals there, the innermost first
+  (def hole-local (static Int 100))
+  (def hole-term (static Int 100))
+  (def hole-context 0) ; who wrote it, and is that safe code?
+  (def hole-safe false)
+
+  ; Does name s stand for a hole, given that it means nothing else? It starts with a ?, so names
+  ; like list? are never one.
+  (sig is-hole (Fn [Int] Bool))
+  (defn is-hole [s] (= (Pointer.get src (Pointer.get sym-off s)) \?))
+
+  (sig has-hole (Fn [] Bool))
+  (defn has-hole [] (/= hole-node 0))
+
+  ; Node n is a hole called s. Gives a type that is open, for what fits there.
+  (sig note-hole (Fn [Int Int] Int))
+  (defn note-hole [n s]
+    (let [t (new-var) i (- ienv-count 1)]
+      (do (when (= hole-node 0)
+        (do (set! hole-node n)
+            (set! hole-sym s)
+            (set! hole-type t)
+            ; in a template of a macro, who calls it has other locals
+            (while (and (= (Pointer.get node-mark n) 0) (and (>= i ienv-base) (< hole-count max-hole-locals)))
+              (do (Pointer.set! hole-local hole-count (Pointer.get ienv-sym i))
+                  (Pointer.set! hole-term hole-count (Pointer.get ienv-term i))
+                  (set! hole-count (+ hole-count 1))
+                  (set! i (- i 1))))
+            (set! tm-keep tm-count))) ; these terms are needed at the end
+          t)))
+
+  ; ---------------------------------------------------------- what fits
+
+  (def max-fits 8)
+  (def fit-count 0)
+  (def fit-sym (static Int 8))
+  (def fit-score (static Int 8))
+  (def fit-ref (static Bool 8)) ; it gives a reference to what is wanted
+  (def max-fill 8)
+  (def fill (static Int 8))     ; by argument of the call at hand: the local for it, or -1
+
+  (sig keep-fit (Fn [Int Int Bool] Unit))
+  (defn keep-fit [r score by-ref]
+    (let [i fit-count]
+      (do (while (and (> i 0) (> (Pointer.get fit-score (- i 1)) score))
+            (do (when (< i max-fits)
+                  (do (Pointer.set! fit-sym i (Pointer.get fit-sym (- i 1)))
+                      (Pointer.set! fit-score i (Pointer.get fit-score (- i 1)))
+                      (Pointer.set! fit-ref i (Pointer.get fit-ref (- i 1)))))
+                (set! i (- i 1))))
+          (when (< i max-fits)
+            (do (Pointer.set! fit-sym i r)
+                (Pointer.set! fit-score i score)
+                (Pointer.set! fit-ref i by-ref)
+                (when (< fit-count max-fits) (set! fit-count (+ fit-count 1))))))))
+
+  ; Does a local further in have the name of local i?
+  (sig is-shadowed (Fn [Int] Bool))
+  (defn is-shadowed [i]
+    (let [j 0] (do (while (/= (Pointer.get hole-local j) (Pointer.get hole-local i)) (set! j (+ j 1))) (< j i))))
+
+  ; What stands at the hole can hold a reference: is one to local s good there, with `own`, or the one
+  ; that s has?
+  (sig may-hold (Fn [Int Bool] Bool))
+  (defn may-hold [s own] (or (not (may-borrow hole-type)) (stays hole-node s own)))
+
+  ; Is the hole an operand, as in (+ x ?)? Then it is a number, whatever its type is called, and a
+  ; number can be used any number of times.
+  (sig is-operand (Fn [] Bool))
+  (defn is-operand []
+    (let [p (form-around hole-node)]
+      (and (/= p 0) (and (= (kind (value p)) k-sym) (same-bytes (builtin-type (value (value p))) "(Fn [a a]" 9)))))
+
+  ; How local i can be given for a `want`: 0 not, 1 as it is, 2 with a &, 3 with a @, 4 with a @&.
+  (sig how-local (Fn [Int Int] Int))
+  (defn how-local [i want]
+    (let [t (tm-find (Pointer.get hole-term i)) w (tm-find want) s (Pointer.get hole-local i)]
+      (cond (or (is-var t) (or (is-var w) (< s 0))) 0
+            (or (is-shadowed i) (not (may-name s hole-context false))) 0
+            (could-fit t w)
+            (cond (and (may-borrow t) (not (may-hold s false))) 0
+                  (or (may-give hole-node s t) (and (is-operand) (= t (tm-find hole-type)))) 1
+                  (and (can-copy t) (may-look hole-node s t)) 4
+                  0)
+            (and (= (tm-kind-of w) ty-ref) (could-fit t (tm-arg w)))
+            (if (and (may-look hole-node s t) (may-hold s true)) 2 0)
+            (and (= (tm-kind-of t) ty-ref) (could-fit (tm-arg t) w))
+            (if (and (can-copy (tm-arg t)) (or (not (may-borrow (tm-arg t))) (may-hold s false))) 3 0)
+            0)))
+
+  (sig emit-local (Fn [Int Int] Unit))
+  (defn emit-local [i how]
+    (do (when (= how 2) (put \&))
+        (when (= how 3) (put \@))
+        (when (= how 4) (emit "@&"))
+        (emit-sym (Pointer.get hole-local i))))
+
+  ; The local for argument `at` of type `want`: one that is not used for another yet. Or -1.
+  (sig use-local (Fn [Int Int] Int))
+  (defn use-local [at want]
+    (let [how 1 found -1]
+      (do (while (and (< how 5) (< found 0))
+            (let [i 0]
+              (do (while (and (< i hole-count) (< found 0))
+                    (let [j 0]
+                      (do (when (and (is-plain (Pointer.get hole-term i)) (= (how-local i want) how))
+                            (do (while (and (< j at) (/= (Pointer.get fill j) i)) (set! j (+ j 1)))
+                                (when (= j at) (set! found i))))
+                          (set! i (+ i 1)))))
+                  (set! how (+ how 1)))))
+          found)))
+
+  ; Is there no open variable in x?
+  (sig is-plain (Fn [Int] Bool))
+  (defn is-plain [x]
+    (let [t (tm-find x) k (tm-kind-of t) i 0 plain (not (is-var t))]
+      (if (or (< t max-types) (or (not plain) (= k tk-gen)))
+        plain
+        (do (while (and plain (< i (tm-params t))) (do (set! plain (is-plain (tm-param t i))) (set! i (+ i 1))))
+            (and plain (or (is-data-kind k) (is-plain (tm-arg t))))))))
+
+  ; Is there no type in x that cannot be made, as a (Maybe (Ref Int))? See term-type.
+  (sig can-exist (Fn [Int] Bool))
+  (defn can-exist [x]
+    (let [t (tm-find x) k (tm-kind-of t) i 0 good true]
+      (if (or (< t max-types) (or (is-var t) (= k tk-gen)))
+        true
+        (do (while (and good (< i (tm-params t)))
+              (let [p (tm-find (tm-param t i))]
+                (do (set! good (and (and (/= p t-unit) (not (and (is-data-kind k) (= (tm-kind-of p) ty-ref)))) (can-exist p)))
+                    (set! i (+ i 1)))))
+            (if (or (not good) (is-data-kind k))
+              good
+              (let [e (tm-find (tm-arg t))]
+                (and (or (= k ty-fn) (and (/= e t-unit) (not (and (= k ty-ptr) (= (tm-kind-of e) ty-ref))))) (can-exist e))))))))
+
+  ; Call a function of type t for a `want`: fills in the locals. Gives how many arguments are
+  ; left, or -1 if it gives something else.
+  (sig try-call (Fn [Int Int] Int))
+  (defn try-call [t want]
+    (let [i 0 left 0 n (tm-params t)]
+      (if (or (> n max-fill) (not (could-fit (tm-arg t) want)))
+        -1
+        (do (when (is-plain want) (do (unify (tm-arg t) want) ()))
+            (while (< i n)
+              (let [p (tm-param t i) at (use-local i p)]
+                (do (Pointer.set! fill i at)
+                    ; so that the rest agrees with it
+                    (if (< at 0)
+                      (set! left (+ left 1))
+                      (let [how (how-local at p) local (tm-find (Pointer.get hole-term at))]
+                        (do (unify (if (= how 2) (tm-arg (tm-find p)) p) (if (= how 3) (tm-arg local) local)) ())))
+                    (set! i (+ i 1)))))
+            (if (can-exist t) left -1)))))
+
+  (sig in-library (Fn [Int] Bool))
+  (defn in-library [r] (/= (std-part (/ (defined-line r) line-base)) 0))
+
+  ; Is r a function that gives what is wanted? What needs little more is best, and what the
+  ; program defines itself comes before the library. A function that gives anything, as it was
+  ; asked to, only counts if there is something to give it.
+  (sig consider (Fn [Int] Unit))
+  (defn consider [r]
+    (let [terms tm-count params tp-count t (if (may-name r hole-context hole-safe) (use-type r) 0)]
+      (do (when (and (/= t 0) (= (tm-kind-of t) ty-fn))
+            (let [n (tm-params t) result (tm-find (tm-arg t)) any (or (is-var result) (= (global-term r) 0))
+                  itself (/= (find-around (Pointer.get fn-node (Pointer.get sym-fn r)) hole-node) 0)
+                  extra (+ (+ n (if (= n 0) 3 0)) (+ (if (in-library r) 4 0) (+ (if itself 10 0) (if any 8 0))))
+                  left (try-call t hole-type)]
+              (do (when (and (>= left 0) (or (not any) (< left n))) (keep-fit r (+ (* 3 left) extra) false))
+                  (when (and (< left 0) (= (tm-kind-of result) ty-ref))
+                    ; @(Point.x &p), but no call with much left to say. Array.nth still needs its index.
+                    (do (set! left -1)
+                        (when (and (can-copy hole-type) (not (may-borrow hole-type)))
+                          (set! left (try-call t (new-term ty-ref (tm-find hole-type)))))
+                        (when (or (= left 0) (and (> left 0) (and (sym-is r "Array.nth") (>= (Pointer.get fill 0) 0))))
+                          (keep-fit r (+ extra 1) true)))))))
+          (set! tm-count terms)
+          (set! tp-count params))))
+
+  ; The functions of definition d: what makes one, and the getters if there is one here.
+  (sig consider-members (Fn [Int] Unit))
+  (defn consider-members [d]
+    (let [struct (= (ty-kind d) ty-struct) i (Pointer.get (if struct type-field type-variant) d)
+          end (+ i (Pointer.get (if struct type-fields type-variants) d)) want (tm-find hole-type) here false k 0]
+      (do (while (< k hole-count)
+            (let [t (tm-find (Pointer.get hole-term k)) x (if (= (tm-kind-of t) ty-ref) (tm-find (tm-arg t)) t)]
+              (do (when (and (is-data-kind (tm-kind-of x)) (= (def-of x) d)) (set! here true)) (set! k (+ k 1)))))
+          (when (and struct (and (is-data-kind (tm-kind-of want)) (= (def-of want) d)))
+            (consider (member-sym d (intern-cstr "init"))))
+          (while (< i end)
+            (do (when (if struct here (and (is-data-kind (tm-kind-of want)) (= (def-of want) d)))
+                  (consider (member-sym d (Pointer.get (if struct field-sym variant-sym) i))))
+                (set! i (+ i 1)))))))
+
+  ; Everything that is a function, or a value of the type that is wanted.
+  (sig consider-all (Fn [] Unit))
+  (defn consider-all []
+    (let [r 0 count sym-count d first-derived types type-count function (= (tm-kind-of (tm-find hole-type)) ty-fn)]
+      (do (while (< r count)
+            (let [k (Pointer.get sym-kind r) i (Pointer.get sym-fn r)]
+              (do (cond (and (or (= k g-var) (and function (and (= k g-fn) (/= i 0))))
+                             (and (and (/= (global-term r) 0) (may-name r hole-context hole-safe)) (not (in-library r))))
+                        (when (could-fit (global-term r) hole-type) (keep-fit r 0 false))
+                        (and (and (= k g-fn) (/= i 0))
+                             (not (or (is-main r) (source-starts (Pointer.get sym-off r) (Pointer.get sym-len r) "test-"))))
+                        (consider r)
+                        ())
+                  (set! r (+ r 1)))))
+          (while (< d types)
+            (do (when (and (is-data d) (= (def-of d) d)) (consider-members d)) (set! d (+ d 1))))
+          (consider (intern-cstr "Array.length"))
+          (consider (intern-cstr "Array.nth"))
+          (consider (intern-cstr "Array.push-back")))))
+
+  ; ---------------------------------------------------------- the report
+
+  ; The call of r that try-call had in mind, with a ? for what is left.
+  (sig emit-call (Fn [Int Bool] Unit))
+  (defn emit-call [r by-ref]
+    (let [terms tm-count params tp-count t (use-type r) i 0]
+      (if (or (/= (tm-kind-of t) ty-fn) (could-fit t hole-type))
+        (do (emit-sym r) (put \space) (emit-what r) ())
+        (do (try-call t (if by-ref (new-term ty-ref (tm-find hole-type)) hole-type))
+            (when by-ref (put \@))
+            (put \()
+            (emit-sym r)
+            (while (< i (tm-params t))
+              (let [at (Pointer.get fill i)]
+                (do (put \space)
+                    (if (< at 0) (put \?) (emit-local at (how-local at (tm-param t i))))
+                    (set! i (+ i 1)))))
+            (put \)) (put \space)
+            (emit-what r)
+            (set! tm-count terms)
+            (set! tp-count params)))))
+
+  (sig note-locals (Fn [] Unit))
+  (defn note-locals []
+    (let [i 0 shown 0]
+      (while (< i hole-count)
+        (let [s (Pointer.get hole-local i) j 0]
+          (do (while (and (< j i) (/= (Pointer.get hole-local j) s)) (set! j (+ j 1)))
+              (when (and (= j i) (and (>= s 0) (may-name s hole-context false)))
+                (do (cond (= shown 0) (fact "locals: ")
+                          (< shown 12) (emit ", ")
+                          (= shown 12) (emit ", ...")
+                          ())
+                    (when (< shown 12)
+                      (do (emit-sym s) (put \space) (emit-term (Pointer.get hole-term i))))
+                    (set! shown (+ shown 1))))
+              (set! i (+ i 1)))))))
+
+  (sig note-fits (Fn [] Unit))
+  (defn note-fits []
+    (let [how 1 i 0 shown 0]
+      (do (while (< how 5)
+            (do (set! i 0)
+                (while (< i hole-count)
+                  (do (when (and (= (how-local i hole-type) how) (< shown 4))
+                        (do (fact "fits: ") (emit-local i how) (set! shown (+ shown 1))))
+                      (set! i (+ i 1))))
+                (set! how (+ how 1))))
+          (set! fit-count 0)
+          (consider-all)
+          (set! i 0)
+          (while (and (< i fit-count) (< shown max-fits))
+            (do (fact "fits: ")
+                (emit-call (Pointer.get fit-sym i) (Pointer.get fit-ref i))
+                (set! shown (+ shown 1))
+                (set! i (+ i 1)))))))
+
+  ; A program with a hole in it ends here.
+  (sig check-holes (Fn [] Unit))
+  (defn check-holes []
+    (when (has-hole)
+      (do (set! hole-context (context-of hole-node))
+          (set! hole-safe (is-safe-at hole-node hole-context))
+          (set! work 0)
+          (set! at-form (top-around hole-node))
+          (error-begin (line-of hole-node))
+          (emit "hole ") (emit-sym hole-sym) (emit " wants ") (emit-term hole-type)
+          (note-form hole-node)
+          (note-locals)
+          ; in a macro that has its argument twice, the other one can want something else
+          (when (and (not (is-var (tm-find hole-type))) (is-single hole-node)) (note-fits))
+          (error-end)))))

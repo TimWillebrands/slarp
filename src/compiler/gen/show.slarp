@@ -1,7 +1,7 @@
 ; Code for show: the text of a value, as the program would write it.
 (defmodule Gen.Show
-  (use Tables Output Nodes Numbers Types Instructions Layout Expressions Helpers Expand.State Expand.Guard Ask)
-  (private max-shows show-count show-type show-asked ask-show emit-show emit-show-byte is-closed
+  (use Tables Output Nodes Numbers Types Instructions Layout Expressions Helpers Expand.State Expand.Names Expand.Guard Ask)
+  (private max-shows show-count show-type show-asked ask-show emit-show-byte is-closed
            emit-show-text emit-show-number emit-show-float emit-show-array emit-show-variant
            emit-show-data emit-show-fn emit-show-names emit-show-support emit-float-support)
 
@@ -36,7 +36,7 @@
   (defn gen-show [n a]
     (let [v (gen a) t (type-of v) text (make-type ty-array t-byte) to (new-slot text)]
       (do (when (and (managed t) (not (node-is (value n) ".show")))
-            (die-type (line-of n) "show needs a reference, got " t))
+            (die-part n "show needs a reference, got " t a ty-ref))
           (emit-store (emit-zero text) to)
           (cond (is-ref t) (emit-show v (ty-arg t) to)
                 (= t t-unit) (emit-show to t to) ; there is nothing to point at
@@ -143,6 +143,10 @@
         (new-val (make-type ty-ptr t-byte))
         (emit "func.func private @\".show") (emit-int t) (emit "\"(%v1: !llvm.ptr, %v2: !llvm.ptr)")
         (emit-internal)
+        ; What a failed test says has an end, and a value may be far larger, or deeper than the stack.
+        (when (= asked for-tests)
+          (do (emit "  %going = func.call ") (emit-link (intern-cstr ".going"))
+              (emit "(%v2) : (!llvm.ptr) -> i1\n  scf.if %going {\n")))
         (cond (= t t-unit) (emit-show-text ".show.unit" -1 2)
               (= t t-bool)
               (do (emit-if (emit-load p t))
@@ -163,6 +167,7 @@
               (let [x (emit-load p t)] ; a raw pointer, of which only the address is known
                 (do (emit "  %address = llvm.ptrtoint ") (emit-val x) (emit " : !llvm.ptr to i64\n")
                     (emit "  func.call @\".show.address\"(%v2, %address) : (!llvm.ptr, i64) -> ()\n"))))
+        (when (= asked for-tests) (emit "  }\n"))
         (emit "  func.return\n}\n"))))
 
   ; The constants that emit-show-variant adds for type t.
@@ -195,9 +200,18 @@ llvm.mlir.global internal constant @\".show.false\"(\"false\")
 llvm.mlir.global internal constant @\".show.fn\"(\"<fn>\")
 ")
       (emit "func.func private @\".show.byte\"(%to: !llvm.ptr, %c: i8)") (emit-internal)
-      (emit "  %one = arith.constant 1 : i64
+      ; In a run of the tests it may be for what a test says that fails, see Gen.Verdict. A program without
+      ; arrays has nothing else that shows a value.
+      (when (= asked for-tests)
+        (do (emit "  %told = func.call ") (emit-link (intern-cstr ".said"))
+            (emit "(%to, %c) : (!llvm.ptr, i8) -> i1\n")
+            (when (/= first-array-line 0)
+              (emit "  %true = arith.constant true\n  %mine = arith.xori %told, %true : i1\n  scf.if %mine {\n"))))
+      (when (or (/= asked for-tests) (/= first-array-line 0))
+        (emit "  %one = arith.constant 1 : i64
   %a = llvm.load %to : !llvm.ptr -> !llvm.struct<(ptr, i64, i64)>
-  %b = func.call @\".grow\"(%a, %one) : (!llvm.struct<(ptr, i64, i64)>, i64) -> !llvm.struct<(ptr, i64, i64)>
+  %line = arith.constant 0 : i64
+  %b = func.call @\".grow\"(%a, %one, %line) : (!llvm.struct<(ptr, i64, i64)>, i64, i64) -> !llvm.struct<(ptr, i64, i64)>
   %data = llvm.extractvalue %b[0] : !llvm.struct<(ptr, i64, i64)>
   %len = llvm.extractvalue %b[1] : !llvm.struct<(ptr, i64, i64)>
   %p = llvm.getelementptr %data[%len] : (!llvm.ptr, i64) -> !llvm.ptr, i8
@@ -205,7 +219,9 @@ llvm.mlir.global internal constant @\".show.fn\"(\"<fn>\")
   %more = arith.addi %len, %one : i64
   %r = llvm.insertvalue %more, %b[1] : !llvm.struct<(ptr, i64, i64)>
   llvm.store %r, %to : !llvm.struct<(ptr, i64, i64)>, !llvm.ptr
-  func.return
+"))
+      (when (and (= asked for-tests) (/= first-array-line 0)) (emit "  }\n"))
+      (emit "  func.return
 }
 ")
       (emit "func.func private @\".show.text\"(%to: !llvm.ptr, %text: !llvm.ptr, %len: i64)")

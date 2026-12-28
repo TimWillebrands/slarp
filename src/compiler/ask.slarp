@@ -1,18 +1,30 @@
 ; What the command asks for beside a program: the value of an expression, or a run
 ; of the tests. Both are the program with another function that starts it.
 (defmodule Ask
-  (use Tables Output Diagnostics Nodes Reader Source Types Linker Expand.State Expand.Names
+  (use Tables Output Diagnostics Broken Nodes Reader Source Types Linker Expand.State Expand.Names
        Expand.Survey Expand.Flatten Expand.Walk Infer.Terms Infer.Functions)
   (private read-text add-text call add-main add-write add-expressions
-           is-test add-test add-tests fork-type test-count)
+           add-test add-tests fork-type test-count)
 
   (def for-program 0)
   (def for-sigs 1)   ; see Sigs
-  (def for-value 2)
-  (def for-tests 3)
+  (def for-look 2)   ; see Look
+  (def for-value 3)
+  (def for-tests 4)
   (def asked 0)      ; one of these, set before compile is called
+  ; A second try, for a file that does not compile alone: with the library, if it has none.
+  ; See Source.read-program.
+  (def again false)
+  (def library-first 0) ; the files that came with that, up to library-end
+  (def library-end 0)
+  (def expanded false)  ; every name is in full
   (def expression-count 0)
-  (def expressions (static (Ptr (Ptr Byte)) 1)) ; that many C strings
+  (def expressions (static (Ptr (Ptr Byte)) 1)) ; that many C strings, or patterns for Look
+
+  ; Does it matter which code is safe? Not to look at it. A list of types says that the file was
+  ; checked, so for that it does, also at a second try.
+  (sig minds-safety (Fn [] Bool))
+  (defn minds-safety [] (/= asked for-look))
 
   ; The function that the system calls. For the last two that is .main, made below, and
   ; the `main` of the program is a function like any other. The names that are made
@@ -72,7 +84,7 @@
           (when (/= s 0) (Pointer.set! node-next s end))
           (Pointer.set! node-next name params)
           (Pointer.set! node-next params (call "do" (if (= steps 0) end steps) 1))
-          (let [f (call "defn" name 1)] (do (ns-keep f (ctx-of-file 0)) f)))))
+          (let [f (call "defn" name 1)] (do (ns-keep f (ctx-of-file 0)) (find-broken) f)))))
 
   ; Nothing of the library can be used: the program may not include it. And not `write`,
   ; as a program may register that with another type, and C functions have one.
@@ -145,11 +157,13 @@
                 (let [s (ns-word (value name))]
                   (source-starts (Pointer.get sym-off s) (Pointer.get sym-len s) "test-"))))))
 
-  ; (.test (when (.begin "name") (.end (name)))). Every node has the line of the test.
+  ; (.test (when (.begin "name" number) (.end (name)))). Every node has the line of the test. The number is
+  ; that of the symbol `name`: it says which test this is, see Gen.Verdict.
   (sig add-test (Fn [Int] Int))
   (defn add-test [f]
-    (let [line (line-of f) s (value (ns-defined-name f)) begin (call ".begin" (name-node s line) line)]
-      (do (Pointer.set! node-next begin
+    (let [line (line-of f) s (value (ns-defined-name f)) name (name-node s line) begin (call ".begin" name line)]
+      (do (Pointer.set! node-next name (new-node k-int s line))
+          (Pointer.set! node-next begin
                         (call ".end" (new-node k-list (new-node k-sym s line) line) line))
           (call ".test" (call "when" begin line) line))))
 
@@ -161,7 +175,7 @@
     (let [end (next (next (value a))) s (value (value (next (value end)))) i (Pointer.get sym-fn s)]
       (do (when (= (Pointer.get fn-state i) 0) (infer-scheme i))
           (let [result (tm-find (tm-arg (tm-find (Pointer.get fn-scheme i))))]
-            (if (= result t-bool)
+            (if (or (or (= result t-bool) (Pointer.get fn-lost i)) (and (Pointer.get fn-unsure i) (not (Infer.Expressions.known-term result))))
               (do (set! test-count (+ test-count 1)) (Pointer.set! node-val n (value a)))
               (do (Pointer.set! node-val n 0)
                   (set! to-body true)
@@ -284,18 +298,70 @@
                     (.print 1 \"FAILED \")))
               (.print 1 name)
               (.print 1 \"\\n\"))))))
-(sig .begin (Fn [(Ptr Byte)] Bool))
-(defn .begin [name]
+; What the test that runs has to say about the comparison that made it false. It is written when
+; the test ends, if it failed. See Gen.Verdict, which calls these.
+(def .running 0)               ; which test that is
+(def .here (static Byte 1))    ; its address stands for this text
+(def .text (static Byte 65536)) ; and this has it, with room for 200 values
+(def .used 0)
+(def .start 0)                 ; where the value starts that is being shown
+(def .unit 0)                  ; where the last thing in it starts that cannot be cut: a character, an escape, or a number
+(def .digits false)            ; was the last one a part of a number?
+(def .escape false)            ; was the last one a backslash that belongs to what comes next?
+(def .full false)              ; is the rest of this value left out?
+(sig .put (Fn [Int] Unit))
+(defn .put [c] (when (< .used 65535) (do (Pointer.set! .text .used (Int.to-byte c)) (set! .used (+ .used 1)))))
+(sig .words (Fn [(Ptr Byte) Int] Unit))
+(defn .words [text len] (let [i 0] (while (< i len) (do (.put (Byte.to-int (Pointer.get text i))) (set! i (+ i 1))))))
+; Is it this test? Then what comes next is what it says.
+(sig .telling (Fn [Int] Bool))
+(defn .telling [test] (if (and .child (= test .running)) (do (set! .used 0) true) false))
+(sig .value (Fn [] Unit))
+(defn .value [] (do (set! .start .used) (set! .unit .used) (set! .escape false) (set! .digits false) (set! .full false)))
+(sig .is-here (Fn [(Ptr Byte)] Bool))
+(defn .is-here [to] (= (Pointer.address to) (Pointer.address .here)))
+; Is there a reason to show more of a value?
+(sig .going (Fn [(Ptr Byte)] Bool))
+(defn .going [to] (not (and .full (.is-here to))))
+(sig .hex (Fn [Int] Unit))
+(defn .hex [n] (.put (+ n (if (< n 10) 48 87))))
+; One more byte of a value. False if it is not for this text.
+(sig .said (Fn [(Ptr Byte) Byte] Bool))
+(defn .said [to byte]
+  (if (not (.is-here to))
+    false
+    (let [c (Byte.to-int byte)]
+      (do (when (not .full)
+            (do ; The later bytes of a character are 128 to 191. It has at most four.
+                ; A part of a number would be another number.
+                (let [digit (or (and (>= c 48) (< c 58)) (or (= c 45) (= c 46))) size (- .used .unit)]
+                  (do (when (not (or .escape (or (and (and (>= c 128) (< c 192)) (< size 4))
+                                                 (and (and digit .digits) (< size 30)))))
+                        (set! .unit .used))
+                      (set! .digits digit)))
+                (set! .escape (and (= c 92) (not .escape)))
+                ; show leaves these as they are, and a terminal does what they say.
+                (cond (= c 27) (do (.put 92) (.put 101))
+                      (or (< c 32) (= c 127)) (do (.put 92) (.put 120) (.hex (/ c 16)) (.hex (mod c 16)))
+                      (.put c))
+                (when (> (- .used .start) 300)
+                  (do (set! .used .unit) (set! .full true) (.words \"...(more)\" 9)))))
+          true))))
+(sig .begin (Fn [(Ptr Byte) Int] Bool))
+(defn .begin [name test]
   (if .child
     false
     (do (when (= .count 0) (.open))
         (set! .count (+ .count 1))
         (let [pid (if .ready (cast Int (cast Int32 (.fork))) -1)]
           (if (= pid 0)
-            (do (set! .child true) true)
+            (do (set! .child true) (set! .running test) true)
             (do (.judge name pid) false))))))
 (sig .end (Fn [Bool] Unit))
-(defn .end [ok] (.tell .count (if ok 1 2)))
+(defn .end [ok]
+  (do (when (and .child (and (not ok) (> .used 0)))
+        (do (Pointer.set! .text .used \\newline) (.write 2 .text (+ .used 1))))
+      (.tell .count (if ok 1 2))))
 (sig .result (Fn [] Int))
 (defn .result []
   (if .child
@@ -311,11 +377,12 @@
   ; Add what was asked for, once the names and the macros of the program are done.
   (sig add-asked (Fn [] Unit))
   (defn add-asked []
-    (cond (= asked for-value) (add-expressions)
-          (= asked for-tests) (add-tests)
-          ()))
+    (do (set! expanded true)
+        (cond (= asked for-value) (add-expressions)
+              (= asked for-tests) (add-tests)
+              ())))
 
   ; Or a mistake in a name would look like tests that pass.
   (sig check-asked (Fn [] Unit))
   (defn check-asked []
-    (when (and (= asked for-tests) (= test-count 0)) (die 1 "no tests"))))
+    (when (and (= asked for-tests) (and (= test-count 0) (= broken-count 0))) (die 1 "no tests"))))

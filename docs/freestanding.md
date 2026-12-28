@@ -151,14 +151,15 @@ So a kernel supplies these, depending on what it uses:
 
 ### When it stops
 
-Slarp stops a program with an instruction, and without a message. Each reason has its own instruction. On aarch64 that is
-`brk` with a number, which is then in the lowest 16 bits of `esr_el1`, or `esr_el2`:
+Slarp stops a program with an instruction. On macOS and Linux it first says [why and on which line](errors.md#when-it-runs). An image
+for `pi4`, a program for SlarpOS and what `slarp asm` gives have no message in them, as nobody may be there to read it. But each reason has its own
+instruction. On aarch64 that is `brk` with a number, which is then in the lowest 16 bits of `esr_el1`, or `esr_el2`:
 
 | Instruction | Because of |
 | --- | --- |
 | `brk #0x5501` | An index outside an array |
 | `brk #0x5502` | No memory: `alloc` gave a null pointer |
-| `brk #0x5503` | A division by 0, or of the smallest number by -1, in [safe code](safe-code.md) |
+| `brk #0x5503` | A division by 0, or in [safe code](safe-code.md) of the smallest number by -1 |
 | `brk #0x5504` | A place that the program should never reach, according to the compiler |
 
 `elr_el1` has the address of the instruction. [SlarpOS](../slarpos) turns these into messages.

@@ -1,9 +1,9 @@
 ; Code for lambdas and function values.
 (defmodule Gen.Closures
   (use Tables Output Diagnostics Nodes Types Infer.Terms Infer.Errors Infer.Expressions Instructions
-       Scope Ownership Drops Expressions Layout Instances Helpers)
+       Scope Ownership Drops Lifetimes Facts Expressions Layout Instances Helpers)
   (private max-lambdas lambda-node lambda-type lambda-name lambda-cap lambda-caps max-caps cap-sym
-           cap-type cap-node capture-count first-capture-line fn-values sym-thunk inst-thunk
+           cap-type cap-node fn-values sym-thunk inst-thunk
            scan-base is-form is-bound capture scan scan-all scan-let scan-cases scan-list
            emit-code-type emit-fn-pointer emit-env-type emit-env-member env-size emit-env-new
            gen-captures gen-callee emit-env-drop is-unique emit-env-copy emit-lambda emit-thunk)
@@ -47,9 +47,12 @@
 
   ; What a lambda captures belongs to the closure, which is only borrowed.
   (sig check-not-captured (Fn [Int Int] Unit))
-  (defn check-not-captured [e line]
+  (defn check-not-captured [e n]
     (when (< e capture-count)
-      (die-sym line "cannot move out of a closure" (Pointer.get env-sym e))))
+      (do (error-begin (line-of n))
+          (emit "cannot move out of a closure: ") (emit-sym (Pointer.get env-sym e))
+          (note-captured e n)
+          (error-end))))
 
   ; Built-in forms shadow locals, so these heads are not uses of a variable. All but
   ; show, which gives way to what a program calls so.
@@ -194,12 +197,11 @@
           (round-up at 8))))
 
   ; A new environment for lambda q, with its two functions but not its captures.
-  (sig emit-env-new (Fn [Int] Int))
-  (defn emit-env-new [q]
-    (let [id (Pointer.get lambda-name q) size (emit-const t-int (env-size q))
-          block (fresh (make-type ty-ptr t-byte))]
-      (do (emit "func.call @\".alloc\"(") (emit-val size) (emit ") : (i64) -> !llvm.ptr\n")
-          (emit-store (emit-fn-pointer ".fn" id ".drop" "(!llvm.ptr) -> ()" 0)
+  (sig emit-env-new (Fn [Int Int] Int))
+  (defn emit-env-new [q line]
+    (let [id (Pointer.get lambda-name q)
+          block (emit-alloc (emit-const t-int (env-size q)) line (make-type ty-ptr t-byte))]
+      (do (emit-store (emit-fn-pointer ".fn" id ".drop" "(!llvm.ptr) -> ()" 0)
                       (emit-env-member block q 0))
           (emit-store (emit-fn-pointer ".fn" id ".copy" "(!llvm.ptr) -> !llvm.ptr" 0)
                       (emit-env-member block q 1))
@@ -218,12 +220,13 @@
                 (note-capture (Pointer.get lambda-type q) (Pointer.get env-type e) (line-of n))
                 (set! i (+ i 1)))))
         (when (= first-capture-line 0) (set! first-capture-line (line-of n)))
-        (set! block (emit-env-new q))
+        (set! block (emit-env-new q (line-of n)))
         (set! i 0)
         (while (< i len)
           (let [use (Pointer.get cap-node (+ first i)) e (lookup (value use))]
-            (do (emit-store (push-arg (if (Pointer.get env-slot e) (gen-local use e) (Pointer.get env-val e)))
+            (do (emit-store (push-arg (if (Pointer.get env-slot e) (gen-local use e) (Pointer.get env-val e)) use)
                             (emit-env-member block q (+ i 2)))
+                (Pointer.set! env-moved-at e n)
                 (set! i (+ i 1)))))
         block)))
 
@@ -232,10 +235,10 @@
   (defn gen-fn [n]
     (let [t (node-type-of n) params (next (value n)) q lambda-count]
       (do
-        (when (/= (kind params) k-arr) (die (line-of n) "expected (fn [parameters] body)"))
-        (when (/= (ty-kind t) ty-fn) (die (line-of n) "cannot infer type, use the"))
+        (when (/= (kind params) k-arr) (die-in n "expected (fn [parameters] body)"))
+        (when (/= (ty-kind t) ty-fn) (die-use n "cannot infer type, use the"))
         (when (/= (chain-len (value params)) (params-of t))
-          (die-type (line-of n) "parameters do not match " t))
+          (die-type-in n "parameters do not match " t))
         (check-room q max-lambdas)
         (set! lambda-count (+ q 1))
         (Pointer.set! lambda-node q n)
@@ -265,22 +268,25 @@
       (cond (and (is-ref t) (= (ty-kind (ty-arg t)) ty-fn)) v
             (= (ty-kind t) ty-fn)
             (do (bind-value -1 v)
+                (bound-at (- env-count 1) head)
                 (emit-ref n (Pointer.get env-val (- env-count 1)) t (- env-count 1)))
-            (do (die-type (line-of n) "expected a function, got " t) 0))))
+            (do (die-type-in n "expected a function, got " t) 0))))
 
   ; Call of a function value: n = (head arguments...). The reference to it is
   ; pushed first, so that the arguments cannot move or replace what is called.
   (sig gen-call-value (Fn [Int Int] Int))
   (defn gen-call-value [n head]
-    (let [base arg-count r (push-arg (gen-callee n head)) t (ty-arg (type-of r))
+    (let [base arg-count r (push-arg (gen-callee n head) head) t (ty-arg (type-of r))
           ret (ty-arg t) arg (next head) v 0 ptr (make-type ty-ptr t-byte)]
       (do
         (when (/= (chain-len arg) (params-of t))
-          (if (= (kind head) k-sym)
-            (die-sym (line-of n) "wrong number of arguments" (value head))
-            (die (line-of n) "wrong number of arguments")))
+          (do (error-begin (line-of n))
+              (emit "wrong number of arguments")
+              (when (= (kind head) k-sym) (do (emit ": ") (emit-sym (value head))))
+              (note-count n (params-of t) t)
+              (error-end)))
         (while (/= arg 0)
-          (do (push-arg (gen-as arg (param-of t (- (- arg-count base) 1)) (line-of n)))
+          (do (push-arg (gen-as arg (param-of t (- (- arg-count base) 1)) n) arg)
               (set! arg (next arg))))
         (let [f (emit-load r t) code (emit-extract f 0 ptr) env (emit-extract f 1 ptr) i (+ base 1)]
           (do
@@ -328,8 +334,8 @@
         (emit "func.func private @\".fn") (emit-int (Pointer.get lambda-name q))
         (emit ".copy\"(%v1: !llvm.ptr) -> !llvm.ptr") (emit-internal)
         (if (is-unique q)
-          (do (emit-trap trap-never) (emit "  func.return %v1 : !llvm.ptr\n}\n"))
-          (let [new (emit-env-new q)]
+          (do (emit "  %zero = arith.constant 0 : i64\n") (emit-trap trap-never "%zero, %zero, %zero") (emit "  func.return %v1 : !llvm.ptr\n}\n"))
+          (let [new (emit-env-new q 0)]
             (do
               (while (< i (Pointer.get lambda-caps q))
                 (let [t (Pointer.get cap-type (+ first i))]
@@ -377,14 +383,14 @@
         (let [v (gen (next params))]
           (if (= ret t-unit)
             (do (drop-value v)
-                (scope-end capture-count 0 (line-of n))
+                (scope-end capture-count 0 n)
                 (emit "  func.return\n}\n"))
-            (do (expect v ret (line-of n))
+            (do (expect v ret n (next params))
                 ; Nor can the result borrow from the captures: a function that is
                 ; passed a closure can then keep what it returns, and drop it.
                 (when (>= (Pointer.get val-hi v) 0)
-                  (die (line-of n) "reference outlives the value it borrows"))
-                (scope-end capture-count v (line-of n))
+                  (die-outlives (Pointer.get val-hi v) n v))
+                (scope-end capture-count v n)
                 (emit "  func.return ") (emit-val v) (emit " : ") (emit-type ret)
                 (emit "\n}\n"))))
         (set! to-body false)

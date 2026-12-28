@@ -8,8 +8,12 @@
 ; be. At the first that is something else, no more are started: one failure is
 ; enough to know that the tests notice a mutant. The paths after it get no
 ; PATH.err.
+;
+; If there is a PATH.test, PATH.mlir runs the tests, as `slarp test` does. In it is
+; the name that the messages have for the file.
 (include "src/slarpc.slarp")
 (include "../../../std/cmd.slarp") ; from build/run-mutants/N/
+(include "src/rounds.slarp")
 
 (use Output)
 
@@ -21,20 +25,6 @@
 (sig with-extension (Fn [(Ptr Byte) (Ptr Byte)] (Ptr Byte)))
 (defn with-extension [path extension]
   (do (cmd-reset) (cmd-arg path) (cmd-more extension) (cmd-get 0)))
-
-(sig start (Fn [Int (Ptr Byte)] Unit))
-(defn start [job path]
-  (let [err (file-create (with-extension path ".err")) pid (cmd-int (os-fork))]
-    (do (when (= pid 0)
-          (do (cmd-streams (file-open (with-extension path ".slarp"))
-                           (file-create (with-extension path ".mlir"))
-                           err)
-              (os-alarm 20)
-              (compile)
-              (sys-exit 0)))
-        (Pointer.set! job-pid job pid)
-        (Pointer.set! job-err job err)
-        (Pointer.set! job-path job path))))
 
 (def text-limit 65536)
 (def want (static Byte 65536))
@@ -53,7 +43,49 @@
           (os-close fd)
           n))))
 
-; Whether the results are what PATH.want says. Yes without one, and for a text
+(sig start (Fn [Int (Ptr Byte)] Unit))
+(defn start [job path]
+  (let [err (file-create (with-extension path ".err")) pid (cmd-int (os-fork))]
+    (do (when (= pid 0)
+          (do (cmd-streams (file-open (with-extension path ".slarp"))
+                           (file-create (with-extension path ".mlir"))
+                           err)
+              (set! Rounds.time-limit 20)
+              ; got has the output of an earlier one, and load puts no zero at the end.
+              (let [n (load (with-extension path ".test") got 0)]
+                (do (Pointer.set! got (if (> n 0) n 0) (Int.to-byte 0))
+                    (when (> n 0) (set! Ask.asked Ask.for-tests))))
+              (let [code (Rounds.run 0 1 got true)] (do (Rounds.say-all) (sys-exit code)))))
+        (Pointer.set! job-pid job pid)
+        (Pointer.set! job-err job err)
+        (Pointer.set! job-path job path))))
+
+; Does this text have `piece` in it, before index `end`?
+(sig text-has (Fn [(Ptr Byte) Int (Ptr Byte)] Bool))
+(defn text-has [text end piece]
+  (let [i 0 len (str-len piece)]
+    (do (while (and (<= (+ i len) end) (not (Nodes.same-bytes (Pointer.add text i) piece len))) (set! i (+ i 1)))
+        (<= (+ i len) end))))
+
+; Take the facts out of the text, the lines that start with two spaces. Returns how long it is then. A hint stays:
+; that there is none has to be right too. The line that says that there may be more errors goes, as it says nothing of this one.
+(sig drop-facts (Fn [(Ptr Byte) Int] Int))
+(defn drop-facts [text n]
+  (let [i 0 kept 0 start true fact false]
+    (do (while (< i n)
+          (let [c (Pointer.get text i)]
+            (do (when start (do (set! fact (and (= c \space) (and (< (+ i 1) n) (= (Pointer.get text (+ i 1)) \space))))
+                           (when (and fact (and (< (+ i 7) n) (Nodes.same-bytes (Pointer.add text i) "  hint:" 7))) (set! fact false))
+                           (when (and (<= (+ i (str-len (Rounds.more-text))) n)
+                                      (Nodes.same-bytes (Pointer.add text i) (Rounds.more-text) (str-len (Rounds.more-text))))
+                             (set! fact true))))
+                (set! start (= c \newline))
+                (when (not fact) (do (Pointer.set! text kept c) (set! kept (+ kept 1))))
+                (set! i (+ i 1)))))
+        kept)))
+
+; Whether the results are what PATH.want says. An error that is wanted without any facts
+; below it is compared without them, as in tests/lib.slarp. Yes without one, and for a text
 ; too long to hold: tests/run.slarp looks at all of them again.
 (sig as-wanted (Fn [(Ptr Byte)] Bool))
 (defn as-wanted [path]
@@ -62,7 +94,9 @@
       true
       ; One at a time: with-extension has one place for its result.
       (let [output (load (with-extension path ".mlir") got 0)
-            n (load (with-extension path ".err") got output) i 0]
+            all (load (with-extension path ".err") got output) i 0
+            short (and (text-has want wanted ": error: ") (not (text-has want wanted "\n  ")))
+            n (if short (drop-facts got all) all)]
         (if (/= n wanted)
           false
           (do (while (and (< i n) (= (Pointer.get got i) (Pointer.get want i))) (set! i (+ i 1)))
