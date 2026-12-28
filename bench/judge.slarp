@@ -1,0 +1,66 @@
+; What the hidden checks of all tasks share. bench.slarp puts this file next to them, as judge.slarp.
+; An answer can be in the same program, and can have a `text` or a `number` of its own. So everything here has a name in
+; Judge, and a check writes that in full: after a `(use Judge)` the name of the answer would win.
+(include "std.slarp")
+
+(defmodule Judge
+  (register c-system (Fn [(Ptr Byte)] Int32) "system")
+
+  (deftype Ran [code Int out (Array Byte) err (Array Byte)])
+
+  (defn str [c] (String.from-cstr c))
+  (defn terminated [s] (Array.push-back @s 0u8))
+  (defn join [parts] (Array.reduce parts (str "") (fn [all part] (String.append all part))))
+
+  (defn save [path text] (assert (write-file path &(str text)) "the check cannot write a file"))
+  (defn contents [path] (Maybe.or (read-file path) (str "")))
+
+  ; What went wrong goes to stderr, on one line: bench.slarp gives the first one as the reason.
+  (defn differ [what expected actual]
+    (let [line (join &[(str what) (str ": expected ") expected (str ", got ") actual (str "\n")])]
+      (do (eprint (Array.unsafe-raw &(terminated &line))) false)))
+
+  (defn number [what actual expected]
+    (if (= actual expected) true (differ what (Int.to-string expected) (Int.to-string actual))))
+  (defn text [what actual expected]
+    (if (String.= actual &(str expected)) true (differ what (show &(str expected)) (show actual))))
+  ; Any value, by what show makes of it.
+  (defn shows [what actual expected]
+    (if (String.= &(show actual) &(str expected)) true (differ what (str expected) (show actual))))
+  (defn holds [what ok] (if ok true (differ what (str "true") (str "false"))))
+  (defn has [what text part]
+    (if (>= (String.find text &(str part) 0) 0) true (differ what (show &(str part)) (show text))))
+
+  ; All of them. No early end, so that each says what is wrong.
+  (defn all [oks] (Array.reduce oks true (fn [good ok] (and good @ok))))
+
+  ; A command for the shell, in the directory of the check. `ulimit` in bench.slarp stops what never ends.
+  (defn shell [command]
+    (let [line (join &[(str "exec 2>/dev/null; ( ") (str command) (str " ) >judge.out 2>judge.err")]) ; the shell itself says nothing
+          status (cast Int (c-system (Array.unsafe-raw &(terminated &line))))
+          signal (bit-and status 127)]
+      (Ran.init (if (= signal 0) (bit-and (bit-shift-right status 8) 255) (+ 128 signal))
+                (contents "judge.out") (contents "judge.err"))))
+
+  ; The command writes exactly this to stdout, and ends with this exit code.
+  (defn prints [command expected code]
+    (let [ran (shell command)]
+      (if (and (= @(Ran.code &ran) code) (String.= (Ran.out &ran) &(str expected)))
+        true
+        (let [first (String.split (Ran.err &ran) \newline)]
+          (differ command
+                  (join &[(show &(str expected)) (str " and exit ") (Int.to-string code)])
+                  (join &[(show (Ran.out &ran)) (str " and exit ") (Int.to-string @(Ran.code &ran)) (str " ") @(Array.nth &first 0)]))))))
+
+  ; Whether the compiler takes a program, that is given as text.
+  (defn compiles [what program]
+    (do (save "judge-program.slarp" program)
+        (let [ran (shell "./slarp check judge-program.slarp")]
+          (if (= @(Ran.code &ran) 0) true (differ what (str "no error") (show (Ran.err &ran)))))))
+  ; It has to be refused, and with this in the message: an error about something else is no proof.
+  (defn refused [what program message]
+    (do (save "judge-program.slarp" program)
+        (let [ran (shell "./slarp check judge-program.slarp")]
+          (if (= @(Ran.code &ran) 1)
+            (has what (Ran.err &ran) message)
+            (differ what (join &[(str "the error ") (str message)]) (str "no error")))))))
