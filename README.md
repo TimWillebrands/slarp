@@ -107,6 +107,7 @@ your `PATH`. [Start](docs/start.md) goes through this step by step.
 | Run code that you do not trust, such as a plugin | [Safe code](docs/safe-code.md) |
 | Write a kernel or a driver | [Without an operating system](docs/freestanding.md) |
 | Call Slarp from a browser or Node.js | [WebAssembly](docs/webassembly.md) |
+| Draw on the desktop or play sound | [Raylib](docs/raylib.md), [R3D](docs/r3d.md), [Binding reference](docs/raylib-api.md) |
 | See where Slarp is going | [An operating system](docs/os.md) |
 | Look something up | [Library](docs/library.md), [Errors](docs/errors.md) |
 | Change the language | [Compiler](docs/compiler.md), with [bootstrapping](docs/compiler.md#bootstrapping) |

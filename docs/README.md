@@ -20,6 +20,12 @@ Language
 - [Without an operating system](freestanding.md): what a kernel or a driver needs, and what is not there yet
 - [WebAssembly](webassembly.md): a module for a browser, Node.js or another program
 
+Graphics and audio
+
+- [Raylib](raylib.md) — open a window, draw at the mouse and play a sound
+- [R3D](r3d.md) — light a mesh and draw text over the scene
+- [Binding reference](raylib-api.md) — look up a call, pass pointers and manage resources
+
 Plans
 
 - [An operating system](os.md): the design of the system that Slarp is meant for, how much of it [`slarpos/`](../slarpos) has, and the open questions
