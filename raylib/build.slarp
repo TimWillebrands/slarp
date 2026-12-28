@@ -1,0 +1,57 @@
+; Run from the repository root. Keep sources and products local to this checkout.
+(include "std.slarp")
+(include "process.slarp")
+
+(defn check [status] (unless (= status 0) (exit status)))
+(defn runtime-path []
+  (let [os (Command.capture (sh uname))]
+    (do (check @(Capture.code &os))
+        (String.from-cstr (if (String.= (Capture.text &os) &(String.from-cstr "Darwin\n"))
+                            "-DCMAKE_INSTALL_RPATH=@loader_path"
+                            "-DCMAKE_INSTALL_RPATH=$ORIGIN")))))
+
+(defn local [option suffix]
+  (let [here (Command.capture (sh pwd -P)) path (Capture.text &here)]
+    (do (check @(Capture.code &here))
+        (String.append-cstr
+          (String.append (String.from-cstr option) &(String.slice path 0 (- (Array.length path) 1)))
+          suffix))))
+(defn fetch [both]
+  (do (check (run mkdir -p build))
+      (unless (= (run test -e build/r3d/.git) 0)
+        (check (run git clone --depth 1 --branch v0.11.0 "https://github.com/Bigfoot71/r3d.git" build/r3d)))
+      (let [rev (Command.capture (sh git -C build/r3d rev-parse HEAD))]
+        (assert (String.= (Capture.text &rev) &(String.from-cstr "86303391c92e32418181a8133848a15ba02f060d\n"))
+                "expected R3D v0.11.0 in build/r3d"))
+      (check (run git -C build/r3d submodule update --init --depth 1 external/raylib))
+      (when both (check (run git -C build/r3d submodule update --init --depth 1 external/assimp)))))
+
+; Build raylib independently. R3D's vendored mode disables raylib's model formats.
+(defn raylib []
+  (do (check (run cmake -S build/r3d/external/raylib -B build/raylib-build
+                  -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DBUILD_EXAMPLES=OFF
+                  (local "-DCMAKE_INSTALL_PREFIX=" "/build/native") -DCMAKE_INSTALL_LIBDIR=lib
+                  -DCUSTOMIZE_BUILD=ON -DSUPPORT_FILEFORMAT_HDR=ON -DSUPPORT_FILEFORMAT_JPG=ON))
+      (check (run cmake --build build/raylib-build --parallel 6))
+      (check (run cmake --install build/raylib-build))))
+
+(defn r3d []
+  (do (check (run cmake -S build/r3d -B build/native
+                  -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DR3D_BUILD_EXAMPLES=OFF
+                  -DR3D_SUPPORT_ASSIMP=ON -DR3D_ASSIMP_VENDORED=ON -DR3D_RAYLIB_VENDORED=OFF
+                  -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON (runtime-path)
+                  (local "-DCMAKE_PREFIX_PATH=" "/build/native")
+                  (local "-Draylib_DIR=" "/build/native/lib/cmake/raylib")
+                  (local "-Draylib_INCLUDE_DIR=" "/build/native/include")
+                  (local "-DRAYLIB_INCLUDE_DIRS=" "/build/native/include") -DRAYLIB_LIBRARIES=raylib))
+      (check (run cmake --build build/native --parallel 6))))
+
+(sig main (Fn [Int (Ptr (Ptr Byte))] Int))
+(defn main [argc argv]
+  (let [both (= (Int.from-c-int argc) 1)]
+    (do (assert (or both (and (= (Int.from-c-int argc) 2) (cstr= (Pointer.get argv 1) "raylib")))
+                "usage: ./slarp raylib/build.slarp [raylib]")
+        (fetch both)
+        (raylib)
+        (when both (r3d))
+        0)))

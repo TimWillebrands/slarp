@@ -1,0 +1,405 @@
+;; Generate the two modules from the public declarations of the pinned libraries.
+;; Clang reads the headers, including anonymous typedefs and evaluated enum expressions.
+(include "std.slarp")
+(include "process.slarp")
+(include "../modules/json.slarp")
+
+(defndynamic append-parts [s parts]
+  (if (empty? parts) s
+    (let [p (car parts)]
+      (append-parts (if (string? p) `(String.append-cstr %s %p) `(String.append %s %p))
+                    (cdr parts)))))
+(defmacro add [s :rest parts] `(set! %s %(append-parts s parts)))
+(defmacro cat [:rest parts] (append-parts '(the (Array Byte) []) parts))
+(defn str-of [s] (String.from-cstr s))
+(defn num [n] (Int.to-string n))
+(defn eq [s p] (String.= s &(str-of p)))
+(defn starts [s p] (String.at s 0 &(str-of p)))
+(defn find [s p] (String.find s &(str-of p) 0))
+(defn tail [s i] (String.slice s i (Array.length s)))
+(defn trim [s]
+  (let [i 0 j (Array.length s)]
+    (do (while (and (< i j) (Byte.is-space @(Array.nth s i))) (set! i (+ i 1)))
+        (while (and (< i j) (Byte.is-space @(Array.nth s (- j 1)))) (set! j (- j 1)))
+        (String.slice s i j))))
+(defn index-of [xs x]
+  (let [i 0 n (Array.length xs)]
+    (do (while (and (< i n) (not (String.= (Array.nth xs i) x))) (set! i (+ i 1)))
+        (if (= i n) -1 i))))
+(defn save [path text] (assert (write-file path text) path))
+(defn field [j node key] (Json.text j (Json.field j node key)))
+(defn kind [j node k] (eq &(field j node "kind") k))
+(defn qual [j node] (field j (Json.field j node "type") "qualType"))
+(defn first [j node] (Json.first j (Json.field j node "inner")))
+(defmacro children [j node i body]
+  `(let [%i (first %j %node)]
+     (while (>= %i 0) (do %body (set! %i (Json.next %j %i))))))
+(defn round-up [n a] (* a (/ (+ n (- a 1)) a)))
+(defn short [s] (if (starts s "R3D_") (tail s 4) @s))
+(defn full [s] (if (starts s "R3D_") (cat "R3D." &(short s)) (cat "Raylib." s)))
+
+;; floats counts consecutive float32 members for AAPCS64 homogeneous aggregates.
+(deftype Type [name (Array Byte) size Int align Int floats Int record Bool])
+(deftype Types [keys (Array (Array Byte)) values (Array Type)])
+(defn insert [table key t]
+  (let [ts table ks (Array.push-back (replace! (Types.keys &ts) []) key)
+        vs (Array.push-back (replace! (Types.values &ts) []) t)]
+    (Types.init ks vs)))
+(defmacro enter [ts key t] `(let [new %t] (set! %ts (insert %ts %key new))))
+(defn scalar [name size] (Type.init (str-of name) size size 0 false))
+(defn builtins []
+  (let [ts (Types.init [] [])]
+    (do (enter ts (str-of "void") (scalar "Unit" 0))
+        (enter ts (str-of "bool") (scalar "Bool" 1))
+        (enter ts (str-of "_Bool") (scalar "Bool" 1))
+        (enter ts (str-of "float") (Type.init (str-of "Float32") 4 4 1 false))
+        (enter ts (str-of "double") (scalar "Float64" 8))
+        (enter ts (str-of "int") (scalar "Int32" 4))
+        (enter ts (str-of "unsigned int") (scalar "UInt32" 4))
+        (enter ts (str-of "long") (scalar "Int" 8))
+        (enter ts (str-of "char") (scalar "Byte" 1))
+        (enter ts (str-of "unsigned char") (scalar "Byte" 1))
+        (enter ts (str-of "unsigned short") (scalar "UInt16" 2))
+        (enter ts (str-of "int8_t") (scalar "Int8" 1))
+        (enter ts (str-of "uint8_t") (scalar "Byte" 1))
+        (enter ts (str-of "int16_t") (scalar "Int16" 2))
+        (enter ts (str-of "uint16_t") (scalar "UInt16" 2))
+        (enter ts (str-of "int32_t") (scalar "Int32" 4))
+        (enter ts (str-of "uint32_t") (scalar "UInt32" 4))
+        ts)))
+
+(sig resolve (Fn [(Ref Types) (Ref (Array Byte))] Type))
+(defn resolve [ts s]
+  (let [i (index-of (Types.keys ts) s) n (Array.length s) a (find s "[")]
+    (cond (>= i 0) @(Array.nth (Types.values ts) i)
+          (starts s "const ") (resolve ts &(tail s 6))
+          (starts s "struct ") (resolve ts &(tail s 7))
+          (starts s "enum ") (scalar "Int32" 4)
+          (>= (find s "(*)") 0) (scalar "(Ptr Byte)" 8)
+          (= (Json.at s (- n 1)) \*)
+            (let [base (trim &(String.slice s 0 (- n 1)))]
+              (if (eq &base "void") (scalar "(Ptr Byte)" 8)
+                (Type.init (cat "(Ptr " (Type.name &(resolve ts &base)) ")") 8 8 0 false)))
+          (>= a 0)
+            (let [count (Maybe.or (String.to-int &(String.slice s (+ a 1) (- n 1))) 0)
+                  t (resolve ts &(String.slice s 0 a))]
+              (do (assert (> count 0) "array size")
+                  (Type.init (cat "(Raylib.Fixed" &(num count) " " (Type.name &t) ")")
+                             (* count @(Type.size &t)) @(Type.align &t) (* count @(Type.floats &t)) true)))
+          (do (String.print s) (println "") (panic "unknown C type") (scalar "Unit" 0)))))
+
+(defn record [table j node name]
+  (let [ts table size 0 align 1 floats 0 homogeneous true out (cat "  (deftype " &(short name) " [")]
+    (do (children j node f
+          (when (kind j f "FieldDecl")
+            (let [t (resolve &ts &(qual j f)) a @(Type.align &t)]
+              (do (when (> size 0) (add out " "))
+                  (add out &(field j f "name") " " (Type.name &t))
+                  (set! size (+ (round-up size a) @(Type.size &t)))
+                  (set! align (Int.max align a))
+                  (set! floats (+ floats @(Type.floats &t)))
+                  (when (= @(Type.floats &t) 0) (set! homogeneous false))))))
+        (assert (> size 0) "empty struct")
+        (enter ts @name (Type.init (full name) (round-up size align) align (if homogeneous floats 0) true))
+        (add out "])\n")
+        (Section.init ts out))))
+
+(defn enumeration [j node]
+  (let [value 0 out (str-of "")]
+    (do (children j node e
+          (when (kind j e "EnumConstantDecl")
+            (let [name (field j e "name") c (first j e)]
+              (do (when (kind j c "ConstantExpr")
+                    (set! value (Maybe.or (String.to-int &(field j c "value")) 0)))
+                  (add out "  (def " &(short &name) " " &(num value)
+                       &(str-of (if (or (starts &name "FLAG_") (starts &name "GESTURE_")) "u32" "i32")) ")\n")
+                  (set! value (+ value 1))))))
+        out)))
+
+;; Keep complete declarations from the public headers only. A source location
+;; without a file inherits the last file in Clang's dump.
+(defn declarations [j r3d]
+  (let [keep false nodes []]
+    (do (children j 0 i
+          (let [file (field j (Json.field j i "loc") "file")]
+            (do (when (> (Array.length &file) 0)
+                  (set! keep (starts &file (if r3d "build/r3d/include/" "build/r3d/external/raylib/src/"))))
+                (when keep (set! nodes (Array.push-back nodes i))))))
+        nodes)))
+
+(deftype Section [table Types code (Array Byte)])
+(defn types [table j nodes]
+  (let [ts table out (str-of "") previous -1]
+    (do (foreach [p nodes]
+          (let [i @p name (field j i "name")]
+            (do (cond (kind j i "EnumDecl") (add out &(enumeration j i))
+                      (kind j i "TypedefDecl")
+                        (let [t (qual j i)]
+                          (cond (and (kind j previous "RecordDecl") (Json.is-true j (Json.field j previous "completeDefinition")))
+                                  (let [r (record ts j previous &name)] (do (add out (Section.code &r)) (set! ts (replace! (Section.table &r) (Types.init [] [])))))
+                                (or (starts &t "struct ") (starts &t "union "))
+                                  (enter ts @&name (scalar "Byte" 1))
+                                (enter ts @&name (resolve &ts &t))))
+                      ())
+                (set! previous i))))
+        (Section.init ts out))))
+
+(defmacro sh-args [:rest words] `[%@(sh-words words)])
+(defn headers [options]
+  (match (Command.output
+           (Command.of
+             (Array.reduce options
+               (sh-args clang -std=c11 -Ibuild/r3d/external/raylib/src -Ibuild/r3d/include
+                        -include raylib.h -include raymath.h -include rcamera.h -include rlgl.h
+                        -include r3d/r3d.h -include r3d/r3d_color.h -include r3d/r3d_texture.h
+                        -include r3d/r3d_sky_shader.h -include r3d/r3d_vertex.h -x c /dev/null)
+               (fn [words word] (Array.push-back words @word)))))
+    (Result.Ok j) j
+    (Result.Err n) (do (exit n) [])))
+
+;; The adapter receives a function address followed by one pointer per argument.
+;; Slarp returns up to eight scalar pieces in registers. RayABI.Out adds eight
+;; bytes so even a Color has a result slot, passed in x0. Float aggregates
+;; (one to four floats) already return in s0..s3 on both sides.
+(defn hfa [t] (and (> @(Type.floats t) 0) (<= @(Type.floats t) 4)))
+(defn boxed [t] (and @(Type.record t) (not (hfa t))))
+
+(defn memory [op r base at size]
+  (let [width (cond (= size 1) "b w" (= size 2) "h w" (= size 4) " w" " x")]
+    (cat "  " &(str-of op) &(str-of width) &(num r) ", [" base ", #" &(num at) "]\n")))
+
+;; Copy the complete aggregate, including its tail, without reading past it.
+;; v16 is scratch and never part of a parameter. Only use scaled stores
+;; at aligned offsets (Darwin packs spilled floats on four-byte boundaries).
+(defn copy-bytes [dst count]
+  (let [out (str-of "") i 0]
+    (do (when (= (mod dst 16) 0)
+          (while (<= (+ i 16) count)
+            (do (add out "  ldr q16, [x9, #" &(num i) "]\n  str q16, [sp, #" &(num (+ dst i)) "]\n")
+                (set! i (+ i 16)))))
+        (foreach [p &[8 4 2 1]]
+          (while (and (= (mod dst @p) 0) (<= (+ i @p) count))
+            (do (add out &(memory "ldr" 10 &(str-of "x9") i @p)
+                         &(memory "str" 10 &(str-of "sp") (+ dst i) @p))
+                (set! i (+ i @p)))))
+        out)))
+
+(defn load-real [reg item double]
+  (cat "  ldr " &(str-of (if double "d" "s")) &(num reg) ", [x9, #" &(num (* 4 item)) "]\n"))
+
+(defn adapter [args result mac]
+  (let [out (str-of "") setup (str-of "") back (boxed result)
+        first-in (if back 2 1) gp 0 fp 0 stack 0 copies 0 frame 0
+        ;; Outgoing stack parameters come before copies of large structures.
+        spill-space 80]
+    (do (when back (add setup "  str xzr, [x0]\n  add x8, x0, #8\n"))
+        (add setup "  mov x16, x" &(num (- first-in 1)) "\n")
+        (for [i 0 (Array.length args)]
+          (let [t (Array.nth args i) size @(Type.size t) input (+ i first-in)
+                double (eq (Type.name t) "Float64") real (or double (hfa t))
+                lanes (if double 1 @(Type.floats t)) large (> size 16)
+                words (if large 1 (/ (+ size 7) 8))]
+            (do (assert (or (= (+ i 1) (Array.length args)) (or (>= input 7) (<= (+ gp (if real 0 words)) (+ input 1))))
+                        "would overwrite an incoming pointer")
+                (if (< input 8) (add out "  mov x9, x" &(num input) "\n")
+                  (add out &(memory "ldr" 9 &(str-of "x17") (* 8 (- input 8)) 8)))
+                (cond (and real (<= (+ fp lanes) 8))
+                        (do (for [k 0 lanes] (add out &(load-real (+ fp k) k double)))
+                            (set! fp (+ fp lanes)))
+                      (and (not real) (<= (+ gp words) 8))
+                        (do (cond large
+                                    ;; C may change an indirect by-value argument.
+                                    (let [dest (+ spill-space copies)]
+                                      (do (add out &(copy-bytes dest size)
+                                                   "  add x" &(num gp) ", sp, #" &(num dest) "\n")
+                                          (set! copies (+ copies (round-up size 16)))))
+                                  (eq (Type.name t) "Int8")
+                                    (add out "  ldrsb w" &(num gp) ", [x9]\n")
+                                  (eq (Type.name t) "Int16")
+                                    (add out "  ldrsh w" &(num gp) ", [x9]\n")
+                                  (do (assert (or (<= size 8) (or (= size 12) (= size 16))) "aggregate size")
+                                      (add out &(memory "ldr" gp &(str-of "x9") 0 (Int.min size 8)))
+                                      (when (= words 2)
+                                        (add out &(memory "ldr" (+ gp 1) &(str-of "x9") 8 (- size 8))))))
+                            (set! gp (+ gp words)))
+                      (do (assert (not large) "indirect stack argument")
+                          (if real (set! fp 8) (set! gp 8))
+                          (set! stack (round-up stack (if mac @(Type.align t) 8)))
+                          (add out &(copy-bytes stack size))
+                          (set! stack (+ stack size)))))))
+        (assert (<= stack spill-space) "stack area")
+        (when (> (+ first-in (Array.length args)) 8) (add setup "  mov x17, sp\n"))
+        (if (or (> (+ stack copies) 0) (and back (<= @(Type.size result) 16)))
+          (do (set! frame (round-up (if (> copies 0) (+ spill-space copies) stack) 16))
+              (add setup "  stp x8, x30, [sp, #-16]!\n")
+              (when (> frame 0) (add setup "  sub sp, sp, #" &(num frame) "\n"))
+              (add out "  blr x16\n")
+              (when (> frame 0) (add out "  add sp, sp, #" &(num frame) "\n"))
+              (add out "  ldp x8, x30, [sp], #16\n")
+              (when (and back (<= @(Type.size result) 16))
+                (let [size @(Type.size result)]
+                  (do (add out &(memory "str" 0 &(str-of "x8") 0 (Int.min size 8)))
+                      (when (> size 8) (add out &(memory "str" 1 &(str-of "x8") 8 (- size 8)))))))
+              (add out "  ret\n"))
+          (add out "  br x16\n"))
+        (String.append setup &out))))
+
+;; Many different signatures use exactly the same registers.
+(deftype Adapters [bodies (Array (Array Byte)) labels (Array (Array Byte))])
+(defn bind [old label body]
+  (let [a old k (index-of (Adapters.bodies &a) &body)
+        bodies (replace! (Adapters.bodies &a) []) labels (replace! (Adapters.labels &a) [])]
+    (if (< k 0) (Adapters.init (Array.push-back bodies body) (Array.push-back labels label))
+      (do (let [old-label (replace! (Array.nth &labels k) [])]
+            (replace! (Array.nth &labels k) (String.append old-label &label)))
+          (Adapters.init bodies labels)))))
+(defn assembly [a]
+  (let [out (str-of "")]
+    (do (for [i 0 (Array.length (Adapters.bodies a))]
+          (add out "(asm \"\n" (Array.nth (Adapters.labels a) i) (Array.nth (Adapters.bodies a) i) "\")\n"))
+        out)))
+(defn functions [ts j nodes r3d]
+  (let [prefix (str-of (if r3d "slarp_r3d_" "slarp_ray_"))
+        funcs [] signatures [] a (Adapters.init [] []) regs (str-of "") out (str-of "")
+        checks (str-of "") count 0]
+    (do (foreach [p nodes]
+          (when (kind j @p "FunctionDecl")
+            (let [name (field j @p "name") c (qual j @p)
+                  ret (resolve ts &(trim &(String.slice &c 0 (find &c "("))))
+                  args [] params (str-of "") inputs (str-of "") types (str-of "") decl (str-of "(Fn [Int")]
+              (do (assert (< (index-of &funcs &name) 0) "duplicate function")
+                  (children j @p arg
+                    (when (kind j arg "ParmVarDecl")
+                      (let [t (resolve ts &(qual j arg)) param (field j arg "name")]
+                        (do (assert (> (Array.length &param) 0) "unnamed parameter")
+                            (when (> (Array.length &args) 0) (do (add params " ") (add types " ")))
+                            (add params &param)
+                            (add types (Type.name &t))
+                            (add inputs " &" &param)
+                            (add decl " (Ref " (Type.name &t) ")")
+                            (set! args (Array.push-back args t))))))
+                  (add decl "] ")
+                  (if (boxed &ret) (add decl "(RayABI.Out " (Type.name &ret) "))")
+                    (add decl (Type.name &ret) ")"))
+                  (let [mac (adapter &args &ret true) linux (adapter &args &ret false)
+                        split (not (String.= &mac &linux)) k (index-of &signatures &decl)
+                        id (num (if (< k 0) (Array.length &signatures) k))
+                        label (cat &prefix &id) call (cat "call-" &id)
+                        lookup (cat "(address " &(num count) " \"" &name "\")")
+                        invoke (cat "(" &call " " &lookup &inputs ")")]
+                    (do (when (< k 0)
+                          (do (set! signatures (Array.push-back signatures @&decl))
+                              (add regs "  (private " &call ")\n  (register " &call " " &decl " \"" &label "\")\n")
+                              (set! a (bind a (cat &label ":\n") mac))
+                              (when split
+                                (do (add regs "  (private " &call "-linux)\n  (register " &call "-linux " &decl " \"" &label "_linux\")\n")
+                                    (set! a (bind a (cat &label "_linux:\n") linux))))))
+                        (when split
+                          (set! invoke (cat "(if RayABI.darwin " &invoke " (" &call "-linux " &lookup &inputs "))")))
+                        (when (boxed &ret) (set! invoke (cat "@(RayABI.Out.value &" &invoke ")")))
+                        (if (Json.is-true j (Json.field j @p "variadic"))
+                          (do (assert (or (eq &name "TextFormat") (eq &name "TraceLog")) "new variadic call")
+                              (add out "  (private " &name "-address)\n  (defn " &name "-address [] " &lookup ")\n"))
+                          (add out "  (sig " &(short &name) " (Fn [" &types "] " (Type.name &ret) "))\n"
+                                   "  (defn " &(short &name) " [" &params "] " &invoke ")\n"))
+                        (add checks &(str-of (if (= (mod count 5) 0) "\n" " ")) &name)
+                        (set! funcs (Array.push-back funcs name))
+                        (set! count (+ count 1))))))))
+        (print-int count) (print " functions, ") (print-int (Array.length &signatures))
+        (print " signatures, ") (print-int (Array.length (Adapters.bodies &a))) (println " adapters")
+        (assert (= count (if r3d 442 890)) "unexpected public API")
+        (save (if r3d "raylib/r3d-abi.slarp" "raylib/raylib-abi.slarp")
+              &(cat "; Generated by raylib/generate.slarp. See raylib/README.md.\n"
+                    "(defmodule " &(str-of (if r3d "R3D" "Raylib")) "\n" &regs ")\n" &(assembly &a)))
+        (cat "  (private symbols address)\n  (def symbols (static Int " &(num count) "))\n"
+             "  (defn address [slot name] (RayABI.address symbols slot name))\n"
+             "  (defn load [path] (RayABI.load symbols path \"\n" &(tail &checks 1) "\"))\n\n"
+             &out))))
+
+(defn fixed []
+  (let [out (str-of "")]
+    (do (foreach [n &[2 3 4 5 6 8 16 32]]
+          (do (add out "  (deftype (Fixed" &(num @n) " a) [")
+              (for [i 0 @n] (do (when (> i 0) (add out " ")) (add out "v" &(num i) " a")))
+              (add out "])\n")))
+        out)))
+
+(defn constants [defs r3d]
+  (let [out (str-of "")]
+    (do (foreach [line &(String.split defs \newline)]
+          (when (starts line "#define ")
+            (let [p (String.find line &(str-of " ") 8) key (String.slice line 8 p)
+                  val (tail line (+ p 1)) shift (find &val "<< ")]
+              (cond r3d
+                      (when (and (starts &key "R3D_") (> shift 0))
+                        (let [bits (String.slice &val (+ shift 3) (- (Array.length &val) 1))
+                              n (Maybe.or (String.to-int &bits) -1)]
+                          (do (assert (>= n 0) "flag expression")
+                              (add out "  (def " &(short &key) " " &(num (bit-shift-left 1 n)) "u32)\n"))))
+                    (starts &val "CLITERAL(Color){")
+                      (let [bytes (String.split &(String.slice &val 16 (find &val "}")) \,)]
+                        (do (add out "  (defn " &key " [] (Color.init")
+                            (foreach [b &bytes] (add out " " &(trim b) "u8"))
+                            (add out "))\n")))
+                    (and (starts &key "RL_") (Byte.is-digit (Json.at &val 0)))
+                      (do (add out "  (def " &key " ")
+                          (if (starts &val "0x")
+                            (add out &(num (Array.reduce &(Bits.of-hex &val 2 2) 0 (fn [n b] (+ (* n 256) (cast Int @b))))))
+                            (add out &val))
+                          (when (< (find &val ".") 0) (add out "i32"))
+                          (add out ")\n"))
+                    ()))))
+        out)))
+
+(defn generate [j defs table r3d]
+  (let [nodes (declarations j r3d) section (types table j &nodes)
+        code (functions (Section.table &section) j &nodes r3d)
+        module (str-of (if r3d "R3D" "Raylib"))]
+    (do (save (if r3d "raylib/r3d.slarp" "raylib/raylib.slarp")
+              &(cat "; Generated by raylib/generate.slarp. See raylib/README.md.\n"
+                    &(str-of (if r3d "(include \"raylib.slarp\")\n(include \"r3d-abi.slarp\")\n"
+                                     "(include \"native.slarp\")\n(include \"raylib-abi.slarp\")\n"))
+                    "(defmodule " &module "\n" &(if r3d [] (fixed)) (Section.code &section) "\n"
+                    &(constants defs r3d) "\n" &code ")\n"
+                    &(str-of (if r3d "(include \"r3d-values.slarp\")\n"
+                                     "(include \"raylib-values.slarp\")\n"))))
+        (replace! (Section.table &section) (Types.init [] [])))))
+
+;; Compare our record classifier against Clang, then measure the actual
+;; element strides with Slarp. Anonymous records occur in declaration order.
+(defn layouts [j ts]
+  (let [dump (headers &(sh-args -fsyntax-only -Xclang -fdump-record-layouts-complete
+                               -Xclang -fdump-record-layouts-simple))
+        code (str-of "(include \"../raylib/r3d.slarp\")\n(defn main [] (do\n")
+        anonymous 0 count 0]
+    (do (foreach [r3d &[false true]]
+          (let [previous -1]
+            (foreach [p &(declarations j @r3d)]
+              (do (when (and (kind j @p "TypedefDecl")
+                             (and (kind j previous "RecordDecl") (Json.is-true j (Json.field j previous "completeDefinition"))))
+                    (let [name (field j @p "name") t (resolve ts &name)
+                          unnamed (= (Array.length &(field j previous "name")) 0)
+                          pos (if unnamed (String.find &dump &(str-of "Type: struct (unnamed at build/r3d/") anonymous)
+                                (String.find &dump &(cat "Type: struct " &name "\n") 0))
+                          size @(Type.size &t) alignment @(Type.align &t)]
+                      (do (assert (>= pos 0) "missing Clang record layout")
+                          (when unnamed (set! anonymous (+ pos 1)))
+                          (let [end (String.find &dump &(str-of "FieldOffsets:") pos)
+                                layout (String.slice &dump pos end)]
+                            (do (assert (>= (String.find &layout &(cat "  Size:" &(num (* 8 size)) "\n") 0) 0) "C size mismatch")
+                                (assert (>= (String.find &layout &(cat "  Alignment:" &(num (* 8 alignment)) "\n") 0) 0) "C alignment mismatch")))
+                          (add code "  (assert (= (Pointer.address (Pointer.add (Pointer.at " (Type.name &t)
+                                    " 0) 1)) " &(num size) ") \"" &name "\")\n")
+                          (set! count (+ count 1)))))
+                  (set! previous @p)))))
+        (assert (= count 92) "unexpected number of structs")
+        (add code "  0))\n")
+        (save "build/raylib-layouts.slarp" &code)
+        (assert (= (run ./slarp build/raylib-layouts.slarp) 0) "Slarp layout mismatch")
+        (println "ok: 92 struct sizes"))))
+
+(defn main []
+  (let [j (headers &(sh-args -fsyntax-only -Xclang -ast-dump=json))
+        defs (headers &(sh-args -E -dM))
+        ts (generate &j &defs (builtins) false)]
+    (do (layouts &j &(generate &j &defs ts true)) 0)))

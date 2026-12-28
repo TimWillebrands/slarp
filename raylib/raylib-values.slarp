@@ -1,0 +1,101 @@
+(defmodule Raylib
+  (defn load-default []
+    (load (if (RayABI.is-darwin) "build/native/lib/libraylib.dylib" "build/native/lib/libraylib.so")))
+
+  (def RAYLIB_VERSION_MAJOR 5i32)
+  (def RAYLIB_VERSION_MINOR 5i32)
+  (def RAYLIB_VERSION_PATCH 0i32)
+  (defn RAYLIB_VERSION [] "5.5")
+  (defn RLGL_VERSION [] "5.0")
+  (def PI 3.14159265358979323846f32)
+  (def EPSILON 0.000001f32)
+  (def DEG2RAD 0.017453292519943295f32)
+  (def RAD2DEG 57.2957763671875f32)
+
+  ; Compatibility names in the headers.
+  (def MOUSE_LEFT_BUTTON 0i32)
+  (def MOUSE_RIGHT_BUTTON 1i32)
+  (def MOUSE_MIDDLE_BUTTON 2i32)
+  (def MATERIAL_MAP_DIFFUSE 0i32)
+  (def MATERIAL_MAP_SPECULAR 1i32)
+  (def SHADER_LOC_MAP_DIFFUSE 15i32)
+  (def SHADER_LOC_MAP_SPECULAR 16i32)
+  (def RL_SHADER_LOC_MAP_DIFFUSE 15i32)
+  (def RL_SHADER_LOC_MAP_SPECULAR 16i32)
+  (defn GetMouseRay [position camera] (GetScreenToWorldRay position camera))
+  (defn MatrixToFloat [mat] @(float16.v &(MatrixToFloatV mat)))
+  (defn Vector3ToFloat [v] @(float3.v &(Vector3ToFloatV v)))
+
+  ; The address of a function given a C name by export.
+  (defmacro callback [name]
+    `(Pointer.at Byte
+       (asm %(str (Symbol.concat "add x0, x0, :lo12:" name)) "={x0},{x0}"
+            (asm %(str (Symbol.concat "adrp x0, " name)) "={x0}"))))
+
+  ; C promotion happens before the call. A Word is one integer argument.
+  (deftype Format (Word [Int]) (Real [Float64]) (Text [(Ptr Byte)]))
+  (private bits formatted invoke)
+  (register bits (Fn [Float64] Int) "slarp_ray_double_bits")
+  (register invoke (Fn [Int (Ptr Int) Int] (Ptr Byte)) "slarp_ray_variadic")
+  (asm "
+slarp_ray_double_bits:
+  .inst 0x9e660000
+  ret
+
+slarp_ray_variadic:
+  stp x29, x30, [sp, #-16]!
+  mov x29, sp
+  mov x16, x0
+  mov x9, x1
+  add x10, x1, #128
+  sub x11, x29, x2
+  mov sp, x11
+  cbz x2, 2f
+1:
+  ldp x12, x13, [x10], #16
+  stp x12, x13, [x11], #16
+  sub x2, x2, #16
+  cbnz x2, 1b
+2:
+  ldp x0, x1, [x9]
+  ldp x2, x3, [x9, #16]
+  ldp x4, x5, [x9, #32]
+  ldp x6, x7, [x9, #48]
+  ldp d0, d1, [x9, #64]
+  ldp d2, d3, [x9, #80]
+  ldp d4, d5, [x9, #96]
+  ldp d6, d7, [x9, #112]
+  blr x16
+  mov sp, x29
+  ldp x29, x30, [sp], #16
+  ret")
+
+  ; Darwin puts every unnamed argument on the stack. Linux uses the
+  ; remaining general and floating point registers first.
+  (defn formatted [target log level fmt args]
+    (let [g (if log 2 1) f 8 stack 16 slots (Array.range 0 (+ 17 (Array.length args)))]
+      (do (when log (Array.aset! &slots 0 (cast Int level)))
+          (Array.aset! &slots (- g 1) (Pointer.address fmt))
+          (foreach [arg args]
+            (let [real false
+                  value (match @arg
+                          (Format.Word n) n
+                          (Format.Text p) (Pointer.address p)
+                          (Format.Real d) (do (set! real true) (bits d)))]
+              (cond (and (not RayABI.darwin) (and real (< f 16)))
+                      (do (Array.aset! &slots f value) (set! f (+ f 1)))
+                    (and (not RayABI.darwin) (and (not real) (< g 8)))
+                      (do (Array.aset! &slots g value) (set! g (+ g 1)))
+                    (do (Array.aset! &slots stack value) (set! stack (+ stack 1))))))
+          (invoke target (Array.unsafe-raw &slots) (* 16 (/ (- stack 15) 2))))))
+
+  (sig TextFormatV (Fn [(Ptr Byte) (Ref (Array Format))] (Ptr Byte)))
+  (defn TextFormatV [fmt args] (formatted (TextFormat-address) false 0i32 fmt args))
+  (sig TraceLogV (Fn [Int32 (Ptr Byte) (Ref (Array Format))] Unit))
+  (defn TraceLogV [level fmt args] (do (formatted (TraceLog-address) true level fmt args) ()))
+
+  ; A message with no format arguments is always literal, even with % in it.
+  (defmacro TextFormat [fmt :rest args]
+    (if (empty? args) `(TextFormatV "%s" &[(Format.Text %fmt)]) `(TextFormatV %fmt &[%@args])))
+  (defmacro TraceLog [level fmt :rest args]
+    (if (empty? args) `(TraceLogV %level "%s" &[(Format.Text %fmt)]) `(TraceLogV %level %fmt &[%@args]))))
