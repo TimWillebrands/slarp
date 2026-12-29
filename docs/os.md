@@ -435,7 +435,7 @@ These numbers come from the emulator, on a fast computer. They do not say how lo
 | | |
 | --- | --- |
 | From nothing to a shell | Less than 0.2 seconds |
-| The image, with all sources in it, and 6 MB of scores and instruments for `muziekkamer` | 15.0 MB |
+| The image, with all sources in it, and 6 MB of scores and instruments for `muziekkamer` | 16.2 MB |
 | The cube, 320 by 240 with textures | 4 ms for a frame |
 | The compiler and its back end compile themselves, twice | 2 seconds for the four |
 
@@ -498,7 +498,7 @@ It learned from LLVM only what helps Slarp. Six programs were timed with each st
 | Load once before a loop what does not change in it | 1.0 to 1.05 times |
 
 LLVM did more. Without its tail calls, vectors, unrolled loops or its order of the instructions, the same programs took at most 5% longer. So those are
-not here.
+not here. [Vectors](vectors.md) came later, as values that a program uses itself. The back end still makes none of a loop.
 
 These were the times on an Apple M4 Pro when LLVM went:
 
@@ -542,7 +542,8 @@ and a list of instructions with the numbers that LLVM gave them.
 - **An agent that may do less.** Everybody with the key can do everything. A key for each agent, with a list like `etc/gives`, would make what the desktop asks for now something that
   the kernel holds it to.
 - **MCP on the machine.** Now a program on your computer translates. On the machine it needs HTTP, and a way to say who may come in.
-- **Secrets on the network.** A session is signed and not encrypted. That needs a key exchange and a cipher in Slarp, and those are only safe if they always take as long.
+- **Secrets on the network.** A session is signed and not encrypted. [`modules/crypto/`](../modules/README.md) has a key exchange and a cipher, but those are only safe if they always take as long, and nobody
+  measured that.
 - **The proof.** Which part of the kernel is worth a model in Lean first? The tables of permissions are small, and matter most.
 
 ## The order

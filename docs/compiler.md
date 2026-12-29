@@ -53,7 +53,7 @@ the one from `gen`.
 
 ## From the IR to a program
 
-The IR has about 60 kinds of instructions. The back end knows only the lines that come out of `src/compiler/`, as they
+The IR has about 60 kinds of instructions, without [those for vectors](#vectors). The back end knows only the lines that come out of `src/compiler/`, as they
 are written there. If you generate something new, teach it to `Native.Reader`. It has the plan of [QBE](https://c9x.me/compile/): a graph for one function at a
 time, and only the steps that [matter for Slarp](os.md#without-llvm). Each is a file in `src/native/` with a module `Native.X`, and starts with what it does:
 
@@ -85,6 +85,7 @@ fit in an instruction, which registers there are, and which of those a call chan
 - Every address in the code of an x86-64 is how far it is from there. So is every address in a library and in a program for macOS. Nothing in the data of a
   program is an address, so whoever loads it has nothing to change, wherever it ends up.
 - Windows passes arguments in other registers than Linux and macOS do, see `next-on-x64` in `registers`.
+- On ARM a jump that tests one bit gets no further than 32 KB. In a large function `jump-when` in `emit` lets it skip a jump that gets anywhere. An x86-64 has no such limit.
 
 `./nob.slarp speed` compares the back end with that of the bootstrap. Run it before and after a change, and keep a new step only if it helps each time.
 
@@ -114,7 +115,7 @@ no register keeps it over a call, because a function only gives back the lower h
 | `macos` | How a script starts. The rest is in the C library of macOS |
 | `macos-x64` | Only the name of the system, and `stopped` |
 | `windows-x64` | How a program starts on Windows |
-| `windows-calls` | What has another name in the C library of Windows than elsewhere |
+| `windows-calls` | What has another name on Windows than elsewhere, such as `write` and `dlopen` |
 | `windows-start`, `windows-files` | How a program starts another one there, and how it opens one name in a directory without following a link |
 | `windows.names` | No code: which functions the libraries of Windows have. See [below](#windows) |
 | `start` | How a program starts another one on macOS and Linux |
@@ -185,6 +186,7 @@ Each part is a [module](modules.md) with a file of its own in `src/compiler/`.
 | `Brackets` | [`brackets.slarp`](../src/compiler/brackets.slarp) | Which lines need other brackets to agree with the indentation, for the hint below an error about a bracket |
 | `Numbers` | [`numbers.slarp`](../src/compiler/numbers.slarp) | Numeric types and literals |
 | `Source` | [`source.slarp`](../src/compiler/source.slarp) | The files of a program: the one on stdin, and what it includes |
+| `Vectors` | [`vectors.slarp`](../src/compiler/vectors.slarp) | [Vectors](#vectors): what there is for them besides the operators, and the code for it |
 | `Types` | [`types.slarp`](../src/compiler/types.slarp) | Types: what they are made of, how they are written, in Slarp and in the IR |
 | `Expand.State` | [`expand/state.slarp`](../src/compiler/expand/state.slarp) | The tables of modules and macros |
 | `Expand.Names` | [`expand/names.slarp`](../src/compiler/expand/names.slarp) | What a name means where it is written: modules, use and private |
@@ -411,7 +413,7 @@ forms, and no step after it changes.
 
 A macro is run by a small evaluator, `dy-eval`. Its values are the nodes of the reader,
 so a form is a value as it is. The program that comes out is the same, byte for byte, as
-if it had been written out by hand: `tests/run.slarp` compares the two.
+if it had been written out by hand: `tests/cases.slarp` compares the two.
 
 For every name, the compiler keeps where it was written (`node-ctx`) and by whom (`node-mark`): the
 program, or one expansion of a macro. A name is looked up where it was written, so a template keeps

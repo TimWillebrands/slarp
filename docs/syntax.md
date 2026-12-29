@@ -47,6 +47,7 @@ says which [module](modules.md) it is in.
 | `Byte` | 0 to 255: `\a` `\space` `\newline` `\tab` `\return` |
 | `Bool` | `true` `false` |
 | `Unit` | `()`, for functions that have nothing to return |
+| [Vectors](vectors.md#the-types), such as `Float32x4` | `(Float32x4.init 1f32 2f32 3f32 4f32)`, `(Bytex16.splat \a)` |
 | `(Array T)` | `[1 2 3]` `[]` |
 | `(Ref T)` | `&x`, a [borrowed](ownership.md#borrow) value |
 | `(Fn [A B] R)` | `(fn [a b] ...)`, or the name of a function |

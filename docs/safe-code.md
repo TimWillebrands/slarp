@@ -184,6 +184,7 @@ These are allowed, although they may look unsafe:
 | --- | --- |
 | `Pointer.address` | A number. Nothing in safe code makes a pointer of it again |
 | `Array.nth`, `Array.aset`, `Array.aset!`, `Array.push-back`, `Array.length` | They check the index, and own what they hold |
+| [Vectors](vectors.md), also `load` and `store!` | These two check that all lanes are inside the array |
 | `/` and `mod` | A division by 0 stops the program in all code. In safe code that of the smallest number of a signed type by -1 does so too. In trusted code nothing looks at that |
 | Other arithmetic, comparing, `cast`, the `bit-` operators | Numbers only. Every result is defined |
 | `let`, `if`, `match`, `while`, `fn`, `set!`, `replace!` and the rest | [Ownership](ownership.md) is checked as everywhere |

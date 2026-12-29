@@ -108,10 +108,24 @@ there: the image is linked for that address, and the firmware [may choose anothe
   tell them apart.
 - After that comes `.bss`, with every `static`. It is not in the image, so that memory can hold anything at the start: clear it from
   `__bss_start` to `__bss_end`. After `__image_end` the memory is yours.
-- An address that is not aligned is an error until the MMU is on. The compiler makes none, but with `Pointer.at` you can.
-- The registers for floats are off when the machine starts. The code only uses them for floats, so turn them on before the first one.
+- An address that is not aligned is an error until the MMU is on. For numbers and pointers the compiler makes none, but with `Pointer.at` you can. A vector [needs more](#floats-and-vectors).
+- The registers for floats can be off when the machine starts. [Turn them on](#floats-and-vectors) before the first float or vector.
 
 [`slarpos/`](../slarpos) has a larger kernel. Programs for that system are made with `--target slarpos`.
+
+### Floats and vectors
+
+Floats and [vectors](vectors.md) share their registers, and the code uses those for nothing else. QEMU starts the kernel above with them on. A real machine
+does not promise that, so do it yourself. `CurrentEL`, which the example prints, says which line you need:
+
+| Level | Turn them on |
+| --- | --- |
+| 2 | `(asm "msr cptr_el2, $0\n\tisb" "r" 0x33ff)` |
+| 1 | `(asm "msr cpacr_el1, $0\n\tisb" "r" 0x300000)` |
+
+Until the MMU is on, a vector has to be at a multiple of 16. At any other address the processor stops with an alignment fault. So use only vectors in a
+`(static Float32x4 n 16)` before that. One in a struct [starts at a multiple of 8](data-types.md#layout), one in an array is where your `alloc` put it, and `load` and `store!`
+take any index.
 
 ## Another machine
 
@@ -127,7 +141,7 @@ includes `core.slarp` and has its own [allocator](c.md#your-own-allocator). `tes
 
 | What the program does | Symbols |
 | --- | --- |
-| Arithmetic, structs, sums, `match`, closures, volatile access, `asm` | none |
+| Arithmetic, vectors, structs, sums, `match`, closures, volatile access, `asm` | none |
 | `main` | none. It is a function that C startup code calls, and here nobody does |
 | `Array.nth` and the check of its bounds | none. A bad index executes [`brk #0x5501`](#when-it-stops) |
 | An array that grows, and so most of what makes a `String` | `memcpy` |

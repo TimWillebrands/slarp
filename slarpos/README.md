@@ -150,7 +150,7 @@ kernel, and one value owns all that it knows.
 - Files are in memory. They come out of the image at the start, and what you change is gone when the machine stops.
   There is room for 46 MB, in at most 4096 files and folders. The kernel stores them in pieces of 4 KB, so it can tell an app that writes too much that
   there is no room, and go on.
-- The kernel loads a program in one go, so the file of a program has at most 16 parts and 8 MB. That of the compiler has 0.3 MB.
+- The kernel loads a program in one go, so the file of a program has at most 16 parts and 8 MB. The two of the compiler have 0.5 MB each.
 
 ## Compile on SlarpOS
 

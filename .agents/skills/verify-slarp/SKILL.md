@@ -68,10 +68,12 @@ The tests are programs in `tests/`, and what they check is mostly data.
 - A check that stops a program when it runs, with its message: `tests/stopped.slarp`.
 - What a test says that fails: a test in `tests/fails.slarp`, or in `tests/fails-bare.slarp` for a program without arrays. `slarp test` has to print the `.out` next to it. Mutants see these too.
 - Something about safe code: put the line `; plugin.slarp` after the program. What comes after that line goes in that file, for an `(include-safe "plugin.slarp")` above it.
-- A program that runs: `tests/NAME.slarp` and `tests/NAME.out`, which ends in its exit code or `trapped`. What it says on stderr counts too. Add it to `programs` in `tests/run.slarp`. It runs as a script and as an executable.
+- A program that runs: `tests/NAME.slarp` and `tests/NAME.out`, which ends in its exit code or `trapped`. What it says on stderr counts too. Add it to `programs` in `tests/programs.slarp`. It runs as a script and as an executable.
 - A function in `std/` that calls C: add nothing if it is not for safe code. `tests/authority.slarp` finds it, and fails if safe code can use it. If safe code should be able to use it, `(offer ...)` it and add it to `exceptions` in that file, with a reason and all C functions it ends up in.
 - What safe code can do with a `Files` or `Programs`: `tests/safe/agent.slarp`, which `tests/capabilities.slarp` runs.
-- Something about the `slarp` command: `special-checks` in `tests/run.slarp`. About `check`, `sigs`, `look`, `eval` or `test`: `tests/commands.slarp`, whose output has to be `tests/commands.out`.
+- Something about the `slarp` command: `special-checks` in `tests/cases.slarp`. About `check`, `sigs`, `look`, `eval` or `test`: `tests/commands.slarp`, whose output has to be `tests/commands.out`.
+- A function of a vector: `tests/vectors.slarp`, which compares each one, in all lanes, with the same thing done one by one. Run it for each target. A new type or operation also
+  goes in `tests/random.slarp`: every second random program has vectors.
 - Something that the back end got wrong: a line in `tests/machine.slarp`. Let the numbers come out of memory, or they are worked out while compiling.
 - What a WebAssembly module and its host give each other, or what cannot be a module: `boundary-source` or `refusals` in `tests/wasm.slarp`.
 - What is different on Windows: `tests/windows/system.slarp`, with what it prints next to it. If Wine cannot do it, as with links, `tests/windows/links.slarp`. What the compiler says about a
@@ -105,9 +107,9 @@ A new checker rule also needs an entry in `tests/mutants.md` that removes the ru
 
 `formal/Slarp/Sound.lean` proves `program_safe` about the model, not about the compiler. `tests/conformance.slarp` compares the two on random programs. That is testing.
 
-The model has `Int`, `Bool`, `(Array Int)`, references to them, locals, temporaries, `let`, `do`, `if`, `while`, `set!`, `@`, `&`, `Array.length`, `Array.nth` and `Array.push-back`.
+The model has `Int`, `Bool`, `(Array Int)`, `Intx2`, references to them, locals, temporaries, `let`, `do`, `if`, `while`, `set!`, `@`, `&`, `+`, `<`, `Array.length`, `Array.nth`, `Array.push-back`, `Intx2.splat`, `Intx2.load` and `Intx2.sum`.
 
-Only `./nob.slarp test` covers numeric types other than `Int`, numeric literals, `cast`, the `bit-` operators, `Pointer.address` and `Pointer.at`, `process.slarp`, the commands `check`, `sigs`, `look`, `eval` and `test`, `deftype`, generic data types, `match`, nested arrays, `Array.aset`, setters, parameters, `cond`, `when`, `and`, `or`, raw pointers, inference, generic functions, closures, references inside data types, arrays and closures, drop functions (`implement drop`), `include`, `include-safe`, `offer`, what safe code can reach, modules, sealed modules, macros, `show`, volatile access, `asm`, `export` and `std/`.
+It does not have the rest, so `./nob.slarp lean` says nothing about numeric types other than `Int`, all other vectors and what they can do, such as `store!`, numeric literals, `cast`, the `bit-` operators, `Pointer.address` and `Pointer.at`, `process.slarp`, the commands `check`, `sigs`, `look`, `eval` and `test`, `deftype`, generic data types, `match`, nested arrays, `Array.aset`, setters, parameters, `cond`, `when`, `and`, `or`, raw pointers, inference, generic functions, closures, references inside data types, arrays and closures, drop functions (`implement drop`), `include`, `include-safe`, `offer`, what safe code can reach, modules, sealed modules, macros, `show`, volatile access, `asm`, `export` and `std/`.
 
 `tests/outside.slarp` checks what is left of volatile accesses, that C can call an exported function and load a shared library, and what a program for a bare machine wants from outside. That list is also in `docs/freestanding.md`. The part with C is the only test that needs a C compiler, `cc`.
 
@@ -124,6 +126,7 @@ Nothing covers these:
 - `asm` for another processor than aarch64 and x86-64. The assembler knows no other
 - what is too large for the tables of `src/native/`: it stops and says so
 - 64-bit overflow
-- platforms other than arm64 macOS, arm64 Linux, x86-64 Linux and x86-64 Windows. Programs and libraries for a Mac with an Intel processor were only loaded by a small
-  loader on Linux: nothing in here does that again
-- a shared library on a real Mac
+- platforms other than arm64 macOS, arm64 Linux, x86-64 Linux and x86-64 Windows. CI has no Mac, so what is about macOS is only tested when you run the steps on one. There
+  `tests/outside.slarp` also loads a shared library
+- programs and libraries for a Mac with an Intel processor. `tests/libraries.slarp` reads such a library, and nothing runs one. After a change to `macho.slarp` or to the code for
+  an x86-64, do that by hand on a Mac with Rosetta: `./slarp com x.slarp --target macos-x64 -o build/x && arch -x86_64 build/x`

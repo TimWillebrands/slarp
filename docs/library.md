@@ -142,6 +142,7 @@ is freed like any array. Text is bytes: the library does not know Unicode.
 
 The compiler provides [numeric types, arithmetic and casts](numbers.md).
 The functions below work on `Int`. See [Output](#output) for printing other widths.
+[Vectors](vectors.md#functions) have functions of their own, such as `Float32x4.sum`. Those are built in too.
 
 | Function | Type | |
 | --- | --- | --- |

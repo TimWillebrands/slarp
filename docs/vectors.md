@@ -29,7 +29,7 @@ once. Use vectors in a loop over many numbers, such as samples, pixels or the by
 ```
 
 There is nothing else to learn about them as values. A vector is copied like a number, can be in an array, a struct or a closure, and
-goes in and out of functions. The types are inferred here too: `dot` is a `(Fn [(Ref (Array Float32)) (Ref (Array Float32))] Float32)`.
+goes in and out of functions. In a struct it [does not start where C would put it](data-types.md#layout). The types are inferred here too: `dot` is a `(Fn [(Ref (Array Float32)) (Ref (Array Float32))] Float32)`.
 
 Slarp never makes vectors of a loop by itself. What you write is what runs.
 
@@ -174,7 +174,7 @@ All results are the same everywhere, to the last bit but for which NaN you get. 
 
 | Processor | Needs |
 | --- | --- |
-| ARM, 64 bits | Nothing: every one of them has vectors. In a kernel, [turn the registers for floats on](freestanding.md) first |
+| ARM, 64 bits | Nothing: every one of them has vectors. In a kernel, [turn the registers on](freestanding.md#floats-and-vectors) first, and mind the address |
 | x86-64 | SSE4.2, the level that is called x86-64-v2. Only for a program that uses vectors |
 | [WebAssembly](webassembly.md) | An engine with vectors of 128 bits, as every browser has since 2023 |
 
@@ -185,5 +185,6 @@ result of the step before gains less.
 
 - Vectors of 32 or 64 bytes, and vectors whose size depends on the processor. A value has one size, also in a struct or a file.
 - Shuffles by lanes that are only known when the program runs, additions that stop at the limit, and `(+ (* a b) c)` that rounds once.
-- Vectors in a call of C: an [exported](c.md#export-a-function) function cannot take one. Pass a `(Ptr Float32)`.
+- Vectors in a call of C. An [exported](c.md#export-a-function) function cannot take one. Nothing refuses one in a `register`, but Slarp does not promise that C finds it
+  where it looks. Pass a pointer: `(Pointer.to &v)`, or `(Array.unsafe-raw &xs)` for the array that you load from.
 - `(def x (Float32x4.init ...))`: a `def` takes a literal. `(def x (static Float32x4 4))` is memory for four of them.

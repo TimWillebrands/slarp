@@ -214,6 +214,7 @@ leaves `x` as it was. `(println-show &x)`, from the library, prints that text an
 | An integer type | `42` `-7` | In decimal, without a suffix. A `Byte` is a number too: `\a` shows as `97` |
 | `Float64`, `Float32` | `0.1` `100.0` `1e-5` `1.5e300` | The shortest number that the compiler reads as the same value of that type, so nothing is lost. It has an exponent from `1e16` up and below `0.0001`. A value without a literal shows as `inf`, `-inf` or `nan` |
 | `Bool`, `Unit` | `true` `false` `()` | |
+| A [vector](vectors.md) | `(Float32x4 1.0 2.0 3.0 4.0)` `(Boolx2 true false)` | The type, then the lanes in order |
 | `(Array Byte)` | `"a \"b\"\n"` | With the [escapes](syntax.md#types) `\n`, `\t`, `\"` and `\\`. All other bytes are written as they are, also 0, the 27 of `\e` and those above 127 |
 | Another `(Array T)` | `[1 2 3]` `[]` | |
 | A struct | `(Point 1 2)` | The type, then the fields in order |
@@ -236,7 +237,8 @@ leaves `x` as it was. `(println-show &x)`, from the library, prints that text an
 
 ## Layout
 
-- A struct is laid out as in C, in the order you wrote.
+- A struct is laid out as in C, in the order you wrote. The exception is a [vector](vectors.md): it takes 16 bytes, and starts at a multiple of 8 where C
+  takes a multiple of 16. So `(deftype Hit [found Bool at Float32x4])` is 24 bytes, and 32 in C.
 - A sum is a tag, then room for its largest variant. The tag is one byte, up to 256 variants.
   Small fields use the padding after the tag. So `Light` above is 1 byte, a sum with
   only a `Byte` in it is 2, and `(Maybe Int)` is 16.
