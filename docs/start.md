@@ -11,7 +11,7 @@ before you plan something big.
 ## Run your first program
 
 You need macOS with Apple silicon, or Linux on an x86-64 or a 64-bit ARM processor. Slarp also [runs on Windows](#on-windows), and makes programs
-[for more systems](#scripts-and-executables). Apart from git to get the source, there is nothing to install.
+[for more systems](#scripts-and-executables). To get it and build it you need git and [Node.js](https://nodejs.org) 22 or later. What Slarp makes needs neither.
 
 1. Get the source. The commands on this page run in that directory.
 
@@ -20,11 +20,11 @@ You need macOS with Apple silicon, or Linux on an x86-64 or a 64-bit ARM process
    cd slarp
    ```
 
-2. Take the compiled copy in the repository as the first `./slarp`, and let that build the
-   real one from source. This takes about a second. It worked if the last command ends with exit code 0.
+2. Let the compiled copy in the repository make the first `./slarp`, and let that build the
+   real one from source. This takes a few seconds. It worked if the last command ends with exit code 0.
 
    ```sh
-   cp bootstrap/slarp-macos slarp    # or bootstrap/slarp-linux-x64, or slarp-linux on ARM
+   node bootstrap/slarp.mjs
    ./nob.slarp
    ```
 
@@ -62,13 +62,14 @@ Do not copy the file. `slarp` looks for `std/` and `runtime/` next to itself, so
 
 ### On Windows
 
-There is no compiled copy for Windows in the repository, but any other `slarp` makes one:
+The same command makes a `slarp.exe` there:
 
 ```sh
-slarp com src/slarp.slarp --target windows-x64 -o slarp.exe
+node bootstrap/slarp.mjs
 ```
 
-Put that on the Windows computer in a directory with the `src/`, `std/`, `runtime/` and `docs/` of the same source. There it does all that `slarp` does, and it can make itself again:
+You can also make it on another system, with `node bootstrap/slarp.mjs slarp.exe windows-x64`. Then put it on the Windows computer in a directory with the `src/`, `std/`, `runtime/`
+and `docs/` of the same source. It does all that `slarp` does, and it can make itself again:
 
 ```sh
 .\slarp.exe hello.slarp

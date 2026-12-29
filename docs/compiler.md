@@ -25,7 +25,7 @@ from there.
 | `SLARP_FILE` | The path of a program on stdin, for errors and to find what it includes | `<stdin>`, and the current directory |
 | `TMPDIR` | Where temporary files go | `/tmp`, and on Windows `TEMP` |
 
-`runtime/` and `std/` are next to `slarp`, or next to the folder that it is in. The second is for `build/` and `bootstrap/`.
+`runtime/` and `std/` are next to `slarp`, or next to the folder that it is in. The second is for `build/`.
 
 ## From source to the IR
 
@@ -87,7 +87,7 @@ fit in an instruction, which registers there are, and which of those a call chan
 - Windows passes arguments in other registers than Linux and macOS do, see `next-on-x64` in `registers`.
 - On ARM a jump that tests one bit gets no further than 32 KB. In a large function `jump-when` in `emit` lets it skip a jump that gets anywhere. An x86-64 has no such limit.
 
-`./nob.slarp speed` compares the back end with that of the bootstrap. Run it before and after a change, and keep a new step only if it helps each time.
+`./nob.slarp speed` compares the back end with the one that the bootstrap was made with. Run it before and after a change, and keep a new step only if it helps each time.
 
 ### Vectors
 
@@ -469,31 +469,50 @@ handles modules and macros, and the back end gets a flat program.
 ## Bootstrapping
 
 You need a Slarp compiler to compile the Slarp compiler. As in
-[Porth](https://gitlab.com/tsoding/porth), a compiled copy of itself is checked in: `bootstrap/slarp-macos`,
-`bootstrap/slarp-linux` for ARM and `bootstrap/slarp-linux-x64`. [Copy one](start.md#run-your-first-program) to get a first
-`./slarp`. With that you run `nob.slarp`, which builds the source with the bootstrap, lets the result
+[Porth](https://gitlab.com/tsoding/porth), a compiled copy of itself is checked in: `bootstrap/slarp.wasm`. That is a
+[WebAssembly module](webassembly.md), so one file works on every system. `node bootstrap/slarp.mjs` lets it make a first
+`./slarp`. With that you run `nob.slarp`, which builds the source with the bootstrap again, lets the result
 build itself, checks that it reproduces its own output exactly, and puts it in place.
 
-If you break `./slarp`, it cannot run `nob.slarp` either. Then copy the bootstrap again.
+If you break `./slarp`, it cannot run `nob.slarp` either. Then make it again with the bootstrap.
 
 Do the same if `./nob.slarp` fails after a `git pull`. Your `./slarp` is then older than the source, and may not know what that uses. One from before
 Slarp had its own back end still looks for LLVM:
 
 ```sh
-cp bootstrap/slarp-macos slarp    # or bootstrap/slarp-linux-x64, or slarp-linux on ARM
+node bootstrap/slarp.mjs
 ./nob.slarp
 ```
+
+The module is as small as it can be. It has the front end and the part of the back end that makes WebAssembly, and knows no processor and no
+system. So there is a step in between:
+
+| Step | Compiles | To |
+| --- | --- | --- |
+| `bootstrap/slarp.wasm` | [`src/bootstrap-native.slarp`](../src/bootstrap-native.slarp) | A module of the compiler as it is in `src/` now, with all targets. It is not kept |
+| That module | `src/slarp.slarp` | `./slarp` |
+
+A new target or a mistake in the code for a processor therefore never needs a new bootstrap. With a file and a target, it makes the compiler for another
+system, also on a computer where Slarp itself does not run:
+
+```sh
+node bootstrap/slarp.mjs slarp.exe windows-x64
+```
+
+[`slarp.mjs`](../bootstrap/slarp.mjs) is the only part that is not Slarp. It opens the files, and gives the module five functions: `open`, `close`, `read`, `write` and
+`exit`, that work as in C. Another program that runs WebAssembly can do the same, if it knows vectors. Bun is not one of them yet: version 1.2.15 now and then runs the module wrong,
+and the script stops there.
 
 So `src/`, `runtime/`, `nob.slarp`, `std/cmd.slarp` and `std/malloc.slarp` can only use what the *bootstrap* knows, not
 everything in these docs. The rest of `std/` and the tests are free to use it all.
 To use a new feature in the compiler:
 
 1. Build the feature without using it, with tests. Commit.
-2. Run `./nob.slarp bootstrap`. It makes all three files, on any of these systems. Commit only those.
+2. Run `./nob.slarp bootstrap`. It writes `bootstrap/slarp.wasm`, the same on any system. Commit only that.
 3. Now the compiler may use it.
 
-`./nob.slarp check-bootstrap` checks that these files are what the bootstrap before them makes of
-the source, byte for byte. So you can check that the programs in the repository come from their source. Never edit one by hand, and do not squash a new bootstrap together with a feature
+`./nob.slarp check-bootstrap` checks that this file is what the bootstrap before it makes of
+[`src/bootstrap.slarp`](../src/bootstrap.slarp), byte for byte. So you can check that the module in the repository comes from its source. Never edit it by hand, and do not squash a new bootstrap together with a feature
 that it needs.
 
 ## Add something to the language
@@ -522,7 +541,7 @@ that it needs.
 | `./nob.slarp docs-test` | Whether the examples in these pages work |
 | `./nob.slarp check-bootstrap` | Whether the bootstrap is what the one before it makes of the source |
 | `./nob.slarp native-test` | Whether programs do the same with and without the steps of the back end that only make them better |
-| `./nob.slarp wasm-test` | Whether programs, and the front end itself, do the same as [WebAssembly](webassembly.md). It needs Node.js |
+| `./nob.slarp wasm-test` | Whether programs, and the compiler itself, do the same as [WebAssembly](webassembly.md), and whether the source makes a good next bootstrap |
 | `./nob.slarp windows-test` | Whether `slarp.exe` does the same as `./slarp`, and makes itself again. It needs Wine. CI does it on Windows |
 | `./nob.slarp os-test` | Whether [SlarpOS](../slarpos) works, in the emulator. That also runs the compiler and most test programs on it |
 

@@ -6,7 +6,7 @@ description: Verify the Slarp compiler, add test cases, and judge failures of ./
 # Verify Slarp
 
 Work in your own worktree. Another session's `./nob.slarp` replaces `./slarp` under your run.
-A new worktree has no `./slarp` yet: copy one of `bootstrap/`, as in `README.md`.
+A new worktree has no `./slarp` yet: make one with `node bootstrap/slarp.mjs`.
 
 | Step | Run | Pass |
 | --- | --- | --- |
@@ -48,7 +48,7 @@ While you work on one thing, run only what is about it. Run all ten steps before
 
 The script keeps what it made, so a second run is quicker than the first.
 
-- `./nob.slarp` keeps `build/stage0` until the bootstrap changes. It skips the last stage when your change leaves the code that the compiler generates as it was.
+- `./nob.slarp` does nothing if the source is the same as the last time. It skips the last stage when your change leaves the code that the compiler generates as it was.
 - `./nob.slarp test` keeps the executable of a test program while its IR stays the same.
 - `./nob.slarp mutants` remembers in `build/noticed.txt` which case noticed each mutant, and tries that one first.
 - `./nob.slarp clean` forgets all of this.
@@ -103,7 +103,7 @@ A new checker rule also needs an entry in `tests/mutants.md` that removes the ru
 - `./nob.slarp wasm-test` says that a program is wrong. If `CompileError` is in its text, the module is not valid: Node.js says at which byte. The files are
   in `build/run-wasm/`: `node build/run-wasm/host.js build/run-wasm/NAME.wasm` runs one again. Those with `-plain` went through `Wasm.dispatch`.
 - `slarp:` with a line of IR. The back end does not take what the front end made. One of the two is wrong, never the program.
-- `./slarp` crashes or is missing. Copy one of `bootstrap/` again, as in `README.md`.
+- `./slarp` crashes or is missing. Make it again with `node bootstrap/slarp.mjs`.
 
 ## Know what is covered
 
