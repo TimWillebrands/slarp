@@ -91,4 +91,4 @@ gets that as a `WebAssembly.RuntimeError`, or as a `RangeError` if calls went to
 - [`asm`](c.md#instructions) only knows `memory.grow`. That is how `malloc` gets more.
 - A function has one type. If two parts of a program register it with other numbers of values, or with a float in one and an integer in the other,
   [that is an error](errors.md#without-a-line) here.
-- There are no threads and no vectors.
+- There are no threads. [Vectors](vectors.md) are there, and a module that uses them needs an engine that knows them.

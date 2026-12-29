@@ -1,0 +1,127 @@
+; What Emit does for an instruction with vectors, for an ARM. Almost each of them is one instruction there. The numbers are those
+; of the manual, for 16 bytes. A lane of 1, 2, 4 or 8 bytes is in there as 0 to 3, or as the lowest bit that is set.
+(defmodule Native.LanesArm
+  (use Text)
+  (use Graph)
+
+  (sig in (Fn [Int Int] Int))
+  (defn in [n place] (bit-shift-left n place))
+  ; Lanes of the shape, that is only 4 or 8 bytes for floats.
+  (sig sized (Fn [Int Int] Int))
+  (defn sized [op s] (bit-or op (in (if (Lanes.has-floats s) (- s 10) (Lanes.width s)) 22)))
+  ; Lane i.
+  (sig at-lane (Fn [Int Int Int] Int))
+  (defn at-lane [op s i] (bit-or op (in (+ (in i (+ (Lanes.width s) 1)) (Lanes.bytes s)) 16)))
+  (sig move (Fn [Int Int] Unit))
+  (defn move [to from] (when (/= to from) (Code.three 0x4EA01C00 to from from)))
+
+  ; Constant n in register d.
+  (sig constant (Fn [Int Int] Unit))
+  (defn constant [d n]
+    (let [a (Lanes.low-half n) single (and (= a (Lanes.high-half n)) (= a (Lanes.filled 0 a))) byte (bit-and a 255)
+          double (Code.short-float a true) float (if (= a (Lanes.filled 2 a)) (Code.short-float (bit-and a 0xFFFFFFFF) false) -1)
+          eight (fn [op x] (Code.put (bit-or op (bit-or d (bit-or (in (bit-shift-right x 5) 16) (in (bit-and x 31) 5))))))]
+      (cond single (eight 0x4F00E400 byte)
+            (and (= a (Lanes.high-half n)) (>= float 0)) (eight 0x4F00F400 float)
+            (and (= a (Lanes.high-half n)) (>= double 0)) (eight 0x6F00F400 double)
+            (let [s (Symbol.named ".vectors")]
+              (do (Symbol.define s Symbol.in-constants 0)
+                  (Symbol.memory (bit-or Code.load-kind Code.float-kind) d s (Lanes.in-pool n) 16))))))
+
+  ; d = a op b, or 0 if it is not one of those.
+  (sig of-two (Fn [Int Int] Int))
+  (defn of-two [c s]
+    (let [f (Lanes.has-floats s) sign (Lanes.has-sign s)]
+      (cond (= c Lane.add) (sized (if f 0x4E20D400 0x4E208400) s)
+            (= c Lane.sub) (sized (if f 0x4EA0D400 0x6E208400) s)
+            (= c Lane.mul) (sized (if f 0x6E20DC00 0x4E209C00) s)
+            (= c Lane.div) (sized 0x6E20FC00 s)
+            (= c Lane.and-op) 0x4E201C00
+            (= c Lane.or-op) 0x4EA01C00
+            (= c Lane.xor) 0x6E201C00
+            (= c Lane.eq) (sized (if f 0x4E20E400 0x6E208C00) s)
+            (= c Lane.gt) (sized (if sign 0x4E203400 0x6E203400) s)
+            (= c Lane.ge) (sized (if sign 0x4E203C00 0x6E203C00) s)
+            (= c Lane.lt) (sized 0x6EA0E400 s)                         ; these two are > and >= with a and b in the other order
+            (= c Lane.le) (sized 0x6E20E400 s)
+            (= c Lane.most) (sized (if sign 0x4E206400 0x6E206400) s)
+            (= c Lane.least) (sized (if sign 0x4E206C00 0x6E206C00) s)
+            (= c Lane.swizzle) 0x4E000000
+            (= c Lane.zip-low) (sized 0x4E003800 s)
+            (= c Lane.zip-high) (sized 0x4E007800 s)
+            (= c Lane.even) (sized 0x4E001800 s)
+            (= c Lane.odd) (sized 0x4E005800 s)
+            (= c Lane.behind) 0x6E000000
+            0)))
+  ; d = op a, both of them vectors.
+  (sig of-one (Fn [Int Int Int] Int))
+  (defn of-one [c s more]
+    (let [f (Lanes.has-floats s) sign (Lanes.has-sign s) last (if (= c Lane.high) 0x40000000 0) from-four (in (- (Lanes.width s) 2) 22)]
+      (cond (= c Lane.abs) (sized 0x4E20B800 s)
+            (= c Lane.sqrt) (sized 0x6EA1F800 s)
+            (or (= c Lane.low) (= c Lane.high)) (bit-or last (if f 0x0E617800 (bit-or (if sign 0x0F00A400 0x2F00A400) (in (* 8 (Lanes.bytes s)) 16))))
+            (= c Lane.halve) 0x0E616800
+            (= c Lane.to-float) (bit-or (if sign 0x4E21D800 0x6E21D800) from-four)
+            (= c Lane.to-whole) (bit-or (if sign 0x4EA1B800 0x6EA1B800) from-four)
+            (= c Lane.repeat) (at-lane 0x4E000400 s more)
+            (= c Lane.turn) (sized (cond (= more 1) 0x4E201800 (= more 2) 0x6E200800 0x4E200800) s)
+            0)))
+
+  ; By a number, or by a register: then a shift to the right is one to the left by less than 0.
+  (sig shift (Fn [Int Int Int] Unit))
+  (defn shift [v c s]
+    (let [d (Emit.out v) a (Emit.in (one v) 31) bits (* 8 (Lanes.bytes s)) n (aux v)]
+      (cond (/= (form v) 1)
+            (let [count (Emit.in (two v) 16)]
+              (do (when (/= c Lane.shl) (Code.three Code.sub 16 Code.zero count))
+                  (Code.put (bit-or (at-lane 0x4E000C00 s 0) (bit-or 30 (in (if (= c Lane.shl) count 16) 5))))
+                  (Code.three (sized (if (= c Lane.sar) 0x4E204400 0x6E204400) s) d a 30)))
+            (= n 0) (move d a)
+            (Code.put (bit-or (cond (= c Lane.shl) 0x4F005400 (= c Lane.sar) 0x4F000400 0x6F000400)
+                              (bit-or (in (if (= c Lane.shl) (+ bits n) (- (* 2 bits) n)) 16) (bit-or d (in a 5))))))))
+
+  ; This one writes over a part of the register that has the first operand, and so does the one below.
+  (sig with-lane (Fn [Int Int Int] Unit))
+  (defn with-lane [v s i]
+    (let [a (Emit.in (one v) 31) f (Lanes.has-floats s) b (Emit.in (two v) (if f 30 16)) d (Emit.out v) to (if (and f (= b d)) 29 d)]
+      (do (move to a)
+          (Code.put (bit-or (at-lane (if f 0x6E000400 0x4E001C00) s i) (bit-or to (in b 5))))
+          (move d to))))
+  (sig select (Fn [Int] Unit))
+  (defn select [v]
+    (let [m (Emit.in (one v) 31) a (Emit.in (two v) 30) b (Emit.in (three v) 29) d (Emit.out v)]
+      (cond (= d a) (Code.three 0x6EE01C00 d b m)                      ; what is 0 in m comes from b
+            (= d b) (Code.three 0x6EA01C00 d a m)                      ; and what is 1 from a
+            (do (move d m) (Code.three 0x6E601C00 d a b)))))
+  ; There is no choice between vectors without a jump. v = two if the condition holds, or else three.
+  (sig choose (Fn [Int Int] Unit))
+  (defn choose [v condition]
+    (let [a (Emit.in (two v) 31) b (Emit.in (three v) 30) d (Emit.out v) over (fn [c] (Code.put (bit-or (Code.jump-if c) (in 2 5))))]
+      (if (= d a)
+        (do (over condition) (Code.three 0x4EA01C00 d b b))
+        (do (move d b) (over (bit-xor condition 1)) (Code.three 0x4EA01C00 d a a)))))
+
+  (sig instruction (Fn [Int] Unit))
+  (defn instruction [v]
+    (let [c (Lanes.code v) s (Lanes.shape v) more (Lanes.more v) d (Emit.out v) two-op (of-two c s) one-op (of-one c s more)
+          one-in (fn [op spare] (let [a (Emit.in (one v) spare)] (Code.put (bit-or op (bit-or d (in a 5))))))]
+      (do (cond (/= two-op 0)
+                (let [a (Emit.in (one v) 31) b (Emit.in (two v) 30) op (if (= c Lane.behind) (bit-or two-op (in more 11)) two-op)]
+                  (if (or (= c Lane.lt) (= c Lane.le)) (Code.three op d b a) (Code.three op d a b)))
+                (/= one-op 0) (one-in one-op 31)
+                (and (>= c Lane.shl) (<= c Lane.sar)) (shift v c s)
+                (= c Lane.set-lane) (with-lane v s more)
+                (= c Lane.select) (select v)
+                (= c Lane.splat) (if (Lanes.has-floats s) (one-in (at-lane 0x4E000400 s 0) 31) (one-in (at-lane 0x4E000C00 s 0) 15))
+                (= c Lane.lane)
+                (cond (not (Lanes.has-floats s)) (one-in (at-lane (if (= s 3) 0x4E003C00 0x0E003C00) s more) 31)
+                      (= more 0) (move d (Emit.in (one v) 31))         ; it is there already, with something behind it
+                      (one-in (at-lane 0x5E000400 s more) 31))
+                (= c Lane.across)
+                (let [a (Emit.in (one v) 31)] (do (Code.put (bit-or (sized 0x4E31B800 s) (bit-or 31 (in a 5)))) (Code.put (bit-or 0x1E260000 (bit-or d (in 31 5))))))
+                (= c Lane.marks)
+                (let [a (Emit.in (one v) 31)] (do (Code.put (bit-or 0x0F0C8400 (bit-or 31 (in a 5)))) (Code.put (bit-or 0x9E660000 (bit-or d (in 31 5))))))
+                (= c Lane.zeroes)
+                (let [a (Emit.in (one v) 15)] (do (Code.put (bit-or 0xDAC00000 (bit-or d (in a 5)))) (Code.put (bit-or 0xDAC01000 (bit-or d (in d 5))))))
+                (stop "an instruction that the back end does not know"))
+          (Emit.done v)))))

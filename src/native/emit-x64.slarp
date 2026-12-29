@@ -48,28 +48,37 @@
   ; A number or an address in register r.
   (sig put-free (Fn [Int Int] Unit))
   (defn put-free [r v]
-    (cond (and (is v Op.number) (>= r 32)) (put-float (- r 32) (num v) (= (type v) Type.f64))
+    (cond (= (type v) Type.v128) (LanesX64.constant (- r 32) (num v))
+          (and (is v Op.number) (>= r 32)) (put-float (- r 32) (num v) (= (type v) Type.f64))
           (is v Op.number) (X64.load r (num v))
           (is v Op.symbol) (do (X64.at-symbol (num v) 0) (X64.address true r))
           (do (in-frame (Emit.slot-at (num v))) (X64.address true r))))
 
+  ; These take a place, from Emit.frame or Emit.wide-frame on.
   (sig to-frame (Fn [Int Int] Unit))
-  (defn to-frame [r at] (do (in-frame at) (if (>= r 32) (X64.float-store true (- r 32)) (X64.store 8 r))))
+  (defn to-frame [r to]
+    (do (in-frame (Emit.place-in-frame to))
+        (cond (Emit.is-wide-place to) (X64.save-all (- r 32)) (>= r 32) (X64.float-store true (- r 32)) (X64.store 8 r))))
   (sig from-frame (Fn [Int Int] Unit))
-  (defn from-frame [r at] (do (in-frame at) (if (>= r 32) (X64.float-load true (- r 32)) (X64.take-in true r))))
+  (defn from-frame [r from]
+    (do (in-frame (Emit.place-in-frame from))
+        (cond (Emit.is-wide-place from) (X64.load-all (- r 32)) (>= r 32) (X64.float-load true (- r 32)) (X64.take-in true r))))
+  ; The operand is x, all of it: here it goes in float register `to`.
+  (sig take-float (Fn [Int Int] Unit))
+  (defn take-float [to x] (if (and X64.in-memory (= (type x) Type.v128)) (X64.load-all to) (X64.float-load true to)))
 
   ; From any place to any other one. rax is free then.
   (sig move (Fn [Int Int] Unit))
   (defn move [to from]
-    (let [frame Emit.frame]
+    (let [frame Emit.frame spare (if (Emit.is-wide-place to) (+ 32 (other-float)) X64.rax)]
       (cond (and (< from 0) (< to frame)) (put-free to (- -1 from))
             (< from 0) (let [v (- -1 from)]
-                         (cond (not (is v Op.number)) (do (put-free X64.rax v) (to-frame X64.rax (- to frame)))
-                               (X64.in-half (num v)) (do (in-frame (- to frame)) (X64.store-number 8 (num v)))
-                               (do (X64.load X64.rax (num v)) (to-frame X64.rax (- to frame)))))
-            (and (>= to frame) (>= from frame)) (do (from-frame X64.rax (- from frame)) (to-frame X64.rax (- to frame)))
-            (>= to frame) (to-frame from (- to frame))
-            (>= from frame) (from-frame to (- from frame))
+                         (cond (or (Emit.is-wide-place to) (not (is v Op.number))) (do (put-free spare v) (to-frame spare to))
+                               (X64.in-half (num v)) (do (in-frame (Emit.place-in-frame to)) (X64.store-number 8 (num v)))
+                               (do (X64.load X64.rax (num v)) (to-frame X64.rax to))))
+            (and (>= to frame) (>= from frame)) (do (from-frame spare from) (to-frame spare to))
+            (>= to frame) (to-frame from to)
+            (>= from frame) (from-frame to from)
             (>= to 32) (X64.float-move (- to 32) (- from 32))
             (X64.move to from))))
 
@@ -79,15 +88,15 @@
   (sig in (Fn [Int Int] Int))
   (defn in [x spare]
     (let [r (register-of x)]
-      (if (>= r 0) r (do (from-frame (if (is-float x) (+ 32 spare) spare) (+ Emit.spills-at (Registers.spill x))) spare))))
+      (if (>= r 0) r (do (from-frame (if (is-float x) (+ 32 spare) spare) (Emit.location x)) spare))))
   (sig out (Fn [Int] Int))
   (defn out [v] (let [r (register-of v)] (cond (>= r 0) r (is-float v) (spare-float) X64.rax)))
   (sig done (Fn [Int] Unit))
   (defn done [v]
-    (when (< (Registers.where v) 0) (to-frame (if (is-float v) (+ 32 (spare-float)) X64.rax) (+ Emit.spills-at (Registers.spill v)))))
+    (when (< (Registers.where v) 0) (to-frame (if (is-float v) (+ 32 (spare-float)) X64.rax) (Emit.location v))))
   (sig bring (Fn [Int Int] Unit))
   (defn bring [to x]
-    (when (/= (register-of x) to) (do (operand x) (if (is-float x) (X64.float-load true to) (X64.take-in true to)))))
+    (when (/= (register-of x) to) (do (operand x) (if (is-float x) (take-float to x) (X64.take-in true to)))))
 
   (sig wide (Fn [Int] Bool))
   (defn wide [v] (Emit.wide v))
@@ -348,7 +357,7 @@
                 (X64.land over)))
           (done v))))
   (sig bring-again (Fn [Int Int] Unit))
-  (defn bring-again [to x] (do (operand x) (X64.float-load true to)))
+  (defn bring-again [to x] (do (operand x) (take-float to x)))
 
   ; ---- memory
 
@@ -363,7 +372,7 @@
   (sig load (Fn [Int Bool] Unit))
   (defn load [v signed]
     (do (place v)
-        (cond (is-float v) (X64.float-load (= (num v) 8) (out v)) signed (X64.load-signed (wide v) (num v) (out v)) (X64.load-part (num v) (out v)))
+        (cond (= (num v) 16) (X64.load-all (out v)) (is-float v) (X64.float-load (= (num v) 8) (out v)) signed (X64.load-signed (wide v) (num v) (out v)) (X64.load-part (num v) (out v)))
         (done v)))
   (sig store (Fn [Int] Unit))
   (defn store [v]
@@ -371,7 +380,7 @@
       (if (is-number x)
         (do (place v) (X64.store-number (num v) (num x)))
         (let [r (in x (if (is-float x) (spare-float) X64.rdx))]
-          (do (place v) (if (is-float x) (X64.float-store (= (num v) 8) r) (X64.store (num v) r)))))))
+          (do (place v) (cond (= (num v) 16) (X64.save-all r) (is-float x) (X64.float-store (= (num v) 8) r) (X64.store (num v) r)))))))
 
   ; ---- calls
 
@@ -428,6 +437,8 @@
             (= o Op.sub) (difference v)
             (= o Op.flags) (compare v)
             (= o Op.fflags) (float-compare v)
+            (= o Op.lanes) (LanesX64.instruction v)
+            (and (= o Op.put-number) (= (type v) Type.v128)) (do (LanesX64.constant (out v) (num v)) (done v))
             (= o Op.put-number) (do (if (is-float v) (put-float (out v) (num v) (double v)) (X64.load (out v) (num v))) (done v))
             (= o Op.put-address) (do (X64.at-symbol (spot v) 0) (X64.address true (out v)) (done v))
             (= o Op.put-place) (do (in-frame (+ (Emit.slot-at (spot v)) (aux v))) (X64.address true (out v)) (done v))

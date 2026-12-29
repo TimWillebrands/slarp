@@ -2655,6 +2655,252 @@ ___)
 | `(let [xs [1 2]] (both &xs))` | accepted |
 | `(let [n 3] (do (count-to n) n))` | accepted |
 | `(let [xs [1 2]] (one &xs))` | accepted |
+### Vectors
+
+A number for all lanes, a mask where one Bool is wanted, and what is not there with an operator.
+
+```clojure
+(defn main [] (do (* (Float32x4.splat 1.0f32) 2) 0))
+```
+
+```text
+x.slarp:1: error: expected Float32x4, got Int
+  in: (* (Float32x4.splat 1.0f32) 2)
+  2 is argument 2 of *, which takes two of one type
+  fix: (Float32x4.splat 2.0f32)
+```
+
+```clojure
+(defn main [] (do (- (Int32x4.splat 1i32) 2i32) 0))
+```
+
+```text
+x.slarp:1: error: expected Int32x4, got Int32
+  in: (- (Int32x4.splat 1i32) 2i32)
+  2i32 is argument 2 of -, which takes two of one type
+  fix: (Int32x4.splat 2i32)
+```
+
+```clojure
+(defn f [v x] (+ (the Float32x4 v) (the Float64 x)))
+```
+
+```text
+x.slarp:1: error: expected Float32x4, got Float64
+  in: (+ (the Float32x4 v) (the Float64 x))
+  (the Float64 x) is argument 2 of +, which takes two of one type
+```
+
+```clojure
+(defn main [] (let [v (Int32x4.splat 1i32)] (if (Int32x4.lt v v) 1 2)))
+```
+
+```text
+x.slarp:1: error: expected Bool, got Boolx4
+  in: (if (Int32x4.lt v v) 1 2)
+  (Int32x4.lt v v) is the test of if
+  fix: (Boolx4.any (Int32x4.lt v v)), or .all
+```
+
+```clojure
+(defn main [] (let [v (Int32x4.splat 1i32)] (if (<= v v) 1 2)))
+```
+
+```text
+x.slarp:1: error: cannot compare Int32x4
+  in: (<= v v)
+  v is argument 1 of <=, which takes two of one type
+  fix: (Int32x4.le a b), a Bool for each lane
+```
+
+```clojure
+(defn main [] (let [m (Boolx4.splat true)] (if (= m m) 1 2)))
+```
+
+```text
+x.slarp:1: error: cannot compare Boolx4
+  in: (= m m)
+  m is argument 1 of =, which takes two of one type
+```
+
+A cast to another number of lanes, or of what is no vector.
+
+```clojure
+(defn main [] (do (cast Int64x2 (Int32x4.splat 1i32)) 0))
+```
+
+```text
+x.slarp:1: error: cannot cast to Intx2, got Int32x4
+  in: (cast Int64x2 (Int32x4.splat 1i32))
+  fix: (Int32x4.low v) for the first half of the lanes, and (Int32x4.high v) for the others
+```
+
+```clojure
+(defn main [] (do (cast Int32x4 (Int64x2.splat 1)) 0))
+```
+
+```text
+x.slarp:1: error: cannot cast to Int32x4, got Intx2
+  in: (cast Int32x4 (Int64x2.splat 1))
+  fix: (Int32x4.narrow a b), for the lanes of two of them
+```
+
+```clojure
+(defn main [] (do (cast Float32x4 1.5) 0))
+```
+
+```text
+x.slarp:1: error: cannot cast to Float32x4, got Float64
+  in: (cast Float32x4 1.5)
+  fix: (Float32x4.splat (cast Float32 1.5))
+```
+
+```clojure
+(defn main [] (do (cast Int32x4 (Boolx4.splat true)) 0))
+```
+
+```text
+x.slarp:1: error: cannot cast to Int32x4, got Boolx4
+  in: (cast Int32x4 (Boolx4.splat true))
+  a cast keeps the number of lanes, and a mask is no number
+```
+
+```clojure
+(defn main [] (do (cast Boolx4 1) 0))
+```
+
+```text
+x.slarp:1: error: cannot cast to Boolx4, got Int
+  in: (cast Boolx4 1)
+```
+
+A lane that is not known.
+
+```clojure
+(defn f [v i] (Float32x4.lane v i))
+```
+
+```text
+x.slarp:1: error: a lane has to be a literal from 0 to 3
+  in: (Float32x4.lane v i)
+  fix: store! the vector in an array, and take the element from there
+```
+
+```clojure
+(defn main [] (do (Float32x4.lane (Float32x4.splat 1.0f32) 4) 0))
+```
+
+```text
+x.slarp:1: error: a lane has to be a literal from 0 to 3
+  in: (Float32x4.lane (Float32x4.splat 1.0f32) 4)
+```
+
+What a vector has. The names that other languages have for the types are known.
+
+```clojure
+(defn main [] (do (Float32x4 1.0f32 2.0f32 3.0f32 4.0f32) 0))
+```
+
+```text
+x.slarp:1: error: unknown function: Float32x4
+  in: (Float32x4 1.0f32 2.0f32 3.0f32 4.0f32)
+  near: Float32x4.init (Fn [Float32 Float32 Float32 Float32] Float32x4)
+```
+
+```clojure
+(defn main [] (do (Float32x4.srqt (Float32x4.splat 2.0f32)) 0))
+```
+
+```text
+x.slarp:1: error: unknown function: Float32x4.srqt
+  in: (Float32x4.srqt (Float32x4.splat 2.0f32))
+  near: Float32x4.sqrt (Fn [Float32x4] Float32x4)
+```
+
+```clojure
+(defn main [] (do (Float32x4.add (Float32x4.splat 1.0f32) (Float32x4.splat 1.0f32)) 0))
+```
+
+```text
+x.slarp:1: error: unknown function: Float32x4.add
+  in: (Float32x4.add (Float32x4.splat 1.0f32) (Float32x4.splat 1.0f32))
+  Float32x4 has init splat load store! lane set-lane shuffle eq ne lt le gt ge select min max abs sqrt sum low high narrow to-bytes from-bytes. Its operators are + - * /
+```
+
+```clojure
+(defn main [] (do (Boolx4.eq (Boolx4.splat true) (Boolx4.splat true)) 0))
+```
+
+```text
+x.slarp:1: error: unknown function: Boolx4.eq
+  in: (Boolx4.eq (Boolx4.splat true) (Boolx4.splat true))
+  Boolx4 has init splat lane any all first. Its operators are bit-and bit-or bit-xor bit-not
+```
+
+```clojure
+(defn main [] (do (u8x16.and 1 2) 0))
+```
+
+```text
+x.slarp:1: error: unknown function: u8x16.and
+  in: (u8x16.and 1 2)
+  Bytex16 has init splat load store! lane set-lane shuffle eq ne lt le gt ge select min max sum low high narrow. Its operators are + - * bit-and bit-or bit-xor bit-not bit-shift-left bit-shift-right
+```
+
+```clojure
+(defn main [] (do (f32x4.sqrt 1) 0))
+```
+
+```text
+x.slarp:1: error: unknown function: f32x4.sqrt
+  in: (f32x4.sqrt 1)
+  near: Float32x4.sqrt (Fn [Float32x4] Float32x4)
+```
+
+```clojure
+(defn main [] (do (Float32x8.sqrt 1) 0))
+```
+
+```text
+x.slarp:1: error: unknown function: Float32x8.sqrt
+  in: (Float32x8.sqrt 1)
+  near: Float32x4.sqrt (Fn [Float32x4] Float32x4)
+```
+
+```clojure
+(defmodule Float32x4 (defn dot [a b] (sum (* a b))))
+(defn main [] (do (Float32x4.dott 1 2) 0))
+```
+
+```text
+x.slarp:2: error: unknown function: Float32x4.dott
+  in: (Float32x4.dott 1 2)
+  near: Float32x4.dot (Fn [Float32x4 Float32x4] Float32)
+```
+
+```clojure
+(def table (static f32x4 4))
+```
+
+```text
+x.slarp:1: error: bad type
+  in: (static f32x4 4)
+  no type is called f32x4
+  near: Float32x4
+```
+
+```clojure
+(def table (static Float32x8 4))
+```
+
+```text
+x.slarp:1: error: bad type
+  in: (static Float32x8 4)
+  no type is called Float32x8
+  near: Float32x4
+  near: Float32
+```
+
 ### Brackets
 
 The reader sees a missing bracket at the end of the file, and one too many where nothing is open any more. If the
@@ -4461,6 +4707,122 @@ x.slarp:1: error: bit operations need integers, in flip (Fn [Float32] Float32) f
 (defn mask [x] (bit-xor x (bit-shift-left x x)))
 (defn flip [x] (bit-not x))
 (defn main [] (+ (cast Int (mask 3u8)) (+ (mask 1) (cast Int (flip (flip 2i32))))))
+```
+
+## Vectors
+
+What an operator takes, what a vector has, and which numbers have to be there when it is compiled.
+
+```clojure
+(register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free") (def s (static Float32x4 4))
+(sig main (Fn [] Int))
+(defn main [] (let [v (Float32x4.splat 1.0f32) w (Int32x4.splat 1i32) m (Boolx4.splat true)] (do ___ 0)))
+```
+
+| Program | Error |
+| --- | --- |
+| `(+ (* v v) (/ v (- v v)))` | accepted |
+| `(+ (* w w) (- w w))` | accepted |
+| `(/ w w)` | `vectors of integers have no / and no mod` |
+| `(mod w w)` | `vectors of integers have no / and no mod` |
+| `(mod v v)` | `mod needs integers` |
+| `(bit-xor (bit-and w w) (bit-or w (bit-not w)))` | accepted |
+| `(bit-and v v)` | `bit operations need integers` |
+| `(bit-not v)` | `bit operations need integers` |
+| `(bit-xor (bit-and m m) (bit-or m (bit-not m)))` | accepted |
+| `(+ m m)` | `a mask only has bit-and, bit-or, bit-xor and bit-not` |
+| `(bit-shift-left m 1)` | `a mask only has bit-and, bit-or, bit-xor and bit-not` |
+| `(bit-shift-left w (bit-shift-right 4 1))` | accepted |
+| `(bit-shift-left w 2i32)` | `expected Int, got Int32` |
+| `(bit-shift-left w w)` | `expected Int, got Int32x4` |
+| `(bit-shift-right v 1)` | `bit operations need integers` |
+| `(+ v w)` | `expected Float32x4, got Int32x4` |
+| `(+ v 1.0f32)` | `expected Float32x4, got Float32` |
+| `(= v v)` | `cannot compare Float32x4` |
+| `(< w w)` | `cannot compare Int32x4` |
+| `(= m m)` | `cannot compare Boolx4` |
+| `(if (Boolx4.any (Float32x4.lt v v)) 1 2)` | accepted |
+| `(if (Float32x4.lt v v) 1 2)` | `expected Bool, got Boolx4` |
+| `(not m)` | `expected Bool, got Boolx4` |
+| `(Float32x4.select (Int32x4.eq w w) v v)` | accepted |
+| `(Float32x4.select (Int16x8.eq (Int16x8.splat 1i16) (Int16x8.splat 1i16)) v v)` | `expected Boolx4, got Boolx8` |
+| `(Float32x4.init 1.0f32 2.0f32 3.0f32 4.0f32)` | accepted |
+| `(Float32x4.init 1.0f32 2.0f32 3.0f32)` | `wrong number of arguments: Float32x4.init` |
+| `(Float32x4.init 1.0f32 2.0f32 3.0f32 4.0)` | `expected Float32, got Float64` |
+| `(+ (Float32x4.lane v 0) (Float32x4.lane v 3))` | accepted |
+| `(Float32x4.lane v 4)` | `a lane has to be a literal from 0 to 3` |
+| `(Float32x4.lane v -1)` | `a lane has to be a literal from 0 to 3` |
+| `(Float32x4.lane v (+ 1 1))` | `a lane has to be a literal from 0 to 3` |
+| `(Float32x4.lane v 1u8)` | `a lane has to be a literal from 0 to 3` |
+| `(Boolx4.lane m 4)` | `a lane has to be a literal from 0 to 3` |
+| `(Float32x4.set-lane v 3 1.0f32)` | accepted |
+| `(Float32x4.set-lane v 4 1.0f32)` | `a lane has to be a literal from 0 to 3` |
+| `(Float32x4.shuffle v v 0 7 4 3)` | accepted |
+| `(Float32x4.shuffle v v 0 8 4 3)` | `a lane has to be a literal from 0 to 7` |
+| `(Float32x4.shuffle v v 0 1 2)` | `wrong number of arguments: Float32x4.shuffle` |
+| `(cast Int32x4 (cast Float32x4 (cast UInt32x4 w)))` | accepted |
+| `(cast Float32x4 v)` | accepted |
+| `(cast Float64x2 v)` | `cannot cast to Float64x2, got Float32x4` |
+| `(cast Float32x4 1.0f32)` | `cannot cast to Float32x4, got Float32` |
+| `(cast Int w)` | `cannot cast to Int, got Int32x4` |
+| `(cast Boolx4 w)` | `cannot cast to Boolx4, got Int32x4` |
+| `(cast Int32x4 m)` | `cannot cast to Int32x4, got Boolx4` |
+| `(Int32x4.from-bytes (Float32x4.to-bytes v))` | accepted |
+| `(Bytex16.to-bytes (Bytex16.splat 1u8))` | `unknown function: Bytex16.to-bytes` |
+| `(Boolx4.sum m)` | `unknown function: Boolx4.sum` |
+| `(Int32x4.sqrt w)` | `unknown function: Int32x4.sqrt` |
+| `(Int32x4.abs w)` | accepted |
+| `(UInt32x4.abs (cast UInt32x4 w))` | `unknown function: UInt32x4.abs` |
+| `(Int64x2.low (Int64x2.splat 1))` | `unknown function: Int64x2.low` |
+| `(Int64x2.eq (Int32x4.low w) (Int32x4.high w))` | accepted |
+| `(Float32x4.store! &[1.0f32] 0 (Float32x4.load &[1.0f32] 0))` | accepted |
+| `(Float32x4.load &[1.0] 0)` | `expected (Ref (Array Float32)), got (Ref (Array Float64))` |
+| `(Float32x4.load [1.0f32] 0)` | `expected (Ref (Array Float32)), got (Array Float32)` |
+| `(Pointer.set! s 1 (+ (Pointer.get s 0) v))` | accepted |
+| `(Pointer.call (Fn [Float32x4] Int) (Pointer.at Int 0) v)` | `cannot be passed to or from C: Float32x4` |
+
+```clojure
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(sig f (Fn [UInt8x16 Int64x2] Unit)) (defn f [a b] (do (+ a (Bytex16.splat 1u8)) (+ b (Intx2.splat 1)) ()))` | accepted |
+| `(defn f [x] (do (cast Float64x2 (Float32x4.splat 1.0f32)) x))` | `cannot cast to Float64x2, got Float32x4` |
+| `(defn f [x] (cast Int32x4 x)) (defn main [] (do (f (Float32x4.splat 1.0f32)) (f (UInt32x4.splat 1u32)) 0))` | accepted |
+| `(defn f [x] (do (Float32x4.lane (Float32x4.splat 1.0f32) 4) x))` | `a lane has to be a literal from 0 to 3` |
+| `(defn f [x] (do (bit-shift-left (Int32x4.splat 1i32) 1i32) x))` | `expected Int, got Int32` |
+| `(defn f [v] (Int32x4.sum v)) (export f)` | `cannot be passed to or from C: Int32x4` |
+| `(deftype Boolx4 T)` | `already defined: Boolx4` |
+| `(deftype Int64x2 T)` | `already defined: Int64x2` |
+| `(defmodule Float32x4 (defn sum [v] v))` | `already defined: Float32x4.sum` |
+| `(defmodule Float32x4 (defn dot [a b] (sum (* a b))) (defn sum [v] v))` | `already defined: Float32x4.sum` |
+| `(defmodule Float32x4 (defn dot [a b] (Float32x4.sum (* a b)))) (defn f [v] (Float32x4.dot v v))` | accepted |
+| `(deftype Body [at Float32x4 seen Boolx4]) (defn f [b] (Boolx4.all @(Body.seen b)))` | accepted |
+
+A generic function is checked for each vector that it is used with.
+
+```clojure
+(defn half [a b] (/ (+ a b) (+ b b)))
+(defn main [] (do (half 1 2) (half (Float32x4.splat 1.0f32) (Float32x4.splat 1.0f32)) 0))
+```
+
+```clojure
+(defn half [a b] (/ (+ a b) (+ b b)))
+(defn main [] (do (half 1 2) (half (Int32x4.splat 1i32) (Int32x4.splat 1i32)) 0))
+```
+
+```text
+x.slarp:1: error: vectors of integers have no / and no mod, in half (Fn [Int32x4 Int32x4] Int32x4) from x.slarp:2
+```
+
+```clojure
+(defn twice [x] (bit-shift-left x x))
+(defn main [] (do (twice 1) (twice (Int32x4.splat 1i32)) 0))
+```
+
+```text
+x.slarp:1: error: expected Int, got Int32x4, in twice (Fn [Int32x4] Int32x4) from x.slarp:2
 ```
 
 ## Ownership

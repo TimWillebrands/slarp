@@ -2,14 +2,15 @@
 (include-safe "../bits.slarp")
 
 (defmodule Chacha
-  (private turn quarter block!)
-  (sig turn (Fn [UInt32 UInt32] UInt32))
-  (defn turn [x n] (bit-or (bit-shift-left x n) (bit-shift-right x (- 32u32 n))))
-  (defmacro quarter [a b c d]
-    `(do (set! %a (+ %a %b)) (set! %d (turn (bit-xor %d %a) 16u32))
-         (set! %c (+ %c %d)) (set! %b (turn (bit-xor %b %c) 12u32))
-         (set! %a (+ %a %b)) (set! %d (turn (bit-xor %d %a) 8u32))
-         (set! %c (+ %c %d)) (set! %b (turn (bit-xor %b %c) 7u32))))
+  (private turn quarter! xor-block! xor-row!)
+  ; The 16 numbers of a block are four rows of four. Each step does the same to the four columns, so it works on whole rows.
+  (sig turn (Fn [UInt32x4 Int] UInt32x4))
+  (defn turn [x n] (bit-or (bit-shift-left x n) (bit-shift-right x (- 32 n))))
+  (defmacro quarter! [a b c d]
+    `(do (set! %a (+ %a %b)) (set! %d (turn (bit-xor %d %a) 16))
+         (set! %c (+ %c %d)) (set! %b (turn (bit-xor %b %c) 12))
+         (set! %a (+ %a %b)) (set! %d (turn (bit-xor %d %a) 8))
+         (set! %c (+ %c %d)) (set! %b (turn (bit-xor %b %c) 7))))
 
   ; What a stream begins with: a key of 32 bytes, a nonce of 12, and the number of the first block.
   (sig start (Fn [(Ref (Array Byte)) (Ref (Array Byte)) UInt32] (Array UInt32)))
@@ -18,30 +19,38 @@
       [(cast UInt32 0x61707865) (cast UInt32 0x3320646e) (cast UInt32 0x79622d32) (cast UInt32 0x6b206574) (k 0) (k 1) (k 2) (k 3) (k 4) (k 5) (k 6) (k 7)
        n (Bits.get4 nonce 0) (Bits.get4 nonce 4) (Bits.get4 nonce 8)]))
 
-  ; The next 64 bytes, as 16 numbers in w.
-  (sig block! (Fn [(Ref (Array UInt32)) (Ref (Array UInt32))] Unit))
-  (defn block! [s w]
-    (let [g (fn [i] @(Array.nth s i))
-          a (g 0) b (g 1) c (g 2) d (g 3) e (g 4) f (g 5) h (g 6) i (g 7) j (g 8) k (g 9) l (g 10) m (g 11) n (g 12) o (g 13) p (g 14) q (g 15)
-          put (fn [at x] (Array.aset! w at (+ x @(Array.nth s at))))]
+  ; Change the n bytes of s from `at` on, 64 or less, with the next block. That is the state, mixed, plus the state.
+  (sig xor-block! (Fn [(Ref (Array UInt32)) (Ref (Array Byte)) Int Int] Unit))
+  (defn xor-block! [state s at n]
+    (let [a0 (UInt32x4.load state 0) b0 (UInt32x4.load state 4) c0 (UInt32x4.load state 8) d0 (UInt32x4.load state 12)
+          a a0 b b0 c c0 d d0]
       (do (for [round 0 10]
-            (do (quarter a e j n) (quarter b f k o) (quarter c h l p) (quarter d i m q)
-                (quarter a f l q) (quarter b h m n) (quarter c i j o) (quarter d e k p)))
-          (put 0 a) (put 1 b) (put 2 c) (put 3 d) (put 4 e) (put 5 f) (put 6 h) (put 7 i)
-          (put 8 j) (put 9 k) (put 10 l) (put 11 m) (put 12 n) (put 13 o) (put 14 p) (put 15 q)
-          (Array.aset! s 12 (+ (g 12) 1u32)))))
+            (do (quarter! a b c d)
+                ; The same for the diagonals: turn the rows, so that each of them is a column, and back again.
+                (set! b (UInt32x4.shuffle b b 1 2 3 0)) (set! c (UInt32x4.shuffle c c 2 3 0 1)) (set! d (UInt32x4.shuffle d d 3 0 1 2))
+                (quarter! a b c d)
+                (set! b (UInt32x4.shuffle b b 3 0 1 2)) (set! c (UInt32x4.shuffle c c 2 3 0 1)) (set! d (UInt32x4.shuffle d d 1 2 3 0))))
+          (xor-row! s at n (+ a a0))
+          (xor-row! s (+ at 16) (- n 16) (+ b b0))
+          (xor-row! s (+ at 32) (- n 32) (+ c c0))
+          (xor-row! s (+ at 48) (- n 48) (+ d d0))
+          (Array.aset! state 12 (+ @(Array.nth state 12) 1u32)))))
+
+  ; The same for 16 bytes, or n if that is less.
+  (sig xor-row! (Fn [(Ref (Array Byte)) Int Int UInt32x4] Unit))
+  (defn xor-row! [s at n row]
+    (let [mask (UInt32x4.to-bytes row)]
+      (cond (>= n 16) (Bytex16.store! s at (bit-xor (Bytex16.load s at) mask))
+            (> n 0)
+            (let [rest (Bits.zeros 16)]
+              (do (Bytex16.store! &rest 0 mask)
+                  (for [i 0 n] (Array.aset! s (+ at i) (bit-xor @(Array.nth s (+ at i)) @(Array.nth &rest i))))))
+            ())))
 
   ; Change n bytes of s from `at` on, in place. Doing it twice gives them back.
   (sig xor! (Fn [(Ref (Array UInt32)) (Ref (Array Byte)) Int Int] Unit))
   (defn xor! [state s at n]
-    (let [w (Array.map &(Array.range 0 16) (fn [i] 0u32)) done 0]
-      (while (< done n)
-        (do (block! state &w)
-            (for [i 0 (Int.min 64 (- n done))]
-              (let [p (+ at (+ done i))]
-                (Array.aset! s p (bit-xor @(Array.nth s p)
-                                          (cast Byte (bit-shift-right @(Array.nth &w (/ i 4)) (cast UInt32 (* 8 (mod i 4)))))))))
-            (set! done (+ done 64)))))))
+    (for [i 0 (/ (+ n 63) 64)] (xor-block! state s (+ at (* 64 i)) (- n (* 64 i))))))
 
 (defmodule Poly
   (private low block!)

@@ -1,22 +1,23 @@
-; Numeric types and literals.
+; Numeric types and literals, and the vectors that are made of them.
 (defmodule Numbers
   (use Tables Output Diagnostics Nodes Reader Types Infer.Terms Infer.Errors Gen.Instructions)
-  (private num-max num-min add-number read-digits exceeds plain-int read-suffix hex-digit read-hex
+  (private num-max num-min add-number add-vector is-wider read-digits exceeds plain-int read-suffix hex-digit read-hex
            read-decimal single giga two-23
            two-30 read-exponent ten-to load-single single-bits emit-bits)
 
   ; The suffix selects the arithmetic family (i, u, f). Keep the limits in
   ; decimal: neither the bootstrap nor an Int can hold the largest UInt64.
-  (def num-name (static (Ptr Byte) 12))
-  (def num-suffix (static (Ptr Byte) 12))
-  (def num-bits (static Int 12))
-  (def num-max (static (Ptr Byte) 12))
-  (def num-min (static (Ptr Byte) 12)) ; magnitude
+  (def max-numbers 26)                 ; with the vectors, which only have a name
+  (def num-name (static (Ptr Byte) 26))
+  (def num-suffix (static (Ptr Byte) 26))
+  (def num-bits (static Int 26))
+  (def num-max (static (Ptr Byte) 26))
+  (def num-min (static (Ptr Byte) 26)) ; magnitude
 
   (sig add-number (Fn [(Ptr Byte) (Ptr Byte) Int (Ptr Byte) (Ptr Byte)] Int))
   (defn add-number [name suffix bits high low]
     (let [t type-count]
-      (do (check-room t 12)
+      (do (check-room t max-numbers)
           (Pointer.set! num-name t name)
           (Pointer.set! num-suffix t suffix)
           (Pointer.set! num-bits t bits)
@@ -37,10 +38,71 @@
         (add-number "UInt16"  "u16" 16 "65535" "")
         (add-number "UInt32"  "u32" 32 "4294967295" "")
         (add-number "UInt64"  "u64" 64 "18446744073709551615" "")
+        (set! first-vector type-count)
+        (add-vector "Bytex16") ; in the order of their lanes, see lane-of
+        (add-vector "Intx2")
+        (add-vector "Float64x2")
+        (add-vector "Float32x4")
+        (add-vector "Int8x16")
+        (add-vector "Int16x8")
+        (add-vector "Int32x4")
+        (add-vector "UInt16x8")
+        (add-vector "UInt32x4")
+        (add-vector "UInt64x2")
+        (set! first-mask type-count)
+        (add-vector "Boolx16")
+        (add-vector "Boolx8")
+        (add-vector "Boolx4")
+        (add-vector "Boolx2")
         (set! first-derived type-count)))
 
+  ; ---------------------------------------------------------- vectors
+
+  ; A vector is 16 bytes: as many of one number as fit, its lanes. What a comparison of two of them gives is
+  ; a mask: a Bool for each lane, that is as wide as the lanes it is about.
+  (def first-vector 0)
+  (def first-mask 0)
+
+  (sig add-vector (Fn [(Ptr Byte)] Unit))
+  (defn add-vector [name] (do (add-number name "" 128 "" "") ()))
+
+  (sig is-vector (Fn [Int] Bool))
+  (defn is-vector [t] (and (>= t first-vector) (< t first-derived)))
+  (sig is-mask (Fn [Int] Bool))
+  (defn is-mask [t] (and (>= t first-mask) (< t first-derived)))
+
+  ; Of a vector: the type of a lane, and how many there are.
+  (sig lane-of (Fn [Int] Int))
+  (defn lane-of [v] (if (is-mask v) t-bool (+ t-byte (- v first-vector))))
+  (sig lanes-of (Fn [Int] Int))
+  (defn lanes-of [v] (if (is-mask v) (bit-shift-right 16 (- v first-mask)) (/ 128 (Pointer.get num-bits (lane-of v)))))
+
+  ; The vector with lanes of this type, a number.
+  (sig vector-with (Fn [Int] Int))
+  (defn vector-with [lane] (+ first-vector (- lane t-byte)))
+
+  ; The mask with as many lanes as v.
+  (sig mask-of (Fn [Int] Int))
+  (defn mask-of [v]
+    (let [m first-mask] (do (while (/= (lanes-of m) (lanes-of v)) (set! m (+ m 1))) m)))
+
+  ; Is a lane of vector b the same kind of number as one of a, and twice as wide?
+  (sig is-wider (Fn [Int Int] Bool))
+  (defn is-wider [b a]
+    (and (= (* 2 (lanes-of b)) (lanes-of a))
+         (and (= (floating (lane-of a)) (floating (lane-of b))) (= (signed-int (lane-of a)) (signed-int (lane-of b))))))
+
+  ; The vector of numbers that is that for v, or 0.
+  (sig wider-vector (Fn [Int] Int))
+  (defn wider-vector [v]
+    (let [t first-vector]
+      (do (while (and (< t first-mask) (not (is-wider t v))) (set! t (+ t 1)))
+          (if (or (= t first-mask) (is-mask v)) 0 t))))
+
+  ; ---------------------------------------------------------- numbers
+
   (sig numeric (Fn [Int] Bool))
-  (defn numeric [t] (and (>= t t-byte) (< t first-derived)))
+  (defn numeric [t] (and (>= t t-byte) (< t first-vector)))
 
   (sig floating (Fn [Int] Bool))
   (defn floating [t] (and (numeric t) (= (Pointer.get (Pointer.get num-suffix t) 0) \f)))
@@ -48,13 +110,20 @@
   (sig signed-int (Fn [Int] Bool))
   (defn signed-int [t] (and (numeric t) (= (Pointer.get (Pointer.get num-suffix t) 0) \i)))
 
+  ; The number or vector that node n names, or 0.
   (sig number-type (Fn [Int] Int))
   (defn number-type [n]
-    (cond (/= (kind n) k-sym) 0
-          (node-is n "Int64") t-int
-          (node-is n "UInt8") t-byte
+    (if (/= (kind n) k-sym) 0 (type-called (Pointer.get sym-off (value n)) (Pointer.get sym-len (value n)))))
+
+  ; The same for a piece of source. Int and Byte have a second name, and so have their vectors.
+  (sig type-called (Fn [Int Int] Int))
+  (defn type-called [off len]
+    (cond (source-is off len "Int64") t-int
+          (source-is off len "UInt8") t-byte
+          (source-is off len "Int64x2") (vector-with t-int)
+          (source-is off len "UInt8x16") (vector-with t-byte)
           (let [t t-byte]
-            (do (while (and (< t first-derived) (not (node-is n (Pointer.get num-name t))))
+            (do (while (and (< t first-derived) (not (source-is off len (Pointer.get num-name t))))
                   (set! t (+ t 1)))
                 (if (< t first-derived) t 0)))))
 
@@ -90,10 +159,10 @@
       t-f64
       (let [off pos t t-byte]
         (do (while (not (is-delimiter (peek))) (advance))
-            (while (and (< t first-derived)
+            (while (and (< t first-vector)
                         (not (source-is off (- pos off) (Pointer.get num-suffix t))))
               (set! t (+ t 1)))
-            (when (= t first-derived) (die line "bad number"))
+            (when (= t first-vector) (die line "bad number"))
             t))))
 
   ; What a hexadecimal digit is worth, -1 if it is not one.

@@ -238,28 +238,37 @@
             (set-wish-list! c wishes)
             (set! wishes (+ wishes 1))))))
 
-  ; Where the arguments of a call are, or what comes back: f gets each with its register, or -1 - its place on the stack.
+  ; Where the arguments of a call are, or what comes back: each has a register, or -1 - its place on the stack. There a vector
+  ; has two of those places.
   (def wholes 0)
   (def floats 0)
   (def beyond 0)
   (def coming-back false)              ; is this row what comes back?
   (sig start-row (Fn [Bool] Unit))
   (defn start-row [back] (do (set! wholes 0) (set! floats 0) (set! beyond 0) (set! coming-back back)))
-  (sig next-place (Fn [Bool] Int))
-  (defn next-place [float]
-    (cond (Image.is-x64) (next-on-x64 float)
-          (and float (< floats 8)) (do (set! floats (+ floats 1)) (+ 31 floats))
-          (and (not float) (< wholes 8)) (do (set! wholes (+ wholes 1)) (- wholes 1))
-          (do (set! beyond (+ beyond 1)) (- 0 beyond))))
+  (sig next-place (Fn [Int] Int))
+  (defn next-place [t]
+    (let [float (>= t Type.f32)]
+      (cond (Image.is-x64) (next-on-x64 float (= t Type.v128))
+            (and float (< floats 8)) (do (set! floats (+ floats 1)) (+ 31 floats))
+            (and (not float) (< wholes 8)) (do (set! wholes (+ wholes 1)) (- wholes 1))
+            (= t Type.v128) (do (set! beyond (+ (Type.round beyond 2) 2)) (- 1 beyond))
+            (do (set! beyond (+ beyond 1)) (- 0 beyond)))))
+  ; The type that says where x goes.
+  (sig row-type (Fn [Int] Int))
+  (defn row-type [x] (if (is-float x) (type x) Type.i64))
   ; On an x86-64 the systems do not agree. Windows counts all arguments in one row and has room on the stack for each of them, also
   ; for the four that are in registers. The others count floats in a row of their own, as ARM does.
-  (sig next-on-x64 (Fn [Bool] Int))
-  (defn next-on-x64 [float]
+  (sig next-on-x64 (Fn [Bool Bool] Int))
+  (defn next-on-x64 [float large]
     (let [windows (Image.is-windows) n (cond coming-back (if float floats wholes) windows (+ wholes floats) float floats wholes)]
       (do (if float (set! floats (+ floats 1)) (set! wholes (+ wholes 1)))
           (cond coming-back (result-place n float)
                 (< n (cond windows 4 float 8 6)) (if float (+ 32 n) (digit (if windows 0x9821 0x981267) n)) ; rcx, rdx, r8 and r9, or rdi, rsi, rdx, rcx, r8 and r9
-                (do (set! beyond (if windows (+ n 1) (+ beyond 1))) (- 0 beyond))))))
+                (do (set! beyond (if windows (+ n 1) (+ beyond 1)))
+                    (if large
+                      (do (set! beyond (+ beyond 1)) (when windows (set! floats (+ floats 1))) (- 1 beyond)) ; there it has two in the row too
+                      (- 0 beyond)))))))
   (sig digit (Fn [Int Int] Int))
   (defn digit [row n] (bit-and (bit-shift-right row (* 4 n)) 15))
   ; Where the n-th of what comes back is. C only knows the first one: on an x86-64 the others are in what a call may change.
@@ -275,7 +284,7 @@
       (do (set! wishes 0)
           (start-row false)
           (while (< i parameters)
-            (let [t (parameter-type i) r (next-place (>= t Type.f32))]
+            (let [t (parameter-type i) r (next-place t)]
               (do (when (>= r 0) (wish (free Op.parameter t i) r 1024)) (set! i (+ i 1)))))
           (set! i 0)
           (while (< i Shape.reached)
@@ -286,7 +295,7 @@
                                 (any-of (is v Op.call) (is v Op.call-pointer) (is v Op.return))
                                 (do (start-row (is v Op.return))
                                     (while (< j (size v))
-                                      (let [x (nth v j) r (next-place (is-float x))] (do (when (>= r 0) (wish x r w)) (set! j (+ j 1))))))
+                                      (let [x (nth v j) r (next-place (row-type x))] (do (when (>= r 0) (wish x r w)) (set! j (+ j 1))))))
                                 (is v Op.phi)
                                 (while (< j (size v))
                                   (let [x (nth v j)]
@@ -294,7 +303,7 @@
                                           (when (/= (class-of x) (class-of v))
                                             (do (wish v (+ 64 (class-of x)) (often (nth v (+ j 1)))) (wish x (+ 64 (class-of v)) (often (nth v (+ j 1)))))))
                                         (set! j (+ j 2)))))
-                                (Image.is-x64) (stay-in-place v w)
+                                (or (Image.is-x64) (and (is v Op.lanes) (writes-over v))) (stay-in-place v w)
                                 ())
                           (set! v (next v)))))
                   (set! i (+ i 1))))))))
@@ -302,10 +311,13 @@
   ; On an x86-64 the result goes where the first operand was: a move for each that is somewhere else.
   (sig stay-in-place (Fn [Int Int] Unit))
   (defn stay-in-place [v w]
-    (let [o (op v) x (if (is v Op.choose) (three v) (one v))]
-      (when (all-of (or (and (>= o Op.add) (<= o Op.umin)) (any-of (and (>= o Op.fadd) (<= o Op.fdiv)) (= o Op.choose)))
+    (let [o (op v) x (if (or (is v Op.choose) (Lanes.is-code v Lane.behind)) (if (is v Op.choose) (three v) (two v)) (one v))]
+      (when (all-of (or (and (>= o Op.add) (<= o Op.umin)) (any-of (and (>= o Op.fadd) (<= o Op.fdiv)) (= o Op.choose) (= o Op.lanes)))
                     (not (any-of (= o Op.sdiv) (= o Op.udiv) (= o Op.srem) (= o Op.urem))) (needs x))
         (do (wish v (+ 64 (class-of x)) w) (wish x (+ 64 (class-of v)) w)))))
+  ; Also ARM has a few that write over a part of an operand.
+  (sig writes-over (Fn [Int] Bool))
+  (defn writes-over [v] (or (= (Lanes.code v) Lane.set-lane) (= (Lanes.code v) Lane.select)))
 
   ; ---- pick
 
@@ -313,6 +325,7 @@
   (column frame-place Int32 200000)   ; and where
   (def register-used (static Bool 64))
   (def spills 0)
+  (def alignment 8)                    ; of the spills
 
   (column saved-class Int32 600000)   ; for a call: what is in a register that the call changes
   (column saved-next Int32 600000)
@@ -348,6 +361,9 @@
     (if (Image.is-x64)
       (or (any-of (= r 3) (= r 5) (and (>= r 12) (<= r 15))) (and (Image.is-windows) (any-of (= r 6) (= r 7) (and (>= r 38) (<= r 47)))))
       (or (and (>= r 19) (<= r 28)) (and (>= r 40) (<= r 47)))))
+  ; Also with all of what class c has in it? On ARM a call only leaves the lower half of a float register.
+  (sig keeps (Fn [Int Int] Bool))
+  (defn keeps [r c] (and (stays r) (or (/= (type c) Type.v128) (Image.is-x64))))
   (sig usable (Fn [Int] Bool))
   (defn usable [r]
     (if (Image.is-x64)
@@ -367,7 +383,7 @@
           (set! r first)
           (while (< r (+ first 32))
             (do (when (usable r)
-                  (let [cost (- (cond (stays r) (if (Pointer.get register-used r) 1 2048) crossing around 0) (Pointer.get score r))]
+                  (let [cost (- (+ (if (stays r) (if (Pointer.get register-used r) 1 2048) 0) (if (and crossing (not (keeps r c))) around 0)) (Pointer.get score r))]
                     (when (or (< cost best-cost) (and (= cost best-cost) (>= best 0)))
                       (when (not (meets-any r c))
                         (do (set! best r) (set! best-cost cost))))))
@@ -377,11 +393,14 @@
             (do (change-all best c true)
                 (Pointer.set! register-used best true)
                 (set-frame-place! c -2)
-                (when (and crossing (not (stays best)))
+                (when (and crossing (not (keeps best c)))
                   (do (crossed c true) (give-place c))))
             (give-place c)))))
   (sig give-place (Fn [Int] Unit))
-  (defn give-place [c] (do (set-frame-place! c spills) (set! spills (+ spills 8))))
+  (defn give-place [c]
+    (let [bytes (if (= (type c) Type.v128) 16 8)]
+      (do (when (= bytes 16) (set! alignment 16))
+          (set! spills (Type.round spills bytes)) (set-frame-place! c spills) (set! spills (+ spills bytes)))))
 
   ; ---- the most useful first
   (column order Int32 200000)
@@ -411,7 +430,7 @@
           (while (< i (* 66 words)) (do (Pointer.set! taken i 0) (set! i (+ i 1))))
           (set! i 0)
           (while (< i 64) (do (Pointer.set! register-used i false) (set! i (+ i 1))))
-          (set! spills 0) (set! saved 0) (set! calls 0) (set! picks 0) (set! deepest 0))))
+          (set! spills 0) (set! alignment 8) (set! saved 0) (set! calls 0) (set! picks 0) (set! deepest 0))))
 
   (sig each (Fn [(Fn [Int] Unit)] Unit))
   (defn each [f]

@@ -1,0 +1,132 @@
+; What EmitX64 does for an instruction with vectors. The result goes where the first operand is, as with the other instructions there,
+; and the second one has to be in a register: in memory it would have to be at a multiple of 16. All of it is in an x86-64
+; with SSE 4.2, that is what others call x86-64-v2.
+(defmodule Native.LanesX64
+  (use Text)
+  (use Graph)
+
+  (sig op (Fn [Int Int] Unit))
+  (defn op [machine to] (X64.op (bit-shift-right machine 24) false false (bit-and machine 0xFFFFFF) to 0))
+  ; The same with a number of one byte behind it.
+  (sig op-with (Fn [Int Int Int] Unit))
+  (defn op-with [machine to n] (do (X64.op (bit-shift-right machine 24) false false (bit-and machine 0xFFFFFF) to 1) (X64.byte n)))
+  ; One of these four, by how wide a lane is. Most have 0x66 in front.
+  (sig by-width (Fn [Int Int Int Int Int] Int))
+  (defn by-width [s a b c d] (let [w (Lanes.width s)] (+ 0x66000000 (cond (= w 0) a (= w 1) b (= w 2) c d))))
+  (sig of-floats (Fn [Int Int] Int))
+  (defn of-floats [s machine] (if (= s 11) (+ 0x66000000 machine) machine))
+
+  ; Constant n in register d.
+  (sig constant (Fn [Int Int] Unit))
+  (defn constant [d n]
+    (cond (and (= (Lanes.low-half n) 0) (= (Lanes.high-half n) 0)) (X64.float-zero d)
+          (and (= (Lanes.low-half n) -1) (= (Lanes.high-half n) -1)) (do (X64.register d) (op 0x66000F76 d))
+          (let [s (Symbol.named ".vectors")]
+            (do (Symbol.define s Symbol.in-constants 0) (X64.at-symbol s (Lanes.in-pool n)) (X64.load-all d)))))
+
+  ; a = a op b, or 0 if it is not one of those.
+  (sig of-two (Fn [Int Int] Int))
+  (defn of-two [c s]
+    (let [f (Lanes.has-floats s) sign (Lanes.has-sign s)]
+      (cond (= c Lane.add) (if f (of-floats s 0x0F58) (by-width s 0x0FFC 0x0FFD 0x0FFE 0x0FD4))
+            (= c Lane.sub) (if f (of-floats s 0x0F5C) (by-width s 0x0FF8 0x0FF9 0x0FFA 0x0FFB))
+            (= c Lane.mul) (if f (of-floats s 0x0F59) (by-width s 0 0x0FD5 0x0F3840 0))
+            (= c Lane.div) (of-floats s 0x0F5E)
+            (= c Lane.and-op) 0x66000FDB
+            (= c Lane.or-op) 0x66000FEB
+            (= c Lane.xor) 0x66000FEF
+            (= c Lane.eq) (if f (of-floats s 0x0FC2) (by-width s 0x0F74 0x0F75 0x0F76 0x0F3829))
+            (= c Lane.gt) (by-width s 0x0F64 0x0F65 0x0F66 0x0F3837)
+            (or (= c Lane.lt) (= c Lane.le)) (of-floats s 0x0FC2)
+            (= c Lane.least) (cond f (of-floats s 0x0F5D) sign (by-width s 0x0F3838 0x0FEA 0x0F3839 0) (by-width s 0x0FDA 0x0F383A 0x0F383B 0))
+            (= c Lane.most) (cond f (of-floats s 0x0F5F) sign (by-width s 0x0F383C 0x0FEE 0x0F383D 0) (by-width s 0x0FDE 0x0F383E 0x0F383F 0))
+            (= c Lane.swizzle) 0x660F3800
+            (= c Lane.zip-low) (by-width s 0x0F60 0x0F61 0x0F62 0x0F6C)
+            (= c Lane.zip-high) (by-width s 0x0F68 0x0F69 0x0F6A 0x0F6D)
+            (= c Lane.behind) 0x660F3A0F
+            (= c Lane.pick-two) 0x0FC6
+            0)))
+  ; The number behind that, or -1 if there is none.
+  (sig number-behind (Fn [Int Int Int] Int))
+  (defn number-behind [c s more]
+    (cond (any-of (= c Lane.behind) (= c Lane.pick-two)) more
+          (not (Lanes.has-floats s)) -1
+          (= c Lane.eq) 0 (= c Lane.lt) 1 (= c Lane.le) 2
+          -1))
+  (sig changes-places (Fn [Int Int] Bool))
+  (defn changes-places [c s]
+    (any-of (and (>= c Lane.and-op) (<= c Lane.xor))
+            (and (not (Lanes.has-floats s)) (any-of (= c Lane.add) (= c Lane.mul) (= c Lane.eq) (= c Lane.least) (= c Lane.most)))))
+
+  ; d = a op b, where f does that for a register and the operand.
+  (sig two (Fn [Int Int Int Bool (Fn [Int] Unit)] Unit))
+  (defn two [v a b swaps f]
+    (let [d (EmitX64.out v) spare (EmitX64.spare-float) y (EmitX64.in b (EmitX64.other-float))]
+      (cond (or (/= y d) (= (EmitX64.register-of a) d)) (do (EmitX64.bring d a) (X64.register y) (f d))
+            swaps (do (X64.register (EmitX64.in a (EmitX64.other-float))) (f d))
+            (do (EmitX64.bring spare a) (X64.register y) (f spare) (X64.float-move d spare)))))
+
+  (sig of-one (Fn [Int Int] Int))
+  (defn of-one [c s]
+    (cond (= c Lane.abs) (by-width s 0x0F381C 0x0F381D 0x0F381E 0)
+          (= c Lane.sqrt) (of-floats s 0x0F51)
+          (= c Lane.low) (cond (Lanes.has-floats s) 0x0F5A (Lanes.has-sign s) (by-width s 0x0F3820 0x0F3823 0x0F3825 0) (by-width s 0x0F3830 0x0F3833 0x0F3835 0))
+          (= c Lane.halve) 0x66000F5A
+          (= c Lane.to-float) 0x0F5B
+          (= c Lane.to-whole) 0xF3000F5B
+          0))
+
+  (sig shift (Fn [Int Int Int] Unit))
+  (defn shift [v c s]
+    (let [d (EmitX64.out v) other (EmitX64.other-float)]
+      (if (= (form v) 1)
+        (do (EmitX64.bring d (one v)) (X64.register d)
+            (op-with (by-width s 0 0x0F71 0x0F72 0x0F73) (cond (= c Lane.shl) 6 (= c Lane.sar) 4 2) (aux v)))
+        (do (EmitX64.operand (Graph.two v)) (X64.bits-in true other)
+            (EmitX64.bring d (one v)) (X64.register other)
+            (op (cond (= c Lane.shl) (by-width s 0 0x0FF1 0x0FF2 0x0FF3) (= c Lane.sar) (by-width s 0 0x0FE1 0x0FE2 0) (by-width s 0 0x0FD1 0x0FD2 0x0FD3)) d)))))
+
+  (sig splat (Fn [Int Int] Unit))
+  (defn splat [v s]
+    (let [d (EmitX64.out v) w (Lanes.width s) other (EmitX64.other-float)]
+      (if (Lanes.has-floats s)
+        (do (X64.register (EmitX64.in (one v) other)) (op-with 0x66000F70 d (if (= w 3) 0x44 0)))
+        (do (EmitX64.operand (one v)) (X64.bits-in (= w 3) d)
+            (cond (= w 0) (do (X64.float-zero other) (X64.register other) (op 0x660F3800 d))
+                  (do (when (= w 1) (do (X64.register d) (op-with 0xF2000F70 d 0)))
+                      (X64.register d) (op-with 0x66000F70 d (if (= w 3) 0x44 0))))))))
+
+  (sig lane (Fn [Int Int Int] Unit))
+  (defn lane [v s i]
+    (let [d (EmitX64.out v) w (Lanes.width s) a (EmitX64.in (one v) (EmitX64.other-float))]
+      (cond (Lanes.has-floats s) (if (= i 0) (X64.float-move d a) (do (X64.register a) (op-with 0x66000F70 d (if (= w 3) 0xEE i))))
+            (= w 1) (do (X64.register a) (op-with 0x66000FC5 d i))
+            (and (= i 0) (> w 0)) (do (X64.register d) (X64.bits-out (= w 3) a))
+            (do (X64.register d) (X64.op 0x66 (= w 3) false (if (= w 0) 0x0F3A14 0x0F3A16) a 1) (X64.byte i)))))
+
+  (sig with-lane (Fn [Int Int Int] Unit))
+  (defn with-lane [v s i]
+    (let [d (EmitX64.out v) w (Lanes.width s)]
+      (if (Lanes.has-floats s)
+        (two v (one v) (Graph.two v) false
+          (fn [to] (cond (= w 2) (op-with 0x660F3A21 to (* 16 i)) (= i 0) (op 0xF2000F10 to) (op 0x66000F6C to))))
+        (do (EmitX64.bring d (one v))
+            (EmitX64.operand (Graph.two v))
+            (X64.op 0x66 (= w 3) false (cond (= w 0) 0x0F3A20 (= w 1) 0x0FC4 0x0F3A22) d 1) (X64.byte i)))))
+
+  (sig instruction (Fn [Int] Unit))
+  (defn instruction [v]
+    (let [c (Lanes.code v) s (Lanes.shape v) more (Lanes.more v) two-op (of-two c s) one-op (of-one c s) behind (number-behind c s more)
+          last (= c Lane.behind) a (if last (Graph.two v) (one v)) b (if last (one v) (Graph.two v))
+          vector (fn [spare] (X64.register (EmitX64.in (one v) spare)))]
+      (do (cond (/= two-op 0) (two v a b (changes-places c s) (fn [to] (if (< behind 0) (op two-op to) (op-with two-op to behind))))
+                (/= one-op 0) (do (vector (EmitX64.spare-float)) (op one-op (EmitX64.out v)))
+                (and (>= c Lane.shl) (<= c Lane.sar)) (shift v c s)
+                (= c Lane.pick) (do (vector (EmitX64.spare-float)) (op-with 0x66000F70 (EmitX64.out v) more))
+                (= c Lane.splat) (splat v s)
+                (= c Lane.lane) (lane v s more)
+                (= c Lane.set-lane) (with-lane v s more)
+                (= c Lane.marks) (do (vector (EmitX64.spare-float)) (op 0x66000FD7 (EmitX64.out v)))
+                (= c Lane.zeroes) (do (EmitX64.operand (one v)) (X64.op 0 true false 0x0FBC (EmitX64.out v) 0))
+                (stop "an instruction that the back end does not know"))
+          (EmitX64.done v)))))

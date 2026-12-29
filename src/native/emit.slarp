@@ -3,12 +3,21 @@
   (use Text)
   (use Graph)
 
-  ; ---- where things are: 0 to 63 a register, from `frame` on a place at sp, and below 0 a number or an address: -1 - its value
+  ; ---- where things are: 0 to 63 a register, from `frame` on a place at sp, and below 0 a number or an address: -1 - its value.
+  ; From `wide-frame` on it is a place at sp too, but for the 16 bytes of a vector.
   (def frame 1000)
+  (def wide-frame 0x40000000)
   (def spills-at 0)
+  ; The place at sp + n for something of type t.
+  (sig in-frame (Fn [Int Int] Int))
+  (defn in-frame [t n] (+ (if (= t Type.v128) wide-frame frame) n))
+  (sig is-wide-place (Fn [Int] Bool))
+  (defn is-wide-place [place] (>= place wide-frame))
+  (sig place-in-frame (Fn [Int] Int))
+  (defn place-in-frame [place] (- place (if (>= place wide-frame) wide-frame frame)))
   (sig location (Fn [Int] Int))
   (defn location [v]
-    (if (<= (op v) Op.slot) (- -1 v) (let [r (Registers.where v)] (if (>= r 0) r (+ frame (+ spills-at (Registers.spill v)))))))
+    (if (<= (op v) Op.slot) (- -1 v) (let [r (Registers.where v)] (if (>= r 0) r (in-frame (type v) (+ spills-at (Registers.spill v)))))))
 
   (column slot-at Int 30000)
 
@@ -22,15 +31,18 @@
   ; A number or an address in register r.
   (sig put-free (Fn [Int Int] Unit))
   (defn put-free [r v]
-    (cond (and (is v Op.number) (>= r 32)) (put-float (- r 32) (num v) (= (type v) Type.f64))
+    (cond (= (type v) Type.v128) (LanesArm.constant (- r 32) (num v))
+          (and (is v Op.number) (>= r 32)) (put-float (- r 32) (num v) (= (type v) Type.f64))
           (is v Op.number) (Code.load r (num v))
           (is v Op.symbol) (Symbol.load r (num v))
           (Code.add-number r Code.sp (slot-at (num v)))))
 
+  ; These take a place, from `frame` or `wide-frame` on.
   (sig to-frame (Fn [Int Int] Unit))
-  (defn to-frame [r at] (Code.memory (if (>= r 32) Code.float-kind Code.store) (bit-and r 31) Code.sp at 8))
+  (defn to-frame [r to] (Code.memory (if (>= r 32) Code.float-kind Code.store) (bit-and r 31) Code.sp (place-in-frame to) (if (is-wide-place to) 16 8)))
   (sig from-frame (Fn [Int Int] Unit))
-  (defn from-frame [r at] (Code.memory (bit-or Code.load-kind (if (>= r 32) Code.float-kind 0)) (bit-and r 31) Code.sp at 8))
+  (defn from-frame [r from]
+    (Code.memory (bit-or Code.load-kind (if (>= r 32) Code.float-kind 0)) (bit-and r 31) Code.sp (place-in-frame from) (if (is-wide-place from) 16 8)))
 
   (sig move (Fn [Int Int] Unit))
   (defn move [to from]
@@ -38,11 +50,13 @@
           (Image.is-x64) (EmitX64.move to from)
           (and (< from 0) (< to frame)) (put-free to (- -1 from))
           (< from 0) (let [v (- -1 from)]
-                       (if (and (is v Op.number) (= (num v) 0)) (to-frame Code.zero (- to frame)) (do (free-in-16 v) (to-frame 16 (- to frame)))))
-          (and (>= to frame) (>= from frame)) (do (from-frame 16 (- from frame)) (to-frame 16 (- to frame)))
-          (>= to frame) (to-frame from (- to frame))
-          (>= from frame) (from-frame to (- from frame))
-          (>= to 32) (Code.put (bit-or 0x1E604000 (bit-or (- to 32) (bit-shift-left (- from 32) 5))))
+                       (cond (is-wide-place to) (do (put-free 62 v) (to-frame 62 to))
+                             (and (is v Op.number) (= (num v) 0)) (to-frame Code.zero to)
+                             (do (free-in-16 v) (to-frame 16 to))))
+          (and (>= to frame) (>= from frame)) (let [spare (if (is-wide-place to) 62 16)] (do (from-frame spare from) (to-frame spare to)))
+          (>= to frame) (to-frame from to)
+          (>= from frame) (from-frame to from)
+          (>= to 32) (LanesArm.move (- to 32) (- from 32))             ; all of it: nothing says here how much there is
           (Code.move to from)))
   (sig free-in-16 (Fn [Int] Unit))
   (defn free-in-16 [v] (if (is v Op.number) (Code.load 16 (num v)) (put-free 16 v)))
@@ -69,7 +83,7 @@
                   (set-move-to! i (move-to moves))
                   (set-move-from! i (move-from moves)))
               ; They go around: keep what the first one writes over in a register that nobody has.
-              (let [to (move-to 0) float (and (>= to 32) (< to 64)) j 0
+              (let [to (move-to 0) float (or (is-wide-place to) (and (>= to 32) (< to 64))) j 0
                     spare (cond (not (Image.is-x64)) (if float 63 15) float (+ 32 (EmitX64.spare-float)) X64.r11)]
                 (do (move spare to)
                     (while (< j moves) (do (when (= (move-from j) to) (set-move-from! j spare)) (set! j (+ j 1)))))))))))
@@ -82,12 +96,12 @@
     (if (is x Op.number)
       Code.zero
       (let [r (Registers.where x)]
-        (if (>= r 0) (bit-and r 31) (do (from-frame (if (is-float x) (+ 32 spare) spare) (+ spills-at (Registers.spill x))) spare)))))
+        (if (>= r 0) (bit-and r 31) (do (from-frame (if (is-float x) (+ 32 spare) spare) (location x)) spare)))))
   (sig out (Fn [Int] Int))
   (defn out [v] (let [r (Registers.where v)] (cond (>= r 0) (bit-and r 31) (is-float v) 31 15)))
   (sig done (Fn [Int] Unit))
   (defn done [v]
-    (when (< (Registers.where v) 0) (to-frame (if (is-float v) 63 15) (+ spills-at (Registers.spill v)))))
+    (when (< (Registers.where v) 0) (to-frame (if (is-float v) 63 15) (location v))))
 
   (sig wide (Fn [Int] Bool))
   (defn wide [v] (/= (type v) Type.i32))
@@ -152,9 +166,9 @@
   (sig choice (Fn [Int] Unit))
   (defn choice [v]
     (let [condition (if (= (form v) 1) (num v) (do (Code.compare-number true (in (one v) 15) 0) Code.ne))]
-      (if (is-float v)
-        (let [a (in (two v) 31) b (in (three v) 30)] (do (Code.float-choose (double v) (out v) a b condition) (done v)))
-        (let [a (in (two v) 15) b (in (three v) 16)] (do (Code.choose (out v) a b condition) (done v))))))
+      (cond (= (type v) Type.v128) (do (LanesArm.choose v condition) (done v))
+            (is-float v) (let [a (in (two v) 31) b (in (three v) 30)] (do (Code.float-choose (double v) (out v) a b condition) (done v)))
+            (let [a (in (two v) 15) b (in (three v) 16)] (do (Code.choose (out v) a b condition) (done v))))))
 
   (sig memory (Fn [Int Int Int] Unit))
   (defn memory [v kind register]
@@ -181,8 +195,8 @@
     (let [i 0]
       (do (Registers.start-row (is v Op.return))
           (while (< i (size v))
-            (let [x (nth v i) r (Registers.next-place (is-float x))]
-              (do (add-move (if (>= r 0) r (+ frame (* 8 (- (- 0 r) 1)))) (location x)) (set! i (+ i 1))))))))
+            (let [x (nth v i) t (Registers.row-type x) r (Registers.next-place t)]
+              (do (add-move (if (>= r 0) r (in-frame t (* 8 (- (- 0 r) 1)))) (location x)) (set! i (+ i 1))))))))
 
   ; For the rest of the function an asm is a call: what it gives is in the first register.
   (sig asm-call (Fn [Int] Unit))
@@ -195,12 +209,14 @@
                 (Assembler.make s)
                 (when Assembler.with-output (move 0 (Assembler.way 0))))))))
 
+  (sig saved-at (Fn [Int] Int))
+  (defn saved-at [c] (in-frame (type c) (+ spills-at (Registers.frame-place c))))
   (sig call (Fn [Int] Unit))
   (defn call [v]
     (let [s (Registers.saved-list v) r (next v)]
       (do (while (>= s 0)
             (let [c (Registers.saved-class s)]
-              (do (move (+ frame (+ spills-at (Registers.frame-place c))) (Registers.register c)) (set! s (Registers.saved-next s)))))
+              (do (move (saved-at c) (Registers.register c)) (set! s (Registers.saved-next s)))))
           (if (and (is v Op.call) (Assembler.is-one (num v)))
             (asm-call v)
             (do (move-arguments v)
@@ -215,7 +231,7 @@
           (set! s (Registers.saved-list v))
           (while (>= s 0)
             (let [c (Registers.saved-class s)]
-              (do (move (Registers.register c) (+ frame (+ spills-at (Registers.frame-place c)))) (set! s (Registers.saved-next s))))))))
+              (do (move (Registers.register c) (saved-at c)) (set! s (Registers.saved-next s))))))))
 
   ; ---- blocks
 
@@ -293,6 +309,8 @@
             (= o Op.sub) (arithmetic v Code.sub)
             (= o Op.flags) (compare v)
             (= o Op.fflags) (float-compare v)
+            (= o Op.lanes) (LanesArm.instruction v)
+            (and (= o Op.put-number) (= (type v) Type.v128)) (do (LanesArm.constant (out v) (num v)) (done v))
             (= o Op.put-number) (if (is-float v) (do (put-float (out v) (num v) (double v)) (done v)) (do (Code.load (out v) (num v)) (done v)))
             (= o Op.put-address) (do (Symbol.load (out v) (spot v)) (done v))
             (= o Op.put-place) (do (Code.add-number (out v) Code.sp (+ (slot-at (spot v)) (aux v))) (done v))
@@ -358,7 +376,7 @@
                     (do (when (or (is v Op.call) (is v Op.call-pointer))
                           (let [j 0]
                             (do (Registers.start-row false)
-                                (while (< j (size v)) (do (Registers.next-place (is-float (nth v j))) (set! j (+ j 1))))
+                                (while (< j (size v)) (do (Registers.next-place (Registers.row-type (nth v j))) (set! j (+ j 1))))
                                 (set! outgoing (larger outgoing (if (Image.is-windows) (larger Registers.beyond 4) Registers.beyond))))))
                         (set! v (next v))))
                   (set! i (+ i 1)))))
@@ -373,7 +391,7 @@
                             (do (when (is (nth v j) Op.slot) (place-slot (num (nth v j)))) (set! j (+ j (if (is v Op.phi) 2 1)))))
                           (set! v (next v)))))
                   (set! i (+ i 1)))))
-          (set! spills-at (Type.round slots-size 8))
+          (set! spills-at (Type.round slots-size Registers.alignment))
           (set! rest-size (Type.round (+ spills-at Registers.spills) 16))
           (set! kept 0)
           (if (Image.is-x64) (find-kept-on-x64) (find-kept))
@@ -425,9 +443,9 @@
     (let [i 0]
       (do (Registers.start-row false)
           (while (< i parameters)
-            (let [t (parameter-type i) r (Registers.next-place (>= t Type.f32)) v (free Op.parameter t i)]
+            (let [t (parameter-type i) r (Registers.next-place t) v (free Op.parameter t i)]
               (do (when (>= (Registers.use-list v) 0)
-                    (add-move (location v) (if (>= r 0) r (+ (+ frame (if (Image.is-x64) 8 0)) (+ rest-size (+ saved-size (* 8 (- (- 0 r) 1))))))))
+                    (add-move (location v) (if (>= r 0) r (in-frame t (+ (if (Image.is-x64) 8 0) (+ rest-size (+ saved-size (* 8 (- (- 0 r) 1)))))))))
                   (set! i (+ i 1)))))
           (move-all))))
 

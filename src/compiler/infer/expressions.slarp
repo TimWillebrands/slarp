@@ -1,13 +1,13 @@
 ; Type inference: the type of every form.
 (defmodule Infer.Expressions
-  (use Tables Output Diagnostics Broken Nodes Numbers Types Terms Errors Syntax Functions Facts Near Holes Gen.Expressions Gen.Data Gen.Asm Ask)
+  (use Tables Output Diagnostics Broken Nodes Numbers Types Terms Errors Syntax Functions Facts Near Holes Gen.Expressions Gen.Data Gen.Asm Vectors Ask)
   (private f-do f-cond f-true f-false f-not f-to-int f-to-byte f-length f-raw f-bit-not f-address
            f-get-volatile f-set-volatile f-asm f-test f-replace
            f-loop f-and-or
            f-compare f-offset f-pointer-get f-nth f-push-back f-if f-pointer-set f-aset f-aset-ref
            f-pointer-of
            max-infer-depth infer-depth infer-node infer-symbol infer-ref infer-copy infer-array
-           infer-do infer-let infer-cond infer-set infer-replace check-number infer-arith infer-bit-not
+           infer-do infer-let infer-cond infer-set infer-replace check-number infer-cast infer-arith infer-bit-not
            infer-address infer-pointer-at infer-pointer-of infer-pointer-call infer-asm check-comparable
            infer-compare infer-offset pointee array-element infer-array-ref infer-aset infer-args
            infer-construct infer-member case-variant bind-case infer-cases match-type infer-match
@@ -58,6 +58,7 @@
   (def f-aset-ref 43)
   (def f-set-volatile 44)
   (def f-pointer-call 50) ; any number again
+  (def f-vector 51)
 
   (sig classify (Fn [Int] Int))
   (defn classify [s]
@@ -106,6 +107,7 @@
           (sym-is s "false") f-false
           (and (= (Pointer.get sym-kind s) g-none) (/= (member-type s) 0))
           (do (Pointer.set! sym-owner s (member-type s)) f-member)
+          (/= (vector-member s) 0) (do (Pointer.set! sym-owner s (vector-member s)) f-vector)
           f-call))
 
   ; All globals are declared by the time inference asks, so the answer can be kept.
@@ -235,21 +237,30 @@
       (when (and (known-term t) (not (numeric t)))
         (ifail-part n "expected a number, got " t a 0))))
 
+  ; a = type, value. As in gen-cast.
+  (sig infer-cast (Fn [Int Int] Int))
+  (defn infer-cast [n a]
+    (let [to (parse-term a) x (infer (next a)) from (tm-find x)]
+      (do (if (or (is-vector to) (is-vector from))
+            (when (and (and (known-term to) (known-term from)) (and (not (can-cast from to)) (ierr n)))
+              (do (emit-cast-error n from to) (ierr-end)))
+            (do (check-number n to a) (check-number n x (next a))))
+          to)))
+
   (sig infer-arith (Fn [Int Int Int] Int))
   (defn infer-arith [n a s]
     (let [x (infer a) y (infer (next a))
-          t (arithmetic-type (tm-find x) (tm-find y))]
+          t (arithmetic-type (tm-find x) (tm-find y)) problem (arith-problem s t)]
       (do (expect-term x t n a)
-          (expect-term y t n (next a))
-          (when (and (sym-is s "mod") (floating t)) (ifail-use n "mod needs integers"))
-          (when (and (bit-op s) (floating t)) (ifail-use n "bit operations need integers"))
+          (expect-term y (if (and (is-vector t) (shift-op s)) t-int t) n (next a))
+          (when (/= (str-len problem) 0) (ifail-use n problem))
           t)))
 
   (sig infer-bit-not (Fn [Int Int] Int))
   (defn infer-bit-not [n a]
     (let [x (infer a) t (arithmetic-type (tm-find x) (tm-find x))]
       (do (expect-term x t n a)
-          (when (floating t) (ifail-use n "bit operations need integers"))
+          (when (floating (if (is-vector t) (lane-of t) t)) (ifail-use n "bit operations need integers"))
           t)))
 
   ; The address that a pointer holds.
@@ -544,9 +555,9 @@
         (do (expect-term (infer a) t-bool n a) (expect-term (infer (next a)) t-bool n (next a)) t-bool)
         (= f f-not) (do (expect-term (infer a) t-bool n a) t-bool)
         (= f f-arith) (infer-arith n a s)
-        (= f f-cast)
-        (let [to (parse-term a) x (infer (next a))]
-          (do (check-number n to a) (check-number n x (next a)) to))
+        (= f f-cast) (infer-cast n a)
+        (= f f-vector)
+        (do (check-lanes n (Pointer.get sym-owner s) a false) (infer-apply n (vector-fn (Pointer.get sym-owner s)) a))
         (= f f-compare) (infer-compare n a)
         (= f f-bit-not) (infer-bit-not n a)
         (= f f-address) (infer-address n a)

@@ -80,7 +80,7 @@ Everything is an expression, and every body is one expression.
 | `(match x ...)` `(match-ref r ...)` | [The case that fits](data-types.md#match) |
 | `(the T x)` | `x`, which must be a `T` |
 | `(show &x)` | [The value of `x` as text](data-types.md#show), an `(Array Byte)` |
-| `(cast T x)` | The number `x` [converted to numeric type `T`](numbers.md#limits-and-conversions) |
+| `(cast T x)` | The number `x` [converted to numeric type `T`](numbers.md#limits-and-conversions), or each lane of a [vector](vectors.md#other-lanes) |
 
 ```clojure
 (include "std.slarp")
@@ -117,6 +117,8 @@ wrap at its width. Integer division rounds towards zero, so `(/ -7 2)` is `-3` a
 `(mod -7 2)` is `-1`. An integer divided by zero [stops the program](errors.md#when-it-runs), and a float does not.
 Avoid dividing the smallest signed integer by `-1`: only [safe code](safe-code.md) stops there, and
 in other code the result is not defined.
+
+`+`, `-`, `*`, `/` and the `bit-` operators also work on [vectors](vectors.md#operators), lane by lane.
 
 The `bit-` operators work on the bits of an integer of any width, and keep its type.
 `bit-shift-right` copies the sign of a signed integer into the bits that come free, and

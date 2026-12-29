@@ -1,8 +1,8 @@
 ; Code for expressions: checks types and ownership, and writes the IR.
 (defmodule Gen.Expressions
   (use Tables Output Diagnostics Broken Nodes Numbers Types Infer.Errors Infer.Expressions Instructions
-       Scope Ownership Drops Lifetimes Facts Near Arrays Data Forms Closures Instances Verdict)
-  (private gen-string gen-symbol gen-copy gen-discard gen-loop shift-count die-fixed
+       Scope Ownership Drops Lifetimes Facts Near Arrays Data Forms Closures Instances Verdict Vectors)
+  (private gen-string gen-symbol gen-copy gen-discard gen-loop shift-count die-fixed gen-scalar-arith
            check-older)
 
   ; gen returns a value id. Arguments `a` are the first argument node.
@@ -321,8 +321,8 @@
   ; report the default integer type as before.
   (sig arithmetic-type (Fn [Int Int] Int))
   (defn arithmetic-type [x y]
-    (cond (numeric x) x
-          (numeric y) y
+    (cond (or (numeric x) (is-vector x)) x
+          (or (numeric y) (is-vector y)) y
           (or (known-term x) (known-term y)) t-int
           x))
 
@@ -359,41 +359,45 @@
   (sig gen-arith (Fn [Int Int Int] Int))
   (defn gen-arith [n a h]
     (do (arity n 2)
-        (let [x (gen a) y (gen (next a)) t (arithmetic-type (type-of x) (type-of y))]
+        (let [x (gen a) y (gen (next a)) t (arithmetic-type (type-of x) (type-of y)) problem (arith-problem h t)]
           (do (expect x t n a)
-              (expect y t n (next a))
-              (when (and (sym-is h "mod") (floating t)) (die-use n "mod needs integers"))
-              (when (and (bit-op h) (floating t)) (die-use n "bit operations need integers"))
-              ; A literal that is not 0 needs no look, except for the -1 of safe code.
-              (when (and (and (not (floating t)) (or (sym-is h "/") (sym-is h "mod")))
-                         (or (Pointer.get node-safe (value n))
-                             (or (/= (kind (next a)) k-int) (= (value (next a)) 0))))
-                (emit-divisible n t x y))
-              (emit-binary t
-                (cond (sym-is h "+") "arith.add"
-                      (sym-is h "-") "arith.sub"
-                      (sym-is h "*") "arith.mul"
-                      (sym-is h "/") "arith.div"
-                      (sym-is h "mod") "arith.rem"
-                      (sym-is h "bit-and") "arith.and"
-                      (sym-is h "bit-or") "arith.or"
-                      (sym-is h "bit-xor") "arith.xor"
-                      (sym-is h "bit-shift-left") "arith.shl"
-                      "arith.shr")
-                (cond (floating t) "f"
-                      (or (or (sym-is h "/") (sym-is h "mod")) (sym-is h "bit-shift-right"))
-                      (if (signed-int t) "si" "ui")
-                      "i")
-                x
-                (if (or (sym-is h "bit-shift-left") (sym-is h "bit-shift-right")) (shift-count t y) y))))))
+              (expect y (if (and (is-vector t) (shift-op h)) t-int t) n (next a))
+              (when (/= (str-len problem) 0) (die-use n problem))
+              (if (is-vector t) (gen-vector-arith h t x y) (gen-scalar-arith n a h t x y))))))
+
+  ; The same for two numbers of type t.
+  (sig gen-scalar-arith (Fn [Int Int Int Int Int Int] Int))
+  (defn gen-scalar-arith [n a h t x y]
+    ; A literal that is not 0 needs no look, except for the -1 of safe code.
+    (do (when (and (and (not (floating t)) (or (sym-is h "/") (sym-is h "mod")))
+                   (or (Pointer.get node-safe (value n))
+                       (or (/= (kind (next a)) k-int) (= (value (next a)) 0))))
+          (emit-divisible n t x y))
+        (emit-binary t
+          (cond (sym-is h "+") "arith.add"
+                (sym-is h "-") "arith.sub"
+                (sym-is h "*") "arith.mul"
+                (sym-is h "/") "arith.div"
+                (sym-is h "mod") "arith.rem"
+                (sym-is h "bit-and") "arith.and"
+                (sym-is h "bit-or") "arith.or"
+                (sym-is h "bit-xor") "arith.xor"
+                (sym-is h "bit-shift-left") "arith.shl"
+                "arith.shr")
+          (cond (floating t) "f"
+                (or (or (sym-is h "/") (sym-is h "mod")) (sym-is h "bit-shift-right"))
+                (if (signed-int t) "si" "ui")
+                "i")
+          x
+          (if (shift-op h) (shift-count t y) y))))
 
   ; Every bit the other way round.
   (sig gen-bit-not (Fn [Int Int] Int))
   (defn gen-bit-not [n a]
     (let [x (gen a) t (arithmetic-type (type-of x) (type-of x))]
       (do (expect x t n a)
-          (when (floating t) (die-use n "bit operations need integers"))
-          (emit-binary t "arith.xori" "" x (emit-const t -1)))))
+          (when (floating (if (is-vector t) (lane-of t) t)) (die-use n "bit operations need integers"))
+          (if (is-vector t) (emit-lane "not" t t x 0) (emit-binary t "arith.xori" "" x (emit-const t -1))))))
 
   ; IEEE comparisons are ordered except for /=, which is true for NaN.
   (sig gen-compare (Fn [Int Int (Ptr Byte) Bool] Int))
@@ -439,9 +443,11 @@
   (sig gen-cast (Fn [Int Int] Int))
   (defn gen-cast [n a]
     (let [to (parse-type a) x (gen (next a))]
-      (do (when (not (numeric to)) (die-type-in n "expected a number, got " to))
-          (when (not (numeric (type-of x))) (die-part n "expected a number, got " (type-of x) (next a) 0))
-          (convert x to))))
+      (if (or (is-vector to) (is-vector (type-of x)))
+        (gen-vector-cast n x to)
+        (do (when (not (numeric to)) (die-type-in n "expected a number, got " to))
+            (when (not (numeric (type-of x))) (die-part n "expected a number, got " (type-of x) (next a) 0))
+            (convert x to)))))
 
   ; a = pointer, index
   (sig gen-offset (Fn [Int Int] Int))

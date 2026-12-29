@@ -41,7 +41,7 @@
   ; ------------------------------------------------------------ the types of functions
 
   ; What a value is on the stack. The byte for it in a module is 0x7F minus this.
-  (def i32 0) (def i64 1) (def f32 2) (def f64 3)
+  (def i32 0) (def i64 1) (def f32 2) (def f64 3) (def v128 4)
   (sig kind-byte (Fn [Int] Unit))
   (defn kind-byte [k] (byte (- 0x7F k)))
 
@@ -81,7 +81,7 @@
     (let [i 0]
       (while (< i (Reader.count-of t))
         (let [m (Reader.piece-type t i) p (if (Type.is-large t) Type.ptr (Pointer.get Type.piece-type (+ (Pointer.get Type.first-piece t) i)))]
-          (do (add-kind (cond (= m Type.f32) f32 (= m Type.f64) f64 (and for-others (/= p Type.i64)) i32 i64)) (set! i (+ i 1)))))))
+          (do (add-kind (cond (= m Type.f32) f32 (= m Type.f64) f64 (= m Type.v128) v128 (and for-others (/= p Type.i64)) i32 i64)) (set! i (+ i 1)))))))
 
   ; The type of function s, from its first line: (%a: T, %b: T) -> (T) {, or (T, T) -> T for one that is somewhere else.
   (sig read-type (Fn [Int Bool] Int))
@@ -129,14 +129,14 @@
   (column local Int32 200000)         ; its number among those of its kind, or -1
   (column slot-at Int 30000)
   (def frame-size 0)
-  (def local-counts (static Int 4))
+  (def local-counts (static Int 5))
   (def frame-local 0) (def way-local 0) ; two more: where the slots are, and see `dispatch`
 
   (sig is-compare (Fn [Int] Bool))
   (defn is-compare [v] (or (is v Op.compare) (is v Op.fcompare)))
   (sig kind (Fn [Int] Int))
   (defn kind [v]
-    (cond (is-float v) (if (= (type v) Type.f32) f32 f64)
+    (cond (is-float v) (cond (= (type v) Type.f32) f32 (= (type v) Type.f64) f64 v128)
           (is-compare v) i32
           (in-no-block v) i64
           (= (type v) Type.i32) i32
@@ -179,7 +179,7 @@
           (set! i 0)
           (while (< i slots) (do (set-slot-at! i -1) (set! i (+ i 1))))
           (set! i 0)
-          (while (< i 4) (do (Pointer.set! local-counts i 0) (set! i (+ i 1))))
+          (while (< i 5) (do (Pointer.set! local-counts i 0) (set! i (+ i 1))))
           (set! frame-size 0)
           (set! frame-local (new-local i32)) (set! way-local (new-local i32))
           (each (fn [v b]
@@ -205,6 +205,7 @@
     (cond (= k i32) (do (byte 0x41) (signed (cast Int (cast Int32 n))))
           (= k i64) (do (byte 0x42) (signed n))
           (= k f32) (do (byte 0x43) (File.number n 4))
+          (= k v128) (LanesWasm.constant n)
           (do (byte 0x44) (File.number n 8))))
 
   ; Value v on the stack, as its own kind.
@@ -236,18 +237,24 @@
   (sig memory (Fn [Int Int Int] Unit))
   (defn memory [op bytes offset] (do (byte op) (unsigned (cond (= bytes 8) 3 (= bytes 4) 2 (= bytes 2) 1 0)) (unsigned offset)))
 
+  ; The 16 bytes of a vector. They can be anywhere, so this promises nothing about the address.
+  (sig large-memory (Fn [Int Int] Unit))
+  (defn large-memory [op offset] (do (LanesWasm.op op) (unsigned 0) (unsigned offset)))
+
   (sig load (Fn [Int] Unit))
   (defn load [v]
     (let [k (kind v) n (num v) offset (address (one v))]
+      (if (= k v128)
+        (large-memory 0 offset)
       (memory (cond (= k f32) 0x2A (= k f64) 0x2B
                     (= k i32) (cond (= n 1) 0x2D (= n 2) 0x2F 0x28)
-                    (cond (= n 1) 0x31 (= n 2) 0x33 (= n 4) 0x35 0x29)) n offset)))
+                    (cond (= n 1) 0x31 (= n 2) 0x33 (= n 4) 0x35 0x29)) n offset))))
   (sig store (Fn [Int] Unit))
   (defn store [v]
     (let [x (two v) n (num v) offset (address (one v))]
-      (if (is-float x)
-        (do (put x) (memory (if (= n 4) 0x38 0x39) n offset))
-        (do (put-as x (if (= n 8) i64 i32)) (memory (cond (= n 1) 0x3A (= n 2) 0x3B (= n 4) 0x36 0x37) n offset)))))
+      (cond (= n 16) (do (put x) (large-memory 11 offset))
+            (is-float x) (do (put x) (memory (if (= n 4) 0x38 0x39) n offset))
+            (do (put-as x (if (= n 8) i64 i32)) (memory (cond (= n 1) 0x3A (= n 2) 0x3B (= n 4) 0x36 0x37) n offset)))))
 
   ; The numbers of the instructions for an i64. Those for an i32 are the same distance below them.
   (sig two-code (Fn [Int] Int))
@@ -299,6 +306,7 @@
     (let [o (op v) t (type v) k (counts-as t) x (one v) y (two v)]
       (cond (or (= o Op.load) (= o Op.load-volatile)) (load v)
             (is-division v) (divide v k)
+            (= o Op.lanes) (LanesWasm.make v)
             (and (>= o Op.add) (<= o Op.sar)) (do (put-as x k) (put-as y k) (sized-code (two-code o) k))
             (= o Op.smax) (most v k Code.gt) (= o Op.smin) (most v k Code.lt) (= o Op.umax) (most v k Code.hi) (= o Op.umin) (most v k Code.lo)
             (= o Op.compare)
@@ -365,7 +373,7 @@
   (defn pointer-type [v]
     (let [from item-kinds i 0 n (num v)]
       (do (while (< i (size v)) (do (add-kind (let [x (nth v i)] (if (is-float x) (kind x) i64))) (set! i (+ i 1))))
-          (while (> n 0) (do (add-kind (bit-and n 3)) (set! n (bit-shift-right n 2))))
+          (while (> n 0) (do (add-kind (bit-and n 7)) (set! n (bit-shift-right n 3))))
           (end-type from (size v)))))
 
   ; The only instruction for `asm`: how the runtime gets memory. It gives -1 if there is no more.
@@ -522,8 +530,8 @@
       (do (plan)
           (look)
           (set! open 0)
-          (unsigned 4)
-          (while (< k 4) (do (unsigned (Pointer.get local-counts k)) (kind-byte k) (set! k (+ k 1))))
+          (unsigned 5)
+          (while (< k 5) (do (unsigned (Pointer.get local-counts k)) (kind-byte k) (set! k (+ k 1))))
           (enter)
           (if tangled (dispatch) (tree 0))
           (byte 0x00)                                                  ; nobody gets here, but a reader of the module cannot know

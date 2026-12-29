@@ -1,0 +1,326 @@
+; Vectors: what there is for them besides the operators, and the code for it.
+(defmodule Vectors
+  (use Tables Output Diagnostics Broken Nodes Source Numbers Types Facts Fixes Near Infer.Terms Infer.Errors
+       Gen.Instructions Gen.Ownership Gen.Expressions Gen.Data)
+  (private member-count member has-member member-is letter-type push-letter lane-limit emit-lanes emit-lane-shape emit-lanes-place
+           emit-init emit-shuffle vector-op)
+
+  ; An operation of vector type V is a function in the module of V: (Float32x4.sqrt v). Each has one type, that its
+  ; name says all of. So nothing is left to infer, and `slarp look` can tell what there is. Every one means the same
+  ; on all processors. What one of them lacks is made of what it has: see Native.Lanes.
+  ;
+  ; Below is a name, the types of what goes in, a dash and what comes out, and which vectors have it. In the types:
+  ; V  the vector itself         M  the mask with as many lanes    W  the vector with lanes that are twice as wide
+  ; L  a lane                    A  a reference to an array of those    B  Bytex16
+  ; #  the number of a lane, a literal    I  Int    T  Bool    U  Unit
+  ; l  an L for each lane        i  a # for each lane, that can also be one of a second vector
+  ; Which have it: a  all, m  masks, n  numbers, s  those with a sign, f  floats, w  those with a W, b  not Bytex16.
+  (def member-count 27)
+  (sig member (Fn [Int] (Ptr Byte)))
+  (defn member [i]
+    (cond (= i 0) "init l-V a"
+          (= i 1) "splat L-V a"
+          (= i 2) "load AI-V n"
+          (= i 3) "store! AIV-U n"
+          (= i 4) "lane V#-L a"
+          (= i 5) "set-lane V#L-V n"
+          (= i 6) "shuffle VVi-V n"
+          (= i 7) "eq VV-M n"
+          (= i 8) "ne VV-M n"
+          (= i 9) "lt VV-M n"
+          (= i 10) "le VV-M n"
+          (= i 11) "gt VV-M n"
+          (= i 12) "ge VV-M n"
+          (= i 13) "select MVV-V n"
+          (= i 14) "min VV-V n"
+          (= i 15) "max VV-V n"
+          (= i 16) "abs V-V s"
+          (= i 17) "sqrt V-V f"
+          (= i 18) "sum V-L n"
+          (= i 19) "low V-W w"
+          (= i 20) "high V-W w"
+          (= i 21) "narrow WW-V w"
+          (= i 22) "to-bytes V-B b"
+          (= i 23) "from-bytes B-V b"
+          (= i 24) "any V-T m"
+          (= i 25) "all V-T m"
+          "first V-I m"))
+
+  (sig has-member (Fn [Int (Ptr Byte)] Bool))
+  (defn has-member [v text]
+    (let [k (Pointer.get text (- (str-len text) 1)) lane (lane-of v)]
+      (cond (= k \a) true
+            (= k \m) (is-mask v)
+            (is-mask v) false
+            (= k \s) (or (floating lane) (signed-int lane))
+            (= k \f) (floating lane)
+            (= k \w) (/= (wider-vector v) 0)
+            (= k \b) (/= lane t-byte)
+            true)))
+
+  ; Does the text start with this piece of source, and then a space?
+  (sig member-is (Fn [(Ptr Byte) Int Int] Bool))
+  (defn member-is [text off len]
+    (and (< len (str-len text)) (and (= (Pointer.get text len) \space) (same-bytes (Pointer.add src off) text len))))
+
+  ; What symbol s means as V.name: V * 32 and the number of the member. 0 if it is no such thing.
+  (sig vector-member (Fn [Int] Int))
+  (defn vector-member [s]
+    (let [off (Pointer.get sym-off s) dot (last-dot s) v (if (> dot 0) (type-called off dot) 0) i 0 part (+ off (+ dot 1))]
+      (if (not (is-vector v))
+        0
+        (do (while (and (< i member-count)
+                        (not (and (member-is (member i) part (- (Pointer.get sym-len s) (+ dot 1))) (has-member v (member i)))))
+              (set! i (+ i 1)))
+            (if (= i member-count) 0 (+ (* v 32) i))))))
+
+  (sig letter-type (Fn [Int Byte] Int))
+  (defn letter-type [v c]
+    (cond (= c \V) v
+          (= c \M) (mask-of v)
+          (= c \W) (wider-vector v)
+          (or (= c \L) (= c \l)) (lane-of v)
+          (= c \A) (make-type ty-ref (make-type ty-array (lane-of v)))
+          (= c \B) (vector-with t-byte)
+          (= c \T) t-bool
+          (= c \U) t-unit
+          t-int))
+
+  (sig push-letter (Fn [Int Byte] Unit))
+  (defn push-letter [v c]
+    (let [t (letter-type v c) i (if (or (= c \l) (= c \i)) (lanes-of v) 1)]
+      (while (> i 0) (do (push-param t) (set! i (- i 1))))))
+
+  ; The type of member m, a function.
+  (sig vector-fn (Fn [Int] Int))
+  (defn vector-fn [m]
+    (let [v (/ m 32) text (member (mod m 32)) i 0 base param-count]
+      (do (while (/= (Pointer.get text i) \space) (set! i (+ i 1)))
+          (set! i (+ i 1))
+          (while (/= (Pointer.get text i) \-) (do (push-letter v (Pointer.get text i)) (set! i (+ i 1))))
+          (make-applied ty-fn base (letter-type v (Pointer.get text (+ i 1)))))))
+
+  ; The vector type that name s is, or is in the module of. Or 0.
+  (sig vector-in-name (Fn [Int] Int))
+  (defn vector-in-name [s]
+    (let [dot (last-dot s) v (type-called (Pointer.get sym-off s) (if (> dot 0) dot (Pointer.get sym-len s)))] (if (is-vector v) v 0)))
+
+  ; All that vector type v has.
+  (sig emit-members (Fn [Int] Unit))
+  (defn emit-members [v]
+    (let [i 0 n 0]
+      (do (emit (Pointer.get num-name v))
+          (emit " has")
+          (while (< i member-count)
+            (do (when (has-member v (member i))
+                  (do (set! n 0)
+                      (put \space)
+                      (while (/= (Pointer.get (member i) n) \space) (do (put (Pointer.get (member i) n)) (set! n (+ n 1))))))
+                (set! i (+ i 1))))
+          (emit (cond (is-mask v) ". Its operators are bit-and bit-or bit-xor bit-not"
+                      (floating (lane-of v)) ". Its operators are + - * /"
+                      ". Its operators are + - * bit-and bit-or bit-xor bit-not bit-shift-left bit-shift-right")))))
+
+  ; Call f with the type and the name of every member, as text that f has to intern or drop. See Near and Look.
+  (sig each-member (Fn [(Fn [Int Int Int] Unit)] Unit))
+  (defn each-member [f]
+    (let [v first-vector i 0 n 0]
+      (while (< v first-derived)
+        (do (when (has-member v (member i))
+              (let [off (text-begin) text (member i)]
+                (do (text-cstr (Pointer.get num-name v))
+                    (text-put \.)
+                    (set! n 0)
+                    (while (/= (Pointer.get text n) \space) (do (text-put (Pointer.get text n)) (set! n (+ n 1))))
+                    (f v off (- src-len off)))))
+            (set! i (+ i 1))
+            (when (= i member-count) (do (set! i 0) (set! v (+ v 1))))))))
+
+  ; ---------------------------------------------------------- lanes that have to be known
+
+  ; How many lanes there are to choose from for argument i of member m, or 0 if that is not a lane.
+  (sig lane-limit (Fn [Int Int] Int))
+  (defn lane-limit [m i]
+    (let [n (lanes-of (/ m 32)) k (mod m 32)]
+      (cond (and (= i 1) (or (= k 4) (= k 5))) n
+            (and (= k 6) (> i 1)) (* 2 n)
+            0)))
+
+  ; The number of a lane is part of the instruction. The first argument of n that should be one and is not is an error:
+  ; of inference, or `in-gen`.
+  (sig check-lanes (Fn [Int Int Int Bool] Unit))
+  (defn check-lanes [n m first in-gen]
+    (let [a first i 0]
+      (do (while (and (/= a 0) (or (= (lane-limit m i) 0)
+                                   (and (= (kind a) k-int) (and (>= (value a) 0) (< (value a) (lane-limit m i))))))
+            (do (set! a (next a)) (set! i (+ i 1))))
+          (when (and (/= a 0) (or in-gen (ierr n)))
+            (do (when in-gen (error-begin (line-of n)))
+                (emit "a lane has to be a literal from 0 to ") (emit-int (- (lane-limit m i) 1))
+                (note-form n)
+                (when (= n at-node) (set! at-part a))
+                (when (/= (kind a) k-int) (fact "fix: store! the vector in an array, and take the element from there"))
+                (if in-gen (error-end) (ierr-end)))))))
+
+  ; ---------------------------------------------------------- operators
+
+  (sig shift-op (Fn [Int] Bool))
+  (defn shift-op [s] (or (sym-is s "bit-shift-left") (sym-is s "bit-shift-right")))
+
+  ; What is wrong with operator s on numbers of type t, or on vectors of them. Empty if nothing is.
+  (sig arith-problem (Fn [Int Int] (Ptr Byte)))
+  (defn arith-problem [s t]
+    (let [lane (if (is-vector t) (lane-of t) t)]
+      (cond (and (is-mask t) (not (and (bit-op s) (not (shift-op s))))) "a mask only has bit-and, bit-or, bit-xor and bit-not"
+            (and (sym-is s "mod") (floating lane)) "mod needs integers"
+            (and (bit-op s) (floating lane)) "bit operations need integers"
+            (and (is-vector t) (and (or (sym-is s "/") (sym-is s "mod")) (not (floating lane)))) "vectors of integers have no / and no mod"
+            "")))
+
+  ; Can the lanes of vector x become those of vector `to`?
+  (sig can-cast (Fn [Int Int] Bool))
+  (defn can-cast [x to]
+    (and (and (is-vector x) (is-vector to)) (and (= (lanes-of x) (lanes-of to)) (= (is-mask x) (is-mask to)))))
+
+  ; ---------------------------------------------------------- code
+
+  ; The lanes of v, as the back end calls them: f32x4, u8x16, and b32x4 for a mask.
+  (sig emit-lane-shape (Fn [Int] Unit))
+  (defn emit-lane-shape [v]
+    (do (if (is-mask v) (do (put \b) (emit-int (/ 128 (lanes-of v)))) (emit (Pointer.get num-suffix (lane-of v))))
+        (put \x)
+        (emit-int (lanes-of v))))
+
+  ; %v = lanes.name.f32x4 %a, %b, with the arguments that wait from index `base` on. The name ends at a space.
+  (sig emit-lanes (Fn [(Ptr Byte) Int Int Int] Int))
+  (defn emit-lanes [name v result base]
+    (let [r (fresh result) i 0]
+      (do (emit "lanes.")
+          (while (and (/= (Pointer.get name i) \space) (/= (Pointer.get name i) (Int.to-byte 0)))
+            (do (put (Pointer.get name i)) (set! i (+ i 1))))
+          (put \.)
+          (emit-lane-shape v)
+          (set! i base)
+          (while (< i arg-count)
+            (do (emit (if (= i base) " " ", ")) (emit-val (Pointer.get arg-val i)) (set! i (+ i 1))))
+          (put \newline)
+          r)))
+
+  ; The same for one operation on x and maybe y, that is not what a member or an operator of the program is called.
+  (sig emit-lane (Fn [(Ptr Byte) Int Int Int Int] Int))
+  (defn emit-lane [name v result x y]
+    (let [base arg-count]
+      (do (push-arg x 0)
+          (when (/= y 0) (push-arg y 0))
+          (let [r (emit-lanes name v result base)] (do (set! arg-count base) r)))))
+
+  ; Lane i of x, a value of vector type v.
+  (sig emit-lane-of (Fn [Int Int Int] Int))
+  (defn emit-lane-of [x v i]
+    (let [r (fresh (lane-of v))]
+      (do (emit "lanes.lane.") (emit-lane-shape v) (emit " [") (emit-int i) (emit "] ") (emit-val x) (put \newline) r)))
+
+  ; Operator s on two vectors of type v, or the shift of one.
+  (sig gen-vector-arith (Fn [Int Int Int Int] Int))
+  (defn gen-vector-arith [s v x y]
+    (emit-lane (cond (sym-is s "+") "add" (sym-is s "-") "sub" (sym-is s "*") "mul" (sym-is s "/") "div"
+                     (sym-is s "bit-and") "and" (sym-is s "bit-or") "or" (sym-is s "bit-xor") "xor"
+                     (sym-is s "bit-shift-left") "shl" "shr")
+               v v x
+               (if (shift-op s) (emit-binary t-int "arith.andi" "" y (emit-const t-int (- (/ 128 (lanes-of v)) 1))) y)))
+
+  ; The lanes of x, one by one, as the numbers of vector `to`.
+  (sig gen-vector-cast (Fn [Int Int Int] Int))
+  (defn gen-vector-cast [n x to]
+    (let [from (type-of x)]
+      (cond (not (can-cast from to)) (do (error-begin (line-of n)) (emit-cast-error n from to) (error-end) 0)
+            (= from to) x
+            (let [r (fresh to)]
+              (do (emit "lanes.cast.") (emit-lane-shape to) (put \.) (emit-lane-shape from) (put \space) (emit-val x) (put \newline)
+                  r)))))
+
+  ; Where in memory lanes from element i on are, all of them in the array that r refers to.
+  (sig emit-lanes-place (Fn [Int Int Int Int] Int))
+  (defn emit-lanes-place [n r i v]
+    (let [more (emit-const t-int (- (lanes-of v) 1)) size (emit-size (lane-of v)) line (emit-const t-int (line-of n))
+          p (fresh (make-type ty-ptr v))]
+      (do (emit "func.call @\".lanes\"(") (emit-val r) (emit ", ") (emit-val i) (emit ", ") (emit-val more) (emit ", ")
+          (emit-val size) (emit ", ") (emit-val line) (emit ") : (ptr, i64, i64, i64, i64) -> ptr\n")
+          p)))
+
+  ; One value for each lane, from index `base` on in what waits.
+  (sig emit-init (Fn [Int Int] Int))
+  (defn emit-init [v base]
+    (let [x (emit-lane "splat" v v (Pointer.get arg-val base) 0) i 1]
+      (do (while (< i (lanes-of v))
+            (let [r (fresh v)]
+              (do (emit "lanes.set-lane.") (emit-lane-shape v) (emit " [") (emit-int i) (emit "] ") (emit-val x) (emit ", ")
+                  (emit-val (Pointer.get arg-val (+ base i))) (put \newline)
+                  (set! x r)
+                  (set! i (+ i 1)))))
+          x)))
+
+  ; a = two vectors and then the lanes to take: those of the second go on where the first ends.
+  (sig emit-shuffle (Fn [Int Int Int] Int))
+  (defn emit-shuffle [v a base]
+    (let [r (fresh v) lane (next (next a))]
+      (do (emit "lanes.shuffle.") (emit-lane-shape v) (emit " [")
+          (while (/= lane 0) (do (emit-int (value lane)) (set! lane (next lane)) (when (/= lane 0) (emit ", "))))
+          (emit "] ") (emit-val (Pointer.get arg-val base)) (emit ", ") (emit-val (Pointer.get arg-val (+ base 1))) (put \newline)
+          r)))
+
+  ; Member k of v, with its arguments waiting from index `base` on. a is the first of their nodes.
+  (sig vector-op (Fn [Int Int Int Int Int Int] Int))
+  (defn vector-op [n v k result a base]
+    (let [x (Pointer.get arg-val base) y (Pointer.get arg-val (+ base 1))]
+      (cond (= k 0) (emit-init v base)
+            (= k 2) (emit-load (emit-lanes-place n x y v) v)
+            (= k 3) (do (emit-store (Pointer.get arg-val (+ base 2)) (emit-lanes-place n x y v)) 0)
+            (= k 4) (emit-lane-of x v (value (next a)))
+            (= k 5)
+            (let [r (fresh v)]
+              (do (emit "lanes.set-lane.") (emit-lane-shape v) (emit " [") (emit-int (value (next a))) (emit "] ")
+                  (emit-val x) (emit ", ") (emit-val (Pointer.get arg-val (+ base 2))) (put \newline)
+                  r))
+            (= k 6) (emit-shuffle v a base)
+            (or (= k 22) (= k 23)) (emit-lane "same" v result x 0)
+            (emit-lanes (member k) v result base))))
+
+  ; (V.name a ...), where m says which that is.
+  (sig gen-vector (Fn [Int Int Int] Int))
+  (defn gen-vector [n m a]
+    (let [t (vector-fn m) base arg-count arg a]
+      (do (arity n (params-of t))
+          (check-lanes n m a true)
+          (while (/= arg 0)
+            (do (push-arg (gen-as arg (param-of t (- arg-count base)) n) arg) (set! arg (next arg))))
+          (let [r (vector-op n (/ m 32) (mod m 32) (ty-arg t) a base)] (do (set! arg-count base) r)))))
+
+  ; ---------------------------------------------------------- errors
+
+  ; (cast to x), where x is a `from`, and one of the two is a vector.
+  (sig emit-cast-error (Fn [Int Int Int] Unit))
+  (defn emit-cast-error [n from to]
+    (let [x (next (next (value n)))]
+      (do (emit "cannot cast to ") (emit-term to) (emit ", got ") (emit-term from)
+          (note-form n)
+          (cond (and (numeric from) (not (is-mask to)))
+                (do (fact "fix: ") (note-splat x to from))
+                (and (is-vector from) (= (wider-vector from) to))
+                (do (fact "fix: (") (emit-term from) (emit ".low v) for the first half of the lanes, and (") (emit-term from) (emit ".high v) for the others"))
+                (and (is-vector to) (= (wider-vector to) from))
+                (do (fact "fix: (") (emit-term to) (emit ".narrow a b), for the lanes of two of them"))
+                (and (is-vector from) (is-vector to))
+                (fact "a cast keeps the number of lanes, and a mask is no number")
+                ()))))
+
+  ; (V.splat x), with x a number of type t.
+  (sig note-splat (Fn [Int Int Int] Unit))
+  (defn note-splat [x v t]
+    (do (put \() (emit-term v) (emit ".splat ")
+        (if (and (= (kind x) k-int) (literal-fits (value x) (lane-of v)))
+          (emit-as (value x) (lane-of v))
+          (do (when (/= t (lane-of v)) (do (emit "(cast ") (emit-term (lane-of v)) (put \space)))
+              (emit-form x form-room)
+              (when (/= t (lane-of v)) (put \)))))
+        (put \)))))
