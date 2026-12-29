@@ -62,6 +62,7 @@ time, and only the steps that [matter for Slarp](os.md#without-llvm). Each is a 
 | Read a function: a graph of blocks, in which each value is made in one place | `text`, `types`, `constants`, `names`, `symbols`, `reader`, `graph` |
 | Make it smaller, a few rounds long | `shape`, `slots`, `simplify`, `tidy`, `loads`, `heap`, `inline`, `sweep`, `loops` |
 | Keep it, for the functions that call it | `library` |
+| Work on [vectors](#vectors) | `lanes`, and for the instructions of each processor `lanes-arm`, `lanes-x64` and `lanes-wasm` |
 | Choose instructions and registers | `chain`, `select`, `registers` |
 | Write them as numbers | `emit`, `code`. For an x86-64 `emit-x64`, with `x64` for how each instruction is written |
 | Take the text of `asm`, also as numbers | `assembler`, with `assembler-x64` for the instructions of an x86-64 |
@@ -86,6 +87,20 @@ fit in an instruction, which registers there are, and which of those a call chan
 - Windows passes arguments in other registers than Linux and macOS do, see `next-on-x64` in `registers`.
 
 `./nob.slarp speed` compares the back end with that of the bootstrap. Run it before and after a change, and keep a new step only if it helps each time.
+
+### Vectors
+
+`Vectors` in `src/compiler/` has a table of all functions of [vectors](vectors.md), with their types as letters. Inference, `gen`, `look` and the hints of an error read it, so a new one is a row there.
+It becomes a line such as `%7 = lanes.lt.f32x4 %5, %6`, on values of type `v128`.
+
+The back end has one operation for all of them, `Op.lanes`. What it does is a number: the operation, the shape of the lanes, and what is left, such as the number of a lane. `Native.Lanes` reads the line
+and makes operations of it that the processor has. So there it says what an x86-64 does without a multiplication of bytes, and which instruction does a shuffle. Constants are in one table,
+without doubles, and become the symbol `.vectors`. After that `lanes-arm`, `lanes-x64` and `lanes-wasm` only have to write one instruction for each.
+
+A vector is in a register for floats, so a value of 16 bytes can be there. Two things follow: it is saved on the stack as a whole, at an address that is a multiple of 16, and on ARM
+no register keeps it over a call, because a function only gives back the lower half of `v8` to `v15`.
+
+`tests/vectors.slarp` compares each operation, on many numbers and in all lanes, with the same thing done one by one. Run it for each processor after a change.
 
 ### The runtime
 

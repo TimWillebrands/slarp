@@ -121,6 +121,36 @@ do `bit-and`, `bit-or`, `bit-xor`, `bit-shift-left` and `bit-shift-right`. `bit-
 Use `(+ (cast Float64 n) 0.5)` to add half to an integer.
 [All widths and conversions](numbers.md).
 
+## Vectors
+
+`Float32x4` holds four `Float32`, in one register. `Bytex16`, `Int32x4`, `Float64x2` and [the others](vectors.md#the-types) work the same.
+
+```clojure
+(include "std.slarp")
+
+(defn scale! [xs by]                       ; every element times `by`, in place
+  (let [i 0 n (Array.length xs) all (Float32x4.splat by)] ; by, by, by, by
+    (do (while (<= (+ i 4) n)
+          (do (Float32x4.store! xs i (* (Float32x4.load xs i) all))
+              (set! i (+ i 4))))
+        (while (< i n)                     ; the rest, one by one
+          (do (Array.aset! xs i (* @(Array.nth xs i) by)) (set! i (+ i 1)))))))
+
+(defn main []
+  (let [xs [1f32 2f32 3f32 4f32 5f32] v (Int32x4.init 1i32 -2i32 3i32 -4i32)]
+    (do (scale! &xs 2f32)
+        (println-show &xs)
+        (println-show (Int32x4.lt v (Int32x4.splat 0i32)))       ; a mask, a Bool for each lane
+        (println-show (Boolx4.any (Int32x4.gt v (Int32x4.splat 5i32)))) ; one Bool, for an if
+        0)))
+```
+
+```text
+[2.0 4.0 6.0 8.0 10.0]
+(Boolx4 false true false true)
+false
+```
+
 ## Hardware and C
 
 ```clojure
@@ -170,6 +200,9 @@ Use `(+ (cast Float64 n) 0.5)` to add half to an integer.
 | `(= p q)` with pointers | `(Pointer.eq p q)`, `(Pointer.null? p)` | `=` is for numbers and `Bool` |
 | `(- x)` | `(- 0 x)` for `Int`, `(- 0.0 x)` for `Float64` | `-` takes two arguments of the same type |
 | `(+ 2u16 1)` | `(+ 2u16 1u16)` | A plain `1` is an `Int` |
+| `(* v 2)` with `v` a `Float32x4` | `(* v (Float32x4.splat 2f32))` | Both sides are vectors |
+| `(< v w)`, `(if (= v w) ...)` with vectors | `(Float32x4.lt v w)`, `(if (Boolx4.all (Float32x4.eq v w)) ...)` | Each lane has its own answer. `=` and `if` have one |
+| `(Float32x4.lane v i)` | `(Float32x4.store! &xs 0 v)`, then `(Array.nth &xs i)` | The number of a lane is a literal |
 | `(Pointer.get p 0)` in a loop that waits for a device | `(Pointer.get-volatile p 0)` | The compiler reads it once, and then knows the answer |
 | `(export f)` for `(defn f [x] x)` | A `sig` for `f` | C needs one type |
 | `(print-float 1.5f32)` | `(print-float (cast Float64 1.5f32))` | `print-float` takes a `Float64` |

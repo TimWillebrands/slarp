@@ -233,6 +233,17 @@ theorem check_static {e : Expr} : ∀ {args : List Range} {Γ : Env} {τ : Ty} {
     obtain ⟨w, x, b, p⟩ := iha ha wf
     obtain ⟨w', x', b', p'⟩ := ihb hb w
     exact ⟨w', x.trans x', rfl, fun _ _ => rfl⟩
+  case splat a ih | sum a ih =>
+    obtain ⟨σ, ρ', Γ', ha, -, -, h⟩ := h
+    simp only [pure_ok] at h; cases h
+    obtain ⟨w, x, b, p⟩ := ih ha wf
+    exact ⟨w, x, rfl, fun _ _ => rfl⟩
+  case load a b iha ihb =>
+    obtain ⟨σ, ρ₁, Γ₁, ha, -, -, σ', ρ₂, Γ₂, hb, -, -, h⟩ := h
+    simp only [pure_ok] at h; cases h
+    obtain ⟨w, x, b, p⟩ := iha ha wf
+    obtain ⟨w', x', b', p'⟩ := ihb hb w
+    exact ⟨w', x.trans x', rfl, fun _ _ => rfl⟩
   case lt a b iha ihb =>
     obtain ⟨σ, ρ₁, Γ₁, ha, σ', ρ₂, Γ₂, hb, -, -, -, -, h⟩ := h
     simp only [pure_ok] at h; cases h
@@ -289,6 +300,7 @@ def Holds (b : Base) (v : Val) : Prop :=
   | .int => ∃ n, v = .int n
   | .bool => ∃ x, v = .bool x
   | .arr => ∃ a, v = .arr (some a)
+  | .vec => ∃ p, v = .vec p
 
 /-- `v` is a reference to a `b` that is there, owned by a local in the range `ρ`. -/
 def Points (s : Stack) (h : Heap) (v : Val) (b : Base) (ρ : Range) : Prop :=
@@ -443,7 +455,7 @@ theorem Ok.find {Γ : Env} {s : Stack} {h : Heap} (o : Ok Γ s h) {x : String} {
 
 /-! ## Borrowed locals keep their value -/
 
-def kind : Val → Nat | .unit => 0 | .int _ => 1 | .bool _ => 2 | .arr _ => 3 | _ => 4
+def kind : Val → Nat | .unit => 0 | .int _ => 1 | .bool _ => 2 | .arr _ => 3 | .vec _ => 4 | _ => 5
 
 def Frozen (args : List Range) (s : Stack) (h : Heap) (s' : Stack) (h' : Heap) : Prop :=
   ∀ (i : Nat) (nm : Option String) (v : Val), s[i]? = some (nm, v) →
@@ -456,6 +468,7 @@ theorem Holds.kind {b : Base} {v w : Val} (h : Holds b v) (hk : kind w = kind v)
   · cases w <;> simp_all [Slarp.kind]
   · cases w <;> simp_all [Slarp.kind]
   · exact ⟨x, ha x rfl⟩
+  · cases w <;> simp_all [Slarp.kind]
 theorem Points.frozen {args : List Range} {s s' : Stack} {h h' : Heap} {v : Val} {b : Base} {ρ : Range}
     (p : Points s h v b ρ) (f : Frozen args s h s' h') (hr : ρ ∈ args) : Points s' h' v b ρ := by
   cases v <;> simp only [Points] at *
@@ -652,6 +665,12 @@ theorem deref_ok {F : Nat → Nat} {s : Stack} {h : Heap} {v : Val} {b : Base} {
     show Res.bind (.ok xs) _ = _
     simp [Res.bind, hj]
 
+theorem element_ok {xs : List Int} {j : Nat} (h : j < xs.length) : element xs j = .ok xs[j] := by
+  simp [element, h]
+theorem operand_ok {τ σ : Ty} (h : τ = operand τ σ) (h' : σ = operand τ σ) :
+    (τ = .int ∧ σ = .int) ∨ (τ = .vec ∧ σ = .vec) := by
+  rcases τ with _ | b | b <;> rcases σ with _ | c | c <;> (try cases b) <;> (try cases c) <;> simp [operand] at h h' ⊢
+
 /-! ## Soundness -/
 
 theorem lookup_name {x : String} {l : List (Option String)} {i : Nat} (h : lookup x l = some i) :
@@ -795,6 +814,7 @@ theorem sound (fuel : Nat) : ∀ {e : Expr} {args : List Range} {Γ : Env} {τ :
       dsimp only; rw [sat_bind]; simp only [getArr, sat_ok]; rw [sat_bind, hx, sat_ok]
       obtain ⟨b₂, e₂⟩ := alloc_ok xs b₁
       exact ⟨o₁.heap e₂, ⟨_, rfl⟩, b₂, f₁.trans (e₂.frozen _)⟩
+    · obtain ⟨k, rfl⟩ := hw; exact ⟨o₁, ⟨_, rfl⟩, b₁.keep fun _ => rfl, f₁⟩
   case new a =>
     obtain ⟨σ, ρ', Γ₁, ha, hc⟩ := hc
     split at hc <;> simp only [pure_ok, throw_ok] at hc
@@ -886,16 +906,54 @@ theorem sound (fuel : Nat) : ∀ {e : Expr} {args : List Range} {Γ : Env} {τ :
     · exact ⟨o₂, p.widen fun _ h => has_join (.inl h), b₂.keep p.own, f⟩
     · exact ⟨o₂, q.widen fun _ h => has_join (.inr h), b₂.keep q.own, f⟩
   case add a b =>
-    obtain ⟨σ, ρ₁, Γ₁, ha, σ', ρ₂, Γ₂, hb, -, rfl, -, rfl, hc⟩ := hc
+    obtain ⟨σ, ρ₁, Γ₁, ha, σ', ρ₂, Γ₂, hb, -, hσ, -, hσ', hc⟩ := hc
+    simp only [pure_ok] at hc; cases hc
+    have wf₁ := (check_static ha wf).1
+    -- Both sides are two numbers or two vectors.
+    rcases operand_ok hσ hσ' with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩
+    all_goals
+      rw [sat_bind]
+      refine (ih ha wf o bal).mono fun ⟨v, s₁, h₁⟩ ⟨o₁, t₁, b₁, f₁⟩ => ?_
+      obtain ⟨x, rfl⟩ := t₁
+      dsimp only; rw [sat_bind]
+      refine (ih hb wf₁ o₁ (b₁.free fun _ => rfl)).mono fun ⟨w, s₂, h₂⟩ ⟨o₂, t₂, b₂, f₂⟩ => ?_
+      obtain ⟨y, rfl⟩ := t₂
+      exact ⟨o₂, ⟨_, rfl⟩, b₂, f₁.trans f₂⟩
+  case splat a =>
+    obtain ⟨σ, ρ', Γ₁, ha, -, rfl, hc⟩ := hc
+    simp only [pure_ok] at hc; cases hc
+    rw [sat_bind]
+    refine (ih ha wf o bal).mono fun ⟨v, s₁, h₁⟩ ⟨o₁, t₁, b₁, f₁⟩ => ?_
+    obtain ⟨k, rfl⟩ := t₁
+    exact ⟨o₁, ⟨_, rfl⟩, b₁, f₁⟩
+  case sum a =>
+    obtain ⟨σ, ρ', Γ₁, ha, -, rfl, hc⟩ := hc
+    simp only [pure_ok] at hc; cases hc
+    rw [sat_bind]
+    refine (ih ha wf o bal).mono fun ⟨v, s₁, h₁⟩ ⟨o₁, t₁, b₁, f₁⟩ => ?_
+    obtain ⟨p, rfl⟩ := t₁
+    exact ⟨o₁, ⟨_, rfl⟩, b₁, f₁⟩
+  case load a b =>
+    obtain ⟨σ, ρ₁, Γ₁, ha, -, rfl, σ', ρ₂, Γ₂, hb, -, rfl, hc⟩ := hc
     simp only [pure_ok] at hc; cases hc
     have wf₁ := (check_static ha wf).1
     rw [sat_bind]
     refine (ih ha wf o bal).mono fun ⟨v, s₁, h₁⟩ ⟨o₁, t₁, b₁, f₁⟩ => ?_
-    obtain ⟨x, rfl⟩ := t₁
     dsimp only; rw [sat_bind]
-    refine (ih hb wf₁ o₁ (b₁.free fun _ => rfl)).mono fun ⟨w, s₂, h₂⟩ ⟨o₂, t₂, b₂, f₂⟩ => ?_
-    obtain ⟨y, rfl⟩ := t₂
-    exact ⟨o₂, ⟨_, rfl⟩, b₂, f₁.trans f₂⟩
+    refine (ih hb wf₁ o₁ (b₁.free (Points.own t₁))).mono fun ⟨w, s₂, h₂⟩ ⟨o₂, t₂, b₂, f₂⟩ => ?_
+    obtain ⟨k, rfl⟩ := t₂
+    have b₂ := b₂.free fun _ => rfl
+    have p := Points.frozen t₁ f₂ (by simp)
+    obtain ⟨w, hd, ⟨c, rfl⟩, hl⟩ := deref_ok p b₂
+    obtain ⟨xs, -, hx⟩ := block_sat (hl c rfl).1
+    dsimp only; rw [sat_bind]; simp only [getInt, sat_ok]
+    rw [sat_bind, hd, sat_ok, sat_bind]; simp only [getArr, sat_ok]; rw [sat_bind, hx, sat_ok]
+    split
+    · next hk =>
+      -- The check is about the last lane, and that is enough for the first.
+      rw [sat_bind, element_ok (by omega : k.toNat < xs.length), sat_ok, sat_bind, element_ok hk.2, sat_ok]
+      exact ⟨o₂, ⟨_, rfl⟩, b₂.keep fun _ => rfl, f₁.trans (f₂.mono fun _ h => List.mem_cons_of_mem _ h)⟩
+    · trivial
   case lt a b =>
     obtain ⟨σ, ρ₁, Γ₁, ha, σ', ρ₂, Γ₂, hb, -, hσ, -, rfl, hc⟩ := hc
     simp only [pure_ok] at hc; cases hc

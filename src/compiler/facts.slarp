@@ -1,10 +1,10 @@
 ; What the compiler knows about an error, on the lines below it: the form, the types, the way out.
 (defmodule Facts
   (use Tables Output Diagnostics Broken Nodes Linker Source Numbers Types Infer.Terms Infer.Functions Expand.State
-       Expand.Names Gen.Data Near Fixes)
-  (private form-stop emit-literal emit-char emit-quoted emit-seq is-own-form
+       Expand.Names Gen.Data Gen.Expressions Vectors Near Fixes)
+  (private form-stop emit-literal emit-char emit-quoted emit-seq is-own-form note-lanes
            emit-shape applied-self
-           emit-role may-call is-text literal-fits fix-literal fix-number fix-reference fix-lend fix-own note-type-fix fix-nested
+           emit-role may-call is-text fix-literal fix-number fix-reference fix-lend fix-own note-type-fix fix-nested
            note-count-fix emit-letters emit-origin is-other-branch)
 
   ; Everything here works from nodes and types, and only when there is an error: a program that
@@ -238,7 +238,8 @@
   (sig global-term (Fn [Int] Int))
   (defn global-term [s]
     (let [i (Pointer.get sym-fn s) k (Pointer.get sym-kind s)]
-      (cond (= k g-none) (member-term s)
+      (cond (and (= k g-none) (/= (vector-member s) 0)) (vector-fn (vector-member s))
+            (= k g-none) (member-term s)
             (or (/= k g-fn) (= i 0)) (Pointer.get sym-type s)
             (or (= (Pointer.get fn-state i) 0) (Pointer.get fn-lost i)) 0
             (Pointer.get fn-scheme i))))
@@ -380,7 +381,8 @@
                     (do (emit ", with its sig at ") (emit-place (Pointer.get sym-line f))))))
             (sym-is s "fn") (emit "the result of this fn")
             (do (emit "argument ") (emit-int i) (emit " of ") (emit-sym s)
-                (cond (or (cstr-is text "(Fn [a a] a)") (cstr-is text "(Fn [a a] Bool)"))
+                (cond (and (shift-op s) (= i 2)) (emit ", the number of bits: of the type of the first, or an Int for all lanes of a vector")
+                      (or (cstr-is text "(Fn [a a] a)") (cstr-is text "(Fn [a a] Bool)"))
                       (emit ", which takes two of one type")
                       (and (or (> (last-dot s) 0) (= (Pointer.get sym-kind s) g-fn)) (= (binder-of n s) 0)) ; a local hides a function
                       (let [mark body-len]
@@ -405,10 +407,13 @@
   (sig fix-literal (Fn [Int Int] Unit))
   (defn fix-literal [a t]
     (when (literal-fits (value a) t)
-      (do (fact "fix: ")
-          (emit-int (value a))
-          (when (floating t) (emit ".0"))
-          (when (/= t t-f64) (emit (Pointer.get num-suffix t))))))
+      (do (fact "fix: ") (emit-as (value a) t))))
+  ; x as a literal of type t. An Int has no suffix.
+  (sig emit-as (Fn [Int Int] Unit))
+  (defn emit-as [x t]
+    (do (emit-int x)
+        (when (floating t) (emit ".0"))
+        (when (and (/= t t-f64) (/= t t-int)) (emit (Pointer.get num-suffix t)))))
 
   ; Number a of type `got` as a `want`. A literal that would not be the same number after a cast is
   ; left alone.
@@ -472,6 +477,7 @@
                 (emit "(String.print ") (when (= got text) (put \&)) (emit-form a form-room) (put \))
                 (when (node-is head "println") (emit " (println \"\"))")))
             (/= (= (tm-kind-of got) ty-ref) (= (tm-kind-of want) ty-ref)) (fix-reference a got want)
+            (or (is-vector got) (is-vector want)) (note-lanes a got want test)
             (and (numeric got) (numeric want))
             (fix-number a got want)
             (and test (and (numeric got) (= want t-bool)))
@@ -479,6 +485,15 @@
                 (when (and (/= got t-int) (/= got t-f64)) (emit (Pointer.get num-suffix got)))
                 (put \)))
             ())))
+
+  ; The same if one of the two is a vector: a number for all lanes, or a mask where one Bool is wanted.
+  (sig note-lanes (Fn [Int Int Int Bool] Unit))
+  (defn note-lanes [a got want test]
+    (cond (and (is-vector want) (or (= got (lane-of want)) (and (numeric got) (and (= (kind a) k-int) (not (is-mask want))))))
+          (do (fact "fix: ") (note-splat a want got))
+          (and (is-mask got) (= want t-bool))
+          (do (fact "fix: (") (emit-term got) (emit ".any ") (emit-form a form-room) (emit "), or .all"))
+          ()))
 
   ; Part i of n is a `got`, and the branches before it are a `want`. Is that what is wrong, because the
   ; place of n wants what this one is?
@@ -529,6 +544,11 @@
                      (and (and (by-hand n) (is-text got inner)) (may-call n "String.=")))
                 (fact (if (node-is head "=") "fix: (String.= a b), with two references to a (Array Byte)"
                         "fix: (not (String.= a b)), with two references to a (Array Byte)"))
+                (and (is-vector got) (not (is-mask got)))
+                (let [op (cond (node-is head "=") ".eq a b)" (node-is head "/=") ".ne a b)" (node-is head "<") ".lt a b)"
+                               (node-is head "<=") ".le a b)" (node-is head ">") ".gt a b)" (node-is head ">=") ".ge a b)" "")]
+                  (when (/= (str-len op) 0)
+                    (do (fact "fix: (") (emit-term got) (emit op) (emit ", a Bool for each lane"))))
                 (= inner 0) ()
                 (or (and (/= k 0) (= (tm-kind-of inner) k)) (and (= k 0) (or (numeric inner) (= inner t-bool))))
                 (fix-own (place-of last inner) inner)

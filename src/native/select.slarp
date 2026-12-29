@@ -7,6 +7,7 @@
 ;   of a load or a store           0 one + aux, 1 one + three shifted by aux, 2 slot `spot` + aux, 3 symbol `spot` + aux
 ;   of a branch                    0 one is not 0, 1 the flags say num, 2 bit aux of one is set, 3 one is 0, 4 bit aux is not set
 ;   of a choice                    0 one is not 0, 1 the flags say num
+;   of a shift of lanes            0 by two, 1 by the number aux
 ; An x86-64 has less of the first kind: a register that is shifted only as a part of an address, by at most 3, and none with its sign. It
 ; has larger numbers, and those also for what a store writes, but no register that is zero.
 (defmodule Native.Select
@@ -33,7 +34,8 @@
 
   ; Can a load of this size add i to the address: a register, shifted by the size or not at all?
   (sig shift-of (Fn [Int Int] Int))
-  (defn shift-of [i bytes] (if (and (is-by i Op.shl) (= (bit-shift-left 1 (num (two i))) bytes)) (num (two i)) 0))
+  (defn shift-of [i bytes]
+    (if (all-of (is-by i Op.shl) (= (bit-shift-left 1 (num (two i))) bytes) (or (< bytes 16) (not (Image.is-x64)))) (num (two i)) 0))
 
   (sig find-addresses (Fn [] Unit))
   (defn find-addresses []
@@ -236,12 +238,13 @@
   (sig fits-behind (Fn [Int Int] Bool))
   (defn fits-behind [n bytes] (any-of (and (Image.is-x64) (X64.in-half n)) (and (>= n -256) (< n 256)) (all-of (>= n 0) (< n (* 4096 bytes)) (= (bit-and n (- bytes 1)) 0))))
 
+  ; On ARM a symbol goes in the load itself, except for a vector: nothing says that its address is a multiple of 16.
   (sig address (Fn [Int] Unit))
   (defn address [v]
     (let [a (one v) with-number (is-by a Op.add) base (if with-number (one a) a) n (if with-number (num (two a)) 0) bytes (num v)
           to (fn [f s k] (do (use a -1) (set-one! v -1) (set-form! v f) (set-spot! v s) (set-aux! v k)))]
       (cond (is base Op.slot) (to 2 (num base) n)
-            (all-of (is base Op.symbol) (>= n 0) (if (Image.is-x64) (< n 0x10000000) (= (bit-and n (- bytes 1)) 0))) (to 3 (num base) n)
+            (all-of (is base Op.symbol) (>= n 0) (if (Image.is-x64) (< n 0x10000000) (and (= (bit-and n (- bytes 1)) 0) (< bytes 16)))) (to 3 (num base) n)
             (and with-number (fits-behind n bytes)) (do (use base 1) (use a -1) (set-one! v base) (set-aux! v n) (first-in-register v))
             (all-of (is a Op.add) (not with-number) (= (in-memory-only a) 1))
             (let [k (shift-of (two a) bytes) i (if (> k 0) (one (two a)) (two a))]
@@ -255,16 +258,26 @@
   (defn write [v]
     (let [x (two v)]
       (do (address v)
-          (when (and (is-number x) (is-float x))                       ; the bits are the same in the other registers
+          (when (all-of (is-number x) (is-float x) (< (num v) 16))     ; the bits are the same in the other registers
             (let [n (used-number (num x))] (do (use x -1) (set-two! v n) (set-type! v (if (= (num v) 8) Type.i64 Type.i32)))))
           (let [y (two v)]
-            (when (not (all-of (Image.is-x64) (is-number y) (or (< (num v) 8) (X64.in-half (num y))))) (set-two! v (or-zero v y)))))))
+            (when (not (all-of (Image.is-x64) (is-number y) (< (num v) 16) (or (< (num v) 8) (X64.in-half (num y))))) (set-two! v (or-zero v y)))))))
 
+
+  (sig lanes (Fn [Int] Unit))
+  (defn lanes [v]
+    (let [c (Lanes.code v)]
+      (do (if (all-of (>= c Lane.shl) (<= c Lane.sar) (is-number (two v)))
+            (second-number v (num (two v)))
+            (do (when (>= (three v) 0) (set-three! v (in-register v (three v))))
+                (when (>= (two v) 0) (set-two! v (in-register v (two v))))))
+          (first-in-register v))))
 
   (sig instruction (Fn [Int] Unit))
   (defn instruction [v]
     (let [o (op v)]
       (cond (or (= o Op.add) (= o Op.sub)) (sum v)
+            (= o Op.lanes) (lanes v)
             (any-of (= o Op.and-op) (= o Op.or-op) (= o Op.xor)) (logic v)
             (any-of (= o Op.shl) (= o Op.shr) (= o Op.sar)) (shift v)
             (= o Op.mul) (product v)

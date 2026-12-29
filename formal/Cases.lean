@@ -19,6 +19,9 @@ def Slarp.Expr.show : Expr → String
   | .least a b => s!"(least {a.show} {b.show})"
   | .add a b => s!"(+ {a.show} {b.show})"
   | .lt a b => s!"(< {a.show} {b.show})"
+  | .splat a => s!"(Intx2.splat {a.show})"
+  | .load a b => s!"(Intx2.load {a.show} {b.show})"
+  | .sum a => s!"(Intx2.sum {a.show})"
   | .letE x a b => s!"(let [{x} {a.show}] {b.show})"
   | .seq a b => s!"(do {a.show} {b.show})"
   | .set x a => s!"(set! {x} {a.show})"
@@ -39,7 +42,7 @@ abbrev Scope := List (String × Ty)
 
 /-- A program of roughly type `τ`. Moves and borrows are up to chance, types rarely wrong. -/
 partial def gen (size : Nat) (Γ : Scope) (τ : Ty) : Gen Expr := do
-  let τ ← if (← below 60) = 0 then pick [.unit, .int, .bool, .arr, .ref .int, .ref .arr] else pure τ
+  let τ ← if (← below 60) = 0 then pick [.unit, .int, .bool, .arr, .vec, .ref .int, .ref .arr, .ref .vec] else pure τ
   let vars := (Γ.filter (·.2 = τ)).map (·.1)
   let sub := gen (size - 1 - (← below 2))
   if size = 0 || (vars ≠ [] && (← below 4) = 0) then
@@ -48,18 +51,20 @@ partial def gen (size : Nat) (Γ : Scope) (τ : Ty) : Gen Expr := do
     | .base .int => return .num (← below 4)
     | .base .bool => return .bool ((← below 2) = 0)
     | .base .arr => return .new (.num (← below 4))
+    | .base .vec => return .splat (.num (← below 4))
     | .unit => return .loop (.bool false) (.num 0)
     | .ref b => borrow b Γ (gen 0)
   else
     let name := s!"v{← below 4}"
-    let any : Gen Ty := pick [.int, .bool, .arr, .arr, .arr, .ref .int, .ref .int, .ref .arr, .ref .arr]
+    let any : Gen Ty := pick [.int, .bool, .arr, .arr, .arr, .ref .int, .ref .int, .ref .arr, .ref .arr, .vec, .ref .vec]
     match ← below 14 with
     | 0 | 1 | 2 | 3 => let σ ← any; return .letE name (← sub Γ σ) (← sub ((name, σ) :: Γ) τ)
     | 4 | 5 => return .seq (← sub Γ (← pick [.unit, .unit, .int, .arr])) (← sub Γ τ)
     | 6 => return .ite (← sub Γ .bool) (← sub Γ τ) (← sub Γ τ)
     | _ =>
       match τ with
-      | .base .int => match ← below 5 with
+      | .base .int => match ← below 6 with
+        | 5 => return .sum (← sub Γ .vec)
         | 0 => return .add (← sub Γ .int) (← sub Γ .int)
         | 1 => return .eat (← sub Γ .arr)
         | 2 => return .len (← sub Γ (.ref .arr))
@@ -69,6 +74,11 @@ partial def gen (size : Nat) (Γ : Scope) (τ : Ty) : Gen Expr := do
         | 0 => return .new (← sub Γ .int)
         | 1 => return .copy (← sub Γ (.ref .arr))
         | _ => return .push (← sub Γ .arr) (← sub Γ .int)
+      | .base .vec => match ← below 6 with
+        | 0 => return .splat (← sub Γ .int)
+        | 1 => return .add (← sub Γ .vec) (← sub Γ .vec)
+        | 2 => return .copy (← sub Γ (.ref .vec))
+        | _ => return .load (← sub Γ (.ref .arr)) (← if (← below 4) = 0 then sub Γ .int else pure (.num 0))
       | .ref .int => match ← below 4 with
         | 0 => borrow .int Γ sub
         | 1 => return .least (← sub Γ (.ref .int)) (← sub Γ (.ref .int))

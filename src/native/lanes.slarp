@@ -1,0 +1,486 @@
+; Vectors: 16 bytes in a register for floats, that an instruction sees as 2 to 16 lanes. The compiler writes what a program
+; asks for as `lanes.add.f32x4 %a, %b`, and that means the same on every processor. What one of them lacks is made here of what it
+; has, so the steps after this only see instructions that are there.
+;
+; All of them are an Op.lanes in the graph. Its num has the code from Native.Lane, 256 times the shape, and 65536 times a
+; number that goes with it.
+(defmodule Native.Lane
+  (def splat 1)                        ; a number in every lane
+  (def lane 2) (def set-lane 3)        ; one lane out, or two in lane `more` of one
+  (def add 4) (def sub 5) (def mul 6) (def div 7)
+  (def and-op 8) (def or-op 9) (def xor 10)
+  (def eq 11) (def gt 12) (def ge 13)  ; all ones where it holds. Only whole numbers have gt and ge,
+  (def lt 14) (def le 15)              ; and only floats have these
+  (def least 16) (def most 17)         ; for floats a if a < b, or else b, and the same with >
+  (def abs 18) (def sqrt 19)
+  (def select 20)                      ; two where one has ones, or else three
+  (def shl 21) (def shr 22) (def sar 23) ; by the whole number two
+  (def low 24) (def high 25)           ; half of the lanes, twice as wide
+  (def halve 26)                       ; two f64 as f32, in the first two lanes, with zeroes behind them
+  (def to-float 27) (def to-whole 28)  ; the shape is that of the whole numbers. On an x86-64 what does not fit is the lowest number
+  (def shuffle 29)                     ; any 16 bytes of one and two. `more` is the constant that says which
+  (def swizzle 30)                     ; the bytes of one that two says, and 0 for 128
+  (def zip-low 31) (def zip-high 32)   ; the lanes of the first or the last halves, in turns
+  (def even 33) (def odd 34)           ; lanes 0, 2, 4 of one and then of two, or 1, 3, 5
+  (def behind 35)                      ; the 16 bytes from byte `more` on of one with two behind it
+  (def repeat 36)                      ; lane `more` everywhere
+  (def turn 37)                        ; the lanes the other way around in each group of 2 to the power `more` bytes
+  (def pick 38)                        ; four times two bits: which 32 bits of one
+  (def pick-two 39)                    ; and here the last two of them are of two
+  (def across 40)                      ; the sum of all lanes, as a whole number
+  (def marks 41)                       ; of a mask, 1 bit for each byte, or 4 on ARM
+  (def zeroes 42))                     ; how many zeroes a whole number, that is not 0, ends with. On ARM also of 0
+
+(defmodule Native.Lanes
+  (use Text)
+  (use Graph)
+
+  ; ---- shapes: 0 to 3 for lanes of 1, 2, 4 or 8 bytes, and 4 more for whole numbers with a sign or 8 for floats
+
+  (sig code (Fn [Int] Int))
+  (defn code [v] (bit-and (num v) 255))
+  (sig shape (Fn [Int] Int))
+  (defn shape [v] (bit-and (bit-shift-right (num v) 8) 255))
+  (sig more (Fn [Int] Int))
+  (defn more [v] (bit-shift-right (num v) 16))
+
+  (sig width (Fn [Int] Int))
+  (defn width [s] (bit-and s 3))
+  (sig bytes (Fn [Int] Int))
+  (defn bytes [s] (bit-shift-left 1 (bit-and s 3)))
+  (sig has-floats (Fn [Int] Bool))
+  (defn has-floats [s] (>= s 8))
+  (sig has-sign (Fn [Int] Bool))
+  (defn has-sign [s] (= (bit-and s 12) 4))
+  ; What a lane is outside a vector.
+  (sig lane-type (Fn [Int] Int))
+  (defn lane-type [s] (cond (= s 10) Type.f32 (= s 11) Type.f64 (= (width s) 3) Type.i64 Type.i32))
+
+  (sig is-code (Fn [Int Int] Bool))
+  (defn is-code [v c] (and (is v Op.lanes) (= (code v) c)))
+
+  ; What this processor has.
+  (sig is-wasm (Fn [] Bool))
+  (defn is-wasm [] (= Image.target Image.wasm))
+  (sig is-arm (Fn [] Bool))
+  (defn is-arm [] (not (or (Image.is-x64) (is-wasm))))
+
+  ; ---- constants: the num of one is its place in this table. The first is all zeroes
+
+  (def most-constants 65536)
+  (column low-half Int 65536)
+  (column high-half Int 65536)
+  (column pool-place Int32 65536)      ; 1 + where it is in the constants of the program, or 0
+  (column bucket Int32 65536)          ; 1 + the last constant with this hash
+  (column chain Int32 65536)
+  (def constants 0)
+  (sig hash-of (Fn [Int Int] Int))
+  (defn hash-of [a b] (let [h (+ (* a 31) b)] (bit-and (bit-xor h (bit-xor (bit-shift-right h 17) (bit-shift-right h 40))) 65535)))
+  (sig place-of (Fn [Int Int] Int))
+  (defn place-of [a b]
+    (let [h (hash-of a b) i (- (bucket h) 1)]
+      (do (while (and (>= i 0) (not (and (= (low-half i) a) (= (high-half i) b)))) (set! i (- (chain i) 1)))
+          (if (>= i 0)
+            i
+            (do (check-room constants most-constants)
+                (set-low-half! constants a) (set-high-half! constants b)
+                (set-chain! constants (bucket h))
+                (set! constants (+ constants 1))
+                (set-bucket! h constants)
+                (- constants 1))))))
+  (sig constant (Fn [Int Int] Int))
+  (defn constant [a b] (do (when (= constants 0) (place-of 0 0)) (float-number Type.v128 (place-of a b))))
+  ; Byte i of the constant at n.
+  (sig byte-of (Fn [Int Int] Int))
+  (defn byte-of [n i] (bit-and (bit-shift-right (if (< i 8) (low-half n) (high-half n)) (* 8 (bit-and i 7))) 255))
+  ; The lowest bits of n in every lane.
+  (sig filled (Fn [Int Int] Int))
+  (defn filled [s n]
+    (let [x n i (* 8 (bytes s))]
+      (do (when (< i 64) (set! x (bit-and x (- (bit-shift-left 1 i) 1))))
+          (while (< i 64) (do (set! x (bit-or x (bit-shift-left x i))) (set! i (* 2 i))))
+          x)))
+  (sig every (Fn [Int Int] Int))
+  (defn every [s n] (let [x (filled s n)] (constant x x)))
+  (sig is-constant (Fn [Int Int Int] Bool))
+  (defn is-constant [v a b] (all-of (is-number v) (= (type v) Type.v128) (= (low-half (num v)) a) (= (high-half (num v)) b)))
+
+  ; Where constant n is among those of the program, at a multiple of 16.
+  (sig in-pool (Fn [Int] Int))
+  (defn in-pool [n]
+    (do (when (= (pool-place n) 0)
+          (let [i 0]
+            (do (while (/= (bit-and Parts.constants-len 15) 0) (Parts.put-constant 0u8))
+                (set-pool-place! n (+ Parts.constants-len 1))
+                (while (< i 16) (do (Parts.put-constant (cast Byte (byte-of n i))) (set! i (+ i 1)))))))
+        (- (pool-place n) 1)))
+
+  ; ---- new instructions, at the end of what the reader has
+
+  (sig numbered (Fn [Int Int Int] Int))
+  (defn numbered [c s n] (+ c (+ (* 256 s) (* 65536 n))))
+  (sig make (Fn [Int Int Int Int] Int))
+  (defn make [c s x y] (Reader.make Op.lanes Type.v128 x y (numbered c s 0)))
+  (sig make-with (Fn [Int Int Int Int Int] Int))
+  (defn make-with [c s x y n] (Reader.make Op.lanes Type.v128 x y (numbered c s n)))
+  (sig scalar (Fn [Int Int Int Int] Int))
+  (defn scalar [o t x y] (Reader.make o t x y 0))
+
+  ; Operations that mean the same with a sign and without have the shape without: then equal things are seen to be equal.
+  (sig plain (Fn [Int] Int))
+  (defn plain [s] (if (has-floats s) s (width s)))
+  (sig both (Fn [Int Int Int] Int))
+  (defn both [x c y] (make c 0 x y))
+  (sig opposite (Fn [Int] Int))
+  (defn opposite [x] (both x Lane.xor (constant -1 -1)))
+  (sig lane-of (Fn [Int Int Int] Int))
+  (defn lane-of [s x i] (Reader.make Op.lanes (lane-type s) x -1 (numbered Lane.lane (plain s) i)))
+  (sig splat (Fn [Int Int] Int))
+  (defn splat [s x] (if (is-number x) (every s (num x)) (make Lane.splat (plain s) x -1)))
+  (sig with-lane (Fn [Int Int Int Int] Int))
+  (defn with-lane [s x i y] (make-with Lane.set-lane (plain s) x y i))
+  ; Two lanes of 8 bytes, each made by itself.
+  (sig one-by-one (Fn [Int (Fn [Int] Int)] Int))
+  (defn one-by-one [s f] (let [a (f 0) b (f 1)] (with-lane s (splat s a) 1 b)))
+
+  ; ---- any 16 bytes of two vectors, by the numbers in `pattern`
+
+  (def pattern (static Int 16))
+  (sig follows (Fn [Bool (Fn [Int] Int)] Bool))
+  (defn follows [single f]
+    (let [i 0 fine true]
+      (do (while (and fine (< i 16)) (do (set! fine (= (Pointer.get pattern i) (bit-and (f i) (if single 15 31)))) (set! i (+ i 1)))) fine)))
+  (sig fill (Fn [(Fn [Int] Int)] Unit))
+  (defn fill [f] (let [i 0] (while (< i 16) (do (Pointer.set! pattern i (f i)) (set! i (+ i 1))))))
+  ; Part of `pattern` as a constant: what f makes of each.
+  (sig pattern-constant (Fn [(Fn [Int] Int)] Int))
+  (defn pattern-constant [f]
+    (let [i 7 a 0 b 0]
+      (do (while (>= i 0)
+            (do (set! a (bit-or (bit-shift-left a 8) (f (Pointer.get pattern i))))
+                (set! b (bit-or (bit-shift-left b 8) (f (Pointer.get pattern (+ i 8)))))
+                (set! i (- i 1))))
+          (constant a b))))
+
+  (sig arrange (Fn [Int Int] Int))
+  (defn arrange [a b]
+    (let [i 0 of-a 0 of-b 0]
+      (do (while (< i 16)
+            (do (when (= a b) (Pointer.set! pattern i (bit-and (Pointer.get pattern i) 15)))
+                (if (< (Pointer.get pattern i) 16) (set! of-a 1) (set! of-b 1))
+                (set! i (+ i 1))))
+          (cond (= of-b 0) (arrange-one a)
+                (= of-a 0) (do (fill (fn [i] (bit-and (Pointer.get pattern i) 15))) (arrange-one b))
+                (arrange-two a b)))))
+  (sig as-shuffle (Fn [Int Int] Int))
+  (defn as-shuffle [a b] (make-with Lane.shuffle 0 a b (num (pattern-constant (fn [n] n)))))
+
+  (sig arrange-one (Fn [Int] Int))
+  (defn arrange-one [a]
+    (cond (follows true (fn [i] i)) a
+          (is-wasm) (as-shuffle a a)
+          (let [x (if (Image.is-x64) (picked a) (turned a)) y (if (< x 0) (in-one-go a a true) x)]
+            (if (>= y 0) y (make Lane.swizzle 0 a (pattern-constant (fn [n] n)))))))
+  (sig arrange-two (Fn [Int Int] Int))
+  (defn arrange-two [a b]
+    (if (is-wasm)
+      (as-shuffle a b)
+      (let [x (in-one-go a b false)]
+        (do (when (< x 0)
+              (do (fill (fn [i] (bit-xor (Pointer.get pattern i) 16)))  ; perhaps with the two in the other order
+                  (set! x (in-one-go b a false))
+                  (when (< x 0) (fill (fn [i] (bit-xor (Pointer.get pattern i) 16))))))
+            (if (>= x 0)
+              x
+              (both (make Lane.swizzle 0 a (pattern-constant (fn [n] (if (< n 16) n 128)))) Lane.or-op
+                    (make Lane.swizzle 0 b (pattern-constant (fn [n] (if (< n 16) 128 (- n 16)))))))))))
+
+  ; Byte i of lanes of `size` bytes: which lane it is in, and that byte in another one.
+  (sig in-lane (Fn [Int Int Int] Int))
+  (defn in-lane [size i lane] (+ (* size lane) (bit-and i (- size 1))))
+  (sig zipped (Fn [Int Int] Int))
+  (defn zipped [size i] (let [k (/ i size)] (+ (in-lane size i (/ k 2)) (* 16 (bit-and k 1)))))
+  ; Is there one instruction for this? Else it is -1.
+  (sig in-one-go (Fn [Int Int Bool] Int))
+  (defn in-one-go [a b single]
+    (let [found -1 w 0 from (Pointer.get pattern 0)]
+      (do (while (and (< found 0) (< w 4))
+            (let [size (bit-shift-left 1 w)]
+              (do (cond (follows single (fn [i] (zipped size i))) (set! found (make Lane.zip-low w a b))
+                        (follows single (fn [i] (+ (zipped size i) 8))) (set! found (make Lane.zip-high w a b))
+                        (Image.is-x64) ()
+                        (follows single (fn [i] (in-lane size i (* 2 (/ i size))))) (set! found (make Lane.even w a b))
+                        (follows single (fn [i] (in-lane size i (+ 1 (* 2 (/ i size)))))) (set! found (make Lane.odd w a b))
+                        ())
+                  (set! w (+ w 1)))))
+          (when (all-of (< found 0) (> from 0) (< from 16))
+            (when (follows single (fn [i] (+ i from))) (set! found (make-with Lane.behind 0 a b from))))
+          (when (all-of (< found 0) (Image.is-x64) (not single) (are-words))
+            (when (all-of (< (Pointer.get pattern 0) 16) (< (Pointer.get pattern 4) 16) (>= (Pointer.get pattern 8) 16) (>= (Pointer.get pattern 12) 16))
+              (set! found (make-with Lane.pick-two 2 a b (words)))))
+          found)))
+  ; Are these four times 4 bytes that stay together? And then which, 2 bits for each.
+  (sig are-words (Fn [] Bool))
+  (defn are-words [] (follows false (fn [i] (+ (bit-and (Pointer.get pattern (bit-and i 12)) 28) (bit-and i 3)))))
+  (sig words (Fn [] Int))
+  (defn words []
+    (let [i 3 all 0] (do (while (>= i 0) (do (set! all (+ (* 4 all) (bit-and (bit-shift-right (Pointer.get pattern (* 4 i)) 2) 3))) (set! i (- i 1)))) all)))
+  (sig picked (Fn [Int] Int))
+  (defn picked [a] (if (are-words) (make-with Lane.pick 2 a -1 (words)) -1))
+  ; For ARM: one lane everywhere, or groups that are turned around.
+  (sig turned (Fn [Int] Int))
+  (defn turned [a]
+    (let [found -1 w 0 from (Pointer.get pattern 0) group 1]
+      (do (while (and (< found 0) (< w 4))
+            (let [size (bit-shift-left 1 w)]
+              (do (when (and (= (bit-and from (- size 1)) 0) (follows true (fn [i] (+ from (bit-and i (- size 1)))))) (set! found (make-with Lane.repeat w a -1 (bit-shift-right from w))))
+                  (set! group (+ w 1))
+                  (while (and (< found 0) (< group 4))
+                    (let [all (- (bit-shift-left 1 group) size)]
+                      (do (when (follows true (fn [i] (bit-xor i all))) (set! found (make-with Lane.turn w a -1 group)))
+                          (set! group (+ group 1)))))
+                  (set! w (+ w 1)))))
+          found)))
+  ; x with its bytes turned around by n.
+  (sig rotated (Fn [Int Int] Int))
+  (defn rotated [x n] (do (fill (fn [i] (bit-and (+ i n) 15))) (arrange x x)))
+
+  ; ---- what the program asks for
+
+  (sig sign-of (Fn [Int] Int))
+  (defn sign-of [s] (every s (bit-shift-left 1 (- (* 8 (bytes s)) 1))))
+  ; a > b in every lane. An x86-64 only knows that for numbers with a sign, and WebAssembly has nothing else for 8 bytes.
+  (sig greater (Fn [Int Int Int] Int))
+  (defn greater [s a b]
+    (cond (has-floats s) (make Lane.lt s b a)
+          (or (has-sign s) (or (is-arm) (and (is-wasm) (< (width s) 3)))) (make Lane.gt s a b)
+          (make Lane.gt (+ s 4) (both a Lane.xor (sign-of s)) (both b Lane.xor (sign-of s)))))
+  (sig at-least (Fn [Int Int Int] Int))
+  (defn at-least [s a b]
+    (cond (has-floats s) (make Lane.le s b a)
+          (or (is-arm) (and (is-wasm) (or (has-sign s) (< (width s) 3)))) (make Lane.ge s a b)
+          (< (width s) 3) (make Lane.eq (plain s) (make Lane.most s a b) a)
+          (opposite (greater s b a))))
+
+  (sig select (Fn [Int Int Int] Int))
+  (defn select [m a b]
+    (if (Image.is-x64)
+      (both b Lane.xor (both m Lane.and-op (both a Lane.xor b)))
+      (let [v (make Lane.select 0 m a)] (do (set-three! v b) v))))
+  (sig one-of-two (Fn [Int Int Int Int] Int))
+  (defn one-of-two [c s a b]
+    (if (any-of (and (has-floats s) (is-arm)) (= s 3) (= s 7))
+      (select (if (= c Lane.most) (greater s a b) (greater s b a)) a b)
+      (make c s a b)))
+
+  (sig times (Fn [Int Int Int] Int))
+  (defn times [s a b]
+    (cond (and (= (plain s) 3) (not (is-wasm))) (one-by-one s (fn [i] (scalar Op.mul Type.i64 (lane-of s a i) (lane-of s b i))))
+          (and (= (plain s) 0) (not (is-arm)))                         ; there it is for 2 bytes: the even ones, and then the odd ones
+          (let [eight (number 8) up (fn [x] (make Lane.shr 1 x eight))]
+            (both (both (make Lane.mul 1 a b) Lane.and-op (every 1 255)) Lane.or-op (make Lane.shl 1 (make Lane.mul 1 (up a) (up b)) eight)))
+          (make Lane.mul (plain s) a b)))
+
+  ; An x86-64 has no shifts for bytes, and for 8 bytes none that keeps the sign.
+  (sig shifted (Fn [Int Int Int Int] Int))
+  (defn shifted [c s a n]
+    (let [w (width s) all (bit-shift-left 1 (- (* 8 (bytes s)) 1)) by (fn [o x] (scalar o Type.i64 (number x) n))]
+      (cond (not (Image.is-x64)) (make c w a n)
+            (and (= c Lane.sar) (or (= w 0) (= w 3)))
+            (let [sign (splat w (by Op.shr all))] (make Lane.sub w (both (shifted Lane.shr w a n) Lane.xor sign) sign))
+            (= w 0) (both (make c 1 a n) Lane.and-op (splat 0 (scalar Op.and-op Type.i64 (by (if (= c Lane.shl) Op.shl Op.shr) 255) (number 255))))
+            (make c w a n))))
+
+  (sig absolute (Fn [Int Int] Int))
+  (defn absolute [s x]
+    (cond (has-floats s) (both x Lane.and-op (every s (- (bit-shift-left 1 (- (* 8 (bytes s)) 1)) 1)))
+          (and (Image.is-x64) (= (width s) 3)) (let [sign (greater s (constant 0 0) x)] (make Lane.sub 3 (both x Lane.xor sign) sign))
+          (make Lane.abs s x -1)))
+
+  ; The upper half goes to the lower one until one lane is left. For floats this order is part of what the language says.
+  (sig total (Fn [Int Int] Int))
+  (defn total [s x]
+    (let [half 8 all x]
+      (if (all-of (is-arm) (not (has-floats s)) (< (width s) 3))
+        (Reader.make Op.lanes Type.i32 x -1 (numbered Lane.across (plain s) 0))
+        (do (while (if (has-floats s) (> half (bytes s)) (>= half (bytes s)))
+              (do (set! all (make Lane.add (plain s) all (rotated all half))) (set! half (/ half 2))))
+            (if (has-floats s) (scalar Op.fadd (lane-type s) (lane-of s all 0) (lane-of s all 1)) (lane-of s all 0))))))
+
+  (sig wider (Fn [Int Int Bool] Int))
+  (defn wider [s x last]
+    (cond (not last) (make Lane.low s x -1)
+          (or (is-arm) (and (is-wasm) (not (has-floats s)))) (make Lane.high s x -1)
+          (make Lane.low s (rotated x 8) -1)))
+  (sig narrower (Fn [Int Int Int] Int))
+  (defn narrower [s a b]
+    (if (has-floats s)
+      (let [x (make Lane.halve s a -1) y (make Lane.halve s b -1)] (do (fill (fn [i] (+ i (if (< i 8) 0 8)))) (arrange x y)))
+      (let [size (bytes s)] (do (fill (fn [i] (in-lane size i (* 2 (/ i size))))) (arrange a b)))))
+
+  ; Lanes of 4 bytes on an x86-64. A float that does not fit gives the lowest number there, with only its highest bit.
+  (sig whole-on-x64 (Fn [Int Int] Int))
+  (defn whole-on-x64 [to x]
+    (let [half (every 2 0x4F000000) zero (constant 0 0)]                ; 2 to the power 31
+      (if (has-sign to)
+        (both (make Lane.to-whole to (both x Lane.and-op (make Lane.eq 10 x x)) -1) Lane.xor (make Lane.le 10 half x))
+        (let [y (make Lane.most 10 x zero) large (make Lane.le 10 half y)] ; zero also for what is not a number
+          (both (both (make Lane.to-whole to (make Lane.sub 10 y (both large Lane.and-op half)) -1) Lane.xor (both large Lane.and-op (sign-of 2)))
+                Lane.or-op (make Lane.le 10 (every 2 0x4F800000) y))))))
+  ; Both halves of a number without a sign are exact as floats, so only the sum rounds.
+  (sig float-on-x64 (Fn [Int Int] Int))
+  (defn float-on-x64 [from x]
+    (if (has-sign from)
+      (make Lane.to-float from x -1)
+      (make Lane.add 10 (make Lane.mul 10 (make Lane.to-float 6 (make Lane.shr 2 x (number 16)) -1) (every 2 0x47800000))
+                        (make Lane.to-float 6 (both x Lane.and-op (every 2 0xFFFF)) -1))))
+  (sig converted (Fn [Int Int Int] Int))
+  (defn converted [to from x]
+    (let [alone (all-of (= (width to) 3) (not (is-arm)))]
+      (cond (= (has-floats to) (has-floats from)) x
+            (has-floats to)
+            (cond alone (one-by-one to (fn [i] (scalar (if (has-sign from) Op.from-signed Op.from-unsigned) Type.f64 (lane-of from x i) -1)))
+                  (Image.is-x64) (float-on-x64 from x)
+                  (make Lane.to-float from x -1))
+            alone (one-by-one to (fn [i] (scalar (if (has-sign to) Op.to-signed Op.to-unsigned) Type.i64 (lane-of from x i) -1)))
+            (Image.is-x64) (whole-on-x64 to x)
+            (make Lane.to-whole to x -1))))
+
+  ; The bytes of a mask as bits of a whole number: 16 of them, or 64 on ARM.
+  (sig marks (Fn [Int] Int))
+  (defn marks [x] (Reader.make Op.lanes (if (is-arm) Type.i64 Type.i32) x -1 (numbered Lane.marks 0 0)))
+  (sig compared (Fn [Int Int Int] Int))
+  (defn compared [x n c] (Reader.make Op.compare (type x) x (number n) c))
+  (sig first-of (Fn [Int Int] Int))
+  (defn first-of [s x]
+    (let [m (marks x) ends (fn [y] (Reader.make Op.lanes Type.i64 y -1 (numbered Lane.zeroes 0 0)))]
+      (if (is-arm)
+        (scalar Op.shr Type.i64 (ends m) (number (+ 2 (width s))))
+        (scalar Op.shr Type.i64 (ends (scalar Op.or-op Type.i64 m (number 0x10000))) (number (width s))))))
+
+  ; ---- reading a line
+
+  (def masks false)                    ; is the shape that was read last one of a mask?
+  ; f32x4 and such, and b32x4 for a mask.
+  (sig read-shape (Fn [] Int))
+  (defn read-shape []
+    (let [kind (now)]
+      (do (set! at (+ at 1))
+          (set! masks (= kind \b))
+          (let [bits (integer)]
+            (do (must "x") (integer)
+                (+ (cond (= bits 8) 0 (= bits 16) 1 (= bits 32) 2 3) (cond (= kind \i) 4 (= kind \f) 8 0)))))))
+  (sig thing-type (Fn [Int] Int))
+  (defn thing-type [s]
+    (cond masks Type.i1 (= s 10) Type.f32 (= s 11) Type.f64 (= (width s) 0) Type.i8 (= (width s) 1) Type.i16 (= (width s) 2) Type.i32 Type.i64))
+  ; A lane of a mask is all ones, or 0.
+  (sig as-lane (Fn [Int Int] Int))
+  (defn as-lane [s x]
+    (cond (not masks) x
+          (is-number x) (number (if (= (num x) 0) 0 -1))
+          (scalar Op.sub (lane-type s) (number 0) x)))
+  (sig next-one (Fn [] Int))
+  (defn next-one [] (do (must ",") (Reader.read)))
+
+  (sig read-shuffle (Fn [Int] Int))
+  (defn read-shuffle [s]
+    (let [lanes (static-lanes) i 0]
+      (do (must "[")
+          (while (not (take "]")) (do (Pointer.set! lanes i (integer)) (set! i (+ i 1)) (take ",") (spaces)))
+          (let [a (Reader.read) b (next-one)]
+            (do (fill (fn [i] (+ (* (bytes s) (Pointer.get lanes (bit-shift-right i (width s)))) (bit-and i (- (bytes s) 1)))))
+                (arrange a b))))))
+  (def lane-list (static Int 16))
+  (sig static-lanes (Fn [] (Ptr Int)))
+  (defn static-lanes [] lane-list)
+
+  (sig two-operands (Fn [] Int))
+  (defn two-operands []
+    (cond (take "add.") Lane.add (take "sub.") Lane.sub (take "mul.") Lane.mul (take "div.") Lane.div
+          (take "and.") Lane.and-op (take "or.") Lane.or-op (take "xor.") Lane.xor
+          (take "min.") Lane.least (take "max.") Lane.most
+          (take "shl.") Lane.shl (take "shr.") Lane.shr
+          0))
+  (sig read-two (Fn [Int] Int))
+  (defn read-two [c]
+    (let [s (read-shape) a (Reader.read) b (next-one)]
+      (cond (= c Lane.mul) (times s a b)
+            (and (>= c Lane.and-op) (<= c Lane.xor)) (both a c b)
+            (or (= c Lane.least) (= c Lane.most)) (one-of-two c s a b)
+            (= c Lane.shl) (shifted c s a b)
+            (= c Lane.shr) (shifted (if (has-sign s) Lane.sar c) s a b)
+            (make c (plain s) a b))))
+  (sig comparison (Fn [] Int))
+  (defn comparison [] (cond (take "eq.") 1 (take "ne.") 2 (take "lt.") 3 (take "le.") 4 (take "gt.") 5 (take "ge.") 6 0))
+  (sig read-comparison (Fn [Int] Int))
+  (defn read-comparison [c]
+    (let [s (read-shape) a (Reader.read) b (next-one)]
+      (cond (= c 1) (make Lane.eq (plain s) a b) (= c 2) (opposite (make Lane.eq (plain s) a b))
+            (= c 3) (greater s b a) (= c 4) (at-least s b a) (= c 5) (greater s a b) (at-least s a b))))
+
+  ; What comes behind `lanes.`. Gives a thing of the reader.
+  (sig line (Fn [] Int))
+  (defn line []
+    (let [c (two-operands) q (if (= c 0) (comparison) 0) vector (fn [v] (Reader.one-of Type.v128 v))]
+      (cond (> c 0) (vector (read-two c))
+            (> q 0) (vector (read-comparison q))
+            (take "splat.") (let [s (read-shape)] (vector (splat s (as-lane s (Reader.read)))))
+            (take "lane.")
+            (let [s (read-shape) i (do (must "[") (integer)) x (do (must "]") (lane-of s (Reader.read) i))]
+              (Reader.one-of (thing-type s) (if masks (scalar Op.and-op Type.i32 x (number 1)) x)))
+            (take "set-lane.")
+            (let [s (read-shape) i (do (must "[") (integer)) x (do (must "]") (Reader.read))] (vector (with-lane s x i (as-lane s (next-one)))))
+            (take "shuffle.") (vector (read-shuffle (read-shape)))
+            (take "select.") (let [s (read-shape) m (Reader.read) a (next-one)] (vector (select m a (next-one))))
+            (take "not.") (do (read-shape) (vector (opposite (Reader.read))))
+            (take "abs.") (let [s (read-shape)] (vector (absolute s (Reader.read))))
+            (take "sqrt.") (let [s (read-shape)] (vector (make Lane.sqrt s (Reader.read) -1)))
+            (take "sum.") (let [s (read-shape)] (Reader.one-of (thing-type s) (total s (Reader.read))))
+            (take "low.") (let [s (read-shape)] (vector (wider s (Reader.read) false)))
+            (take "high.") (let [s (read-shape)] (vector (wider s (Reader.read) true)))
+            (take "narrow.") (let [s (read-shape) a (Reader.read)] (vector (narrower s a (next-one))))
+            (take "cast.") (let [to (read-shape) from (do (take ".") (read-shape))] (vector (converted to from (Reader.read))))
+            (take "same.") (do (read-shape) (vector (Reader.read)))
+            (take "any.") (do (read-shape) (Reader.one-of Type.i1 (compared (marks (Reader.read)) 0 Code.ne)))
+            (take "all.") (do (read-shape) (Reader.one-of Type.i1 (compared (marks (Reader.read)) (if (is-arm) -1 0xFFFF) Code.eq)))
+            (take "first.") (let [s (read-shape)] (Reader.one-of Type.i64 (first-of s (Reader.read))))
+            (do (stop "this cannot be compiled here") -1))))
+
+  ; ---- rules for Simplify: another value instead of v, or -1. v itself can change
+
+  (sig improve (Fn [Int] Int))
+  (defn improve [v]
+    (let [c (code v) x (one v) y (two v) s (shape v) zero (fn [z] (is-constant z 0 0)) ones (fn [z] (is-constant z -1 -1))]
+      (cond (= c Lane.splat) (if (is-number x) (every s (num x)) -1)
+            (= c Lane.lane) (improve-lane v x s)
+            (= c Lane.set-lane) (if (and (is-number x) (is-number y)) (constant-with s (num x) (more v) (num y)) -1)
+            (= c Lane.select)
+            (cond (= y (three v)) y
+                  (and (is-code x Lane.xor) (ones (two x))) (do (set-one! v (one x)) (set-two! v (three v)) (set-three! v y) (improve v))
+                  -1)
+            (any-of (= c Lane.and-op) (= c Lane.or-op) (= c Lane.xor))
+            (cond (and (is-number x) (is-number y))
+                  (let [f (fn [a b] (cond (= c Lane.and-op) (bit-and a b) (= c Lane.or-op) (bit-or a b) (bit-xor a b)))]
+                    (constant (f (low-half (num x)) (low-half (num y))) (f (high-half (num x)) (high-half (num y)))))
+                  (is-number x) (do (set-one! v y) (set-two! v x) (improve v))
+                  (= x y) (if (= c Lane.xor) (constant 0 0) x)
+                  (zero y) (if (= c Lane.and-op) y x)
+                  (ones y) (cond (= c Lane.and-op) x (= c Lane.or-op) y (and (is-code x Lane.xor) (ones (two x))) (one x) -1)
+                  -1)
+            (and (>= c Lane.shl) (<= c Lane.sar)) (if (and (is-number y) (= (num y) 0)) x -1)
+            -1)))
+  (sig improve-lane (Fn [Int Int Int] Int))
+  (defn improve-lane [v x s]
+    (cond (is-number x)
+          (let [i (- (* (bytes s) (+ (more v) 1)) 1) n 0]
+            (do (while (>= i (* (bytes s) (more v))) (do (set! n (bit-or (bit-shift-left n 8) (byte-of (num x) i))) (set! i (- i 1))))
+                (if (has-floats s) (float-number (type v) n) (number n))))
+          ; Of less than 4 bytes the number that went in can have something above them.
+          (all-of (is-code x Lane.splat) (= (shape x) s) (>= (width s) 2)) (one x)
+          (all-of (is-code x Lane.set-lane) (= (shape x) s) (= (more x) (more v)) (>= (width s) 2)) (two x)
+          -1))
+  (sig constant-with (Fn [Int Int Int Int] Int))
+  (defn constant-with [s n i x]
+    (let [size (* 8 (bytes s)) from (* size i) low (= size 64) ones (if low -1 (- (bit-shift-left 1 size) 1))
+          put (fn [half at] (bit-or (bit-and half (bit-not (bit-shift-left ones at))) (bit-shift-left (bit-and x ones) at)))]
+      (if (< from 64) (constant (put (low-half n) from) (high-half n)) (constant (low-half n) (put (high-half n) (- from 64)))))))

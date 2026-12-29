@@ -1,10 +1,10 @@
 ; Which names are like one that means nothing, or like what is missing.
 (defmodule Near
   (use Tables Output Diagnostics Broken Nodes Reader Linker Source Numbers Types Infer.Terms Expand.State Expand.Names Expand.Guard
-       Gen.Data Facts Fixes)
+       Gen.Data Vectors Facts Fixes)
   (private max-word rows lower limit-of differs starts-same last-part max-near near-sym near-type near-score near-count
            near-of near-from near-safe near-text keep-near near-member near-members near-forms near-global
-           near-globals near-type-name near-locals is-own-module may-set may-change note-near-one note-nearest note-members)
+           near-globals near-type-name short-type like-type near-only near-vector near-locals is-own-module may-set may-change note-near-one note-nearest note-members)
 
   ; ---------------------------------------------------------- how much two names are alike
 
@@ -220,8 +220,47 @@
           (while (< d types)
             (do (when (and (is-data d) (= (def-of d) d)) (near-members d (= d known)))
                 (set! d (+ d 1))))
+          (when call (near-vector 0))
           (when call
             (near-forms "let cond when while set! replace! bit-and bit-or bit-xor bit-not bit-shift-left bit-shift-right cast match match-ref show Byte.to-int Int.to-byte Array.length Array.nth Array.push-back Array.aset Array.aset! Array.unsafe-raw Pointer.address Pointer.at Pointer.of Pointer.call Pointer.add Pointer.get Pointer.set!")))))
+
+  ; The type that other languages call f32x4, i32 or u8. 0 if this is no such name.
+  (sig short-type (Fn [Int Int] Int))
+  (defn short-type [off len]
+    (let [c (if (> len 1) (lower off) 0) long (text-begin)
+          name (cond (= c 102) "Float" (= c 105) "Int" (= c 117) "UInt" "")]
+      (do (text-cstr name)
+          (text-source (+ off 1) (- len 1))
+          (let [t (if (= c 0) 0 (type-called long (- src-len long)))] (do (text-drop long) t)))))
+
+  ; The vector type that the name is, or that its module looks like, or 0: that of f32x4.sqrt and Float32x8.sqrt is Float32x4.
+  (sig like-type (Fn [] Int))
+  (defn like-type []
+    (let [off (Pointer.get sym-off near-of) dot (last-dot near-of) t first-vector best 3 found (short-type off dot)]
+      (if (is-vector found)
+        found
+        (do (set! found 0)
+            (while (and (> dot 0) (< t first-derived))
+              (let [name (text-begin) far (do (text-cstr (Pointer.get num-name t)) (differs off dot name (- src-len name)))]
+                (do (text-drop name)
+                    (when (< far best) (do (set! best far) (set! found t)))
+                    (set! t (+ t 1)))))
+            found))))
+
+  ; The functions of vector type v, and what the program has in the module by that name. If v is 0, those of
+  ; one that has a name like it, or else of all.
+  (def near-only 0) ; not a local: a closure that captures one needs memory, and the front end has none
+  (sig near-vector (Fn [Int] Unit))
+  (defn near-vector [v]
+    (let [r 0 count sym-count]
+      (do (set! near-only (if (= v 0) (like-type) v))
+          (when (and (/= v 0) (< (last-dot near-of) 0))
+            (let [name (text-begin)] (do (text-cstr (Pointer.get num-name v)) (text-cstr ".init") (keep-near (intern-text name) 0 0))))
+          (while (and (/= v 0) (< r count))
+            (do (when (and (= (Pointer.get sym-kind r) g-fn) (= (vector-in-name r) v)) (near-global r))
+                (set! r (+ r 1))))
+          (each-member (fn [t off len]
+            (if (and (or (= near-only 0) (= near-only t)) (< (near-text off len) 100)) (near-global (intern-text off)) (text-drop off)))))))
 
   ; Can local r of type t be set! at node n? Not a reference, a parameter or what a fn captured.
   (sig may-change (Fn [Int Int Int] Bool))
@@ -298,19 +337,21 @@
   (sig note-near (Fn [Int Int Int Bool] Unit))
   (defn note-near [n s place in-gen]
     (let [call (= place to-call) at (if (= place to-set) (next (value n)) n)
-          d (if (> (last-dot s) 0) (member-type s) 0) k (Pointer.get sym-kind s)]
+          d (if (> (last-dot s) 0) (member-type s) 0) k (Pointer.get sym-kind s) v (if call (vector-in-name s) 0)]
       (do (set! at-part only-name)
           (near-begin s at)
           ; A template does not see the locals of who calls the macro.
           (when (and (not call) (= (Pointer.get node-mark at) 0))
             (near-locals at in-gen (= place to-set)))
-          (if (= place to-set)
-            (let [r 0 count sym-count]
-              (while (< r count) (do (when (may-set r) (near-global r)) (set! r (+ r 1)))))
-            (near-globals call))
+          (cond (= place to-set)
+                (let [r 0 count sym-count]
+                  (while (< r count) (do (when (may-set r) (near-global r)) (set! r (+ r 1)))))
+                (= v 0) (near-globals call)
+                (near-vector v))
           (cond (or (= k g-var) (= k g-static))
                 (do (fact "") (emit-sym s) (emit " is a variable: ") (emit-term (Pointer.get sym-type s)))
                 (> near-count 0) (note-nearest)
+                (and call (/= (like-type) 0)) (do (fact "") (emit-members (like-type)))
                 (and (/= d 0) (may-name (ty-arg d) near-from near-safe)) (note-members d)
                 (and call (and (= file-count 1) (not (is-own-module s))))
                 (fact "nothing is included: the library is in (include \"std.slarp\")")
@@ -331,8 +372,10 @@
             (do (near-begin (value n) n)
                 (near-type-name (intern-cstr "Unit"))
                 (near-type-name (intern-cstr "Bool"))
+                (let [short (short-type (Pointer.get sym-off near-of) (Pointer.get sym-len near-of))]
+                  (when (/= short 0) (keep-near (intern-cstr (Pointer.get num-name short)) 0 0)))
                 (while (< t types)
-                  (do (cond (numeric t) (near-type-name (intern-cstr (Pointer.get num-name t)))
+                  (do (cond (or (numeric t) (is-vector t)) (near-type-name (intern-cstr (Pointer.get num-name t)))
                             (and (is-data t) (= (def-of t) t)) (near-type-name (ty-arg t))
                             ())
                       (set! t (+ t 1))))

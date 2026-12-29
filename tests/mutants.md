@@ -452,7 +452,9 @@ Also without inference.
 
 ```diff
 -(push-arg (gen-as arg (param-of t (- arg-count base)) n) arg)
+-
 +(push-arg (gen arg) arg)
++
 ```
 
 ## return type
@@ -736,8 +738,8 @@ Also without inference.
 ## numeric: suffix
 
 ```diff
--(when (= t first-derived) (die line "bad number"))
-+(when (= t first-derived) (set! t t-int))
+-(when (= t first-vector) (die line "bad number"))
++(when (= t first-vector) (set! t t-int))
 ```
 
 ## numeric: fractional integer
@@ -779,8 +781,8 @@ Also without inference.
 
 ```diff
 -(do (expect x t n a)
--              (expect y t n (next a))
-+(do (expect y t n (next a))
+-              (expect y (if
++(do (expect y (if
 ```
 
 ## numeric: same operands
@@ -788,18 +790,15 @@ Also without inference.
 Also without inference.
 
 ```diff
--              (expect y t n (next a))
--              (when (and (sym-is h "mod")
-+              (when (and (sym-is h "mod")
+-              (expect y (if (and (is-vector t) (shift-op h)) t-int t) n (next a))
+
 ```
 
 ## numeric: integer mod
 
-Also without inference.
-
 ```diff
--(when (and (sym-is h "mod") (floating t))
-+(when false
+-(and (sym-is s "mod") (floating lane)) "mod
++false "mod
 ```
 
 ## numeric: cast source
@@ -827,27 +826,27 @@ Also without inference.
 +(when false
 ```
 
-## numeric: inferred mod
+## numeric: inferred operators
 
 ```diff
--(when (and (sym-is s "mod") (floating t))
-+(when false
+-(when (/= (str-len problem) 0) (ifail-use n
++(when false (ifail-use n
 ```
 
 ## bits: integers
 
+```diff
+-(and (bit-op s) (floating lane)) "bit
++false "bit
+```
+
+## numeric: operators
+
 Also without inference.
 
 ```diff
--(when (and (bit-op h) (floating t))
-+(when false
-```
-
-## bits: inferred integers
-
-```diff
--(when (and (bit-op s) (floating t))
-+(when false
+-(when (/= (str-len problem) 0) (die-use n
++(when false (die-use n
 ```
 
 ## bits: integer bit-not
@@ -855,15 +854,15 @@ Also without inference.
 Also without inference.
 
 ```diff
--(when (floating t) (die
-+(when false (die
+-(when (floating (if (is-vector t) (lane-of t) t)) (die-use
++(when false (die-use
 ```
 
 ## bits: inferred integer bit-not
 
 ```diff
--(when (floating t) (ifail
-+(when false (ifail
+-(when (floating (if (is-vector t) (lane-of t) t)) (ifail-use
++(when false (ifail-use
 ```
 
 ## bits: bit-not takes a number
@@ -872,16 +871,266 @@ Also without inference.
 
 ```diff
 -      (do (expect x t n a)
--          (when (floating t) (die
-+      (do (when (floating t) (die
+-          (when (floating (if (is-vector t) (lane-of t) t)) (die
++      (do (when (floating (if (is-vector t) (lane-of t) t)) (die
 ```
 
 ## bits: inferred bit-not takes a number
 
 ```diff
 -      (do (expect-term x t n a)
--          (when (floating t) (ifail
-+      (do (when (floating t) (ifail
+-          (when (floating (if (is-vector t) (lane-of t) t)) (ifail
++      (do (when (floating (if (is-vector t) (lane-of t) t)) (ifail
+```
+
+## vectors: arg types
+
+Also without inference.
+
+```diff
+-(do (push-arg (gen-as arg (param-of t (- arg-count base)) n) arg) (set!
++(do (push-arg (gen arg) arg) (set!
+```
+
+## vectors: how many arguments
+
+Also without inference.
+
+```diff
+-(do (arity n (params-of t))
+-          (check-lanes n m a true)
++(do (check-lanes n m a true)
+```
+
+## vectors: a lane is a literal
+
+Also without inference.
+
+```diff
+-(check-lanes n m a true)
++()
+```
+
+## vectors: an inferred lane is a literal
+
+```diff
+-(check-lanes n (Pointer.get sym-owner s) a false)
++()
+```
+
+## vectors: no lane after the last one
+
+```diff
+-(< (value a) (lane-limit m i))
++(<= (value a) (lane-limit m i))
+```
+
+## vectors: no lane below zero
+
+```diff
+-(and (>= (value a) 0) (< (value a)
++(and true (< (value a)
+```
+
+## vectors: a shuffle has the lanes of two
+
+```diff
+-(and (= k 6) (> i 1)) (* 2 n)
++(and (= k 6) (> i 1)) n
+```
+
+## vectors: set-lane has a lane too
+
+```diff
+-(and (= i 1) (or (= k 4) (= k 5))) n
++(and (= i 1) (= k 4)) n
+```
+
+## vectors: a mask is no number
+
+```diff
+-(and (is-mask t) (not (and (bit-op s) (not (shift-op s))))) "a mask
++false "a mask
+```
+
+## vectors: a mask is not shifted
+
+```diff
+-(not (and (bit-op s) (not (shift-op s))))
++(not (bit-op s))
+```
+
+## vectors: no division of integers
+
+```diff
+-(and (is-vector t) (and (or (sym-is s "/") (sym-is s "mod")) (not (floating lane)))) "vec
++false "vec
+```
+
+## vectors: one count for a shift
+
+Also without inference.
+
+```diff
+-(expect y (if (and (is-vector t) (shift-op h)) t-int t) n (next a))
++(expect y t n (next a))
+```
+
+## vectors: one count for an inferred shift
+
+```diff
+-(expect-term y (if (and (is-vector t) (shift-op s)) t-int t) n (next a))
++(expect-term y t n (next a))
+```
+
+## vectors: a cast keeps the number of lanes
+
+```diff
+-(and (= (lanes-of x) (lanes-of to)) (= (is-mask x) (is-mask to)))
++(= (is-mask x) (is-mask to))
+```
+
+## vectors: a cast of a mask
+
+```diff
+-(and (= (lanes-of x) (lanes-of to)) (= (is-mask x) (is-mask to)))
++(= (lanes-of x) (lanes-of to))
+```
+
+## vectors: cast
+
+Also without inference.
+
+```diff
+-(cond (not (can-cast from to)) (do (error-begin
++(cond false (do (error-begin
+```
+
+## vectors: inferred cast
+
+```diff
+-(and (not (can-cast from to)) (ierr n))
++false
+```
+
+## vectors: a cast that is not known yet
+
+```diff
+-(when (and (and (known-term to) (known-term from)) (and (not (can-cast from to)) (ierr n)))
++(when (and (not (can-cast from to)) (ierr n))
+```
+
+## vectors: masks have no arithmetic
+
+```diff
+-            (= k \m) (is-mask v)
+-            (is-mask v) false
++            (= k \m) (is-mask v)
+```
+
+## vectors: numbers have no any
+
+```diff
+-(= k \m) (is-mask v)
++(= k \m) true
+```
+
+## vectors: abs needs a sign
+
+```diff
+-(= k \s) (or (floating lane) (signed-int lane))
++(= k \s) true
+```
+
+## vectors: sqrt is for floats
+
+```diff
+-(= k \f) (floating lane)
++(= k \f) true
+```
+
+## vectors: low needs something wider
+
+```diff
+-(= k \w) (/= (wider-vector v) 0)
++(= k \w) true
+```
+
+## vectors: bytes are bytes
+
+```diff
+-(= k \b) (/= lane t-byte)
++(= k \b) true
+```
+
+## vectors: bounds
+
+```diff
+-  %bad = arith.cmpi uge, %i, %starts : i64
++  %bad = arith.cmpi ugt, %i, %starts : i64
+```
+
+## vectors: bounds of the last lane
+
+```diff
+-  %room = arith.subi %len, %more : i64
++  %room = arith.subi %len, %zero : i64
+```
+
+## vectors: bounds of a short array
+
+```diff
+-  %starts = arith.maxsi %room, %zero : i64
++  %starts = arith.addi %room, %zero : i64
+```
+
+## vectors: which lane is outside
+
+```diff
+-    %which = arith.select %inside, %last, %i : i64
++    %which = arith.select %inside, %i, %i : i64
+```
+
+## fix: splat what fits
+
+```diff
+-(and (is-vector want) (or (= got (lane-of want)) (and (numeric got) (and (= (kind a) k-int) (not (is-mask want))))))
++(is-vector want)
+```
+
+## fix: splat no mask of a number
+
+```diff
+-(cond (and (numeric from) (not (is-mask to)))
++(cond (numeric from)
+```
+
+## near: only of the vector that is there
+
+```diff
+-(or (= near-only 0) (= near-only t))
++true
+```
+
+## near: what is added to the module of a vector
+
+```diff
+-(when (and (= (Pointer.get sym-kind r) g-fn) (= (vector-in-name r) v)) (near-global r))
++()
+```
+
+## near: a vector of another size
+
+```diff
+-(when (< far best) (do (set! best far) (set! found t)))
++()
+```
+
+## near: the short name of a type
+
+```diff
+-(let [t (if (= c 0) 0 (type-called long (- src-len long)))] (do (text-drop long) t))
++(do (text-drop long) 0)
 ```
 
 ## pointer: address of a pointer
@@ -1610,8 +1859,8 @@ Also without inference.
 ## names: numeric types are built in
 
 ```diff
--          (or (or (< t first-derived) (or (sym-is s "Int64") (sym-is s "UInt8")))
-+          (or (or false (or (sym-is s "Int64") (sym-is s "UInt8")))
+-(or (/= (type-called (Pointer.get sym-off s) (Pointer.get sym-len s)) 0)
++(or false
 ```
 
 ## names: cast takes a type
@@ -3499,7 +3748,7 @@ Also without inference.
 
 ```diff
 -(or (Pointer.get node-safe (value n))
--                             (or (/= (kind (next a)) k-int) (= (value (next a)) 0)))
+-                       (or (/= (kind (next a)) k-int) (= (value (next a)) 0)))
 +(or (/= (kind (next a)) k-int) (= (value (next a)) 0))
 ```
 
@@ -4114,10 +4363,10 @@ Also without inference.
 ## near: set! only offers what it can change
 
 ```diff
--          (if (= place to-set)
--
-+          (if false
-+
+-          (cond (= place to-set)
+-                (let [r 0
++          (cond false
++                (let [r 0
 ```
 
 ## near: set! offers no parameter
@@ -4430,25 +4679,18 @@ Also without inference.
 +(ifail n "cannot borrow a reference")
 ```
 
-## blame: mod of a float
+## blame: an operator that is not for these
 
 ```diff
--(ifail-use n "mod needs integers")
-+(ifail n "mod needs integers")
-```
-
-## blame: bits of a float
-
-```diff
--(when (and (bit-op s) (floating t)) (ifail-use
-+(when (and (bit-op s) (floating t)) (ifail
+-(ifail-use n problem)
++(ifail n problem)
 ```
 
 ## blame: bit-not of a float
 
 ```diff
--(when (floating t) (ifail-use
-+(when (floating t) (ifail
+-(when (floating (if (is-vector t) (lane-of t) t)) (ifail-use
++(when (floating (if (is-vector t) (lane-of t) t)) (ifail
 ```
 
 ## blame: a type too large

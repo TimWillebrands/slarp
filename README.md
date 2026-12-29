@@ -39,7 +39,7 @@ garbage collector.
 ```
 
 Slarp also has generic functions and data types, references in data without lifetime
-annotations, compact sum types, modules, macros, bit operators and raw addresses. Its small
+annotations, compact sum types, modules, macros, bit operators, [vectors](docs/vectors.md) and raw addresses. Its small
 standard library [runs other programs](docs/library.md#running-programs) without a shell. There
 is no runtime.
 
@@ -108,6 +108,7 @@ your `PATH`. [Start](docs/start.md) goes through this step by step.
 | Get started | [Start](docs/start.md) |
 | Write Slarp now, as a human or an agent | [Cheat sheet](docs/cheatsheet.md) |
 | Choose a numeric type or convert between types | [Numbers](docs/numbers.md) |
+| Work on many numbers at once, with SIMD | [Vectors](docs/vectors.md) |
 | Know how something works | [Syntax](docs/syntax.md), [Ownership](docs/ownership.md), [Data types](docs/data-types.md), [Functions](docs/functions.md), [Modules](docs/modules.md), [Macros](docs/macros.md), [C and raw memory](docs/c.md) |
 | Run code that you do not trust, such as a plugin | [Safe code](docs/safe-code.md) |
 | Write a kernel or a driver | [Without an operating system](docs/freestanding.md) |

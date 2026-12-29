@@ -1,0 +1,62 @@
+; What Wasm makes of an instruction with vectors: the numbers of https://webassembly.github.io/spec/core/binary/ for a v128, that
+; all come behind the byte 0xFD.
+(defmodule Native.LanesWasm
+  (use Text)
+  (use Graph)
+
+  (sig op (Fn [Int] Unit))
+  (defn op [n] (do (Wasm.byte 0xFD) (Wasm.unsigned n)))
+  (sig all-bytes (Fn [Int] Unit))
+  (defn all-bytes [n] (let [i 0] (while (< i 16) (do (Wasm.byte (Lanes.byte-of n i)) (set! i (+ i 1))))))
+  (sig constant (Fn [Int] Unit))
+  (defn constant [n] (do (op 0x0C) (all-bytes n)))
+
+  ; One of these by how wide a lane is, and one of these for f32 or f64.
+  (sig by-width (Fn [Int Int Int Int Int] Int))
+  (defn by-width [s a b c d] (let [w (Lanes.width s)] (cond (= w 0) a (= w 1) b (= w 2) c d)))
+  (sig by-shape (Fn [Int Int Int Int Int Int Int] Int))
+  (defn by-shape [s a b c d f g] (cond (= s 10) f (= s 11) g (by-width s a b c d)))
+
+  ; The number for what only has vectors as operands.
+  (sig number-of (Fn [Int Int] Int))
+  (defn number-of [c s]
+    (let [sign (Lanes.has-sign s) more (if sign 0 1)]
+      (cond (= c Lane.add) (by-shape s 0x6E 0x8E 0xAE 0xCE 0xE4 0xF0)
+            (= c Lane.sub) (by-shape s 0x71 0x91 0xB1 0xD1 0xE5 0xF1)
+            (= c Lane.mul) (by-shape s 0 0x95 0xB5 0xD5 0xE6 0xF2)
+            (= c Lane.div) (by-shape s 0 0 0 0 0xE7 0xF3)
+            (= c Lane.and-op) 0x4E (= c Lane.or-op) 0x50 (= c Lane.xor) 0x51
+            (= c Lane.eq) (by-shape s 0x23 0x2D 0x37 0xD6 0x41 0x47)
+            (= c Lane.gt) (+ (by-width s 0x27 0x31 0x3B 0xD9) more)
+            (= c Lane.ge) (+ (by-width s 0x2B 0x35 0x3F 0xDB) more)
+            (= c Lane.lt) (by-shape s 0 0 0 0 0x43 0x49)
+            (= c Lane.le) (by-shape s 0 0 0 0 0x45 0x4B)
+            (= c Lane.least) (if (Lanes.has-floats s) (by-shape s 0 0 0 0 0xEA 0xF6) (+ (by-width s 0x76 0x96 0xB6 0) more))
+            (= c Lane.most) (if (Lanes.has-floats s) (by-shape s 0 0 0 0 0xEB 0xF7) (+ (by-width s 0x78 0x98 0xB8 0) more))
+            (= c Lane.abs) (by-width s 0x60 0x80 0xA0 0xC0)
+            (= c Lane.sqrt) (by-shape s 0 0 0 0 0xE3 0xEF)
+            (= c Lane.low) (if (Lanes.has-floats s) 0x5F (+ (by-width s 0x87 0xA7 0xC7 0) (* 2 more)))
+            (= c Lane.high) (+ (by-width s 0x88 0xA8 0xC8 0) (* 2 more))
+            (= c Lane.halve) 0x5E
+            (= c Lane.to-float) (+ 0xFA more)
+            (= c Lane.to-whole) (+ 0xF8 more)
+            (= c Lane.marks) 0x64
+            (do (stop "an instruction that the back end does not know") 0))))
+
+  ; v on the stack, after what it is made of.
+  (sig make (Fn [Int] Unit))
+  (defn make [v]
+    (let [c (Lanes.code v) s (Lanes.shape v) more (Lanes.more v) x (one v) y (two v) f (Lanes.has-floats s) k (if (= (Lanes.width s) 3) Wasm.i64 Wasm.i32)]
+      (cond (= c Lane.splat) (do (Wasm.put-as x k) (op (by-shape s 0x0F 0x10 0x11 0x12 0x13 0x14)))
+            (= c Lane.lane) (do (Wasm.put x) (op (by-shape s 0x16 0x19 0x1B 0x1D 0x1F 0x21)) (Wasm.byte more))
+            (= c Lane.set-lane) (do (Wasm.put x) (Wasm.put-as y k) (op (by-shape s 0x17 0x1A 0x1C 0x1E 0x20 0x22)) (Wasm.byte more))
+            (= c Lane.shuffle) (do (Wasm.put x) (Wasm.put y) (op 0x0D) (all-bytes more))
+            (and (>= c Lane.shl) (<= c Lane.sar))
+            (do (Wasm.put x) (Wasm.put-as y Wasm.i32) (op (+ (by-width s 0x6B 0x8B 0xAB 0xCB) (cond (= c Lane.shl) 0 (= c Lane.sar) 1 2))))
+            (= c Lane.zeroes) (do (Wasm.put-as x Wasm.i64) (Wasm.byte 0x7A))
+            ; For these two the other one of the two operands is what a < b picks from.
+            (and f (or (= c Lane.least) (= c Lane.most))) (do (Wasm.put y) (Wasm.put x) (op (number-of c s)))
+            (= c Lane.select) (do (Wasm.put y) (Wasm.put (three v)) (Wasm.put x) (op 0x52)) ; the mask comes last
+            (do (Wasm.put x)
+                (when (>= y 0) (Wasm.put y))
+                (op (number-of c s)))))))

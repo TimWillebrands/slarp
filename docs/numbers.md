@@ -124,5 +124,7 @@ target precision. For example, adding `1f32` to `16777216f32` gives
 `(Byte.to-int b)` and `(Int.to-byte n)` still work. They do the same conversions
 as `(cast Int b)` and `(cast Byte n)`.
 
+A [vector](vectors.md) holds 2 to 16 numbers of one type, for a loop that works on many of them.
+
 See [Operators](syntax.md#operators) for division, remainder and comparisons
 with NaN, and [Output](library.md#output) for printing numbers.

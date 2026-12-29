@@ -180,9 +180,13 @@ else uses it, and otherwise as a copy: `@&xs`.
 | `hole` | A [hole](#holes) is not filled in yet | Write what fits |
 | `cannot infer type, use the` | Nothing decides the type, or `main` came out generic | `(the (Array Int) [])`, `(the (Maybe Int) (Maybe.Nothing))`, or a `sig` |
 | `expected _, got X`, `expected X, got _` | A type would contain itself, as in `(f [f])` | |
-| `cannot compare` | Only numbers and booleans compare | Compare fields, or `String.=` |
+| `cannot compare` | Only numbers and booleans compare | Compare fields, or `String.=`. [Vectors](vectors.md#compare-and-choose) have `eq` and `lt` |
+| `cannot cast to X, got Y` | One of the two is a [vector](vectors.md#other-lanes). A cast keeps the number of lanes, and a mask is no number | `low`, `high` or `narrow` for lanes of another width, `splat` for one number |
 | `expected a number, got` | A cast uses a non-numeric type | Use a [numeric type](numbers.md#choose-a-type) for both the input and result |
 | `mod needs integers` | Floating-point remainder | Use integer operands |
+| `vectors of integers have no / and no mod` | No processor has an instruction for it | `cast` to a [vector](vectors.md) of floats, or `bit-shift-right` |
+| `a mask only has bit-and, bit-or, bit-xor and bit-not` | Another operator on what a [comparison of vectors](vectors.md#compare-and-choose) gives | `select` to make numbers of it |
+| `a lane has to be a literal from` | The number of a lane is part of the instruction, and there are not more [lanes](vectors.md#functions) than that | `store!` the vector in an array, and take the element from there |
 | `bit operations need integers` | A [`bit-` operator](syntax.md#operators) on a float | `cast` to an integer type first |
 | `expected a reference, got` | `@`, or a function that wants `&` | |
 | `show needs a reference, got` | `show` with a value that owns memory, which it would use up | `(show &x)` |
@@ -275,7 +279,7 @@ A message of your own, from [`macro-error`](macros.md#deciding), has no fixed te
 | `registered with another type than` | Two `register` forms give one C function two types | |
 | `bad export` | The linker name is not a string, or empty | |
 | `cannot export a generic function, give it a sig` | C needs one type, and nothing in the function decides it | `(sig f (Fn [Int] Int))` |
-| `cannot be passed to or from C` | An array, a struct, a sum or a closure in the type of an [exported](c.md#export-a-function) function, or of a [`Pointer.call`](c.md#functions-behind-a-pointer), which does not take a reference either | A `(Ptr T)`. For an exported function also a `(Ref T)` |
+| `cannot be passed to or from C` | An array, a struct, a sum, a vector or a closure in the type of an [exported](c.md#export-a-function) function, or of a [`Pointer.call`](c.md#functions-behind-a-pointer), which does not take a reference either | A `(Ptr T)`. For an exported function also a `(Ref T)` |
 | `Pointer.of needs an exported function` | C can only call a function that has a name for the linker, and that is not a closure | `(export f)`, then `(Pointer.of f)` |
 | `already exported` | Two functions with one linker name | |
 | `already has a linker name` | A function that is exported twice, or that comes from C | Define another function that calls it |
