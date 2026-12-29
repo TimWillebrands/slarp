@@ -182,7 +182,7 @@ Each part is a [module](modules.md) with a file of its own in `src/compiler/`.
 | `Holes` | [`holes.slarp`](../src/compiler/holes.slarp) | Holes: a `?` where an expression goes. The program does not compile, but says what fits there |
 | `Nodes` | [`nodes.slarp`](../src/compiler/nodes.slarp) | The forms of the program as the reader left them, and the names in it |
 | `Reader` | [`reader.slarp`](../src/compiler/reader.slarp) | Text becomes nodes |
-| `Brackets` | [`brackets.slarp`](../src/compiler/brackets.slarp) | Where the brackets and the indentation disagree, for the hint below an error about a bracket |
+| `Brackets` | [`brackets.slarp`](../src/compiler/brackets.slarp) | Which lines need other brackets to agree with the indentation, for the hint below an error about a bracket |
 | `Numbers` | [`numbers.slarp`](../src/compiler/numbers.slarp) | Numeric types and literals |
 | `Source` | [`source.slarp`](../src/compiler/source.slarp) | The files of a program: the one on stdin, and what it includes |
 | `Types` | [`types.slarp`](../src/compiler/types.slarp) | Types: what they are made of, how they are written, in Slarp and in the IR |

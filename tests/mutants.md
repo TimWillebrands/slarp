@@ -4949,55 +4949,198 @@ Also without inference.
 +         (or (< (find-hook "alloc" t-int bytes) 0) (< (find-hook "dealloc" bytes t-unit) 0))
 ```
 
-## brackets: the rest has to agree
+## brackets: a text of more than one line
 
 ```diff
--(if (track at) (set! at (take)) (do (set! good false) (set! going false)))
-+(do (track at) (set! at (take)))
+-(when (pass at) ())
++()
 ```
 
-## brackets: and its indentation
+## brackets: a character
 
 ```diff
--(and (not other) (reaches col)) (do (set! good false) (set! going false))
-+false ()
+-(= c \\)
+-                        (let [alpha
++false
++                        (let [alpha
 ```
 
-## brackets: nothing is missing where none is open
+## brackets: the first line
 
 ```diff
--(set! missing (> depth 0))
-+(set! missing true)
+-(skip-first)
+-          (set! at
++(set! at
 ```
 
-## brackets: a file that is indented in another way
+## brackets: a reference is one part
 
 ```diff
--(do (set! trust-shut false) (set! tried at) (set! again true))
-+(do (set! tried at) (set! again true))
+-(when (not (is-prefix c))
++(when true
+```
+
+## brackets: what a built-in form takes
+
+```diff
+-(when (/= (lacks depth) 0) (set! cost (+ cost 1)))
++()
+```
+
+## brackets: the pairs of a cond
+
+```diff
+-(and (is-choice s) (= (mod got 2) 0)) -1
++false -1
+```
+
+## brackets: a form without parts
+
+```diff
+-(= got 0) 1
++false 1
+```
+
+## brackets: a result further to the right
+
+```diff
+-(is-result left want)
++false
+```
+
+## brackets: a match-ref
+
+```diff
+-(defn is-choice [s] (or (sym-is s "cond") (or (sym-is s "match") (sym-is s "match-ref"))))
++(defn is-choice [s] (or (sym-is s "cond") (sym-is s "match")))
+```
+
+## brackets: the default of a cond is no test
+
+```diff
+-(if (sym-is s "cond") 1 0)
++(mod got 2)
+```
+
+## brackets: a result can be the line that is wrong
+
+```diff
+-(when (not must) (set! seen (+ seen 1)))
++(when (not (or must result)) (set! seen (+ seen 1)))
+```
+
+## brackets: all lines but a result
+
+```diff
+-(and (= which every) (not result))
++(= which every)
+```
+
+## brackets: one line instead of all
+
+```diff
+-(set! i (+ i 1))))
+-                (read-unit best)
++(set! i odd)))
++                (read-unit best)
+```
+
+## brackets: all lines that disagree
+
+```diff
+-(when (<= (price) least) (do (set! least (price)) (set! best every)))
++()
+```
+
+## brackets: only the end
+
+```diff
+-least (price) best none
++least none best none
+```
+
+## brackets: the same bracket again
+
+```diff
+-(do (close-to left) (loosen want col))
++(close-to left)
+```
+
+## brackets: no indentation at all
+
+```diff
+-(or (> (lacks i) 0) (= (Pointer.get open-col i) -1))
++(= (Pointer.get open-col i) -1)
+```
+
+## brackets: more lines than the indentation can explain
+
+```diff
+-(or (> odd most-odd) (> fix-count most-fixes))
++(> odd most-odd)
 ```
 
 ## brackets: a module at the left margin
 
 ```diff
--(when (>= (Pointer.get open-col top) col) (Pointer.set! open-col top -1))
+-(Pointer.set! open-col module -1)
 +()
 ```
 
-## brackets: not in a text
+## brackets: the end of a module at the left margin
 
 ```diff
--(do (while (and (not (at-end)) (/= (peek) \"))
--                            (do (when (= (peek) \\) (advance)) (advance)))
--                          (advance))
-+()
+-(or (> (lacks i) 0) (= (Pointer.get open-col i) -1))
++(> (lacks i) 0)
 ```
 
-## brackets: a line that starts with one
+## brackets: where a module at the left margin ends
 
 ```diff
--(not (closes (Pointer.get src at)))
+-(= (Pointer.get open-col left) -1)
++false
+```
+
+## brackets: a bracket that closes a module
+
+```diff
+-(set! one-line (or module (closes (Pointer.get src at))))
++(set! one-line module)
+```
+
+## brackets: one behind a form that is closed
+
+```diff
+-(or (not shuts) (= (after-run) unit-depth))
++(not shuts)
+```
+
+## brackets: one at the start of a line
+
+```diff
+-(if (and shuts (< i depth)) (+ i 1) i)
++i
+```
+
+## brackets: in the middle of a line
+
+```diff
+-(if (< left unit-depth) (set! failed true) (close-to left))
++(close-to left)
+```
+
+## brackets: the other kind
+
+```diff
+-(= (Pointer.get src i) (closer-of (- left 1)))
 +true
+```
+
+## brackets: what is behind them
+
+```diff
+-(emit-source to (- end to))
++()
 ```
 
 ## a failed test: another name is no equality

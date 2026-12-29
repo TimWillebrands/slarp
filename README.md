@@ -92,6 +92,8 @@ your `PATH`. [Start](docs/start.md) goes through this step by step.
 | `formal/` | Lean model of the ownership rules for the core of the language, with [a proof](docs/ownership.md#is-it-true) that a program that passes them never uses freed memory or frees twice |
 | `std/` | The standard library, also in Slarp |
 | [`raylib/`](raylib/README.md) | Desktop graphics and audio with the `Raylib` and `R3D` modules |
+| [`filament/`](filament/README.md) | 3D scenes with materials and light: the renderer Filament as the `Filament` module |
+| [`jolt/`](jolt/README.md) | Things that fall and collide: Jolt Physics as the `Jolt` module |
 | `modules/` | [Modules to share](modules/README.md): ciphers, a network, JSON. Slarp that is not in `std/`, but that more than one program uses |
 | `docs/` | The documentation |
 | `examples/` | Small programs |
@@ -112,6 +114,7 @@ your `PATH`. [Start](docs/start.md) goes through this step by step.
 | Write a kernel or a driver | [Without an operating system](docs/freestanding.md) |
 | Call Slarp from a browser or Node.js | [WebAssembly](docs/webassembly.md) |
 | Draw on the desktop or play sound | [Raylib](docs/raylib.md), [R3D](docs/r3d.md), [Binding reference](docs/raylib-api.md) |
+| Draw a 3D scene, or let things fall and collide | [Filament](docs/filament.md), [Jolt](docs/jolt.md) |
 | See where Slarp is going | [An operating system](docs/os.md) |
 | Look something up | [Library](docs/library.md), [Errors](docs/errors.md) |
 | Change the language | [Compiler](docs/compiler.md), with [bootstrapping](docs/compiler.md#bootstrapping) |

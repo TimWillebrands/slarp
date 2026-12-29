@@ -2,71 +2,11 @@
 ;; Clang reads the headers, including anonymous typedefs and evaluated enum expressions.
 (include "std.slarp")
 (include "process.slarp")
-(include "../modules/json.slarp")
+(include "../modules/clang.slarp")
+(use Clang)
 
-(defndynamic append-parts [s parts]
-  (if (empty? parts) s
-    (let [p (car parts)]
-      (append-parts (if (string? p) `(String.append-cstr %s %p) `(String.append %s %p))
-                    (cdr parts)))))
-(defmacro add [s :rest parts] `(set! %s %(append-parts s parts)))
-(defmacro cat [:rest parts] (append-parts '(the (Array Byte) []) parts))
-(defn str-of [s] (String.from-cstr s))
-(defn num [n] (Int.to-string n))
-(defn eq [s p] (String.= s &(str-of p)))
-(defn starts [s p] (String.at s 0 &(str-of p)))
-(defn find [s p] (String.find s &(str-of p) 0))
-(defn tail [s i] (String.slice s i (Array.length s)))
-(defn trim [s]
-  (let [i 0 j (Array.length s)]
-    (do (while (and (< i j) (Byte.is-space @(Array.nth s i))) (set! i (+ i 1)))
-        (while (and (< i j) (Byte.is-space @(Array.nth s (- j 1)))) (set! j (- j 1)))
-        (String.slice s i j))))
-(defn index-of [xs x]
-  (let [i 0 n (Array.length xs)]
-    (do (while (and (< i n) (not (String.= (Array.nth xs i) x))) (set! i (+ i 1)))
-        (if (= i n) -1 i))))
-(defn save [path text] (assert (write-file path text) path))
-(defn field [j node key] (Json.text j (Json.field j node key)))
-(defn kind [j node k] (eq &(field j node "kind") k))
-(defn qual [j node] (field j (Json.field j node "type") "qualType"))
-(defn first [j node] (Json.first j (Json.field j node "inner")))
-(defmacro children [j node i body]
-  `(let [%i (first %j %node)]
-     (while (>= %i 0) (do %body (set! %i (Json.next %j %i))))))
-(defn round-up [n a] (* a (/ (+ n (- a 1)) a)))
 (defn short [s] (if (starts s "R3D_") (tail s 4) @s))
 (defn full [s] (if (starts s "R3D_") (cat "R3D." &(short s)) (cat "Raylib." s)))
-
-;; floats counts consecutive float32 members for AAPCS64 homogeneous aggregates.
-(deftype Type [name (Array Byte) size Int align Int floats Int record Bool])
-(deftype Types [keys (Array (Array Byte)) values (Array Type)])
-(defn insert [table key t]
-  (let [ts table ks (Array.push-back (replace! (Types.keys &ts) []) key)
-        vs (Array.push-back (replace! (Types.values &ts) []) t)]
-    (Types.init ks vs)))
-(defmacro enter [ts key t] `(let [new %t] (set! %ts (insert %ts %key new))))
-(defn scalar [name size] (Type.init (str-of name) size size 0 false))
-(defn builtins []
-  (let [ts (Types.init [] [])]
-    (do (enter ts (str-of "void") (scalar "Unit" 0))
-        (enter ts (str-of "bool") (scalar "Bool" 1))
-        (enter ts (str-of "_Bool") (scalar "Bool" 1))
-        (enter ts (str-of "float") (Type.init (str-of "Float32") 4 4 1 false))
-        (enter ts (str-of "double") (scalar "Float64" 8))
-        (enter ts (str-of "int") (scalar "Int32" 4))
-        (enter ts (str-of "unsigned int") (scalar "UInt32" 4))
-        (enter ts (str-of "long") (scalar "Int" 8))
-        (enter ts (str-of "char") (scalar "Byte" 1))
-        (enter ts (str-of "unsigned char") (scalar "Byte" 1))
-        (enter ts (str-of "unsigned short") (scalar "UInt16" 2))
-        (enter ts (str-of "int8_t") (scalar "Int8" 1))
-        (enter ts (str-of "uint8_t") (scalar "Byte" 1))
-        (enter ts (str-of "int16_t") (scalar "Int16" 2))
-        (enter ts (str-of "uint16_t") (scalar "UInt16" 2))
-        (enter ts (str-of "int32_t") (scalar "Int32" 4))
-        (enter ts (str-of "uint32_t") (scalar "UInt32" 4))
-        ts)))
 
 (sig resolve (Fn [(Ref Types) (Ref (Array Byte))] Type))
 (defn resolve [ts s]
@@ -144,18 +84,13 @@
                 (set! previous i))))
         (Section.init ts out))))
 
-(defmacro sh-args [:rest words] `[%@(sh-words words)])
 (defn headers [options]
-  (match (Command.output
-           (Command.of
-             (Array.reduce options
-               (sh-args clang -std=c11 -Ibuild/r3d/external/raylib/src -Ibuild/r3d/include
-                        -include raylib.h -include raymath.h -include rcamera.h -include rlgl.h
-                        -include r3d/r3d.h -include r3d/r3d_color.h -include r3d/r3d_texture.h
-                        -include r3d/r3d_sky_shader.h -include r3d/r3d_vertex.h -x c /dev/null)
-               (fn [words word] (Array.push-back words @word)))))
-    (Result.Ok j) j
-    (Result.Err n) (do (exit n) [])))
+  (output &(Array.reduce options
+             (sh-args -std=c11 -Ibuild/r3d/external/raylib/src -Ibuild/r3d/include
+                      -include raylib.h -include raymath.h -include rcamera.h -include rlgl.h
+                      -include r3d/r3d.h -include r3d/r3d_color.h -include r3d/r3d_texture.h
+                      -include r3d/r3d_sky_shader.h -include r3d/r3d_vertex.h -x c /dev/null)
+             (fn [words word] (Array.push-back words @word)))))
 
 ;; The adapter receives a function address followed by one pointer per argument.
 ;; Slarp returns up to eight scalar pieces in registers. RayABI.Out adds eight
@@ -312,7 +247,7 @@
               &(cat "; Generated by raylib/generate.slarp. See raylib/README.md.\n"
                     "(defmodule " &(str-of (if r3d "R3D" "Raylib")) "\n" &regs ")\n" &(assembly &a)))
         (cat "  (private symbols address)\n  (def symbols (static Int " &(num count) "))\n"
-             "  (defn address [slot name] (RayABI.address symbols slot name))\n"
+             "  (defn address [slot name] (Native.address symbols slot name))\n"
              "  (defn load [path] (RayABI.load symbols path \"\n" &(tail &checks 1) "\"))\n\n"
              &out))))
 

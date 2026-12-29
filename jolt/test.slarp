@@ -1,0 +1,175 @@
+(include "jolt.slarp")
+(use Jolt)
+
+(def started false)
+(defn start []
+  (unless started
+    (do (assert (Jolt.load-default) "build with ./slarp jolt/build.slarp")
+        (RegisterDefaultAllocator)
+        (CreateFactory)
+        (RegisterTypes)
+        (set! started true))))
+
+(defn near [a b] (and (< (- a b) 0.001f32) (< (- b a) 0.001f32)))
+(defn vec [x y z] (Vec3.init x y z))
+(defn still [] (Quat.init 0f32 0f32 0f32 1f32))
+(defn box [x y z] (Jolt.as Jolt.Shape (BoxShape.Create &(vec x y z) DEFAULT_CONVEX_RADIUS)))
+
+; A floor with its top at height 0. All bodies are in one layer, and collide with each other.
+(deftype World [system (Ptr Jolt.PhysicsSystem) bodies (Ptr Jolt.BodyInterface) floor UInt32])
+(defn add [bodies shape at motion]
+  (let [settings (BodyCreationSettings.Create3 shape &at &(still) motion 0u32)
+        id (BodyInterface.CreateAndAddBody bodies settings Activation.Activate)]
+    (do (BodyCreationSettings.Destroy settings) (Shape.Destroy shape) id)))
+(defn world []
+  (do (start)
+      (let [layers (BroadPhaseLayerInterfaceTable.Create 1u32 1u32) pairs (ObjectLayerPairFilterTable.Create 1u32)]
+        (do (BroadPhaseLayerInterfaceTable.MapObjectToBroadPhaseLayer layers 0u32 0u8)
+            (ObjectLayerPairFilterTable.EnableCollision pairs 0u32 0u32)
+            (let [settings (PhysicsSystemSettings.init 64u32 0u32 64u32 64u32 0u32 layers pairs
+                                                       (ObjectVsBroadPhaseLayerFilterTable.Create layers 1u32 pairs 1u32))
+                  system (PhysicsSystem.Create &settings) bodies (PhysicsSystem.GetBodyInterface system)]
+              (World.init system bodies (add bodies (box 10f32 1f32 10f32) (vec 0f32 -1f32 0f32) MotionType.Static)))))))
+
+(defn run [w steps]
+  (let [memory (TempAllocator.CreateDefault) jobs (JobSystemThreadPool.Create &(JobSystemThreadPoolConfig.zero)) ok true]
+    (do (for [i 0 steps]
+          (when (/= (PhysicsSystem.Update @(World.system w) (/ 1f32 60f32) 1i32 memory jobs) PhysicsUpdateError.None) (set! ok false)))
+        (JobSystem.Destroy jobs)
+        (TempAllocator.Destroy memory)
+        ok)))
+
+(defn test-math []
+  (do (start)
+      (let [turn (Quat.FromEulerAngles &(vec 0f32 (/ M_PI 2f32) 0f32))
+            v (Quat.Rotate &turn &(vec 1f32 0f32 0f32))
+            m (Mat4.Translation &(vec 1f32 2f32 3f32))
+            axis (Vec3.zero) angle 0f32]
+        (do (Quat.GetAxisAngle &turn &axis &angle)              ; two results, through references
+            (and (near @(Vec3.z &v) -1f32)
+                 (and (near angle (/ M_PI 2f32))
+                      (and (near @(Vec3.y &axis) 1f32)
+                           (= @(Vec4.y (Fixed4.v3 (Mat4.column &m))) 2f32))))))))
+
+(defn test-shape []
+  (do (start)
+      (let [points [(vec 0f32 0f32 0f32) (vec 1f32 0f32 0f32) (vec 0f32 1f32 0f32) (vec 0f32 0f32 1f32)]
+            settings (ConvexHullShapeSettings.Create (Array.unsafe-raw &points) 4u32 0f32)
+            hull (Jolt.as Jolt.Shape (ConvexHullShapeSettings.CreateShape settings))
+            volume (Shape.GetVolume hull)
+            bounds (Shape.GetLocalBounds (box 1f32 2f32 3f32))]
+        (do (ShapeSettings.Destroy (Jolt.as Jolt.ShapeSettings settings))
+            (Shape.Destroy hull)
+            (and (near volume (/ 1f32 6f32)) (near @(Vec3.z (AABox.max &bounds)) 3f32))))))
+
+(defn test-defaults []
+  (do (start)
+      (let [hinge (HingeConstraintSettings.Init) character (CharacterVirtualSettings.Init)]
+        (and (near @(HingeConstraintSettings.limitsMax &hinge) M_PI)
+             (and @(ConstraintSettings.enabled (HingeConstraintSettings.base &hinge))
+                  (= @(CharacterVirtualSettings.maxNumHits &character) 256u32))))))
+
+(defn test-fall []
+  (let [w (world) id (add @(World.bodies &w) (box 0.5f32 0.5f32 0.5f32) (vec 0f32 2f32 0f32) MotionType.Dynamic)
+        ok (run &w 180) at (Vec3.zero) turn (Quat.zero) ids [0u32 0u32]]
+    (do (BodyInterface.GetPositionAndRotation @(World.bodies &w) id &at &turn)
+        (PhysicsSystem.GetBodies @(World.system &w) (Array.unsafe-raw &ids) 2u32)
+        (BodyInterface.SetUserData @(World.bodies &w) id 18446744073709551615u64)
+        (let [data (BodyInterface.GetUserData @(World.bodies &w) id)]
+          (do (PhysicsSystem.Destroy @(World.system &w))
+              (and ok (and (< @(Vec3.y &at) 0.51f32)
+                           (and (> @(Vec3.y &at) 0.48f32)
+                                (and (near @(Quat.w &turn) 1f32)
+                                     (and (= @(Array.nth &ids 1) id) (= data 18446744073709551615u64)))))))))))
+
+(defn test-lock []
+  (let [w (world) locks (PhysicsSystem.GetBodyLockInterface @(World.system &w))
+        lock (BodyLockInterface.LockRead locks @(World.floor &w))
+        id (Body.GetID @(BodyLockRead.body &lock))]
+    (do (BodyLockInterface.UnlockRead locks &lock)
+        (PhysicsSystem.Destroy @(World.system &w))
+        (= id @(World.floor &w)))))
+
+(defn test-ray []
+  (let [w (world) hit (RayCastResult.zero)
+        found (NarrowPhaseQuery.CastRay (PhysicsSystem.GetNarrowPhaseQuery @(World.system &w)) &(vec 0f32 4f32 0f32) &(vec 0f32 -8f32 0f32)
+                                        &hit (Pointer.null) (Pointer.null) (Pointer.null))]
+    (do (PhysicsSystem.Destroy @(World.system &w))
+        (and found (and (near @(RayCastResult.fraction &hit) 0.5f32) (= @(RayCastResult.bodyID &hit) @(World.floor &w)))))))
+
+; Twelve arguments, the last four on the stack. C calls back with our own pointer, and takes a float from us.
+(sig collided (Fn [(Ptr Float32) (Ref Jolt.CollideShapeResult)] Float32))
+(defn collided [depth hit]
+  (do (Pointer.set! depth 0 @(CollideShapeResult.penetrationDepth hit)) 1f32))
+(export collided "slarp_jolt_test_collided")
+(defn test-collide []
+  (let [w (world) shape (box 1f32 1f32 1f32) depth [0f32]
+        found (NarrowPhaseQuery.CollideShape (PhysicsSystem.GetNarrowPhaseQuery @(World.system &w)) shape &(vec 1f32 1f32 1f32)
+                &(Mat4.Translation &(vec 0f32 0.75f32 0f32)) &(CollideShapeSettings.Init) &(Vec3.zero)
+                (Pointer.of collided) (Pointer.at Byte (Pointer.address (Array.unsafe-raw &depth)))
+                (Pointer.null) (Pointer.null) (Pointer.null) (Pointer.null))]
+    (do (Shape.Destroy shape)
+        (PhysicsSystem.Destroy @(World.system &w))
+        (and found (near @(Array.nth &depth 0) 0.25f32)))))
+
+; Ten arguments, of which four are floats.
+(defn test-buoyancy []
+  (let [w (world) id (add @(World.bodies &w) (box 0.5f32 0.5f32 0.5f32) (vec 0f32 2f32 0f32) MotionType.Dynamic)
+        pushed (BodyInterface.ApplyBuoyancyImpulse @(World.bodies &w) id &(vec 0f32 5f32 0f32) &(vec 0f32 1f32 0f32)
+                                                   2f32 0f32 0f32 &(Vec3.zero) &(vec 0f32 -10f32 0f32) 0.5f32)
+        speed (BodyInterface.GetLinearVelocity @(World.bodies &w) id)]
+    (do (PhysicsSystem.Destroy @(World.system &w))
+        ; Twice the weight pushes up, for half a second.
+        (and pushed (near @(Vec3.y &speed) 10f32)))))
+
+; Jolt calls these from the threads of its job system.
+(def contacts (static UInt32 1))
+(sig validate (Fn [(Ptr Byte) (Ptr Jolt.Body) (Ptr Jolt.Body) (Ref Jolt.Vec3) (Ref Jolt.CollideShapeResult)] Int32))
+(defn validate [data a b base hit] ValidateResult.AcceptAllContactsForThisBodyPair)
+(export validate "slarp_jolt_test_validate")
+(sig touched (Fn [(Ptr Byte) (Ptr Jolt.Body) (Ptr Jolt.Body) (Ptr Jolt.ContactManifold) (Ref Jolt.ContactSettings)] Unit))
+(defn touched [data a b manifold settings]
+  (do (Pointer.set-volatile! contacts 0 1u32)
+      (ContactSettings.set-relativeLinearSurfaceVelocity! settings (Vec3.init 0f32 0f32 0f32))))
+(export touched "slarp_jolt_test_touched")
+(defn test-contacts []
+  (let [w (world) listener (ContactListener.Create (Pointer.null))
+        procs (ContactListener_Procs.init (Pointer.of validate) (Pointer.of touched) (Pointer.null) (Pointer.null))]
+    (do (ContactListener.SetProcs &procs)
+        ; JoltC keeps the address that it gets, so SetProcs has to give it a copy that stays.
+        (set! procs (ContactListener_Procs.zero))
+        (PhysicsSystem.SetContactListener @(World.system &w) listener)
+        (add @(World.bodies &w) (box 0.5f32 0.5f32 0.5f32) (vec 0f32 1f32 0f32) MotionType.Dynamic)
+        (let [ok (run &w 60)]
+          (do (PhysicsSystem.Destroy @(World.system &w))
+              (ContactListener.Destroy listener)
+              (and ok (= (Pointer.get-volatile contacts 0) 1u32)))))))
+
+; DrawUnitSphere is the one function that takes a struct by value.
+(def highest (static Float32 1))
+(sig triangle (Fn [(Ptr Byte) (Ref Jolt.Vec3) (Ref Jolt.Vec3) (Ref Jolt.Vec3) UInt32 Int32] Unit))
+(defn triangle [data a b c color shadow]
+  (when (> @(Vec3.y a) (Pointer.get highest 0)) (Pointer.set! highest 0 @(Vec3.y a))))
+(export triangle "slarp_jolt_test_triangle")
+(defn test-draw []
+  (do (start)
+      (DebugRenderer.SetProcs &(DebugRenderer_Procs.init (Pointer.null) (Pointer.of triangle) (Pointer.null)))
+      (let [renderer (DebugRenderer.Create (Pointer.null))]
+        (do (DebugRenderer.DrawUnitSphere renderer (Mat4.Translation &(vec 0f32 4f32 0f32)) 4294967295u32
+                                          DebugRenderer_CastShadow.Off DebugRenderer_DrawMode.Solid)
+            (DebugRenderer.Destroy renderer)
+            (near (Pointer.get highest 0) 5f32)))))
+
+(defn main []
+  (do (assert (test-math) "math")
+      (assert (test-shape) "shapes")
+      (assert (test-defaults) "defaults")
+      (assert (test-fall) "falling body")
+      (assert (test-lock) "body lock")
+      (assert (test-ray) "ray")
+      (assert (test-collide) "collide")
+      (assert (test-buoyancy) "buoyancy")
+      (assert (test-contacts) "contact listener")
+      (assert (test-draw) "struct by value")
+      (println "ok: Jolt")
+      0))

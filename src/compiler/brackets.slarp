@@ -1,204 +1,340 @@
-; Where the brackets and the indentation disagree, for the two errors about brackets.
+; Which lines have the wrong brackets at their end, for the two errors about brackets.
 (defmodule Brackets
-  (use Tables Output Diagnostics Reader Source Linker)
-  (private start error-at token-line depth open-at open-line open-col open-new shut-at shut-line shut-col
-           rewind take column begins-line closes track is-module reaches agrees unit missing tried trust-open trust-shut
-           show-bracket scan is-bracket-error)
+  (use Tables Output Diagnostics Reader Source Linker Nodes Facts)
+  (private start line-start token-line token-col starts-line pass take is-prefix closes closer-of is-module
+           depth open-at open-col open-head open-parts open note-part close-to
+           parts-of is-choice lacks
+           unit-pos unit-line unit-start unit-depth unit-col one-line run-from run-to run-line
+           seen cost failed most-fixes most-odd fix-count fixes-before fix-from fix-to fix-line fix-text fix-len closers closers-len
+           after-run commit meant is-result note-fix loosen settle every none read-unit price mend-unit mend emit-fix)
 
-  ; The reader finds out about a bracket at the end of the file, or at one that closes nothing. The mistake is
-  ; often far above that. Whoever wrote it did indent as they meant it, so there are two things to look for:
+  ; The reader finds out about a bracket at the end of the file, or at one that closes nothing. The mistake is often far
+  ; above that. Whoever wrote it did indent as they meant it, so this reads the text again, and asks after each line what
+  ; the next one says about it:
   ;
-  ; - A line starts at the column of a bracket that is still open, or left of it. That should have been closed.
-  ; - A line starts right of the form before it, which is closed. That should still have been open.
+  ; - What starts at the column of the next line, or right of it, has to be closed.
+  ; - What starts left of it has to be open.
   ;
-  ; Indentation is no rule of Slarp, so that alone proves nothing. It only counts if the brackets are right again
-  ; with that one change, up to the next top-level form, and no line in there disagrees. Otherwise nothing is said.
+  ; Indentation is no rule of Slarp. So a top-level form that is closed at its end, and not before, is right, however it is
+  ; indented. For another one there are two ways: change every line that disagrees, or only one of them. The best leaves the
+  ; least that is odd: lines that change, lines that still disagree, and built-in forms with the wrong number of parts.
   ;
-  ; This reads the text of the file again, with `pos` and `line` of the reader, which does not go on.
+  ; The hint is the line as it should be. Whoever has to count brackets again gets it wrong again.
 
-  (def start 0)      ; of the text of the file
-  (def error-at 0)   ; where the reader stopped
-  (def token-line 0)
+  (def start 0)           ; of the text of the file
+  (def line-start 0)      ; where the line of `pos` starts
+  (def token-line 0)      ; of the last token
+  (def token-col 0)
+  (def starts-line false) ; it is the first one on its line
 
   (def depth 0)
-  (def open-at (static Int 1001))   ; the brackets that are open
-  (def open-line (static Int 1001))
+  (def open-at (static Int 1001))    ; the brackets that are open
   (def open-col (static Int 1001))
-  (def open-new (static Bool 1001)) ; no line started in it yet
-  (def shut-at (static Int 1001))   ; by depth, the last one that was closed in the form that is open there, or -1
-  (def shut-line (static Int 1001))
-  (def shut-col (static Int 1001))
+  (def open-head (static Int 1001))  ; the name right behind it, or -1
+  (def open-parts (static Int 1001)) ; how many parts it has until now, with that name
 
-  (sig rewind (Fn [] Unit))
-  (defn rewind []
-    (do (set! pos start)
-        (set! line (+ (* (/ line line-base) line-base) 1))
-        (set! depth 0)
-        (Pointer.set! shut-at 0 -1)))
+  ; The reader went from `from` to pos. Is that to another line?
+  (sig pass (Fn [Int] Bool))
+  (defn pass [from]
+    (let [i from new false]
+      (do (while (< i pos)
+            (do (when (= (Pointer.get src i) \newline) (do (set! line-start (+ i 1)) (set! new true)))
+                (set! i (+ i 1))))
+          new)))
 
   ; Go past a bracket, a string, a character or a name. Returns where it starts, or -1 at the end.
   (sig take (Fn [] Int))
   (defn take []
-    (do (skip-blank)
-        (set! token-line line)
-        (if (at-end)
-          -1
-          (let [at pos c (peek)]
-            (do (advance)
-                (cond (= c \")
-                      (do (while (and (not (at-end)) (/= (peek) \"))
-                            (do (when (= (peek) \\) (advance)) (advance)))
-                          (advance))
-                      (= c \\)
-                      (let [alpha (is-alpha (peek))]
-                        (do (advance) (while (and alpha (is-alpha (peek))) (advance))))
-                      (or (is-delimiter c) (or (or (= c \&) (= c \@)) (or (= c \%) (or (= c \') (= c \`))))) ()
-                      (while (not (is-delimiter (peek))) (advance)))
-                at)))))
+    (let [before pos]
+      (do (skip-blank)
+          (set! starts-line (pass before))
+          (set! token-line line)
+          (set! token-col (- pos line-start))
+          (if (at-end)
+            -1
+            (let [at pos c (peek)]
+              (do (advance)
+                  (cond (= c \")
+                        (do (while (and (not (at-end)) (/= (peek) \"))
+                              (do (when (= (peek) \\) (advance)) (advance)))
+                            (advance)
+                            (when (pass at) ()))
+                        (= c \\)
+                        (let [alpha (is-alpha (peek))]
+                          (do (advance) (while (and alpha (is-alpha (peek))) (advance))))
+                        (or (is-delimiter c) (is-prefix c)) ()
+                        (while (not (is-delimiter (peek))) (advance)))
+                  at))))))
 
-  (sig column (Fn [Int] Int))
-  (defn column [at]
-    (let [i at]
-      (do (while (and (> i start) (/= (Pointer.get src (- i 1)) \newline)) (set! i (- i 1))) (- at i))))
-
-  ; Is this the first of its line, and not a bracket that closes?
-  (sig begins-line (Fn [Int] Bool))
-  (defn begins-line [at]
-    (let [i at]
-      (do (while (and (> i start) (and (is-space (Pointer.get src (- i 1))) (/= (Pointer.get src (- i 1)) \newline)))
-            (set! i (- i 1)))
-          (and (or (= i start) (= (Pointer.get src (- i 1)) \newline)) (not (closes (Pointer.get src at)))))))
+  (sig is-prefix (Fn [Byte] Bool))
+  (defn is-prefix [c] (or (or (= c \&) (= c \@)) (or (= c \%) (or (= c \') (= c \`)))))
 
   (sig closes (Fn [Byte] Bool))
   (defn closes [c] (or (= c \)) (= c \])))
 
-  ; Count what take gave. False if it closes something that is not open.
-  (sig track (Fn [Int] Bool))
-  (defn track [at]
-    (let [c (Pointer.get src at) top (- depth 1)]
-      (cond (or (= c \() (= c \[))
-            (if (= depth 1000)
-              false
-              (do (Pointer.set! open-at depth at)
-                  (Pointer.set! open-line depth token-line)
-                  (Pointer.set! open-col depth (column at))
-                  (Pointer.set! open-new depth true)
-                  (set! depth (+ depth 1))
-                  (Pointer.set! shut-at depth -1)
-                  true))
-            (not (closes c)) true
-            (or (= depth 0) (/= c (if (= (Pointer.get src (Pointer.get open-at top)) \() \) \]))) false
-            (do (set! depth top)
-                (Pointer.set! shut-at top (Pointer.get open-at top))
-                (Pointer.set! shut-line top (Pointer.get open-line top))
-                (Pointer.set! shut-col top (Pointer.get open-col top))
-                true))))
+  ; What closes open bracket i.
+  (sig closer-of (Fn [Int] Byte))
+  (defn closer-of [i] (if (= (Pointer.get src (Pointer.get open-at i)) \() \) \]))
 
   (sig is-module (Fn [Int] Bool))
   (defn is-module [at] (source-starts at (- src-end at) "(defmodule"))
 
-  ; Is a bracket open at this column, or right of it?
-  (sig reaches (Fn [Int] Bool))
-  (defn reaches [col]
-    (let [i 0]
-      (do (while (and (< i depth) (< (Pointer.get open-col i) col)) (set! i (+ i 1))) (< i depth))))
+  ; ---------------------------------------------------------- how many parts a form has
 
-  ; The outermost bracket that is no module, or 0.
-  (sig unit (Fn [] Int))
-  (defn unit []
-    (let [i 0]
-      (do (while (and (< i depth) (is-module (Pointer.get open-at i))) (set! i (+ i 1))) (if (= i depth) 0 i))))
-
-  ; Are the brackets right from here on, up to the next line that starts at column left or before it? There only `base`
-  ; of them have to be open. If this is such a line itself (other), it is enough that nothing is closed too often.
-  (sig agrees (Fn [Int Int Int Bool] Bool))
-  (defn agrees [first left base other]
-    (let [at first going true good true]
+  ; How many parts come behind the name of a built-in form, counted in what Facts says of it: "(if test then else)", or
+  ; "(Fn [a a] Bool)". -1 if that can be more than one number, and 0 if it is no such form.
+  (sig parts-of (Fn [Int] Int))
+  (defn parts-of [s]
+    (let [shape (form-shape s) is-form (/= (str-len shape) 0) text (if is-form shape (builtin-type s))
+          len (str-len text) level (if is-form 1 2) at 0 i 0 n (if is-form -1 0) going (> len 0)]
       (do (while going
-            (if (= at -1)
-              (do (set! good (or other (= depth 0))) (set! going false))
-              (let [col (if (and (/= at first) (begins-line at)) (column at) -1)]
-                (do (cond (= col -1) ()
-                          (<= col left)
-                          (do (set! good (or other (if (= col left) (= depth base) (not (reaches col))))) (set! going false))
-                          (and (not other) (reaches col)) (do (set! good false) (set! going false))
-                          ())
-                    (when going
-                      (if (track at) (set! at (take)) (do (set! good false) (set! going false))))))))
-          good)))
+            (let [c (Pointer.get text i) before (if (= i 0) \space (Pointer.get text (- i 1)))]
+              (do (when (and (= at level) (and (not (is-space c)) (and (not (closes c)) (or (is-space before) (or (= before \() (= before \[))))))
+                    (if (= c \.) (do (set! n -1) (set! going false)) (set! n (+ n 1))))
+                  (cond (or (= c \() (= c \[)) (set! at (+ at 1))
+                        (closes c) (do (set! at (- at 1)) (when (< at level) (set! going false)))
+                        ())
+                  (set! i (+ i 1)))))
+          n)))
 
-  (def missing true)     ; the error can come from a bracket that is not there
-  (def tried -1)         ; up to here nothing was found
-  (def trust-open true)  ; no line that starts left of an open bracket was right after all
-  (def trust-shut true)  ; and none that is indented further than what is closed
+  ; Forms with pairs in them.
+  (sig is-choice (Fn [Int] Bool))
+  (defn is-choice [s] (or (sym-is s "cond") (or (sym-is s "match") (sym-is s "match-ref"))))
 
-  (sig show-bracket (Fn [Int Int] Unit))
-  (defn show-bracket [at line]
-    (let [end (+ at 1)]
-      (do (while (and (< (- end at) 40) (not (is-delimiter (Pointer.get src end)))) (set! end (+ end 1)))
-          (fact "hint: ") (emit-source at (- end at)) (emit " on line ") (emit-int (mod line line-base)))))
+  ; How many parts open bracket i has fewer than it needs. Below 0 if it has more, and 0 if nothing says so.
+  (sig lacks (Fn [Int] Int))
+  (defn lacks [i]
+    (let [s (Pointer.get open-head i) n (if (< s 0) 0 (parts-of s)) got (- (Pointer.get open-parts i) 1)]
+      (cond (= n 0) 0
+            (> n 0) (- n got)
+            (= got 0) 1
+            (and (is-choice s) (= (mod got 2) 0)) -1
+            0)))
 
-  ; Look for the first line after `tried` that disagrees. Returns whether to look again.
-  (sig scan (Fn [] Bool))
-  (defn scan []
-    (let [at 0 going true again false]
-      (do (rewind)
+  ; ---------------------------------------------------------- one top-level form
+
+  (def unit-pos 0)
+  (def unit-line 0)
+  (def unit-start 0)    ; of its first line
+  (def unit-depth 0)    ; how many modules are open around it
+  (def unit-col 0)
+  (def one-line false)  ; it ends there: the first line of a module, or a bracket that closes one. What is in it are other forms
+
+  (def run-from 0)      ; the brackets that close, right before the next token. There can be none
+  (def run-to 0)
+  (def run-line 0)
+
+  (def seen 0)          ; how many lines did not agree, of those that could stay as they are
+  (def cost 0)
+  (def failed false)
+
+  (def most-fixes 6)    ; with more than that, the indentation means nothing
+  (def most-odd 50)     ; every one of them is a time to read the form
+  (def fix-count 0)
+  (def fixes-before 0)  ; in the forms before this one
+  (def fix-from (static Int 6))
+  (def fix-to (static Int 6))
+  (def fix-line (static Int 6))
+  (def fix-text (static Int 6)) ; what goes there, in closers
+  (def fix-len (static Int 6))
+  (def closers (static Byte 6000))
+  (def closers-len 0)
+
+  (sig open (Fn [Int] Unit))
+  (defn open [at]
+    (if (= depth 1000)
+      (set! failed true)
+      (do (Pointer.set! open-at depth at)
+          (Pointer.set! open-col depth token-col)
+          (Pointer.set! open-head depth -1)
+          (Pointer.set! open-parts depth 0)
+          (set! depth (+ depth 1)))))
+
+  ; The token from `at` up to pos closes nothing.
+  (sig note-part (Fn [Int] Unit))
+  (defn note-part [at]
+    (let [c (Pointer.get src at) opens (or (= c \() (= c \[)) top (- depth 1)]
+      (when (not (is-prefix c))
+        (do (when (>= top 0)
+              (do (when (and (not opens) (= (Pointer.get open-parts top) 0)) (Pointer.set! open-head top (intern at (- pos at))))
+                  (Pointer.set! open-parts top (+ (Pointer.get open-parts top) 1))))
+            (when opens (open at))))))
+
+  (sig close-to (Fn [Int] Unit))
+  (defn close-to [to]
+    (while (> depth to)
+      (do (set! depth (- depth 1)) (when (/= (lacks depth) 0) (set! cost (+ cost 1))))))
+
+  ; How many brackets the run leaves open, or -1 if there is one in it that closes nothing.
+  (sig after-run (Fn [] Int))
+  (defn after-run []
+    (let [i run-from left depth]
+      (do (while (and (>= left 0) (< i run-to))
+            (do (when (closes (Pointer.get src i))
+                  (set! left (if (and (> left 0) (= (Pointer.get src i) (closer-of (- left 1)))) (- left 1) -1)))
+                (set! i (+ i 1))))
+          left)))
+
+  ; There is more behind the run on its line, so nothing says what it should be.
+  (sig commit (Fn [] Unit))
+  (defn commit []
+    (let [left (after-run)] (if (< left unit-depth) (set! failed true) (close-to left))))
+
+  ; How many brackets are open for a line that starts at this column. If it starts with one that closes, that one too.
+  (sig meant (Fn [Int Bool] Int))
+  (defn meant [col shuts]
+    (let [i 0]
+      (do (while (and (< i depth) (< (Pointer.get open-col i) col)) (set! i (+ i 1)))
+          (if (and shuts (< i depth)) (+ i 1) i))))
+
+  ; Does only the test of a cond end here, or the pattern of a match? Then the result can be further to the right.
+  (sig is-result (Fn [Int Int] Bool))
+  (defn is-result [left want]
+    (and (> left 0)
+         (and (= left (- want 1))
+              (let [s (Pointer.get open-head (- left 1)) got (- (Pointer.get open-parts (- left 1)) 1)]
+                (and (>= s 0) (and (is-choice s) (= (mod got 2) (if (sym-is s "cond") 1 0))))))))
+
+  ; `want` brackets have to stay open, whatever the run says. It left `left`. What is closed here and was not cannot be a form
+  ; without all its parts: then the indentation means nothing, as with `(defn f [x]` above a body at the same column. Nor can it
+  ; be a module at the left margin: its last line can be any one.
+  (sig note-fix (Fn [Int Int] Unit))
+  (defn note-fix [left want]
+    (let [i depth f fix-count kept (< f most-fixes)]
+      (do (set! fix-count (+ f 1))
+          (when kept
+            (do (Pointer.set! fix-from f run-from)
+                (Pointer.set! fix-to f run-to)
+                (Pointer.set! fix-line f run-line)
+                (Pointer.set! fix-text f closers-len)
+                (Pointer.set! fix-len f (- depth want))))
+          (while (> i want)
+            (do (set! i (- i 1))
+                (when kept (do (Pointer.set! closers closers-len (closer-of i)) (set! closers-len (+ closers-len 1))))
+                (when (and (< i left) (or (> (lacks i) 0) (= (Pointer.get open-col i) -1))) (set! failed true)))))))
+
+  ; What is open from there on can have lines at this column, although it starts there itself. The next one is not odd again.
+  (sig loosen (Fn [Int Int] Unit))
+  (defn loosen [from col]
+    (let [i from] (while (< i depth) (do (Pointer.set! open-col i (- col 1)) (set! i (+ i 1))))))
+
+  ; A line starts at this column, or the file ends: -1. It can be the first one behind the form. Change the run in front of it if
+  ; it cannot stay, if it is number `which` of those that do not agree, or if that is `every`. A result of a cond or a match that
+  ; is further to the right is not odd, so it costs nothing, and `every` leaves it. But it can be the only one.
+  (sig settle (Fn [Int Bool Int Bool] Unit))
+  (defn settle [col shuts which ends]
+    (let [left (after-run) module (- unit-depth 1)]
+      (do ; the forms of a module may be at the left margin too. Then only the brackets say where it ends
+          (when (and one-line (and (>= left unit-depth) (and (>= col 0) (and (not shuts) (>= (Pointer.get open-col module) col)))))
+            (Pointer.set! open-col module -1))
+          (let [there (meant col shuts) want (if (and ends (> there unit-depth)) unit-depth there)
+                must (or ends (< left 0)) result (is-result left want)
+                chosen (or must (or (= which seen) (and (= which every) (not result))))]
+            (if (or (= left want) (and ends (and (and (>= left 0) (< left want)) (= (Pointer.get open-col left) -1))))
+              (close-to left)
+              (do (when (or chosen (not result)) (set! cost (+ cost 1)))
+                  (when (not must) (set! seen (+ seen 1)))
+                  (if chosen
+                    (do (note-fix left want) (close-to want))
+                    (do (close-to left) (loosen want col)))))))))
+
+  ; Read the form, up to the first line behind it.
+  (def every -1)
+  (def none 1000000)
+  (sig read-unit (Fn [Int] Unit))
+  (defn read-unit [which]
+    (let [going true first true]
+      (do (set! pos unit-pos) (set! line unit-line) (set! line-start unit-start) (set! depth unit-depth)
+          (set! seen 0) (set! cost 0) (set! failed false)
+          (set! fix-count fixes-before)
+          (set! closers-len (if (= fix-count 0) 0 (+ (Pointer.get fix-text (- fix-count 1)) (Pointer.get fix-len (- fix-count 1)))))
+          (set! run-from pos) (set! run-to pos)
           (while going
-            (do (set! at (take))
-                (when (or (= at -1) (= at error-at)) (set! going false))
-                (when (and going (begins-line at))
-                  (let [col (column at) line token-line top (- depth 1) i 0]
-                    (do ; the forms of a module may be at the left margin too
-                        (when (and (>= top 0) (and (Pointer.get open-new top) (is-module (Pointer.get open-at top))))
-                          (when (>= (Pointer.get open-col top) col) (Pointer.set! open-col top -1)))
-                        (while (< i depth) (do (Pointer.set! open-new i false) (set! i (+ i 1))))
-                        (cond (<= at tried) ()
-                              (and (>= top 0) (>= (Pointer.get open-col top) col))
-                              (let [base (unit) left (Pointer.get open-col base) by (Pointer.get open-at top)
-                                    by-line (Pointer.get open-line top)]
-                                (when (and missing (or trust-open (<= col left)))
-                                  (do (set! going false)
-                                      (while (and (> depth 0) (>= (Pointer.get open-col (- depth 1)) col))
-                                        (set! depth (- depth 1)))
-                                      (if (agrees at left base (<= col left))
-                                        (do (show-bracket by by-line) (emit " is still open at line ")
-                                            (emit-int (mod line line-base))
-                                            (emit (if (= col 0) ", which starts at the left margin" ", which is not indented further")))
-                                        (do (set! trust-open false) (set! tried at) (set! again true))))))
-                              (and trust-shut (and (>= (Pointer.get shut-at depth) 0) (not (is-module (Pointer.get shut-at depth)))))
-                              (let [by (Pointer.get shut-at depth) by-line (Pointer.get shut-line depth)]
-                                (when (and (< (Pointer.get shut-col depth) col) (< by-line line))
-                                  (do (set! going false)
-                                      (Pointer.set! open-at depth by)
-                                      (Pointer.set! open-line depth by-line)
-                                      (Pointer.set! open-col depth (Pointer.get shut-col depth))
-                                      (set! depth (+ depth 1))
-                                      (Pointer.set! shut-at depth -1)
-                                      (if (agrees at (Pointer.get open-col (unit)) (unit) false)
-                                        (do (show-bracket by by-line) (emit " is closed before line ")
-                                            (emit-int (mod line line-base))
-                                            (emit ", which is indented as if it is still open"))
-                                        (do (set! trust-shut false) (set! tried at) (set! again true))))))
-                              ()))))
-                (when (and going (not (track at))) (set! going false))))
-          again)))
+            (let [before pos before-line line before-start line-start at (take)
+                  shuts (and (>= at 0) (closes (Pointer.get src at)))
+                  starts (or (< at 0) (and (not first) starts-line))
+                  col (if (< at 0) -1 token-col)
+                  ; `)` at the column of the form is behind it if that is closed already
+                  ends (and starts (or (or one-line (< col unit-col))
+                                       (and (= col unit-col) (or (not shuts) (= (after-run) unit-depth)))))]
+              (do (cond starts (settle col shuts which ends)
+                        (not shuts) (commit)
+                        ())
+                  (cond (or ends failed) (do (set! pos before) (set! line before-line) (set! line-start before-start) (set! going false))
+                        shuts
+                        (do (when (or starts (= run-from run-to)) (set! run-from at)) (set! run-to pos))
+                        (do (note-part at) (set! run-from pos) (set! run-to pos)))
+                  (set! run-line line)
+                  (set! first false)))))))
 
-  ; Is it about a bracket? An "unexpected character" can be something else. At the end of the file no bracket was closed
-  ; too early, and where none is open there is none missing.
-  (sig is-bracket-error (Fn [] Bool))
-  (defn is-bracket-error []
+  (sig price (Fn [] Int))
+  (defn price [] (if failed none cost))
+
+  (sig mend-unit (Fn [] Unit))
+  (defn mend-unit []
+    (do (read-unit none)
+        (when (or failed (> fix-count fixes-before))
+          (let [odd seen least (price) best none i 0]
+            (do (read-unit every)
+                (when (<= (price) least) (do (set! least (price)) (set! best every)))
+                (while (and (< i odd) (< i most-odd))
+                  (do (read-unit i)
+                      (when (< (price) least) (do (set! least (price)) (set! best i)))
+                      (set! i (+ i 1))))
+                (read-unit best)
+                (when (or (> odd most-odd) (> fix-count most-fixes)) (set! failed true)))))))
+
+  ; ---------------------------------------------------------- the file
+
+  (sig mend (Fn [] Unit))
+  (defn mend []
     (let [at 0]
-      (do (rewind)
+      (do (set! pos start)
+          (set! line-start start)
+          (set! line (+ (* (/ line line-base) line-base) 1))
+          (set! failed false)
+          (skip-first)
           (set! at (take))
-          (while (and (/= at -1) (track at)) (set! at (take)))
-          (if (= at -1) (set! trust-shut false) (set! missing (> depth 0)))
-          (if (= at -1) (and (> depth 0) (= error-at src-end)) (= at error-at)))))
+          (while (and (>= at 0) (not failed))
+            (let [module (is-module at)]
+              (do (set! unit-col token-col)
+                  (when module (open at))
+                  (set! one-line (or module (closes (Pointer.get src at))))
+                  (set! unit-pos (if module (+ at 1) at))
+                  (set! unit-line token-line)
+                  (set! unit-start line-start)
+                  (set! unit-depth depth)
+                  (set! fixes-before fix-count)
+                  (mend-unit)
+                  (set! at (take))))))))
+
+  (sig emit-fix (Fn [Int] Unit))
+  (defn emit-fix [f]
+    (let [from (Pointer.get fix-from f) to (Pointer.get fix-to f) left from end to i from more (Pointer.get fix-len f)]
+      (do (while (< i to) (do (when (closes (Pointer.get src i)) (set! more (- more 1))) (set! i (+ i 1))))
+          (set! i 0)
+          (while (and (> left start) (/= (Pointer.get src (- left 1)) \newline)) (set! left (- left 1)))
+          (while (is-space (Pointer.get src left)) (set! left (+ left 1)))
+          (while (and (< end src-end) (/= (Pointer.get src end) \newline)) (set! end (+ end 1)))
+          (while (and (> end to) (is-space (Pointer.get src (- end 1)))) (set! end (- end 1)))
+          (fact "hint: going by the indentation, ")
+          (cond (= more 0) (emit "the brackets")
+                (do (emit-int (if (< more 0) (- 0 more) more))
+                    (emit (if (= (* more more) 1) " bracket is " " brackets are "))
+                    (emit (if (< more 0) "too many" "missing"))))
+          (emit " at the end of line ") (emit-int (mod (Pointer.get fix-line f) line-base))
+          (when (= more 0) (emit " are of the wrong kind"))
+          (emit (if (and (= from left) (and (= to end) (= (Pointer.get fix-len f) 0))) ". Leave out that line" ". Write: "))
+          (emit-source left (- from left))
+          (while (< i (Pointer.get fix-len f)) (do (put (Pointer.get closers (+ (Pointer.get fix-text f) i))) (set! i (+ i 1))))
+          (emit-source to (- end to)))))
 
   ; The reader stopped at `at`, or at the end of the file.
   (sig note-brackets (Fn [Int] Unit))
   (defn note-brackets [at]
-    (do (set! error-at (if (< at src-end) at src-end))
-        (set! start error-at)
-        ; the texts in src have a 0 byte between them
-        (while (and (> start 0) (/= (Pointer.get src (- start 1)) (Int.to-byte 0))) (set! start (- start 1)))
-        (when (is-bracket-error) (while (scan) ())))))
+    (let [f 0]
+      (do (set! start (if (< at src-end) at src-end))
+          ; the texts in src have a 0 byte between them
+          (while (and (> start 0) (/= (Pointer.get src (- start 1)) (Int.to-byte 0))) (set! start (- start 1)))
+          (mend)
+          (when (not failed) (while (< f fix-count) (do (emit-fix f) (set! f (+ f 1)))))))))
