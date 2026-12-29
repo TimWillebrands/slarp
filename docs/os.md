@@ -519,7 +519,8 @@ and a list of instructions with the numbers that LLVM gave them.
 
 ## Open questions
 
-- **Other processors.** The back end only knows the processor of the Pi and of new Macs. A computer with an Intel or AMD processor would need a second back end.
+- **Other processors.** The back end makes code for the processor of the Pi and for an x86-64, but the kernel only knows the machine of the Pi. A computer with an Intel or AMD processor needs its own start, page
+  tables and drivers.
 - **The state of the kernel with more cores.** It has one owner. How does it get from core to core, in a way that the checker can follow?
 - **What a game comes as.** Machine code behind page tables is the fastest. WebAssembly in an interpreter runs on any processor and keeps a game inside
   without page tables, but it is slower. [WASM-4](https://wasm4.org/docs/) would be a small way to try that: 160 by 160 pixels and four colours.

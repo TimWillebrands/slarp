@@ -1,27 +1,36 @@
-; The programs of macOS. They need more than the code: the C library of the system, as there is no other way to
+; The programs and libraries of macOS. They need more than the code: the C library of the system, as there is no other way to
 ; call that, and a signature without a name in it, or the system does not start them.
 (defmodule Native.MachO
   (use Text)
-  (def base 0x100000000)
+  (def base 0x100000000)               ; a library starts at 0
   (def head-size 4096)
   (def page 16384)
 
-  ; Code segments are for reading and running, 5. `end` is how far in memory.
-  (sig segment (Fn [(Ptr Byte) Int Int Int Int Int] Unit))
-  (defn segment [name from to at size flags]
-    (do (File.half 0x19) (File.half 72) (File.field name 16)
-        (File.word from) (File.word (- to from)) (File.word at) (File.word size)
-        (File.half flags) (File.half flags) (File.half 0) (File.half 0)))
+  (def commands 0)                     ; what the system reads first: each is a number, its size, and what goes with it
+  (sig command (Fn [Int Int] Unit))
+  (defn command [what size] (do (set! commands (+ commands 1)) (File.half what) (File.half size)))
 
-  ; Which function goes where in the table. Each is looked up by name in all that is loaded: that is libSystem and what
-  ; that needs itself.
-  (sig bindings (Fn [] Unit))
-  (defn bindings []
+  ; Code segments are for reading and running, 5. `end` is how far in memory. The sections in it follow. The system does not
+  ; need those, so a program has none, but what else reads a library expects them.
+  (sig segment (Fn [(Ptr Byte) Int Int Int Int Int Int] Unit))
+  (defn segment [name from to at size flags sections]
+    (do (command 0x19 (+ 72 (* 80 sections))) (File.field name 16)
+        (File.word from) (File.word (- to from)) (File.word at) (File.word size)
+        (File.half flags) (File.half flags) (File.half sections) (File.half 0)))
+  (sig section (Fn [(Ptr Byte) (Ptr Byte) Int Int Int Int] Unit))
+  (defn section [name within from size at flags]
+    (do (File.field name 16) (File.field within 16) (File.word from) (File.word size) (File.half at) (File.half 4)
+        (File.word 0) (File.half flags) (File.half 0) (File.word 0)))
+
+  ; Which function goes where in the table. A program looks each of them up by name in all that is loaded: that is libSystem and
+  ; what that needs itself. A library only looks in libSystem, as it does not know what else there is.
+  (sig bindings (Fn [Bool] Unit))
+  (defn bindings [library]
     (let [i 0]
       (do (when (> Image.imports 0)
-            (do (File.byte 62u8)                                     ; in all libraries
+            (do (File.byte (if library 17u8 62u8))                   ; in library 1, or in all of them
                 (File.byte 81u8)                                     ; an address
-                (File.byte 114u8) (File.byte 0u8)))                   ; from the start of segment 2
+                (File.byte (if library 113u8 114u8)) (File.byte 0u8))) ; from the start of segment 1, or 2 as a program has one more
           (while (< i Image.imports)
             (let [s (Image.import i)]
               (do (File.byte 64u8) (File.byte \_) (File.all (Pointer.add text (Pointer.get Symbol.from s)) (Pointer.get Symbol.size s)) (File.byte 0u8)
@@ -30,45 +39,112 @@
           (File.byte 0u8)
           (File.to (Type.round File.len 16)))))
 
-  (sig write (Fn [] Unit))
-  (defn write []
+  ; Where each function is that others can find: a tree of names. A node says where the function is whose name ends there, and then
+  ; which letters lead to which node. Those in one node are next to each other in Image.exports, because that has an order.
+  (def tree 0)
+  (sig letter (Fn [Int Int] Int))
+  (defn letter [i at]
+    (let [s (Image.export i)] (if (< at (Pointer.get Symbol.size s)) (cast Int (Pointer.get text (+ (Pointer.get Symbol.from s) at))) 0)))
+  ; Seven bits in a byte, the lowest first. This is always 4 bytes, so that a place can be filled in later.
+  (sig seven (Fn [Int Int] Unit))
+  (defn seven [at n]
+    (let [i 0]
+      (while (< i 4)
+        (do (Pointer.set! File.bytes (+ at i) (cast Byte (bit-or (bit-and (bit-shift-right n (* 7 i)) 127) (if (< i 3) 128 0)))) (set! i (+ i 1))))))
+  ; The node for exports `from` up to `to`, whose first `size` letters are the same.
+  (sig node (Fn [Int Int Int] Unit))
+  (defn node [from to size]
+    (let [first (if (= (letter from size) 0) (+ from 1) from) i first ways 0]
+      (do (if (= first from)
+            (File.byte 0u8)
+            (do (File.byte 5u8) (File.byte 0u8)
+                (File.to (+ File.len 4))
+                (seven (- File.len 4) (- (Image.address (Image.export from)) base))))
+          (while (< i to) (do (set! i (same-way i to size)) (set! ways (+ ways 1))))
+          (File.byte (cast Byte ways))
+          (let [places File.len j first]
+            (do (set! i first)
+                (while (< i to)
+                  (let [end (same-way i to size) far (same-letters i (- end 1) size)]
+                    (do (File.all (Pointer.add text (+ (Pointer.get Symbol.from (Image.export i)) size)) (- far size))
+                        (File.byte 0u8)
+                        (File.to (+ File.len 4))
+                        (set! i end))))
+                (while (< j to)
+                  (let [end (same-way j to size) far (same-letters j (- end 1) size) hole (+ places (+ (- far size) 1))]
+                    (do (seven hole (- File.len tree))
+                        (node j end far)
+                        (set! places (+ hole 4))
+                        (set! j end)))))))))
+  ; Up to where the letter at `size` is that of export i.
+  (sig same-way (Fn [Int Int Int] Int))
+  (defn same-way [i to size] (let [end i] (do (while (and (< end to) (= (letter end size) (letter i size))) (set! end (+ end 1))) end)))
+  ; How many letters the first and the last one share, and so all between them.
+  (sig same-letters (Fn [Int Int Int] Int))
+  (defn same-letters [a b size] (let [n size] (do (while (and (/= (letter a n) 0) (= (letter a n) (letter b n))) (set! n (+ n 1))) n)))
+
+  (sig names (Fn [] Unit))
+  (defn names []
+    (do (set! tree File.len)
+        (File.byte 0u8) (File.byte 1u8) (File.byte \_) (File.byte 0u8) (File.to (+ File.len 4)) ; every name of C has a _ in front
+        (seven (+ tree 4) (- File.len tree))
+        (node 0 Image.exports 0)
+        (File.to (Type.round File.len 16))))
+
+  (sig write (Fn [Bool] Unit))
+  (defn write [library]
     (do (Image.find-missing true)
+        (when library (set! base 0))
         (when (> Parts.zeroes-alignment page) (set! Parts.zeroes-alignment page)) ; the system moves a program by pages
         (Image.lay-out (+ base head-size) page false)
         (Image.link)
         (let [main (Symbol.named "main") data-at (- Image.writable base) data-size (Type.round (- Image.data-end Image.writable) page)
               links-at (+ data-at data-size) links (Type.round (larger Image.end (+ Image.writable data-size)) page) id 0]
-          (do (when (/= (Pointer.get Symbol.part main) Symbol.in-code) (do (say "slarp: this program has no main\n") (out-exit 1)))
+          (do (when (and (not library) (/= (Pointer.get Symbol.part main) Symbol.in-code)) (do (say "slarp: this program has no main\n") (out-exit 1)))
               ; What is at the end comes first here, to know how large it is.
               (File.to (+ links-at 0))
-              (bindings)
-              (let [bindings-size (- File.len links-at) sign-at File.len pages (/ (+ sign-at 4095) 4096)
-                    sign-size (+ (+ 20 88) (+ 6 (* 32 pages)))]
+              (bindings library)
+              (let [names-at File.len bindings-size (- names-at links-at) sign-at (do (when library (names)) File.len)
+                    names-size (- sign-at names-at) pages (/ (+ sign-at 4095) 4096)
+                    sign-size (+ (+ 20 88) (+ 6 (* 32 pages))) links-size (+ (- sign-at links-at) sign-size)]
                 (do (set! File.len 0)
-                    (File.half 0xFEEDFACF) (File.half 0x0100000C) (File.half 0) (File.half 2)
-                    (File.half 13) (File.half (+ (* 4 72) (+ 48 (+ 24 (+ 80 (+ 32 (+ 24 (+ 24 (+ 24 (+ 56 16)))))))))) (File.half 0x200085) (File.half 0)
-                    (segment "__PAGEZERO" 0 base 0 0 0)
-                    (segment "__TEXT" base Image.writable 0 data-at 5)
-                    (segment "__DATA" Image.writable links data-at data-size 3)
-                    (segment "__LINKEDIT" links (+ links (Type.round (+ bindings-size sign-size) page)) links-at (+ bindings-size sign-size) 1)
-                    (File.half 0x80000022) (File.half 48) (File.word 0) (File.half links-at) (File.half bindings-size) (File.word 0) (File.word 0) (File.word 0)
-                    (File.half 2) (File.half 24) (File.half links-at) (File.half 0) (File.half links-at) (File.half 0) ; no names for a debugger
-                    (File.half 11) (File.half 80) (File.to (+ File.len 72))
-                    (File.half 14) (File.half 32) (File.half 12) (File.field "/usr/lib/dyld" 20)
-                    (File.half 0x1B) (File.half 24) (set! id File.len) (File.to (+ File.len 16))
-                    (File.half 0x32) (File.half 24) (File.half 1) (File.half 0xB0000) (File.half 0xB0000) (File.half 0) ; macOS 11 or later
-                    (File.half 0x80000028) (File.half 24) (File.word (- (Image.address main) base)) (File.word 0)
-                    (File.half 12) (File.half 56) (File.half 24) (File.half 0) (File.half 0x10000) (File.half 0x10000) (File.field "/usr/lib/libSystem.B.dylib" 32)
-                    (File.half 0x1D) (File.half 16) (File.half sign-at) (File.half sign-size)
+                    (File.half 0xFEEDFACF) (File.half (if (Image.is-x64) 0x01000007 0x0100000C)) (File.half (if (Image.is-x64) 3 0)) (File.half (if library 6 2))
+                    (File.word 0) (File.half (if library 0x100085 0x200085)) (File.half 0) ; how many commands and their size: see below
+                    (when (not library) (segment "__PAGEZERO" 0 base 0 0 0 0))
+                    (segment "__TEXT" base Image.writable 0 data-at 5 (if library 2 0))
+                    (when library
+                      (do (section "__text" "__TEXT" Image.code-base (* (Image.step) Code.len) head-size 0x80000400)
+                          (section "__const" "__TEXT" Image.constants-base Parts.constants-len Image.constants-base 0)))
+                    (segment "__DATA" Image.writable links data-at data-size 3 (if library 2 0))
+                    (when library
+                      (do (section "__data" "__DATA" Image.writable (- Image.data-end Image.writable) data-at 0)
+                          (section "__bss" "__DATA" Image.zeroes-base Parts.zeroes 0 1)))
+                    (segment "__LINKEDIT" links (+ links (Type.round links-size page)) links-at links-size 1 0)
+                    (when library
+                      (let [name (Pointer.get Image.library-name 0) size (Type.round (+ 24 (+ 8 (size-of name))) 8)]
+                        (do (command 13 size) (File.half 24) (File.half 1) (File.half 0x10000) (File.half 0x10000)
+                            (File.words "@rpath/") (File.field name (- size 31)))))
+                    (command 0x80000022 48) (File.word 0) (File.half links-at) (File.half bindings-size) (File.word 0) (File.word 0)
+                    (File.half (if library names-at 0)) (File.half names-size)
+                    (command 2 24) (File.half links-at) (File.half 0) (File.half links-at) (File.half 0) ; no names for a debugger
+                    (command 11 80) (File.to (+ File.len 72))
+                    (when (not library) (do (command 14 32) (File.half 12) (File.field "/usr/lib/dyld" 20)))
+                    (command 0x1B 24) (set! id File.len) (File.to (+ File.len 16))
+                    (command 0x32 24) (File.half 1) (File.half 0xB0000) (File.half 0xB0000) (File.half 0) ; macOS 11 or later
+                    (when (not library) (do (command 0x80000028 24) (File.word (- (Image.address main) base)) (File.word 0)))
+                    (command 12 56) (File.half 24) (File.half 0) (File.half 0x10000) (File.half 0x10000) (File.field "/usr/lib/libSystem.B.dylib" 32)
+                    (command 0x1D 16) (File.half sign-at) (File.half sign-size)
+                    (let [end File.len] (do (set! File.len 16) (File.half commands) (File.half (- end 32)) (set! File.len end)))
                     (File.to head-size)
                     (Image.put-code)
                     (File.to data-at)
                     (Image.put-data)
                     (File.to links-at)
-                    (bindings)
+                    (bindings library)
+                    (when library (names))
                     (Sha.prepare)
                     (name-it id)
-                    (sign sign-at pages sign-size)))))))
+                    (sign sign-at pages sign-size library)))))))
 
   ; The system wants every program to have a number of its own. The same program always gets the same one.
   (sig name-it (Fn [Int] Unit))
@@ -80,15 +156,15 @@
           (set! File.len size))))
 
   ; A hash of every 4096 bytes, and no name of who made it. Numbers have their highest byte first here.
-  (sig sign (Fn [Int Int Int] Unit))
-  (defn sign [size pages room]
+  (sig sign (Fn [Int Int Int Bool] Unit))
+  (defn sign [size pages room library]
     (let [i 0]
       (do (File.big 0xFADE0CC0) (File.big room) (File.big 1) (File.big 0) (File.big 20)
           (File.big 0xFADE0C02) (File.big (- room 20)) (File.big 0x20400) (File.big 0x20002) ; made by a linker, without a name
           (File.big 94) (File.big 88) (File.big 0) (File.big pages) (File.big size)
           (File.byte 32u8) (File.byte 2u8) (File.byte 0u8) (File.byte 12u8)
           (File.big 0) (File.big 0) (File.big 0) (File.big 0) (File.word 0)
-          (File.word 0) (File.big 0) (File.big (- Image.writable base)) (File.big 0) (File.big 1)
+          (File.word 0) (File.big 0) (File.big (- Image.writable base)) (File.big 0) (File.big (if library 0 1)) ; is it a program
           (File.all "slarp" 6)
           (while (< i pages)
             (do (Sha.put (Pointer.add File.bytes (* 4096 i)) (if (< (- size (* 4096 i)) 4096) (- size (* 4096 i)) 4096))

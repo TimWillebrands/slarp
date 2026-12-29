@@ -1,5 +1,7 @@
-; The assembler of the back end has to make the numbers in tests/assembler.txt of the instructions there: each line has
-; first what it should be, in hexadecimal, and then the text. Those numbers are from the assembler of LLVM 23.
+; The assembler of the back end has to make the numbers in tests/assembler.txt and assembler-x64.txt of the instructions there: each
+; line has first what it should be, in hexadecimal, and then the text. For ARM that is a number of 32 bits for each instruction, from the
+; assembler of LLVM 23. For an x86-64 it is all bytes of the line, from GNU as. That one has a shorter way to write 39 of them, and
+; those are as Slarp writes them, after its disassembler said that they are the same.
 ; From the root of the repository.
 (include "../std/std.slarp") ; tests/std.slarp is something else
 (include "../std/process.slarp")
@@ -12,36 +14,49 @@
 (defn text-at [path]
   (match (read-file (Array.unsafe-raw &(terminated path))) (Maybe.Just s) s (Maybe.Nothing) (do (assert false "a file of the test is not there") (str ""))))
 
-; The number in the 8 digits from `at` on, or -1.
+(defn digit [c] (cond (and (>= c \0) (<= c \9)) (- (cast Int c) 48) (and (>= c \A) (<= c \F)) (- (cast Int c) 55) -1))
+; The bytes of the word in hexadecimal at `at`, or none if it is not that.
 (defn hex-at [line at]
-  (let [n 0 i 0]
-    (do (while (and (< i 8) (>= n 0))
-          (let [c (if (< (+ at i) (Array.length line)) (cast Int @(Array.nth line (+ at i))) 0)]
-            (do (set! n (cond (and (>= c 48) (<= c 57)) (+ (* 16 n) (- c 48))
-                              (and (>= c 65) (<= c 70)) (+ (* 16 n) (- c 55))
-                              -1))
-                (set! i (+ i 1)))))
-        n)))
+  (let [bytes (the (Array Byte) []) i at going true]
+    (do (while (and going (< (+ i 1) (Array.length line)))
+          (let [high (digit @(Array.nth line i)) low (digit @(Array.nth line (+ i 1)))]
+            (if (and (>= high 0) (>= low 0))
+              (do (set! bytes (Array.push-back bytes (cast Byte (+ (* 16 high) low)))) (set! i (+ i 2)))
+              (set! going false))))
+        (if (and (< i (Array.length line)) (= @(Array.nth line i) \space)) bytes []))))
+(defn reversed [bytes]
+  (let [all (the (Array Byte) []) i (Array.length bytes)] (do (while (> i 0) (do (set! i (- i 1)) (set! all (Array.push-back all @(Array.nth bytes i))))) all)))
 
-(defn word [image i] (Array.reduce &[3 2 1 0] 0 (fn [n j] (+ (* 256 n) (cast Int @(Array.nth image (+ (* 4 i) @j)))))))
+; A line: what it should be, and the text of it.
+(deftype Line [bytes (Array Byte) text (Array Byte)])
+(defn read-line [line numbers]
+  (let [i 0 bytes (the (Array Byte) []) word (hex-at line 0)]
+    (do (while (> (Array.length &word) 0)
+          (do (set! i (+ i (+ 1 (* 2 (Array.length &word)))))
+              (set! bytes (String.append bytes &(if numbers (reversed &word) @&word)))
+              (set! word (hex-at line i))))
+        (Line.init bytes (String.slice line i (Array.length line))))))
+
+; How many of the lines in this file are something else for this target. Where they start is where the mark is.
+(defn check [path target]
+  (let [numbers (String.= target &(str "pi4"))
+        lines (Array.map &(Array.filter &(String.split &(text-at path) \newline) (fn [l] (> (Array.length l) 0))) (fn [l] (read-line l numbers)))
+        base (join &[(str "build/assembler-") @target (str "-") (Int.to-string (cast Int (c-getpid)))])
+        source (String.append @&base &(str ".slarp")) out (String.append @&base &(str ".img"))
+        program (str "(defn main [] 0) (asm \".long 0x45524548\n") wrong 0]
+    (do (foreach [line &lines]
+          (set! program (join &[program (String.replace (Line.text line) &(str "\"") &(str "\\\"")) (str "\n")])))
+        (assert (write-file (Array.unsafe-raw &(terminated &source)) &(String.append program &(str "\")"))) "cannot write a file of the test")
+        (assert (= (run ./slarp com @&source -o @&out --target @target) 0) "the assembler does not take all of them")
+        (let [image (text-at &out) at (+ 4 (String.find &image &(str "HERE") 0))]
+          (do (assert (> at 3) "the instructions are not there")
+              (foreach [line &lines]
+                (do (when (not (String.at &image at (Line.bytes line))) (do (set! wrong (+ wrong 1)) (print "wrong: ") (String.print (Line.text line)) (println "")))
+                    (set! at (+ at (Array.length (Line.bytes line))))))))
+        (run rm @&source @&out)
+        (when (= wrong 0) (do (print "ok: ") (print-int (Array.length &lines)) (print " instructions for ") (String.print target) (println "")))
+        wrong)))
 
 (defn main []
-  (let [lines (Array.filter &(String.split &(text-at &(str "tests/assembler.txt")) \newline) (fn [l] (> (Array.length l) 0)))
-        base (String.append (str "build/assembler-") &(Int.to-string (cast Int (c-getpid))))
-        source (String.append @&base &(str ".slarp")) out (String.append @&base &(str ".img"))
-        program (str "(asm \"") at 0 wrong 0]
-    (do (foreach [line &lines]
-          (let [i 0]
-            (do (while (>= (hex-at line i) 0) (set! i (+ i 9)))
-                (set! program (join &[program (String.slice line i (Array.length line)) (str "\n")])))))
-        (assert (write-file (Array.unsafe-raw &(terminated &source)) &(String.append program &(str "\")"))) "cannot write a file of the test")
-        (assert (= (run ./slarp com @&source -o @&out --target pi4) 0) "the assembler does not take all of them")
-        (let [image (text-at &out)]
-          (foreach [line &lines]
-            (let [i 0]
-              (while (>= (hex-at line i) 0)
-                (do (when (/= (word &image at) (hex-at line i)) (do (set! wrong (+ wrong 1)) (print "wrong: ") (String.print line) (println "")))
-                    (set! at (+ at 1))
-                    (set! i (+ i 9)))))))
-        (run rm @&source @&out)
-        (if (= wrong 0) (do (print "ok: ") (print-int (Array.length &lines)) (println " instructions") 0) 1))))
+  (let [wrong (check &(str "tests/assembler.txt") &(str "pi4"))]
+    (if (= (+ wrong (check &(str "tests/assembler-x64.txt") &(str "linux-x64"))) 0) 0 1)))

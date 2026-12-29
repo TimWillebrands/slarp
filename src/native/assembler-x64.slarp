@@ -1,0 +1,261 @@
+; The instructions of an x86-64 in the text of an `asm`: Assembler reads the rest. They are written as in the manual of Intel, with the
+; place that changes first and an address between [ ]:
+;
+;   mov rax, qword ptr [rbx + 8*rcx + 16]      lea rdi, [rip + name]      jne 1b
+;
+; It knows what a program needs that calls a system. Whatever else there is, can be written as numbers: `.byte 0x0F, 0xA2`.
+(defmodule Native.AssemblerX64
+  (use Text)
+
+  ; ---- registers
+
+  (def size 8)                         ; in bytes, of what was just read
+  ; The number of the register that this word is, or -1. From 32 on it is one for floats.
+  (sig register-of (Fn [] Int))
+  (defn register-of []
+    (let [whole (Assembler.one-of "rax rcx rdx rbx rsp rbp rsi rdi ") half (Assembler.one-of "eax ecx edx ebx esp ebp esi edi ")
+          short (Assembler.one-of "ax cx dx bx sp bp si di ") small (Assembler.one-of "al cl dl bl spl bpl sil dil ")
+          c (Assembler.small (Pointer.get text name-at))]
+      (cond (>= whole 0) (do (set! size 8) whole)
+            (>= half 0) (do (set! size 4) half)
+            (>= short 0) (do (set! size 2) short)
+            (>= small 0) (do (set! size 1) small)
+            (and (= c \r) (> name-len 1)) (numbered)
+            (and (= c \x) (> name-len 3)) (float-one)
+            -1)))
+  ; r8 to r15, with d, w or b behind it for a part.
+  (sig numbered (Fn [] Int))
+  (defn numbered []
+    (let [i 1 n 0 c 0u8]
+      (do (while (and (< i name-len) (is-digit (Pointer.get text (+ name-at i))))
+            (do (set! n (+ (* 10 n) (- (cast Int (Pointer.get text (+ name-at i))) 48))) (set! i (+ i 1))))
+          (set! c (if (< i name-len) (Assembler.small (Pointer.get text (+ name-at i))) 0u8))
+          (set! size (cond (= c 0u8) 8 (= c \d) 4 (= c \w) 2 1))
+          (if (any-of (< n 8) (> n 15) (< (+ i 1) name-len) (not (any-of (= c 0u8) (= c \d) (= c \w) (= c \b)))) -1 n))))
+  (sig float-one (Fn [] Int))
+  (defn float-one []
+    (let [n (Assembler.one-of "xmm0 xmm1 xmm2 xmm3 xmm4 xmm5 xmm6 xmm7 xmm8 xmm9 xmm10 xmm11 xmm12 xmm13 xmm14 xmm15 ")] (if (< n 0) -1 (+ 32 n))))
+
+  ; What a register is called, for $0 in a text.
+  (sig keep-word (Fn [(Ptr Byte) Int] Unit))
+  (defn keep-word [words n]
+    (let [i 0 k 0]
+      (do (while (< k n) (do (when (= (Pointer.get words i) \space) (set! k (+ k 1))) (set! i (+ i 1))))
+          (while (/= (Pointer.get words i) \space) (do (Assembler.keep (Pointer.get words i)) (set! i (+ i 1)))))))
+  (sig keep-name (Fn [Int Int] Unit))
+  (defn keep-name [r bytes]
+    (if (< r 8)
+      (keep-word (cond (= bytes 8) "rax rcx rdx rbx rsp rbp rsi rdi " (= bytes 4) "eax ecx edx ebx esp ebp esi edi " (= bytes 2) "ax cx dx bx sp bp si di " "al cl dl bl spl bpl sil dil ") r)
+      (do (keep-word "r8 r9 r10 r11 r12 r13 r14 r15 " (- r 8))
+          (when (< bytes 8) (Assembler.keep (cond (= bytes 4) \d (= bytes 2) \w \b))))))
+
+  ; ---- which registers a text can have
+
+  ; Can a value come in here? r11 is where one waits when moves go around.
+  (sig is-free (Fn [Int] Bool))
+  (defn is-free [r] (all-of (< r 11) (/= r X64.rsp) (not (Registers.stays r))))
+  ; What a call leaves as it was is pushed around the text.
+  (sig save (Fn [Bool] Unit))
+  (defn save [store]
+    (let [i 0]
+      (while (< i 48)
+        (let [r (if store i (- 47 i))]
+          (do (when (and (Pointer.get Assembler.lost r) (Registers.stays r))
+                (cond (and (< r 32) store) (X64.push r)
+                      (< r 32) (X64.pop r)
+                      store (do (X64.at X64.rsp -16) (X64.address true X64.rsp) (X64.at X64.rsp 0) (X64.save-all (- r 32)))
+                      (do (X64.at X64.rsp 0) (X64.load-all (- r 32)) (X64.at X64.rsp 16) (X64.address true X64.rsp))))
+              (set! i (+ i 1)))))))
+
+  ; ---- operands. One in memory is what the next instruction of X64 is about: there is at most one of those.
+  (def is-register 1) (def is-memory 2) (def is-number 3)
+  (def number 0)
+  (def register 0)
+  (sig wrong (Fn [(Ptr Byte)] Unit))
+  (defn wrong [what] (Assembler.wrong what))
+
+  ; The size of one operand, and that of the next in `size`: 0 is for one in memory that does not say it.
+  (sig same (Fn [Int] Unit))
+  (defn same [bytes] (when (all-of (/= bytes 0) (/= size 0) (/= size bytes)) (mixed)))
+  (sig mixed (Fn [] Unit))
+  (defn mixed [] (wrong "these sizes do not go together"))
+
+  (sig sees-register (Fn [] Bool))
+  (defn sees-register []
+    (let [back (do (Assembler.blanks) at) before size] (do (Assembler.word) (let [yes (>= (register-of) 0)] (do (set! at back) (set! size before) yes)))))
+  (sig any-register (Fn [] Int))
+  (defn any-register []
+    (do (Assembler.word)
+        (let [r (register-of)] (do (when (or (< r 0) (>= r 32)) (do (set! at name-at) (wrong "a register should be here"))) r))))
+  (sig whole-register (Fn [] Int))
+  (defn whole-register [] (let [r (any-register)] (do (when (/= size 8) (mixed)) r)))
+  ; Gives which kind it is.
+  (sig operand (Fn [] Int))
+  (defn operand []
+    (let [bytes (do (Assembler.blanks) (cond (take "qword ptr") 8 (take "dword ptr") 4 (take "word ptr") 2 (take "byte ptr") 1 0))]
+      (do (Assembler.blanks)
+          (cond (take "[") (do (address) (when (> bytes 0) (set! size bytes)) is-memory)
+                (sees-register) (do (set! register (any-register)) is-register)
+                (do (set! number (Assembler.number)) is-number)))))
+  ; base + 8*index + 16, or rip + name + 16
+  (sig address (Fn [] Unit))
+  (defn address []
+    (let [base -1 index -1 scale 0 far 0 name -1 going true minus false before size]
+      (do (while going
+            (do (Assembler.blanks)
+                (cond (take "rip") (do (Assembler.blanks) (when (not (take "+")) (wrong "+ and a name should be here")) (set! name (Assembler.name-here)) (set! far (+ far Assembler.offset)))
+                      (and (sees-register) (not minus))
+                      (let [r (any-register)]
+                        (cond (do (Assembler.blanks) (take "*")) (do (set! index r) (set! scale (places-of (Assembler.single))))
+                              (< base 0) (set! base r)
+                              (set! index r)))
+                      (let [n (Assembler.single)]
+                        (if (all-of (not minus) (do (Assembler.blanks) (take "*")))
+                          (do (set! index (do (Assembler.blanks) (any-register))) (set! scale (places-of n)))
+                          (set! far (if minus (- far n) (+ far n))))))
+                (Assembler.blanks)
+                (cond (take "+") (set! minus false) (take "-") (set! minus true) (set! going false))))
+          (when (not (take "]")) (wrong "a ] should be here"))
+          (when (any-of (= index X64.rsp) (and (>= name 0) (or (>= base 0) (>= index 0))) (all-of (< base 0) (< name 0))) (wrong "this cannot be an address"))
+          (set! size before)
+          (cond (>= name 0) (X64.at-symbol name far) (>= index 0) (X64.at-index base index scale far) (X64.at base far)))))
+  (sig places-of (Fn [Int] Int))
+  (defn places-of [n] (cond (= n 1) 0 (= n 2) 1 (= n 4) 2 (= n 8) 3 (do (wrong "only times 1, 2, 4 or 8 can be here") 0)))
+
+  ; The instruction for this size, with the operand of X64 and register r. The code for bytes is one lower.
+  (sig sized (Fn [Int Int Int] Unit))
+  (defn sized [code r after]
+    (do (when (= size 0) (wrong "say how much, as in qword ptr"))
+        (X64.op (if (= size 2) 0x66 0) (= size 8) (= size 1) (if (= size 1) (- code 1) code) r after)))
+  (sig put-number (Fn [Int] Unit))
+  (defn put-number [bytes]
+    (do (when (not (if (= bytes 1) (and (>= number -128) (< number 256)) (or (X64.in-half number) (and (/= size 8) (= (bit-shift-right number 32) 0))))) (wrong "this number does not fit"))
+        (X64.number number bytes)))
+  ; How many bytes a number has next to this size.
+  (sig number-size (Fn [] Int))
+  (defn number-size [] (if (= size 8) 4 size))
+
+  ; Two operands of which one is a register: `code` is for one that goes to the operand of X64, and 2 more for the other way.
+  (sig between (Fn [Int Int Int] Unit))
+  (defn between [code first second]
+    (let [bytes size b register]
+      (cond (= second is-memory) (sized (+ code 2) first 0)
+            (= first -1) (sized code b 0)
+            (do (X64.register first) (set! size bytes) (sized code b 0)))))
+
+  ; add, or, and, sub, xor and cmp
+  (sig arithmetic (Fn [Int] Unit))
+  (defn arithmetic [which]
+    (let [first (operand) a (if (= first is-register) register -1) bytes size second (do (Assembler.comma) (operand))]
+      (if (= second is-number)
+        (do (set! size bytes)
+            (when (>= a 0) (X64.register a))
+            (if (and (X64.in-byte number) (/= size 1))
+              (do (sized 0x83 which 1) (X64.number number 1))
+              (do (sized 0x81 which (number-size)) (put-number (number-size)))))
+        (do (when (and (= second is-memory) (= a -1)) (wrong "only one of these can be in memory"))
+            (same bytes)
+            (between (+ (* 8 which) 1) a second)))))
+  (sig move (Fn [] Unit))
+  (defn move []
+    (let [first (operand) a (if (= first is-register) register -1) bytes size second (do (Assembler.comma) (operand))]
+      (if (= second is-number)
+        (do (set! size bytes)
+            (cond (and (>= a 0) (>= size 4)) (load a)
+                  (do (when (>= a 0) (X64.register a)) (sized 0xC7 0 (number-size)) (put-number (number-size)))))
+        (do (when (and (= second is-memory) (= a -1)) (wrong "only one of these can be in memory"))
+            (same bytes)
+            (between 0x89 a second)))))
+  ; Never in the way that changes the flags.
+  (sig load (Fn [Int] Unit))
+  (defn load [r]
+    (if (= size 4)
+      (do (when (>= r 8) (X64.byte 0x41)) (X64.byte (+ 0xB8 (bit-and r 7))) (put-number 4))
+      (if (= number 0) (do (X64.register r) (X64.op 0 true false 0xC7 0 4) (X64.number 0 4)) (X64.load r number))))
+  ; One operand, that is a register or in memory.
+  (sig one (Fn [Int Int] Unit))
+  (defn one [code which]
+    (let [kind (operand)] (do (when (= kind is-number) (wrong "no number can be here")) (when (= kind is-register) (X64.register register)) (sized code which 0))))
+  (sig shift (Fn [Int] Unit))
+  (defn shift [which]
+    (let [kind (operand) bytes size]
+      (do (when (= kind is-register) (X64.register register))
+          (Assembler.comma)
+          (if (sees-register)
+            (do (when (or (/= (any-register) X64.rcx) (/= size 1)) (wrong "only cl can be here")) (set! size bytes) (sized 0xD3 which 0))
+            (do (set! number (Assembler.limited 0 63)) (sized 0xC1 which 1) (X64.number number 1))))))
+  ; movzx, movsx and movsxd: from a smaller one. `code` is for a byte.
+  (sig widen (Fn [Int] Unit))
+  (defn widen [code]
+    (let [to (any-register) bytes size kind (do (Assembler.comma) (operand)) from size]
+      (do (when (= kind is-number) (wrong "no number can be here"))
+          (when (or (>= from bytes) (= (= from 4) (/= code 0x62))) (mixed))
+          (when (= kind is-register) (X64.register register))
+          (X64.op (if (= bytes 2) 0x66 0) (= bytes 8) (= from 1) (if (= from 1) code (+ code 1)) to 0))))
+  (sig test (Fn [] Unit))
+  (defn test []
+    (let [first (operand) a register bytes size second (do (Assembler.comma) (operand))]
+      (do (when (= second is-memory) (wrong "this one cannot be in memory"))
+          (if (= second is-number) (set! size bytes) (same bytes))
+          (when (= first is-register) (X64.register a))
+          (if (= second is-number) (do (sized 0xF7 0 (number-size)) (put-number (number-size))) (sized 0x85 register 0)))))
+  (sig multiply (Fn [] Unit))
+  (defn multiply []
+    (let [first (operand) a register bytes size]
+      (if (Assembler.at-end)
+        (do (when (= first is-register) (X64.register a)) (sized 0xF7 5 0))
+        (let [second (do (Assembler.comma) (operand))]
+          (do (same bytes)
+              (when (or (/= first is-register) (or (= second is-number) (= size 1))) (wrong "a register, and what goes in it"))
+              (when (= second is-register) (X64.register register))
+              (X64.op (if (= size 2) 0x66 0) (= size 8) false 0x0FAF a 0))))))
+
+  ; To a name, or to a number that is a label. What goes there is 4 bytes, and Assembler.aim fills them in.
+  (sig jump (Fn [Int] Unit))
+  (defn jump [condition]
+    (do (if (< condition 0) (X64.byte 0xE9) (do (X64.byte 0x0F) (X64.byte (+ 0x80 condition)))) (aim)))
+  (sig aim (Fn [] Unit))
+  (defn aim []
+    (do (set! Assembler.offset -4)
+        (Assembler.blanks)
+        (if (Assembler.sees-mark)
+          (Assembler.aims)
+          (let [s (Assembler.name-here)] (Symbol.fix s (- Assembler.offset 4))))
+        (X64.number 0 4)
+        (when (>= Assembler.aim-to 0) (do (X64.aim (- Code.len 4) Assembler.aim-to) (set! Assembler.aim-to -1)))))
+  ; call and jmp, that can also go to what is in a register or in memory
+  (sig go (Fn [Int Int] Unit))
+  (defn go [code which]
+    (if (do (Assembler.blanks) (any-of (sees "[") (sees "qword") (sees-register)))
+      (let [kind (operand)] (do (when (/= size 8) (wrong "an address has 8 bytes")) (when (= kind is-register) (X64.register register)) (X64.op 0 false false 0xFF which 0)))
+      (do (X64.byte code) (aim))))
+
+  ; The instruction whose name was just read. False if it is not known.
+  (sig is (Fn [(Ptr Byte)] Bool))
+  (defn is [s] (Assembler.is s))
+  (sig instruction (Fn [] Bool))
+  (defn instruction []
+    (let [known true which (Assembler.one-of "add or - - and sub xor cmp ") condition (jump-condition)]
+      (do (set! size 0)
+          (cond (>= which 0) (arithmetic which)
+                (>= condition 0) (jump condition)
+                (is "mov") (move)
+                (is "lea") (let [r (any-register) bytes size] (do (when (< bytes 4) (mixed)) (Assembler.comma) (when (/= (operand) is-memory) (wrong "an address should be here")) (X64.address (= bytes 8) r)))
+                (is "test") (test)
+                (is "inc") (one 0xFF 0) (is "dec") (one 0xFF 1) (is "not") (one 0xF7 2) (is "neg") (one 0xF7 3)
+                (is "mul") (one 0xF7 4) (is "div") (one 0xF7 6) (is "idiv") (one 0xF7 7) (is "imul") (multiply)
+                (or (is "shl") (is "sal")) (shift 4) (is "shr") (shift 5) (is "sar") (shift 7)
+                (is "movzx") (widen 0x0FB6) (is "movsx") (widen 0x0FBE) (is "movsxd") (widen 0x62)
+                (is "push") (X64.push (whole-register)) (is "pop") (X64.pop (whole-register))
+                (is "call") (go 0xE8 2) (is "jmp") (go 0xE9 4)
+                (is "ret") (X64.back) (is "syscall") (X64.number 0x050F 2) (is "nop") (X64.byte 0x90) (is "pause") (X64.number 0x90F3 2)
+                (is "int3") (X64.byte 0xCC) (is "ud2") (X64.number 0x0B0F 2) (is "hlt") (X64.byte 0xF4) (is "cli") (X64.byte 0xFA) (is "sti") (X64.byte 0xFB)
+                (is "cpuid") (X64.number 0xA20F 2) (is "rdtsc") (X64.number 0x310F 2) (is "cqo") (X64.number 0x9948 2) (is "cdq") (X64.byte 0x99)
+                (is "mfence") (X64.number 0xF0AE0F 3) (is "lfence") (X64.number 0xE8AE0F 3) (is "sfence") (X64.number 0xF8AE0F 3)
+                (set! known false))
+          known)))
+  ; je, jne and so on
+  (sig jump-condition (Fn [] Int))
+  (defn jump-condition []
+    (let [n (Assembler.one-of "jo jno jb jae je jne jbe ja js jns jp jnp jl jge jle jg jc jnc jz jnz jna jnbe jnae jnb jnge jnl jng jnle ")]
+      (if (< n 16) n (bit-and (bit-shift-right 0xFEDC32765432 (* 4 (- n 16))) 15)))))

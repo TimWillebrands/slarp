@@ -12,7 +12,7 @@ command around them. No other program takes part, and nothing of LLVM: only the 
 | --- | --- | --- |
 | Compile the program, and [the runtime](#the-runtime) of the target | The front end, each in a process of its own | MLIR, in files without a name |
 | `slarp x.slarp` | The back end, in a process of its own. Then `os_run` of the runtime starts what it made | A running program |
-| `slarp com x.slarp` | The back end | An executable, or for `--target pi4` [an image](freestanding.md#an-image) |
+| `slarp com x.slarp` | The back end | An executable, for `--target pi4` [an image](freestanding.md#an-image), or with `--library` [a shared library](c.md#make-a-shared-library) |
 | `slarp asm x.slarp` | The back end | Text for [an assembler](c.md#use-it-from-c) |
 | `slarp check x.slarp`, `slarp sigs x.slarp`, `slarp look x.slarp main` | Only the front end | [The errors, the types, or definitions](#check-sigs-look-eval-and-test) |
 
@@ -63,14 +63,27 @@ time, and only the steps that [matter for Slarp](os.md#without-llvm). Each is a 
 | Make it smaller, a few rounds long | `shape`, `slots`, `simplify`, `tidy`, `loads`, `heap`, `inline`, `sweep`, `loops` |
 | Keep it, for the functions that call it | `library` |
 | Choose instructions and registers | `chain`, `select`, `registers` |
-| Write them as numbers | `emit`, `code` |
-| Take the text of `asm`, also as numbers | `assembler` |
-| Give everything an address, and make the file | `parts`, `image`, `elf` for Linux, SlarpOS and the Pi, `macho` and `sha` for macOS, `file` |
+| Write them as numbers | `emit`, `code`. For an x86-64 `emit-x64`, with `x64` for how each instruction is written |
+| Take the text of `asm`, also as numbers | `assembler`, with `assembler-x64` for the instructions of an x86-64 |
+| Give everything an address, and make the file | `parts`, `image`, `elf` for Linux, SlarpOS and the Pi, `macho` and `sha` for macOS, `pe` for Windows, `file` |
 | Or write it as text | `listing` |
 | Or write it as [WebAssembly](webassembly.md), right after `chain`: there are no registers to choose | `wasm` for a function, `module` for what is around them |
 
 `program` says in which order. A program is made of units: the first is yours, the second is the runtime. Names that start with `.` or `slarp.` belong to one
 unit. If both define another name, yours counts.
+
+### Two processors
+
+All steps are the same for both processors, up to the last one that writes the instructions. `select` and `registers` ask `Image.is-x64` where it matters: which numbers
+fit in an instruction, which registers there are, and which of those a call changes. This is what differs:
+
+- A register is a number from 0 to 63, and 32 and up is for floats. On an x86-64 the first 16 are the numbers of the processor itself, so 0 is `rax`.
+- An instruction of `select` has two operands and a result. On an x86-64 the result takes the place of one operand, so `emit-x64` first moves that
+  one there, and `registers` tries to give both the same register.
+- The code of ARM is counted in instructions of 4 bytes, and that of an x86-64 in bytes. `Image.step` says which.
+- Every address in the code of an x86-64 is how far it is from there. So is every address in a library and in a program for macOS. Nothing in the data of a
+  program is an address, so whoever loads it has nothing to change, wherever it ends up.
+- Windows passes arguments in other registers than Linux and macOS do, see `next-on-x64` in `registers`.
 
 `./nob.slarp speed` compares the back end with that of the bootstrap. Run it before and after a change, and keep a new step only if it helps each time.
 
@@ -82,20 +95,27 @@ unit. If both define another name, yours counts.
 | --- | --- |
 | `linux` | The C functions that `std/` and the compiler use, made of calls of the Linux kernel |
 | `libc` | Only how a program starts with the C library of Linux. It takes the place of `linux` for a program that [needs more of C](c.md#where-c-functions-come-from) |
+| `linux-x64`, `libc-x64` | The same two for an x86-64, whose kernel has other numbers for its calls. What they share with `linux` is in `linux-calls` |
 | `macos` | How a script starts. The rest is in the C library of macOS |
+| `macos-x64` | Only the name of the system, and `stopped` |
+| `windows-x64` | How a program starts on Windows |
+| `windows-calls` | What has another name in the C library of Windows than elsewhere |
+| `library` | For a [shared library](c.md#make-a-shared-library) on Linux and macOS: nothing but `wide` and `stopped`, as the C library is there already |
 | `slarpos` | The same C functions, made of calls of SlarpOS |
 | `wasm` | An allocator that lets the memory grow. The host has the rest |
 | `pi4` | Nothing but `wide` |
-| `stopped` | For macOS and Linux: the message of a program that one of its checks stops |
+| `stopped`, `stopped-in-c` | For macOS, Linux and Windows: the message of a program that one of its checks stops. The second is for who has the C library to write it |
 | `c`, `memory`, `wide` | What the others share: C functions that need no system, an allocator, and the large numbers that `show` of a float counts in |
 
-A new C function in `std/` also has to go in `linux` and `slarpos`. Without the first, every program that uses it gets the C library of Linux.
+A new C function in `std/` also has to go in `linux-calls` and `slarpos`. Without the first, every program that uses it gets the C library of Linux. If Windows has it
+by another name, put that in `windows-calls`.
 
 ### A check that stops the program
 
 `emit-trap` in `Gen.Instructions` writes two instructions: a call of `.trap<why>` with two numbers and the line, and the trap itself. `Native.Reader`
 makes them one, `Op.stop` with a list. So it is no call for the function around it, which keeps nothing in memory for it, and that code comes after the
 rest of the function. The way on costs what it did without a message. For a target that says nothing, `Image.says-why`, the reader leaves the call out.
+On an x86-64 `EmitX64.call-to-stop` first makes the stack ready for a call, as such a function may not have done that.
 
 A table from the address of each trap to its line would be smaller. But then a handler for signals has to find the numbers in the registers, with a
 layout of its own for each system, and every program has to install it when it starts.
@@ -391,8 +411,8 @@ in another module. So the front end handles modules and macros, and the back end
 ## Bootstrapping
 
 You need a Slarp compiler to compile the Slarp compiler. As in
-[Porth](https://gitlab.com/tsoding/porth), a compiled copy of itself is checked in: `bootstrap/slarp-macos` and
-`bootstrap/slarp-linux`. [Copy one](start.md#run-your-first-program) to get a first
+[Porth](https://gitlab.com/tsoding/porth), a compiled copy of itself is checked in: `bootstrap/slarp-macos`,
+`bootstrap/slarp-linux` for ARM and `bootstrap/slarp-linux-x64`. [Copy one](start.md#run-your-first-program) to get a first
 `./slarp`. With that you run `nob.slarp`, which builds the source with the bootstrap, lets the result
 build itself, checks that it reproduces its own output exactly, and puts it in place.
 
@@ -402,7 +422,7 @@ Do the same if `./nob.slarp` fails after a `git pull`. Your `./slarp` is then ol
 Slarp had its own back end still looks for LLVM:
 
 ```sh
-cp bootstrap/slarp-macos slarp    # or bootstrap/slarp-linux
+cp bootstrap/slarp-macos slarp    # or bootstrap/slarp-linux-x64, or slarp-linux on ARM
 ./nob.slarp
 ```
 
@@ -411,10 +431,10 @@ everything in these docs. The rest of `std/` and the tests are free to use it al
 To use a new feature in the compiler:
 
 1. Build the feature without using it, with tests. Commit.
-2. Run `./nob.slarp bootstrap`. It makes both files, on either system. Commit only those.
+2. Run `./nob.slarp bootstrap`. It makes all three files, on any of these systems. Commit only those.
 3. Now the compiler may use it.
 
-`./nob.slarp check-bootstrap` checks that both files are what the bootstrap before them makes of
+`./nob.slarp check-bootstrap` checks that these files are what the bootstrap before them makes of
 the source, byte for byte. So you can check that the programs in the repository come from their source. Never edit one by hand, and do not squash a new bootstrap together with a feature
 that it needs.
 

@@ -1,0 +1,203 @@
+; The instructions of an x86-64, as bytes: here a place in the code counts single bytes. The names are those of the manual of
+; Intel, for the forms that are used here. `wide` is for 64 bits, else they count with 32 and leave zeroes above that.
+;
+; Registers have the numbers of the processor: 0 to 15 are rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi and r8 to r15, or xmm0 to
+; xmm15 for a float.
+(defmodule Native.X64
+  (use Text)
+  (def most 4000000)
+  (def rax 0) (def rcx 1) (def rdx 2) (def rsp 4) (def r10 10) (def r11 11)
+
+  (sig bytes (Fn [] (Ptr Byte)))
+  (defn bytes [] (Pointer.at Byte (Pointer.address Code.code)))
+  (sig byte (Fn [Int] Unit))
+  (defn byte [n] (do (check-room Code.len most) (Pointer.set! (bytes) Code.len (cast Byte n)) (set! Code.len (+ Code.len 1))))
+  ; The lowest `size` bytes of n, the lowest first.
+  (sig number (Fn [Int Int] Unit))
+  (defn number [n size] (let [i 0] (while (< i size) (do (byte (bit-shift-right n (* 8 i))) (set! i (+ i 1))))))
+  ; Write 4 bytes again.
+  (sig write (Fn [Int Int] Unit))
+  (defn write [at n] (let [i 0] (while (< i 4) (do (Pointer.set! (bytes) (+ at i) (cast Byte (bit-shift-right n (* 8 i)))) (set! i (+ i 1))))))
+
+  (sig in-byte (Fn [Int] Bool))
+  (defn in-byte [n] (and (>= n -128) (< n 128)))
+  ; Can an instruction have this number in it? Those have 32 bits, with their sign above them.
+  (sig in-half (Fn [Int] Bool))
+  (defn in-half [n] (= n (cast Int (cast Int32 n))))
+
+  ; ---- the operand that can be a register or a place in memory. One of these says which, and then comes the instruction.
+  (def in-memory false)
+  (def base 0)
+  (def index -1)
+  (def scale 0)
+  (def far 0)
+  (def symbol -1)
+  (sig register (Fn [Int] Unit))
+  (defn register [r] (do (set! in-memory false) (set! base r) (set! index -1) (set! symbol -1)))
+  ; What is at base + n
+  (sig at (Fn [Int Int] Unit))
+  (defn at [b n] (do (set! in-memory true) (set! base b) (set! index -1) (set! scale 0) (set! far n) (set! symbol -1)))
+  ; And at base + n + i, shifted
+  (sig at-index (Fn [Int Int Int Int] Unit))
+  (defn at-index [b i places n] (do (at b n) (set! index i) (set! scale places)))
+  (sig at-symbol (Fn [Int Int] Unit))
+  (defn at-symbol [s n] (do (at 5 n) (set! symbol s)))
+
+  ; An instruction with that operand and the register r. A code of more than one byte starts with 0x0F. `after` bytes come behind it,
+  ; and with `small` the registers are bytes: without this prefix, 4 to 7 are other ones.
+  (sig op (Fn [Int Bool Bool Int Int Int] Unit))
+  (defn op [prefix wide small code r after]
+    (let [rex (+ (+ (if wide 8 0) (if (>= r 8) 4 0)) (+ (if (>= index 8) 2 0) (if (>= base 8) 1 0)))]
+      (do (when (> prefix 0) (byte prefix))
+          (when (or (> rex 0) (and small (or (>= r 4) (and (not in-memory) (>= base 4))))) (byte (+ 0x40 rex)))
+          (when (> code 0xFFFF) (byte (bit-shift-right code 16)))
+          (when (> code 0xFF) (byte (bit-shift-right code 8)))
+          (byte code)
+          (operand (* 8 (bit-and r 7)) after))))
+  (sig operand (Fn [Int Int] Unit))
+  (defn operand [r after]
+    (let [low (bit-and base 7) size (cond (and (= far 0) (/= low 5)) 0 (in-byte far) 1 4) kind (cond (= size 0) 0 (= size 1) 0x40 0x80)]
+      (cond (not in-memory) (byte (+ 0xC0 (+ r low)))
+            (>= symbol 0) (do (byte (+ 5 r)) (Symbol.fix symbol (- far (+ 4 after))) (number 0 4))
+            (do (if (or (>= index 0) (= low 4))
+                  (do (byte (+ kind (+ r 4))) (byte (+ (* 64 scale) (+ (if (>= index 0) (* 8 (bit-and index 7)) 32) low))))
+                  (byte (+ kind (+ r low))))
+                (number far size)))))
+
+  ; ---- arithmetic: these eight do register = register op operand, or operand = operand op number
+  (def add 0) (def or-op 1) (def and-op 4) (def sub 5) (def xor-op 6) (def cmp 7)
+  (sig arithmetic (Fn [Int Bool Int] Unit))
+  (defn arithmetic [which wide to] (op 0 wide false (+ (* 8 which) 3) to 0))
+  (sig with-number (Fn [Int Bool Int] Unit))
+  (defn with-number [which wide n]
+    (if (in-byte n) (do (op 0 wide false 0x83 which 1) (byte n)) (do (op 0 wide false 0x81 which 4) (number n 4))))
+  (sig test (Fn [Bool Int] Unit))
+  (defn test [wide r] (do (register r) (op 0 wide false 0x85 r 0)))
+  ; -x, and the opposite of each bit
+  (sig negate (Fn [Bool] Unit))
+  (defn negate [wide] (op 0 wide false 0xF7 3 0))
+  (sig flip (Fn [Bool] Unit))
+  (defn flip [wide] (op 0 wide false 0xF7 2 0))
+  (sig multiply (Fn [Bool Int] Unit))
+  (defn multiply [wide to] (op 0 wide false 0x0FAF to 0))
+  (sig multiply-number (Fn [Bool Int Int] Unit))
+  (defn multiply-number [wide to n]
+    (if (in-byte n) (do (op 0 wide false 0x6B to 1) (byte n)) (do (op 0 wide false 0x69 to 4) (number n 4))))
+  ; rax and rdx = rdx and rax / operand: what comes out, and what is left
+  (sig divide (Fn [Bool Bool] Unit))
+  (defn divide [wide signed] (op 0 wide false 0xF7 (if signed 7 6) 0))
+  ; rdx = the sign of rax
+  (sig sign-ahead (Fn [Bool] Unit))
+  (defn sign-ahead [wide] (do (when wide (byte 0x48)) (byte 0x99)))
+  (def shift-left 4) (def shift-right 5) (def shift-signed 7)
+  (sig shift-number (Fn [Int Bool Int] Unit))
+  (defn shift-number [which wide n] (do (op 0 wide false 0xC1 which 1) (byte n)))
+  ; By as much as rcx says.
+  (sig shift (Fn [Int Bool] Unit))
+  (defn shift [which wide] (op 0 wide false 0xD3 which 0))
+
+  ; ---- moves
+  (sig take-in (Fn [Bool Int] Unit))
+  (defn take-in [wide to] (op 0 wide false 0x8B to 0))
+  (sig move (Fn [Int Int] Unit))
+  (defn move [to from] (when (/= to from) (do (register from) (take-in true to))))
+  ; A number in a register. A 0 is made in a way that changes the flags.
+  (sig load (Fn [Int Int] Unit))
+  (defn load [to n]
+    (cond (= n 0) (do (register to) (arithmetic xor-op false to))
+          (= (bit-shift-right n 32) 0) (do (when (>= to 8) (byte 0x41)) (byte (+ 0xB8 (bit-and to 7))) (number n 4))
+          (in-half n) (do (register to) (op 0 true false 0xC7 0 4) (number n 4))
+          (do (byte (if (>= to 8) 0x49 0x48)) (byte (+ 0xB8 (bit-and to 7))) (number n 8))))
+  ; The address of the operand.
+  (sig address (Fn [Bool Int] Unit))
+  (defn address [wide to] (op 0 wide false 0x8D to 0))
+  ; size bytes from the operand, with zeroes above them or with the sign up to 32 or 64 bits
+  (sig load-part (Fn [Int Int] Unit))
+  (defn load-part [size to] (if (< size 4) (op 0 false (and (= size 1) (not in-memory)) (if (= size 1) 0x0FB6 0x0FB7) to 0) (take-in (= size 8) to)))
+  (sig load-signed (Fn [Bool Int Int] Unit))
+  (defn load-signed [wide size to]
+    (cond (= size 1) (op 0 wide (not in-memory) 0x0FBE to 0) (= size 2) (op 0 wide false 0x0FBF to 0)
+          (and wide (= size 4)) (op 0 true false 0x63 to 0)
+          (take-in wide to)))
+  (sig store (Fn [Int Int] Unit))
+  (defn store [size from] (op (if (= size 2) 0x66 0) (= size 8) (= size 1) (if (= size 1) 0x88 0x89) from 0))
+  (sig store-number (Fn [Int Int] Unit))
+  (defn store-number [size n]
+    (let [after (if (= size 8) 4 size)] (do (op (if (= size 2) 0x66 0) (= size 8) false (if (= size 1) 0xC6 0xC7) 0 after) (number n after))))
+  (sig push (Fn [Int] Unit))
+  (defn push [r] (do (when (>= r 8) (byte 0x41)) (byte (+ 0x50 (bit-and r 7)))))
+  (sig pop (Fn [Int] Unit))
+  (defn pop [r] (do (when (>= r 8) (byte 0x41)) (byte (+ 0x58 (bit-and r 7)))))
+
+  ; ---- conditions. The lowest bit turns one around.
+  (def below 2) (def not-below 3) (def equal 4) (def not-equal 5) (def not-above 6) (def above 7) (def unordered 10) (def ordered 11) (def less 12) (def greater 15)
+  ; For those of ARM, that the rest of the back end has: see Code.
+  (sig condition (Fn [Int] Int))
+  (defn condition [c]
+    (cond (= c Code.eq) equal (= c Code.ne) not-equal (= c Code.hs) not-below (= c Code.lo) below (= c Code.hi) above (= c Code.ls) not-above
+          (= c Code.ge) 13 (= c Code.lt) less (= c Code.gt) greater 14))
+  ; The operand, that is a byte, = 1 if it holds, or else 0
+  (sig set-if (Fn [Int] Unit))
+  (defn set-if [c] (op 0 false true (+ 0x0F90 c) 0 0))
+  ; to = the operand if it holds
+  (sig move-if (Fn [Int Int] Unit))
+  (defn move-if [c to] (op 0 true false (+ 0x0F40 c) to 0))
+
+  ; ---- floats, `double` for 64 bits and else 32
+  (def float-add 0x0F58) (def float-mul 0x0F59) (def float-sub 0x0F5C) (def float-div 0x0F5E)
+  (sig float-op (Fn [Int Bool Int] Unit))
+  (defn float-op [code double to] (op (if double 0xF2 0xF3) false false code to 0))
+  (sig float-load (Fn [Bool Int] Unit))
+  (defn float-load [double to] (if in-memory (float-op 0x0F10 double to) (op 0 false false 0x0F28 to 0)))
+  (sig float-store (Fn [Bool Int] Unit))
+  (defn float-store [double from] (float-op 0x0F11 double from))
+  (sig float-move (Fn [Int Int] Unit))
+  (defn float-move [to from] (when (/= to from) (do (register from) (float-load true to))))
+  (sig float-zero (Fn [Int] Unit))
+  (defn float-zero [to] (do (register to) (op 0 false false 0x0F57 to 0)))
+  (sig float-compare (Fn [Bool Int] Unit))
+  (defn float-compare [double a] (op (if double 0x66 0) false false 0x0F2E a 0))
+  ; The same bits, from a whole register or from memory, and to one
+  (sig bits-in (Fn [Bool Int] Unit))
+  (defn bits-in [wide to] (op 0x66 wide false 0x0F6E to 0))
+  (sig bits-out (Fn [Bool Int] Unit))
+  (defn bits-out [wide from] (op 0x66 wide false 0x0F7E from 0))
+  ; Between a float and a whole number with a sign: `wide` is about the whole one
+  (sig from-whole (Fn [Bool Bool Int] Unit))
+  (defn from-whole [wide double to] (op (if double 0xF2 0xF3) wide false 0x0F2A to 0))
+  (sig to-whole (Fn [Bool Bool Int] Unit))
+  (defn to-whole [wide double to] (op (if double 0xF2 0xF3) wide false 0x0F2C to 0))
+  ; All 16 bytes of a float register
+  (sig save-all (Fn [Int] Unit))
+  (defn save-all [from] (op 0 false false 0x0F11 from 0))
+  (sig load-all (Fn [Int] Unit))
+  (defn load-all [to] (op 0 false false 0x0F10 to 0))
+
+  ; ---- jumps
+  (sig call (Fn [Int] Unit))
+  (defn call [s] (do (byte 0xE8) (Symbol.fix s -4) (number 0 4)))
+  (sig call-operand (Fn [] Unit))
+  (defn call-operand [] (op 0 false false 0xFF 2 0))
+  (sig jump-operand (Fn [] Unit))
+  (defn jump-operand [] (op 0 false false 0xFF 4 0))
+  (sig back (Fn [] Unit))
+  (defn back [] (byte 0xC3))
+  ; This stops the program, and what is behind it never runs.
+  (sig stop-here (Fn [] Unit))
+  (defn stop-here [] (do (byte 0xCC) (byte 0x0F) (byte 0x0B)))
+  ; A jump, if the condition holds or for -1 always, that `land` gives its place. For a few instructions further on.
+  (sig skip (Fn [Int] Int))
+  (defn skip [c] (do (byte (if (< c 0) 0xEB (+ 0x70 c))) (byte 0) Code.len))
+  (sig land (Fn [Int] Unit))
+  (defn land [from]
+    (let [far (- Code.len from)] (do (when (> far 127) (stop "a jump that is too far")) (Pointer.set! (bytes) (- from 1) (cast Byte far)))))
+  ; To a place that is known, or for -1 one that is not: then what it gives is where the 4 bytes for that are.
+  (sig jump (Fn [Int Int] Int))
+  (defn jump [c to]
+    (if (and (>= to 0) (in-byte (- to (+ Code.len 2))))
+      (do (byte (if (< c 0) 0xEB (+ 0x70 c))) (byte (- to (+ Code.len 1))) -1)
+      (do (if (< c 0) (byte 0xE9) (do (byte 0x0F) (byte (+ 0x80 c))))
+          (number 0 4)
+          (let [place (- Code.len 4)] (if (< to 0) place (do (aim place to) -1))))))
+  (sig aim (Fn [Int Int] Unit))
+  (defn aim [place to] (write place (- to (+ place 4)))))

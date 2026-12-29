@@ -104,7 +104,7 @@ pass on the text or the number. If the plugin should decide when to read, give i
 These are refused in safe code, however many calls lie in between, and also if a macro of yours writes the name:
 
 - C functions, except `alloc` and `dealloc` behind an array.
-- `asm`, `Pointer.get-volatile` and `Pointer.set-volatile!`.
+- `asm`, `Pointer.call`, `Pointer.get-volatile` and `Pointer.set-volatile!`.
 - Making a value of a type that is private in a [sealed](modules.md#sealed) module: with `init`, a variant, or a
   setter such as `set-level`, which makes one out of another.
 - Whatever calls one of these, and whatever calls that. A type counts as calling its
@@ -161,6 +161,8 @@ Safe code cannot use what is in this table. It can use all else.
 | `Pointer.at`, `Pointer.add` | They make a pointer to anywhere, and any function that takes a pointer, such as `print`, follows it |
 | `Array.unsafe-raw` | That pointer stays when the array is gone |
 | `Pointer.get-volatile`, `Pointer.set-volatile!`, `asm`, also outside a function | They reach a device or the processor itself: any instruction, any register |
+| `Pointer.call` | It runs whatever is at an address |
+| `Pointer.of` | It gives a raw pointer |
 | `export` | It gives a function a name for the linker, which may be one that C or your code already calls |
 | `(def x (static T n))` | Its value is a raw pointer to `n` elements, and nothing remembers `n` |
 | `register`, and calling a C function | The compiler takes your word for the type, and C can do anything |

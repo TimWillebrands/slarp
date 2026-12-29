@@ -24,13 +24,19 @@
 (sig usage (Fn [] Unit))
 (defn usage []
   (fatal "usage: slarp FILE [ARGUMENT ...]    run a program
-       slarp com FILE [-o OUT] [--target TARGET]
+       slarp com FILE [-o OUT] [--target TARGET] [--library]
                                    compile it to an executable, for this computer or for
                                    macos    a Mac with an ARM processor
                                    linux    Linux on ARM, 64 bits
+                                   macos-x64    a Mac with an Intel processor
+                                   macos-universal  both kinds of Mac, in one file
+                                   linux-x64    Linux on an x86-64
+                                   windows-x64  Windows on an x86-64
                                    pi4      a Raspberry Pi 4 without a system: a kernel image
                                    slarpos  an app of SlarpOS
                                    wasm     a WebAssembly module with what it exports
+                                   With --library it is a shared library with what it exports,
+                                   for another program to load. Not for the last three
        slarp asm FILE              print it as assembler of this computer, to use in a program in C
        slarp mlir [FILE]           print the MLIR it compiles to, FILE or stdin
        slarp check FILE            only look for errors, with the cause and the fix
@@ -135,8 +141,6 @@ SLARP_STD=/directory picks a standard library.
 
 ; ------------------------------------------------------------ from MLIR to a program
 
-(def target 0)                          ; for which system: see Native.Image
-
 ; What the target needs goes next to the program: runtime/NAME.slarp, as MLIR too.
 (def runtime-path (static Byte 5000))
 (sig find-runtime (Fn [(Ptr Byte) (Ptr Byte)] Unit))
@@ -180,23 +184,22 @@ SLARP_STD=/directory picks a standard library.
 (defn to-program [mlir self]
   (do (Native.Program.read-unit mlir)
       (Native.Program.read-unit runtime-mlir)
-      (when (and (= target Native.Image.linux) (Native.Program.wants-library))
-        (do (find-runtime self "libc")
-            (start-runtime)
-            (wait-for-runtime)
-            (Native.Program.read-unit runtime-mlir)))
-      (Native.Program.make target)))
+      (when (and (Native.Image.is-linux) (not Native.Program.is-library))
+        (when (Native.Program.wants-library)
+          (do (find-runtime self (if (Native.Image.is-x64) "libc-x64" "libc"))
+              (start-runtime)
+              (wait-for-runtime)
+              (Native.Program.read-unit runtime-mlir))))
+      (Native.Program.make Native.Image.target)))
 
 (sig pick-target (Fn [(Ptr Byte) (Ptr Byte)] Unit))
 (defn pick-target [self name]
-  (do (set! target (cond (cstr= name "macos") Native.Image.macos
-                         (cstr= name "linux") Native.Image.linux
-                         (cstr= name "slarpos") Native.Image.slarpos
-                         (cstr= name "pi4") Native.Image.pi4
-                         (cstr= name "wasm") Native.Image.wasm
-                         (do (fatal-name "slarp: the targets are macos, linux, slarpos, pi4 and wasm, not " name) 0)))
-      (set! Native.Image.target target)                                ; reading a program depends on it
-      (find-runtime self name)
+  (do (set! Native.Image.target (Native.Image.named name))            ; reading a program depends on it
+      (when (= Native.Image.target 0)
+        (fatal-name "slarp: the targets are macos, macos-x64, macos-universal, linux, linux-x64, windows-x64, slarpos, pi4 and wasm, not " name))
+      (when (and Native.Program.is-library (not (any-of (Native.Image.is-linux) (Native.Image.is-macos) (Native.Image.is-windows))))
+        (fatal-name "slarp: there are no shared libraries for " name))
+      (find-runtime self (cond (not Native.Program.is-library) name (Native.Image.is-windows) "windows-calls" "library"))
       (start-runtime)))
 
 ; ------------------------------------------------------------ commands
@@ -220,10 +223,40 @@ SLARP_STD=/directory picks a standard library.
         (Pointer.set! cmd-argv cmd-argc (Pointer.get cmd-null 0))
         (sys-run program cmd-argc cmd-argv))))
 
+; For both kinds of Mac there is one file with two whole programs in it, and in front of those which is where. That has the
+; highest byte of a number first. Each of them is made in another process, as the back end can only make one.
+(sig for-mac (Fn [(Ptr Byte) Int (Ptr Byte)] Int))
+(defn for-mac [self mlir name]
+  (let [program (open-temp) pid (from-c-int (os-fork))]
+    (do (when (< pid 0) (fatal "slarp: cannot fork\n"))
+        (when (= pid 0)
+          (do (sys-lseek mlir 0 0)
+              (pick-target self name)
+              (wait-for-runtime)
+              (to-program mlir self)
+              (sys-exit (if (Native.File.write program) 0 1))))
+        (check-step (cmd-wait pid) "the back end")
+        program)))
+(sig for-both-macs (Fn [(Ptr Byte) Int] Unit))
+(defn for-both-macs [self mlir]
+  (let [intel (for-mac self mlir "macos-x64") arm (for-mac self mlir "macos")
+        intel-size (sys-lseek intel 0 1) arm-size (sys-lseek arm 0 1) intel-at 16384
+        arm-at (Native.Type.round (+ intel-at intel-size) 16384)
+        put (fn [fd at size]
+              (do (Native.File.to (+ at size)) (sys-lseek fd 0 0) (Native.Text.read-all fd (Pointer.add Native.File.bytes at) (+ size 1))))]
+    (do (Native.File.big 0xCAFEBABE) (Native.File.big 2)
+        (Native.File.big 0x01000007) (Native.File.big 3) (Native.File.big intel-at) (Native.File.big intel-size) (Native.File.big 14)
+        (Native.File.big 0x0100000C) (Native.File.big 0) (Native.File.big arm-at) (Native.File.big arm-size) (Native.File.big 14)
+        (put intel intel-at intel-size)
+        (put arm arm-at arm-size)
+        ())))
+
 ; The old file goes first, as macOS remembers what it knows of a file by its place on the disk.
-(sig compile-program (Fn [(Ptr Byte) (Ptr Byte) (Ptr Byte)] Unit))
-(defn compile-program [self path out]
-  (do (let [mlir (to-mlir path)] (do (wait-for-runtime) (to-program mlir self)))
+(sig compile-program (Fn [(Ptr Byte) (Ptr Byte) (Ptr Byte) (Ptr Byte)] Unit))
+(defn compile-program [self system path out]
+  (do (if (cstr= system "macos-universal")
+        (for-both-macs self (to-mlir path))
+        (let [mlir (do (pick-target self system) (to-mlir path))] (do (wait-for-runtime) (to-program mlir self))))
       (sys-unlink out)
       (let [fd (from-c-int (os-creat out 493))]                        ; rwxr-xr-x
         (do (when (< fd 0) (fatal-name "slarp: cannot write to " out))
@@ -231,7 +264,7 @@ SLARP_STD=/directory picks a standard library.
             (sys-close fd)
             ()))))
 
-; slarp com FILE [-o OUT] [--target TARGET], in any order.
+; slarp com FILE [-o OUT] [--target TARGET] [--library], in any order.
 (sig com (Fn [Int (Ptr (Ptr Byte))] Unit))
 (defn com [argc argv]
   (let [path "" out "" system "" i 2]
@@ -241,23 +274,28 @@ SLARP_STD=/directory picks a standard library.
                   (do (set! out (Pointer.get argv (+ i 1))) (set! i (+ i 2)))
                   (and more (cstr= word "--target"))
                   (do (set! system (Pointer.get argv (+ i 1))) (set! i (+ i 2)))
+                  (cstr= word "--library")
+                  (do (set! Native.Program.is-library true) (set! i (+ i 1)))
                   (is-empty path)
                   (do (set! path word) (set! i (+ i 1)))
                   (usage))))
         (when (is-empty path) (usage))
-        (when (is-empty out) (set! out (default-out path)))
-        (pick-target (Pointer.get argv 0) (if (is-empty system) (sys-name) system))
-        (compile-program (Pointer.get argv 0) path out))))
+        (when (is-empty system) (set! system (sys-name)))
+        (when (is-empty out) (set! out (default-out path system)))
+        (Pointer.set! Native.Image.library-name 0 (Pointer.add out (+ (last-index out \/) 1)))
+        (compile-program (Pointer.get argv 0) system path out))))
 
 ; slarp asm FILE: only the program and what `show` of a float needs. The rest comes from what it is linked with.
 (sig print-asm (Fn [(Ptr Byte) (Ptr Byte)] Unit))
 (defn print-asm [self path]
-  (do (find-runtime self "pi4")
+  (do (set! Native.Image.target (Native.Image.named (sys-name)))
+      (set! Native.Image.is-listing true)
+      (find-runtime self "library")
       (start-runtime)
       (Native.Program.read-unit (to-mlir path))
       (wait-for-runtime)
       (Native.Program.read-unit runtime-mlir)
-      (Native.Program.list (cstr= (sys-name) "linux"))))
+      (Native.Program.list (Native.Image.is-linux))))
 
 ; slarp mlir [FILE]
 (sig print-mlir (Fn [(Ptr Byte)] Unit))
@@ -384,13 +422,15 @@ SLARP_STD=/directory picks a standard library.
         (sys-lseek mlir 0 0)
         (run-mlir self mlir path 0 cmd-null 0))))
 
-; The path without its extension. That has to be a known one, or the executable
-; would replace the source.
-(sig default-out (Fn [(Ptr Byte)] (Ptr Byte)))
-(defn default-out [path]
+; The path without its extension, or with the one that this system has for it. The one of the source has to be a known one, or
+; the executable would replace it.
+(sig default-out (Fn [(Ptr Byte) (Ptr Byte)] (Ptr Byte)))
+(defn default-out [path system]
   (do (when (not (or (ends-in path ".slarp") (ends-in path ".mlir")))
         (fatal-name "slarp: use -o, this is not a .slarp or .mlir file: " path))
-      (copy-text out-path 0 path (last-index path \.))
+      (let [library Native.Program.is-library windows (cstr= system "windows-x64")
+            end (cond windows (if library ".dll" ".exe") (not library) "" (= (Pointer.get system 0) \m) ".dylib" ".so")]
+        (copy-text out-path (copy-text out-path 0 path (last-index path \.)) end (str-len end)))
       out-path))
 
 (sig main (Fn [Int (Ptr (Ptr Byte))] Int))

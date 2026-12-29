@@ -21,8 +21,8 @@ hello from C
 
 | Slarp | C |
 | --- | --- |
-| `Int`, `Int64` | `long`, `int64_t` |
-| `UInt64` | `size_t`, `uint64_t` |
+| `Int`, `Int64` | `int64_t`, `long`. On Windows `long long`, because `long` is an `Int32` there |
+| `UInt64` | `uint64_t`, `size_t` |
 | `Int32`, `UInt32` | `int`, `unsigned int` |
 | `Int16`, `UInt16` | `int16_t`, `uint16_t` |
 | `Int8`, `Byte` or `UInt8` | `int8_t`, `unsigned char` |
@@ -90,17 +90,83 @@ it once.
 - The compiler believes what C passes. A `(Ref T)` has to point to a `T` that stays
   as long as the call, and nobody else may change it meanwhile.
 
+### Make a shared library
+
+`--library` makes a file that another program loads, with everything in it that the program exports. A game engine, a plugin host,
+Python or C can call those functions then:
+
+```sh
+slarp com timer.slarp --library                                  # timer.so here, on Linux
+slarp com timer.slarp --library --target windows-x64             # timer.dll
+slarp com timer.slarp --library --target macos-universal -o build/timer.dylib
+```
+
+| Target | Makes | For |
+| --- | --- | --- |
+| `linux-x64`, `linux` | `.so` | Linux on an x86-64 and on a 64-bit ARM processor |
+| `windows-x64` | `.dll` | Windows on an x86-64 |
+| `macos`, `macos-x64` | `.dylib` | A Mac with Apple silicon, and one with an Intel processor |
+| `macos-universal` | `.dylib` | Both kinds of Mac, in one file |
+
+Any system can make all of them: it takes no other compiler, linker or SDK.
+
+- There is no `main`. If the program has one, nobody calls it. A library that exports nothing is an error.
+- The globals are there once for each process that loads the library. Nothing locks them, so let one thread at a time in, or keep what a
+  caller needs behind a pointer that it passes.
+- `panic`, and an index outside an array, stop the whole program that loaded the library.
+- What the library needs from C comes from the C library of the system, which the program that loads it has already. So `malloc` is
+  the same one, and C can `free` what you made with it. On Windows that is only so if the program uses `ucrtbase.dll` too. That is
+  the C library that Windows has itself since version 10.
+- A `.dylib` has its own signature, which is enough for a Mac to load it. To give it to others, sign it again with `codesign` and your own certificate.
+
 ### Use it from C
 
-Slarp makes whole programs, and no object files. To use a function in a program in C, let Slarp print assembler, and give that to the C compiler:
+To put the functions in the program itself, let Slarp print assembler, and give that to the C compiler:
 
 ```sh
 slarp asm timer.slarp > timer.s
 cc main.c timer.s -o main
 ```
 
-The C program has `main` then, and it brings the C library along. `slarp asm` prints for the system that it runs on. It does not take
+The C program has `main` then, and it brings the C library along. `slarp asm` prints for the system that it runs on, and for GNU `as` or Clang. It does not take
 [text outside a function](#outside-a-function), because that is assembler already: put that in a file of its own.
+
+## Functions behind a pointer
+
+Some C functions want to call you back, such as `qsort`. They take the address of a function. And some give you the address of a function that you can
+call: a game engine does that, and so does `dlsym`.
+
+| Form | Does |
+| --- | --- |
+| `(Pointer.of f)` | The address at which C can call `f`, as a `(Ptr Byte)`. You have to [export](#export-a-function) `f` |
+| `(Pointer.call (Fn [Int] Int) p 5)` | Calls the C function at address `p`, which has this type, with 5 |
+
+```clojure
+(include "std.slarp")
+(register qsort (Fn [(Ptr Int) Int Int (Ptr Byte)] Unit))
+
+(sig largest-first (Fn [(Ptr Int) (Ptr Int)] Int32))
+(defn largest-first [a b] (cast Int32 (- (Pointer.get b 0) (Pointer.get a 0))))
+(export largest-first)
+
+(defn main []
+  (let [xs [30 10 20] p (Pointer.of largest-first)]
+    (do (qsort (Array.unsafe-raw &xs) 3 8 p)
+        (println-show &xs)
+        (let [first (Array.unsafe-raw &xs)]
+          (println-show (Pointer.call (Fn [(Ptr Int) (Ptr Int)] Int32) p first (Pointer.add first 1))))
+        0)))
+```
+
+```text
+[30 20 10]
+-10
+```
+
+- `Pointer.call` passes numbers, `Bool` and pointers, and the result can also be `Unit`. It takes no references: nobody would know what the result borrows.
+- Nothing checks that there is a function at `p`, or that it has this type.
+- A closure has no address for C, because C cannot pass what it captured. Most C functions that call you back also pass on a pointer of your own.
+  Keep your data behind that.
 
 ## Where C functions come from
 
@@ -109,14 +175,16 @@ There is no linker. Slarp looks for each function that you register, and only pu
 | System | Where a function is |
 | --- | --- |
 | macOS | In the C library of the system, `libSystem`. macOS has no other way to reach the system, and every program there uses it |
-| Linux | In [`runtime/linux.slarp`](../runtime/linux.slarp), which is written in Slarp and calls the kernel itself. It has what `std/` needs and little more. The program is then one file, and needs no library |
+| Linux | In [`runtime/linux.slarp`](../runtime/linux.slarp), or [`linux-x64.slarp`](../runtime/linux-x64.slarp), which is written in Slarp and calls the kernel itself. It has what `std/` needs and little more. The program is then one file, and needs no library |
 | Linux, with a function that is not in there | In the C library of the system, `libc.so.6` or `libm.so.6`. The whole program uses that library then, also for `malloc` and `write` |
+| Linux, for a [shared library](#make-a-shared-library) | Always in the C library of the system |
+| Windows | In its C library, `ucrtbase.dll`. [`runtime/windows-calls.slarp`](../runtime/windows-calls.slarp) has what goes by another name there, such as `write`. Windows has no `fork`, so [other programs](library.md#running-programs), [`Files` and `Programs`](library.md#files-and-programs-for-safe-code) do not work there yet |
 | [SlarpOS](os.md) | In [`runtime/slarpos.slarp`](../runtime/slarpos.slarp) |
 | [WebAssembly](webassembly.md) | In [`runtime/wasm.slarp`](../runtime/wasm.slarp), or else it is an import: who loads the module gives it |
 | [No system](freestanding.md) | Nowhere: the program defines all of it |
 
 You can define a function yourself and `export` it under the name that you register. Then nothing has to be found. If a function is in none
-of these places, Slarp says so where it can. On macOS and for the C library of Linux, only the system knows, and it says so when the program starts.
+of these places, Slarp says so where it can. On macOS, on Windows and for the C library of Linux, only the system knows, and it says so when the program starts.
 
 ## C int
 
@@ -238,13 +306,14 @@ Other reads and writes can still move past them, and the processor has an order 
 ## Instructions
 
 `(asm "nop")` executes the text as instructions, and gives `()`. The text is assembler for one processor: a program
-with `asm` in it only works there. Slarp has an assembler for aarch64. More lines are one text, with `\n` between them.
+with `asm` in it only works there. Slarp has an assembler for aarch64, and one for [x86-64](#on-an-x86-64). More lines are one text, with `\n` between them.
 
 After the text can come the operands:
 one string that says in which registers they go, and then the inputs. Every operand is an `Int`, and so is the
 result.
 
 ```clojure
+; on aarch64
 (include "std.slarp")
 
 (defn clock [] (asm "isb\n\tmrs $0, cntvct_el0" "=r"))  ; one output
@@ -287,6 +356,36 @@ not where that is in your program, and it does not look for registers that you f
 The assembler knows the ordinary instructions for numbers, memory and jumps, and those for the system: `mrs`, `msr`, `eret`, `wfi`, barriers, and what
 cleans caches and page tables. It knows none for floats or vectors. Give any other as a number: `.inst 0x1e602828`.
 
+### On an x86-64
+
+The text is written as in the manuals of Intel and AMD: what changes comes first, and an address is between `[` and `]`.
+
+```clojure
+; on x86-64
+(include "std.slarp")
+
+(defn clock [] (asm "lfence\n\trdtsc\n\tshl rdx, 32\n\tor rax, rdx" "={rax},~{rdx}"))
+
+(defn main []
+  (let [start (clock)]
+    (do (asm "mfence")
+        (print-int (asm "mov $0, $2\n\tshl $0, 4\n\tadd $0, $1" "=&r,r,r" 2 5))
+        (println (if (>= (clock) start) " later" " earlier"))
+        0)))
+```
+
+```text
+82 later
+```
+
+- The registers in the string are `{rax}`, `{rcx}` and so on to `{r15}`, and `~{xmm0}` for one that changes. `${0:k}` is the lower half of
+  operand 0, `${0:w}` the lowest 16 bits, and `${0:b}` the lowest 8.
+- `rsp` is a multiple of 16 where the text starts, so it can call a function. On Windows, a function that you call wants 32 bytes of its own on the stack
+  below that.
+- The assembler knows the ordinary instructions for numbers, memory and jumps, and `syscall`, `cpuid`, `rdtsc` and the fences. Write any other as
+  bytes: `.byte 0x0F, 0x01, 0xD0`.
+- An address needs its size if no register tells: `mov dword ptr [rdi], 5`. A name is at `[rip + name]`.
+
 ### Outside a function
 
 At the top level, the text of `(asm "text")` comes before all code of the program. There is no function around it, so nothing is
@@ -317,10 +416,10 @@ stack_top:
 - `export` and `register` connect it to Slarp: the text can call what you export, and you can `register` what it defines with `.globl`.
 - You can have more than one, also in a module. They keep the order of the program.
 - The sections are `.text`, `.rodata`, `.data` and `.bss`, and `.text.boot`, which comes first in the program.
-- Besides those, the directives are `.byte`, `.hword`, `.word`, `.quad`, `.ascii`, `.asciz`, `.skip`, `.balign`, `.p2align`, `.rept` with `.endr`,
+- Besides those, the directives are `.byte`, `.hword`, `.long`, `.quad`, `.word`, which is 4 bytes on aarch64 and 2 on an x86-64, `.ascii`, `.asciz`, `.skip`, `.balign`, `.p2align`, `.rept` with `.endr`,
   `.inst`, and `.incbin` for a file in `.rodata`.
-- In `.text`, `.quad` also takes a name, for the address of that. Not on macOS, where a program can start anywhere. `ldr x0, place` loads the 8 bytes
-  at the label `place`.
+- In `.text`, `.quad` also takes a name, for the address of that. That is for aarch64, and not for macOS or for a [shared library](#make-a-shared-library), because those can start
+  anywhere. `ldr x0, place` loads the 8 bytes at the label `place`.
 - `.globl`, `.type` and `.size` change nothing: every name can be found. There are no macros and no conditions, because Slarp has those.
 
 ## Your own allocator

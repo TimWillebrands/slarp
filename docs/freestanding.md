@@ -118,7 +118,7 @@ there: the image is linked for that address, and the firmware [may choose anothe
 An image is always for address `0x80000` and for a 64-bit ARM processor. For a machine with another address, change `0x80000` in the function `bare` of
 [`src/native/elf.slarp`](../src/native/elf.slarp). Or put a few instructions in front that copy the image to that address.
 
-Another processor needs [another back end](os.md#open-questions).
+There is no such image for [an x86-64](os.md#open-questions) yet.
 
 ## What it wants from outside
 
@@ -151,9 +151,9 @@ So a kernel supplies these, depending on what it uses:
 
 ### When it stops
 
-Slarp stops a program with an instruction. On macOS and Linux it first says [why and on which line](errors.md#when-it-runs). An image
-for `pi4`, a program for SlarpOS and what `slarp asm` gives have no message in them, as nobody may be there to read it. But each reason has its own
-instruction. On aarch64 that is `brk` with a number, which is then in the lowest 16 bits of `esr_el1`, or `esr_el2`:
+Slarp stops a program with an instruction. On macOS, Linux and Windows it first says [why and on which line](errors.md#when-it-runs). An image
+for `pi4`, a program for SlarpOS and what `slarp asm` gives have no message in them, as nobody may be there to read it. On an x86-64 the
+instruction is always `int3`. On aarch64 each reason has its own: `brk` with a number, which is then in the lowest 16 bits of `esr_el1`, or `esr_el2`:
 
 | Instruction | Because of |
 | --- | --- |

@@ -1,0 +1,200 @@
+; Is a shared library for each system what that system expects? This reads them as the system does: it looks up a few names, and
+; sees whether the code that is there belongs to that function. So it can check all of them on any system. tests/outside.slarp loads
+; the one for the system that it runs on. From the root of the repository.
+(include "../std/std.slarp") ; tests/std.slarp is something else
+(include "../std/process.slarp")
+
+(register c-getpid (Fn [] Int32) "getpid")
+
+(defn str [c] (String.from-cstr c))
+(defn terminated [s] (Array.push-back @s 0u8))
+
+; Each function gives a number that is easy to find in its code. The names share their first letters.
+(defn wanted []
+  [(str "answer") (str "answered") (str "an") (str "zebra")])
+(defn number-of [i] (+ 4242 (* 1111 i)))
+(defn source [] "
+(register c-malloc (Fn [Int] (Ptr Byte)) \"malloc\") (register c-exit (Fn [Int32] Unit) \"exit\")
+(def big (static Int 5000)) (def small 7)
+(defn a [] 4242) (export a \"answer\")
+(defn b [] 5353) (export b \"answered\")
+(defn c [] 6464) (export c \"an\")
+(defn d [] 7575) (export d \"zebra\")
+(defn hidden [] 8686)
+(defn use-c [n] (do (Pointer.set! big n small) (when (= n 5) (c-exit 1i32)) (c-malloc (+ (hidden) (Pointer.get big 1))))) (export use-c \"use_c\")
+")
+
+(def mistakes 0)
+(defn need [yes what] (when (not yes) (do (set! mistakes (+ mistakes 1)) (print "wrong: ") (println what))))
+
+; ------------------------------------------------------------ bytes
+
+; The number in n bytes, with the lowest first.
+(defn number [b at n]
+  (let [x 0 i n] (do (while (> i 0) (do (set! i (- i 1)) (set! x (+ (* 256 x) (cast Int @(Array.nth b (+ at i))))))) x)))
+(defn half [b at] (number b at 4))
+(defn word [b at] (number b at 8))
+; The same with the highest first.
+(defn big [b at] (Array.reduce &[0 1 2 3] 0 (fn [x i] (+ (* 256 x) (cast Int @(Array.nth b (+ at @i)))))))
+(defn text-at [b at]
+  (let [end at] (do (while (/= @(Array.nth b end) 0u8) (set! end (+ end 1))) (String.slice b at end))))
+; Seven bits in a byte, the lowest first: the number, and where it ends.
+(defn seven [b at]
+  (let [x 0 i 0] (do (while (> @(Array.nth b (+ at i)) 127u8) (do (set! x (+ x (bit-shift-left (- (cast Int @(Array.nth b (+ at i))) 128) (* 7 i)))) (set! i (+ i 1))))
+                     [(+ x (bit-shift-left (cast Int @(Array.nth b (+ at i))) (* 7 i))) (+ at (+ i 1))])))
+
+; Does the code at `at` give this number? It is one of the first instructions.
+(defn gives [b at n x64]
+  (let [found false i 0]
+    (do (while (< i 16)
+          (do (if x64
+                (when (and (= (bit-and (number b (+ at i) 1) 0xF8) 0xB8) (= (half b (+ at (+ i 1))) n)) (set! found true))
+                (when (and (= (mod i 4) 0) (= (bit-and (half b (+ at i)) 0x7FFFFFE0) (+ 0x52800000 (* 32 n)))) (set! found true)))
+              (set! i (+ i 1))))
+        found)))
+
+; ------------------------------------------------------------ Linux: a hash of the name says where to start
+
+(defn elf-hash [name]
+  (Array.reduce name 0
+    (fn [h c] (let [x (+ (* 16 h) (cast Int @c)) top (bit-and x 0xF0000000)] (bit-and (bit-xor x (bit-shift-right top 24)) 0xFFFFFFF)))))
+; What is after this number in the part that ld.so reads.
+(defn dynamic [b what]
+  (let [i 0 at 0 found -1]
+    (do (while (< i (number b 56 2)) (do (when (= (half b (+ 64 (* 56 i))) 2) (set! at (word b (+ 72 (* 56 i))))) (set! i (+ i 1))))
+        (while (and (< found 0) (/= (word b at) 0)) (do (when (= (word b at) what) (set! found (word b (+ at 8)))) (set! at (+ at 16))))
+        found)))
+(defn elf-find [b name]
+  (let [hash (dynamic b 4) strings (dynamic b 5) symbols (dynamic b 6) rows (half b hash)
+        i (half b (+ hash (+ 8 (* 4 (mod (elf-hash name) rows))))) found -1]
+    (do (while (and (/= i 0) (< found 0))
+          (let [s (+ symbols (* 24 i))]
+            (do (when (and (String.= &(text-at b (+ strings (half b s))) name) (/= (number b (+ s 6) 2) 0)) (set! found (word b (+ s 8))))
+                (set! i (half b (+ hash (+ 8 (* 4 (+ rows i)))))))))
+        found)))
+(defn check-elf [b name x64]
+  (do (need (= (big b 0) 0x7F454C46) "an ELF file")
+      (need (= (number b 16 2) 3) "a library")
+      (need (= (number b 18 2) (if x64 0x3E 0xB7)) "the processor")
+      (need (= (word b 24) 0) "no start")
+      (need (String.= &(text-at b (+ (dynamic b 5) (dynamic b 14))) name) "its own name")))
+
+; ------------------------------------------------------------ Windows: names in the order of the alphabet
+
+; Where in the file is what will be at this place in memory?
+(defn pe-place [b at]
+  (let [pe (half b 60) i 0 found 0]
+    (do (while (< i (number b (+ pe 6) 2))
+          (let [s (+ (+ pe 264) (* 40 i)) from (half b (+ s 12))]
+            (do (when (and (>= at from) (< at (+ from (half b (+ s 16))))) (set! found (+ (- at from) (half b (+ s 20)))))
+                (set! i (+ i 1)))))
+        found)))
+(defn before [a b]
+  (let [i 0] (do (while (and (< i (Array.length a)) (and (< i (Array.length b)) (= @(Array.nth a i) @(Array.nth b i)))) (set! i (+ i 1)))
+                 (if (or (= i (Array.length a)) (= i (Array.length b))) (< (Array.length a) (Array.length b)) (< @(Array.nth a i) @(Array.nth b i))))))
+(defn pe-find [b name]
+  (let [table (pe-place b (half b (+ (half b 60) 136))) low 0 high (half b (+ table 24)) found -1
+        names (pe-place b (half b (+ table 32))) numbers (pe-place b (half b (+ table 36))) places (pe-place b (half b (+ table 28)))]
+    (do (while (and (< found 0) (< low high))
+          (let [middle (/ (+ low high) 2) here (text-at b (pe-place b (half b (+ names (* 4 middle)))))]
+            (cond (String.= &here name) (set! found (pe-place b (half b (+ places (* 4 (number b (+ numbers (* 2 middle)) 2))))))
+                  (before &here name) (set! low (+ middle 1))
+                  (set! high middle))))
+        found)))
+(defn pe-imports [b lookups name]
+  (let [at lookups found false]
+    (do (while (/= (word b at) 0) (do (when (String.= &(text-at b (+ 2 (pe-place b (half b at)))) name) (set! found true)) (set! at (+ at 8))))
+        found)))
+(defn check-pe [b name x64]
+  (let [pe (half b 60) table (pe-place b (half b (+ pe 136))) imported (pe-place b (half b (+ pe 144))) lookups (pe-place b (half b imported))]
+    (do (need (= (number b 0 2) 0x5A4D) "a file of Windows")
+        (need (= (half b pe) 0x4550) "a PE file")
+        (need (and x64 (= (number b (+ pe 4) 2) 0x8664)) "the processor")
+        (need (= (bit-and (number b (+ pe 22) 2) 0x2000) 0x2000) "a library")
+        (need (= (half b (+ pe 40)) 0) "no start")
+        (need (= (mod (Array.length b) 512) 0) "whole blocks")
+        (need (String.= &(text-at b (pe-place b (half b (+ table 12)))) name) "its own name")
+        (need (String.= &(text-at b (pe-place b (half b (+ imported 12)))) &(str "ucrtbase.dll")) "where the C functions are")
+        (need (pe-imports b lookups &(str "malloc")) "a C function")
+        (need (pe-imports b lookups &(str "exit")) "another C function")
+        (need (not (pe-imports b lookups &(str "free"))) "a C function that nobody uses"))))
+
+; ------------------------------------------------------------ macOS: a tree of letters
+
+; Where the command with this number is.
+(defn mach-command [b what]
+  (let [i 0 at 32 found -1]
+    (do (while (< i (half b 16)) (do (when (and (< found 0) (= (half b at) what)) (set! found at)) (set! at (+ at (half b (+ at 4)))) (set! i (+ i 1))))
+        found)))
+(defn mach-find [b name]
+  (let [info (mach-command b 0x80000022) tree (half b (+ info 40)) full (String.append (str "_") name) at tree done 0 found -1 going true]
+    (do (while going
+          (let [size (seven b at) here @(Array.nth &size 1)]
+            (if (= done (Array.length &full))
+              (do (when (> @(Array.nth &size 0) 0) (set! found @(Array.nth &(seven b @(Array.nth &(seven b here) 1)) 0)))
+                  (set! going false))
+              (let [ways-at (+ here @(Array.nth &size 0)) ways (cast Int @(Array.nth b ways-at)) i 0 next-at -1]
+                (do (set! ways-at (+ ways-at 1))
+                    (while (and (< i ways) (< next-at 0))
+                      (let [letters (text-at b ways-at) to (seven b (+ ways-at (+ 1 (Array.length &letters))))]
+                        (do (if (String.at &full done &letters)
+                              (do (set! next-at (+ tree @(Array.nth &to 0))) (set! done (+ done (Array.length &letters))))
+                              (set! ways-at @(Array.nth &to 1)))
+                            (set! i (+ i 1)))))
+                    (if (< next-at 0) (set! going false) (set! at next-at)))))))
+        found)))
+(defn check-mach [b name x64]
+  (let [id (mach-command b 13) system (mach-command b 12) signature (mach-command b 0x1D) sign-at (half b (+ signature 8)) links (half b (+ (mach-command b 0x80000022) 16))]
+    (do (need (= (half b 0) 0xFEEDFACF) "a Mach-O file")
+        (need (= (half b 4) (if x64 0x01000007 0x0100000C)) "the processor")
+        (need (= (half b 12) 6) "a library")
+        (need (String.= &(text-at b (+ id 24)) &(String.append (str "@rpath/") name)) "its own name")
+        (need (String.= &(text-at b (+ system 24)) &(str "/usr/lib/libSystem.B.dylib")) "where the C functions are")
+        (need (and (>= (String.find &(String.slice b links (+ links 64)) &(str "_malloc") 0) 0) (>= (String.find &(String.slice b links (+ links 64)) &(str "_exit") 0) 0)) "the C functions")
+        (need (= (big b sign-at) 0xFADE0CC0) "a signature")
+        (need (= (+ sign-at (half b (+ signature 12))) (Array.length b)) "the signature comes last"))))
+
+; ------------------------------------------------------------
+
+(defn check [what b name x64]
+  (let [kind (big b 0) is-elf (= kind 0x7F454C46) is-mach (= kind 0xCFFAEDFE) i 0 names (wanted) had mistakes
+        find (fn [b name] (cond is-elf (elf-find b name) is-mach (mach-find b name) (pe-find b name)))]
+    (do (cond is-elf (check-elf b name x64) is-mach (check-mach b name x64) (check-pe b name x64))
+        (while (< i (Array.length &names))
+          (let [at (find b (Array.nth &names i))]
+            (do (need (>= at 0) "a name that is not there")
+                (when (>= at 0) (need (gives b at (number-of i) x64) "the code of a function"))
+                (set! i (+ i 1)))))
+        (need (>= (find b &(str "use_c")) 0) "the function that uses C")
+        (need (< (find b &(str "answe")) 0) "half a name")
+        (need (< (find b &(str "answers")) 0) "more than a name")
+        (need (< (find b &(str "hidden")) 0) "a name that is not for others")
+        (print what) (println (if (= mistakes had) ": ok" ": not ok")))))
+
+(defn made [base target end]
+  (let [name (String.append-cstr @base end) out (String.append (str "build/") &name)]
+    (do (assert (= (run ./slarp com (join-path base) -o @&out --library --target @target) 0) "cannot make a library")
+        (match (read-file (Array.unsafe-raw &(terminated &out)))
+          (Maybe.Just b) (do (run rm @&out) b)
+          (Maybe.Nothing) (do (assert false "a library is not there") (str ""))))))
+
+(defn main []
+  (let [base (String.append (str "library-") &(Int.to-string (cast Int (c-getpid)))) path (join-path &base)]
+    (do (assert (write-file (Array.unsafe-raw &(terminated &path)) &(str (source))) "cannot write a file of the test")
+        (check "linux" &(made &base &(str "linux") ".so") &(String.append-cstr @&base ".so") false)
+        (check "linux-x64" &(made &base &(str "linux-x64") ".so") &(String.append-cstr @&base ".so") true)
+        (check "windows-x64" &(made &base &(str "windows-x64") ".dll") &(String.append-cstr @&base ".dll") true)
+        (check "macos" &(made &base &(str "macos") ".dylib") &(String.append-cstr @&base ".dylib") false)
+        (check "macos-x64" &(made &base &(str "macos-x64") ".dylib") &(String.append-cstr @&base ".dylib") true)
+        ; Both in one file: how many, and for each its processor, where it is and how large it is.
+        (let [both (made &base &(str "macos-universal") ".dylib") i 0 name (String.append-cstr @&base ".dylib")]
+          (do (need (and (= (big &both 0) 0xCAFEBABE) (= (big &both 4) 2)) "a file for two processors")
+              (while (< i 2)
+                (let [at (+ 8 (* 20 i)) from (big &both (+ at 8))]
+                  (do (need (= (mod from 16384) 0) "a multiple of a page")
+                      (check (if (= (big &both at) 0x01000007) "macos-universal, Intel" "macos-universal, ARM")
+                             &(String.slice &both from (+ from (big &both (+ at 12)))) &name (= (big &both at) 0x01000007))
+                      (set! i (+ i 1)))))))
+        (run rm @&path)
+        (if (= mistakes 0) 0 1))))
+(defn join-path [base] (String.append-cstr (String.append (str "build/") base) ".slarp"))

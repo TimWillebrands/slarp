@@ -23,10 +23,11 @@ A new worktree has no `./slarp` yet: copy one of `bootstrap/`, as in `README.md`
 Step 6 compiles and runs programs in the emulator, so it takes much longer on a laptop that runs on its battery, and stops while that sleeps. Plug it in
 and keep it awake, on macOS with `caffeinate -i ./nob.slarp os-test`. While you work, play one session with `./nob.slarp os-test shell`.
 
-CI runs `./nob.slarp` with `test`, `mutants`, `lean`, `docs-test`, `check-bootstrap`, `os-test`, `native-test` and `wasm-test` on arm64 Linux.
+CI runs `./nob.slarp` with `test`, `mutants`, `lean`, `docs-test`, `check-bootstrap`, `os-test`, `native-test` and `wasm-test` on arm64 Linux, and `test`, `docs-test` and `native-test` on x86-64 Linux too.
 Steps 6, 7 and 8 are for changes to `slarpos/`, `runtime/`, `src/native/`, to the code that the compiler generates, and to `std/`. The back end in `src/native/` reads that code as text.
 If the compiler generates an instruction that it did not generate before, add it in `reader.slarp`.
-After a change to `src/native/` or `runtime/`, try both systems: `./slarp com x.slarp --target linux` works on macOS too.
+After a change to `src/native/` or `runtime/`, try both processors and all systems: `./slarp com x.slarp --target linux-x64` works anywhere, and so does every other target. A program for the other
+processor runs in QEMU (`qemu-aarch64`, `qemu-x86_64`), and one for Windows in Wine.
 Steps 3 and 4 are for changes to types, moves, borrows, scopes, drops, their tests or `formal/`.
 
 ## Run a part
@@ -69,7 +70,9 @@ The tests are programs in `tests/`, and what they check is mostly data.
 - Something about the `slarp` command: `special-checks` in `tests/run.slarp`. About `check`, `sigs`, `look`, `eval` or `test`: `tests/commands.slarp`, whose output has to be `tests/commands.out`.
 - Something that the back end got wrong: a line in `tests/machine.slarp`. Let the numbers come out of memory, or they are worked out while compiling.
 - What a WebAssembly module and its host give each other, or what cannot be a module: `boundary-source` or `refusals` in `tests/wasm.slarp`.
-- An instruction for the assembler: a line in `tests/assembler.txt`, with its number from the manual of ARM or from another assembler.
+- An instruction for the assembler: a line in `tests/assembler.txt`, with its number from the manual of ARM or from another assembler. For an x86-64 in `tests/assembler-x64.txt`, with its bytes.
+- What the file of a shared library has to have: `tests/libraries.slarp`, which reads the one for each system. `tests/outside.slarp` loads the one for this system.
+- An example in `docs/` with `asm` in it: start it with `; on aarch64` or `; on x86-64`, and give one for each. Only the one for this processor runs.
 - Something about SlarpOS: a session in `slarpos/tests/`, exactly as you would see it. The top of `slarpos/test.slarp` says how.
 
 A new checker rule also needs an entry in `tests/mutants.md` that removes the rule. If the model covers that part of the language, change `check` in `formal/Slarp/Model.lean` and repair the proof.
@@ -100,7 +103,7 @@ The model has `Int`, `Bool`, `(Array Int)`, references to them, locals, temporar
 
 Only `./nob.slarp test` covers numeric types other than `Int`, numeric literals, `cast`, the `bit-` operators, `Pointer.address` and `Pointer.at`, `process.slarp`, the commands `check`, `sigs`, `look`, `eval` and `test`, `deftype`, generic data types, `match`, nested arrays, `Array.aset`, setters, parameters, `cond`, `when`, `and`, `or`, raw pointers, inference, generic functions, closures, references inside data types, arrays and closures, drop functions (`implement drop`), `include`, `include-safe`, `offer`, what safe code can reach, modules, sealed modules, macros, `show`, volatile access, `asm`, `export` and `std/`.
 
-`tests/outside.slarp` checks what is left of volatile accesses, that C can call an exported function, and what a program for a bare machine wants from outside. That list is also in `docs/freestanding.md`. The part with C is the only test that needs a C compiler, `cc`.
+`tests/outside.slarp` checks what is left of volatile accesses, that C can call an exported function and load a shared library, and what a program for a bare machine wants from outside. That list is also in `docs/freestanding.md`. The part with C is the only test that needs a C compiler, `cc`.
 
 `tests/authority.slarp` reads `std/` as text: a name that a macro puts together with `Symbol.concat` is not seen there. The compiler sees that one.
 
@@ -112,7 +115,9 @@ Nothing covers these:
 - the example of a kernel in `docs/freestanding.md` is only compiled. Boot it by hand after a change to it
 - the smallest integer divided by -1 in trusted code. In safe code it stops the program, and `tests/safe.slarp` covers that
 - a real Raspberry Pi 4. The tests run in the emulator, which shows no mistakes with caches and no late errors of devices. The kernel of the own back end never ran on one. `docs/os.md#on-a-real-raspberry-pi-4` says how to try that
-- `asm` for another processor than aarch64. The assembler knows no other
+- `asm` for another processor than aarch64 and x86-64. The assembler knows no other
 - what is too large for the tables of `src/native/`: it stops and says so
 - 64-bit overflow
-- platforms other than arm64 macOS and arm64 Linux
+- platforms other than arm64 macOS, arm64 Linux and x86-64 Linux. Programs and libraries for Windows ran in Wine, and those for a Mac with an Intel processor were only loaded by a small
+  loader on Linux: nothing in here does that again
+- a shared library on a real Mac or a real Windows

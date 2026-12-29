@@ -1,7 +1,8 @@
 ; The text of an `asm`: instructions and directives become numbers in Code and bytes in Parts.
 ;
 ; It knows the instructions that a program without a system needs, and those of ordinary code. Whatever else there is,
-; can be written as a number: `.inst 0xD503201F`. Names are written as in C on every system, without a _ in front.
+; can be written as a number: `.inst 0xD503201F`. Names are written as in C on every system, without a _ in front. This is about
+; ARM, and AssemblerX64 has the instructions of an x86-64.
 (defmodule Native.Assembler
   (use Text)
 
@@ -45,14 +46,21 @@
       (keep \$)
       (let [open (do (take "$") (take "{")) half false i (- (cast Int (now)) 48)]
         (do (when (or (not (is-digit (now))) (>= i operands)) (wrong "there is no such operand"))
+            (set! part-size 8)
             (set! at (+ at 1))
             (when (and (is-digit (now)) (< (+ (* 10 i) (- (cast Int (now)) 48)) operands))
               (do (set! i (+ (* 10 i) (- (cast Int (now)) 48))) (set! at (+ at 1))))
             (when open
-              (do (when (take ":") (cond (take "w") (set! half true) (take "x") () (wrong "an operand can be :w or :x")))
+              (do (when (take ":")
+                    (if (Image.is-x64)
+                      (set! part-size (cond (take "q") 8 (take "k") 4 (take "w") 2 (take "b") 1 (do (wrong "an operand can be :q, :k, :w or :b") 8)))
+                      (cond (take "w") (set! half true) (take "x") () (wrong "an operand can be :w or :x"))))
                   (when (not (take "}")) (wrong "no } behind an operand"))))
-            (keep (if half \w \x))
-            (let [r (place i)] (do (when (>= r 10) (keep (cast Byte (+ 48 (/ r 10))))) (keep (cast Byte (+ 48 (mod r 10))))))))))
+            (let [r (place i)]
+              (if (Image.is-x64)
+                (AssemblerX64.keep-name r part-size)
+                (do (keep (if half \w \x)) (when (>= r 10) (keep (cast Byte (+ 48 (/ r 10))))) (keep (cast Byte (+ 48 (mod r 10)))))))))))
+  (def part-size 8)
 
   (sig blanks (Fn [] Unit))
   (defn blanks [] (while (or (= (now) \space) (= (now) \tab)) (set! at (+ at 1))))
@@ -233,10 +241,12 @@
         (when (>= aim-to 0) (do (aim (- Code.len 1) aim-to) (set! aim-to -1)))))
   (sig aim (Fn [Int Int] Unit))
   (defn aim [from to]
-    (let [op (cast Int (Pointer.get Code.code from))]
-      (if (= (bit-and op 0x9F000000) 0x10000000)
-        (Pointer.set! Code.code from (cast UInt32 (both op (Image.halves (* 4 (- to from))))))
-        (Code.aim from to))))
+    (if (Image.is-x64)
+      (X64.aim from to)
+      (let [op (cast Int (Pointer.get Code.code from))]
+        (if (= (bit-and op 0x9F000000) 0x10000000)
+          (Pointer.set! Code.code from (cast UInt32 (both op (Image.halves (* 4 (- to from))))))
+          (Code.aim from to)))))
 
   ; A name, maybe with + and a number.
   (def offset 0)
@@ -590,11 +600,12 @@
 
   (sig here (Fn [] Int))
   (defn here []
-    (cond (is-code) (* 4 Code.len) (= section Symbol.in-constants) Parts.constants-len (= section Symbol.in-data) Parts.data-len Parts.zeroes))
+    (cond (is-code) (* (Image.step) Code.len) (= section Symbol.in-constants) Parts.constants-len (= section Symbol.in-data) Parts.data-len Parts.zeroes))
   ; The lowest `size` bytes of n.
   (sig number-here (Fn [Int Int] Unit))
   (defn number-here [n size]
-    (cond (is-code) (do (when (< size 4) (wrong "only numbers of 4 or 8 bytes can be in code"))
+    (cond (and (is-code) (Image.is-x64)) (X64.number n size)
+          (is-code) (do (when (< size 4) (wrong "only numbers of 4 or 8 bytes can be in code"))
                         (Code.put (bit-and n 0xFFFFFFFF))
                         (when (= size 8) (Code.put (bit-and (bit-shift-right n 32) 0xFFFFFFFF))))
           (= section Symbol.in-constants) (let [i 0] (while (< i size) (do (Parts.put-constant (cast Byte (bit-shift-right n (* 8 i)))) (set! i (+ i 1)))))
@@ -603,14 +614,15 @@
   (sig skip (Fn [Int] Unit))
   (defn skip [n]
     (cond (= section Symbol.in-zeroes) (do (Parts.put-zeroes n 1) ())
-          (is-code) (do (when (/= (mod n 4) 0) (wrong "code is in parts of 4 bytes")) (let [i 0] (while (< i n) (do (Code.put 0) (set! i (+ i 4))))))
+          (and (is-code) (not (Image.is-x64))) (do (when (/= (mod n 4) 0) (wrong "code is in parts of 4 bytes")) (let [i 0] (while (< i n) (do (Code.put 0) (set! i (+ i 4))))))
           (let [i 0] (while (< i n) (do (number-here 0 1) (set! i (+ i 1)))))))
   (sig align (Fn [Int] Unit))
   (defn align [n]
     (do (when (or (< n 1) (or (> n 4096) (/= (bit-and n (- n 1)) 0))) (wrong "not a power of 2 up to 4096"))
         (if (= section Symbol.in-zeroes)
           (do (Parts.put-zeroes 0 n) ())
-          (while (/= (mod (here) (if (is-code) (if (< n 4) 4 n) n)) 0) (if (is-code) (Code.put 0xD503201F) (number-here 0 1))))))
+          (while (/= (mod (here) (if (and (is-code) (< n (Image.step))) (Image.step) n)) 0)
+            (cond (not (is-code)) (number-here 0 1) (Image.is-x64) (X64.byte 0x90) (Code.put 0xD503201F))))))
 
   (sig numbers (Fn [Int] Unit))
   (defn numbers [size] (do (one-number size) (while (more) (one-number size))))
@@ -619,7 +631,7 @@
   (defn one-number [size]
     (let [c (do (blanks) (now))]
       (if (and (and (= size 8) (is-code)) (all-of (is-letter c) (not (is-digit c)) (/= c \~)))
-        (do (when (= Image.target Image.macos) (wrong "a program for macOS can be anywhere, so it has no address here"))
+        (do (when (any-of (= Image.target Image.macos) (Image.is-x64) Program.is-library) (wrong "this can be anywhere when it runs, so there is no address here"))
             (Symbol.fix (name-here) offset)
             (number-here 0 8))
         (number-here (number) size))))
@@ -686,13 +698,13 @@
           ()))
   (sig directive-here (Fn [] Unit))
   (defn directive-here []
-    (cond (and in-function (not (or (is ".inst") (or (is ".long") (is ".word"))))) (wrong "this cannot be in a function")
+    (cond (and in-function (not (or (is ".inst") (or (is ".long") (or (is ".word") (and (is ".byte") (Image.is-x64))))))) (wrong "this cannot be in a function")
           (is ".section") (enter-section) (is ".text") (set! section Symbol.in-code) (is ".data") (set! section Symbol.in-data) (is ".bss") (set! section Symbol.in-zeroes)
           (or (is ".globl") (or (is ".global") (or (is ".type") (is ".size")))) () ; every label can be found
           (is ".balign") (align (number))
           (or (is ".p2align") (is ".align")) (align (bit-shift-left 1 (limited 0 12)))
           (or (is ".skip") (or (is ".space") (is ".zero"))) (skip (number))
-          (is ".byte") (numbers 1) (or (is ".hword") (is ".short")) (numbers 2)
+          (is ".byte") (numbers 1) (any-of (is ".hword") (is ".short") (and (is ".word") (Image.is-x64))) (numbers 2) ; as every assembler has it
           (or (is ".word") (or (is ".long") (is ".inst"))) (numbers 4) (or (is ".quad") (is ".xword")) (numbers 8)
           (is ".ascii") (texts false) (or (is ".asciz") (is ".string")) (texts true)
           (is ".incbin") (include)
@@ -731,7 +743,7 @@
             (directive)
             (cond (not (counts)) ()
                   (not (is-code)) (wrong "an instruction can only be in code")
-                  (not (instruction)) (do (set! at from) (wrong "the assembler does not know this"))
+                  (not (if (Image.is-x64) (AssemblerX64.instruction) (instruction))) (do (set! at from) (wrong "the assembler does not know this"))
                   ()))
           (when (not (or free (or (not (counts)) (at-end)))) (wrong "this line should end here"))
           (skip-line))))
@@ -816,11 +828,15 @@
   (defn in-braces []
     (do (when (not (take "{")) (wrong-constraint))
         (word)
+        (if (Image.is-x64)
+          (let [r (AssemblerX64.register-of)] (do (when (not (take "}")) (wrong-constraint)) r))
         (let [first (small (Pointer.get text name-at)) r (do (when (= first \v) (set! at (+ name-at 1))) (if (= first \v) (integer) (register-of))) float (or (= first \v) (or (= kind \q) (or (= kind \d) (= kind \s))))]
           (do (when (not (take "}")) (wrong-constraint))
-              (cond (< r 0) -1 (= first \v) (+ 32 r) float (+ 32 r) r)))))
+              (cond (< r 0) -1 (= first \v) (+ 32 r) float (+ 32 r) r))))))
   (sig wrong-constraint (Fn [] Unit))
-  (defn wrong-constraint [] (do (say "slarp: asm can have these constraints: =r =&r ={x0} r {x0} 0 ~{x0}\n") (out-exit 1)))
+  (defn wrong-constraint []
+    (do (say (if (Image.is-x64) "slarp: asm can have these constraints: =r =&r ={rax} r {rax} 0 ~{rax}\n" "slarp: asm can have these constraints: =r =&r ={x0} r {x0} 0 ~{x0}\n"))
+        (out-exit 1)))
 
   ; Give every operand a register: the one it asks for, or one that nothing else here is about.
   (sig choose-places (Fn [Int] Unit))
@@ -848,14 +864,17 @@
           (set! i 0)
           (while (< i operands)
             (do (cond (= (place i) -2) (do (Pointer.set! place-table i (place 0)) (Pointer.set! way-table i (way 0)))
-                      (and (>= (place i) 0) (< (place i) 15)) (Pointer.set! way-table i (place i))
+                      (and (>= (place i) 0) (can-bring (place i))) (Pointer.set! way-table i (place i))
                       (let [r (one-left)] (do (Pointer.set! way-table i r) (when (< (place i) 0) (Pointer.set! place-table i r)))))
                 (set! i (+ i 1))))
           (set! at back))))
+  ; Is a value in this register right before the text? Nothing else is in those then, and moves do not need them.
+  (sig can-bring (Fn [Int] Bool))
+  (defn can-bring [r] (if (Image.is-x64) (AssemblerX64.is-free r) (< r 15)))
   (sig one-left (Fn [] Int))
   (defn one-left []
     (let [r 0]
-      (do (while (and (< r 15) (Pointer.get lost r)) (set! r (+ r 1)))
+      (do (while (and (< r 15) (or (Pointer.get lost r) (not (can-bring r)))) (set! r (+ r 1)))
           (when (= r 15) (do (say "slarp: there are no registers left for an asm\n") (out-exit 1)))
           (Pointer.set! lost r true)
           r)))
@@ -886,11 +905,11 @@
   (sig make (Fn [Int] Unit))
   (defn make [s]
     (let [i (if with-output 1 0)]
-      (do (undo true)
-          (while (< i operands) (do (Code.move (place i) (way i)) (set! i (+ i 1))))
+      (do (if (Image.is-x64) (AssemblerX64.save true) (undo true))
+          (while (< i operands) (do (Emit.move (place i) (way i)) (set! i (+ i 1))))
           (expand s)
-          (when with-output (Code.move (way 0) (place 0)))
-          (undo false))))
+          (when with-output (Emit.move (way 0) (place 0)))
+          (if (Image.is-x64) (AssemblerX64.save false) (undo false)))))
 
   ; Which symbols does it name? Gives the first of the fixes that say so, and takes back the code. The fixes stay until
   ; the caller drops them. For WebAssembly it is no text of ARM, and names none.

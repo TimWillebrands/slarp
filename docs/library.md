@@ -452,7 +452,7 @@ Where a `Files` ends:
 A `Files` cannot be copied with `@`: it owns the open directory, and closes that when it [is dropped](ownership.md#run-code-when-a-value-is-dropped). Lend it with
 `&`. `(show &files)` is only `<Files.Files>`. A `sig` outside the library cannot name the type, so leave the `sig` out.
 
-`Files` works on arm64 macOS and arm64 Linux, where the library knows the numbers of the system. On another system `Files.open` gives `Denied`.
+`Files` works on macOS and Linux, where the library knows the numbers of the system. On another system `Files.open` gives `Denied`.
 
 ### Programs
 

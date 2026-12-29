@@ -10,8 +10,8 @@ before you plan something big.
 
 ## Run your first program
 
-You need macOS with Apple silicon, or Linux on a 64-bit ARM processor. Slarp does not work on another system yet. Apart from git to get the
-source, there is nothing to install.
+You need macOS with Apple silicon, or Linux on an x86-64 or a 64-bit ARM processor. Slarp itself does not run on another system yet, but it makes programs
+[for more](#scripts-and-executables). Apart from git to get the source, there is nothing to install.
 
 1. Get the source. The commands on this page run in that directory.
 
@@ -24,7 +24,7 @@ source, there is nothing to install.
    real one from source. This takes about a second. It worked if the last command ends with exit code 0.
 
    ```sh
-   cp bootstrap/slarp-macos slarp    # or bootstrap/slarp-linux
+   cp bootstrap/slarp-macos slarp    # or bootstrap/slarp-linux-x64, or slarp-linux on ARM
    ./nob.slarp
    ```
 
@@ -269,7 +269,8 @@ still an error, stderr has the error, and stdout what is known all the same, wit
 | --- | --- |
 | `slarp x.slarp a b` | Compiles and runs, with arguments `a` and `b`. Nothing is left behind |
 | `slarp com x.slarp -o x` | Makes an executable. Without `-o` it gets the name of the file without `.slarp` |
-| `slarp com x.slarp --target linux` | Makes it for another system. The targets are `macos`, `linux`, `slarpos` for [SlarpOS](os.md), `pi4` for [an image](freestanding.md#an-image) of a Raspberry Pi 4 without a system, and `wasm` for [WebAssembly](webassembly.md) |
+| `slarp com x.slarp --target linux` | Makes it for [another system](#for-another-system) |
+| `slarp com x.slarp --library` | Makes [a shared library](c.md#make-a-shared-library): a `.so`, `.dylib` or `.dll` |
 | `slarp asm x.slarp` | Prints it as assembler, [to use in a program in C](c.md#use-it-from-c) |
 | `slarp mlir x.slarp` | Prints the MLIR. Without a file it reads stdin |
 | `slarp check x.slarp` | Only looks for errors, and says how to fix them |
@@ -285,6 +286,24 @@ small one that takes about 15 milliseconds. If that is too long, make an executa
 
 An executable does not need Slarp, or a file next to it. On Linux it needs no library either, unless the program registers a C function that
 [Slarp does not have itself](c.md#where-c-functions-come-from).
+
+### For another system
+
+Slarp makes a program for any of these, wherever it runs itself:
+
+| Target | Is for |
+| --- | --- |
+| `macos` | A Mac with Apple silicon |
+| `macos-x64` | A Mac with an Intel processor |
+| `macos-universal` | Both, in one file |
+| `linux` | Linux on a 64-bit ARM processor |
+| `linux-x64` | Linux on an x86-64: a processor of Intel or AMD |
+| `windows-x64` | Windows 10 and later on an x86-64. It has [less of the library](c.md#where-c-functions-come-from) |
+| `slarpos` | [SlarpOS](os.md) |
+| `pi4` | [An image](freestanding.md#an-image) of a Raspberry Pi 4 without a system |
+| `wasm` | [WebAssembly](webassembly.md) |
+
+### By its own name
 
 To run a program by its own name, [put `slarp` in your `PATH`](#put-it-in-your-path), and
 start the file with a line for the system:

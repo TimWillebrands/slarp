@@ -899,8 +899,17 @@ Also without inference.
 Also without inference.
 
 ```diff
--(when (/= (ty-kind (type-of p)) ty-ptr)
-+(when false
+-(do (when (/= (ty-kind (type-of p)) ty-ptr)
++(do (when false
+```
+
+## pointer: call what is at a pointer
+
+Also without inference.
+
+```diff
+-          (when (/= (ty-kind (type-of p)) ty-ptr)
++          (when false
 ```
 
 ## pointer: inferred address of a pointer
@@ -947,8 +956,15 @@ Also without inference.
 ## pointer: a type is not captured
 
 ```diff
--                (or (or (node-is head "the") (node-is head "cast")) (node-is head "Pointer.at"))
-+                (or (node-is head "the") (node-is head "cast"))
+-(or (node-is head "Pointer.at") (node-is head "Pointer.call")))
++(node-is head "Pointer.call"))
+```
+
+## pointer: the type of a call is not captured
+
+```diff
+-(or (node-is head "Pointer.at") (node-is head "Pointer.call")))
++(node-is head "Pointer.at"))
 ```
 
 ## show: does not use up what it shows
@@ -1611,15 +1627,22 @@ Also without inference.
 ## names: cast takes a type
 
 ```diff
--                (or (or (= form f-the) (= form f-cast)) (= form f-pointer-at))
-+                (or (= form f-the) (= form f-pointer-at))
+-                (or (or (= form f-the) (= form f-cast)) (or
++                (or (= form f-the) (or
 ```
 
 ## names: Pointer.at takes a type
 
 ```diff
--                (or (or (= form f-the) (= form f-cast)) (= form f-pointer-at))
-+                (or (= form f-the) (= form f-cast))
+-(or (= form f-pointer-at) (= form f-pointer-call)))
++(= form f-pointer-call))
+```
+
+## names: Pointer.call takes a type
+
+```diff
+-(or (= form f-pointer-at) (= form f-pointer-call)))
++(= form f-pointer-at))
 ```
 
 ## macro: a number keeps its type
@@ -2093,6 +2116,90 @@ Also without inference.
 ```diff
 -(or (= f f-pointer-set) (= f f-set-volatile))
 +(= f f-pointer-set)
+```
+
+## Pointer.of: only what is exported
+
+```diff
+-(and (/= (Pointer.get sym-fn s) 0) (/= (Pointer.get sym-link s) 0))
++(/= (Pointer.get sym-fn s) 0)
+```
+
+## Pointer.of: only what this program defines
+
+```diff
+-(and (/= (Pointer.get sym-fn s) 0) (/= (Pointer.get sym-link s) 0))
++(/= (Pointer.get sym-link s) 0)
+```
+
+## Pointer.of: a local is not a function
+
+Also without inference.
+
+```diff
+-(or (not (names-export a)) (>= (lookup (value a)) 0))
++(not (names-export a))
+```
+
+## Pointer.of: a local is not a function, says inference
+
+```diff
+-(and (names-export a) (< (ienv-lookup (value a)) 0))
++(names-export a)
+```
+
+## Pointer.call: number of arguments
+
+```diff
+-          (arity n (+ (params-of t) 2))
+```
+
+## Pointer.call: a type and a pointer
+
+```diff
+-      (when (= a 0) (die-count n 2))
+```
+
+## Pointer.call: the type of a function
+
+```diff
+-(when (/= (ty-kind t) ty-fn) (die-in n "expected (Fn [args] ret)"))
++()
+```
+
+## Pointer.call: what C can take
+
+```diff
+-(do (check-c-type n (param-of t i)) (set! i (+ i 1)))
++(set! i (+ i 1))
+```
+
+## Pointer.call: what C can give back
+
+```diff
+-(when (/= ret t-unit) (check-c-type n ret))
++(when false (check-c-type n ret))
+```
+
+## Pointer.call: a reference is not for C
+
+```diff
+-(when (not (is-plain t)) (die-type-in n "cannot be passed to or from C: " t))
++(when (not (or (is-ref t) (is-plain t))) (die-type-in n "cannot be passed to or from C: " t))
+```
+
+## Pointer.call: arguments are inferred
+
+```diff
+-(do (expect-term (infer arg) (tm-param t i) n arg)
++(do (infer arg)
+```
+
+## Pointer.call: a pointer, says inference
+
+```diff
+-(do (ifail-part n "expected a pointer, got " p (next a) ty-ptr) (new-var))
++(tm-arg t)
 ```
 
 ## asm: it has effects
@@ -2862,25 +2969,21 @@ Also without inference.
 
 ```diff
 -(or (sym-is s "Pointer.get") (sym-is s "Pointer.set!")))
--        (sym-is
 +(sym-is s "Pointer.set!"))
-+        (sym-is
 ```
 
 ## safe: Pointer.set!
 
 ```diff
 -(or (sym-is s "Pointer.get") (sym-is s "Pointer.set!")))
--        (sym-is
 +(sym-is s "Pointer.get"))
-+        (sym-is
 ```
 
 ## safe: Array.unsafe-raw
 
 ```diff
--        (sym-is s "Array.unsafe-raw")))
-+        false))
+-(or (sym-is s "Array.unsafe-raw") (sym-is s "Pointer.of"))
++(sym-is s "Pointer.of")
 ```
 
 ## safe: register
@@ -3444,8 +3547,22 @@ Also without inference.
 ## safe: asm
 
 ```diff
--(sym-is s "Pointer.set-volatile!")) (sym-is s "asm"))
-+(sym-is s "Pointer.set-volatile!")) false)
+-(or (sym-is s "asm") (sym-is s "Pointer.call"))
++(sym-is s "Pointer.call")
+```
+
+## safe: Pointer.call
+
+```diff
+-(or (sym-is s "asm") (sym-is s "Pointer.call"))
++(sym-is s "asm")
+```
+
+## safe: Pointer.of
+
+```diff
+-(or (sym-is s "Array.unsafe-raw") (sym-is s "Pointer.of"))
++(sym-is s "Array.unsafe-raw")
 ```
 
 ## safe: export
@@ -3570,6 +3687,13 @@ Also without inference.
 ```diff
 -(do (note-used head) (ns-walk-all a))
 +(ns-walk-all a)
+```
+
+## outside: Pointer.call, seen
+
+```diff
+-(= form f-pointer-call) (note-used head)
++(= form f-pointer-call) ()
 ```
 
 ## outside: names

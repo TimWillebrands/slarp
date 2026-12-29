@@ -4,8 +4,8 @@
 ; one phi share a register if they are never needed at the same time. Then the one that is used most for its length
 ; picks first. What finds no register, or only one that costs more than it saves, is in the frame.
 ;
-; Registers 0 to 31 are the whole ones, 32 to 63 are d0 to d31. x15 to x17 and d29 to d31 are left for one instruction at a
-; time, x18 belongs to the system, and x29 and x30 are for calls.
+; Registers 0 to 31 are the whole ones, 32 to 63 are for floats. On ARM x15 to x17 and d29 to d31 are left for one instruction at a
+; time, x18 belongs to the system, and x29 and x30 are for calls. EmitX64 says which ones are left on an x86-64.
 (defmodule Native.Registers
   (use Text)
   (use Graph)
@@ -242,19 +242,38 @@
   (def wholes 0)
   (def floats 0)
   (def beyond 0)
-  (sig start-row (Fn [] Unit))
-  (defn start-row [] (do (set! wholes 0) (set! floats 0) (set! beyond 0)))
+  (def coming-back false)              ; is this row what comes back?
+  (sig start-row (Fn [Bool] Unit))
+  (defn start-row [back] (do (set! wholes 0) (set! floats 0) (set! beyond 0) (set! coming-back back)))
   (sig next-place (Fn [Bool] Int))
   (defn next-place [float]
-    (cond (and float (< floats 8)) (do (set! floats (+ floats 1)) (+ 31 floats))
+    (cond (Image.is-x64) (next-on-x64 float)
+          (and float (< floats 8)) (do (set! floats (+ floats 1)) (+ 31 floats))
           (and (not float) (< wholes 8)) (do (set! wholes (+ wholes 1)) (- wholes 1))
           (do (set! beyond (+ beyond 1)) (- 0 beyond))))
+  ; On an x86-64 the systems do not agree. Windows counts all arguments in one row and has room on the stack for each of them, also
+  ; for the four that are in registers. The others count floats in a row of their own, as ARM does.
+  (sig next-on-x64 (Fn [Bool] Int))
+  (defn next-on-x64 [float]
+    (let [windows (Image.is-windows) n (cond coming-back (if float floats wholes) windows (+ wholes floats) float floats wholes)]
+      (do (if float (set! floats (+ floats 1)) (set! wholes (+ wholes 1)))
+          (cond coming-back (result-place n float)
+                (< n (cond windows 4 float 8 6)) (if float (+ 32 n) (digit (if windows 0x9821 0x981267) n)) ; rcx, rdx, r8 and r9, or rdi, rsi, rdx, rcx, r8 and r9
+                (do (set! beyond (if windows (+ n 1) (+ beyond 1))) (- 0 beyond))))))
+  (sig digit (Fn [Int Int] Int))
+  (defn digit [row n] (bit-and (bit-shift-right row (* 4 n)) 15))
+  ; Where the n-th of what comes back is. C only knows the first one: on an x86-64 the others are in what a call may change.
+  (sig result-place (Fn [Int Bool] Int))
+  (defn result-place [n float] (cond float (+ 32 n) (Image.is-x64) (digit (if (Image.is-windows) 0x8120 0xA9876120) n) n))
+  ; What a call through a pointer jumps to.
+  (sig pointer-place (Fn [] Int))
+  (defn pointer-place [] (if (Image.is-x64) 10 8))
 
   (sig find-wishes (Fn [] Unit))
   (defn find-wishes []
     (let [i 0]
       (do (set! wishes 0)
-          (start-row)
+          (start-row false)
           (while (< i parameters)
             (let [t (parameter-type i) r (next-place (>= t Type.f32))]
               (do (when (>= r 0) (wish (free Op.parameter t i) r 1024)) (set! i (+ i 1)))))
@@ -263,9 +282,9 @@
             (let [b (Shape.order i) v (top b) w (often b)]
               (do (while (>= v 0)
                     (let [j 0]
-                      (do (cond (is v Op.result) (wish v (+ (num v) (if (is-float v) 32 0)) w)
+                      (do (cond (is v Op.result) (wish v (result-place (num v) (is-float v)) w)
                                 (any-of (is v Op.call) (is v Op.call-pointer) (is v Op.return))
-                                (do (start-row)
+                                (do (start-row (is v Op.return))
                                     (while (< j (size v))
                                       (let [x (nth v j) r (next-place (is-float x))] (do (when (>= r 0) (wish x r w)) (set! j (+ j 1))))))
                                 (is v Op.phi)
@@ -275,9 +294,18 @@
                                           (when (/= (class-of x) (class-of v))
                                             (do (wish v (+ 64 (class-of x)) (often (nth v (+ j 1)))) (wish x (+ 64 (class-of v)) (often (nth v (+ j 1)))))))
                                         (set! j (+ j 2)))))
+                                (Image.is-x64) (stay-in-place v w)
                                 ())
                           (set! v (next v)))))
                   (set! i (+ i 1))))))))
+
+  ; On an x86-64 the result goes where the first operand was: a move for each that is somewhere else.
+  (sig stay-in-place (Fn [Int Int] Unit))
+  (defn stay-in-place [v w]
+    (let [o (op v) x (if (is v Op.choose) (three v) (one v))]
+      (when (all-of (or (and (>= o Op.add) (<= o Op.umin)) (any-of (and (>= o Op.fadd) (<= o Op.fdiv)) (= o Op.choose)))
+                    (not (any-of (= o Op.sdiv) (= o Op.udiv) (= o Op.srem) (= o Op.urem))) (needs x))
+        (do (wish v (+ 64 (class-of x)) w) (wish x (+ 64 (class-of v)) w)))))
 
   ; ---- pick
 
@@ -316,9 +344,16 @@
 
   (def score (static Int 64))
   (sig stays (Fn [Int] Bool))
-  (defn stays [r] (or (and (>= r 19) (<= r 28)) (and (>= r 40) (<= r 47)))) ; a call leaves it as it was
+  (defn stays [r]                                                      ; a call leaves it as it was
+    (if (Image.is-x64)
+      (or (any-of (= r 3) (= r 5) (and (>= r 12) (<= r 15))) (and (Image.is-windows) (any-of (= r 6) (= r 7) (and (>= r 38) (<= r 47)))))
+      (or (and (>= r 19) (<= r 28)) (and (>= r 40) (<= r 47)))))
   (sig usable (Fn [Int] Bool))
-  (defn usable [r] (or (or (<= r 14) (and (>= r 19) (<= r 28))) (and (>= r 32) (<= r 60))))
+  (defn usable [r]
+    (if (Image.is-x64)
+      (any-of (= r 3) (and (>= r 5) (<= r 10)) (and (>= r 12) (<= r 15))
+              (all-of (>= r 32) (<= r 47) (/= (- r 32) (EmitX64.spare-float)) (/= (- r 32) (EmitX64.other-float))))
+      (or (or (<= r 14) (and (>= r 19) (<= r 28))) (and (>= r 32) (<= r 60)))))
 
   (sig pick (Fn [Int] Unit))
   (defn pick [c]
