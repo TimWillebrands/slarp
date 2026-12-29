@@ -3221,7 +3221,14 @@ Also without inference.
 ## safe: Array.unsafe-raw
 
 ```diff
--(or (sym-is s "Array.unsafe-raw") (sym-is s "Pointer.of"))
+-(or (sym-is s "Array.unsafe-raw") (or (sym-is s "Pointer.of") (sym-is s "Pointer.to")))
++(or (sym-is s "Pointer.of") (sym-is s "Pointer.to"))
+```
+
+## safe: Pointer.to
+
+```diff
+-(or (sym-is s "Pointer.of") (sym-is s "Pointer.to"))
 +(sym-is s "Pointer.of")
 ```
 
@@ -3796,8 +3803,8 @@ Also without inference.
 ## safe: Pointer.of
 
 ```diff
--(or (sym-is s "Array.unsafe-raw") (sym-is s "Pointer.of"))
-+(sym-is s "Array.unsafe-raw")
+-(or (sym-is s "Pointer.of") (sym-is s "Pointer.to"))
++(sym-is s "Pointer.to")
 ```
 
 ## safe: export

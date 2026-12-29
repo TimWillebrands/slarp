@@ -24,7 +24,7 @@ what its functions do, and has their types. `./slarp look modules/json.slarp 'Js
 | `adpcm.slarp` | `Adpcm` | Sound in 4 bits a sample, as IMA ADPCM |
 | [`music.slarp`](music.md) | `Music` | Choose phrases and tempo at bar lines and turn a score into timed notes |
 | `unix.slarp` | `Unix` | **Trusted.** Time, random numbers and sockets of macOS and Linux. Not for SlarpOS |
-| `native.slarp` | `Native` | **Trusted.** Loads a shared library and finds its functions, for the bindings in `raylib/`, `filament/` and `jolt/` |
+| `native.slarp` | `Native` | **Trusted.** Loads a shared library and finds its functions, on macOS, Linux and Windows, for the bindings in `raylib/`, `filament/` and `jolt/` |
 | `clang.slarp` | `Clang` | **Trusted.** Asks Clang what is in a header of C, for the programs that generate those bindings |
 | `crypto/sha.slarp` | `Sha` `Hmac` | SHA-256, and HMAC with it |
 | `crypto/chacha.slarp` | `Chacha` `Poly` `Aead` | ChaCha20-Poly1305 |

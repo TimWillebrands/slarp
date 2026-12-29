@@ -25,8 +25,17 @@ After the build, run `./slarp jolt/generate.slarp` with Clang available. It read
 Expect 1351 functions and `ok: 84 struct sizes`. What it cannot take from the header is in [jolt-values.slarp](jolt-values.slarp).
 Rerun the tests and the example above.
 
-[Slarp and C pass structs differently](../docs/c.md). The adapters here are for arm64. SlarpOS, WebAssembly and `slarp asm`
-cannot use these bindings. On macOS, C packs small arguments on the stack closer together than `Pointer.call` does.
-The generator stops if a function has such arguments. Today none has.
+The bindings give C the address of a struct with [`Pointer.to`](../docs/c.md#raw-memory), so they are for every system that Slarp makes programs for and that can load a library.
+SlarpOS and WebAssembly cannot. Two things differ:
+
+- On arm64 macOS, C packs small arguments on the stack closer together than `Pointer.call` does. The generator stops if a function has such arguments. Today none has.
+- `DrawUnitSphere` takes a struct by value. That goes on the stack on an x86-64, but not on Windows. The program asks the system which it is.
+
+| System | Tests and example ran on |
+| --- | --- |
+| macOS, arm64 | A Mac |
+| macOS, x86-64 | The same Mac, with Rosetta |
+| Linux, arm64 and x86-64 | Debian 13 in a container, for x86-64 emulated |
+| Windows, x86-64 | Wine 10, with the library that MinGW made. Building on Windows itself, with Visual Studio, was not tried |
 
 See the [upstream notices](NOTICE.md).
