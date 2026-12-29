@@ -258,12 +258,30 @@ how the program was started: for a script it is its path.
 | `(Pointer.set! p i value)` | Writes it |
 | `(Pointer.add p i)` | Points `i` elements further |
 | `(Pointer.address p)` | The address it holds, as an `Int` |
+| `(Pointer.to &x)` | A `(Ptr T)` to what a `(Ref T)` refers to |
 | `(Pointer.at T n)` | A `(Ptr T)` to address `n`, whatever is there |
 | `(def buf (static Byte 64))` | 64 zeroed bytes that are always there |
 
 Nothing is checked: not the bounds, not whether the memory is still there. Managed
 values cannot go through a pointer, because it owns nothing. Neither can values that
 [hold a reference](ownership.md#hold-a-reference), because nobody would know what they borrow.
+
+With `Pointer.to`, C can read a struct of yours, or write in it. Pass the pointer on right away: nothing keeps `x` where
+it is once the reference is gone. The elements of an array are at `(Array.unsafe-raw &xs)`.
+
+```clojure
+(include "std.slarp")
+(register c-frexp (Fn [Float64 (Ptr Int32)] Float64) "frexp")
+
+(defn main []
+  (let [power 0i32 part (c-frexp 48.0 (Pointer.to &power))]
+    (do (println-show &part) (println-show &power) 0)))
+```
+
+```text
+0.75
+6
+```
 
 Slarp itself has no null. C does: `getenv` returns it for a variable that is not set.
 The [library](library.md#pointers) asks with `Pointer.null?`, makes one with `Pointer.null`

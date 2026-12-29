@@ -163,6 +163,7 @@ Safe code cannot use what is in this table. It can use all else.
 | `Pointer.get-volatile`, `Pointer.set-volatile!`, `asm`, also outside a function | They reach a device or the processor itself: any instruction, any register |
 | `Pointer.call` | It runs whatever is at an address |
 | `Pointer.of` | It gives a raw pointer |
+| `Pointer.to` | That pointer stays when what it points to is gone |
 | `export` | It gives a function a name for the linker, which may be one that C or your code already calls |
 | `(def x (static T n))` | Its value is a raw pointer to `n` elements, and nothing remembers `n` |
 | `register`, and calling a C function | The compiler takes your word for the type, and C can do anything |

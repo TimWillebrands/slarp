@@ -4958,6 +4958,12 @@ Literals, operations and casts, in declared and in inferred functions.
 | `(Pointer.address p)` | `expected a pointer, got Int` |
 | `(Pointer.address &g)` | `expected a pointer, got (Ref Int)` |
 | `(Pointer.address)` | `wrong number of arguments: Pointer.address` |
+| `(do (Pointer.to g) 0)` | `expected a reference, got Int` |
+| `(do (Pointer.to s) 0)` | `expected a reference, got (Ptr Int)` |
+| `(do (Pointer.to &g &g) 0)` | `wrong number of arguments: Pointer.to` |
+| `(do (Pointer.get (Pointer.to &[g]) 0) 0)` | `needs an owner, cannot be used here: (Array Int)` |
+| `(do (the (Ptr Byte) (Pointer.to &g)) 0)` | `expected (Ptr Byte), got (Ptr Int)` |
+| `(+ (Pointer.get (Pointer.to &g) 0) 1)` | accepted |
 | `(- (Pointer.address (Pointer.add s 1)) (Pointer.address s))` | accepted |
 | `(do (Pointer.at Int true) 0)` | `expected Int, got Bool` |
 | `(do (Pointer.at Int 1u64) 0)` | `expected Int, got UInt64` |
@@ -4999,6 +5005,8 @@ ___
 | `(defn bad [x] (bit-not (not x)))` | `expected Int, got Bool` |
 | `(defn good [x y] (bit-not (bit-or x (bit-shift-left y 1u8))))` | accepted |
 | `(defn bad [p] (Pointer.address (+ p 1)))` | `expected a pointer, got Int` |
+| `(defn bad [x] (do (Pointer.to 1.5) x))` | `expected a reference, got Float64` |
+| `(sig first (Fn [(Ref a)] (Ptr a))) (defn first [r] (Pointer.to r))` | accepted |
 | `(defn good [p] (Pointer.address (Pointer.add p 1)))` | accepted |
 | `(defn bad [] (Pointer.at Int 1.5))` | `expected Int, got Float64` |
 | `(defn bad [n] (Pointer.at Unit n))` | `bad type` |
@@ -7383,6 +7391,7 @@ ___
 | `(defn f [] (Pointer.set! "abc" 0 \a))` | `not allowed in safe code: Pointer.set!` |
 | `(defn f [] (Pointer.eq "abc" (Pointer.add "abc" 64)))` | `not allowed in safe code: Pointer.add` |
 | `(defn f [] (Pointer.eq "abc" (Array.unsafe-raw &[\a])))` | `not allowed in safe code: Array.unsafe-raw` |
+| `(defn f [n] (Pointer.eq "abc" (Pointer.to n)))` | `not allowed in safe code: Pointer.to` |
 | `(use Pointer) (defn f [] (get "abc" 64))` | `not allowed in safe code: Pointer.get` |
 | `(defn f [] (do (alloc 8) ()))` | `not allowed in safe code: alloc` |
 | `(defn f [] (dealloc "abc"))` | `not allowed in safe code: dealloc` |
