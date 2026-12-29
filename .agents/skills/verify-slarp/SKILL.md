@@ -18,13 +18,15 @@ A new worktree has no `./slarp` yet: copy one of `bootstrap/`, as in `README.md`
 | 6 | `./nob.slarp os-test` (4 min in CI, `qemu`) | `ok: SlarpOS does what it should` |
 | 7 | `./nob.slarp native-test 1 2000` (25 s) | `ok: N programs, 2000 random ones and itself, 0 failed` |
 | 8 | `./nob.slarp wasm-test` (10 s, `node`) | `ok: N programs, 1000 random ones and the compiler as WebAssembly, 0 failed` |
-| 9 | `./slarp x.slarp; echo $?` | The output and exit code you expect from a program that uses your change |
+| 9 | `./nob.slarp windows-test` (1 min, `wine`) | `ok: N checks, 0 failed` |
+| 10 | `./slarp x.slarp; echo $?` | The output and exit code you expect from a program that uses your change |
 
 Step 6 compiles and runs programs in the emulator, so it takes much longer on a laptop that runs on its battery, and stops while that sleeps. Plug it in
 and keep it awake, on macOS with `caffeinate -i ./nob.slarp os-test`. While you work, play one session with `./nob.slarp os-test shell`.
 
 CI runs `./nob.slarp` with `test`, `mutants`, `lean`, `docs-test`, `check-bootstrap`, `os-test`, `native-test` and `wasm-test` on arm64 Linux, and `test`, `docs-test` and `native-test` on x86-64 Linux too.
-Steps 6, 7 and 8 are for changes to `slarpos/`, `runtime/`, `src/native/`, to the code that the compiler generates, and to `std/`. The back end in `src/native/` reads that code as text.
+On Windows it runs `slarp.exe tests/windows.slarp`, with a `slarp.exe` that it made on Linux. That is step 9 without what Wine cannot do.
+Steps 6, 7, 8 and 9 are for changes to `slarpos/`, `runtime/`, `src/native/`, to the code that the compiler generates, and to `std/`. The back end in `src/native/` reads that code as text.
 If the compiler generates an instruction that it did not generate before, add it in `reader.slarp`.
 After a change to `src/native/` or `runtime/`, try both processors and all systems: `./slarp com x.slarp --target linux-x64` works anywhere, and so does every other target. A program for the other
 processor runs in QEMU (`qemu-aarch64`, `qemu-x86_64`), and one for Windows in Wine.
@@ -32,7 +34,7 @@ Steps 3 and 4 are for changes to types, moves, borrows, scopes, drops, their tes
 
 ## Run a part
 
-While you work on one thing, run only what is about it. Run all nine steps before you say it works.
+While you work on one thing, run only what is about it. Run all ten steps before you say it works.
 
 | Run | Runs only |
 | --- | --- |
@@ -70,6 +72,8 @@ The tests are programs in `tests/`, and what they check is mostly data.
 - Something about the `slarp` command: `special-checks` in `tests/run.slarp`. About `check`, `sigs`, `look`, `eval` or `test`: `tests/commands.slarp`, whose output has to be `tests/commands.out`.
 - Something that the back end got wrong: a line in `tests/machine.slarp`. Let the numbers come out of memory, or they are worked out while compiling.
 - What a WebAssembly module and its host give each other, or what cannot be a module: `boundary-source` or `refusals` in `tests/wasm.slarp`.
+- What is different on Windows: `tests/windows/system.slarp`, with what it prints next to it. If Wine cannot do it, as with links, `tests/windows/links.slarp`. What the compiler says about a
+  program for Windows does not need Windows: `special-checks`.
 - An instruction for the assembler: a line in `tests/assembler.txt`, with its number from the manual of ARM or from another assembler. For an x86-64 in `tests/assembler-x64.txt`, with its bytes.
 - What the file of a shared library has to have: `tests/libraries.slarp`, which reads the one for each system. `tests/outside.slarp` loads the one for this system.
 - An example in `docs/` with `asm` in it: start it with `; on aarch64` or `; on x86-64`, and give one for each. Only the one for this processor runs.
@@ -118,6 +122,6 @@ Nothing covers these:
 - `asm` for another processor than aarch64 and x86-64. The assembler knows no other
 - what is too large for the tables of `src/native/`: it stops and says so
 - 64-bit overflow
-- platforms other than arm64 macOS, arm64 Linux and x86-64 Linux. Programs and libraries for Windows ran in Wine, and those for a Mac with an Intel processor were only loaded by a small
+- platforms other than arm64 macOS, arm64 Linux, x86-64 Linux and x86-64 Windows. Programs and libraries for a Mac with an Intel processor were only loaded by a small
   loader on Linux: nothing in here does that again
-- a shared library on a real Mac or a real Windows
+- a shared library on a real Mac

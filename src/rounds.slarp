@@ -1,6 +1,7 @@
 ; All the errors of a program, one for each function that has one. An error ends the compiler: see Broken. So this
 ; compiles the program again and again, each time without the functions that had an error before, until there is
-; nothing new. Every round is a process of its own, that starts with empty tables. A program that is right takes one.
+; nothing new. Every round is a process of its own, that starts with empty tables: `run` gets the function that makes one,
+; and compile-here is what that process does. A program that is right takes one.
 ;
 ; For slarp.slarp and tests/batch.slarp. It wants slarpc.slarp and std/cmd.slarp in front of it.
 (defmodule Rounds
@@ -26,27 +27,18 @@
       (do (when (< fd 0) (fatal-name "slarp: cannot read " path))
           fd)))
 
-  (def time-limit 0) ; how many seconds one round can take, or 0
-
-  ; Compile the source on file descriptor `in`, or if that is -1 the file `path`, in
-  ; another process, so that it can give up at any time and so that its tables are gone
-  ; afterwards. All it has to say goes to `err`. Without a path, SLARP_FILE stays what it is.
-  (sig start-compile (Fn [Int Int Int (Ptr Byte)] Int))
-  (defn start-compile [in out err path]
-    (let [pid (cmd-int (os-fork))]
-      (do (when (< pid 0) (fatal "slarp: cannot fork\n"))
-          (when (= pid 0)
-            (do (cmd-streams in out err)
-                (os-alarm time-limit)
-                (when (< in 0)
-                  (do (when (ends-in path ".mlir")
-                        (fatal-name "slarp: this is MLIR, only Slarp can be asked about: " path))
-                      (os-dup2 (open-source path) 0)
-                      ()))
-                (when (/= (str-len path) 0) (do (os-setenv "SLARP_FILE" path 1) ()))
-                (compile)
-                (sys-exit 0)))
-          pid)))
+  ; Compile the source on stdin, or open the file `path` for that. Without a path, SLARP_FILE stays what it is. Its tables
+  ; and all else that this program is get used up, so this is the end of it.
+  (sig compile-here (Fn [Bool (Ptr Byte)] Unit))
+  (defn compile-here [opens path]
+    (do (when opens
+          (do (when (ends-in path ".mlir")
+                (fatal-name "slarp: this is MLIR, only Slarp can be asked about: " path))
+              (os-dup2 (open-source path) 0)
+              ()))
+        (when (/= (str-len path) 0) (do (os-setenv "SLARP_FILE" path 1) ()))
+        (compile)
+        (sys-exit 0)))
 
   ; ---------------------------------------------------------- what was said
 
@@ -88,15 +80,13 @@
               (when (> n 0) (set! said-len (+ said-len n))))
           (set! n (sys-read fd spare 4096))))))
 
-  ; Returns the exit code.
-  (sig one-round (Fn [Int Int (Ptr Byte)] Int))
-  (defn one-round [in out path]
-    (do (pipe-open)
-        (let [pid (start-compile in out pipe-in path)]
-          (do (os-close pipe-in)
-              (read-round pipe-out)
-              (os-close pipe-out)
-              (cmd-wait pid)))))
+  ; What this process says goes to pipe-in. Returns its exit code.
+  (sig one-round (Fn [Int] Int))
+  (defn one-round [pid]
+    (do (os-close pipe-in)
+        (read-round pipe-out)
+        (os-close pipe-out)
+        (cmd-wait pid)))
 
   ; ---------------------------------------------------------- the error of a round
 
@@ -222,12 +212,14 @@
 
   ; ---------------------------------------------------------- all of them
 
-  ; Compile `path`, or what is on `in`, and give the exit code. What the compiler said is in `said` then, up to
+  ; Compile what is on file descriptor `in`, or if that is -1 the file `path`, and give the exit code. The MLIR goes to `out`.
+  ; `start` starts a process that does compile-here with those two as its stdin and stdout, and the third one as its
+  ; stderr, and returns its number. What the compiler said is in `said` then, up to
   ; notes-end, and after that the errors: from error-start to error-end. With `all`, those of every function. Source
   ; that can be read only once, as from a pipe, has one round.
   (def notes-end 0)
-  (sig run (Fn [Int Int (Ptr Byte) Bool] Int))
-  (defn run [in out path all]
+  (sig run (Fn [(Fn [Int Int Int (Ptr Byte)] Int) Int Int (Ptr Byte) Bool] Int))
+  (defn run [start in out path all]
     (let [begin (if (< in 0) -1 (sys-lseek in 0 1)) code 0 round 0 going true]
       (do (set! said-len 0)
           (set! found-count 0)
@@ -235,8 +227,8 @@
           (set! more false)
           (set! Broken.telling all)
           (while going
-            (let [mark (do (when (> round 0) (do (sys-lseek in begin 0) ())) said-len)
-                  now (one-round in out path) from (begins-at mark)]
+            (let [mark (do (when (> round 0) (do (sys-lseek in begin 0) ())) (pipe-open) said-len)
+                  now (one-round (start in out pipe-in path)) from (begins-at mark)]
               (do (when (= round 0) (do (set! code now) (set! notes-end (if (< from 0) said-len from))))
                   (set! going false)
                   (cond (and (= now 1) (>= from 0))

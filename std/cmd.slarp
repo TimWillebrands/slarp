@@ -6,10 +6,10 @@
 ; nothing. The compiler and nob.slarp use it, so it can only use what the
 ; compiler in bootstrap/ knows.
 
-(register os-fork (Fn [] Int) "fork")
-(register os-execvp (Fn [(Ptr Byte) (Ptr (Ptr Byte))] Int) "execvp")
+; This one is in runtime/, as each system has its own way. The program that these words name, up to a null, gets the three files as
+; its stdin, stdout and stderr, and no others. It can take so many seconds, or 0 for as long as it wants.
+(register os-start (Fn [(Ptr (Ptr Byte)) Int Int Int Int] Int) "os_start")
 (register os-waitpid (Fn [Int (Ptr Byte) Int] Int) "waitpid")
-(register os-alarm (Fn [Int] Int) "alarm")
 (register os-pipe (Fn [(Ptr Byte)] Int) "pipe")
 (register os-dup2 (Fn [Int Int] Int) "dup2")
 (register os-dup (Fn [Int] Int) "dup")
@@ -43,15 +43,10 @@
     (do (while (/= (Pointer.get s n) (Int.to-byte 0)) (set! n (+ n 1)))
         n)))
 
-; An environment variable, "" if there is none. getenv gives null for that, which
-; nothing here can test for: so give it a value first, and take that back.
+; An environment variable, "" if there is none.
 (sig env-get (Fn [(Ptr Byte)] (Ptr Byte)))
 (defn env-get [name]
-  (do (os-setenv name "" 0)
-      (let [value (os-getenv name)]
-        (if (= (Pointer.get value 0) (Int.to-byte 0))
-          (do (os-unsetenv name) "")
-          value))))
+  (let [value (os-getenv name)] (if (= (Pointer.address value) 0) "" value)))
 
 ; ------------------------------------------------------------ the command
 
@@ -146,47 +141,16 @@
     (let [copy (cmd-above fd)] (do (os-close fd) copy))
     fd))
 
-; Make `from` file descriptor `to`. If it is not open, neither is `to` afterwards.
-(sig cmd-stream (Fn [Int Int] Unit))
-(defn cmd-stream [from to]
-  (do (if (< from 0) (os-close to) (os-dup2 from to)) ()))
-
-; Make these file descriptors stdin, stdout and stderr, and close all others.
-; Each may be any of 0, 1 and 2 itself, so they are moved out of the way first.
-(sig cmd-streams (Fn [Int Int Int] Unit))
-(defn cmd-streams [in out err]
-  (let [i 3
-        from-in (if (< in 3) (cmd-above in) in)
-        from-out (if (< out 3) (cmd-above out) out)
-        from-err (if (< err 3) (cmd-above err) err)]
-    (do (cmd-stream from-in 0)
-        (cmd-stream from-out 1)
-        (cmd-stream from-err 2)
-        (while (< i 64) (do (os-close i) (set! i (+ i 1)))))))
-
-; Become the command. Only returns if that fails.
-(sig cmd-exec (Fn [] Unit))
-(defn cmd-exec []
-  (do (Pointer.set! cmd-argv cmd-argc (Pointer.get cmd-null 0))
-      (os-execvp (cmd-get 0) cmd-argv)
-      (os-write 2 "cmd: cannot run " 16)
-      (os-write 2 (cmd-get 0) (cstr-len (cmd-get 0)))
-      (os-write 2 "\n" 1)
-      ()))
-
 ; Start the command with these file descriptors as its stdin, stdout and
-; stderr. Returns its process id, for cmd-wait.
+; stderr. Returns its process id, for cmd-wait. If there is no such program,
+; it says so there and ends with 127.
 (sig cmd-start (Fn [Int Int Int] Int))
 (defn cmd-start [in out err]
-  (let [pid (cmd-int (os-fork))]
-    (do (when (= pid 0)
-          (do (cmd-streams in out err)
-              (os-alarm cmd-timeout)
-              (cmd-exec)
-              (os-exit 127)))
-        (when (< pid 0) (do (os-write 2 "cmd: cannot fork\n" 17) (os-exit 1)))
-        (cmd-reset)
-        pid)))
+  (do (Pointer.set! cmd-argv cmd-argc (Pointer.get cmd-null 0))
+      (let [pid (os-start cmd-argv in out err cmd-timeout)]
+        (do (when (< pid 0) (do (os-write 2 "cmd: cannot start another program\n" 34) (os-exit 1)))
+            (cmd-reset)
+            pid))))
 
 (def cmd-status (static Byte 8))
 (def cmd-code 0) ; what the program that was last waited for exited with

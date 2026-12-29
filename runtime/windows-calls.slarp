@@ -2,6 +2,7 @@
 ; under the same name. Files are read and written as they are: \n stays \n.
 (include "wide.slarp")
 (include "stopped.slarp")
+(include "windows-start.slarp")
 
 (register c-write (Fn [Int32 (Ptr Byte) UInt32] Int32) "_write")
 (register c-read (Fn [Int32 (Ptr Byte) UInt32] Int32) "_read")
@@ -13,6 +14,16 @@
 (register c-dup (Fn [Int32] Int32) "_dup")
 (register c-dup2 (Fn [Int32 Int32] Int32) "_dup2")
 (register c-getpid (Fn [] Int32) "_getpid")
+(register c-pipe (Fn [(Ptr Byte) UInt32 Int32] Int32) "_pipe")
+(register c-fullpath (Fn [(Ptr Byte) (Ptr Byte) Int] (Ptr Byte)) "_fullpath")
+(register c-mkdir (Fn [(Ptr Byte)] Int32) "_mkdir")
+(register c-chdir (Fn [(Ptr Byte)] Int32) "_chdir")
+(register c-random (Fn [(Ptr UInt32)] Int32) "rand_s")
+(register last-error (Fn [] UInt32) "GetLastError")
+(register create-file (Fn [(Ptr Byte) UInt32 UInt32 Int UInt32 UInt32 Int] Int) "CreateFileA")
+(register move-file (Fn [(Ptr Byte) (Ptr Byte) UInt32] Int32) "MoveFileExA")
+(register sleep (Fn [UInt32] Unit) "Sleep")
+(register time-now (Fn [(Ptr Int)] Unit) "GetSystemTimeAsFileTime")
 (register c-gcvt (Fn [Float64 Int32 (Ptr Byte)] (Ptr Byte)) "_gcvt")
 
 (defmodule Runtime
@@ -23,21 +34,27 @@
   (def binary 0x8000)
   ; It takes and gives at most 31 bits at a time.
   (defn part [n] (cast UInt32 (if (> n 0x40000000) 0x40000000 n)))
+  ; If nobody reads that pipe any more, it ends the program, as signal 13 does elsewhere.
   (sig write (Fn [Int (Ptr Byte) Int] Int))
-  (defn write [fd from n] (cast Int (c-write (cast Int32 fd) from (part n))))
+  (defn write [fd from n]
+    (let [done (c-write (cast Int32 fd) from (part n))]
+      (do (when (and (< done 0i32) (let [why (last-error)] (or (= why 109u32) (= why 232u32)))) (c-exit 141i32))
+          (cast Int done))))
   (export write "write")
-  ; There is no signal for a pipe that nobody reads here.
   (sig say-all (Fn [(Ptr Byte) Int] Unit))
   (defn say-all [text len] (do (c-write 2i32 text (part len)) ()))
   (sig read (Fn [Int (Ptr Byte) Int] Int))
   (defn read [fd to n] (cast Int (c-read (cast Int32 fd) to (part n))))
   (export read "read")
+  ; The one file that every program expects.
+  (sig known (Fn [(Ptr Byte)] (Ptr Byte)))
+  (defn known [path] (let [i 0] (do (while (and (< i 10) (= (Pointer.get path i) (Pointer.get "/dev/null" i))) (set! i (+ i 1))) (if (= i 10) "NUL" path))))
   (sig open (Fn [(Ptr Byte) Int] Int))
-  (defn open [path flags] (cast Int (c-open path (cast Int32 (bit-or flags binary)) 0i32)))
+  (defn open [path flags] (cast Int (c-open (known path) (cast Int32 (bit-or flags binary)) 0i32)))
   (export open "open")
   ; Make it, or make it empty, to write to. Whoever may read it may write it, 0600 for Windows.
   (sig creat (Fn [(Ptr Byte) Int] Int))
-  (defn creat [path _] (cast Int (c-open path (cast Int32 (bit-or 0x301 binary)) 384i32)))
+  (defn creat [path _] (cast Int (c-open (known path) (cast Int32 (bit-or 0x301 binary)) 384i32)))
   (export creat "creat")
   (sig close (Fn [Int] Int))
   (defn close [fd] (cast Int (c-close (cast Int32 fd))))
@@ -63,4 +80,110 @@
   (export getpid "getpid")
   (sig gcvt (Fn [Float64 Int32 (Ptr Byte)] (Ptr Byte)))
   (defn gcvt [x digits to] (c-gcvt x digits to))
-  (export gcvt "gcvt"))
+  (export gcvt "gcvt")
+
+  (sig pipe (Fn [(Ptr Byte)] Int))
+  (defn pipe [ends] (cast Int (c-pipe ends 65536u32 32768i32)))
+  (export pipe "pipe")
+  ; Two files that belong together. What one is given, the other one reads: a pipe is enough for what `slarp test` does with them.
+  (sig socketpair (Fn [Int Int Int (Ptr Byte)] Int))
+  (defn socketpair [_ _ _ ends]
+    (let [two (Pointer.at Int32 (Pointer.address ends))]
+      (if (Start.is-again) (do (Start.old-pipe two) 0)
+        (let [answer (pipe ends)] (do (set! Start.told (cast Int (Pointer.get two 1))) answer)))))
+  (export socketpair "socketpair")
+  ; Only the first of the parts that they get: it is free to do no more.
+  (sig writev (Fn [Int (Ptr Int) Int] Int))
+  (defn writev [fd parts _] (write fd (Pointer.at Byte (Pointer.get parts 0)) (Pointer.get parts 1)))
+  (export writev "writev")
+  (sig readv (Fn [Int (Ptr Int) Int] Int))
+  (defn readv [fd parts _] (read fd (Pointer.at Byte (Pointer.get parts 0)) (Pointer.get parts 1)))
+  (export readv "readv")
+  (sig wait4 (Fn [Int32 (Ptr UInt32) Int32 Int] Int))
+  (defn wait4 [id status how _] (Start.wait id status how))
+  (export wait4 "wait4")
+  (sig mkdir (Fn [(Ptr Byte) Int] Int))
+  (defn mkdir [path _] (cast Int (c-mkdir path)))
+  (export mkdir "mkdir")
+  (sig chdir (Fn [(Ptr Byte)] Int))
+  (defn chdir [path] (cast Int (c-chdir path)))
+  (export chdir "chdir")
+  ; Also over a file that is there.
+  (sig rename (Fn [(Ptr Byte) (Ptr Byte)] Int))
+  (defn rename [from to] (if (= (move-file from to 1u32) 0i32) -1 0))
+  (export rename "rename")
+
+  ; A variable without a value is one that is not there.
+  (sig setenv (Fn [(Ptr Byte) (Ptr Byte) Int] Int))
+  (defn setenv [name value again]
+    (if (and (= (cast Int32 again) 0i32) (/= (Pointer.address (c-getenv name)) 0)) 0 (- 0 (cast Int (c-putenv name value)))))
+  (export setenv "setenv")
+  (sig unsetenv (Fn [(Ptr Byte)] Int))
+  (defn unsetenv [name] (- 0 (cast Int (c-putenv name ""))))
+  (export unsetenv "unsetenv")
+
+  ; The last six letters become others, until nobody has a file with that name. It can go while it is open.
+  (def random (static UInt32 1))
+  (sig mkstemp (Fn [(Ptr Byte)] Int))
+  (defn mkstemp [path] (new-file path (Start.size-of path)))
+  (export mkstemp "mkstemp")
+  ; Those before `end`.
+  (sig new-file (Fn [(Ptr Byte) Int] Int))
+  (defn new-file [path end]
+    (let [tries 0 handle -1]
+      (do (while (and (= handle -1) (< tries 100))
+            (let [i 0 letters "abcdefghijklmnopqrstuvwxyz012345"]
+              (do (c-random random)
+                  (while (< i 6)
+                    (let [any (bit-shift-right (cast Int (Pointer.get random 0)) (* 5 i))]
+                      (do (Pointer.set! path (- end (+ i 1)) (Pointer.get letters (bit-and any 31))) (set! i (+ i 1)))))
+                  ; to read and write, and only a new one
+                  (set! handle (create-file path (cast UInt32 0xC0000000) 7u32 0 1u32 128u32 0))
+                  (set! tries (+ tries 1)))))
+          (if (= handle -1) -1 (cast Int (c-descriptor handle (cast Int32 binary)))))))
+
+  ; The whole path, with / as everywhere.
+  (sig realpath (Fn [(Ptr Byte) (Ptr Byte)] (Ptr Byte)))
+  (defn realpath [path to]
+    (if (/= (c-access path 0i32) 0i32) (Pointer.at Byte 0)
+      (let [whole (c-fullpath to path 4096)] (do (when (/= (Pointer.address whole) 0) (straighten whole)) whole))))
+  (export realpath "realpath")
+  (sig straighten (Fn [(Ptr Byte)] Unit))
+  (defn straighten [path] (let [i 0] (while (/= (Pointer.get path i) 0u8) (do (when (= (Pointer.get path i) \\) (Pointer.set! path i \/)) (set! i (+ i 1))))))
+  ; Where the file of this program is.
+  (sig self (Fn [(Ptr Byte) Int] Int))
+  (defn self [to room]
+    (let [n (cast Int (path-of 0 to (cast UInt32 room)))] (if (or (= n 0) (>= n room)) -1 (do (straighten to) n))))
+  (export self "os_self")
+
+  (sig usleep (Fn [Int] Int))
+  (defn usleep [micros] (do (sleep (cast UInt32 (/ (+ (cast Int (cast UInt32 micros)) 999) 1000))) 0))
+  (export usleep "usleep")
+  ; Windows counts tenths of a microsecond from the year 1601.
+  (sig gettimeofday (Fn [(Ptr Int) Int] Int))
+  (defn gettimeofday [to _]
+    (do (time-now to)
+        (let [micros (- (/ (Pointer.get to 0) 10) 11644473600000000)]
+          (do (Pointer.set! to 0 (/ micros 1000000)) (Pointer.set! to 1 (mod micros 1000000)) 0))))
+  (export gettimeofday "gettimeofday")
+
+  ; Become the program in this open file. That has no name any more, and Windows wants one. So there is a file for as long as
+  ; it runs.
+  (def program (static Byte 4096))
+  (def block (static Byte 65536))
+  (sig run (Fn [Int Int (Ptr (Ptr Byte))] Unit))
+  (defn run [file _ words]
+    (let [temp (c-getenv "TEMP") folder (if (= (Pointer.address temp) 0) "." temp) n 0 at 0 more 1]
+      (do (while (and (< n 4000) (/= (Pointer.get folder n) 0u8)) (do (Pointer.set! program n (Pointer.get folder n)) (set! n (+ n 1))))
+          (while (< at 18) (do (Pointer.set! program (+ n at) (Pointer.get "/slarp-XXXXXX.exe" at)) (set! at (+ at 1))))
+          (let [to (new-file program (+ n 13))]
+            (do (lseek file 0 0)
+                (while (> more 0) (do (set! more (read file block 65536)) (when (> more 0) (do (write to block more) ()))))
+                (close to) (close file)
+                (Start.become program words program)
+                (unlink program)
+                (write 2 "slarp: cannot run the program\n" 30)
+                (c-exit 126i32))))))
+  (export run "os_run"))
+
+(include "windows-files.slarp")

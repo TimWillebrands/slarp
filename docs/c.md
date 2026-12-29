@@ -8,7 +8,7 @@ pointer, your program can crash.
 
 ```clojure
 (register puts (Fn [(Ptr Byte)] Int32))
-(register absolute (Fn [Int] Int) "labs")   ; other name in Slarp
+(register absolute (Fn [Int] Int) "llabs")  ; other name in Slarp
 
 (defn main []
   (do (puts "hello from C")
@@ -21,7 +21,7 @@ hello from C
 
 | Slarp | C |
 | --- | --- |
-| `Int`, `Int64` | `int64_t`, `long`. On Windows `long long`, because `long` is an `Int32` there |
+| `Int`, `Int64` | `int64_t`, `long long`, and `long` everywhere but on Windows: there it is an `Int32`, and [Slarp says so](#on-windows) |
 | `UInt64` | `uint64_t`, `size_t` |
 | `Int32`, `UInt32` | `int`, `unsigned int` |
 | `Int16`, `UInt16` | `int16_t`, `uint16_t` |
@@ -178,13 +178,37 @@ There is no linker. Slarp looks for each function that you register, and only pu
 | Linux | In [`runtime/linux.slarp`](../runtime/linux.slarp), or [`linux-x64.slarp`](../runtime/linux-x64.slarp), which is written in Slarp and calls the kernel itself. It has what `std/` needs and little more. The program is then one file, and needs no library |
 | Linux, with a function that is not in there | In the C library of the system, `libc.so.6` or `libm.so.6`. The whole program uses that library then, also for `malloc` and `write` |
 | Linux, for a [shared library](#make-a-shared-library) | Always in the C library of the system |
-| Windows | In its C library, `ucrtbase.dll`. [`runtime/windows-calls.slarp`](../runtime/windows-calls.slarp) has what goes by another name there, such as `write`. Windows has no `fork`, so [other programs](library.md#running-programs), [`Files` and `Programs`](library.md#files-and-programs-for-safe-code) do not work there yet |
+| Windows | In its C library, `ucrtbase.dll`. [`runtime/windows-calls.slarp`](../runtime/windows-calls.slarp) has what goes by another name there, such as `write`. Or in one of twelve [other libraries](#on-windows) |
 | [SlarpOS](os.md) | In [`runtime/slarpos.slarp`](../runtime/slarpos.slarp) |
 | [WebAssembly](webassembly.md) | In [`runtime/wasm.slarp`](../runtime/wasm.slarp), or else it is an import: who loads the module gives it |
 | [No system](freestanding.md) | Nowhere: the program defines all of it |
 
 You can define a function yourself and `export` it under the name that you register. Then nothing has to be found. If a function is in none
-of these places, Slarp says so where it can. On macOS, on Windows and for the C library of Linux, only the system knows, and it says so when the program starts.
+of these places, Slarp says so where it can. On macOS and for the C library of Linux, only the system knows, and it says so when the program starts.
+
+### On Windows
+
+A program for Windows has to say in which library each function is. [`runtime/windows.names`](../runtime/windows.names) knows that for more than 9000 of them, so
+you register them as any other:
+
+```sh
+$ cat beep.slarp
+(register beep (Fn [UInt32 UInt32] Int32) "Beep")               ; kernel32.dll
+(register swap-bytes (Fn [UInt16] UInt16) "ntohs")              ; ws2_32.dll
+(defn main [] (do (beep 440u32 200u32) (cast Int (swap-bytes 256u16))))
+$ slarp com beep.slarp --target windows-x64
+```
+
+- The libraries are `ucrtbase`, `kernel32`, `user32`, `gdi32`, `ws2_32`, `advapi32`, `shell32`, `ole32`, `winmm`, `bcrypt`, `opengl32`, `comdlg32` and `ntdll`.
+  If two have the same name, the first of these counts. For any other library, use `LoadLibraryA` and `GetProcAddress`, and call
+  what you get [by its address](#functions-behind-a-pointer).
+- The C library there does not have what its header files make themselves. The best known are `printf`, `snprintf` and the like.
+- A C `long` has 32 bits. With an `Int` for it, the upper half would be whatever was left there. So `(register c-abs (Fn [Int] Int) "labs")` is an error
+  for Windows, and so is every other function of the C library with a `long`. If the program should also work elsewhere, use one that does not have it, such as `llabs`.
+- Text is UTF-8, also in the arguments, in the names of files, and in functions that end in `A`, such as `CreateFileA`. That is so since Windows 10 of 2019. Those that end in `W` want
+  UTF-16.
+- `fork` does not exist. [Running programs](library.md#running-programs) does not need it.
+- A path can have `/` or `\` in it.
 
 ## C int
 

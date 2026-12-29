@@ -1,6 +1,8 @@
 ; slarp: run or compile a Slarp program.
 ;
-;   compile (a fork) > MLIR | native/ (a fork) > a program | os_run
+;   compile > MLIR | native/ > a program | os_run
+;
+; The first two are processes of their own, for which this program starts itself again: see start-compile and back-end.
 ;
 ; Slarp has no null, no library here and no formatting: see std/cmd.slarp for how
 ; the commands are put together.
@@ -16,9 +18,10 @@
 (register sys-unlink (Fn [(Ptr Byte)] Int) "unlink")
 (register sys-access (Fn [(Ptr Byte) Int] Int) "access")
 (register sys-realpath (Fn [(Ptr Byte) (Ptr Byte)] (Ptr Byte)) "realpath")
-; These two are in runtime/, as each system has its own way. The first is macos or linux. The second becomes the
-; program in this open file.
+; These are in runtime/, as each system has its own way. The first is macos or linux. The second is where the file of
+; this program is, in at most so many bytes. The third becomes the program in this open file.
 (register sys-name (Fn [] (Ptr Byte)) "os_name")
+(register sys-self (Fn [(Ptr Byte) Int] Int) "os_self")
 (register sys-run (Fn [Int Int (Ptr (Ptr Byte))] Unit) "os_run")
 
 (sig usage (Fn [] Unit))
@@ -51,6 +54,18 @@ SLARP_STD=/directory picks a standard library.
 
 ; ------------------------------------------------------------ paths
 
+(sig is-windows (Fn [] Bool))
+(defn is-windows [] (cstr= (sys-name) "windows-x64"))
+
+; There a path can have \ in it, and everything here looks for /.
+(sig with-slashes (Fn [(Ptr Byte)] (Ptr Byte)))
+(defn with-slashes [path]
+  (let [i 0]
+    (do (when (is-windows)
+          (while (/= (Pointer.get path i) (Int.to-byte 0))
+            (do (when (= (Pointer.get path i) \\) (Pointer.set! path i \/)) (set! i (+ i 1)))))
+        path)))
+
 (sig is-empty (Fn [(Ptr Byte)] Bool))
 (defn is-empty [s] (= (Pointer.get s 0) (Int.to-byte 0)))
 
@@ -65,6 +80,7 @@ SLARP_STD=/directory picks a standard library.
 (def temp-path (static Byte 5000))
 (def self-path (static Byte 5000))
 (def std-path (static Byte 5000))
+(def library-path (static Byte 5000)) ; see path-in-library
 (def out-path (static Byte 5000))
 
 ; Write the first len bytes of s at i, and a 0. Returns where that 0 is.
@@ -77,44 +93,24 @@ SLARP_STD=/directory picks a standard library.
         (Pointer.set! to (+ i len) (Int.to-byte 0))
         (+ i len))))
 
-(sig is-program (Fn [(Ptr Byte)] Bool))
-(defn is-program [path] (= (from-c-int (sys-access path 1)) 0))
-
-; Find this program in PATH, for when it was started by name only.
-(sig search-path (Fn [(Ptr Byte)] Unit))
-(defn search-path [name]
-  (let [dirs (env-get "PATH") i 0 going true]
-    (while going
-      (let [end i]
-        (do (while (and (/= (Pointer.get dirs end) \:) (/= (Pointer.get dirs end) (Int.to-byte 0)))
-              (set! end (+ end 1)))
-            (let [n (copy-text self-path 0 (Pointer.add dirs i) (- end i))]
-              (copy-text self-path (copy-text self-path n "/" 1) name (str-len name)))
-            (set! going (and (not (is-program self-path)) (= (Pointer.get dirs end) \:)))
-            (set! i (+ end 1)))))))
-
 ; Put the path of what is next to this program in std-path, or of what is next to the folder that it is in: that is for
 ; bootstrap/ and build/. False if it cannot be found.
-(sig path-beside-self (Fn [(Ptr Byte) (Ptr Byte)] Bool))
-(defn path-beside-self [self name]
-  (do (if (< (last-index self \/) 0)
-        (search-path self)
-        (do (copy-text self-path 0 self (str-len self)) ()))
-      (if (is-program self-path)
-        (let [end (do (sys-realpath self-path std-path) (last-index std-path \/))] ; through symlinks
-          (or (is-there (+ end 1) name)
-              (and (> end 0)
-                   (do (copy-text std-path end "" 0) (is-there (+ (last-index std-path \/) 1) name)))))
-        false)))
+(sig path-beside-self (Fn [(Ptr Byte)] Bool))
+(defn path-beside-self [name]
+  (if (< (sys-self self-path 5000) 0) false
+    (let [end (do (sys-realpath self-path std-path) (last-index std-path \/))] ; through symlinks
+      (or (is-there (+ end 1) name)
+          (and (> end 0)
+               (do (copy-text std-path end "" 0) (is-there (+ (last-index std-path \/) 1) name)))))))
 ; Is there a file with this name in the folder that std-path has up to here?
 (sig is-there (Fn [Int (Ptr Byte)] Bool))
 (defn is-there [at name]
   (do (copy-text std-path at name (str-len name)) (= (from-c-int (sys-access std-path 0)) 0)))
 
 ; Tell the compiler where std/ is, next to this program, unless the user did.
-(sig find-std (Fn [(Ptr Byte)] Unit))
-(defn find-std [self]
-  (when (and (is-empty (env-get "SLARP_STD")) (path-beside-self self "std"))
+(sig find-std (Fn [] Unit))
+(defn find-std []
+  (when (and (is-empty (env-get "SLARP_STD")) (path-beside-self "std"))
     (do (sys-setenv "SLARP_STD" std-path 1) ())))
 
 ; ------------------------------------------------------------ from Slarp to MLIR
@@ -122,7 +118,7 @@ SLARP_STD=/directory picks a standard library.
 ; A new file, open and still with its name, which is in temp-path.
 (sig make-temp (Fn [] Int))
 (defn make-temp []
-  (let [set (env-get "TMPDIR") dir (if (is-empty set) "/tmp" set)
+  (let [set (env-get "TMPDIR") dir (cond (not (is-empty set)) set (is-windows) (env-get "TEMP") "/tmp")
         n (copy-text temp-path 0 dir (str-len dir))]
     (do (copy-text temp-path n "/slarp-XXXXXX" 13)
         (let [fd (cmd-raise (from-c-int (sys-mkstemp temp-path)))] ; not 0, 1 or 2: those are the program's
@@ -132,6 +128,87 @@ SLARP_STD=/directory picks a standard library.
 ; A new file that is open but has no name any more, so it cannot be left behind.
 (sig open-temp (Fn [] Int))
 (defn open-temp [] (let [fd (make-temp)] (do (sys-unlink temp-path) fd)))
+
+; ------------------------------------------------------------ a process for each part
+
+; The compiler and the back end can do one thing, and then their tables are full of it. And an error ends them, wherever they
+; are. So each of them is this program once more: as `slarp --compile ...` or `slarp --link ...`, with what it has to know in
+; its words.
+
+(sig cmd-self (Fn [] Unit))
+(defn cmd-self [] (do (when (< (sys-self self-path 5000) 0) (fatal "slarp: cannot find itself\n")) (cmd-arg self-path)))
+(sig cmd-number (Fn [Int] Unit))
+(defn cmd-number [n] (do (cmd-arg (if (< n 0) "-" "")) (cmd-digits (if (< n 0) (- 0 n) n))))
+(sig cmd-digits (Fn [Int] Unit))
+(defn cmd-digits [n]
+  (do (when (>= n 10) (cmd-digits (/ n 10)))
+      (set! cmd-len (- cmd-len 1))
+      (cmd-put (Int.to-byte (+ 48 (mod n 10))))
+      (cmd-put (Int.to-byte 0))))
+(sig number-of (Fn [(Ptr Byte)] Int))
+(defn number-of [word]
+  (let [minus (= (Pointer.get word 0) \-) i (if minus 1 0) n 0]
+    (do (while (/= (Pointer.get word i) (Int.to-byte 0))
+          (do (set! n (+ (* n 10) (- (Byte.to-int (Pointer.get word i)) 48))) (set! i (+ i 1))))
+        (if minus (- 0 n) n))))
+
+; For Rounds.run. All that this program changed for the compiler goes along.
+(sig start-compile (Fn [Int Int Int (Ptr Byte)] Int))
+(defn start-compile [in out err path]
+  (let [i 0]
+    (do (cmd-self) (cmd-arg "--compile")
+        (cmd-number (if (< in 0) 1 0)) (cmd-arg path)
+        (cmd-number Ask.asked) (cmd-number (if Ask.again 1 0)) (cmd-number (if Broken.telling 1 0))
+        (cmd-number Broken.broken-count)
+        (while (< i Broken.broken-count) (do (cmd-number (Pointer.get Broken.broken-index i)) (set! i (+ i 1))))
+        (set! i 0)
+        (while (< i Ask.expression-count) (do (cmd-arg (Pointer.get (Pointer.get Ask.expressions 0) i)) (set! i (+ i 1))))
+        (cmd-start in out err))))
+(sig be-compiler (Fn [Int (Ptr (Ptr Byte))] Unit))
+(defn be-compiler [argc argv]
+  (let [i 0]
+    (do (set! Ask.asked (number-of (Pointer.get argv 4)))
+        (set! Ask.again (= (number-of (Pointer.get argv 5)) 1))
+        (set! Broken.telling (= (number-of (Pointer.get argv 6)) 1))
+        (set! Broken.broken-count (number-of (Pointer.get argv 7)))
+        (while (< i Broken.broken-count)
+          (do (Pointer.set! Broken.broken-index i (number-of (Pointer.get argv (+ i 8)))) (set! i (+ i 1))))
+        (Pointer.set! Ask.expressions 0 (Pointer.add argv (+ i 8)))
+        (set! Ask.expression-count (- argc (+ i 8)))
+        (when (= Ask.asked Ask.for-look) (do (sys-realpath "." out-path) (Pointer.set! Look.here 0 out-path)))
+        (compile-here (= (number-of (Pointer.get argv 2)) 1) (with-slashes (Pointer.get argv 3))))))
+
+; Copy what is left of one file to another. Returns how many bytes that is.
+(def copied (static Byte 65536))
+(sig copy-file (Fn [Int Int] Int))
+(defn copy-file [from to]
+  (let [n 1 total 0]
+    (do (while (> n 0)
+          (do (set! n (sys-read from copied 65536))
+              (when (> n 0) (do (sys-write to copied n) (set! total (+ total n))))))
+        total)))
+
+; Make the program of this MLIR, for the target that pick-target got. It comes in an open file.
+(sig back-end (Fn [Int (Ptr Byte)] Int))
+(defn back-end [mlir name]
+  (let [program (open-temp) units (open-temp) size (do (wait-for-runtime) (copy-file mlir units))]
+    (do (copy-file runtime-mlir units)
+        (sys-close runtime-mlir)
+        (sys-lseek units 0 0)
+        (cmd-self) (cmd-arg "--link") (cmd-arg name) (cmd-number size)
+        (when Native.Program.is-library (cmd-arg (Pointer.get Native.Image.library-name 0)))
+        (check-step (cmd-wait (cmd-start units program 2)) "the back end")
+        (sys-close units)
+        program)))
+(sig be-back-end (Fn [Int (Ptr (Ptr Byte))] Unit))
+(defn be-back-end [argc argv]
+  (do (when (> argc 4)
+        (do (set! Native.Program.is-library true) (Pointer.set! Native.Image.library-name 0 (Pointer.get argv 4))))
+      (know-target (Pointer.get argv 2))
+      (Native.Program.read-first-unit 0 (number-of (Pointer.get argv 3)))
+      (Native.Program.read-unit 0)
+      (make-program)
+      (sys-exit (if (Native.File.write 1) 0 1))))
 
 ; Stop if one of the steps failed. It has already said why, unless it crashed.
 (sig check-step (Fn [Int (Ptr Byte)] Unit))
@@ -144,10 +221,10 @@ SLARP_STD=/directory picks a standard library.
 ; What the target needs goes next to the program: runtime/NAME.slarp, as MLIR too.
 (def runtime-path (static Byte 5000))
 (sig find-runtime (Fn [(Ptr Byte) (Ptr Byte)] Unit))
-(defn find-runtime [self name]
-  (do (when (not (path-beside-self self "runtime/")) (fatal "slarp: cannot find runtime/, that is next to this program\n"))
+(defn find-runtime [name end]
+  (do (when (not (path-beside-self "runtime/")) (fatal "slarp: cannot find runtime/, that is next to this program\n"))
       (let [n (copy-text runtime-path 0 std-path (str-len std-path))]
-        (do (copy-text runtime-path (copy-text runtime-path n name (str-len name)) ".slarp" 6)
+        (do (copy-text runtime-path (copy-text runtime-path n name (str-len name)) end (str-len end))
             (when (/= (from-c-int (sys-access runtime-path 4)) 0) (fatal-name "slarp: cannot read " runtime-path))))))
 
 ; Two compilers can work at the same time: this is for the one of the runtime.
@@ -174,49 +251,47 @@ SLARP_STD=/directory picks a standard library.
     (if (ends-in path ".mlir")
       source
       (let [mlir (open-temp)]
-        (do (let [code (run source mlir path true)] (do (say-all) (check-step code "the compiler")))
+        (do (let [code (run start-compile source mlir path true)] (do (say-all) (check-step code "the compiler")))
             (sys-close source)
             (sys-lseek mlir 0 0)
             mlir)))))
 
-; Make the program of this MLIR and the runtime, for the target. It ends up in Native.File.
-(sig to-program (Fn [Int (Ptr Byte)] Unit))
-(defn to-program [mlir self]
-  (do (Native.Program.read-unit mlir)
-      (Native.Program.read-unit runtime-mlir)
-      (when (and (Native.Image.is-linux) (not Native.Program.is-library))
+; Make the program of the units that were read, for the target. It ends up in Native.File.
+(sig make-program (Fn [] Unit))
+(defn make-program []
+  (do (when (and (Native.Image.is-linux) (not Native.Program.is-library))
         (when (Native.Program.wants-library)
-          (do (find-runtime self (if (Native.Image.is-x64) "libc-x64" "libc"))
+          (do (find-runtime (if (Native.Image.is-x64) "libc-x64" "libc") ".slarp")
               (start-runtime)
               (wait-for-runtime)
               (Native.Program.read-unit runtime-mlir))))
       (Native.Program.make Native.Image.target)))
 
-(sig pick-target (Fn [(Ptr Byte) (Ptr Byte)] Unit))
-(defn pick-target [self name]
+(sig know-target (Fn [(Ptr Byte)] Unit))
+(defn know-target [name]
   (do (set! Native.Image.target (Native.Image.named name))            ; reading a program depends on it
       (when (= Native.Image.target 0)
         (fatal-name "slarp: the targets are macos, macos-x64, macos-universal, linux, linux-x64, windows-x64, slarpos, pi4 and wasm, not " name))
       (when (and Native.Program.is-library (not (any-of (Native.Image.is-linux) (Native.Image.is-macos) (Native.Image.is-windows))))
         (fatal-name "slarp: there are no shared libraries for " name))
-      (find-runtime self (cond (not Native.Program.is-library) name (Native.Image.is-windows) "windows-calls" "library"))
+      (when (Native.Image.is-windows)
+        (do (find-runtime "windows" ".names") (set! Native.PE.names-file (open-source runtime-path))))))
+
+; And start with the runtime for it.
+(sig pick-target (Fn [(Ptr Byte)] Unit))
+(defn pick-target [name]
+  (do (know-target name)
+      (find-runtime (cond (not Native.Program.is-library) name (Native.Image.is-windows) "windows-calls" "library") ".slarp")
       (start-runtime)))
 
 ; ------------------------------------------------------------ commands
 
 ; Become the program that this MLIR of `path` is. It gets the arguments from `first` on, and
-; stdin is still that of the user. Argument 0 is the script. The back end works in another process, so that nothing of
-; it is left in this one: on macOS that is where the program runs.
-(sig run-mlir (Fn [(Ptr Byte) Int (Ptr Byte) Int (Ptr (Ptr Byte)) Int] Unit))
-(defn run-mlir [self mlir path argc argv first]
-  (let [program (open-temp) pid (do (wait-for-runtime) (from-c-int (os-fork))) i first]
-    (do (when (< pid 0) (fatal "slarp: cannot fork\n"))
-        (when (= pid 0)
-          (do (to-program mlir self)
-              (sys-exit (if (Native.File.write program) 0 1))))
-        (sys-close mlir)
-        (sys-close runtime-mlir)
-        (check-step (cmd-wait pid) "the back end")
+; stdin is still that of the user. Argument 0 is the script.
+(sig run-mlir (Fn [Int (Ptr Byte) Int (Ptr (Ptr Byte)) Int] Unit))
+(defn run-mlir [mlir path argc argv first]
+  (let [program (back-end mlir (sys-name)) i first]
+    (do (sys-close mlir)
         (cmd-arg path)
         (while (< i argc)
           (do (cmd-arg (Pointer.get argv i)) (set! i (+ i 1))))
@@ -224,22 +299,12 @@ SLARP_STD=/directory picks a standard library.
         (sys-run program cmd-argc cmd-argv))))
 
 ; For both kinds of Mac there is one file with two whole programs in it, and in front of those which is where. That has the
-; highest byte of a number first. Each of them is made in another process, as the back end can only make one.
-(sig for-mac (Fn [(Ptr Byte) Int (Ptr Byte)] Int))
-(defn for-mac [self mlir name]
-  (let [program (open-temp) pid (from-c-int (os-fork))]
-    (do (when (< pid 0) (fatal "slarp: cannot fork\n"))
-        (when (= pid 0)
-          (do (sys-lseek mlir 0 0)
-              (pick-target self name)
-              (wait-for-runtime)
-              (to-program mlir self)
-              (sys-exit (if (Native.File.write program) 0 1))))
-        (check-step (cmd-wait pid) "the back end")
-        program)))
-(sig for-both-macs (Fn [(Ptr Byte) Int] Unit))
-(defn for-both-macs [self mlir]
-  (let [intel (for-mac self mlir "macos-x64") arm (for-mac self mlir "macos")
+; highest byte of a number first.
+(sig for-mac (Fn [Int (Ptr Byte)] Int))
+(defn for-mac [mlir name] (do (sys-lseek mlir 0 0) (pick-target name) (back-end mlir name)))
+(sig for-both-macs (Fn [Int] Unit))
+(defn for-both-macs [mlir]
+  (let [intel (for-mac mlir "macos-x64") arm (for-mac mlir "macos")
         intel-size (sys-lseek intel 0 1) arm-size (sys-lseek arm 0 1) intel-at 16384
         arm-at (Native.Type.round (+ intel-at intel-size) 16384)
         put (fn [fd at size]
@@ -252,11 +317,12 @@ SLARP_STD=/directory picks a standard library.
         ())))
 
 ; The old file goes first, as macOS remembers what it knows of a file by its place on the disk.
-(sig compile-program (Fn [(Ptr Byte) (Ptr Byte) (Ptr Byte) (Ptr Byte)] Unit))
-(defn compile-program [self system path out]
+(sig compile-program (Fn [(Ptr Byte) (Ptr Byte) (Ptr Byte)] Unit))
+(defn compile-program [system path out]
   (do (if (cstr= system "macos-universal")
-        (for-both-macs self (to-mlir path))
-        (let [mlir (do (pick-target self system) (to-mlir path))] (do (wait-for-runtime) (to-program mlir self))))
+        (for-both-macs (to-mlir path))
+        (let [mlir (do (pick-target system) (to-mlir path))]
+          (do (wait-for-runtime) (Native.Program.read-unit mlir) (Native.Program.read-unit runtime-mlir) (make-program))))
       (sys-unlink out)
       (let [fd (from-c-int (os-creat out 493))]                        ; rwxr-xr-x
         (do (when (< fd 0) (fatal-name "slarp: cannot write to " out))
@@ -271,7 +337,7 @@ SLARP_STD=/directory picks a standard library.
     (do (while (< i argc)
           (let [word (Pointer.get argv i) more (< (+ i 1) argc)]
             (cond (and more (cstr= word "-o"))
-                  (do (set! out (Pointer.get argv (+ i 1))) (set! i (+ i 2)))
+                  (do (set! out (with-slashes (Pointer.get argv (+ i 1)))) (set! i (+ i 2)))
                   (and more (cstr= word "--target"))
                   (do (set! system (Pointer.get argv (+ i 1))) (set! i (+ i 2)))
                   (cstr= word "--library")
@@ -283,14 +349,14 @@ SLARP_STD=/directory picks a standard library.
         (when (is-empty system) (set! system (sys-name)))
         (when (is-empty out) (set! out (default-out path system)))
         (Pointer.set! Native.Image.library-name 0 (Pointer.add out (+ (last-index out \/) 1)))
-        (compile-program (Pointer.get argv 0) system path out))))
+        (compile-program system path out))))
 
 ; slarp asm FILE: only the program and what `show` of a float needs. The rest comes from what it is linked with.
-(sig print-asm (Fn [(Ptr Byte) (Ptr Byte)] Unit))
-(defn print-asm [self path]
+(sig print-asm (Fn [(Ptr Byte)] Unit))
+(defn print-asm [path]
   (do (set! Native.Image.target (Native.Image.named (sys-name)))
       (set! Native.Image.is-listing true)
-      (find-runtime self "library")
+      (find-runtime "library" ".slarp")
       (start-runtime)
       (Native.Program.read-unit (to-mlir path))
       (wait-for-runtime)
@@ -300,7 +366,7 @@ SLARP_STD=/directory picks a standard library.
 ; slarp mlir [FILE]
 (sig print-mlir (Fn [(Ptr Byte)] Unit))
 (defn print-mlir [path]
-  (let [code (run (if (is-empty path) 0 (open-source path)) 1 path true)]
+  (let [code (run start-compile (if (is-empty path) 0 (open-source path)) 1 path true)]
     (do (say-all)
         (when (= code 141) (sys-exit 141)) ; nobody reads it: SIGPIPE
         (check-step code "the compiler"))))
@@ -319,10 +385,10 @@ SLARP_STD=/directory picks a standard library.
         found)))
 
 (def page-len -1) ; not read yet
-(sig read-page (Fn [(Ptr Byte)] Unit))
-(defn read-page [self]
+(sig read-page (Fn [] Unit))
+(defn read-page []
   (do (set! page-len 0)
-      (when (path-beside-self self "docs/errors.md")
+      (when (path-beside-self "docs/errors.md")
         (let [fd (file-open std-path) n 1]
           (when (>= fd 0)
             (do (while (and (> n 0) (< page-len 1000000))
@@ -334,11 +400,11 @@ SLARP_STD=/directory picks a standard library.
 ; Put the cause and the fix below the error, if there is a docs/errors.md next to this
 ; program and the message is in it. Not if the compiler says itself what is wrong. The error is
 ; what was said from `from` up to `to`.
-(sig explain (Fn [(Ptr Byte) Int Int] Unit))
-(defn explain [self from to]
+(sig explain (Fn [Int Int] Unit))
+(defn explain [from to]
   (let [mark (said-at ": error: " from to) start (if (< mark 0) (+ from 7) (+ mark 9)) end start]
     (when (or (>= mark 0) (= (said-at "slarp: " from to) from))
-      (do (when (< page-len 0) (read-page self))
+      (do (when (< page-len 0) (read-page))
           (while (and (< end to) (/= (Pointer.get said end) \newline)) (set! end (+ end 1)))
           (let [row (Explain.find-row page page-len (Pointer.add said start) (- end start) (< mark 0))]
             (when (and (>= row 0) (not (Explain.says-more said end to)))
@@ -350,25 +416,25 @@ SLARP_STD=/directory picks a standard library.
 (defn try-ask [what path out all]
   (let [in (if (ends-in path ".mlir") -1 (file-open path))]
     (do (set! Ask.asked what)
-        (let [code (run in out path all)]
+        (let [code (run start-compile in out path all)]
           (do (when (>= in 0) (do (sys-close in) ())) code)))))
 
 ; Say what the compiler said, each error with its cause and fix. Only returns if it went well.
-(sig check-ask (Fn [(Ptr Byte) Int] Unit))
-(defn check-ask [self code]
+(sig check-ask (Fn [Int] Unit))
+(defn check-ask [code]
   (let [i 0]
     (do (say 0 notes-end)
         (when (= code 141) (sys-exit 141)) ; nobody reads what it says: SIGPIPE, as for slarp mlir
-        (when (and (= code 1) (= error-count 0)) (explain self 0 notes-end))
+        (when (and (= code 1) (= error-count 0)) (explain 0 notes-end))
         (while (< i error-count)
           (do (say (error-start i) (error-end i))
-              (explain self (error-start i) (error-end i))
+              (explain (error-start i) (error-end i))
               (set! i (+ i 1))))
         (say-more)
         (check-step code "the compiler"))))
 
-(sig ask (Fn [(Ptr Byte) Int (Ptr Byte) Int] Unit))
-(defn ask [self what path out] (check-ask self (try-ask what path out true)))
+(sig ask (Fn [Int (Ptr Byte) Int] Unit))
+(defn ask [what path out] (check-ask (try-ask what path out true)))
 
 ; Does the first error say that the compiler does not know a name, or has no allocator? That is what a
 ; file has that is only a part. Any other mistake is one in the file itself, above all what safe code
@@ -398,29 +464,29 @@ SLARP_STD=/directory picks a standard library.
 ; the library by the path that the library has. What the first one said does not matter to look, that
 ; is no check, and that has one round, as it prints what it knows after an error. But sigs says what check
 ; says, unless the second try finds no mistake at all: so it does the first one again.
-(sig ask-twice (Fn [(Ptr Byte) Int (Ptr Byte)] Unit))
-(defn ask-twice [self what path]
+(sig ask-twice (Fn [Int (Ptr Byte)] Unit))
+(defn ask-twice [what path]
   (let [strict (= what Ask.for-sigs) code (try-ask what path 1 strict)]
     (do (when (and (and (= code 1) (or (not strict) (is-part))) (can-reread path))
           (do (set! Ask.again true)
               (set! code (try-ask what (path-in-library path) 1 strict))
               (when (and strict (= code 1)) (do (set! Ask.again false) (set! code (try-ask what path 1 true))))))
-        (check-ask self code))))
+        (check-ask code))))
 
 (sig path-in-library (Fn [(Ptr Byte)] (Ptr Byte)))
 (defn path-in-library [path]
   (let [std (env-get "SLARP_STD") len (str-len std)]
-    (do (sys-realpath path self-path)
-        (if (and (Nodes.same-bytes std self-path len) (= (Pointer.get self-path len) \/)) self-path path))))
+    (do (sys-realpath path library-path)
+        (if (and (Nodes.same-bytes std library-path len) (= (Pointer.get library-path len) \/)) library-path path))))
 
 ; Compile a program that was made for this, and become it. It has no arguments.
-(sig ask-and-run (Fn [(Ptr Byte) Int (Ptr Byte)] Unit))
-(defn ask-and-run [self what path]
+(sig ask-and-run (Fn [Int (Ptr Byte)] Unit))
+(defn ask-and-run [what path]
   (let [mlir (open-temp)]
-    (do (pick-target self (sys-name))
-        (ask self what path mlir)
+    (do (pick-target (sys-name))
+        (ask what path mlir)
         (sys-lseek mlir 0 0)
-        (run-mlir self mlir path 0 cmd-null 0))))
+        (run-mlir mlir path 0 cmd-null 0))))
 
 ; The path without its extension, or with the one that this system has for it. The one of the source has to be a known one, or
 ; the executable would replace it.
@@ -437,36 +503,37 @@ SLARP_STD=/directory picks a standard library.
 (defn main [c-argc argv]
   (let [argc (from-c-int c-argc)
         command (if (> argc 1) (Pointer.get argv 1) "--help")]
-    (do (find-std (Pointer.get argv 0))
+    (do (cond (cstr= command "--compile") (be-compiler argc argv)
+              (cstr= command "--link") (be-back-end argc argv)
+              ())
+        (find-std)
         (cond (or (cstr= command "--help") (cstr= command "-h"))
               (usage)
               (cstr= command "com")
               (com argc argv)
               (cstr= command "asm")
-              (do (when (/= argc 3) (usage)) (print-asm (Pointer.get argv 0) (Pointer.get argv 2)))
+              (do (when (/= argc 3) (usage)) (print-asm (Pointer.get argv 2)))
               (cstr= command "mlir")
               (do (when (> argc 3) (usage)) (print-mlir (if (= argc 3) (Pointer.get argv 2) "")))
               (cstr= command "check")
               (do (when (/= argc 3) (usage))
-                  (ask (Pointer.get argv 0) Ask.for-program (Pointer.get argv 2) (file-create "/dev/null")))
+                  (ask Ask.for-program (Pointer.get argv 2) (file-create "/dev/null")))
               (cstr= command "sigs")
               (do (when (/= argc 3) (usage))
-                  (ask-twice (Pointer.get argv 0) Ask.for-sigs (Pointer.get argv 2)))
+                  (ask-twice Ask.for-sigs (Pointer.get argv 2)))
               (cstr= command "look")
               (do (when (< argc 4) (usage))
                   (set! Ask.expression-count (- argc 3))
                   (Pointer.set! Ask.expressions 0 (Pointer.add argv 3))
-                  (sys-realpath "." out-path)
-                  (Pointer.set! Look.here 0 out-path)
-                  (ask-twice (Pointer.get argv 0) Ask.for-look (Pointer.get argv 2)))
+                  (ask-twice Ask.for-look (Pointer.get argv 2)))
               (cstr= command "eval")
               (do (when (< argc 4) (usage))
                   (set! Ask.expression-count (- argc 3))
                   (Pointer.set! Ask.expressions 0 (Pointer.add argv 3))
-                  (ask-and-run (Pointer.get argv 0) Ask.for-value (Pointer.get argv 2)))
+                  (ask-and-run Ask.for-value (Pointer.get argv 2)))
               (cstr= command "test")
               (do (when (/= argc 3) (usage))
-                  (ask-and-run (Pointer.get argv 0) Ask.for-tests (Pointer.get argv 2)))
-              (do (pick-target (Pointer.get argv 0) (sys-name))
-                  (run-mlir (Pointer.get argv 0) (to-mlir command) command argc argv 2)))
+                  (ask-and-run Ask.for-tests (Pointer.get argv 2)))
+              (do (pick-target (sys-name))
+                  (run-mlir (to-mlir command) command argc argv 2)))
         0)))

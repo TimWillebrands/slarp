@@ -27,7 +27,7 @@
 (defmodule Files
   (sealed)
   (private Files c-openat c-readlinkat c-faccessat c-uname names says system flag here-flag
-           directory-flags write-flags open-in is-link is-there terminated is-step steps
+           directory-flags write-flags open-in is-link is-there terminated is-step has steps
            reason close enter read-all text open-path under-path read-path write-path)
   (offer under-path read-only read-path write-path)
 
@@ -58,23 +58,26 @@
   (sig says (Fn [Int (Ptr Byte)] Bool))
   (defn says [at text] (cstr= (Pointer.add names at) text))
 
-  ; The numbers of the flags differ. 1 for macOS, 2 for arm64 Linux, 3 for x86-64 Linux, and
-  ; 0 for a system that nobody looked up the numbers of. There nothing opens at all: with
-  ; a wrong number for `follow no links` it would follow them.
+  ; The numbers of the flags differ. 1 for macOS, 2 for arm64 Linux, 3 for x86-64 Linux, 4 for
+  ; Windows, and 0 for a system that nobody looked up the numbers of. There nothing opens at
+  ; all: with a wrong number for `follow no links` it would follow them. Windows itself knows
+  ; none of these functions: they are in runtime/windows-files.slarp, and follow no links.
   (sig system (Fn [] Int))
   (defn system []
     (do (c-uname names)
         (cond (and (says 0 "Darwin") (or (says 1024 "arm64") (says 1024 "x86_64"))) 1
               (and (says 0 "Linux") (says 260 "aarch64")) 2
               (and (says 0 "Linux") (says 260 "x86_64")) 3
+              (says 0 "Windows") 4
               0)))
 
-  (sig flag (Fn [Int Int Int] Int32))
-  (defn flag [macos linux linux-x64] (cast Int32 (let [s (system)] (cond (= s 1) macos (= s 2) linux linux-x64))))
+  (sig flag (Fn [Int Int Int Int] Int32))
+  (defn flag [macos linux linux-x64 windows]
+    (cast Int32 (let [s (system)] (cond (= s 1) macos (= s 2) linux (= s 3) linux-x64 windows))))
 
-  (defn here-flag [] (flag -2 -100 -100))                       ; AT_FDCWD
-  (defn directory-flags [] (flag 0x1100100 0x8C000 0xB0000))    ; O_DIRECTORY, O_NOFOLLOW, O_CLOEXEC
-  (defn write-flags [] (flag 0x1000701 0x88241 0xA0241))        ; O_WRONLY, O_CREAT, O_TRUNC, the same two
+  (defn here-flag [] (flag -2 -100 -100 -100))                          ; AT_FDCWD
+  (defn directory-flags [] (flag 0x1100100 0x8C000 0xB0000 0x10000))    ; O_DIRECTORY, O_NOFOLLOW, O_CLOEXEC
+  (defn write-flags [] (flag 0x1000701 0x88241 0xA0241 0x301))          ; O_WRONLY, O_CREAT, O_TRUNC, the same two
 
   ; One name in an open directory. Below 0 if that fails.
   (sig open-in (Fn [Int32 (Ref (Array Byte)) Int32] Int32))
@@ -95,11 +98,15 @@
   (defn terminated [s] (Array.push-back @s 0u8))
 
   ; A name that means something in this directory, and nothing else. A 0 byte would
-  ; end it early in C.
+  ; end it early in C. And on Windows a \ is a / too, and what comes after a : is
+  ; something else that the file has.
   (sig is-step (Fn [(Ref (Array Byte))] Bool))
   (defn is-step [name]
-    (not (or (or (= (Array.length name) 0) (>= (String.find name &[0u8] 0) 0))
-             (or (String.= name &[\.]) (String.= name &[\. \.])))))
+    (not (or (or (or (= (Array.length name) 0) (has name 0u8))
+                 (or (String.= name &[\.]) (String.= name &[\. \.])))
+             (and (or (has name \\) (has name \:)) (= (system) 4)))))
+  (sig has (Fn [(Ref (Array Byte)) Byte] Bool))
+  (defn has [name c] (>= (String.find name &[c] 0) 0))
 
   ; The names in a path that stays inside.
   (sig steps (Fn [(Ref (Array Byte))] (Result (Array (Array Byte)) System.Problem)))
@@ -149,7 +156,7 @@
   (defn open-path [path]
     (if (= (system) 0)
       (Result.Err (System.Problem.Denied @path))
-      (let [fd (c-openat (here-flag) (Array.unsafe-raw &(terminated path)) (flag 0x1100000 0x84000 0x90000) 0 0 0 0 0 0)]
+      (let [fd (c-openat (here-flag) (Array.unsafe-raw &(terminated path)) (flag 0x1100000 0x84000 0x90000 0x10000) 0 0 0 0 0 0)]
         (cond (>= fd 0i32) (Result.Ok (Files.init fd true))
               (is-there (here-flag) path) (Result.Err (System.Problem.Denied @path))
               (Result.Err (System.Problem.Missing @path))))))
@@ -169,7 +176,7 @@
           last (Result.Ok (- (Array.length &names) 1))
           in (enter files &names last path)]
       (let [name (Array.nth &names last)
-            fd (open-in @(Files.directory &in) name (flag 0x1000100 0x88000 0xA0000))] ; O_NOFOLLOW, O_CLOEXEC
+            fd (open-in @(Files.directory &in) name (flag 0x1000100 0x88000 0xA0000 0))] ; O_NOFOLLOW, O_CLOEXEC
         (if (< fd 0i32)
           (Result.Err (reason @(Files.directory &in) name path))
           (let [text (read-all (cast Int fd))]
@@ -257,7 +264,7 @@
         (if (< in 0) ; it would get the stdin of this program
           (Result.Err (System.Problem.Denied (String.from-cstr "/dev/null")))
           (do (pipe-open)
-              (let [read pipe-out write pipe-in pids (Command.start &command in write read)]
+              (let [read pipe-out write pipe-in pids (Command.start &command in write)]
                 (do (os-close in)
                     (os-close write)
                     (let [text (read-fd read)]

@@ -23,7 +23,7 @@ from there.
 | --- | --- | --- |
 | `SLARP_STD` | The standard library | `std/` next to `slarp` |
 | `SLARP_FILE` | The path of a program on stdin, for errors and to find what it includes | `<stdin>`, and the current directory |
-| `TMPDIR` | Where temporary files go | `/tmp` |
+| `TMPDIR` | Where temporary files go | `/tmp`, and on Windows `TEMP` |
 
 `runtime/` and `std/` are next to `slarp`, or next to the folder that it is in. The second is for `build/` and `bootstrap/`.
 
@@ -100,15 +100,44 @@ fit in an instruction, which registers there are, and which of those a call chan
 | `macos-x64` | Only the name of the system, and `stopped` |
 | `windows-x64` | How a program starts on Windows |
 | `windows-calls` | What has another name in the C library of Windows than elsewhere |
+| `windows-start`, `windows-files` | How a program starts another one there, and how it opens one name in a directory without following a link |
+| `windows.names` | No code: which functions the libraries of Windows have. See [below](#windows) |
+| `start` | How a program starts another one on macOS and Linux |
 | `library` | For a [shared library](c.md#make-a-shared-library) on Linux and macOS: nothing but `wide` and `stopped`, as the C library is there already |
 | `slarpos` | The same C functions, made of calls of SlarpOS |
 | `wasm` | An allocator that lets the memory grow. The host has the rest |
 | `pi4` | Nothing but `wide` |
-| `stopped`, `stopped-in-c` | For macOS, Linux and Windows: the message of a program that one of its checks stops. The second is for who has the C library to write it |
+| `stopped` | For macOS, Linux and Windows: the message of a program that one of its checks stops |
+| `unix-calls` | What `stopped` and `start` need, for who has the C library of macOS or Linux to do it |
 | `c`, `memory`, `wide` | What the others share: C functions that need no system, an allocator, and the large numbers that `show` of a float counts in |
 
 A new C function in `std/` also has to go in `linux-calls` and `slarpos`. Without the first, every program that uses it gets the C library of Linux. If Windows has it
 by another name, put that in `windows-calls`.
+
+What the systems do in another way has one function in the runtime of each, with a name that starts with `os_`. So `std/` and the compiler do not ask where they are:
+
+| Function | Does |
+| --- | --- |
+| `os_name` | The name of the system, as after `--target` |
+| `os_self` | The path of this program |
+| `os_start` | Starts another program with these words, files and time limit. `waitpid` is for how it ended |
+| `os_again` | One more process of this program, for a test: see [below](#check-sigs-look-eval-and-test) |
+| `os_run` | Becomes the program in an open file, for a script |
+
+### Windows
+
+Windows wants to hear from a program in which library each function is, so there `Native.PE` reads `runtime/windows.names`: the libraries, each with its names. `Native.PE.libraries`
+makes a list of functions for each library that the program uses. A name that is in none of them stops Slarp. The names come from the lists of
+[mingw-w64](https://www.mingw-w64.org). To add one, put it below its library. The first that has a name counts.
+
+A line such as `labs 01 llabs` says where the C library has a `long`: 0 is the result and 1 the first argument. What comes after that has 64 bits there. `check-longs` compares it with
+the types that the program registers.
+
+The program also has a manifest, which says that its text is UTF-8. Then all functions of Windows that end in `A` take that, and nothing has to become UTF-16.
+A call there has 32 bytes more on the stack than elsewhere, so a program gets 16 MB of it and not 8.
+
+`slarp` never makes a copy of itself with `fork`, as Windows has none: for the front end and the back end it starts itself again, as `slarp --compile` and `slarp --link`. These
+two are only for `slarp` itself. On macOS that costs about 1 ms for each of the two.
 
 ### A check that stops the program
 
@@ -294,7 +323,7 @@ Two other ways were left out. To go on in the same process, every check needs a 
 return, and the tables have to be right again after half a function. A process for each function costs time for programs without errors, and cannot share
 which instances and strings there are.
 
-SlarpOS has no `fork`, and starts the front end as a program of its own. It does not set `telling`, and has the first error only. So has a source that
+SlarpOS starts the front end as a program of its own too. It does not set `telling`, and has the first error only. So has a source that
 cannot be read twice, such as a pipe, with the line about more errors.
 
 ## Check, sigs, look, eval and test
@@ -326,7 +355,7 @@ to the MLIR.
   - `is-main` says that the system calls `.main`. The `main` of the program is then a function like any other.
   - `Ask` also adds what `.main` needs, written in Slarp, because the program may not include the library.
   - No program can use a name with a dot in front: `ns-meaning` only takes one from a node in `own-ctx`, which `Ask` gives to
-    the names it writes. So safe code cannot call `.fork`.
+    the names it writes. So safe code cannot call `.again`.
   - `Gen.Verdict` looks where a comparison that is false makes the test false. There it adds code for that case only, which uses the values that were
     compared. So each is worked out once, and inference and the messages of the compiler are those of the same program without tests.
   - It writes that text itself, with functions of `add-tests` such as `.words`: the `alloc` of the program may count, fail or not be there. The `show` of the
@@ -334,6 +363,8 @@ to the MLIR.
     takes care of what a terminal obeys. After that `.going` is false, and no `.show` starts on another part. So a large value costs little, although an array is still walked to its end.
   - All of this is behind `.telling`, with the number of the test: a test that another one calls builds nothing.
   - A test reports how it went on a socket that the tests share, because the test itself decides its exit code.
+  - Each test gets a process from `os_again`, with the number of that test. On macOS and Linux that is `fork`. On Windows it is the program from its start:
+    there `os_again` gives -2 for the tests before that one, which are left out, and then 0. The number is in the variable `SLARP_AGAIN`.
 - Two forms only mean something in there. `(.show x)` is a `show` that takes `x`, whatever its type. `(.test ...)`
   becomes its argument if inference finds that the test gives a `Bool`, and nothing otherwise: see `settle-test`.
 - The result is a program that runs as any script.
@@ -465,6 +496,7 @@ that it needs.
 | `./nob.slarp check-bootstrap` | Whether the bootstrap is what the one before it makes of the source |
 | `./nob.slarp native-test` | Whether programs do the same with and without the steps of the back end that only make them better |
 | `./nob.slarp wasm-test` | Whether programs, and the front end itself, do the same as [WebAssembly](webassembly.md). It needs Node.js |
+| `./nob.slarp windows-test` | Whether `slarp.exe` does the same as `./slarp`, and makes itself again. It needs Wine. CI does it on Windows |
 | `./nob.slarp os-test` | Whether [SlarpOS](../slarpos) works, in the emulator. That also runs the compiler and most test programs on it |
 
 `./nob.slarp test Modules` runs only the checks with that word in their name, and

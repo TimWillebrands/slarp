@@ -1,0 +1,118 @@
+; What is different on Windows: how a program starts another one, names that are not ASCII, functions of other libraries, and a
+; directory for safe code. tests/windows.slarp runs it. It starts itself too: with arguments it does what the first one says.
+(include "../../std/std.slarp")
+(include "../../std/system.slarp")
+
+(register os-self (Fn [(Ptr Byte) Int] Int) "os_self")
+(register os-mkdir (Fn [(Ptr Byte) Int] Int) "mkdir")
+(register code-page (Fn [] UInt32) "GetACP")                               ; kernel32.dll
+(register swap-bytes (Fn [UInt16] UInt16) "ntohs")                         ; ws2_32.dll
+(register c-labs (Fn [Int32] Int32) "labs")                                ; a C long has 32 bits here
+(register c-llabs (Fn [Int] Int) "llabs")
+(register c-sort (Fn [(Ptr Int) Int Int Int] Unit) "qsort")
+(register load-library (Fn [(Ptr Byte)] Int) "LoadLibraryA")
+(register address-in (Fn [Int (Ptr Byte)] Int) "GetProcAddress")
+
+(defn str [c] (String.from-cstr c))
+(defn title [name] (do (print "-- ") (println name)))
+(def own-path (static Byte 4096))
+
+(defn show-words [argc argv]
+  (do (for [i 1 argc] (do (print "[") (print (Pointer.get argv i)) (print "]"))) (println "")))
+
+; What it does if somebody starts it with words.
+(sig be (Fn [Int (Ptr (Ptr Byte))] Int))
+(defn be [argc argv]
+  (let [is (fn [what] (cstr= (Pointer.get argv 1) what))]
+    (cond (is "read") (do (String.print &(read-stdin)) 0)
+          (is "seven") 7
+          (is "hang") (do (while true ()) 0)
+          (is "large") (do (for [i 0 20000] (println "some words, to fill a pipe with")) 0)
+          (is "both") (do (println "to stdout") (eprint "to stderr\n") 3)
+          (do (show-words argc argv) 0))))
+
+(defn programs [me]
+  (do (title "arguments")
+      (run @me a "b c" "d\"e" "f\\" "g h\\" "" "i\\\"j" "k\\\\ l" "zażółć 日本" "%PATH%" "&calc" "a^b" "*.slarp" "x\ty")
+      (title "how it ends")
+      (println-show (run @me seven))
+      (println-show (run "./no-such-program" x))
+      (println-show (run no-such-program x))
+      (write-file "build/windows/run.bat" &(str "@echo it ran\n"))
+      (println-show (run "build/windows/run.bat" x))                       ; cmd.exe would read the words in its own way
+      (title "pipes")
+      (println-show &(Command.capture (pipe (sh @me one "two  three") (sh @me read))))
+      (println-show &(Command.capture (sh @me both)))
+      (println-show (Array.length (Capture.text &(Command.capture (pipe (sh @me large) (sh @me read))))))
+      (println-show (run @me read))                                        ; the input of this one
+      (title "a limit")
+      (set! cmd-timeout 1)
+      (println-show (run @me hang))
+      (println-show &(Command.capture (sh @me hang)))
+      (println-show (run @me seven))
+      (set! cmd-timeout 0)
+      (title "for safe code")
+      (println-show &(Programs.output &(Programs.any) (sh @me one)))
+      (println-show &(Programs.output &(Programs.any) (sh @me read)))      ; it gets no input
+      (println-show &(Programs.output &(Programs.any) (sh no-such-program)))
+      ; Its path is another one each time.
+      (println (match (try [some (Programs.only &(Programs.any) (sh @me one))] (Programs.output &some (sh @me two)))
+                 (Result.Ok _) "it ran"
+                 (Result.Err why) (match why (System.Problem.NotAllowed _) "not allowed" _ "something else")))))
+
+(defn try-both [files path]
+  (do (println-show &(Files.write files &path &(str "mine")))
+      (println-show &(Files.read files &path))))
+
+(defn files []
+  (do (os-mkdir "build/windows/box" 511)
+      (os-mkdir "build/windows/box/in" 511)
+      (write-file "build/windows/secret.txt" &(str "secret"))
+      (write-file "build/windows/box/notes.txt" &(str "some notes\n"))
+      (match (Files.open "build/windows/box")
+        (Result.Ok box)
+        (do (println-show &(Files.read &box "notes.txt"))
+            (println-show &(Files.read &box "NOTES.TXT"))
+            (println-show &(Files.write &box "notes.txt" &(str "less")))    ; nothing is left of what was longer
+            (println-show &(Files.read &box "notes.txt"))
+            (try-both &box (str "in/żółć.txt"))
+            (try-both &box (str "in"))
+            (try-both &box (str "gone/x"))
+            (try-both &box (str "notes.txt/x"))
+            (title "ways out")
+            (foreach [path &["../secret.txt" "..\\secret.txt" "in\\..\\..\\secret.txt" "in\\x" "/windows/win.ini" "C:/windows/win.ini" "C:secret.txt"
+                             "notes.txt:hidden" "notes.txt::$DATA" "\\\\?\\C:\\windows\\win.ini" "." ".." ""]]
+              (try-both &box (str @path)))
+            (println-show &(try [d (Files.under &box "in")] (Files.read &d "żółć.txt")))
+            (println-show &(try [d (Files.under &box "in\\..")] (Files.read &d "notes.txt")))
+            (println-show &(try [r (Files.read-only &box)] (Files.write &r "notes.txt" &(str "x")))))
+        (Result.Err why) (println-show &why))
+      (println (match (read-file "build/windows/secret.txt") (Maybe.Just text) (if (String.= &text &(str "secret")) "untouched" "changed") (Maybe.Nothing) "gone"))
+      (println-show &(try [f (Files.open "build/windows/gone")] (Files.read &f "x")))
+      (println-show &(try [f (Files.open "build/windows/secret.txt")] (Files.read &f "x")))))
+
+(def ordered (static Int 5))
+(defn libraries []
+  (let [library (load-library "build/windows/library.dll")]
+    (do (println-show (code-page))
+        (println-show (swap-bytes 4660u16))
+        (println-show (c-labs -5i32))
+        (println-show (c-llabs -5000000000))
+        (for [i 0 5] (Pointer.set! ordered i (mod (* 7 (+ i 1)) 5)))
+        (if (= library 0) (println "it does not load")
+          (do (c-sort ordered 5 8 (address-in library "large_first"))
+              (for [i 0 5] (do (print-int (Pointer.get ordered i)) (print " ")))
+              (println (if (= (address-in library "hidden") 0) "" "?")))))))
+
+(sig main (Fn [Int (Ptr (Ptr Byte))] Int))
+(defn main [argc argv]
+  (if (> argc 1)
+    (be argc argv)
+    (do (os-self own-path 4096)
+        (programs &(str own-path))
+        (title "files")
+        (files)
+        (title "libraries")
+        (libraries)
+        (Command.exec (sh (str own-path) seven))
+        1)))
