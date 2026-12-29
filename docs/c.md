@@ -200,8 +200,8 @@ $ slarp com beep.slarp --target windows-x64
 ```
 
 - The libraries are `ucrtbase`, `kernel32`, `user32`, `gdi32`, `ws2_32`, `advapi32`, `shell32`, `ole32`, `winmm`, `bcrypt`, `opengl32`, `comdlg32` and `ntdll`.
-  If two have the same name, the first of these counts. For any other library, use `LoadLibraryA` and `GetProcAddress`, and call
-  what you get [by its address](#functions-behind-a-pointer).
+  If two have the same name, the first of these counts. For any other library, use `dlopen` and `dlsym`, and call
+  what you get [by its address](#functions-behind-a-pointer). They are `LoadLibraryA` and `GetProcAddress` there, with `dlerror` and `dlclose` to go with them.
 - The C library there does not have what its header files make themselves. The best known are `printf`, `snprintf` and the like.
 - A C `long` has 32 bits. With an `Int` for it, the upper half would be whatever was left there. So `(register c-abs (Fn [Int] Int) "labs")` is an error
   for Windows, and so is every other function of the C library with a `long`. If the program should also work elsewhere, use one that does not have it, such as `llabs`.
