@@ -147,6 +147,7 @@ includes `core.slarp` and has its own [allocator](c.md#your-own-allocator). `tes
 | `main` | none. It is a function that C startup code calls, and here nobody does |
 | `Array.nth` and the check of its bounds | none. A bad index executes [`brk #0x5501`](#when-it-stops) |
 | An array that grows, and so most of what makes a `String` | `memcpy` |
+| A copy of an array, as `@xs` makes | `memcpy` |
 | A struct or sum of more than 64 numbers and pointers, counting those inside it | `memcpy` |
 | `panic`, `assert` | `write`, `exit` |
 | `print-int`, `print-uint` | `write` |
@@ -161,7 +162,7 @@ So a kernel supplies these, depending on what it uses:
 
 - `alloc` and `dealloc`, as functions of the program. `core.slarp` has functions on arrays, so the
   compiler asks for these two even if nothing calls those functions. In that case the two in the example are enough.
-- `memcpy`, if arrays grow or large values are copied.
+- `memcpy`, if arrays grow, or arrays or large values are copied.
 - `write` and `exit`, for `print`, `panic` and `assert`.
 - A handler for the exception that `brk` makes, to say [why it stopped](#when-it-stops).
 
