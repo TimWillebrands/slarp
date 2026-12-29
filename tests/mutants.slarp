@@ -1,12 +1,25 @@
-; Usage: mutants [NAME-PART], from the root of the repository, after
-; tests/run.slarp was compiled to build/run.
+; Usage: mutants [NAME-PART], from the root of the repository.
 ; Tests the tests: breaks one rule of the type and ownership checker at a time, as
-; in mutants.md, and requires the tests to notice. Each gets a directory of its own,
-; with a copy of src/ that has the change, where `run mutant` compiles all test
-; programs with it.
+; in mutants.md, and requires the tests to notice.
+;
+; All broken compilers are one program. Each function that a mutant changes is in there
+; as it is, and once more for each mutant, under a name of its own. The function itself
+; only picks one of them, by Switch.now:
+;
+;   (defn f [x] (cond (= Switch.now 3) (f--3 x) (f--as-is x)))
+;
+; In the function as it is, the smallest form that has the change in it says so when it is evaluated: a test that never
+; gets there does the same with the mutant. (when a b) is (do (Switch.reach 3) (when a b)) then.
+;
+; This program writes that source to build/run-mutants/src/. switched.slarp includes it, and
+; is what runs the tests.
 (include "lib.slarp")
 
 (deftype Mutant [name (Array Byte) changes (Array (Array Byte))]) ; old, new, old, new ...
+(deftype Source [path (Array Byte) text (Array Byte)])
+(deftype Function [file Int start Int end Int])                   ; where it is in the text of a source
+(deftype Spot [mutant Int start Int end Int])                     ; and the form around a change
+(deftype Variant [mutant Int place Function text (Array Byte) spots (Array Spot)]) ; what a mutant makes of a function
 
 ; ------------------------------------------------------------ reading mutants.md
 
@@ -52,137 +65,233 @@
                 (set! i next))))
         mutants)))
 
-; ------------------------------------------------------------ trying one
-
-(def killed 0)
-(def not-killed 1)
-(def passed 2) ; no test failed
-
-(defn report [result name detail]
-  (do (say (join &[(str result) (str " ") @name (str " ") @detail])) not-killed))
-
-(defn times-in [text part]
-  (let [n 0 i (String.find text part 0)]
-    (do (while (>= i 0) (do (set! n (+ n 1)) (set! i (String.find text part (+ i 1))))) n)))
-
-; Where `run mutant` keeps what noticed this mutant, from build/run-mutants/N/.
-; It outlives the run, so that the next one can start with that.
-(defn memory-of [name]
-  (String.append (str "../../mutant-memory/")
-    &(Array.map name (fn [c] (if (or (and (>= @c \a) (<= @c \z)) (and (>= @c \0) (<= @c \9))) @c \_)))))
-
-; Run the tests here, on the compiler that is here.
-(defn try-tests [name]
-  (let [output (str "output.txt")]
-    (do (cmd "../../run mutant") (arg &(memory-of name))
-        (let [out (capture &(str "/dev/null") &output both) code @(Output.code &out)]
-          (cond (= code 0) passed
-                (= code (+ 128 14)) (report "timeout " name &(str ""))
-                (has (Output.text &out) "FAIL ") killed
-                (report "broken  " name (Output.text &out)))))))
+; ------------------------------------------------------------ finding what it changes
 
 ; The files of the compiler: `find src`, as path and text.
-(deftype Source [path (Array Byte) text (Array Byte)])
-
 (defn read-sources []
   (Array.reduce &(String.split &(output-of (sh find src -name *.slarp)) \newline) []
     (fn [all path]
       (if (= (Array.length path) 0) all (Array.push-back all (Source.init @path (read-text path)))))))
 
-; In which file a text is, if it is in the source exactly once. Otherwise minus how
-; many times it is there, with -1000000 for not at all.
-(defn place-of [sources text]
-  (let [i 0 n 0 at 0]
-    (do (while (< i (Array.length sources))
-          (let [here (times-in (Source.text (Array.nth sources i)) text)]
-            (do (when (> here 0) (set! at i))
-                (set! n (+ n here))
-                (set! i (+ i 1)))))
-        (cond (= n 1) at (= n 0) -1000000 (- 0 n)))))
+(defn times-in [text part]
+  (let [n 0 i (String.find text part 0)]
+    (do (while (>= i 0) (do (set! n (+ n 1)) (set! i (String.find text part (+ i 1))))) n)))
 
-(sig try-mutant (Fn [(Ref Mutant) Int (Ref (Array Source))] Int))
-(defn try-mutant [mutant i sources]
-  (let [name (Mutant.name mutant) changes (Mutant.changes mutant)
-        files (Array.map sources (fn [s] @(Source.text s)))
-        changed (Array.map sources (fn [s] false))
-        j 0 result killed
-        directory (join &[(str "build/run-mutants/") (Int.to-string i)])]
-    (do (while (and (= result killed) (< j (Array.length changes)))
-          (let [at (place-of sources (Array.nth changes j))]
-            (do (if (>= at 0)
-                  (let [text (String.replace (Array.nth &files at) (Array.nth changes j) (Array.nth changes (+ j 1)))]
-                    (do (set! files (Array.aset files at text))
-                        (set! changed (Array.aset changed at true))))
-                  (set! result (report "stale   " name
-                    &(join &[(str "matches ") (Int.to-string (if (= at -1000000) 0 (- 0 at))) (str " times")]))))
+; Where the form that starts here ends. If it does not, that is after the end of the text.
+(defn form-end [text start]
+  (let [i start depth 0 going true len (Array.length text)]
+    (do (while (and going (< i len))
+          (let [c @(Array.nth text i)]
+            (do (cond (= c \;) (while (and (< (+ i 1) len) (/= @(Array.nth text i) \newline)) (set! i (+ i 1)))
+                      (= c \\) (set! i (+ i 1))
+                      (= c \")
+                      (do (set! i (+ i 1))
+                          (while (and (< i len) (/= @(Array.nth text i) \")) (set! i (+ i (if (= @(Array.nth text i) \\) 2 1)))))
+                      (or (= c \() (= c \[)) (set! depth (+ depth 1))
+                      (or (= c \)) (= c \])) (set! depth (- depth 1))
+                      ())
+                (set! i (+ i 1))
+                (set! going (> depth 0)))))
+        (if going (+ len 1) i))))
+
+; Is this text one form, or the start of one?
+(defn is-one-form [text]
+  (let [n (Array.length text)]
+    (and (> n 0) (if (= @(Array.nth text 0) \() (>= (form-end text 0) n)
+                   (= (Array.length &(Array.filter text (fn [c] (or (Byte.is-space @c) (or (= @c \() (= @c \))))))) 0)))))
+
+; The smallest form in this function that has all of the text from low to high in it, for a change of that to `new`. If
+; such a form starts where the change does, `new` has to be one form too: two are not evaluated where one was.
+(sig spot-around (Fn [Int (Ref (Array Byte)) (Ref Function) Int Int (Ref (Array Byte))] Spot))
+(defn spot-around [mutant text place low high new]
+  (let [body (+ 1 (String.find text &(str "]") @(Function.start place))) i body one (is-one-form new)
+        spot (Spot.init mutant body (- @(Function.end place) 1))]
+    (do (while (<= i low)
+          (let [c @(Array.nth text i) end (form-end text i)]
+            (cond (= c \[) (set! i (+ i 1))
+                  (or (/= c \() (< end high)) (set! i end)
+                  (do (when (or (< i low) one) (set! spot (Spot.init mutant i end)))
+                      (set! i (+ i 1))))))
+        spot)))
+
+; The function that this part of the text is in. It starts at -1 if there is no such function.
+; This goes from form to form, as there are functions in strings too.
+(sig function-at (Fn [Int (Ref (Array Byte)) Int Int] Function))
+(defn function-at [file text low high]
+  (let [found (Function.init file -1 -1) i 0 module (str "(defmodule ") function (str "(defn ")]
+    (do (while (< i (Array.length text))
+          (if (String.at text i &module)
+            (set! i (+ i (Array.length &module)))
+            (let [end (form-end text i)]
+              (do (when (and (String.at text i &function) (and (<= i low) (<= high end)))
+                    (set! found (Function.init file i end)))
+                  (set! i end)))))
+        found)))
+
+(defn same-function [a b] (and (= @(Function.file a) @(Function.file b)) (= @(Function.start a) @(Function.start b))))
+
+; Without the space around it.
+(defn trimmed [text]
+  (let [low 0 high (Array.length text)]
+    (do (while (and (< low high) (Byte.is-space @(Array.nth text low))) (set! low (+ low 1)))
+        (while (and (< low high) (Byte.is-space @(Array.nth text (- high 1)))) (set! high (- high 1)))
+        (String.slice text low high))))
+
+; What a mutant makes of the functions that it changes, or what is wrong with it.
+(sig variants-of (Fn [(Ref Mutant) Int (Ref (Array Source))] (Result (Array Variant) (Array Byte))))
+(defn variants-of [mutant number sources]
+  (let [variants (the (Array Variant) []) problem (str "") changes (Mutant.changes mutant) j 0]
+    (do (while (< j (Array.length changes))
+          (let [old (Array.nth changes j) new (Array.nth changes (+ j 1)) i 0 times 0 file 0]
+            (do (while (< i (Array.length sources))
+                  (let [n (times-in (Source.text (Array.nth sources i)) old)]
+                    (do (when (> n 0) (set! file i)) (set! times (+ times n)) (set! i (+ i 1)))))
+                (if (/= times 1)
+                  (set! problem (join &[(str "matches ") (Int.to-string times) (str " times")]))
+                  (let [text (Source.text (Array.nth sources file)) at (String.find text old 0)
+                        place (function-at file text at (+ at (Array.length old))) k 0
+                        core (trimmed old) from (String.find text &core at)]
+                    (if (< @(Function.start &place) 0)
+                      (set! problem (str "is not inside one function: a mutant can have a diff for each"))
+                      (let [spot (spot-around number text &place from (+ from (Array.length &core)) &(trimmed new))]
+                        (do ; Two changes in one function are one variant.
+                            (while (and (< k (Array.length &variants)) (not (same-function (Variant.place (Array.nth &variants k)) &place)))
+                              (set! k (+ k 1)))
+                            (if (< k (Array.length &variants))
+                              (let [had @(Array.nth &variants k)
+                                    both (Variant.init number place (String.replace (Variant.text &had) old new) (Array.push-back @(Variant.spots &had) spot))]
+                                (set! variants (Array.aset variants k both)))
+                              (let [whole (String.slice text @(Function.start &place) @(Function.end &place))]
+                                (set! variants (Array.push-back variants (Variant.init number place (String.replace &whole old new) [spot]))))))))))
                 (set! j (+ j 2)))))
-        (if (= result not-killed)
-          not-killed
-          (do (cmd "mkdir -p") (arg &directory) (more &(str "/build")) (cmd-wait (cmd-start 0 1 2))
-              (cmd "cp -R tests/batch.slarp src") (arg &directory) (cmd-wait (cmd-start 0 1 2))
-              (set! j 0)
-              (while (< j (Array.length &files))
-                (do (when @(Array.nth &changed j)
-                      (write-text &(join &[@&directory (str "/") @(Source.path (Array.nth sources j))])
-                                  (Array.nth &files j)))
-                    (set! j (+ j 1))))
-              (os-chdir (Array.unsafe-raw &(terminated &directory)))
-              (cmd "ln -s ../../../slarp ../../../std ../../../tests ../../../examples ../../../apps .")
-              (assert (= (cmd-wait (cmd-start 0 1 2)) 0) "cannot link to the tests")
-              (set! result (try-tests name))
-              (os-chdir "../../..")
-              (when (/= result not-killed)
-                (do (cmd "rm -rf") (arg &directory) (cmd-wait (cmd-start 0 1 2)) ()))
-              result)))))
+        (if (is &problem "") (Result.Ok variants) (Result.Err problem)))))
 
-(register os-chdir (Fn [(Ptr Byte)] Int) "chdir")
+; ------------------------------------------------------------ the source with all of them
 
-; The control changes nothing in the compiler: that has to pass, or every mutant
-; would count as noticed. It passes or fails by the compiler, the library and the
-; tests. So when it has passed, those are kept, and it only runs again when one
-; of them is different. Not in build/mutant-memory: CI keeps that directory, and
-; should run the control every time.
-(defn control-passed []
-  (do (cmd "sh -c")
-      (arg &(str "find src runtime std tests examples apps -type f ! -name mutants.md | LC_ALL=C sort | xargs cat"))
-      (let [out (capture &(str "/dev/null") &(str "build/mutant-control.new") only-stdout)]
-        (do (assert (= @(Output.code &out) 0) "cannot read the tests")
-            (cmd "cmp -s build/mutant-control.new build/mutant-control")
-            (= (cmd-wait (cmd-start 0 1 2)) 0)))))
+; Every function that is changed, once, in the order of the text.
+(sig functions-of (Fn [(Ref (Array Variant))] (Array Function)))
+(defn functions-of [variants]
+  (let [all (the (Array Function) []) i 0]
+    (do (while (< i (Array.length variants))
+          (let [place (Variant.place (Array.nth variants i))]
+            (do (when (= (Array.length &(Array.filter &all (fn [f] (same-function f place)))) 0)
+                  (set! all (Array.push-back all @place)))
+                (set! i (+ i 1)))))
+        (Array.sort &all (fn [a b] (< (+ (* @(Function.file a) 1000000000) @(Function.start a))
+                                      (+ (* @(Function.file b) 1000000000) @(Function.start b))))))))
+
+; The text of a function with another name, and with a sig if it has a type.
+(defn renamed [name new type text]
+  (join &[(if (is type "") (str "") (join &[(str "(sig ") @new @type (str "\n")]))
+          (str "(defn ") @new (String.slice text (+ 6 (Array.length name)) (Array.length text)) (str "\n")]))
+
+; The function as it is, that says which of these spots it gets to.
+(sig marked (Fn [(Ref (Array Byte)) (Ref Function) (Ref (Array Spot))] (Array Byte)))
+(defn marked [text place spots]
+  (let [all (str "") i @(Function.start place)]
+    (do (while (< i @(Function.end place))
+          (do (foreach [spot spots]
+                (when (= @(Spot.end spot) i) (set! all (String.append-cstr all ")"))))
+              (foreach [spot spots]
+                (when (= @(Spot.start spot) i)
+                  (set! all (join &[all (str "(do (Switch.reach ") (Int.to-string @(Spot.mutant spot)) (str ") ")]))))
+              (set! all (Array.push-back all @(Array.nth text i)))
+              (set! i (+ i 1))))
+        all)))
+
+; A function with all its variants, instead of what the text has there.
+(sig switched (Fn [(Ref (Array Byte)) (Ref Function) (Ref (Array Variant))] (Array Byte)))
+(defn switched [text place variants]
+  (let [whole (String.slice text @(Function.start place) @(Function.end place))
+        name (until &whole 6 " ")
+        open (String.find &whole &(str "[") 0)
+        arguments (until &whole (+ open 1) "]")
+        call (if (is &arguments "") (str ")") (join &[(str " ") @&arguments (str ")")]))
+        sig-start (String.find text &(join &[(str "(sig ") @&name (str " ")]) 0)
+        type (if (< sig-start 0) (str "") (String.slice text (+ sig-start (+ 5 (Array.length &name))) (form-end text sig-start)))
+        as-is (String.append-cstr @&name "--as-is")
+        all (str "") spots (the (Array Spot) []) cases (str "") i 0]
+    (do (while (< i (Array.length variants))
+          (let [variant (Array.nth variants i)]
+            (do (when (same-function (Variant.place variant) place)
+                  (let [number (Int.to-string @(Variant.mutant variant)) new (join &[@&name (str "--") @&number])]
+                    (do (set! all (String.append all &(renamed &name &new &type (Variant.text variant))))
+                        (set! spots (Array.reduce (Variant.spots variant) spots (fn [all spot] (Array.push-back all @spot))))
+                        (set! cases (join &[cases (str "\n  (= Switch.now ") number (str ") (") new @&call])))))
+                (set! i (+ i 1)))))
+        (join &[all (renamed &name &as-is &type &(marked text place &spots))
+                (str "(defn ") @&name (str " [") @&arguments (str "] (cond ") cases (str "\n  (") as-is call (str "))")]))))
+
+; Write the source of the compiler, with these variants.
+(sig write-switched (Fn [(Ref (Array Source)) (Ref (Array Function)) (Ref (Array Variant))] Unit))
+(defn write-switched [sources functions variants]
+  (let [i 0 k 0]
+    (while (< i (Array.length sources))
+      (let [text (Source.text (Array.nth sources i)) all (str "") at 0]
+        (do (while (and (< k (Array.length functions)) (= @(Function.file (Array.nth functions k)) i))
+              (let [place (Array.nth functions k)]
+                (do (set! all (join &[all (String.slice text at @(Function.start place)) (switched text place variants)]))
+                    (set! at @(Function.end place))
+                    (set! k (+ k 1)))))
+            (write-text &(String.append (str "build/run-mutants/") (Source.path (Array.nth sources i)))
+                        &(String.append all &(String.slice text at (Array.length text))))
+            (set! i (+ i 1)))))))
+
+; The mutants that are in it, for switched.slarp: a line for each, with its number and its name.
+(sig write-list (Fn [(Ref (Array Mutant)) (Ref (Array Variant))] Unit))
+(defn write-list [mutants variants]
+  (let [lines (str "") last 0]
+    (do (foreach [variant variants]
+          (let [number @(Variant.mutant variant)]
+            (when (/= number last)
+              (do (set! last number)
+                  (set! lines (join &[lines (Int.to-string number) (str "\t") @(Mutant.name (Array.nth mutants (- number 1))) (str "\n")]))))))
+        (write-text &(str "build/run-mutants/list.txt") &lines))))
+
+; ------------------------------------------------------------ all of them
+
+(defn report [result name detail] (say (join &[(str result) (str " ") @name (str " ") @detail])))
+
+(defn compile-switched []
+  (do (cmd "./slarp mlir tests/switched.slarp")
+      (capture &(str "/dev/null") &(str "build/run-mutants/errors.txt") only-stderr)))
+
+; The mutants of these that make a compiler: one that does not has to go, or there is no program at all.
+; Tries them all at once, and only looks for which it is if that fails.
+(sig working (Fn [(Ref (Array Source)) (Ref (Array Mutant)) (Ref (Array Variant)) Int Int] (Array Variant)))
+(defn working [sources mutants variants low high]
+  (let [these (Array.filter variants (fn [v] (and (>= @(Variant.mutant v) low) (< @(Variant.mutant v) high))))]
+    (if (= (Array.length &these) 0)
+      these
+      (do (write-switched sources &(functions-of &these) &these)
+          (let [out (compile-switched) middle (/ (+ low high) 2)]
+            (cond (= @(Output.code &out) 0) these
+                  (= (- high low) 1)
+                  (do (report "broken  " (Mutant.name (Array.nth mutants (- low 1))) (Output.text &out))
+                      [])
+                  (Array.reduce &(working sources mutants variants middle high) (working sources mutants variants low middle)
+                    (fn [all v] (Array.push-back all @v)))))))))
 
 (sig main (Fn [Int (Ptr (Ptr Byte))] Int))
 (defn main [argc argv]
   (let [part (str (if (> (cmd-int argc) 1) (Pointer.get argv 1) ""))
-        named (read-mutants &part)
-        count (Array.length &named)
-        jobs (job-count)]
-    (do (assert (> count 0) "no mutant is called that")
+        mutants (read-mutants &part)
+        sources (read-sources)
+        variants (the (Array Variant) []) stale 0 i 0]
+    (do (assert (> (Array.length &mutants) 0) "no mutant is called that")
+        (while (< i (Array.length &mutants))
+          (do (match (variants-of (Array.nth &mutants i) (+ i 1) &sources)
+                (Result.Ok all) (set! variants (Array.reduce &all variants (fn [all v] (Array.push-back all @v))))
+                (Result.Err why) (do (report "stale   " (Mutant.name (Array.nth &mutants i)) &why) (set! stale (+ stale 1))))
+              (set! i (+ i 1))))
         (fresh-directory "build/run-mutants")
-        (cmd "mkdir -p build/mutant-memory") (cmd-wait (cmd-start 0 1 2))
-        (set! cmd-timeout 120)
-        (os-setenv "JOBS" "2" 1) ; for the tests of each mutant
-        (let [known (control-passed)
-              mutants (if known
-                        named
-                        (Array.reduce &named [(Mutant.init (str "control") [])]
-                          (fn [all mutant] (Array.push-back all @mutant))))
-              mine @&mutants
-              sources (read-sources)
-              codes (fork-map (Array.length &mutants) jobs
-                      (fn [i]
-                        (let [mutant (Array.nth &mine i) result (try-mutant mutant i &sources)]
-                          (cond (and (not known) (= i 0))
-                                (if (= result passed) 0
-                                  (do (say (str "control failed: the unmodified compiler does not pass the tests"))
-                                      not-killed))
-                                (= result passed) (report "SURVIVED" (Mutant.name mutant) &(str ""))
-                                result))))
-              failed (count-failures &codes)
-              alive (- failed (if (or known (= @(Array.nth &codes 0) 0)) 0 1))]
-          (do (when (and (not known) (= @(Array.nth &codes 0) 0))
-                (do (cmd "mv build/mutant-control.new build/mutant-control")
-                    (cmd-wait (cmd-start 0 1 2))
-                    ()))
-              (say (join &[(str (if (= failed 0) "ok: " "FAILED: ")) (Int.to-string (- count alive))
-                           (str " of ") (Int.to-string count) (str " mutants killed")]))
-              (if (= failed 0) 0 1))))))
+        (cmd "cp -R src build/run-mutants/src") (cmd-wait (cmd-start 0 1 2))
+        ; Without any mutant first: a mistake in switched.slarp would be in each of them.
+        (let [out (compile-switched)] (when (/= @(Output.code &out) 0) (do (say @(Output.text &out)) (exit 1))))
+        (let [works (working &sources &mutants &variants 1 (+ (Array.length &mutants) 1))]
+          (do (write-switched &sources &(functions-of &works) &works)
+              (write-list &mutants &works)
+              (cmd "./slarp com tests/switched.slarp -o build/run-mutants/switched")
+              (assert (= (cmd-wait (cmd-start 0 1 2)) 0) "cannot compile the broken compilers")
+              (cmd "build/run-mutants/switched") (arg &(Int.to-string (Array.length &mutants)))
+              (cmd-wait (cmd-start 0 1 2)))))))

@@ -7,6 +7,10 @@ change survives, no test covers that rule.
 The `-` lines have to be in the source exactly once, from the first character to the last. They
 can start halfway a line. If the source changes under an entry, the entry is stale: update it.
 
+A `diff` has to stay inside one function, because all broken compilers are one program: each function is in there once for
+every change to it. A mutant that changes two functions has two `diff` blocks. The top of
+[`mutants.slarp`](mutants.slarp) says how that works.
+
 ## Without inference
 
 Inference finds most type errors too and reports what `gen` misses. Breaking a rule of `gen` only
@@ -720,20 +724,6 @@ Also without inference.
 -            (die-sym inf-line
 +          (when false
 +            (die-sym inf-line
-```
-
-## data: managed by a field
-
-```diff
--(when (managed ft) (Pointer.set! type-managed t true))
-+()
-```
-
-## data: overlaps by a field
-
-```diff
--(or (= (ty-kind t) ty-sum) (overlaps ft))
-+(= (ty-kind t) ty-sum)
 ```
 
 ## numeric: digits
@@ -3184,11 +3174,7 @@ Also without inference.
 
 ```diff
 -(set! n (ns-outer off n)))))))
--
--  ; Top-level form f
 +(set! n 0))))))
-+
-+  ; Top-level form f
 ```
 
 ## safe: a module around one of trusted code
@@ -3588,12 +3574,10 @@ Also without inference.
 ## show: only if the module is sealed
 
 ```diff
--          found)))
--
--  (sig emit-show-data
-+          (> (Pointer.get ns-private s) 0))))
-+
-+  (sig emit-show-data
+-(let [s (ty-arg t) i 0 found false]
+-      (do (when (> (Pointer.get ns-private s) 0)
++(let [s (ty-arg t) i 0 found (> (Pointer.get ns-private s) 0)]
++      (do (when (> (Pointer.get ns-private s) 0)
 ```
 
 ## show: only what is private there
