@@ -62,10 +62,25 @@ jobs:
       - name: Make some programs for a closer look
         run: |
           mkdir probes
-          for p in windows/probe windows/system windows/links stopped bounds-high basics numbers std fails; do
-            ./slarp com tests/$p.slarp --target windows-x64 -o probes/$(basename $p).exe || true
-          done
-          ./slarp com tests/windows/library.slarp --target windows-x64 --library -o probes/library.dll
+          for p in windows/probe bounds-high basics; do ./slarp com tests/$p.slarp --target windows-x64 -o probes/$(basename $p).exe; done
+          echo '(defn main [] 7)' > least.slarp
+          ./slarp com least.slarp --target windows-x64 -o probes/least.exe
+          python3 - <<'END'
+          import struct
+          b = open('probes/least.exe', 'rb').read()
+          o = struct.unpack_from('<I', b, 60)[0] + 24
+          def but(name, *changes):
+              c = bytearray(b)
+              for at, new in changes: c[o + at:o + at + len(new)] = new
+              open('probes/least-' + name + '.exe', 'wb').write(c)
+          but('fixed', (70, struct.pack('<H', 0x100)))
+          but('low-entropy', (70, struct.pack('<H', 0x140)))
+          but('no-manifest', (112 + 16, bytes(8)))
+          but('no-iat', (112 + 96, bytes(8)))
+          but('large-commit', (80, struct.pack('<Q', 0x100000)))
+          but('one-mb-stack', (72, struct.pack('<Q', 0x100000)))
+          but('fixed-no-manifest', (70, struct.pack('<H', 0x100)), (112 + 16, bytes(8)))
+          END
       - uses: actions/upload-artifact@v7
         with:
           name: slarp.exe
@@ -86,16 +101,19 @@ jobs:
         shell: bash
         run: |
           set +e
-          mkdir -p build/windows; cp probes/library.dll build/windows/
-          ./probes/probe.exe; echo "probe: $?"
-          for p in basics numbers std bounds-high stopped windows/links; do
-            echo "== $p"; ./probes/$(basename $p).exe > out.txt 2>&1 < /dev/null; echo "exit $?" >> out.txt; diff out.txt tests/$p.out && echo same
-          done
-          echo "== system"; echo "from the input" | ./probes/system.exe > out.txt 2>&1; echo "exit $?" >> out.txt; diff out.txt tests/windows/system.out && echo same
-          for c in check sigs mlir; do ./slarp.exe $c examples/primes.slarp > out.txt 2> err.txt; echo "$c: $?, $(wc -c < out.txt) bytes"; cat err.txt; done
-          ./slarp.exe com examples/primes.slarp -o p.exe; echo "com: $?"; ls -la p.exe; ./p.exe 20; echo "p: $?"
-          ./slarp.exe examples/primes.slarp 20; echo "run: $?"
+          for p in probes/*.exe; do $p > /dev/null 2>&1; echo "$p: $?"; done
+          ls -d "/c/Program Files (x86)/Windows Kits/10/Debuggers/x64/cdb.exe" /c/mingw64/bin/gdb.exe /c/msys64/*/bin/gdb.exe 2>/dev/null
+          cdb="/c/Program Files (x86)/Windows Kits/10/Debuggers/x64/cdb.exe"
+          [ -f "$cdb" ] && MSYS_NO_PATHCONV=1 "$cdb" -g -G -c ".lastevent; r; k 20; u @rip-20 L12; lm; !peb; q" probes\\least.exe
+          gdb=$(ls /c/mingw64/bin/gdb.exe /c/msys64/*/bin/gdb.exe 2>/dev/null | head -1)
+          [ -n "$gdb" ] && "$gdb" -batch -ex run -ex 'info registers' -ex bt -ex 'x/12i $rip-16' -ex 'info sharedlibrary' ./probes/least.exe
           true
+      - name: What Windows wrote down
+        shell: pwsh
+        run: |
+          Start-Sleep 5
+          Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='Application Error'} -MaxEvents 4 -ErrorAction SilentlyContinue | ForEach-Object { $_.Message }
+          exit 0
       - run: .\slarp.exe tests\windows.slarp
   # SlarpOS in an emulated Raspberry Pi 4. QEMU knows that machine since version 9, and Ubuntu 24.04 has 8.
   slarpos:
