@@ -54,8 +54,8 @@ for a C `int`, `Float32` for `float` and `Float64` for `double`.
 
 ## Match the operands
 
-Arithmetic and comparisons take two operands of the same type. Even a small
-literal like `1` has a type of its own.
+Arithmetic and comparisons take two operands of the same type. A literal has a type too:
+`1` is an `Int`.
 
 ```clojure
 (defn main [] (do (+ 2u16 1) 0))

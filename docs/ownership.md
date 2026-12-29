@@ -1,15 +1,15 @@
 # Ownership
 
-Slarp has no garbage collector and you never call `free`. The compiler knows for
-every value when it is no longer needed, and frees it there. One rule makes that
-possible: **memory has one owner**.
+Slarp has no garbage collector and you never call `free`. The compiler works out for
+every value when it is no longer needed, and frees it there. It can do that because of one
+rule: **memory has one owner**.
 
 ## Who owns what
 
 Arrays, function values, and types that contain them are *managed*: they own memory. So is
 a type with a [drop function](#run-code-when-a-value-is-dropped), which owns something else.
-Everything else is plain data, such as an `Int` or a struct of two of them. Plain data
-is copied when you use it, and none of the rules on moving apply. For a
+Everything else is plain data, such as an `Int` or a struct of two of them. Using plain data
+copies it, so the rules on moving do not apply. For a
 [generic type](data-types.md#generic-types) it depends on the arguments: `(Maybe Int)` is
 plain data, `(Maybe (Array Int))` is managed.
 
@@ -18,7 +18,7 @@ its owner goes out of scope, it is freed.
 
 ## Move
 
-Using a managed variable gives it away. The new owner frees it.
+Using a managed variable moves its value to a new owner, which then frees it.
 
 ```clojure
 (include "std.slarp")
@@ -39,12 +39,13 @@ x.slarp:8: error: used after move: xs
 slarp: there may be errors in more functions than these
 ```
 
-The last line is about `eat`: nobody [checked it](errors.md#more-than-one) for the type that only `main` uses it with.
+The last line is there because of `eat`: it is generic, only `main` uses it, and `main` has an error. So the compiler [did not
+check](errors.md#more-than-one) `eat` with that type.
 
 `if` counts too: if one branch moves `xs`, it is gone after both. A loop cannot move a
-variable from outside it, because the second round would have nothing left, unless you
-`set!` it again in the loop. A `set!` gives the variable a new value, and drops the old one if
-there still is one.
+variable from outside it, because the second round would have nothing left. It can if you
+`set!` the variable again in the loop. A `set!` gives a variable a new value, and drops the old one if
+the variable still has it.
 
 ## Borrow
 
@@ -106,15 +107,15 @@ x.slarp:5: error: reference outlives the value it borrows
 
 A local that is itself a reference cannot be `set!`. One that [holds a reference](#hold-a-reference) can.
 
-A function that returns a reference must get it from somewhere. The compiler assumes that
-it may point into *every* argument that can contain such a thing: a `(Ref Int)` may
+If a function returns a reference, the compiler assumes that
+it may point into *every* argument that can contain such a value: a `(Ref Int)` may
 come out of a `(Ref (Array Int))`, but not out of a `(Ref Bool)`.
 
 ## Hold a reference
 
 Structs, sums, arrays and closures can hold references. Use that to look at data from
-several places without copying it. What holds a reference borrows, exactly as the reference
-itself does. You declare no lifetimes for this, and there is no special syntax.
+several places without copying it. A value that holds a reference borrows in the same way as the reference
+itself. You do not declare lifetimes, and there is no special syntax.
 
 ```clojure
 (include "std.slarp")
@@ -159,25 +160,25 @@ x.slarp:7: error: still borrowed: line
 
 The rules that follow from this:
 
-- `@` copies the reference, not what it points to. The copy borrows from the same place, and
-  no longer from what you copied it out of: `@(Array.nth &views 0)` needs the text, not `views`.
-- `set!` can make a variable borrow from something else, but only from what was declared
-  *before* it. So in a `let`, put what you borrow from first. After the `set!` the variable
-  counts as borrowing from both the old and the new.
-- The setters with `!` do not work for a field or element that holds a reference: the owner
-  would not know that it now borrows from somewhere else. Use the version without `!`.
-- Raw memory cannot hold references, so no `static` or `Pointer.set!`.
-- A closure can return a reference that it captured, but not one to what it owns.
+- `@` copies the reference, not the value that it points to. The copy borrows from the same place, and
+  no longer from the value that you copied it out of: `@(Array.nth &views 0)` needs the text, not `views`.
+- `set!` can make a variable borrow from something else, but only from a variable that was declared
+  *before* it. So in a `let`, put the variable that you borrow from first. After the `set!` the variable
+  counts as borrowing from both the old one and the new one.
+- The setters with `!` do not work for a field or element that holds a reference: the compiler
+  would not know that the owner now borrows from somewhere else. Use the version without `!`.
+- Raw memory cannot hold references, so you cannot use `static` or `Pointer.set!` for them.
+- A closure can return a reference that it captured, but not a reference to a value that it owns.
 - The type of a function does not show what it captured. If you pass a reference to a function
-  and get a closure back, or something with a closure in it, the compiler assumes that it
+  and get back a closure, or a value with a closure in it, the compiler assumes that the result
   borrows from what you passed.
-- What borrows from two locals also counts as borrowing from those declared in between.
+- A value that borrows from two locals also counts as borrowing from the locals declared in between.
 
 ### Filter an array of closures
 
-The rule on functions that return closures also holds for an array of them. The result of
-`Array.filter` only has copies in it, but its type has closures, so it counts as
-borrowing from the array that went in. So you cannot replace that array by the result:
+The rule on functions that return closures also holds for an array of closures. The result of
+`Array.filter` contains only copies, but its type has closures in it, so it counts as
+borrowing from the original array. So you cannot replace that array by the result:
 
 ```clojure
 (include "std.slarp")
@@ -195,10 +196,10 @@ borrowing from the array that went in. So you cannot replace that array by the r
 x.slarp:8: error: reference outlives the value it borrows
 ```
 
-The same goes for a function that takes the array and gives back `(Array.filter &xs keep)`. If it is generic, it works for numbers and texts, and
-[`slarp check` warns](functions.md#generic-functions) that it does not for functions.
+The same goes for a function that takes the array and gives back `(Array.filter &xs keep)`. If that function is generic, it works for numbers and texts, and
+[`slarp check` warns](functions.md#generic-functions) that it does not work for functions.
 
-If the old array can stay as it is, give the result a name of its own:
+If the old array can stay as it is, give the result a new name:
 `(let [kept (Array.filter &hooks keep)] ...)`. To replace it, copy the closures yourself. A copy with `@` borrows what the
 closure captured, not the array it was in:
 
@@ -228,8 +229,7 @@ closure captured, not the array it was in:
 ## Copy
 
 `@&xs` makes a deep copy: of an array with all its elements, of a closure with all it
-captured. Copies are never made behind your back. If you see no `@`, nothing that owns
-memory was copied.
+captured. Slarp never copies something that owns memory unless you write an `@`.
 
 ## Change something
 
@@ -238,9 +238,9 @@ memory was copied.
 | A local | `(set! x value)` | Everything, if not borrowed |
 | An array you own | `(set! xs (Array.aset xs i value))` | Every element |
 | A struct you own | `(set! p (Point.set-x p value))` | Every field |
-| A local, but only a part of it | `(replace! (Point.x &p) value)` | Everything, if not borrowed. [It gives you the old one](#take-something-out) |
+| A local, but only a part of it | `(replace! (Point.x &p) value)` | Everything, if not borrowed. [You get the old value back](#take-something-out) |
 | A reference to an array | `(Array.aset! r i value)` | Plain elements, without a sum that has fields or a reference in them |
-| A reference to a struct | `(Point.set-x! r value)` | Plain fields, same |
+| A reference to a struct | `(Point.set-x! r value)` | Plain fields, with the same exceptions |
 
 The versions without `!` take the owner and return it. The versions with `!` work in
 place. Several references may point to the same place, so the versions with `!` do not take a value with
@@ -249,13 +249,13 @@ an `Int` into a pointer while another reference still points to it.
 
 For the same reason, `set!` of a local that holds such a sum, or a reference, counts as
 replacing it.
-A reference to other plain data just sees the new value.
+A reference to other plain data sees the new value.
 
 ### Take something out
 
-A value that owns memory is always somewhere, so you cannot move it out of a struct or an array and leave a hole.
-`(replace! place value)` puts another one there, and gives you what was there. Nothing is copied, and nothing is dropped
-unless you drop it:
+You cannot move a value that owns memory out of a struct or an array, because that would leave a hole.
+`(replace! place value)` puts another value in its place, and gives you the old one. It copies nothing and drops
+nothing:
 
 ```clojure
 (include "std.slarp")
@@ -276,9 +276,9 @@ unless you drop it:
 
 - The place is a field or an element of a local, as deep as you like. Write it with the getters of fields and `Array.nth`,
   with `&` in front of the local, and no other function in between.
-- `replace!` is a `set!` for a part of that local, so the same rules apply: nobody may be [looking into it](#borrow), a parameter or a captured
-  value does not change, and a new reference has to be to something older.
-- A place that may be empty is a `Maybe`, or a sum of your own with a variant for that.
+- `replace!` is a `set!` for a part of that local, so the same rules apply: nothing may [borrow from the local](#borrow), you cannot change a parameter or a captured
+  value, and a new reference has to point to something that was declared before the local.
+- For a place that may be empty, use a `Maybe`, or your own sum with a variant for that.
 
 ## Run code when a value is dropped
 
@@ -320,9 +320,9 @@ value is dropped:
 - At the end of its scope. The newest variable goes first.
 - When `set!`, `Array.aset` or a setter such as `Pair.set-first` replaces it. After a `replace!` the old value is yours, and is dropped when you
   are done with it.
-- With the array, struct, sum or closure that it is in. The outside goes first: the function of
-  a value runs before its fields are dropped. Fields, elements and captures go in order.
-- At the end of its step in a `do`, if nobody keeps it.
+- With the array, struct, sum or closure that it is in. The drop function of the outer
+  value runs first, and then its fields are dropped. Fields, elements and captures go in order.
+- At the end of its step in a `do`, if nothing keeps it.
 
 It does not run for a variable that was moved out: the new owner drops the value. To drop something early, give
 it to a function that does nothing with it, as `send` does.
@@ -333,15 +333,15 @@ A type with a drop function has these rules:
   dropped. Lend it, or move it. A `(Ref File)` can be copied as before.
 - `match` cannot take a managed field out of a sum that has a drop function: use `match-ref`. A
   `match` that names plain fields only is fine, and drops the value when it is done.
-- `implement` stands in the [module](modules.md) of the `deftype`, or in one inside it. If the
-  type is in no module, it stands in the same file. A type has at most one.
-- The type is one that you made with `deftype`. For a [generic type](data-types.md#generic-types)
+- Put the `implement` in the [module](modules.md) of the `deftype`, or in a module inside it. If the
+  type is in no module, put it in the same file. A type has at most one drop function.
+- Only a type that you made with `deftype` can have one. For a [generic type](data-types.md#generic-types)
   the function has to work for all arguments, so it takes a `(Ref (Box a))`. It is compiled for each type
   that `Box` is used with.
 - [C](c.md#call-a-c-function) cannot take or return such a value. A reference to it is fine.
 
-The value may hold a reference, and its drop function may look at that. So what it refers
-to stays borrowed until the value is certainly gone. Moving it in one branch is not enough:
+If the value holds a reference, its drop function may use it. So the variable that it refers
+to stays borrowed until the value is gone in every branch. Moving the value in one branch is not enough:
 
 ```clojure
 (include "std.slarp")
@@ -386,24 +386,24 @@ can be copied. The error says which one it is:
 x.slarp:10: error: cannot copy (Fn [] Int), as x.slarp:9 makes a (Fn [] Int) that holds File, which has a drop function
 ```
 
-A program that stops halfway drops nothing. Slarp does not unwind: after `exit`, a `panic`, a
+A program that stops halfway drops nothing: after `exit`, a `panic`, a
 failed `assert` or a trap such as an index outside an array, no drop function runs. The
-system takes back memory and closes files. What the system does not know of, such as a temporary file, stays.
+system takes back memory and closes files, but it does not clean up things such as a temporary file.
 
-A drop function that makes a new value of its own type drops that one too, and so never ends.
+A drop function that makes a new value of its own type never ends, because it has to drop that value too.
 
 ## When the compiler says no
 
 | Message | Ask yourself | Usual fix |
 | --- | --- | --- |
 | `used after move` | Did the first use need to own it? | Pass `&x` there, and let the function take a reference |
-| | Do both really need one? | `@&x` for the first |
-| `moved in a loop` | Same, for every round | `&x`, or `set!` a new value in the loop |
+| | Do both need their own value? | `@&x` for the first |
+| `moved in a loop` | The same questions, for every round | `&x`, or `set!` a new value in the loop |
 | `still borrowed` | Is the reference still needed? | End its `let` first, or copy what you need: `@(Array.nth &xs 0)` |
 | `reference outlives the value it borrows` | Who should own the result? | Return the value, not a reference |
 | | Was it a `set!`? | Declare what you borrow from before the variable |
 | | Of an array of closures, by a function that got it? | [Copy them in a loop](#filter-an-array-of-closures) |
-| `cannot move out of a closure` | Can it be called again? | `@&x`, so the closure keeps its own |
+| `cannot move out of a closure` | Can the closure be called again? | `@&x`, so the closure keeps its own value |
 | `cannot be replaced in place` | | Use the version without `!` on the owner, or `replace!` if that is a local |
 | `cannot copy` | Do both need to own it? | Lend it with `&`, or move it. [It has a drop function](#run-code-when-a-value-is-dropped) |
 | `cannot take apart what has a drop function` | | `match-ref` |
@@ -415,6 +415,6 @@ arrays, references, locals, `if`, `while`, `set!` and one kind of [vector](vecto
 the checks never uses freed memory or frees twice. It also says that `Intx2.load` only reads elements that are there. `./nob.slarp lean` compares the compiler to
 that model on thousands of random programs.
 
-Writing through a reference, as `Array.aset!` and `store!` do, data types, closures, references inside them, generic functions, raw pointers and drop functions
-are not in the model. Those rest on tests. So the proof does not say that a drop function runs exactly
-once, or that it never looks at what is gone.
+The model does not have writing through a reference, as `Array.aset!` and `store!` do, data types, closures, references inside them, generic
+functions, raw pointers or drop functions. Only tests check those. So the proof does not say that a drop function runs exactly once, or that it never
+uses a value that was freed.

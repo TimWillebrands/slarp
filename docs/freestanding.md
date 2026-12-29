@@ -1,21 +1,21 @@
 # Without an operating system
 
-A kernel, a boot loader or the program of a device has nothing under it: nobody calls `main`, and
-there is no libc. Slarp has no runtime, so such a program has to supply only a few things itself. This
-page lists them, and shows how to write such a program in Slarp.
+A kernel, a boot loader or the program of a device runs without a system: nobody calls `main`, and
+there is no libc. In Slarp such a program has to supply only a few functions itself. This
+page lists them, and shows how to write such a program.
 
-Slarp makes an ordinary program unless you say otherwise. What is here also works in an ordinary program,
+The forms in the next table also work in an ordinary program,
 for example for a driver, or for a function that a C library calls.
 
 ## The three things
 
 | You need to | Write | More |
 | --- | --- | --- |
-| Read and write a register of a device | `(Pointer.get-volatile p i)` `(Pointer.set-volatile! p i value)` | [Volatile](c.md#volatile) |
-| Be called by something that is not Slarp | `(export tick "timer_tick")` | [Export](c.md#export-a-function) |
-| Execute an instruction that Slarp has no word for | `(asm "wfi")` | [Instructions](c.md#instructions) |
+| Read and write a register of a device | `(Pointer.get-volatile p i)` `(Pointer.set-volatile! p i value)` | [Volatile](memory.md#volatile) |
+| Let C or assembler call a function | `(export tick "timer_tick")` | [Export](c.md#export-a-function) |
+| Execute an instruction that Slarp has no word for | `(asm "wfi")` | [Instructions](memory.md#instructions) |
 
-Memory at a fixed address is a [pointer](c.md#raw-memory): `(Pointer.at UInt32 0x09000000)`.
+Memory at a fixed address is a [pointer](memory.md#raw-memory): `(Pointer.at UInt32 0x09000000)`.
 
 ## A whole one
 
@@ -80,11 +80,11 @@ _start:
 (export kernel-main "kernel_main")
 ```
 
-- The instructions at the top are [outside any function](c.md#outside-a-function), because a function needs a stack and there is none yet.
+- The instructions at the top are [outside any function](memory.md#outside-a-function), because a function needs a stack and there is none yet.
 - `print` calls `write`, which here is a function of the program itself. `core.slarp` registers it, and
   the program exports it [with the same type](c.md#export-a-function).
-- `exit` may not return: after a failed `assert` the program would go on.
-- There is no `main`, and nothing asks for one.
+- `exit` may not return, because the program would go on after a failed `assert`.
+- The program needs no `main`.
 
 ## An image
 
@@ -108,26 +108,28 @@ there: the image is linked for that address, and the firmware [may choose anothe
   tell them apart.
 - After that comes `.bss`, with every `static`. It is not in the image, so that memory can hold anything at the start: clear it from
   `__bss_start` to `__bss_end`. After `__image_end` the memory is yours.
-- An address that is not aligned is an error until the MMU is on. For numbers and pointers the compiler makes none, but with `Pointer.at` you can. A vector [needs more](#floats-and-vectors).
+- Using an address that is not aligned is an error until the MMU is on. The compiler aligns numbers and pointers, but with `Pointer.at` you can make
+  an address that is not. A vector [needs more](#floats-and-vectors).
 - The registers for floats can be off when the machine starts. [Turn them on](#floats-and-vectors) before the first float or vector.
 
 [`slarpos/`](../slarpos) has a larger kernel. Programs for that system are made with `--target slarpos`.
 
 ### Floats and vectors
 
-Floats and [vectors](vectors.md) share their registers, and the code uses those for nothing else. QEMU starts the kernel above with them on. A real machine
-does not promise that, so do it yourself. `CurrentEL`, which the example prints, says which line you need:
+Floats and [vectors](vectors.md) share their registers, and the compiler uses those for nothing else. QEMU starts the kernel above with these registers on. A real machine
+may not, so turn them on yourself. `CurrentEL`, which the example prints, says which line you need:
 
 | Level | Turn them on |
 | --- | --- |
 | 2 | `(asm "msr cptr_el2, $0\n\tisb" "r" 0x33ff)` |
 | 1 | `(asm "msr cpacr_el1, $0\n\tisb" "r" 0x300000)` |
 
-Until the MMU is on, a vector has to be at a multiple of 16. At any other address the processor stops with an alignment fault. So use only vectors in a
-`(static Float32x4 n 16)` before that. One in a struct [starts at a multiple of 8](data-types.md#layout), one in an array is where your `alloc` put it, and `load` and `store!`
-take any index.
+Until the MMU is on, a vector has to be at a multiple of 16. At any other address the processor stops with an alignment fault. So use only vectors in
+a `(static Float32x4 n 16)` before that. A vector in a struct [starts at a multiple of 8](data-types.md#layout), one in an array is where your `alloc`
+put it, and `load` and `store!` take any index.
 
-`core.slarp` works from the start: it has no vectors, and only `print-float` has a float. It compares and searches strings eight bytes at a time, always at a multiple of 8.
+`core.slarp` works from the start: it has no vectors, and only `print-float` has a float. It compares and searches strings eight bytes at a time,
+always at a multiple of 8.
 
 ## Another machine
 
@@ -138,15 +140,15 @@ There is no such image for [an x86-64](os.md#open-questions) yet.
 
 ## What it wants from outside
 
-`slarp com --target pi4` names what is missing. The table has what that is. The program
-includes `core.slarp` and has its own [allocator](c.md#your-own-allocator). `tests/outside.slarp` checks most of it.
+`slarp com --target pi4` lists the functions that are missing. This table says which ones you can expect, for a program that
+includes `core.slarp` and has its own [allocator](memory.md#your-own-allocator). `tests/outside.slarp` checks most of it.
 
 | What the program does | Symbols |
 | --- | --- |
 | Arithmetic, vectors, structs, sums, `match`, closures, volatile access, `asm` | none |
-| `main` | none. It is a function that C startup code calls, and here nobody does |
+| `main` | none. C startup code would call it, and here there is none |
 | `Array.nth` and the check of its bounds | none. A bad index executes [`brk #0x5501`](#when-it-stops) |
-| An array that grows, and so most of what makes a `String` | `memcpy` |
+| An array that grows, and so most functions that make a `String` | `memcpy` |
 | A copy of an array, as `@xs` makes | `memcpy` |
 | A struct or sum of more than 64 numbers and pointers, counting those inside it | `memcpy` |
 | `panic`, `assert` | `write`, `exit` |
@@ -168,22 +170,22 @@ So a kernel supplies these, depending on what it uses:
 
 ### When it stops
 
-Slarp stops a program with an instruction. On macOS, Linux and Windows it first says [why and on which line](errors.md#when-it-runs). An image
-for `pi4`, a program for SlarpOS and what `slarp asm` gives have no message in them, as nobody may be there to read it. On an x86-64 the
+Slarp stops a program with an instruction. On macOS, Linux and Windows the program first says [why and on which line](errors.md#when-it-runs). An image
+for `pi4`, a program for SlarpOS and the output of `slarp asm` have no such message, because there may be nobody to read it. On an x86-64 the
 instruction is always `int3`. On aarch64 each reason has its own: `brk` with a number, which is then in the lowest 16 bits of `esr_el1`, or `esr_el2`:
 
 | Instruction | Because of |
 | --- | --- |
 | `brk #0x5501` | An index outside an array |
 | `brk #0x5502` | No memory: `alloc` gave a null pointer |
-| `brk #0x5503` | A division by 0, or in [safe code](safe-code.md) of the smallest number by -1 |
-| `brk #0x5504` | A place that the program should never reach, according to the compiler |
+| `brk #0x5503` | A division by 0, or in [safe code](safe-code.md) a division of the smallest number by -1 |
+| `brk #0x5504` | The program reached a place that the compiler takes to be unreachable |
 
 `elr_el1` has the address of the instruction. [SlarpOS](../slarpos) turns these into messages.
 
 ### memcpy
 
-It is an ordinary function in Slarp. A loop is never turned into a call, so it cannot end up calling itself:
+You can write `memcpy` as an ordinary function in Slarp. Slarp never turns a loop into a call, so it cannot end up calling itself:
 
 ```clojure
 (sig copy (Fn [(Ptr Byte) (Ptr Byte) Int] (Ptr Byte)))
@@ -194,32 +196,32 @@ It is an ordinary function in Slarp. A loop is never turned into a call, so it c
 (export copy "memcpy")
 ```
 
-[`runtime/memory.slarp`](../runtime/memory.slarp) has a faster one that copies words, and an allocator. The kernel of SlarpOS uses both.
+[`runtime/memory.slarp`](../runtime/memory.slarp) has a faster `memcpy` that copies words, and an allocator. The kernel of SlarpOS uses both.
 
 ## Interrupts
 
-An interrupt handler is not called as a C function is: it may not change any register. So the
-handler that the vector table points to is a few lines of assembler that save the registers, call
-your exported function, put the registers back and end in `eret`. The handler and the rest of the program share data through
+Unlike a C function, an interrupt handler may not change any register. So the
+handler that the vector table points to has to be a few lines of assembler that save the registers, call
+your exported function, restore the registers and end in `eret`. The handler and the rest of the program share data through
 a `def`, or through memory that both know.
 
 - Read what an interrupt changes with `Pointer.get-volatile`. The compiler may keep a `def`
   in a register in a loop that waits for it, so use a `static`, and read that as volatile.
-- Volatile is about the compiler, not about the processor, which may do things in another
-  order too. Where that matters, put a barrier in between: `(asm "dsb sy")`.
-- Reading, adding and writing is three steps, and an interrupt can come in between. Turn interrupts off around them with
+- Volatile only holds for the compiler. The processor may still change the
+  order. Where that matters, put a barrier in between: `(asm "dsb sy")`.
+- Reading, adding and writing are three steps, and an interrupt can come in between. Turn interrupts off around them with
   `(asm "msr daifset, #2")` and on again with `(asm "msr daifclr, #2")`.
 
 ## Not there yet
 
 - **A section for a function or a global.** You cannot choose the section for these. You can only choose one for
-  what you write [outside a function](c.md#outside-a-function).
-- **An interrupt calling convention.** That is why a handler needs the assembler above.
+  what you write [outside a function](memory.md#outside-a-function).
+- **An interrupt calling convention.** Until there is one, a handler needs the assembler above.
 - **The address of a symbol such as `__bss_start`.** `register` is only for functions. For the address of `__bss_start`, use
   `(asm "adrp $0, __bss_start\n\tadd $0, $0, :lo12:__bss_start" "=r")`.
 - **Atomic instructions.** With one core, turn interrupts off instead. With more, write the whole loop of
   `ldaxr` and `stlxr` in one `asm`.
-- **A library without a system.** `core.slarp` registers `open` and `creat`. That costs nothing if you do not use them, but they have
-  no place in a kernel.
+- **A library without a system.** `core.slarp` registers `open` and `creat`, which a kernel does not have. If you do not use them, they do not end up in the
+  image.
 
-The example was only run in QEMU. The tests run [SlarpOS](../slarpos) there, and that also [ran on a real Raspberry Pi 4](os.md#on-a-real-raspberry-pi-4).
+We ran the example only in QEMU. The tests run [SlarpOS](../slarpos) there, and that also [ran on a real Raspberry Pi 4](os.md#on-a-real-raspberry-pi-4).

@@ -2,9 +2,9 @@
 
 | Guide | Include from the repository root |
 | --- | --- |
-| [Jolt](../docs/jolt.md) — a ball that falls on a floor | `(include "jolt/jolt.slarp")` |
+| [Jolt](../docs/jolt.md): a ball that falls on a floor | `(include "jolt/jolt.slarp")` |
 
-The guide has the types, the names, who frees what and callbacks.
+The guide explains the types, the names, who frees what and callbacks.
 
 ## Run the example
 
@@ -22,14 +22,14 @@ With the [build prerequisites](../docs/jolt.md#build-once), run these from the r
 ## Regenerate
 
 After the build, run `./slarp jolt/generate.slarp` with Clang available. It reads `joltc.h` and writes [jolt.slarp](jolt.slarp).
-Expect 1351 functions and `ok: 84 struct sizes`. What it cannot take from the header is in [jolt-values.slarp](jolt-values.slarp).
+Expect 1351 functions and `ok: 84 struct sizes`. [jolt-values.slarp](jolt-values.slarp) has the parts that the generator cannot take from the header.
 Rerun the tests and the example above.
 
-The bindings give C the address of a struct with [`Pointer.to`](../docs/c.md#raw-memory), so they are for every system that Slarp makes programs for and that can load a library.
-SlarpOS and WebAssembly cannot. Two things differ:
+The bindings give C the address of a struct with [`Pointer.to`](../docs/memory.md#raw-memory), so they work on every system that Slarp makes programs
+for and that can load a library. SlarpOS and WebAssembly cannot load one. Two things differ between systems:
 
 - On arm64 macOS, C packs small arguments on the stack closer together than `Pointer.call` does. The generator stops if a function has such arguments. Today none has.
-- `DrawUnitSphere` takes a struct by value. That goes on the stack on an x86-64, but not on Windows. The program asks the system which it is.
+- `DrawUnitSphere` takes a struct by value. On an x86-64 that goes on the stack, but not on Windows. The program checks at run time which system it is on.
 
 | System | Tests and example ran on |
 | --- | --- |

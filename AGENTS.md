@@ -1,13 +1,13 @@
 # Slarp
 
 Read `README.md` for the layout. Before you write Slarp, read `docs/cheatsheet.md`: it is not Carp or Clojure.
-Before you change the compiler, read `docs/compiler.md`. Other topics are listed in `docs/README.md`.
-Slarp is meant for an operating system. `.agents/northstar.md` says where that goes and what the design is now.
+Before you change the compiler, read `docs/compiler.md` and the page that it names for your part. Other topics are listed in `docs/README.md`.
+Slarp is meant for an operating system. `.agents/northstar.md` has the goal and the current design.
 
 ## Check your work
 
 - Use the loop of `docs/start.md#the-loop` while you write: `./slarp check`, `sigs`, `eval`, `test` on one file.
-- Run a program that uses what you changed. Look at its output and exit code.
+- Run a program that uses your change. Look at its output and exit code.
 - Follow `.agents/skills/verify-slarp/SKILL.md` to run the checks, add cases or judge a failure. CI runs all of them on every push.
 
 ## Rules

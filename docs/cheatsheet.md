@@ -1,7 +1,7 @@
 # Cheat sheet
 
-The whole language in one program, then what goes wrong most. Slarp looks like
-Clojure and thinks like Carp, but it is neither: habits from both will mislead you.
+The whole language in one program, and then the most common mistakes. Slarp looks like
+Clojure and has the memory rules of Carp, but habits from both will mislead you.
 
 ## Everything at once
 
@@ -80,8 +80,8 @@ Clojure and thinks like Carp, but it is neither: habits from both will mislead y
 
 [Modules](modules.md) and [Macros](macros.md) have the rules.
 
-`(include-safe "plugin.slarp")` includes a file you do not trust. That code cannot use C or raw pointers, cannot get into your
-modules, and can reach [nothing of the outside world](safe-code.md), except that it can print. What it may use, it gets as a value:
+`(include-safe "plugin.slarp")` includes a file you do not trust. That code cannot use C or raw pointers, cannot open your
+modules, and can do [nothing in the outside world](safe-code.md) except print. You pass it what else it may use, as a value:
 
 ```clojure
 (include "std.slarp")
@@ -109,9 +109,9 @@ function of yours. `(offer f)` in trusted code allows `f`.
 ## Drop functions
 
 `(implement drop File File.close)` calls `File.close`, a `(Fn [(Ref File)] Unit)`, once for every `File`
-that is dropped: at the end of its scope, when it is replaced, or together with what it is in. The call does not
-happen for a variable that was moved, and not after `exit` or `panic`. The `implement` stands next to the `deftype`. A `File`, and
-what holds one, cannot be copied with `@`. [More](ownership.md#run-code-when-a-value-is-dropped).
+that is dropped: at the end of its scope, when it is replaced, or together with the value that holds it. The call does not
+happen for a variable that was moved, nor after `exit` or `panic`. Put the `implement` next to the `deftype`. You cannot copy a `File`, or
+a value that holds one, with `@`. [Read more](ownership.md#run-code-when-a-value-is-dropped).
 
 ## Numbers
 
@@ -166,44 +166,44 @@ false
       (asm "add $0, $1, #1" "=r,r" -1)))   ; an Int in, an Int out
 ```
 
-[C and raw memory](c.md) has the rules, [Without an operating system](freestanding.md) the rest.
+For the rules, see [C](c.md) and [Raw memory and instructions](memory.md). For a program without a system, see [Without an operating system](freestanding.md).
 
-## What trips you up
+## Common mistakes
 
 | You write | It should be | Because |
 | --- | --- | --- |
 | `(+ a b c)` | `(+ a (+ b c))` | Operators take two arguments. So do `and` and `or` |
 | `(let [x 1] (f x) x)` | `(let [x 1] (do (f x) x))` | A body is one expression, also in `defn`, `fn`, `when` and `while` |
 | `(if c x)` | `(when c x)` | `if` always has two branches. `when` returns `()` |
-| `(cond a 1 :else 2)` | `(cond a 1 2)` | The default is just the last expression |
+| `(cond a 1 :else 2)` | `(cond a 1 2)` | The default is the last expression |
 | `(Array.each xs f)` | `(Array.each &xs f)` | It wants a reference. The compiler says `expected (Ref ...)` |
 | `(fn [x] (+ x 1))` in `Array.map` | `(fn [x] (+ @x 1))` | Elements arrive as references |
 | `(set! n (+ n 1))` in a `fn` | `Array.reduce`, or a loop | A closure has its own copy, and cannot change it |
 | `(fn [] (Array.length &xs))`, and then `xs` | `(let [r &xs] (fn [] (Array.length r)))` | The first moves `xs` into the closure, the second [borrows](ownership.md#hold-a-reference) |
-| `(let [v (view &a) b ...] (set! v (view &b)))` | Declare `b` before `v` | A variable can only borrow from what is older |
+| `(let [v (view &a) b ...] (set! v (view &b)))` | Declare `b` before `v` | A variable can only borrow from one that was declared before it |
 | `(View.set-text! &v r)` | `(set! v (View.set-text v r))` | No setter with `!` for a field that is a reference |
 | `(Array.push-back xs 4)` | `(set! xs (Array.push-back xs 4))` | It takes the array and gives it back |
 | `(match &s ...)` | `(match-ref &s ...)` | `match` takes a value apart |
-| `Maybe.Nothing` | `(Maybe.Nothing)` | A variant without fields is still made by a call |
-| `(let [m (Maybe.Nothing)] ...)` | `(the (Maybe Int) (Maybe.Nothing))` | Only if nothing else says what could be in it, as for `[]` |
+| `Maybe.Nothing` | `(Maybe.Nothing)` | You make a variant without fields with a call too |
+| `(let [m (Maybe.Nothing)] ...)` | `(the (Maybe Int) (Maybe.Nothing))` | Only needed if nothing else tells the type of what could be in it. The same goes for `[]` |
 | `(deftype Node [next (Maybe Node)])` | `(deftype Node [next (Array Node)])` | A `Maybe` holds its value directly, so `Node` would be infinitely large |
 | `(sig f (Fn [Maybe] Int))` | `(sig f (Fn [(Maybe a)] Int))` | A generic type needs its arguments |
 | `(return (Result.Err e))`, or an exception | `(try [x (f)] body)` | Nothing returns early. `try` writes the `match` that passes an `Err` on |
 | `(println s)` with a `String` | `(String.print &s)` | A literal is a C string, a `String` is an `(Array Byte)` |
-| `(set! ys (Point.ys p))`, to take it out of a local | `(set! ys (replace! (Point.ys &p) []))` | You cannot leave a hole. [`replace!`](ownership.md#take-something-out) puts `[]` there and gives you the old value, without a copy |
+| `(set! ys (Point.ys p))`, to take it out of a local | `(set! ys (replace! (Point.ys &p) []))` | You cannot move a field out of a local. [`replace!`](ownership.md#take-something-out) puts `[]` in its place and gives you the old value, without a copy |
 | `(set! a 1)` with `a` a parameter | `(let [b a] ...)`, then `set!` `b` | Parameters do not change |
 | `"%d"` or `(str n)` | `(show n)`, `(println-show &x)` | There is no formatting. [`show`](data-types.md#show) gives a value of any type as a `String` |
 | `(show xs)` | `(show &xs)` | Without the `&`, `show` would use up the array. Only a value that owns nothing can go without it, as in `(show 5)` |
 | `(system "ls -l")` | `(run ls -l)`, with `process.slarp` | [A command is a value](library.md#running-programs), and no shell reads it |
-| `(run ls dir)` for the String `dir` | `(run ls @&dir)` | A name in a command is that word. Slarp starts at `@`, `&` or `(` |
+| `(run ls dir)` for the String `dir` | `(run ls @&dir)` | A name in a command is a literal word. Only `@`, `&` and `(` start a Slarp expression |
 | `(read-file "a.txt")` in safe code | `(Files.read files "a.txt")` | Safe code only has [what it is given](library.md#files-and-programs-for-safe-code) |
 | `(= p q)` with pointers | `(Pointer.eq p q)`, `(Pointer.null? p)` | `=` is for numbers and `Bool` |
 | `(- x)` | `(- 0 x)` for `Int`, `(- 0.0 x)` for `Float64` | `-` takes two arguments of the same type |
 | `(+ 2u16 1)` | `(+ 2u16 1u16)` | A plain `1` is an `Int` |
 | `(* v 2)` with `v` a `Float32x4` | `(* v (Float32x4.splat 2f32))` | Both sides are vectors |
-| `(< v w)`, `(if (= v w) ...)` with vectors | `(Float32x4.lt v w)`, `(if (Boolx4.all (Float32x4.eq v w)) ...)` | Each lane has its own answer. `=` and `if` have one |
+| `(< v w)`, `(if (= v w) ...)` with vectors | `(Float32x4.lt v w)`, `(if (Boolx4.all (Float32x4.eq v w)) ...)` | A comparison of vectors gives an answer for each lane. `=` and `if` need one answer |
 | `(Float32x4.lane v i)` | `(Float32x4.store! &xs 0 v)`, then `(Array.nth &xs i)` | The number of a lane is a literal |
-| `(Pointer.get p 0)` in a loop that waits for a device | `(Pointer.get-volatile p 0)` | The compiler reads it once, and then knows the answer |
+| `(Pointer.get p 0)` in a loop that waits for a device | `(Pointer.get-volatile p 0)` | The compiler reads it only once, and reuses the answer |
 | `(export f)` for `(defn f [x] x)` | A `sig` for `f` | C needs one type |
 | `(print-float 1.5f32)` | `(print-float (cast Float64 1.5f32))` | `print-float` takes a `Float64` |
 | `` `(+ x 1) `` in a macro | `` `(+ %x 1) `` | Without `%` it is the name `x`, not the parameter |
@@ -212,27 +212,27 @@ false
 
 ## Not there yet
 
-- Targets with 32-bit addresses. Slarp is tested on arm64 macOS, arm64 Linux, x86-64 Linux and x86-64 Windows, and as [WebAssembly](webassembly.md), where a pointer still takes 8 bytes. It also makes
-  [programs and libraries](start.md#for-another-system) for Macs with an Intel processor
+- Targets with 32-bit addresses. Slarp is tested on arm64 macOS, arm64 Linux, x86-64 Linux and x86-64 Windows, and as [WebAssembly](webassembly.md),
+  where a pointer still takes 8 bytes. It also makes [programs and libraries](commands.md#targets) for Macs with an Intel processor
 - Calling a method on a type you did not name: `Point.x` and `Point.init` are not values,
   wrap them as `(fn [p] ...)`
 
 ## For agents
 
-- Look a name up with `./slarp look x.slarp 'Array.*' Shop.total`, not with `grep`. It searches the file and all it includes, and gives
-  the full name, type, place, comment and [what it reaches](start.md#look): C functions, raw memory. It also takes a file of `modules/`, and one
+- Look a name up with `./slarp look x.slarp 'Array.*' Shop.total`, not with `grep`. It searches the file and everything it includes, and gives
+  the full name, type, place, comment and [what the function reaches](commands.md#look): C functions, raw memory. It also works on a file of `modules/`, and on one
   with an error in it.
 - Work in [the loop](start.md#the-loop): `./slarp check x.slarp` for errors with their fix, `./slarp sigs x.slarp` for the types
   that were inferred, `./slarp eval x.slarp '(f 1)'` to try a function without a `main`, `./slarp test x.slarp` for the
   functions called `test-...`. A test that ends in `(= (f 1) 8)` says `got 7, wanted 8` with its line when it fails.
 - Then run it: `./slarp x.slarp; echo $?`. If you make an executable, keep the `&&` in
   `./slarp com x.slarp -o build/x && build/x`, or a failed compile runs the previous one.
-- One run gives the first error of [each function](errors.md#more-than-one). Repair all of them, then run it again. Read the lines below
-  an error: [they say](errors.md#what-the-compiler-knows) which form is wrong, what was wanted there, and the names that are like yours.
+- One run gives the first error of [each function](errors.md#more-than-one). Fix all of them, then run it again. [The lines below
+  an error](errors.md#what-the-compiler-knows) say which form is wrong, what was wanted there, and which names are like yours.
 - Write `?` for an expression that you do not know yet, as in `(discount ? 10)`. `./slarp check` then gives its type, your
   locals and [what fits](errors.md#holes).
 - Do not guess a library function. `look` finds it, and [Library](library.md) lists all of them.
 - Do not work around an ownership error with `@&` before you read
   [what it means](ownership.md#when-the-compiler-says-no). A copy is right only if you need two values.
-- `./slarp check x.slarp` takes milliseconds. Do it after every change. A `warning:` is about a [generic function](functions.md#generic-functions) that
-  is wrong for a type that nothing uses yet. Repair it, unless its `sig` says more than you mean.
+- `./slarp check x.slarp` takes milliseconds. Do it after every change. A `warning:` means that a [generic function](functions.md#generic-functions)
+  fails for a type that nothing uses yet. Fix the function, or make its `sig` narrower if it promises more than you mean.

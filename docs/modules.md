@@ -30,20 +30,20 @@ everything it defines. Inside the module you leave that prefix out.
 ```
 
 Every [top-level form](syntax.md#top-level) can stand in a module, except `include`.
-A module is nothing more than its prefix:
+A module is only that prefix:
 
 - You can open it again, in the same file or another: a second `(defmodule Geo ...)` adds to it.
 - `(defn Geo.area [p] ...)` at the top level defines a name in `Geo` too, which `Geo` can call
   `area`. But the body of that function is not inside `Geo`: it has to write `Geo.scale` in full, and
   cannot name what is [private](#private) to `Geo`. The [library](library.md) defines
   `Array.map` and `String.append` this way.
-- It has no file of its own. A file can hold many modules, and a module can be spread
+- It is not tied to a file. A file can hold many modules, and a module can be spread
   over files. `include` still decides what is part of the program.
-- It costs nothing. The program is compiled as if you had written every name in full.
+- It does not change the machine code. The compiler treats the program as if you had written every name in full.
 
 ## What a name means
 
-A name is looked up from the place where it is written. The first that exists wins:
+Slarp looks up a name from the place where it is written. The first match wins:
 
 | Step | Where | `scale` inside `Geo.Show` |
 | --- | --- | --- |
@@ -53,13 +53,13 @@ A name is looked up from the place where it is written. The first that exists wi
 | 4 | The top level | `scale` |
 | 5 | A module that is [in use](#use) | |
 
-[Built-in forms](syntax.md#names) such as `if` and `+` are not looked up: they always mean
-the built-in. So do built-in types such as `Int`. Where a type is expected, only the name
-of a type is found. So a module can have a function `a` and still write
+[Built-in forms](syntax.md#names) such as `if` and `+` always mean
+the built-in. So do built-in types such as `Int`. Where a type is expected, Slarp looks only for
+names of types. So a module can have a function `a` and still write
 `(sig first (Fn [(Array a)] a))`. A module that defines its own `not` or `asm` has to call it by the
 full name, `Geo.not`, also inside the module.
 
-A name with a dot works from anywhere, and is looked up the same way: in `Geo`,
+Slarp looks up a name with a dot in the same way: in `Geo`,
 `Show.point` finds `Geo.Show.point`.
 
 ## Use
@@ -89,15 +89,15 @@ warm!
 77
 ```
 
-- At the top level, `use` applies to its whole file, wherever it stands in that file. It does not
+- At the top level, `use` applies to its whole file, also to the lines above it. It does not
   apply to the files that this file includes, nor to the file that includes it.
-- In a `defmodule`, it applies to that `defmodule` only. The name of the module is looked up
+- In a `defmodule`, it applies to that `defmodule` only. Slarp looks up the name of the module
   from there, like any name: in `Geo`, `(use Show)` means `Geo.Show`.
 - A type is a module: `(use Point)` gives you `init`, `x` and `set-x`. So are `Array`,
   `Pointer`, `Int` and `Byte`, with their built-in functions.
 - Your own names come first. With `(use Array)` and your own `length`, `length` is yours.
-- A name that two modules in use both have is rejected: `ambiguous, in more than one used
-  module`. Write the prefix for that one. A [private](#private) name that you cannot use
+- If two modules in use both have a name, using it without the prefix is an error: `ambiguous, in more than one used
+  module`. Write the prefix for that name. A [private](#private) name that you cannot use
   does not count.
 
 ## Private
@@ -123,13 +123,13 @@ constructor, getters and setters of a private type are private as well. A module
 module can use its private names. So can the code that a macro of the module
 [brings along](macros.md#where-a-name-comes-from), wherever that macro is called.
 
-On its own this guards against accidents, not against intent: whoever opens
-`(defmodule Bank ...)` again is inside. [Seal](#sealed) the module to rule that out.
+`private` alone prevents mistakes, but does not keep anybody out: code that opens
+`(defmodule Bank ...)` again is inside the module. [Seal](#sealed) the module to rule that out.
 
 ### Opaque types
 
-A private type cannot be named outside the module, so other code cannot use it in a `sig` or in a type of its own.
-`(opaque Key)` makes that possible. As with `private`, the constructor, variants, getters and setters of `Key` stay in the module, but
+Code outside the module cannot name a private type, so it cannot use it in a `sig` or in its own types.
+`(opaque Key)` allows that. As with `private`, the constructor, variants, getters and setters of `Key` stay in the module, but
 other code can write the name `Key` where a type is expected:
 
 ```clojure
@@ -159,14 +159,14 @@ true
 (Ring <Door.Key> <Door.Key>)
 ```
 
-`opaque` takes one type or more, and stands in the module where the `deftype` is. With [`(sealed)`](#sealed) it also holds for code that opens the module
+`opaque` takes one type or more, and has to be in the same module as the `deftype`. In a [sealed](#sealed) module, nobody can get around it by opening the module
 again. The permissions of an app in [SlarpOS](os.md) are such types.
 
 ## Sealed
 
-`(sealed)` in a `defmodule` closes that module: it holds what stands between those brackets,
-and nothing else. So nobody can open it again to reach what is private. A value that only the module
-can make is then proof that the module gave it to you:
+`(sealed)` in a `defmodule` closes that module: it has only the definitions between those brackets.
+So nobody can open it again to reach what is private. If only the module can make a value of some type,
+having such a value proves that the module gave it to you:
 
 ```clojure
 (include "std.slarp")
@@ -201,38 +201,38 @@ No other code can make a `Key`, or look inside one. Opening the module again doe
 x.slarp:3: error: sealed: Door
 ```
 
-- A name that a macro makes for itself in there, [such as `count#1`](macros.md#at-the-top-level), is
+- A name that a macro generates in the module, [such as `count#1`](macros.md#at-the-top-level), is
   private too.
-- Every other way to put something in the module gives the same error: `(defn Door.steal ...)`,
-  `(deftype Door ...)`, which would bring `Door.init`, or a macro that makes one of these. It
-  does not matter which comes first, or in which file.
+- Every other way to add a definition to the module gives the same error: `(defn Door.steal ...)`,
+  `(deftype Door ...)`, which would add `Door.init`, or a macro that makes one of these. The order
+  of the definitions and the file they are in make no difference.
 - A module inside a sealed module is part of it. The sealed module can open it more than
-  once, and nobody else can: `(defmodule Door.Hinge ...)` is rejected outside.
-- Sealing a module inside another one seals only the inner one. The module around it stays open, and
+  once. Outside it, `(defmodule Door.Hinge ...)` is an error.
+- Sealing a module inside another one seals only the inner one. The outer module stays open, and
   counts as outside: it cannot name what is private in the inner one.
-- A [macro](macros.md#where-a-name-comes-from) of the module still brings private names along. But if
-  it calls what its caller gave it, as `` `(%f secret) `` does, `f` has to be a function, which gets
-  the value of `secret`. A macro is rejected, because it would get the name. So are `set!` and `export`,
-  which take the name as well.
+- A [macro](macros.md#where-a-name-comes-from) of the module can still use private names. But if
+  it calls a parameter, as `` `(%f secret) `` does, `f` has to be a function, which gets
+  the value of `secret`. If the caller passes a macro, or `set!` or `export`, that is an error, because those would get
+  the name itself.
 - A `defndynamic` of the module gives code to the macro that calls it, and that macro can take the
   code apart. So outside the module, the names in that code keep their meaning, except the private ones:
   using one gives the error `private: Door.secret`, also as a piece of a `Symbol.concat`. If the code needs a
-  private name, make the `defndynamic` a macro: what a macro makes goes to the compiler, and to nobody else.
+  private name, make the `defndynamic` a macro: only the compiler sees the code that a macro makes.
 - A macro that the module itself calls writes code in the module, as if you had written it
   there. So inside a sealed module, call only macros you trust.
 
-Sealing does not stop code that goes around the names: a [raw pointer](c.md#raw-memory) reaches
-all memory. For code that you do not trust, use [`include-safe`](safe-code.md) as well, which refuses to make or follow a raw pointer.
+Sealing protects names, not memory: a [raw pointer](memory.md#raw-memory) still reaches
+all memory. For code that you do not trust, use [`include-safe`](safe-code.md) as well. That code cannot make or follow a raw pointer.
 
-[`show`](data-types.md#show) respects this: a type that is private in a sealed module shows as
-`<Door.Key>`, to the module itself as well. Without `(sealed)`, private is about names only, and
-`show` shows what is in a value of a private type to whoever holds it.
+[`show`](data-types.md#show) keeps private types closed too: a type that is private in a sealed module shows as
+`<Door.Key>`, also inside the module. Without `(sealed)`, private is about names only, and
+`show` prints the fields of a private type for anyone who has a value.
 
 ## Offer
 
 `(offer name ...)` lets [safe code](safe-code.md#what-it-can-call), the code of an `include-safe`, call functions that it could not call otherwise. Those are the
 functions that reach the outside world, and those that make a value of a type that is private in a sealed module, with `init`, a variant or a setter such as `set-level`.
-The `offer` stands in the module of the function, or at the top level, where the name is written in full. For all other code it means nothing.
+Put the `offer` in the module of the function, or at the top level with the name in full. It has no effect on other code.
 
 ```clojure
 (include "std.slarp")
@@ -254,7 +254,7 @@ The `offer` stands in the module of the function, or at the top level, where the
 
 `(register puts (Fn [(Ptr Byte)] Int))` in a module `C` defines `C.puts`, and still
 [calls](c.md#call-a-c-function) the C function `puts`. So does `(register C.puts ...)` at the top
-level: if you give no linker name, it is the part after the last dot. For a C function
+level: without a string, the linker name is the part after the last dot. For a C function
 with a dot in its name, write that name as a string.
 
 `(export tick)` in a module `Timer` [lets C call](c.md#export-a-function) `Timer.tick`, as `tick`.

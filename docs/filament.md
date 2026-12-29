@@ -53,15 +53,15 @@ Save this as `sky.slarp` in the repository root, and run `./slarp sky.slarp`.
       0))
 ```
 
-It prints red, green and blue, something like `[234 200 60]`. That is not the orange that went in: Filament takes the
-colours of a scene as light, and develops them like a photo. `View.setColorGrading` changes how.
-What Filament says about the graphics card goes to stderr.
+It prints red, green and blue, something like `[234 200 60]`. These are not the numbers of the orange in the program: Filament treats the
+colours of a scene as light, and converts them to screen colours. `View.setColorGrading` changes that conversion.
+Filament writes messages about the graphics card to stderr.
 
 1. **Load.** Check `(Filament.load-default)` before any other call.
-2. **Make an engine.** It makes everything else. If there is no graphics card that it can use, it is null.
+2. **Make an engine.** The engine makes everything else. It is null if there is no graphics card that Filament can use.
 3. **Describe a scene.** An entity is only a number. Give it a shape with `RenderableManager.Builder`, light with
    `LightManager.Builder` or a place with `TransformManager`, and add it to the scene.
-4. **Draw each frame.** Call `Renderer.render` only when `Renderer.beginFrame` is true. False means that the screen is behind.
+4. **Draw each frame.** Call `Renderer.render` only when `Renderer.beginFrame` is true. If it is false, the screen is behind, and you skip the frame.
 
 ## Show a cube in a window
 
@@ -109,8 +109,8 @@ Take the name from the C++ headers, without `filament::`, `filament::gltfio::`, 
 | `Texture::InternalFormat::RGBA8` | `TextureFormat.RGBA8`, the name of the enum itself. The end of `filament.slarp` lists such other names |
 | `size_t`, `uint8_t`, `float`, `double` | `Int`, `Byte`, `Float32`, `Float64` |
 | `std::chrono` | `Int`, in nanoseconds |
-| Callbacks, `void *` | `(Ptr Byte)`. `(Pointer.null)` is none |
-| A parameter with a default | It has no default here. Give them all |
+| Callbacks, `void *` | `(Ptr Byte)`. Pass `(Pointer.null)` for none |
+| A parameter with a default | There are no defaults here. Pass every parameter |
 | A method that changes a struct | It returns the changed struct |
 
 Functions that share a name in C++ get a suffix here: the type that differs, as in `Engine.destroy-Scene` and
@@ -118,21 +118,21 @@ Functions that share a name in C++ get a suffix here: the type that differs, as 
 `Texture.setImage-region`. `look` with `Filament.Camera.setProjection*` shows them all.
 
 A `LinearToneMapper` is a `ToneMapper`, but its pointer has another type. `(Filament.as Filament.ToneMapper mapper)` is the
-cast. Nothing checks that it is right.
+cast. Nothing checks that the cast is right.
 
 ## Who frees what
 
-These are trusted bindings. Slarp frees a `Builder`, also when you never call `build`. The rest is yours.
+These are trusted bindings. Slarp frees a `Builder`, also when you never call `build`. You free the rest.
 
-- Free what the engine made with the `Engine.destroy-…` for it, and what uses something before that something:
-  an entity, then its material instance, then the material. `Engine.destroy` comes last. It also takes what you forgot.
+- Free each object that the engine made with the `Engine.destroy-…` for its type. Free an object before the objects that it uses:
+  an entity, then its material instance, then the material. `Engine.destroy` comes last. It also frees what you forgot.
 - Filament reads a buffer later, on another thread. `(BufferDescriptor.copy &array)` gives it a copy that it frees.
   `(BufferDescriptor.borrow pointer size)` copies nothing: keep that memory where it is until `Engine.flushAndWait`.
-- Pixels from `Renderer.readPixels` are there after `Engine.flushAndWait`.
+- Call `Engine.flushAndWait` before you use the pixels of `Renderer.readPixels`.
 
-A mistake that Filament notices ends the program, and it says why. Destroying a material that still has an instance is one.
+If Filament notices a mistake, it prints the reason and ends the program. An example is destroying a material that still has an instance.
 
-## Not here
+## Not supported
 
 The end of [`filament.slarp`](../filament/filament.slarp) lists the methods that need a C++ class that Slarp cannot make, such as `Engine::getJobSystem`.
-glTF loading is here, with `AssetLoader` and `ResourceLoader`. `matc` as a library and the viewer of Filament are not.
+The bindings do load glTF, with `AssetLoader` and `ResourceLoader`. They do not have `matc` as a library, or the viewer of Filament.
