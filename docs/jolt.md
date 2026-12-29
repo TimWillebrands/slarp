@@ -100,6 +100,10 @@ The program above ends right away, and leaves this to the system. [The example](
 
 [Export](c.md#export-a-function) a function with the C signature and pass `(Pointer.of touched)`. Collect the functions of a
 listener in its struct, such as `ContactListener_Procs`, with `(Pointer.null)` for those you leave out.
+Give that to `ContactListener.SetProcs`, which copies it.
+
+There is one such table for each type of listener or filter, and not one for each listener. A second `SetProcs` also changes the
+listeners that you have, so call it between steps. To tell listeners apart, give each `Create` a pointer of its own: every callback gets it first.
 
 A contact listener runs on the threads of the job system, more than one at a time. Avoid allocation and unsynchronised
 shared state there. `jolt/test.slarp` has a contact listener, a collector and a debug renderer.
