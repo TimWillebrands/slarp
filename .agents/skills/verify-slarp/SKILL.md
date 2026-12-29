@@ -25,7 +25,8 @@ Step 6 compiles and runs programs in the emulator, so it takes much longer on a 
 and keep it awake, on macOS with `caffeinate -i ./nob.slarp os-test`. While you work, play one session with `./nob.slarp os-test shell`.
 
 CI runs `./nob.slarp` with `test`, `mutants`, `lean`, `docs-test`, `check-bootstrap`, `os-test`, `native-test` and `wasm-test` on arm64 Linux, and `test`, `docs-test` and `native-test` on x86-64 Linux too.
-On Windows it runs `slarp.exe tests/windows.slarp`, with a `slarp.exe` that it made on Linux. That is step 9 without what Wine cannot do.
+On Windows it runs `slarp.exe tests/windows.slarp`, with a `slarp.exe` that it made on Linux. That is step 9 and what Wine cannot do.
+Wine loads programs that Windows refuses, so after a change to `src/native/pe.slarp` or `runtime/windows-*.slarp` only that job says that it works.
 Steps 6, 7, 8 and 9 are for changes to `slarpos/`, `runtime/`, `src/native/`, to the code that the compiler generates, and to `std/`. The back end in `src/native/` reads that code as text.
 If the compiler generates an instruction that it did not generate before, add it in `reader.slarp`.
 After a change to `src/native/` or `runtime/`, try both processors and all systems: `./slarp com x.slarp --target linux-x64` works anywhere, and so does every other target. A program for the other
