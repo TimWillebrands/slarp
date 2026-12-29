@@ -481,7 +481,7 @@ Slarp does not have these yet. [Not there yet](freestanding.md#not-there-yet) ha
 
 ## Without LLVM
 
-Slarp used LLVM first, and now has [a back end of its own](compiler.md#from-mlir-to-a-program), for SlarpOS as well as for macOS, Linux and the image of the
+Slarp used LLVM first, and now has [a back end of its own](compiler.md#from-the-ir-to-a-program), for SlarpOS as well as for macOS, Linux and the image of the
 kernel. It writes the whole file, so no assembler or linker is needed either. That is what lets SlarpOS make itself without another computer.
 
 It learned from LLVM only what helps Slarp. Six programs were timed with each step left out:

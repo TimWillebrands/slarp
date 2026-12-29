@@ -308,7 +308,7 @@ A message of your own, from [`macro-error`](macros.md#deciding), has no fixed te
 | `cannot read` with a file | It does not exist, or is not yours to read |
 | `cannot write to` with a directory | There has to be room for a temporary file in `TMPDIR` or `/tmp` |
 | `cannot find itself` | `slarp` starts itself for each part of the work. On Linux it needs `/proc` for that |
-| `use -o, this is not a .slarp or .mlir file` | Without a known extension to take off, the executable would replace the source |
+| `use -o, this is not a .slarp or .ir file` | Without a known extension to take off, the executable would replace the source |
 | `the targets are macos, macos-x64, macos-universal, linux, linux-x64, windows-x64, slarpos, pi4 and wasm, not` with a name | See [`slarp com --target`](start.md#scripts-and-executables) |
 | `there are no shared libraries for` with a target | [`--library`](c.md#make-a-shared-library) is for Linux, macOS and Windows |
 | `this library exports nothing: see docs/c.md` | Nobody could call anything in it. [Export](c.md#export-a-function) a function |
@@ -329,7 +329,7 @@ A message of your own, from [`macro-error`](macros.md#deciding), has no fixed te
 | `asm outside a function cannot go in assembler text` | It is assembler already. For `slarp asm`, put it in a file of its own |
 | `an address that is not aligned` | An `asm` takes `:lo12:` of a name for a load or store that is wider than the name is aligned. Put `.balign` in front of it |
 | `too much of something in this program` | See [limits](compiler.md#limits) |
-| `this is MLIR, only Slarp can be asked about` with a file | `slarp check`, `sigs`, `look`, `eval` and `test` read the source |
+| `this is IR, only Slarp can be asked about` with a file | `slarp check`, `sigs`, `look`, `eval` and `test` read the source |
 | `nothing here is called` with a pattern | [`slarp look`](start.md#look) wants the full name, or `*` for a part of it. It searches the file and what that includes |
 | `because of this error, some types or what a function reaches can be missing here` | `slarp look` found the definition, but the program has the error above it |
 | `there may be errors in more functions than these` | There were [more than ten](#more-than-one), or the compiler stopped looking |

@@ -1,0 +1,255 @@
+; The programs for the compiler that are no file in tests/: for tests/run.slarp and tests/switched.slarp.
+; They want lib.slarp and programs.slarp.
+
+(defn check [name words input expected]
+  (Check.init (str name) (str words) input (str expected) both))
+
+; Types and call chains far larger than the source.
+(defn dup [rest]
+  (String.append (str "(sig dup (Fn [(Ref a)] (Fn [a a] Int))) (defn dup [x] (fn [p q] 1)) ") &rest))
+
+(defn chain [n]
+  (let [all (str "") i 0]
+    (do (while (< i n)
+          (do (set! all (String.append all
+                &(join &[(str "x") (Int.to-string (+ i 1)) (str " (dup &x") (Int.to-string i) (str ") ")])))
+              (set! i (+ i 1))))
+        all)))
+
+; f0 calls f1, which calls f2, and so on. Each call is `nest` times inside `form`, as in (+ 1 (+ 1 (f1 x))).
+(sig deep-calls (Fn [Int Int (Ptr Byte)] (Array Byte)))
+(defn deep-calls [count nest form]
+  (let [all (str "") i 0]
+    (do (while (< i count)
+          (do (set! all (String.append all
+                &(join &[(str "(defn f") (Int.to-string i) (str " [x] ") (repeat form nest)
+                         (str "(f") (Int.to-string (+ i 1)) (str " x)") (repeat ")" nest) (str ")")])))
+              (set! i (+ i 1))))
+        (String.append all &(join &[(str "\n(defn f") (Int.to-string count) (str " [x] x)")])))))
+
+(defn here [] (until &(output-of (sh pwd)) 0 "\n"))
+
+; The IR of a program, from the compiler that is not being tested.
+(defn ir-of [program]
+  (let [path (str "build/ir-of.slarp")]
+    (do (write-text &path &(str program))
+        (output-of (sh ./slarp ir build/ir-of.slarp)))))
+
+; A macro that builds something this deep is stopped where reading is.
+(defn deep-template []
+  (join &[(str "(defndynamic f [] `") (repeat "&" 500) (str "%(f))\n(defmacro m [] (f))\n(defn main [] (m))")]))
+
+; What does not fit in errors.md: too large, or about more than the program.
+(defn special-checks [checks]
+  (let [large "x.slarp:1: error: type too large\nexit 1\n"
+        absolute (join &[(str "(include \"") (here) (str "/tests/include/one.slarp\")")])]
+    (Array.reduce
+      &[(check "nested lists" "./slarp ir" (repeat "(" 3000) "x.slarp:1: error: nested too deeply\nexit 1\n")
+        (check "nested references" "./slarp ir" (repeat "&" 3000) "x.slarp:1: error: nested too deeply\nexit 1\n")
+        (Check.init (str "a large type") (str "./slarp ir")
+                    (dup (join &[(str "(defn main [] (let [x0 1 ") (chain 15) (str "] 0))")]))
+                    (str "exit 0\n") only-stderr)
+        (check "a type too large" "./slarp ir"
+               (dup (join &[(str "(defn main [] (let [x0 1 ") (chain 40) (str "] 0))")])) large)
+        (check "a generic type too large" "./slarp ir"
+               (dup (join &[(str "(defn f [x0] (let [") (chain 40) (str "] 0))")])) large)
+        ; Deep types take no longer than long ones.
+        (Check.init (str "a deep type") (str "./slarp ir")
+                    (join &[(str "(deftype (Box a) [x a]) (sig f (Fn [") (repeat "(Fn [(Box " 32) (str "Int")
+                            (repeat ")] Int)" 32) (str "] Int)) (defn f [g] 0)")])
+                    (str "exit 0\n") only-stderr)
+        (check "deep calls" "./slarp ir" (deep-calls 40 900 "(+ 1 ")
+               "x.slarp:1: error: calls nest too deeply to infer, add a sig\nexit 1\n")
+        ; Not far from that: inference may not take more of the stack than it says.
+        (Check.init (str "deep calls that fit") (str "./slarp ir")
+                    (String.append-cstr (deep-calls 160 120 "(do ") " (defn main [] (f0 7))") (str "exit 0\n") only-stderr)
+        (check "the same absolute path" "./slarp ir"
+               (join &[@&absolute (str " ") @&absolute (str "\n(def one 2)")])
+               "x.slarp:2: error: already defined: one\nexit 1\n")
+        ; Macros: as deep as a program, and no comparing without end.
+        (check "a deep template" "./slarp ir" (deep-template)
+               "x.slarp:1: error: nested too deeply, in macro m from x.slarp:3\nexit 1\n")
+        (check "comparing without end" "./slarp ir"
+               (str "(defndynamic g [n x] (if (= n 0) x (g (- n 1) (list x x))))
+(defmacro m [] (if (= (g 64 0) (g 64 0)) 7 9))
+(defn main [] (m))")
+               "slarp: input too large, a compiler table is full\nexit 1\n")
+        ; Modules and macros are gone before any code is made: the same IR as
+        ; the program without them.
+        (Check.init (str "modules and macros cost nothing") (str "./slarp ir")
+                    (str "(defmodule M (def k 3) (defn f [x] (* k x)) (defmacro twice [x] `(f (f %x))))
+(use M)
+(defmacro unless [c body] `(when (not %c) %body))
+(defmacro defpair [a b] `(do (def %a 1) (def %b 2)))
+(defpair one two)
+(defn main [] (let [n one] (do (unless (> n 5) (set! n (twice (+ n two)))) n)))")
+                    (String.append-cstr (ir-of "(def M.k 3) (defn M.f [x] (* M.k x))
+(def one 1) (def two 2)
+(defn main [] (let [n one] (do (when (not (> n 5)) (set! n (M.f (M.f (+ n two))))) n)))") "exit 0\n")
+                    only-stdout)
+        ; A program without macros has the symbols it always had, so the names
+        ; that are made from their numbers stay the same. Only a broken compiler
+        ; (./nob.slarp mutants) can fail this one.
+        (Check.init (str "symbols without macros") (str "./slarp ir")
+                    (str "(defn inc [x] (+ x 1)) (defn app [f] (f 1)) (defn main [] (app inc))")
+                    (String.append-cstr (ir-of "(defn inc [x] (+ x 1)) (defn app [f] (f 1)) (defn main [] (app inc))") "exit 0\n")
+                    only-stdout)
+        ; C counts on small integers that the caller extended, on macOS. Linux
+        ; does that itself, so there no program shows when this is lost.
+        (Check.init (str "small integers to C are extended") (str "./slarp ir")
+                    (str "(register f (Fn [Int8 UInt8 Bool Int16 UInt16 Int32] Int8) \"f\")\n(defn main [] 0)")
+                    (str "func.func private @\"f\"(i8 {signext}, i8 {zeroext}, i1 {zeroext}, i16 {signext}, i16 {zeroext}, i32) -> i8
+func.func @\"main\"() -> i64 {
+  %one = arith.constant 1 : i64
+  %v1 = arith.constant 0 : i64
+  func.return %v1 : i64
+}
+exit 0
+")
+                    only-stdout)
+        ; For another machine. That such a program works is for ./nob.slarp os-test.
+        (check "a target that is not there" "./slarp com % --target toaster" (str "(defn main [] 0)")
+               "slarp: the targets are macos, macos-x64, macos-universal, linux, linux-x64, windows-x64, slarpos, pi4 and wasm, not toaster\nexit 1\n")
+        (check "a library where there are none" "./slarp com % -o build/bad --library --target pi4" (str "(defn f [] 0) (export f)")
+               "slarp: there are no shared libraries for pi4\nexit 1\n")
+        (check "a library with nothing in it" "./slarp com % -o build/bad --library --target macos-universal" (str "(defn main [] 0)")
+               "slarp: this library exports nothing: see docs/c.md\nexit 1\n")
+        ; Windows wants to know which library a C function is in. So there the back end also sees that there is none, and that a
+        ; C long has 32 bits.
+        (check "a function that Windows does not have" "./slarp com % -o build/bad --target windows-x64"
+               (str "(register nope (Fn [] Int)) (register fork (Fn [] Int)) (defn main [] (+ (nope) (fork)))")
+               "slarp: nothing here defines this, and no library of Windows has it: nope, fork\nexit 1\n")
+        (check "a long argument on Windows" "./slarp com % -o build/bad --target windows-x64" (str "(register c-abs (Fn [Int] Int32) \"labs\") (defn main [] (cast Int (c-abs -1)))")
+               "slarp: labs is for a C long, that has 32 bits on Windows: register it with an Int32 there, or use llabs\nexit 1\n")
+        (check "a long result on Windows" "./slarp com % -o build/bad --target windows-x64" (str "(register c-abs (Fn [Int32] Int) \"labs\") (defn main [] (c-abs -1i32))")
+               "slarp: labs is for a C long, that has 32 bits on Windows: register it with an Int32 there, or use llabs\nexit 1\n")
+        (check "a long that fits on Windows" "./slarp com % -o build/fits.exe --target windows-x64" (str "(register c-abs (Fn [Int32] Int32) \"labs\") (register c-llabs (Fn [Int] Int) \"llabs\") (defn main [] (+ (c-llabs -1) (cast Int (c-abs -1i32))))")
+               "exit 0\n")
+        (check "a long elsewhere" "./slarp %" (str "(register c-abs (Fn [Int] Int) \"labs\") (defn main [] (c-abs -5))") "exit 5\n")
+        ; What the back end has to say. The compiler has seen the program, but not what is in an asm, or in C.
+        (check "an instruction that is not there" "./slarp com % -o build/bad --target linux" (str "(asm \"nop\\nfrobnicate x1\") (defn main [] 0)")
+               "slarp: in asm, the assembler does not know this: frobnicate x1\nexit 1\n")
+        (check "a number that does not fit" "./slarp com % -o build/bad --target linux" (str "(defn main [] (do (asm \"add x9, x9, #5000\" \"~{x9}\") 0))")
+               "slarp: in asm, this number does not fit: add x9, x9, #5000\nexit 1\n")
+        (check "more than an instruction" "./slarp com % -o build/bad --target linux" (str "(asm \"mov x1, x2, x3\") (defn main [] 0)")
+               "slarp: in asm, this line should end here: mov x1, x2, x3\nexit 1\n")
+        (check "a label that is not there" "./slarp com % -o build/bad --target linux" (str "(asm \"b 1f\") (defn main [] 0)")
+               "slarp: in asm, a label is missing, in the text that starts with: b 1f\nexit 1\n")
+        (check "a name twice" "./slarp com % -o build/bad" (str "(asm \"a: nop\na: nop\") (defn main [] 0)")
+               "slarp: in asm, this name is there already: a: nop\nexit 1\n")
+        (check "a constraint that is not there" "./slarp com % -o build/bad --target linux" (str "(defn main [] (asm \"mov $0, $1\" \"=r,m\" 1))")
+               "slarp: asm can have these constraints: =r =&r ={x0} r {x0} 0 ~{x0}\nexit 1\n")
+        ; The same for an x86-64.
+        (check "an instruction that an x86-64 does not have" "./slarp com % -o build/bad --target linux-x64" (str "(asm \"nop\nisb\") (defn main [] 0)")
+               "slarp: in asm, the assembler does not know this: isb\nexit 1\n")
+        (check "a number that does not fit, on an x86-64" "./slarp com % -o build/bad --target linux-x64" (str "(defn main [] (do (asm \"add r9, 5000000000\" \"~{r9}\") 0))")
+               "slarp: in asm, this number does not fit: add r9, 5000000000\nexit 1\n")
+        (check "more than an instruction, on an x86-64" "./slarp com % -o build/bad --target linux-x64" (str "(asm \"mov rax, rcx, rdx\") (defn main [] 0)")
+               "slarp: in asm, this line should end here: mov rax, rcx, rdx\nexit 1\n")
+        (check "a label that is not there, on an x86-64" "./slarp com % -o build/bad --target linux-x64" (str "(asm \"jmp 1f\") (defn main [] 0)")
+               "slarp: in asm, a label is missing, in the text that starts with: jmp 1f\nexit 1\n")
+        (check "a constraint that is not there, on an x86-64" "./slarp com % -o build/bad --target linux-x64" (str "(defn main [] (asm \"mov $0, $1\" \"=r,{x0}\" 1))")
+               "slarp: asm can have these constraints: =r =&r ={rax} r {rax} 0 ~{rax}\nexit 1\n")
+        (check "sizes that do not go together" "./slarp com % -o build/bad --target linux-x64" (str "(asm \"mov rax, ebx\") (defn main [] 0)")
+               "slarp: in asm, these sizes do not go together: mov rax, ebx\nexit 1\n")
+        (check "how much, that nobody says" "./slarp com % -o build/bad --target linux-x64" (str "(asm \"mov [rdi], 5\") (defn main [] 0)")
+               "slarp: in asm, say how much, as in qword ptr: mov [rdi], 5\nexit 1\n")
+        (check "an address in a program that can be anywhere" "./slarp com % -o build/bad --target linux-x64" (str "(asm \"a: .quad a\") (defn main [] 0)")
+               "slarp: in asm, this can be anywhere when it runs, so there is no address here: a: .quad a\nexit 1\n")
+        (check "an address in a library" "./slarp com % -o build/bad --library --target linux" (str "(asm \"a: .quad a\") (defn f [] 0) (export f)")
+               "slarp: in asm, this can be anywhere when it runs, so there is no address here: a: .quad a\nexit 1\n")
+        (check "an address in a program that is always at one place" "./slarp com % -o build/bad --target linux" (str "(asm \"a: .quad a\") (defn main [] 0)")
+               "exit 0\n")
+        (check "names that nothing defines" "./slarp com % -o build/bad --target pi4"
+               (str "(register a (Fn [] Int)) (register b (Fn [Int] Int)) (register c (Fn [] Int)) (asm \"b start\") (defn start [] (b (a))) (export start)")
+               "slarp: nothing here defines this: a, b\nexit 1\n")
+        (check "a program without main" "./slarp com % -o build/bad" (str "(defn f [] 0)") "slarp: this program has no main\nexit 1\n")
+        (check "assembler at the top level is for a script too" (if (is-x64) "./slarp tests/include/assembler-x64.slarp" "./slarp tests/include/assembler.slarp") (str "") "42\nexit 0\n")
+        (Check.init (str "assembler at the top level") (str "./slarp ir")
+                    (str "(asm \"a:\\n\\tnop\") (defmodule M (asm \"b\"))")
+                    (str "module attributes {module_asm = [\"a:\\0A\\09nop\", \"b\"]} {\n}\nexit 0\n") only-stdout)
+        ; That the back end leaves these alone is in tests/outside.slarp. This is what it is told.
+        (Check.init (str "volatile, asm and export") (str "./slarp ir")
+                    (str "(def s (static UInt16 1))
+(sig f (Fn [Int8 Bool] Int8)) (defn f [x b] x) (export f \"c_f\") (register g (Fn [Int8 Bool] Int8) \"c_f\")
+(sig h (Fn [] Unit)) (defn h [] (do (Pointer.set-volatile! s 0 (Pointer.get-volatile s 0)) (asm \"a\\tb\") (asm \"c\" \"=r,r,r,~{x1}\" 1 2) ()))
+(export h)")
+                    (str "global internal @\"slarp.s\"() : array<1 x i16> {
+  %z = zero : array<1 x i16>
+  return %z : array<1 x i16>
+}
+func.func @\"c_f\"(%v1: i8, %v2: i1) -> (i8 {signext}) {
+  %one = arith.constant 1 : i64
+  func.return %v1 : i8
+}
+func.func @\"h\"() -> () {
+  %one = arith.constant 1 : i64
+  %v1 = addressof @\"slarp.s\" : ptr
+  %v2 = arith.constant 0 : i64
+  %v3 = getelementptr %v1[%v2] : (ptr, i64) -> ptr, i16
+  %v4 = addressof @\"slarp.s\" : ptr
+  %v5 = arith.constant 0 : i64
+  %v6 = getelementptr %v4[%v5] : (ptr, i64) -> ptr, i16
+  %v7 = load volatile %v6 {alignment = 2 : i64} : ptr -> i16
+  store volatile %v7, %v3 {alignment = 2 : i64} : i16, ptr
+  inline_asm has_side_effects \"a\\09b\", \"~{memory},~{cc}\" : () -> ()
+  %v8 = arith.constant 1 : i64
+  %v9 = arith.constant 2 : i64
+  %v10 = inline_asm has_side_effects \"c\", \"=r,r,r,~{x1},~{memory},~{cc}\" %v8, %v9 : (i64, i64) -> i64
+  func.return
+}
+exit 0
+")
+                    only-stdout)
+        ; In trusted code only a 0 is looked for, and not where a literal says that there is none. For the 0 there is
+        ; safe.slarp.
+        (Check.init (str "division by a literal in trusted code") (str "./slarp ir")
+                    (str "(include-safe \"tests/include/one.slarp\") (sig f (Fn [Int] Int)) (defn f [a] (/ a 7)) (defn main [] 0)")
+                    (str "global internal @\"slarp.one\"(1 : i64) : i64
+func.func private @\"slarp.f\"(%v1: i64) -> i64 {
+  %one = arith.constant 1 : i64
+  %v2 = arith.constant 7 : i64
+  %v3 = arith.divsi %v1, %v2 : i64
+  func.return %v3 : i64
+}
+func.func @\"main\"() -> i64 {
+  %one = arith.constant 1 : i64
+  %v1 = arith.constant 0 : i64
+  func.return %v1 : i64
+}
+exit 0
+")
+                    only-stdout)
+        ; What tells the compiler where a program on stdin is, and the library.
+        (check "SLARP_FILE" "env SLARP_FILE=tests/x.slarp ./slarp ir"
+               (str "(include \"include/bad.slarp\")")
+               "tests/include/bad.slarp:3: error: unbound symbol: nope\nexit 1\n")
+        (check "SLARP_FILE itself" "env SLARP_FILE=tests/x.slarp ./slarp ir"
+               (str "(include \"x.slarp\") (include \"../tests/x.slarp\") (def x nope)")
+               "tests/x.slarp:1: error: def needs a literal or (static T n)\nexit 1\n")
+        (check "SLARP_STD" "env SLARP_STD=tests/include ./slarp ir" (str "(include \"bad.slarp\")")
+               "tests/include/bad.slarp:3: error: unbound symbol: nope\nexit 1\n")
+        (check "no name" "env SLARP_FILE= ./slarp ir" (str "\nnope") "<stdin>:2: error: bad top-level form\nexit 1\n")
+        ; The command itself.
+        (check "a file" "./slarp ir tests/include/bad.slarp" (str "")
+               "tests/include/bad.slarp:3: error: unbound symbol: nope\nexit 1\n")
+        (check "an error in a script" "./slarp tests/include/bad.slarp" (str "")
+               "tests/include/bad.slarp:3: error: unbound symbol: nope\nexit 1\n")
+        (check "an error in a program" "./slarp com tests/include/bad.slarp -o build/bad" (str "")
+               "tests/include/bad.slarp:3: error: unbound symbol: nope\nexit 1\n")
+        (check "no such script" "./slarp tests/nope.slarp" (str "")
+               "slarp: cannot read tests/nope.slarp\nexit 1\n")
+        (check "no such program" "./slarp com tests/nope.slarp -o build/nope" (str "")
+               "slarp: cannot read tests/nope.slarp\nexit 1\n")
+        (check "a script is a directory" "./slarp tests" (str "") "slarp: cannot read input\nexit 1\n")
+        (check "no extension" "./slarp com tests/nope" (str "")
+               "slarp: use -o, this is not a .slarp or .ir file: tests/nope\nexit 1\n")
+        (check "no temporary directory" "env TMPDIR=/nope ./slarp tests/script.slarp" (str "")
+               "slarp: cannot write to /nope\nexit 1\n")]
+      checks
+      (fn [all check] (Array.push-back all @check)))))
+
+(defn all-error-checks [before]
+  (do (fresh-directory "build/plugins")
+      (set! plugin-count 0)
+      (special-checks (markdown-checks before &(str "tests/errors.md")))))

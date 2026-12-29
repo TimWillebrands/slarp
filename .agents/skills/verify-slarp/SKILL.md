@@ -12,7 +12,7 @@ A new worktree has no `./slarp` yet: copy one of `bootstrap/`, as in `README.md`
 | --- | --- | --- |
 | 1 | `./nob.slarp` | Exit 0. The compiler reproduces itself. |
 | 2 | `./nob.slarp test` | `ok: N checks` |
-| 3 | `./nob.slarp mutants` (7 min on a laptop, then much less) | `ok: N of N mutants killed` |
+| 3 | `./nob.slarp mutants` (half a minute, then 10 s) | `ok: N of N mutants killed` |
 | 4 | `./nob.slarp lean` (25 s, `elan`) | `ok: N programs, 0 differences` |
 | 5 | `./nob.slarp docs-test` | `ok: N programs in N pages` |
 | 6 | `./nob.slarp os-test` (4 min in CI, `qemu`) | `ok: SlarpOS does what it should` |
@@ -49,8 +49,8 @@ While you work on one thing, run only what is about it. Run all ten steps before
 The script keeps what it made, so a second run is quicker than the first.
 
 - `./nob.slarp` keeps `build/stage0` until the bootstrap changes. It skips the last stage when your change leaves the code that the compiler generates as it was.
-- `./nob.slarp test` keeps the executable of a test program while its MLIR stays the same.
-- `./nob.slarp mutants` remembers in `build/mutant-memory/` which case noticed each mutant, and tries that one first. It only runs all cases for a mutant that this case no longer notices. The control, which runs all cases on the unchanged compiler, only runs again after the compiler, the library or a test changed.
+- `./nob.slarp test` keeps the executable of a test program while its IR stays the same.
+- `./nob.slarp mutants` remembers in `build/noticed.txt` which case noticed each mutant, and tries that one first.
 - `./nob.slarp clean` forgets all of this.
 
 `./nob.slarp speed` shows how fast the programs of the back end are next to those of the bootstrap. Run it after a change to `src/native/`, with nothing
@@ -88,8 +88,8 @@ A new checker rule also needs an entry in `tests/mutants.md` that removes the ru
 - `stale` mutant. The compiler source changed under the entry. Update the entry. Delete it only if the rule is gone.
 - `SURVIVED` mutant. No test covers that rule. Add a case.
 - `control failed`. `./nob.slarp test` fails too. Fix that first.
-- `broken` mutant. The change does not compile, or the tests crashed. It says why.
-- A mutant that is not killed leaves its files in `build/run-mutants/N/`.
+- `broken` mutant. The change does not compile. It says why.
+- `stale` with `is not inside one function`. A mutant can change more than one function, with a `diff` block for each.
 - A difference in `./nob.slarp lean`. Decide from `docs/ownership.md` which side is wrong. Do not bend the model to agree. Reproduce with the same seed: `./nob.slarp lean SEED`.
 - `timed out after 60 s`, or `timed out` for a compiler under `mutants`. The program hangs. That never counts as `trapped`, and neither does `killed by signal N`. `TIMEOUT=5 ./nob.slarp test` sets another limit in seconds. A computer that goes to sleep halfway also causes it.
 - `FAILED: N mistakes in tests/errors.md`, or in a page of `docs/`, before any test runs. The lines above it look like a case but do not have the exact form, so they would not be tested. Write them as the top of `tests/errors.md` says.
@@ -98,7 +98,7 @@ A new checker rule also needs an entry in `tests/mutants.md` that removes the ru
   said in the `.txt` files. Make it smaller by hand, or with a script that tries each expression without what is around it, as long as the two still differ.
 - `./nob.slarp wasm-test` says that a program is wrong. If `CompileError` is in its text, the module is not valid: Node.js says at which byte. The files are
   in `build/run-wasm/`: `node build/run-wasm/host.js build/run-wasm/NAME.wasm` runs one again. Those with `-plain` went through `Wasm.dispatch`.
-- `slarp:` with a line of MLIR. The back end does not take what the front end made. One of the two is wrong, never the program.
+- `slarp:` with a line of IR. The back end does not take what the front end made. One of the two is wrong, never the program.
 - `./slarp` crashes or is missing. Copy one of `bootstrap/` again, as in `README.md`.
 
 ## Know what is covered

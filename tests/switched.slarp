@@ -1,0 +1,283 @@
+; Usage: switched COUNT, from the root of the repository, with that many mutants in
+; build/run-mutants/. tests/mutants.slarp makes those and runs this.
+; The compiler with all its mutants, and the tests that have to notice each of them.
+;
+; First every test runs on the compiler as it is. It has to pass, and it writes down which of
+; the changes it gets to. A mutant can only matter to the tests that get to its change. So it
+; gets those, until one fails: that is enough to know that they notice. The one that noticed it the
+; last time goes first, and then those that get to the fewest changes, as they are about the least.
+;
+; Each test is a fork of this program, which costs next to nothing.
+(include "lib.slarp")
+(include "programs.slarp")
+(include "cases.slarp")
+
+(register os-alarm (Fn [Int] Int) "alarm")
+
+; All processes write their lines to one open file, so none is lost. start-round leaves it open, as it is over 63.
+(def log 100)
+(defn log-to [path]
+  (let [fd (file-create (Array.unsafe-raw &(terminated path)))] (do (os-dup2 fd log) (os-close fd) ())))
+(defn log-line [line] (do (os-write log (Array.unsafe-raw line) (Array.length line)) ()))
+
+(defmodule Switch
+  (def now 0)                         ; the mutant that the compiler is, or 0 for none
+  (def test-number -1)                ; the test that writes down what it reaches, or -1
+  (def max-mutants 4000)
+  (def reached (static Bool 4000))
+
+  ; For the form that mutant number m changes.
+  (sig reach (Fn [Int] Unit))
+  (defn reach [m] (when (and (>= test-number 0) (not (Pointer.get reached m))) (note m)))
+
+  (sig note (Fn [Int] Unit))
+  (defn note [m]
+    (do (Pointer.set! reached m true)
+        (log-line &(join &[(Int.to-string test-number) (str "\t") (Int.to-string m) (str "\n")])))))
+
+(include "../build/run-mutants/src/slarpc.slarp")
+(include "../build/run-mutants/src/rounds.slarp")
+
+(defn directory [] "build/run-mutants/")
+
+; ------------------------------------------------------------ the tests
+
+; A text for the compiler, or a program, that also has to run.
+(deftype Test
+  [name (Array Byte)
+   source (Array Byte)     ; the path of what is compiled
+   called (Array Byte)     ; and what the compiler is told that this is, "" for x.slarp
+   asked Int
+   runs Bool
+   arguments (Array Byte)  ; for the program
+   input (Array Byte)
+   expected (Array Byte)   ; what the compiler says, or the program
+   keep Int
+   key Int])               ; what it is recognised by in a next run, when it can have another number and line
+
+(defn key-of [text] (Array.reduce text 5381 (fn [sum c] (bit-and (+ (* sum 33) (cast Int @c)) 0xFFFFFFFFFFFF))))
+
+; Is it about what `slarp check` warns of?
+(defn warns [check] (is (Check.words check) (checker)))
+
+; What is about the command and not about the compiler is left out. So are the ones with deep calls: with
+; the switches they need more stack than there is.
+(defn check-tests []
+  (let [checks (Array.filter &(all-error-checks [])
+                 (fn [check] (and (or (is (Check.words check) "./slarp ir") (or (is (Check.words check) (compiler)) (warns check)))
+                                  (not (starts (Check.name check) "deep calls")))))
+        tests (the (Array Test) []) i 0]
+    (do (while (< i (Array.length &checks))
+          (let [check (Array.nth &checks i) path (join &[(str (directory)) (str "tests/") (Int.to-string i) (str ".slarp")])]
+            (do (write-text &path (Check.input check))
+                (set! tests (Array.push-back tests
+                  (Test.init @(Check.name check) path (str "") (if (warns check) Ask.for-check Ask.for-program) false (str "") (str "") @(Check.expected check) @(Check.keep check)
+                             (key-of (Check.input check)))))
+                (set! i (+ i 1)))))
+        tests)))
+
+(defn program-test [program asked]
+  (let [path (Program.path program) source (String.append-cstr @path ".slarp")]
+    (Test.init @path @&source source asked true @(Program.arguments program) @(Program.input program)
+               (read-text &(String.append-cstr @path ".out")) both (key-of path))))
+
+; Without tic80: that is about apps/tic80/, no mutant needs it, and it takes longer than all the others together.
+(defn all-tests []
+  (Array.reduce &(tested-programs)
+    (Array.reduce &(Array.filter &(all-programs) (fn [p] (not (is (Program.path p) "tests/tic80")))) (check-tests) (fn [all p] (Array.push-back all (program-test p Ask.for-program))))
+    (fn [all p] (Array.push-back all (program-test p Ask.for-tests)))))
+
+; ------------------------------------------------------------ one test
+
+; What the compiler said, that Rounds keeps: what Rounds.say-all would print.
+(defn said-now []
+  (let [all (the (Array Byte) []) i 0 at 0]
+    (do (while (< at Rounds.notes-end) (do (set! all (Array.push-back all (Pointer.get Rounds.said at))) (set! at (+ at 1))))
+        (while (< i Rounds.error-count)
+          (do (set! at (Rounds.error-start i))
+              (while (< at (Rounds.error-end i)) (do (set! all (Array.push-back all (Pointer.get Rounds.said at))) (set! at (+ at 1))))
+              (set! i (+ i 1))))
+        (if Rounds.more (String.append-cstr all (Rounds.more-text)) all))))
+
+(def took (static Int 4000)) ; how many milliseconds each needs with the compiler as it is
+
+(def round-limit 0) ; how many seconds one round can take, and one process that tries generic functions: see Tries
+
+; For Rounds: this compiler is no program that can start itself again, so here that is a fork.
+(sig fork-again (Fn [Int] Int))
+(defn fork-again [_] (let [pid (cmd-int (os-fork))] (do (when (= pid 0) (do (os-alarm round-limit) ())) pid)))
+(sig start-round (Fn [Int Int Int (Ptr Byte)] Int))
+(defn start-round [in out err path]
+  (let [pid (cmd-int (os-fork)) i 3]
+    (do (when (= pid 0)
+          (do (os-dup2 in 0) (os-dup2 err 2) (os-dup2 out 1)
+              (while (< i 64) (do (os-close i) (set! i (+ i 1))))
+              (os-alarm round-limit)
+              (Rounds.compile-here false path fork-again)))
+        pid)))
+
+; Does only what the compiler says count, and not the program? `slarp check` throws that away.
+(defn only-says [test] (or (= @(Test.keep test) only-stderr) (= @(Test.asked test) Ask.for-check)))
+
+; Compile it with mutant Switch.now. The IR goes to WHERE.ir. Returns how it ended.
+; Rounds compiles in a process of its own, so nothing is left of it here, also if it crashes or hangs: one of its rounds
+; can take so many seconds.
+(sig compile-test (Fn [(Ref Test) (Ref (Array Byte)) Int] Int))
+(defn compile-test [test where seconds]
+  (let [in (file-open (Array.unsafe-raw &(terminated (Test.source test))))
+        ir (terminated &(String.append-cstr @where ".ir"))
+        out (file-create (if (only-says test) "/dev/null" (Array.unsafe-raw &ir)))
+        called (terminated (Test.called test))]
+    (do (assert (and (>= in 0) (>= out 0)) "cannot open the files of a test")
+        (set! round-limit seconds)
+        (set! Ask.asked @(Test.asked test))
+        (let [code (Rounds.run start-round in out (Array.unsafe-raw &called) true)]
+          (do (os-close in) (os-close out) code)))))
+
+; What a check has to be compared with: as run-check in lib.slarp does.
+(sig said-by (Fn [(Ref Test) Int (Ref (Array Byte))] (Array Byte)))
+(defn said-by [test code where]
+  (let [text (said-now)
+        all (if (only-says test) text (String.append (read-text &(String.append-cstr @where ".ir")) &text))]
+    (String.append (if (is-short (Test.expected test)) (without-facts &all) all) &(exit-line code))))
+
+; What the program does that is in WHERE.ir.
+(defn run-program [test where]
+  (let [input (String.append-cstr @where ".in")]
+    (do (write-text &input (Test.input test))
+        (cmd (Array.unsafe-raw &(terminated &(join &[(str "./slarp ") @where (str ".ir") @(Test.arguments test)]))))
+        (let [out (capture &input &(String.append-cstr @where ".out") both)]
+          (String.append @(Output.text &out) &(exit-line @(Output.code &out)))))))
+
+; Where the IR of the compiler as it is stays.
+(defn kept [i] (join &[(str (directory)) (str "tests/") (Int.to-string i)]))
+
+; Does test i pass with mutant Switch.now? A program that is the same as with the compiler as it is does the same.
+; It gets ten times as long as that needed, and 3 seconds.
+(sig passes (Fn [(Ref Test) Int (Ref (Array Byte))] Bool))
+(defn passes [test i where]
+  (let [code (compile-test test where (+ 3 (/ (Pointer.get took i) 100)))]
+    (cond (not @(Test.runs test)) (String.= &(said-by test code where) (Test.expected test))
+          (/= code 0) false
+          (or (String.= &(read-text &(String.append-cstr @where ".ir")) &(read-text &(String.append-cstr (kept i) ".ir")))
+              (String.= &(run-program test where) (Test.expected test))))))
+
+(register os-gettimeofday (Fn [(Ptr Int) Int] Int) "gettimeofday")
+(def time (static Int 2)) ; seconds, and then microseconds in the lower half
+(defn milliseconds []
+  (do (os-gettimeofday time 0)
+      (+ (* 1000 (Pointer.get time 0)) (/ (bit-and (Pointer.get time 1) 0xFFFFFFFF) 1000))))
+
+; Test i with the compiler as it is.
+(sig control (Fn [(Ref Test) Int] Int))
+(defn control [test i]
+  (let [where (kept i) start (milliseconds) code (do (set! Switch.test-number i) (compile-test test &where 20))
+        time (- (milliseconds) start)
+        actual (if (and @(Test.runs test) (= code 0)) (run-program test &where) (said-by test code &where))]
+    (do (log-line &(join &[(Int.to-string i) (str "\t") (Int.to-string (+ Switch.max-mutants time)) (str "\n")]))
+        (if (String.= &actual (Test.expected test)) 0 (fail (Test.name test) (Test.expected test) &actual)))))
+
+; ------------------------------------------------------------ which test gets to what
+
+(def max-tests 4000)
+; Is test a better one to start with than b? The slow ones go last.
+(defn is-before [a b]
+  (let [rank (fn [i] (+ (Pointer.get marks i) (if (> (Pointer.get took i) 50) Switch.max-mutants 0)))] (< (rank a) (rank b))))
+(def reaches (static Bool 16000000)) ; does test i get to mutant m? At i * Switch.max-mutants + m
+(def marks (static Int 4000))        ; how many it gets to
+(defn does-reach [i m] (Pointer.get reaches (+ (* i Switch.max-mutants) m)))
+
+; Read what the control wrote: lines with a test, a tab and a mutant that it gets to, or how long it took, with
+; Switch.max-mutants added. There are hundreds of thousands.
+(defn read-reached [path]
+  (let [text (read-text path) i 0 test 0 n 0]
+    (while (< i (Array.length &text))
+      (let [c @(Array.nth &text i)]
+        (do (cond (= c \tab) (do (set! test n) (set! n 0))
+                  (= c \newline)
+                  (do (if (>= n Switch.max-mutants)
+                        (Pointer.set! took test (- n Switch.max-mutants))
+                        (do (Pointer.set! reaches (+ (* test Switch.max-mutants) n) true)
+                            (Pointer.set! marks test (+ (Pointer.get marks test) 1))))
+                      (set! n 0))
+                  (set! n (+ (* n 10) (- (cast Int c) 48))))
+            (set! i (+ i 1)))))))
+
+; ------------------------------------------------------------ all mutants
+
+; The lines of a file, each split at its tabs. None if there is no such file.
+(defn rows-of [path]
+  (if (exists path)
+    (Array.map &(Array.filter &(String.split &(read-text path) \newline) (fn [line] (/= (Array.length line) 0)))
+               (fn [line] (String.split line \tab)))
+    []))
+
+; Which test noticed each mutant: lines with the name of the mutant, the key of the test, its name, and how many were
+; tried. This one outlives the run.
+(defn memory [] (str "build/noticed.txt"))
+(defn noticed-now [] (str "build/run-mutants/noticed.txt"))
+
+; What this run found, and what an earlier one did of the mutants that were not in this one.
+(defn remember []
+  (let [now (rows-of &(noticed-now)) all (read-text &(noticed-now))]
+    (do (foreach [row &(rows-of &(memory))]
+          (when (= (Array.length &(Array.filter &now (fn [new] (String.= (Array.nth new 0) (Array.nth row 0))))) 0)
+            (set! all (join &[all @(Array.nth row 0) (str "\t") @(Array.nth row 1) (str "\n")]))))
+        (write-text &(memory) &all))))
+
+; For each mutant, the test that noticed it the last time, or -1.
+(sig last-time (Fn [(Ref (Array (Array (Array Byte)))) (Ref (Array Test))] (Array Int)))
+(defn last-time [mutants tests]
+  (let [rows (rows-of &(memory)) all []]
+    (do (foreach [mutant mutants]
+          (let [key -1 found -1]
+            (do (foreach [row &rows] (when (String.= (Array.nth row 0) (Array.nth mutant 1)) (set! key (count-of (Array.nth row 1)))))
+                (for [i 0 (Array.length tests)] (when (= @(Test.key (Array.nth tests i)) key) (set! found i)))
+                (set! all (Array.push-back all found)))))
+        all)))
+
+; A line of list.txt is a mutant: its number and its name.
+; The first test is number `first`, if there is one, and then they go in this order.
+(sig try-mutant (Fn [(Ref (Array (Array Byte))) (Ref (Array Test)) Int (Ref (Array Int))] Int))
+(defn try-mutant [mutant tests first order]
+  (let [name (Array.nth mutant 1) where (join &[(str (directory)) @(Array.nth mutant 0)])
+        n -1 tried 0 noticed false]
+    (do (set! Switch.now (count-of (Array.nth mutant 0)))
+        (while (and (not noticed) (< n (Array.length order)))
+          (let [i (if (< n 0) first @(Array.nth order n))]
+            (do (when (and (and (>= i 0) (or (< n 0) (/= i first))) (does-reach i Switch.now))
+                  (let [test (Array.nth tests i)]
+                    (do (set! tried (+ tried 1))
+                        (when (not (passes test i &where))
+                          (do (set! noticed true)
+                              (log-line &(join &[@name (str "\t") (Int.to-string @(Test.key test)) (str "\t") @(Test.name test) (str "\t")
+                                                 (Int.to-string tried) (str "\n")])))))))
+                (set! n (+ n 1)))))
+        (if noticed
+          0
+          (do (say (join &[(str "SURVIVED ") @name (str ", with ") (Int.to-string tried) (str " tests that get to what it changes")])) 1)))))
+
+(sig main (Fn [Int (Ptr (Ptr Byte))] Int))
+(defn main [argc argv]
+  (do (main-setup)
+      (os-setenv "SLARP_STD" "std" 1) ; or the path of this checkout would be in an error in there
+      (cmd "mkdir -p build/run-mutants/tests") (cmd-wait (cmd-start 0 1 2))
+      (let [count (count-of &(str (Pointer.get argv 1)))
+            tests (all-tests) reached (str "build/run-mutants/reached.txt")
+            mutants (rows-of &(str "build/run-mutants/list.txt"))
+            order (Array.range 0 (Array.length &tests))]
+        (do (assert (and (<= (Array.length &tests) max-tests) (< count Switch.max-mutants)) "too many for the tables in switched.slarp")
+            (log-to &reached)
+            (if (/= (count-failures &(let [tests &tests] (fork-map (Array.length tests) (job-count) (fn [i] (control (Array.nth tests i) i))))) 0)
+              (do (say (str "control failed: the unmodified compiler does not pass the tests")) 1)
+              (do (read-reached &reached)
+                  (set! order (Array.sort &order (fn [a b] (is-before @a @b))))
+                  (log-to &(noticed-now))
+                  (let [firsts (last-time &mutants &tests)
+                        alive (count-failures &(let [tests &tests mutants &mutants firsts &firsts order &order]
+                                                 (fork-map (Array.length mutants) (job-count)
+                                                           (fn [i] (try-mutant (Array.nth mutants i) tests @(Array.nth firsts i) order)))))
+                        killed (- (Array.length &mutants) alive)]
+                    (do (remember)
+                        (say (join &[(str (if (= killed count) "ok: " "FAILED: ")) (Int.to-string killed) (str " of ") (Int.to-string count) (str " mutants killed")]))
+                        (if (= killed count) 0 1)))))))))

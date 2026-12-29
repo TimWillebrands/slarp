@@ -6,10 +6,6 @@
   ; Every managed type t gets .drop<t> and .copy<t>, which take a pointer to the
   ; value. For a sum both look at the tag: only the fields of that variant exist.
 
-  (sig emit-internal (Fn [] Unit))
-  (defn emit-internal []
-    (emit " attributes {llvm.linkage = #llvm.linkage<internal>} {\n"))
-
   (sig begin-helper (Fn [] Int))
   (defn begin-helper []
     (do (set! val-count 1) (new-val (make-type ty-ptr t-byte))))
@@ -25,8 +21,8 @@
   (defn emit-drop-fn [t]
     (let [p (begin-helper)]
       (do
-        (emit "func.func private @\".drop") (emit-int t) (emit "\"(%v1: !llvm.ptr)")
-        (emit-internal)
+        (emit "func.func private @\".drop") (emit-int t) (emit "\"(%v1: ptr)")
+        (emit " {\n")
         (if (= (ty-kind t) ty-array)
           (let [et (ty-arg t) ptr (make-type ty-ptr et) array (emit-load p t)
                 data (emit-extract array 0 ptr)]
@@ -34,7 +30,7 @@
               (when (managed et)
                 (let [i (emit-for-elements (emit-extract array 1 t-int))]
                   (do (emit-drop (emit-element data i et ptr) et) (emit "  }\n"))))
-              (emit "  func.call @\".free\"(") (emit-val data) (emit ") : (!llvm.ptr) -> ()\n")))
+              (emit "  func.call @\".free\"(") (emit-val data) (emit ") : (ptr) -> ()\n")))
           (if (has-drop t) (emit-run-drop p t) (emit-drop-data p t)))
         (emit "  func.return\n}\n"))))
 
@@ -54,8 +50,8 @@
   (defn emit-copy-fn [t]
     (let [p (begin-helper) v 0]
       (do
-        (emit "func.func private @\".copy") (emit-int t) (emit "\"(%v1: !llvm.ptr) -> ")
-        (emit-type t) (emit-internal)
+        (emit "func.func private @\".copy") (emit-int t) (emit "\"(%v1: ptr) -> ")
+        (emit-type t) (emit " {\n")
         (set! v (if (= (ty-kind t) ty-array) (emit-copy-array p t) (emit-copy-data p t)))
         (emit "  func.return ") (emit-val v) (emit " : ") (emit-type t) (emit "\n}\n"))))
 
@@ -80,68 +76,68 @@
         (when (or (< alloc 0) (< dealloc 0))
           (die first-array-line "Array needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)"))
         ; Null for 0 bytes, trap when out of memory.
-        (emit "func.func private @\".alloc\"(%n: i64, %line: i64) -> !llvm.ptr") (emit-internal)
+        (emit "func.func private @\".alloc\"(%n: i64, %line: i64) -> ptr") (emit " {\n")
         (emit "  %zero = arith.constant 0 : i64
-  %null = llvm.mlir.zero : !llvm.ptr
+  %null = zero : ptr
   %empty = arith.cmpi eq, %n, %zero : i64
-  %r = scf.if %empty -> (!llvm.ptr) {
-    scf.yield %null : !llvm.ptr
+  %r = scf.if %empty -> (ptr) {
+    scf.yield %null : ptr
   } else {
-    %p = func.call ") (emit-link alloc) (emit "(%n) : (i64) -> !llvm.ptr
-    %failed = llvm.icmp \"eq\" %p, %null : !llvm.ptr
+    %p = func.call ") (emit-link alloc) (emit "(%n) : (i64) -> ptr
+    %failed = icmp \"eq\" %p, %null : ptr
     scf.if %failed {
 ") (emit-trap trap-memory "%n, %zero, %line") (emit "    }
-    scf.yield %p : !llvm.ptr
+    scf.yield %p : ptr
   }
-  func.return %r : !llvm.ptr
+  func.return %r : ptr
 }
 ")
-        (emit "func.func private @\".free\"(%p: !llvm.ptr)") (emit-internal)
-        (emit "  %null = llvm.mlir.zero : !llvm.ptr
-  %some = llvm.icmp \"ne\" %p, %null : !llvm.ptr
+        (emit "func.func private @\".free\"(%p: ptr)") (emit " {\n")
+        (emit "  %null = zero : ptr
+  %some = icmp \"ne\" %p, %null : ptr
   scf.if %some {
-    func.call ") (emit-link dealloc) (emit "(%p) : (!llvm.ptr) -> ()
+    func.call ") (emit-link dealloc) (emit "(%p) : (ptr) -> ()
   }
   func.return
 }
 ")
         ; Address of an element, trap when out of bounds.
-        (emit "func.func private @\".nth\"(%a: !llvm.ptr, %i: i64, %size: i64, %line: i64) -> !llvm.ptr")
-        (emit-internal)
-        (emit "  %array = llvm.load %a : !llvm.ptr -> !llvm.struct<(ptr, i64, i64)>
-  %data = llvm.extractvalue %array[0] : !llvm.struct<(ptr, i64, i64)>
-  %len = llvm.extractvalue %array[1] : !llvm.struct<(ptr, i64, i64)>
+        (emit "func.func private @\".nth\"(%a: ptr, %i: i64, %size: i64, %line: i64) -> ptr")
+        (emit " {\n")
+        (emit "  %array = load %a : ptr -> struct<(ptr, i64, i64)>
+  %data = extractvalue %array[0] : struct<(ptr, i64, i64)>
+  %len = extractvalue %array[1] : struct<(ptr, i64, i64)>
   %bad = arith.cmpi uge, %i, %len : i64
   scf.if %bad {
 ") (emit-trap trap-index "%i, %len, %line") (emit "  }
   %offset = arith.muli %i, %size : i64
-  %p = llvm.getelementptr %data[%offset] : (!llvm.ptr, i64) -> !llvm.ptr, i8
-  func.return %p : !llvm.ptr
+  %p = getelementptr %data[%offset] : (ptr, i64) -> ptr, i8
+  func.return %p : ptr
 }
 ")
         ; Make room for one more element.
-        (emit "func.func private @\".grow\"(%a: !llvm.struct<(ptr, i64, i64)>, %size: i64, %line: i64) -> !llvm.struct<(ptr, i64, i64)>")
-        (emit-internal)
-        (emit "  %data = llvm.extractvalue %a[0] : !llvm.struct<(ptr, i64, i64)>
-  %len = llvm.extractvalue %a[1] : !llvm.struct<(ptr, i64, i64)>
-  %cap = llvm.extractvalue %a[2] : !llvm.struct<(ptr, i64, i64)>
+        (emit "func.func private @\".grow\"(%a: struct<(ptr, i64, i64)>, %size: i64, %line: i64) -> struct<(ptr, i64, i64)>")
+        (emit " {\n")
+        (emit "  %data = extractvalue %a[0] : struct<(ptr, i64, i64)>
+  %len = extractvalue %a[1] : struct<(ptr, i64, i64)>
+  %cap = extractvalue %a[2] : struct<(ptr, i64, i64)>
   %full = arith.cmpi eq, %len, %cap : i64
-  %r = scf.if %full -> (!llvm.struct<(ptr, i64, i64)>) {
+  %r = scf.if %full -> (struct<(ptr, i64, i64)>) {
     %min = arith.constant 4 : i64
     %double = arith.addi %cap, %cap : i64
     %new_cap = arith.maxsi %double, %min : i64
     %bytes = arith.muli %new_cap, %size : i64
-    %new = func.call @\".alloc\"(%bytes, %line) : (i64, i64) -> !llvm.ptr
+    %new = func.call @\".alloc\"(%bytes, %line) : (i64, i64) -> ptr
     %used = arith.muli %len, %size : i64
-    \"llvm.intr.memcpy\"(%new, %data, %used) <{isVolatile = false}> : (!llvm.ptr, !llvm.ptr, i64) -> ()
-    func.call @\".free\"(%data) : (!llvm.ptr) -> ()
-    %a1 = llvm.insertvalue %new, %a[0] : !llvm.struct<(ptr, i64, i64)>
-    %a2 = llvm.insertvalue %new_cap, %a1[2] : !llvm.struct<(ptr, i64, i64)>
-    scf.yield %a2 : !llvm.struct<(ptr, i64, i64)>
+    \"memcpy\"(%new, %data, %used) : (ptr, ptr, i64) -> ()
+    func.call @\".free\"(%data) : (ptr) -> ()
+    %a1 = insertvalue %new, %a[0] : struct<(ptr, i64, i64)>
+    %a2 = insertvalue %new_cap, %a1[2] : struct<(ptr, i64, i64)>
+    scf.yield %a2 : struct<(ptr, i64, i64)>
   } else {
-    scf.yield %a : !llvm.struct<(ptr, i64, i64)>
+    scf.yield %a : struct<(ptr, i64, i64)>
   }
-  func.return %r : !llvm.struct<(ptr, i64, i64)>
+  func.return %r : struct<(ptr, i64, i64)>
 }
 "))))
 
@@ -149,11 +145,11 @@
   ; stderr: os_stopped is in runtime/, and gets the names of the files too, each ending in a 0.
   (sig emit-trap-function (Fn [Int] Unit))
   (defn emit-trap-function [why]
-    (do (emit "func.func private @\".trap") (emit-int why) (emit "\"(%a: i64, %b: i64, %line: i64)") (emit-internal)
+    (do (emit "func.func private @\".trap") (emit-int why) (emit "\"(%a: i64, %b: i64, %line: i64)") (emit " {\n")
         (emit "  %why = arith.constant ") (emit-int why)
         (emit " : i64
-  %files = llvm.mlir.addressof @\".files\" : !llvm.ptr
-  func.call @\"os_stopped\"(%why, %a, %b, %line, %files) : (i64, i64, i64, i64, !llvm.ptr) -> ()
+  %files = addressof @\".files\" : ptr
+  func.call @\"os_stopped\"(%why, %a, %b, %line, %files) : (i64, i64, i64, i64, ptr) -> ()
   func.return
 }
 ")))
@@ -163,8 +159,8 @@
       (do (while (<= why trap-never)
             (do (when (Pointer.get trap-used why) (do (emit-trap-function why) (set! any true))) (set! why (+ why 1))))
           (when any
-            (do (emit "func.func private @\"os_stopped\"(i64, i64, i64, i64, !llvm.ptr) -> ()\n")
-                (emit "llvm.mlir.global internal constant @\".files\"(\"")
+            (do (emit "func.func private @\"os_stopped\"(i64, i64, i64, i64, ptr) -> ()\n")
+                (emit "global internal constant @\".files\"(\"")
                 (while (< file file-count)
                   (let [off (text-begin)]
                     (do (text-file file) (emit-escaped-source off (- src-len off)) (emit "\\00") (text-drop off)
@@ -191,7 +187,7 @@
           (or (= c \") (= c \\)) c
           (do (die line "unknown string escape") c)))
 
-  ; What string node n says, inside an MLIR string literal.
+  ; What string node n says, inside a string literal of the IR.
   (sig emit-text (Fn [Int] Unit))
   (defn emit-text [n]
     (let [i (value n) end (+ i (Pointer.get node-len n))]
@@ -204,6 +200,6 @@
 
   (sig emit-string-global (Fn [Int Int] Unit))
   (defn emit-string-global [id n]
-    (do (emit "llvm.mlir.global internal constant @\".str") (emit-int id) (emit "\"(\"")
+    (do (emit "global internal constant @\".str") (emit-int id) (emit "\"(\"")
         (emit-text n)
         (emit "\\00\")\n"))))
