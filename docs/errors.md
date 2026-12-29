@@ -92,6 +92,9 @@ A `sig` is trusted, so with one you see more errors at once.
 A function of the library can be wrong for one type and right for another, such as `Array.filter` for a type that cannot be copied. Each function
 of yours that asks for it with such a type gets that error. The line says so at its end: `in Array.filter ... from x.slarp:6`.
 
+If nothing asks for it, the line is a `warning:` of `slarp check`, and ends in `which its sig allows`. [Generic functions](functions.md#generic-functions) says what
+that tries. There are no warnings as long as there are errors.
+
 Some errors end the run, and hide those that would come later: about brackets, `include`, macros at the top level, types, a `sig`,
 or a name that is defined twice.
 
@@ -330,6 +333,7 @@ A message of your own, from [`macro-error`](macros.md#deciding), has no fixed te
 | `nothing here is called` with a pattern | [`slarp look`](start.md#look) wants the full name, or `*` for a part of it. It searches the file and what that includes |
 | `because of this error, some types or what a function reaches can be missing here` | `slarp look` found the definition, but the program has the error above it |
 | `there may be errors in more functions than these` | There were [more than ten](#more-than-one), or the compiler stopped looking |
+| `not every generic function was tried to the end` | `slarp check` gives [warnings](functions.md#generic-functions) for ten functions at most. Or one calls another that has a warning, or needs more types than fit |
 | `this crashed` with a step | A bug in Slarp: please keep the program |
 | `cannot run` with a program | Not there, or not executable. On Windows [it has to end in `.exe`](library.md#on-windows) |
 | `cmd: command too long`, `cmd: too many arguments` | More than 1 MB of arguments, or 10,000 of them |

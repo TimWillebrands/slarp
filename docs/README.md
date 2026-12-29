@@ -1,5 +1,13 @@
 # Slarp docs <img src="slop-carp.svg" alt="" width="56" align="middle">
 
+Agents: read the [cheat sheet](cheatsheet.md), and ask the tool what there is. That is quicker than `grep`, and tells more:
+
+```sh
+slarp look x.slarp 'Array.*' Maybe   # what x.slarp and its includes define: type, comment, place
+slarp check x.slarp                  # errors with their fix, and generic functions that do not work for every type
+slarp eval x.slarp '(f 1)'           # what an expression gives, without a main
+```
+
 Learn
 
 - [Start](start.md): install, run a program, take the tour
