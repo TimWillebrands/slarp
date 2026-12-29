@@ -4,7 +4,7 @@
   (use Tables Output Diagnostics Broken Nodes Reader Source Types Linker Expand.State Expand.Names
        Expand.Survey Expand.Flatten Expand.Walk Infer.Terms Infer.Functions)
   (private read-text add-text call add-main add-write add-expressions
-           add-test add-tests fork-type test-count)
+           add-test add-tests test-count)
 
   (def for-program 0)
   (def for-sigs 1)   ; see Sigs
@@ -185,26 +185,14 @@
                   (write-all 2 body body-len)
                   (set! to-body false)))))))
 
-  ; A C function has one type. If the program registers fork too, use the type it says:
-  ; .begin takes any number. mine = (register .fork type "fork"), the newest form.
-  (sig fork-type (Fn [Int] Unit))
-  (defn fork-type [mine]
-    (let [f top-first]
-      (while (/= f mine)
-        (let [name (ns-defined-name f) t (next name) link (next t)]
-          (do (when (and (and (/= name 0) (/= t 0)) (node-is (value f) "register"))
-                (when (if (= link 0)
-                        (sym-is (ns-word (value name)) "fork")
-                        (and (= (kind link) k-str) (source-is (value link) (Pointer.get node-len link) "fork")))
-                  (let [own (next (value mine)) copy (new-node (kind t) (value t) (line-of t))]
-                    (do (Pointer.set! node-next copy (next (next own)))
-                        (Pointer.set! node-next own copy)))))
-              (set! f (next f)))))))
-
   ; Each test is a process of its own. So one that panics or traps is only the end of
   ; itself, and what it did to a global is gone. It says how it went on a socket that all
   ; of them share, with its number: a test can exit with any code itself, and leave a
   ; process behind that ends later. One that said nothing stopped halfway.
+  ;
+  ; That process comes from os_again in runtime/, which gets the number of the test. The new one hears 0 there and goes on with
+  ; the test. On most systems it is a fork. On Windows it is the program from its start: for the tests before this one it
+  ; hears -2.
   (sig add-tests (Fn [] Unit))
   (defn add-tests []
     (let [f top-first steps 0 last 0]
@@ -215,9 +203,8 @@
                         (set! last step))))
                 (set! f (next f))))
           (add-write)
-          (add-text "(register .fork (Fn [] Int) \"fork\")")
-          (fork-type top-last)
           (add-text "
+(register .again (Fn [Int] Int) \"os_again\")
 (register .wait4 (Fn [Int (Ptr Byte) Int (Ptr Byte)] Int) \"wait4\")
 (register .socketpair (Fn [Int Int Int (Ptr Int)] Int) \"socketpair\")
 (register .readv (Fn [Int (Ptr Int) Int] Int) \"readv\")
@@ -353,10 +340,10 @@
     false
     (do (when (= .count 0) (.open))
         (set! .count (+ .count 1))
-        (let [pid (if .ready (cast Int (cast Int32 (.fork))) -1)]
-          (if (= pid 0)
-            (do (set! .child true) (set! .running test) true)
-            (do (.judge name pid) false))))))
+        (let [pid (if .ready (.again .count) -1)]
+          (cond (= pid 0) (do (set! .child true) (set! .running test) true)
+                (= pid -2) false
+                (do (.judge name pid) false))))))
 (sig .end (Fn [Bool] Unit))
 (defn .end [ok]
   (do (when (and .child (and (not ok) (> .used 0)))

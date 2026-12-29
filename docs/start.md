@@ -10,8 +10,8 @@ before you plan something big.
 
 ## Run your first program
 
-You need macOS with Apple silicon, or Linux on an x86-64 or a 64-bit ARM processor. Slarp itself does not run on another system yet, but it makes programs
-[for more](#scripts-and-executables). Apart from git to get the source, there is nothing to install.
+You need macOS with Apple silicon, or Linux on an x86-64 or a 64-bit ARM processor. Slarp also [runs on Windows](#on-windows), and makes programs
+[for more systems](#scripts-and-executables). Apart from git to get the source, there is nothing to install.
 
 1. Get the source. The commands on this page run in that directory.
 
@@ -59,6 +59,24 @@ ln -s "$PWD/slarp" ~/.local/bin/slarp
 ```
 
 Do not copy the file. `slarp` looks for `std/` and `runtime/` next to itself, so a copy says `slarp: cannot find runtime/`.
+
+### On Windows
+
+There is no compiled copy for Windows in the repository, but any other `slarp` makes one:
+
+```sh
+slarp com src/slarp.slarp --target windows-x64 -o slarp.exe
+```
+
+Put that on the Windows computer in a directory with the `src/`, `std/`, `runtime/` and `docs/` of the same source. There it does all that `slarp` does, and it can make itself again:
+
+```sh
+.\slarp.exe hello.slarp
+.\slarp.exe com src/slarp.slarp -o newer.exe
+```
+
+- To have it in your `PATH`, add that directory. A symlink works too, but on Windows not everybody may make one.
+- `nob.slarp` needs `sh` and some more programs that Windows does not have.
 
 ## The tour
 
@@ -214,8 +232,9 @@ a test failed, and also if there are no tests.
   - A test that is called by another one says nothing: it is that other one that runs.
 - Tests of an included file do not run. So `shop-test.slarp` can include `shop.slarp`, `main` and all, and test it.
 - Each test runs in a process of its own. A test that panics, traps or exits has failed, whatever the exit code, and stderr says
-  how it ended. The others still run, and none sees a global that another one changed.
-- `eval` and `test` add functions to the program, with names like `.main`, and the C functions `writev`, `fork`,
+  how it ended. The others still run, and none sees a global that another one changed. On Windows that is the program from its start, so the globals are made once more
+  for each test.
+- `eval` and `test` add functions to the program, with names like `.main`, and the C functions `writev`, `os_again`,
   `wait4`, `socketpair` and `readv`. For a program without `alloc`, `eval` adds `malloc` and `free` too. They do not work
   for a program that registers one of these with another type. Nor does `eval` if the `alloc` of the program gives no memory.
 - If a function has such a name and no parameters but gives something else than a `Bool`, stderr says that it is not run.
@@ -298,7 +317,7 @@ Slarp makes a program for any of these, wherever it runs itself:
 | `macos-universal` | Both, in one file |
 | `linux` | Linux on a 64-bit ARM processor |
 | `linux-x64` | Linux on an x86-64: a processor of Intel or AMD |
-| `windows-x64` | Windows 10 and later on an x86-64. It has [less of the library](c.md#where-c-functions-come-from) |
+| `windows-x64` | Windows 10 and later on an x86-64. See what is [different in C](c.md#on-windows) there |
 | `slarpos` | [SlarpOS](os.md) |
 | `pi4` | [An image](freestanding.md#an-image) of a Raspberry Pi 4 without a system |
 | `wasm` | [WebAssembly](webassembly.md) |

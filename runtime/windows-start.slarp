@@ -1,0 +1,277 @@
+; How a program starts another one on Windows, for std/cmd.slarp, and how it waits for it: os_start and waitpid. A program
+; cannot make a copy of itself here, as in start.slarp. The answers are those of Linux and macOS.
+(register create-process (Fn [(Ptr Byte) (Ptr Byte) Int Int Int32 UInt32 Int Int (Ptr Int) (Ptr Int)] Int32) "CreateProcessA")
+(register duplicate-handle (Fn [Int Int Int (Ptr Int) UInt32 Int32 UInt32] Int32) "DuplicateHandle")
+(register close-handle (Fn [Int] Int32) "CloseHandle")
+(register new-attributes (Fn [(Ptr Int) UInt32 UInt32 (Ptr Int)] Int32) "InitializeProcThreadAttributeList")
+(register set-attribute (Fn [(Ptr Int) UInt32 Int (Ptr Int) Int Int Int] Int32) "UpdateProcThreadAttribute")
+(register new-event (Fn [Int Int32 Int32 Int] Int) "CreateEventA")
+(register wait-for (Fn [UInt32 (Ptr Int) Int32 UInt32] UInt32) "WaitForMultipleObjects")
+(register exit-code-of (Fn [Int (Ptr UInt32)] Int32) "GetExitCodeProcess")
+(register terminate (Fn [Int UInt32] Int32) "TerminateProcess")
+(register new-timer (Fn [(Ptr Int) Int (Ptr Byte) Int UInt32 UInt32 UInt32] Int32) "CreateTimerQueueTimer")
+(register end-timer (Fn [Int Int Int] Int32) "DeleteTimerQueueTimer")
+(register search-in (Fn [(Ptr Byte) (Ptr Byte) Int UInt32 (Ptr Byte) Int] UInt32) "SearchPathA")
+(register attributes-of (Fn [(Ptr Byte)] Int32) "GetFileAttributesA")
+(register heed-no-keys (Fn [Int Int32] Int32) "SetConsoleCtrlHandler")
+(register c-handle-of (Fn [Int32] Int) "_get_osfhandle")
+(register c-getenv (Fn [(Ptr Byte)] (Ptr Byte)) "getenv")
+(register c-putenv (Fn [(Ptr Byte) (Ptr Byte)] Int32) "_putenv_s")
+(register c-descriptor (Fn [Int Int32] Int32) "_open_osfhandle")
+(register c-arguments (Fn [] (Ptr (Ptr (Ptr Byte)))) "__p___argv")
+(register path-of (Fn [Int (Ptr Byte) UInt32] UInt32) "GetModuleFileNameA")
+(register c-exit (Fn [Int32] Unit) "_exit")
+
+(defmodule Start
+  (private line line-len put puts needs-quotes word line-of wanted path is-file find information made-attributes given
+           pass launch most handles ids timers count late code status-of place-of is-exe keep forget pass-more say-again note note-len digits asked own-path number pipe-handle)
+
+  ; ------------------------------------------------------------ the words, that go in one text here
+
+  (def line (static Byte 32768))       ; it cannot be longer
+  (def line-len 0)
+  (sig put (Fn [Byte] Unit))
+  (defn put [c] (do (when (< line-len 32768) (Pointer.set! line line-len c)) (set! line-len (+ line-len 1))))
+  (sig puts (Fn [Byte Int] Unit))
+  (defn puts [c times] (let [i 0] (while (< i times) (do (put c) (set! i (+ i 1))))))
+
+  (sig needs-quotes (Fn [(Ptr Byte)] Bool))
+  (defn needs-quotes [word]
+    (let [i 0 yes (= (Pointer.get word 0) 0u8)]
+      (do (while (/= (Pointer.get word i) 0u8)
+            (let [c (Pointer.get word i)] (do (when (or (<= c 32u8) (= c \")) (set! yes true)) (set! i (+ i 1)))))
+          yes)))
+  ; One word, so that the C library of the other program reads the same one. There a \ only means itself, unless a " comes
+  ; after it: then two of them are one, and \" is that quote.
+  (sig word (Fn [(Ptr Byte)] Unit))
+  (defn word [text]
+    (let [i 0 slashes 0 quotes (needs-quotes text)]
+      (do (when (> line-len 0) (put \space))
+          (when quotes (put \"))
+          (while (/= (Pointer.get text i) 0u8)
+            (let [c (Pointer.get text i)]
+              (do (when (= c \") (puts \\ (+ slashes 1)))
+                  (set! slashes (if (= c \\) (+ slashes 1) 0))
+                  (put c)
+                  (set! i (+ i 1)))))
+          (when quotes (do (puts \\ slashes) (put \"))))))
+  ; False if they do not fit.
+  (sig line-of (Fn [(Ptr (Ptr Byte))] Bool))
+  (defn line-of [words]
+    (let [i 0]
+      (do (set! line-len 0)
+          (while (/= (Pointer.address (Pointer.get words i)) 0) (do (word (Pointer.get words i)) (set! i (+ i 1))))
+          (put 0u8)
+          (<= line-len 32768))))
+
+  ; ------------------------------------------------------------ where the program is
+
+  (def wanted (static Byte 4096))
+  (def path (static Byte 4096))
+  (sig size-of (Fn [(Ptr Byte)] Int))
+  (defn size-of [s] (let [n 0] (do (while (/= (Pointer.get s n) 0u8) (set! n (+ n 1))) n)))
+  (sig is-file (Fn [(Ptr Byte)] Bool))
+  (defn is-file [name] (= (bit-and (attributes-of name) 16i32) 0i32)) ; -1 if it is not there, and 16 is for a folder
+
+  ; Put in `path` which file this name is for: one that ends in .exe. If the name says in which folder, that can also be one without
+  ; any ending. Never a .bat or a .cmd: those go through cmd.exe, that does what it finds in the words. And without a folder it
+  ; is one of those of PATH, and not of the folder that we are in.
+  (sig find (Fn [(Ptr Byte)] Bool))
+  (defn find [name]
+    (let [size (size-of name) i 0 dot -1 folder false]
+      (if (or (= size 0) (> size 4000)) false
+        (do (while (<= i size)
+              (let [c (Pointer.get name i)]
+                (do (Pointer.set! wanted i c)
+                    (when (or (= c \/) (or (= c \\) (= c \:))) (do (set! folder true) (set! dot -1)))
+                    (when (= c \.) (set! dot i))
+                    (set! i (+ i 1)))))
+            (when (not (and (>= dot 0) (is-exe (Pointer.add name dot))))
+              (do (set! i 0)
+                  (while (< i 5) (do (Pointer.set! wanted (+ size i) (Pointer.get ".exe" i)) (set! i (+ i 1))))))
+            (if folder
+              (do (set! i 0)
+                  (while (< i (+ size 5)) (do (Pointer.set! path i (Pointer.get wanted i)) (set! i (+ i 1))))
+                  (or (is-file path) (and (< dot 0) (do (Pointer.set! path size 0u8) (is-file path)))))
+              (let [folders (c-getenv "PATH") n (if (= (Pointer.address folders) 0) 0u32 (search-in folders wanted 0 4096u32 path 0))]
+                (and (> n 0u32) (< n 4096u32))))))))
+  (sig is-exe (Fn [(Ptr Byte)] Bool))
+  (defn is-exe [end]
+    (let [i 0]
+      (do (while (and (< i 4) (= (bit-or (Pointer.get end i) 32u8) (Pointer.get ".exe" i))) (set! i (+ i 1))) ; also .EXE
+          (and (= i 4) (= (Pointer.get end 4) 0u8)))))
+
+  ; ------------------------------------------------------------ start it
+
+  (def information (static Int 14))    ; STARTUPINFOEX: its size, 0x100 for `these are its files`, those, and what it can inherit
+  (def made-attributes (static Int 16))
+  (def given (static Int 5))           ; the files that it gets, and how large made-attributes is
+  (def process (static Int 3))         ; PROCESS_INFORMATION: the process, its first thread, and their numbers
+
+  ; Give it another handle for this file, that it can inherit. Returns how many it gets now.
+  (sig pass (Fn [Int Int Int] Int))
+  (defn pass [fd at count]
+    (let [handle (if (< fd 0) -1 (c-handle-of (cast Int32 fd)))]
+      (do (Pointer.set! information at 0)
+          (if (or (< handle 1) (= (duplicate-handle -1 handle -1 (Pointer.add given count) 0u32 1i32 2u32) 0i32))
+            count
+            (do (Pointer.set! information at (Pointer.get given count)) (+ count 1))))))
+
+  ; And one more, for `again`: that puts in `more` which one, and hears what handle that is for the other program.
+  (def more -1)
+  (sig pass-more (Fn [Int] Int))
+  (defn pass-more [count]
+    (if (< more 0) count (let [n (pass more 0 count)] (do (when (> n count) (say-again (Pointer.get given count))) n))))
+
+  ; Start the program with this name, that gets these words. Returns a handle for it, or 0 if that does not go.
+  (sig launch (Fn [(Ptr Byte) (Ptr (Ptr Byte)) Int Int Int] Int))
+  (defn launch [name words in out err]
+    (if (not (and (find name) (line-of words))) 0
+      (let [n (pass-more (pass err 12 (pass out 11 (pass in 10 0)))) some (> n 0) i 0]
+        (do (Pointer.set! information 0 (if some 112 104))
+            (Pointer.set! information 7 0x10000000000)
+            (Pointer.set! information 13 (Pointer.address made-attributes))
+            (Pointer.set! given 4 128)
+            (Pointer.set! process 0 0)
+            (when some
+              (do (new-attributes made-attributes 1u32 0u32 (Pointer.add given 4))
+                  (set-attribute made-attributes 0u32 0x20002 given (* 8 n) 0 0)))
+            (create-process path line 0 0 (if some 1i32 0i32) (if some 524288u32 0u32) 0 0 information process)
+            (while (< i n) (do (close-handle (Pointer.get given i)) (set! i (+ i 1))))
+            (when (/= (Pointer.get process 0) 0) (close-handle (Pointer.get process 1)))
+            (Pointer.get process 0)))))
+
+  ; ------------------------------------------------------------ those that nobody waited for yet
+
+  (def most 64)                        ; Windows can wait for no more at once
+  (def handles (static Int 64))
+  (def ids (static Int 64))
+  (def timers (static Int 64))         ; that ends it, or 0
+  (def count 0)
+  (def code (static UInt32 1))
+
+  (sig keep (Fn [Int Int] Int))
+  (defn keep [handle id] (do (Pointer.set! handles count handle) (Pointer.set! ids count id) (set! count (+ count 1)) id))
+
+  ; What a program ends with that somebody else ended: 0xE00000 and the signal that this would be elsewhere.
+  (sig late (Fn [Int Byte] Unit))
+  (defn late [handle _] (do (terminate handle (cast UInt32 0xE000000E)) ()))
+  (export late "os_late")
+
+  (sig start (Fn [(Ptr (Ptr Byte)) Int Int Int Int] Int))
+  (defn start [words in out err seconds]
+    (if (= count most) -1
+      (let [name (if (= (Pointer.address (Pointer.get words 0)) 0) "" (Pointer.get words 0)) handle (launch name words in out err)]
+        (if (/= handle 0)
+          (do (when (> seconds 0)
+                (do (new-timer (Pointer.add timers count) 0 (Pointer.of late) handle (cast UInt32 (* 1000 seconds)) 0u32 8u32) ()))
+              (keep handle (bit-and (Pointer.get process 2) 0xFFFFFFFF)))
+          ; One that is not there has ended already. Its number is odd, and those of Windows are not.
+          (let [ended (new-event 0 1i32 1i32 0)]
+            (do (when (>= err 0)
+                  (do (Runtime.write err "cannot run " 11) (Runtime.write err name (size-of name)) (Runtime.write err "\n" 1) ()))
+                (keep ended (+ (* 2 ended) 1))))))))
+  (export start "os_start")
+
+  ; How C says elsewhere that a program ended: its code times 256, or the signal that it died of.
+  (sig status-of (Fn [Int] Int))
+  (defn status-of [code]
+    (cond (< code 256) (* code 256)
+          (= (bit-shift-right code 8) 0xE00000) (bit-and code 127)
+          (= code 0x80000003) 5                                        ; a check that stopped it
+          (or (= code 0xC0000005) (= code 0xC00000FD)) 11              ; no such memory, or no more stack
+          (or (= code 0xC0000094) (= code 0xC0000095)) 8
+          (= code 0xC000001D) 4
+          (= code 0xC000013A) 2                                        ; Ctrl-C
+          0xFF00))
+
+  (sig place-of (Fn [Int] Int))
+  (defn place-of [id] (let [i 0] (do (while (and (< i count) (/= (Pointer.get ids i) id)) (set! i (+ i 1))) i)))
+  ; Wait for the program with this number, or for any with -1. With `how` 1 the answer is 0 if none has ended.
+  (sig wait (Fn [Int32 (Ptr UInt32) Int32] Int))
+  (defn wait [id status how]
+    (let [any (= id -1i32) at (if any 0 (place-of (cast Int id))) n (if any count 1)]
+      (if (>= at count) -1
+        (let [which (cast Int (wait-for (cast UInt32 n) (Pointer.add handles at) 0i32 (if (= how 1i32) 0u32 (cast UInt32 0xFFFFFFFF))))]
+          (cond (= which 258) 0
+                (>= which n) -1
+                (forget (+ at which) status))))))
+  (export wait "waitpid")
+  (sig forget (Fn [Int (Ptr UInt32)] Int))
+  (defn forget [at status]
+    (let [id (Pointer.get ids at) handle (Pointer.get handles at) last (- count 1)]
+      (do (when (/= (Pointer.get timers at) 0) (end-timer 0 (Pointer.get timers at) -1))
+          (when (or (= (mod id 2) 1) (= (exit-code-of handle code) 0i32)) (Pointer.set! code 0 127u32)) ; no program has an odd number
+          (Pointer.set! status 0 (cast UInt32 (status-of (cast Int (Pointer.get code 0)))))
+          (close-handle handle)
+          (set! count last)
+          (Pointer.set! handles at (Pointer.get handles last))
+          (Pointer.set! ids at (Pointer.get ids last))
+          (Pointer.set! timers at (Pointer.get timers last))
+          (Pointer.set! timers last 0)
+          id)))
+
+  ; Be another program from now on: it gets the keys and the files, and this one waits, to end as it does. Then the file
+  ; `gone` goes, if there is one. Only returns if there is no such program.
+  (sig become (Fn [(Ptr Byte) (Ptr (Ptr Byte)) (Ptr Byte)] Unit))
+  (defn become [name words gone]
+    (let [handle (launch name words 0 1 2)]
+      (when (/= handle 0)
+        (do (heed-no-keys 0 1i32)
+            (Pointer.set! given 0 handle)
+            (wait-for 1u32 given 0i32 (cast UInt32 0xFFFFFFFF))
+            (exit-code-of handle code)
+            (when (/= (Pointer.get gone 0) 0u8) (Runtime.unlink gone))
+            (c-exit (cast Int32 (Pointer.get code 0)))))))
+  (sig execvp (Fn [(Ptr Byte) (Ptr (Ptr Byte))] Int))
+  (defn execvp [name words] (do (become name words "") -1))
+  (export execvp "execvp")
+
+  ; ------------------------------------------------------------ this program once more, for `slarp test`
+
+  ; Instead of a copy that goes on from here, as in start.slarp, it is the same program from its start. What it has to know is
+  ; in SLARP_AGAIN: at which number it goes on, and the handle of the pipe to say something to this one, as in 3,212.
+  (def number 0)                       ; for which one we are here, or 0 for none
+  (def pipe-handle 0)
+  (def told -1)                        ; the end of the pipe that the other one gets
+  (sig is-again (Fn [] Bool))
+  (defn is-again []
+    (let [text (c-getenv "SLARP_AGAIN") i 0 n 0]
+      (if (or (/= number 0) (= (Pointer.address text) 0)) (/= number 0)
+        (do (while (/= (Pointer.get text i) 0u8)
+              (let [c (Pointer.get text i)]
+                (do (if (= c \,) (do (set! number n) (set! n 0)) (set! n (+ (* n 10) (- (cast Int c) 48))))
+                    (set! i (+ i 1)))))
+            (set! pipe-handle n)
+            (c-putenv "SLARP_AGAIN" "")                                ; what this one starts is something else
+            true))))
+  (sig old-pipe (Fn [(Ptr Int32)] Unit))
+  (defn old-pipe [ends]
+    (do (Pointer.set! ends 1 (c-descriptor pipe-handle 32768i32))
+        (Pointer.set! ends 0 (Pointer.get ends 1))))                   ; it reads nothing
+
+  (def note (static Byte 48))
+  (def note-len 0)
+  (sig digits (Fn [Int] Unit))
+  (defn digits [n]
+    (do (when (>= n 10) (digits (/ n 10))) (Pointer.set! note note-len (cast Byte (+ 48 (mod n 10)))) (set! note-len (+ note-len 1))))
+  (sig say-again (Fn [Int] Unit))
+  (defn say-again [handle]
+    (do (set! note-len 0)
+        (digits asked) (Pointer.set! note note-len \,) (set! note-len (+ note-len 1)) (digits handle) (Pointer.set! note note-len 0u8)
+        (c-putenv "SLARP_AGAIN" note)
+        ()))
+  (def asked 0)
+  (def own-path (static Byte 4096))
+  (sig again (Fn [Int] Int))
+  (defn again [n]
+    (if (is-again) (if (= n number) 0 -2)
+      (do (path-of 0 own-path 4096u32)
+          (set! asked n)
+          (say-again 0)                                                ; until there is a pipe to tell about
+          (set! more told)
+          (let [handle (launch own-path (Pointer.get (c-arguments) 0) 0 1 2)]
+            (do (set! more -1)
+                (c-putenv "SLARP_AGAIN" "")
+                (if (= handle 0) -1 (keep handle (bit-and (Pointer.get process 2) 0xFFFFFFFF))))))))
+  (export again "os_again"))

@@ -1,4 +1,5 @@
-; The programs and libraries of Windows. What they need of C is in ucrtbase.dll, which every Windows has.
+; The programs and libraries of Windows. What they need of the system is in the libraries of runtime/windows.names, which
+; every Windows has. The C library is one of those.
 (defmodule Native.PE
   (use Text)
   (def base 0x140000000)
@@ -14,20 +15,103 @@
   (sig fill (Fn [Int Int] Unit))
   (defn fill [at n] (Pointer.set! (Table.half-at at) 0 (cast Int32 n)))
 
+  ; ---- what it uses of Windows, from each library in the order of runtime/windows.names
+
+  (def names-file -1)                  ; that file, open to read
+  (def used 0)                         ; how many of its libraries, and of each one:
+  (def dll-at (static Int 64))         ; where its name is in the text, and then where it is in the constants
+  (def dll-size (static Int 64))
+  (def first-import (static Int 64))
+
+  ; The library before this one has no more. If nobody uses it, it goes.
+  (sig end-library (Fn [] Unit))
+  (defn end-library []
+    (cond (= used 0) ()
+          (= (Pointer.get first-import (- used 1)) Image.imports) (set! used (- used 1))
+          (Image.add-import -1)))
+
+  (sig libraries (Fn [] Unit))
+  (defn libraries []
+    (let [i 0]
+      (do (while (< i Symbol.fixes)                                    ; what is only declared does not matter
+            (let [s (Pointer.get Symbol.fix-symbol i)]
+              (do (when (= (Pointer.get Symbol.part s) Symbol.unknown) (Pointer.set! Symbol.place s 1)) (set! i (+ i 1)))))
+          (set! at len)
+          (set! len (+ len (read-all names-file (Pointer.add text len) (- most len))))
+          (Pointer.set! text len \newline)
+          (while (< at len)
+            (do (set! name-at at)
+                (while (is-name (now)) (set! at (+ at 1)))             ; a comment has no name
+                (set! name-len (- at name-at))
+                (if (take ":")
+                  (do (end-library)
+                      (check-room used 64)
+                      (Pointer.set! dll-at used name-at)
+                      (Pointer.set! dll-size used name-len)
+                      (Pointer.set! first-import used Image.imports)
+                      (set! used (+ used 1)))
+                  (let [s (Symbol.place-for 0)]
+                    (when (all-of (> name-len 0) (> (Pointer.get Symbol.size s) 0)
+                                  (= (Pointer.get Symbol.part s) Symbol.unknown) (= (Pointer.get Symbol.place s) 1))
+                      (do (check-longs s) (Image.bring-in s)))))
+                (next-line)))
+          (end-library)
+          (Image.find-missing false))))
+
+  ; A `long` has 32 bits here and 64 elsewhere. Does the program give or expect 64? What comes here is where they are in the
+  ; type, and who has 64 bits instead: ` 01 llabs`.
+  (sig check-longs (Fn [Int] Unit))
+  (defn check-longs [s]
+    (do (spaces)
+        (while (is-digit (now))
+          (let [n (- (cast Int (now)) 48) here at]
+            (do (when (= (type-in s n) Type.i64)
+                  (do (say "slarp: ") (Symbol.say-name s)
+                      (say " is for a C long, that has 32 bits on Windows: register it with an Int32 there, or use ")
+                      (set! at here)
+                      (while (is-digit (now)) (set! at (+ at 1)))
+                      (spaces)
+                      (set! here at)
+                      (while (is-name (now)) (set! at (+ at 1)))
+                      (out-write 2 (Pointer.add text here) (- at here))
+                      (say "\n")
+                      (out-exit 1)))
+                (set! at (+ here 1)))))))
+  ; Parameter n of a function that is somewhere else, from 1 on, or 0 for its result. -1 if nobody says it.
+  (sig type-in (Fn [Int Int] Int))
+  (defn type-in [s n]
+    (let [i 0 found -1]
+      (do (when (/= (Symbol.header s) 0)
+            (do (set! at (Symbol.header s))
+                (must "(")
+                (while (not (take ")"))
+                  (let [t (Type.read)]
+                    (do (set! i (+ i 1)) (when (= i n) (set! found t)) (Reader.skip-braces) (take ",") (spaces))))
+                (spaces)
+                (when (and (= n 0) (take "->")) (do (spaces) (take "(") (set! found (Type.read))))))
+          found)))
+
   ; ---- where each table is in the constants
-  (def imported 0) (def lookups 0) (def hints 0) (def dll 0) (def exported 0) (def places 0) (def names 0) (def own-name 0) (def tables-end 0)
+  (def imported 0) (def lookups 0) (def hints 0) (def resources 0) (def exported 0) (def places 0) (def names 0) (def own-name 0) (def tables-end 0)
 
   (sig tables (Fn [Bool] Unit))
   (defn tables [library]
     (let [n Image.exports i 0]
-      (do (set! imported (Table.aligned))                              ; one library, and an empty one
-          (Table.constant 0 40)
-          (set! lookups (Table.aligned))                               ; for each function where its name is, and 0
-          (Table.constant 0 (* 8 (+ Image.imports 1)))
+      (do (set! imported (Table.aligned))                              ; the libraries, and an empty one
+          (Table.constant 0 (* 20 (+ used 1)))
+          (set! lookups (Table.aligned))                               ; for each function where its name is, and 0 after a library
+          (Table.constant 0 (* 8 Image.imports))
           (set! hints Parts.constants-len)                             ; two bytes for a guess, and the name
           (while (< i Image.imports)
-            (do (Table.constant 0 2) (Table.name-of (Image.import i)) (Table.constant 0 (mod Parts.constants-len 2)) (set! i (+ i 1))))
-          (set! dll (Table.text "ucrtbase.dll"))
+            (do (when (>= (Image.import i) 0)
+                  (do (Table.constant 0 2) (Table.name-of (Image.import i)) (Table.constant 0 (mod Parts.constants-len 2))))
+                (set! i (+ i 1))))
+          (set! i 0)
+          (while (< i used)
+            (let [from (Pointer.get dll-at i)]
+              (do (Pointer.set! dll-at i Parts.constants-len) (Table.part from (Pointer.get dll-size i)) (set! i (+ i 1)))))
+          (set! i 0)
+          (when (not library) (tell-code-page))
           (when library
             (do (set! exported (Table.aligned))
                 (Table.constant 0 40)
@@ -41,16 +125,34 @@
                 (set! own-name (Table.text (Pointer.get Image.library-name 0)))
                 (set! tables-end Parts.constants-len))))))
 
+  ; Texts are UTF-8, also the arguments of the program and the names of files: Windows 10 does that since 2019 for a program
+  ; that says so in its manifest. That is a resource, a tree of three levels: kind 24, number 1, and any language.
+  (sig tell-code-page (Fn [] Unit))
+  (defn tell-code-page []
+    (let [level (fn [id to] (do (Table.constant 0 14) (Table.constant 1 2) (Table.constant id 4) (Table.constant to 4)))]
+      (do (set! resources (Table.aligned))
+          (level 24 0x80000018) (level 1 0x80000030) (level 0 72)
+          (Table.constant 0 4) (Table.constant (size-of (manifest)) 4) (Table.constant 0 8)
+          (Table.text (manifest))
+          ())))
+  (sig manifest (Fn [] (Ptr Byte)))
+  (defn manifest [] "<assembly xmlns='urn:schemas-microsoft-com:asm.v1' manifestVersion='1.0'><application><windowsSettings><activeCodePage xmlns='http://schemas.microsoft.com/SMI/2019/WindowsSettings'>UTF-8</activeCodePage></windowsSettings></application></assembly>")
+
   (sig fill-tables (Fn [Bool] Unit))
   (defn fill-tables [library]
     (let [n Image.exports i 0 at hints]
-      (do (when (> Image.imports 0)
-            (do (fill imported (constant-at lookups))
-                (fill (+ imported 12) (constant-at dll))
-                (fill (+ imported 16) (from-base Image.writable))))
+      (do (when (not library) (fill (+ resources 72) (constant-at (+ resources 88))))
+          (while (< i used)
+            (let [one (+ imported (* 20 i)) before (* 8 (Pointer.get first-import i))]
+              (do (fill one (constant-at (+ lookups before)))
+                  (fill (+ one 12) (constant-at (Pointer.get dll-at i)))
+                  (fill (+ one 16) (from-base (+ Image.writable before)))
+                  (set! i (+ i 1)))))
+          (set! i 0)
           (while (< i Image.imports)
-            (do (Table.set-constant! (+ lookups (* 8 i)) (constant-at at))
-                (set! at (Type.round (+ at (+ 3 (Pointer.get Symbol.size (Image.import i)))) 2))
+            (do (when (>= (Image.import i) 0)
+                  (do (Table.set-constant! (+ lookups (* 8 i)) (constant-at at))
+                      (set! at (Type.round (+ at (+ 3 (Pointer.get Symbol.size (Image.import i)))) 2))))
                 (set! i (+ i 1))))
           (when library
             (do (fill (+ exported 12) (constant-at own-name))
@@ -73,7 +175,7 @@
 
   (sig write (Fn [Bool] Unit))
   (defn write [library]
-    (do (Image.find-missing true)
+    (do (libraries)
         (when (> Parts.zeroes-alignment 0x10000) (set! Parts.zeroes-alignment 0x10000)) ; the system moves a program by that much
         (tables library)
         (Image.lay-out (+ base page) page false)
@@ -95,21 +197,26 @@
               (File.half 6) (File.half 0) (File.half 6) (File.half 0)  ; Windows 6, as nothing newer is needed
               (File.half (+ moves page)) (File.half block) (File.half 0)
               (File.number 3 2) (File.number 0x160 2)                  ; a terminal, any address, and data is not for running
-              (File.word 0x800000) (File.word page) (File.word 0x100000) (File.word page) (File.half 0) (File.half 16)
+              (File.word 0x1000000) (File.word page)                   ; twice the stack of elsewhere: each call has 32 bytes more
+              (File.word 0x100000) (File.word page) (File.half 0) (File.half 16)
               (if library (do (File.half (constant-at exported)) (File.half (- tables-end exported))) (File.word 0))
-              (if (> Image.imports 0) (do (File.half (constant-at imported)) (File.half 40)) (File.word 0))
-              (File.word 0) (File.word 0) (File.word 0)
+              (if (> Image.imports 0) (do (File.half (constant-at imported)) (File.half (* 20 (+ used 1)))) (File.word 0))
+              (if library (File.word 0) (do (File.half (constant-at resources)) (File.half (+ 88 (size-of (manifest))))))
+              (File.word 0) (File.word 0)
               (File.half moves) (File.half 12)
               (File.to (+ File.len 48))
-              (File.half data) (File.half (* 8 (+ Image.imports 1)))
+              (if (> Image.imports 0) (do (File.half data) (File.half (* 8 Image.imports))) (File.word 0)) ; no empty table: it does not load that
               (File.to (+ File.len 24))
               (section ".text" code code-size code-at (up code-size) 0x60000020)
               (section ".data" data data-room data-at (up data-size) 0xC0000040)
               (section ".reloc" moves 12 moves-at block 0x42000040)
               (File.to code-at)
               (Image.put-code)
+              ; Windows puts the addresses of the functions over a copy of `lookups`. It skips a library whose first place is 0.
               (File.to data-at)
-              (Image.put-data)
+              (File.all (Pointer.add Parts.constants lookups) (* 8 Image.imports))
+              (File.to (+ data-at (- Image.data-base Image.writable)))
+              (File.all Parts.data Parts.data-len)
               ; Nothing in here has to change when the system moves it: all addresses are relative. It wants to hear that.
               (File.to moves-at)
               (File.half code) (File.half 12) (File.half 0)

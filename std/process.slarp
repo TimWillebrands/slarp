@@ -9,6 +9,8 @@
 ; time in a buffer of its own and allocates nothing. This is for everything else.
 (include "cmd.slarp")
 
+(register os-execvp (Fn [(Ptr Byte) (Ptr (Ptr Byte))] Int) "execvp")
+
 ; The programs of a pipeline in order, each as its words. One program is a
 ; pipeline of one.
 (deftype Command [stages (Array (Array (Array Byte)))])
@@ -29,12 +31,16 @@
     (Array.reduce (Command.stages &second) @(Command.stages &first)
       (fn [all stage] (Array.push-back all @stage)))))
 
+; The words as C wants them: each ends in a 0, and there is a null behind the last. The second points into the first.
+(sig Command.texts (Fn [(Ref (Array (Array Byte)))] (Array (Array Byte))))
+(defn Command.texts [words] (Array.map words (fn [word] (Array.push-back @word (Int.to-byte 0)))))
+(sig Command.argv (Fn [(Ref (Array (Array Byte)))] (Array (Ptr Byte))))
+(defn Command.argv [texts] (Array.push-back (Array.map texts (fn [text] (Array.unsafe-raw text))) (Pointer.null)))
+
 ; Become the program of these words. Only returns if that fails, after it said so.
 (sig Command.exec-words (Fn [(Ref (Array (Array Byte)))] Unit))
 (defn Command.exec-words [words]
-  (let [texts (Array.map words (fn [word] (Array.push-back @word (Int.to-byte 0))))
-        argv (Array.push-back (Array.map &texts (fn [text] (Array.unsafe-raw text)))
-                              (Pointer.null))]
+  (let [texts (Command.texts words) argv (Command.argv &texts)]
     (do (when (> (Array.length words) 0)
           (do (os-execvp @(Array.nth &argv 0) (Array.unsafe-raw &argv)) ()))
         (eprint "cannot run ")
@@ -55,29 +61,18 @@
 (defn Command.close [fd] (when (> fd 2) (do (os-close fd) ())))
 
 ; Start every program of c: the first reads `in`, the last writes `out`, and each
-; one in between reads what the one before it writes. `other` is a file
-; descriptor that the programs should not have, or -1. Returns their process
-; ids, in order.
-(sig Command.start (Fn [(Ref Command) Int Int Int] (Array Int)))
-(defn Command.start [c in out other]
+; one in between reads what the one before it writes. They have no other files of
+; this program than those and its stderr. Returns their process ids, in order.
+(sig Command.start (Fn [(Ref Command) Int Int] (Array Int)))
+(defn Command.start [c in out]
   (let [stages (Command.stages c) n (Array.length stages) pids [] from in i 0]
     (do (while (< i n)
           (let [last (= i (- n 1)) to out next -1]
             (do (when (not last)
                   (do (pipe-open) (set! to pipe-in) (set! next pipe-out)))
-                (let [pid (cmd-int (os-fork))]
-                  (do (when (< pid 0) (panic "cannot fork"))
-                      (when (= pid 0)
-                        (do (os-dup2 from 0)
-                            (os-dup2 to 1)
-                            (Command.close from)
-                            (Command.close to)
-                            (Command.close next)
-                            (Command.close other)
-                            (when (not last) (Command.close out))
-                            (os-alarm cmd-timeout)
-                            (Command.exec-words (Array.nth stages i))
-                            (os-exit 127)))
+                (let [texts (Command.texts (Array.nth stages i)) argv (Command.argv &texts)
+                      pid (os-start (Array.unsafe-raw &argv) from to 2 cmd-timeout)]
+                  (do (when (< pid 0) (panic "cannot start another program"))
                       (set! pids (Array.push-back pids pid))))
                 (when (> i 0) (Command.close from))
                 (when (not last) (Command.close to))
@@ -94,13 +89,13 @@
 ; that stopped it: of the last program, if it is a pipeline. 127 means that the
 ; program could not be started.
 (sig Command.run (Fn [Command] Int))
-(defn Command.run [c] (Command.wait &(Command.start &c 0 1 -1)))
+(defn Command.run [c] (Command.wait &(Command.start &c 0 1)))
 
 ; The same, and all that it wrote to stdout. What it writes to stderr is not kept.
 (sig Command.capture (Fn [Command] Capture))
 (defn Command.capture [c]
   (do (pipe-open)
-      (let [read pipe-out write pipe-in pids (Command.start &c 0 write read)]
+      (let [read pipe-out write pipe-in pids (Command.start &c 0 write)]
         (do (os-close write)
             (let [text (read-fd read)]
               (do (os-close read)

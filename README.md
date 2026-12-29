@@ -45,7 +45,7 @@ is no runtime.
 
 ## Get started
 
-You need macOS with Apple silicon, or Linux on an x86-64 or a 64-bit ARM processor. There is nothing to install: no LLVM, no C compiler, no assembler and
+You need macOS with Apple silicon, or Linux on an x86-64 or a 64-bit ARM processor. For Windows, [make a `slarp.exe`](docs/start.md#on-windows) on one of these. There is nothing to install: no LLVM, no C compiler, no assembler and
 no linker. Take the first `./slarp` from the repository, once per clone:
 
 ```sh
@@ -66,6 +66,7 @@ After that Slarp builds itself, with [`nob.slarp`](nob.slarp), a build script in
 ./nob.slarp lean       # check the proof, compare compiler and model (needs elan)
 ./nob.slarp wasm-test  # compare programs as WebAssembly with the same ones here (needs Node.js)
 ./nob.slarp os-test    # build SlarpOS and try it in the emulator (needs qemu)
+./nob.slarp windows-test  # make slarp.exe and try it (needs Wine)
 ```
 
 And it runs programs:

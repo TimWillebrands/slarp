@@ -344,8 +344,8 @@ carp
 The programs get the stdin and stderr of your program, and its stdout unless you capture
 that. `cmd-timeout` stops them after a number of seconds, as below.
 
-The other functions in the file support these: `Command.start`, `Command.wait`, `Command.exec-words`
-and `Command.close`.
+The other functions in the file support these: `Command.start`, `Command.wait`, `Command.exec-words`,
+`Command.texts`, `Command.argv` and `Command.close`.
 
 ### Without allocating
 
@@ -379,7 +379,6 @@ hi
 | `cmd-start` | `(Fn [Int Int Int] Int)` | Starts it with these file descriptors as stdin, stdout and stderr. Process id |
 | `cmd-wait` | `(Fn [Int] Int)` | Waits for a process id. Exit code, as `cmd-run` |
 | `cmd-wait-pid` | `(Fn [Int] Int)` | Same, but returns which process it was. -1 waits for any. The exit code is in `cmd-code` |
-| `cmd-exec` | `(Fn [] Unit)` | Becomes the command. Only returns if that fails |
 | `pipe-open` | `(Fn [] Unit)` | Makes a pipe: write to `pipe-in`, read from `pipe-out`. Neither is 0, 1 or 2 |
 | `file-open` `file-create` | `(Fn [(Ptr Byte)] Int)` | File descriptor to read, or to write a new file. -1 if that fails. Never 0, 1 or 2, also if the program was started without one of those |
 | `env-get` | `(Fn [(Ptr Byte)] (Ptr Byte))` | Environment variable, or `""` |
@@ -389,8 +388,18 @@ hi
 Set `cmd-timeout` to a number of seconds to stop programs that take longer. [`nob.slarp`](../nob.slarp)
 is a larger example.
 
-The other functions in the file support these: `cmd-put`, `cmd-streams`, `cmd-stream`, `cmd-above`,
-`cmd-raise`, `cmd-int` and `pipe-fd`.
+The other functions in the file support these: `cmd-put`, `cmd-above`, `cmd-raise`, `cmd-int` and `pipe-fd`.
+
+### On Windows
+
+All of this works on Windows too, with a few differences:
+
+- Only a program that ends in `.exe` runs. You can leave that out: `(run git log)` is `git.exe`. A `.bat` or `.cmd` gives 127, because Windows would let `cmd.exe` read
+  the arguments, and that does more with them than pass them on. If you want that, say so: `(run cmd "/c" "build.bat")`.
+- A name without a folder is looked up in `PATH` only, and not in the current directory, as elsewhere. For that one write `./tool`.
+- Programs there have no signals. One that `cmd-timeout` stops gives 142, and one that a check of Slarp stops gives 133, as elsewhere. For a bad pointer or a full stack it is 139.
+- `Command.exec` starts the other program, waits, and ends as that one does.
+- At most 64 programs that nobody has waited for can be there at once.
 
 ## Files and programs for safe code
 
@@ -452,7 +461,8 @@ Where a `Files` ends:
 A `Files` cannot be copied with `@`: it owns the open directory, and closes that when it [is dropped](ownership.md#run-code-when-a-value-is-dropped). Lend it with
 `&`. `(show &files)` is only `<Files.Files>`. A `sig` outside the library cannot name the type, so leave the `sig` out.
 
-`Files` works on macOS and Linux, where the library knows the numbers of the system. On another system `Files.open` gives `Denied`.
+`Files` works on macOS, Linux and Windows, where the library knows how to ask the system for this. On another system `Files.open` gives `Denied`. On Windows also a name
+with a `\` or a `:` in it is `Outside`, and besides a symlink nothing else that leads elsewhere is followed, such as a junction.
 
 ### Programs
 

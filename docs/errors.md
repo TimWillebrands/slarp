@@ -304,7 +304,7 @@ A message of your own, from [`macro-error`](macros.md#deciding), has no fixed te
 | `cannot read input` | The compiler could not read stdin, or it was given a directory |
 | `cannot read` with a file | It does not exist, or is not yours to read |
 | `cannot write to` with a directory | There has to be room for a temporary file in `TMPDIR` or `/tmp` |
-| `cannot fork` | The system is out of processes or memory |
+| `cannot find itself` | `slarp` starts itself for each part of the work. On Linux it needs `/proc` for that |
 | `use -o, this is not a .slarp or .mlir file` | Without a known extension to take off, the executable would replace the source |
 | `the targets are macos, macos-x64, macos-universal, linux, linux-x64, windows-x64, slarpos, pi4 and wasm, not` with a name | See [`slarp com --target`](start.md#scripts-and-executables) |
 | `there are no shared libraries for` with a target | [`--library`](c.md#make-a-shared-library) is for Linux, macOS and Windows |
@@ -318,6 +318,8 @@ A message of your own, from [`macro-error`](macros.md#deciding), has no fixed te
 | `asm outside a function is not possible in WebAssembly` | The same |
 | `this is registered with another type than it has` with a name | For [WebAssembly](webassembly.md) a function has one type. Register it with the type that it was exported with, or that the library uses |
 | `nothing here defines this:` with names | They are registered, or an `asm` uses them, but [nobody has them](c.md#where-c-functions-come-from). For an executable on macOS, and one with the C library on Linux, it is the system that says so when it starts, in its own words |
+| `nothing here defines this, and no library of Windows has it:` with names | The same, for [Windows](c.md#on-windows). It can be a function that C only has in a header file there, such as `snprintf` |
+| `is for a C long, that has 32 bits on Windows` with a function | [Register it](c.md#on-windows) with an `Int32` there, or use the other function that it names |
 | `in asm,` with a reason and a line | The assembler does not take that line of an [`asm`](c.md#instructions). A line that it does not know can be a number: `.inst 0xd503201f` |
 | `asm can have these constraints:` with a list | [They say](c.md#instructions) in which registers the operands go |
 | `there are no registers left for an asm` | It has too many operands, or names too many registers that it changes |
@@ -329,9 +331,9 @@ A message of your own, from [`macro-error`](macros.md#deciding), has no fixed te
 | `because of this error, some types or what a function reaches can be missing here` | `slarp look` found the definition, but the program has the error above it |
 | `there may be errors in more functions than these` | There were [more than ten](#more-than-one), or the compiler stopped looking |
 | `this crashed` with a step | A bug in Slarp: please keep the program |
-| `cmd: cannot run` with a program | Not there, or not executable |
+| `cannot run` with a program | Not there, or not executable. On Windows [it has to end in `.exe`](library.md#on-windows) |
 | `cmd: command too long`, `cmd: too many arguments` | More than 1 MB of arguments, or 10,000 of them |
-| `cmd: cannot fork`, `cmd: cannot make a pipe` | The system is out of processes, memory or open files |
+| `cmd: cannot start another program`, `cmd: cannot make a pipe` | The system is out of processes, memory or open files |
 
 These start with `slarp:`, or with `cmd:` if starting another program went wrong. Any other message that starts with `slarp:` and has no file and
 line comes from the back end. That is a bug in Slarp: please keep the program.
@@ -357,7 +359,7 @@ FAILED test-price
 1 of 1 failed
 ```
 
-On macOS and Linux it then dies from signal 5: a shell gives exit code 133. That is also so when stderr is closed, or a pipe that nobody reads any more.
+On macOS and Linux it then dies from signal 5: a shell gives exit code 133. On Windows the exit code is 0x80000003, that `cmd-wait` makes 133 of. That is also so when stderr is closed, or a pipe that nobody reads any more.
 The other reasons are:
 
 - `no memory for 4096 bytes`: `alloc` gave a null pointer.
