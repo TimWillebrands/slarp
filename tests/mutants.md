@@ -1108,7 +1108,7 @@ Also without inference.
 ## near: only of the vector that is there
 
 ```diff
--(or (= only 0) (= only t))
+-(or (= near-only 0) (= near-only t))
 +true
 ```
 
