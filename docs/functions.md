@@ -74,6 +74,32 @@ or comparison. The error then says which copy it is about, and which line asked 
 x.slarp:3: error: cannot compare (Array Int), in same (Fn [(Array Int) (Array Int)] Bool) from x.slarp:5
 ```
 
+So a function that nobody uses yet, or only with numbers, can still be wrong for a text or a function. If it has a `sig`, that says it is
+for every type, and `slarp check` tries it with numbers, and with functions, which own memory and may borrow:
+
+```clojure
+(include "std.slarp")
+
+(sig pair-up (Fn [a] (Array a)))
+(defn pair-up [x] [x x])
+
+(defn main [] (Array.length &(pair-up 1)))
+```
+
+```text
+x.slarp:4: warning: used after move: x, in pair-up (Fn [(Fn [Int] Int)] (Array (Fn [Int] Int))), which its sig allows
+  in: (defn pair-up [x] [x x])
+  moved at x.slarp:4: (defn pair-up [x] [x x])
+  fix: there, copy it: @&x
+```
+
+A warning is no error: the program compiles, and the exit code is 0. `[@&x x]` works for every type that can be copied.
+
+- It is about ownership. A function that adds or compares its `a`, or puts it in [raw memory](c.md), is not for every type, and gets no warning. Neither does one
+  that copies it, although a type with a [drop function](ownership.md#run-code-when-a-value-is-dropped) has no copies.
+- Functions without a `sig`, and those of an included file, are not tried. If yours is not meant for every type, write the type that it is for, or
+  leave out the `sig`.
+
 Limits:
 
 - A local is not generic. `(let [id (fn [x] x)] ...)` works for one type.

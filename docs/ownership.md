@@ -195,6 +195,9 @@ borrowing from the array that went in. So you cannot replace that array by the r
 x.slarp:8: error: reference outlives the value it borrows
 ```
 
+The same goes for a function that takes the array and gives back `(Array.filter &xs keep)`. If it is generic, it works for numbers and texts, and
+[`slarp check` warns](functions.md#generic-functions) that it does not for functions.
+
 If the old array can stay as it is, give the result a name of its own:
 `(let [kept (Array.filter &hooks keep)] ...)`. To replace it, copy the closures yourself. A copy with `@` borrows what the
 closure captured, not the array it was in:

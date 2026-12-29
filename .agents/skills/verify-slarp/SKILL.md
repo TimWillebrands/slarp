@@ -64,6 +64,7 @@ The tests are programs in `tests/`, and what they check is mostly data.
 
 - An error: a row or a block in `tests/errors.md`. The top of that file says how it works. The message and line have to be exact.
 - Something a rule must not reject: the same, with `accepted` instead of the message.
+- A warning of `slarp check`: a block in the same file, with all that it says. The program can have functions next to it that should get none.
 - A check that stops a program when it runs, with its message: `tests/stopped.slarp`.
 - What a test says that fails: a test in `tests/fails.slarp`, or in `tests/fails-bare.slarp` for a program without arrays. `slarp test` has to print the `.out` next to it. Mutants see these too.
 - Something about safe code: put the line `; plugin.slarp` after the program. What comes after that line goes in that file, for an `(include-safe "plugin.slarp")` above it.

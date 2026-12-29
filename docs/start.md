@@ -191,7 +191,8 @@ and exit with 1. If that is only the form that is wrong, they add the cause and 
 Write a `?` for what you do not know yet, and `check` says [what fits there](errors.md#holes).
 
 **`check`** makes no program, so it only takes a few milliseconds. No output and exit
-code 0 mean that there is no error.
+code 0 mean that there is no error. A `warning:` is about a [generic function](functions.md#generic-functions) that compiles now, and would not for
+each type that its `sig` allows. The exit code is then 0 too.
 
 **`sigs`** prints one definition on each line, in the order of the file: functions, C functions, globals and types.
 It leaves out what the file includes, and macros, which have no type: use `look` for those.
@@ -292,7 +293,7 @@ still an error, stderr has the error, and stdout what is known all the same, wit
 | `slarp com x.slarp --library` | Makes [a shared library](c.md#make-a-shared-library): a `.so`, `.dylib` or `.dll` |
 | `slarp asm x.slarp` | Prints it as assembler, [to use in a program in C](c.md#use-it-from-c) |
 | `slarp mlir x.slarp` | Prints the MLIR. Without a file it reads stdin |
-| `slarp check x.slarp` | Only looks for errors, and says how to fix them |
+| `slarp check x.slarp` | Only looks for errors, and says how to fix them. Also tries generic functions with other types |
 | `slarp sigs x.slarp` | Prints what the file defines, with the types |
 | `slarp look x.slarp 'Array.*'` | [Finds definitions](#look), with their type, place and comment, and what they reach outside the program |
 | `slarp eval x.slarp '(f 1)'` | Prints the value of an expression |

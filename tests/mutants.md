@@ -4071,13 +4071,6 @@ Also without inference.
 +(between at form) false
 ```
 
-## fix: copy only what can be copied
-
-```diff
--            (and (= (find-owned t a-drop) 0) (= (find-owned t a-function) 0)))))
-+            true)))
-```
-
 ## fix: a function cannot be copied for sure
 
 ```diff
@@ -5297,4 +5290,156 @@ Also without inference.
 -(or (node-is head "match") (node-is head "match-ref")) (> i 2)
 -                       false)]
 +false)]
+```
+
+## tries: with numbers
+
+```diff
+-          (begin i as-number)
+-          (define-tried)
++          ()
+```
+
+## tries: with closures
+
+```diff
+-          (set! trying as-closure)
+-          (define-tried)
++          ()
+```
+
+## tries: not a function that asks more of a type
+
+```diff
+-          (begin i as-closure-loosely)
+-          (define-tried)
++          (begin i as-closure-loosely)
+```
+
+## tries: that is no news
+
+```diff
+-(or (= trying as-closure-loosely) (not (is-own f)))
++(not (is-own f))
+```
+
+## tries: whoever owns what, the first time
+
+```diff
+-(and (= trying as-closure-loosely) at-lifetime)
++false
+```
+
+## tries: only with a sig
+
+```diff
+-(and (= (Pointer.get fn-node i) f) (Pointer.get fn-sigged i))
++(= (Pointer.get fn-node i) f)
+```
+
+## tries: nothing about what is in an included file
+
+```diff
+-(or (= trying as-closure-loosely) (not (is-own f)))
++(= trying as-closure-loosely)
+```
+
+## tries: each function once
+
+```diff
+-(if (Pointer.get is-said about)
++(if false
+```
+
+## tries: one with a sig by itself
+
+```diff
+-(and (/= f tried-form) (is-sigged f)) (note partly 0)
++false (note partly 0)
+```
+
+## tries: say what was not tried to the end
+
+```diff
+-(note partly 0)
++()
+```
+
+## tries: say that also if it was said before
+
+```diff
+-                    (set! is-partly true)
+-                    (do (Pointer.set! is-said about true)
++                    ()
++                    (do (Pointer.set! is-said about true)
+```
+
+## tries: another type for each variable
+
+```diff
+-(set! t (number-after t))
++()
+```
+
+## tries: whole numbers
+
+```diff
+-(if (floating after) (number-after after) after)
++after
+```
+
+## tries: go on behind it
+
+```diff
+-(set! next-try (+ i 1))
++(set! next-try (+ i 2))
+```
+
+## tries: not more than ten
+
+```diff
+-(or (= from Tries.next-try) (= Tries.warning-count max-shown))
++(= from Tries.next-try)
+```
+
+## tries: a full table
+
+```diff
+-(and (/= code 0) (/= code Tries.stopped))
++false
+```
+
+## outlives: only an array of functions holds functions
+
+```diff
+-(and (= (ty-kind t) ty-array) (= (ty-kind (ty-arg t)) ty-fn))
++(= (ty-kind t) ty-array)
+```
+
+## outlives: only a call counts as borrowing
+
+```diff
+-(when (and called (and (= (ty-kind t) ty-array)
++(when (and true (and (= (ty-kind t) ty-array)
+```
+
+## fix: copy the elements of the same type
+
+```diff
+-(and (= t (Pointer.get env-type e)) (and
++(and true (and
+```
+
+## fix: copy the elements that can be copied
+
+```diff
+-(and (is-written (Pointer.get env-sym e)) (can-copy t))
++(is-written (Pointer.get env-sym e))
+```
+
+## fix: copy the elements of what has a name
+
+```diff
+-(and (is-written (Pointer.get env-sym e)) (can-copy t))
++(can-copy t)
 ```
