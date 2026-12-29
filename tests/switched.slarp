@@ -57,18 +57,21 @@
 
 (defn key-of [text] (Array.reduce text 5381 (fn [sum c] (bit-and (+ (* sum 33) (cast Int @c)) 0xFFFFFFFFFFFF))))
 
+; Is it about what `slarp check` warns of?
+(defn warns [check] (is (Check.words check) (checker)))
+
 ; What is about the command and not about the compiler is left out. So are the ones with deep calls: with
 ; the switches they need more stack than there is.
 (defn check-tests []
   (let [checks (Array.filter &(all-error-checks [])
-                 (fn [check] (and (or (is (Check.words check) "./slarp ir") (is (Check.words check) (compiler)))
+                 (fn [check] (and (or (is (Check.words check) "./slarp ir") (or (is (Check.words check) (compiler)) (warns check)))
                                   (not (starts (Check.name check) "deep calls")))))
         tests (the (Array Test) []) i 0]
     (do (while (< i (Array.length &checks))
           (let [check (Array.nth &checks i) path (join &[(str (directory)) (str "tests/") (Int.to-string i) (str ".slarp")])]
             (do (write-text &path (Check.input check))
                 (set! tests (Array.push-back tests
-                  (Test.init @(Check.name check) path (str "") Ask.for-program false (str "") (str "") @(Check.expected check) @(Check.keep check)
+                  (Test.init @(Check.name check) path (str "") (if (warns check) Ask.for-check Ask.for-program) false (str "") (str "") @(Check.expected check) @(Check.keep check)
                              (key-of (Check.input check)))))
                 (set! i (+ i 1)))))
         tests)))
@@ -98,9 +101,11 @@
 
 (def took (static Int 4000)) ; how many milliseconds each needs with the compiler as it is
 
-(def round-limit 0) ; how many seconds one round can take
+(def round-limit 0) ; how many seconds one round can take, and one process that tries generic functions: see Tries
 
-; For Rounds.run: this compiler is no program that can start itself again, so here a round is a fork.
+; For Rounds: this compiler is no program that can start itself again, so here that is a fork.
+(sig fork-again (Fn [Int] Int))
+(defn fork-again [_] (let [pid (cmd-int (os-fork))] (do (when (= pid 0) (do (os-alarm round-limit) ())) pid)))
 (sig start-round (Fn [Int Int Int (Ptr Byte)] Int))
 (defn start-round [in out err path]
   (let [pid (cmd-int (os-fork)) i 3]
@@ -108,8 +113,11 @@
           (do (os-dup2 in 0) (os-dup2 err 2) (os-dup2 out 1)
               (while (< i 64) (do (os-close i) (set! i (+ i 1))))
               (os-alarm round-limit)
-              (Rounds.compile-here false path)))
+              (Rounds.compile-here false path fork-again)))
         pid)))
+
+; Does only what the compiler says count, and not the program? `slarp check` throws that away.
+(defn only-says [test] (or (= @(Test.keep test) only-stderr) (= @(Test.asked test) Ask.for-check)))
 
 ; Compile it with mutant Switch.now. The IR goes to WHERE.ir. Returns how it ended.
 ; Rounds compiles in a process of its own, so nothing is left of it here, also if it crashes or hangs: one of its rounds
@@ -118,7 +126,7 @@
 (defn compile-test [test where seconds]
   (let [in (file-open (Array.unsafe-raw &(terminated (Test.source test))))
         ir (terminated &(String.append-cstr @where ".ir"))
-        out (file-create (if (= @(Test.keep test) only-stderr) "/dev/null" (Array.unsafe-raw &ir)))
+        out (file-create (if (only-says test) "/dev/null" (Array.unsafe-raw &ir)))
         called (terminated (Test.called test))]
     (do (assert (and (>= in 0) (>= out 0)) "cannot open the files of a test")
         (set! round-limit seconds)
@@ -130,7 +138,7 @@
 (sig said-by (Fn [(Ref Test) Int (Ref (Array Byte))] (Array Byte)))
 (defn said-by [test code where]
   (let [text (said-now)
-        all (if (= @(Test.keep test) only-stderr) text (String.append (read-text &(String.append-cstr @where ".ir")) &text))]
+        all (if (only-says test) text (String.append (read-text &(String.append-cstr @where ".ir")) &text))]
     (String.append (if (is-short (Test.expected test)) (without-facts &all) all) &(exit-line code))))
 
 ; What the program does that is in WHERE.ir.

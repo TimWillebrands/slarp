@@ -201,4 +201,5 @@ Use `(+ (cast Float64 n) 0.5)` to add half to an integer.
 - Do not guess a library function. `look` finds it, and [Library](library.md) lists all of them.
 - Do not work around an ownership error with `@&` before you read
   [what it means](ownership.md#when-the-compiler-says-no). A copy is right only if you need two values.
-- `./slarp check x.slarp` takes milliseconds. Do it after every change.
+- `./slarp check x.slarp` takes milliseconds. Do it after every change. A `warning:` is about a [generic function](functions.md#generic-functions) that
+  is wrong for a type that nothing uses yet. Repair it, unless its `sig` says more than you mean.

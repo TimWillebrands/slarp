@@ -1,0 +1,145 @@
+; A generic function is only checked for the types that it is used with. So `slarp check` tries those that have a
+; sig, as that says for which types they are: all of them. See docs/compiler.md.
+(defmodule Tries
+  (use Tables Output Diagnostics Nodes Broken Numbers Source Types Infer.Terms Infer.Functions Gen.Instances Settle Ask)
+  (private report tried-form to-try inst-from begin define-tried is-said number-after event-at read-bytes)
+
+  ; ---------------------------------------------------------- what is tried
+
+  (sig to-try (Fn [Int] Bool))
+  (defn to-try [f]
+    (and (node-is (value f) "defn")
+         (and (is-own f) (and (is-sigged f) (Pointer.get fn-generic (Pointer.get sym-fn (value (next (value f)))))))))
+
+  (sig is-sigged (Fn [Int] Bool))
+  (defn is-sigged [f]
+    (let [i (Pointer.get sym-fn (value (next (value f))))]
+      (and (= (Pointer.get fn-node i) f) (Pointer.get fn-sigged i))))
+
+  ; The type to try for type variable j. They all differ: a function that is only wrong if two of them are the same type is
+  ; right for what its sig means.
+  (sig nth-type (Fn [Int] Int))
+  (defn nth-type [j]
+    (let [t t-int i 0]
+      (do (while (< i j) (do (set! t (number-after t)) (set! i (+ i 1))))
+          (if (= trying as-number)
+            t
+            (let [base param-count] (do (push-param t) (make-applied ty-fn base t-int)))))))
+
+  ; The next type of whole numbers, or the first again.
+  (sig number-after (Fn [Int] Int))
+  (defn number-after [t]
+    (let [after (if (= (+ t 1) first-derived) t-byte (+ t 1))]
+      (if (floating after) (number-after after) after)))
+
+  ; ---------------------------------------------------------- one function, in a process of its own
+
+  (def tried-form 0)
+  (def inst-from 0) ; the instances after this one are made for it
+  (def report 0)    ; the file descriptor for what happens: see note
+
+  (def stopped 2)   ; the exit code for an error in what was tried. All other ends are about the compiler: see Output.fatal
+
+  ; For the process that waits: a number times 4, and one of these.
+  (def began 0)     ; with function number n of those to try
+  (def warned 1)    ; about function i, and then the text comes
+  (def partly 2)    ; there may be more to say
+  (def text 3)      ; the text: so many bytes, right after this
+  (def event-at (static Int 1))
+  (sig note (Fn [Int Int] Unit))
+  (defn note [event n]
+    (do (Pointer.set! event-at 0 (+ (* n 4) event))
+        (sys-write report (Pointer.at Byte (Pointer.address event-at)) 8)
+        ()))
+
+  (sig begin (Fn [Int Int] Unit))
+  (defn begin [i how]
+    (do (set! trying how)
+        (set! at-form tried-form)
+        (set! inf-line (line-of tried-form))
+        (set! inst-from (- inst-count 1))
+        (let [whole (sig-with i)] (when (>= whole 0) (do (instance i whole 0) ()))))) ; 0: nobody asked for it
+
+  (sig define-tried (Fn [] Unit))
+  (defn define-tried [] (do (set! cur-inst inst-from) (define-instances)))
+
+  ; A number can do all that a function may ask of a type, so with that every error is one. A closure owns memory and can hold
+  ; a reference, so it is the hardest to own. But it has no + or =, and cannot be in raw memory, and a sig cannot say that a
+  ; function asks for that. So the first time nothing is said about who owns what: any other error means that the function is
+  ; not for every type, and ends it.
+  (sig try (Fn [Int] Unit))
+  (defn try [f]
+    (let [i (Pointer.get sym-fn (value (next (value f))))]
+      (do (set! tried-form f)
+          (set! out-len 0)
+          (begin i as-number)
+          (define-tried)
+          (begin i as-closure-loosely)
+          (define-tried)
+          (set! trying as-closure)
+          (define-tried)
+          (set! trying 0))))
+
+  ; Try the functions from number `from` on.
+  (sig try-from (Fn [Int Int] Unit))
+  (defn try-from [from to]
+    (let [f top-first at 0]
+      (do (set! telling false)
+          (set! report to)
+          (while (/= f 0)
+            (do (when (to-try f)
+                  (do (when (>= at from) (do (note began at) (try f)))
+                      (set! at (+ at 1))))
+                (set! f (next f))))
+          (sys-exit 0))))
+
+  (sig any (Fn [] Bool))
+  (defn any []
+    (let [f top-first]
+      (do (while (and (/= f 0) (not (to-try f))) (set! f (next f)))
+          (/= f 0))))
+
+  ; ---------------------------------------------------------- an error
+
+  ; There is an error in what is tried, and it is in the buffer. Only returns if it does not count.
+  (sig stop (Fn [] Unit))
+  (defn stop []
+    (if (and (= trying as-closure-loosely) at-lifetime)
+      (forget-error)
+      (let [f (if (= at-form 0) tried-form at-form) i (Pointer.get sym-fn (value (next (value f))))]
+        (do (cond (or (= trying as-closure-loosely) (not (is-own f))) ()
+                  (and (/= f tried-form) (is-sigged f)) (note partly 0) ; it is tried by itself
+                  (do (note warned i) (note text body-len) (write-all report body body-len)))
+            (sys-exit stopped)))))
+
+  ; ---------------------------------------------------------- the process that waits
+
+  ; It writes the warnings, as only it knows what was said before.
+  (def next-try 0)       ; the number of the function to go on with
+  (def warning-count 0)
+  (def is-partly false)  ; not all was tried
+  (def is-said (static Bool 20000)) ; by function: there was a warning about it
+
+  ; Read this many bytes. False if there are no more.
+  (sig read-bytes (Fn [Int (Ptr Byte) Int] Bool))
+  (defn read-bytes [from to size]
+    (let [at 0 n 1]
+      (do (while (and (> n 0) (< at size))
+            (do (set! n (sys-read from (Pointer.add to at) (- size at)))
+                (when (> n 0) (set! at (+ at n)))))
+          (= at size))))
+
+  (sig read-events (Fn [Int] Unit))
+  (defn read-events [from]
+    (let [about 0]
+      (while (read-bytes from (Pointer.at Byte (Pointer.address event-at)) 8)
+        (let [event (mod (Pointer.get event-at 0) 4) i (/ (Pointer.get event-at 0) 4)]
+          (cond (= event began) (set! next-try (+ i 1))
+                (= event partly) (set! is-partly true)
+                (= event warned) (set! about i)
+                (when (read-bytes from body i)
+                  (if (Pointer.get is-said about)
+                    (set! is-partly true)
+                    (do (Pointer.set! is-said about true)
+                        (set! warning-count (+ warning-count 1))
+                        (write-all 2 body i))))))))))

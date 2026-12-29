@@ -1505,6 +1505,8 @@ A local cannot be bound before itself, and not before what its value needs.
 x.slarp:6: error: reference outlives the value it borrows
   in: (set! hooks (same &hooks))
   it borrows from hooks itself
+  (Array (Fn [] Int)) holds functions, and a call that gives those counts as borrowing from all it got
+  fix: if these are elements of hooks, copy them to a new array in a loop, as @(Array.nth &hooks i), and set! hooks to that
 ```
 
 ```clojure
@@ -1522,6 +1524,145 @@ x.slarp:6: error: reference outlives the value it borrows
 x.slarp:8: error: reference outlives the value it borrows
   in: (set! v (View.init &b))
   it borrows from b, bound at x.slarp:7, which ends before v
+```
+
+A new array of functions counts as borrowing, although it only has copies in it. What the fix says is accepted.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig same (Fn [(Ref (Array (Fn [] Int)))] (Array (Fn [] Int))))
+(defn same [xs] @xs)
+(sig keep (Fn [(Array (Fn [] Int))] (Array (Fn [] Int))))
+(defn keep [xs] (same &xs))
+```
+
+```text
+x.slarp:5: error: reference outlives the value it borrows
+  in: (defn keep [xs] (same &xs))
+  it borrows from xs, a parameter, which ends there
+  (Array (Fn [] Int)) holds functions, and a call that gives those counts as borrowing from all it got
+  fix: if these are elements of xs, copy them in a loop: @(Array.nth &xs i). Or take xs as a (Ref (Array (Fn [] Int))), and write xs for &xs, if its callers can change
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig same (Fn [(Ref (Array (Fn [] Int)))] (Array (Fn [] Int))))
+(defn same [xs] @xs)
+(sig keep (Fn [(Array (Fn [] Int))] (Array (Fn [] Int))))
+(defn keep [xs]
+  (let [out [] i 0]
+    (do (while (< i (Array.length &xs))
+          (do (set! out (Array.push-back out @(Array.nth &xs i))) (set! i (+ i 1))))
+        out)))
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig same (Fn [(Ref (Array (Fn [] Int)))] (Array (Fn [] Int))))
+(defn same [xs] @xs)
+(defn main []
+  (let [xs [(fn [] 1)] out [] i 0]
+    (do (while (< i (Array.length &xs))
+          (do (set! out (Array.push-back out @(Array.nth &xs i))) (set! i (+ i 1))))
+        (set! xs out)
+        0)))
+```
+
+Only for elements of the same type, that can be copied, and that the author has a name for. A struct shows that it holds a reference.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig make (Fn [(Ref (Array Int))] (Array (Fn [] Int))))
+(defn make [xs] [(fn [] @(Array.nth xs 0))])
+(sig readers (Fn [(Array Int)] (Array (Fn [] Int))))
+(defn readers [xs] (make &xs))
+```
+
+```text
+x.slarp:5: error: reference outlives the value it borrows
+  in: (defn readers [xs] (make &xs))
+  it borrows from xs, a parameter, which ends there
+  (Array (Fn [] Int)) holds functions, and a call that gives those counts as borrowing from all it got
+  fix: take xs as a (Ref (Array Int)), and write xs for &xs
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(deftype File [fd Int]) (defn close [f] ()) (implement drop File close)
+(sig same (Fn [(Ref (Array (Fn [] Int)))] (Array (Fn [] Int))))
+(defn same [xs] [])
+(sig keep (Fn [(Array (Fn [] Int))] (Array (Fn [] Int))))
+(defn keep [xs] (same &xs))
+(defn main []
+  (let [file (File.init 1) xs [(fn [] @(File.fd &file))]]
+    (do (set! xs (same &xs)) 0)))
+```
+
+```text
+x.slarp:6: error: reference outlives the value it borrows
+  in: (defn keep [xs] (same &xs))
+  it borrows from xs, a parameter, which ends there
+  (Array (Fn [] Int)) holds functions, and a call that gives those counts as borrowing from all it got
+  fix: take xs as a (Ref (Array (Fn [] Int))), and write xs for &xs
+x.slarp:9: error: reference outlives the value it borrows
+  in: (set! xs (same &xs))
+  it borrows from xs itself
+  (Array (Fn [] Int)) holds functions, and a call that gives those counts as borrowing from all it got
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig same (Fn [(Ref (Array (Fn [] Int)))] (Array (Fn [] Int))))
+(defn same [xs] @xs)
+(defmacro twice [] `(let [xs [(fn [] 1)]] (do (set! xs (same &xs)) 0)))
+(defn main [] (twice))
+```
+
+```text
+x.slarp:5: error: reference outlives the value it borrows
+  in: (set! xs~1 (same &xs~1))
+  it borrows from xs~1 itself
+  (Array (Fn [] Int)) holds functions, and a call that gives those counts as borrowing from all it got
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(deftype View [r (Ref (Array Int))])
+(sig views (Fn [(Ref (Array Int))] (Array View)))
+(defn views [xs] [(View.init xs)])
+(sig all (Fn [(Array Int)] (Array View)))
+(defn all [xs] (views &xs))
+```
+
+```text
+x.slarp:6: error: reference outlives the value it borrows
+  in: (defn all [xs] (views &xs))
+  it borrows from xs, a parameter, which ends there
+  fix: take xs as a (Ref (Array Int)), and write xs for &xs
+```
+
+The first holds a reference itself, so there is no call to blame.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig counters (Fn [(Array (Fn [] Int))] (Array (Fn [] Int))))
+(defn counters [xs] (let [r &xs] [(fn [] (Array.length r))]))
+(sig same (Fn [(Ref (Array (Fn [] Int)))] (Array (Fn [] Int))))
+(defn same [xs] @xs)
+(sig named (Fn [(Array (Fn [] Int))] (Array (Fn [] Int))))
+(defn named [xs] (let [out (same &xs)] out))
+```
+
+```text
+x.slarp:3: error: reference outlives the value it borrows
+  in: (defn counters [xs] (let [r &xs] [(fn [] (Array.length r))]))
+  it borrows from xs, a parameter, which ends there
+  fix: if these are elements of xs, copy them in a loop: @(Array.nth &xs i). Or take xs as a (Ref (Array (Fn [] Int))), and write xs for &xs, if its callers can change
+x.slarp:7: error: reference outlives the value it borrows
+  in: (defn named [xs] (let [out (same &xs)] out))
+  it borrows from xs, a parameter, which ends there
+  (Array (Fn [] Int)) holds functions, and a call that gives those counts as borrowing from all it got
+  fix: if these are elements of xs, copy them in a loop: @(Array.nth &xs i). Or take xs as a (Ref (Array (Fn [] Int))), and write xs for &xs, if its callers can change
 ```
 
 A reference that leaves the function can be a copy instead.
@@ -5351,6 +5492,253 @@ x.slarp:2: error: cannot match Int, in g (Fn [Int] Int) from x.slarp:3
 
 ```text
 x.slarp:3: error: endless instances, polymorphic recursion: f
+```
+
+## What check tries
+
+A generic function is checked for each type that it is used with. `slarp check` also tries one that has a `sig`, with types that nothing uses it
+with, and warns. That is no error, so the program still compiles.
+
+Of these only `keep` is wrong. `loose` has no sig. The others are for numbers or plain data, which a sig cannot say.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig same (Fn [(Ref (Array a))] (Array a)))
+(defn same [xs] @xs)
+(sig keep (Fn [(Array a)] (Array a)))
+(defn keep [xs] (same &xs))
+(sig kept (Fn [(Array a)] (Array a)))
+(defn kept [xs]
+  (let [out [] i 0]
+    (do (while (< i (Array.length &xs))
+          (do (set! out (Array.push-back out @(Array.nth &xs i))) (set! i (+ i 1))))
+        out)))
+(sig double (Fn [a] a))
+(defn double [x] (+ x x))
+(sig put (Fn [(Ptr a) a] Unit))
+(defn put [p x] (Pointer.set! p 0 x))
+(sig fill (Fn [(Ptr a) a] Unit))
+(defn fill [p x] (let [i 0] (while (< i 4) (do (put p x) (set! i (+ i 1))))))
+(deftype (Range a) [low a high a])
+(sig wide (Fn [(Ref (Array (Range a))) a] Unit))
+(defn wide [rs x] (let [r (Range.init x x)] (Array.aset! rs 0 r)))
+(defn loose [xs] (same &xs))
+(defn main [] (Array.length &(keep [1 2])))
+```
+
+```text
+x.slarp:5: warning: reference outlives the value it borrows, in keep (Fn [(Array (Fn [Int] Int))] (Array (Fn [Int] Int))), which its sig allows
+  in: (defn keep [xs] (same &xs))
+  it borrows from xs, a parameter, which ends there
+  (Array (Fn [Int] Int)) holds functions, and a call that gives those counts as borrowing from all it got
+  fix: if these are elements of xs, copy them in a loop: @(Array.nth &xs i). Or take xs as a reference, and write xs for &xs, if its callers can change
+```
+
+What is wrong for every type is tried with numbers. A warning does not stop the others.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig twice (Fn [(Fn [a] a) a] (Array a)))
+(defn twice [f x] (let [g (fn [y] (f y)) h (fn [y] (f y))] [(g x) (h x)]))
+(sig last (Fn [(Ref (Array a))] a))
+(defn last [xs] @(Array.nth xs (- (Array.length xs) 1)))
+(sig both (Fn [a] (Array a)))
+(defn both [x] [x x])
+```
+
+```text
+x.slarp:3: warning: used after move: f, in twice (Fn [(Fn [Int] Int) Int] (Array Int)), which its sig allows
+  in: (f y)
+  moved into the fn at x.slarp:3: (fn [y] (f y))
+  fix: give the fn a copy: (let [c @&f] (fn ...)), with c in it for f
+x.slarp:7: warning: used after move: x, in both (Fn [(Fn [Int] Int)] (Array (Fn [Int] Int))), which its sig allows
+  in: (defn both [x] [x x])
+  moved at x.slarp:7: (defn both [x] [x x])
+  fix: there, copy it: @&x
+```
+
+A function without a sig is tried with the one that calls it, and named once. The second one that calls it was not tried to the end.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig same (Fn [(Ref (Array a))] (Array a)))
+(defn same [xs] @xs)
+(defn part [xs] (same &xs))
+(sig one (Fn [(Array a)] (Array a)))
+(defn one [xs] (part xs))
+(sig again (Fn [(Array a)] (Array a)))
+(defn again [xs] (part xs))
+```
+
+```text
+x.slarp:4: warning: reference outlives the value it borrows, in part (Fn [(Array (Fn [Int] Int))] (Array (Fn [Int] Int))) from x.slarp:6
+  in: (defn part [xs] (same &xs))
+  it borrows from xs, a parameter, which ends there
+  (Array (Fn [Int] Int)) holds functions, and a call that gives those counts as borrowing from all it got
+  fix: if these are elements of xs, copy them in a loop: @(Array.nth &xs i). Or take xs as a reference, and write xs for &xs, if its callers can change
+slarp: not every generic function was tried to the end
+```
+
+One with a sig is tried by itself. What calls it was not tried to the end either.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig same (Fn [(Ref (Array a))] (Array a)))
+(defn same [xs] @xs)
+(sig three (Fn [(Array a)] (Array a)))
+(defn three [xs] (two xs))
+(sig two (Fn [(Array a)] (Array a)))
+(defn two [xs] (same &xs))
+```
+
+```text
+x.slarp:7: warning: reference outlives the value it borrows, in two (Fn [(Array (Fn [Int] Int))] (Array (Fn [Int] Int))), which its sig allows
+  in: (defn two [xs] (same &xs))
+  it borrows from xs, a parameter, which ends there
+  (Array (Fn [Int] Int)) holds functions, and a call that gives those counts as borrowing from all it got
+  fix: if these are elements of xs, copy them in a loop: @(Array.nth &xs i). Or take xs as a reference, and write xs for &xs, if its callers can change
+slarp: not every generic function was tried to the end
+```
+
+Two type variables are two types, or `(Ref v)` could be a reference to the key here.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig second (Fn [(Ref k) (Ref v)] (Ref v)))
+(defn second [k v] v)
+(sig pick (Fn [k (Ref v)] (Ref v)))
+(defn pick [k v] (second &k v))
+```
+
+```text
+x.slarp:5: warning: reference outlives the value it borrows, in pick (Fn [(Fn [Int] Int) (Ref (Fn [Int8] Int))] (Ref (Fn [Int8] Int))), which its sig allows
+  in: (defn pick [k v] (second &k v))
+  it borrows from k, a parameter, which ends there
+  fix: take k as a reference, and write k for &k
+```
+
+An included file is not tried, and nothing is said about what is wrong in there.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(include-safe "plugin.slarp")
+(sig keep (Fn [(Array a)] (Array a)))
+(defn keep [xs] (P.same &xs))
+(sig all (Fn [(Array a)] (Array a)))
+(defn all [xs] (P.part xs))
+
+; plugin.slarp
+(defmodule P
+  (sig same (Fn [(Ref (Array a))] (Array a)))
+  (defn same [xs] @xs)
+  (sig keep (Fn [(Array a)] (Array a)))
+  (defn keep [xs] (same &xs))
+  (defn part [xs] (same &xs)))
+```
+
+```text
+x.slarp:4: warning: reference outlives the value it borrows, in keep (Fn [(Array (Fn [Int] Int))] (Array (Fn [Int] Int))), which its sig allows
+  in: (defn keep [xs] (P.same &xs))
+  it borrows from xs, a parameter, which ends there
+  (Array (Fn [Int] Int)) holds functions, and a call that gives those counts as borrowing from all it got
+  fix: if these are elements of xs, copy them in a loop: @(Array.nth &xs i). Or take xs as a reference, and write xs for &xs, if its callers can change
+```
+
+What does not fit in the tables of the compiler was not tried either.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(deftype (Maybe a) Nothing (Just [a]))
+(sig poly (Fn [Int a] Int))
+(defn poly [n x] (if (= n 0) 0 (+ (poly (- n 1) [@&x]) (poly (- n 1) (Maybe.Just x)))))
+(sig both (Fn [a] (Array a)))
+(defn both [x] [x x])
+```
+
+```text
+x.slarp:6: warning: used after move: x, in both (Fn [(Fn [Int] Int)] (Array (Fn [Int] Int))), which its sig allows
+  in: (defn both [x] [x x])
+  moved at x.slarp:6: (defn both [x] [x x])
+  fix: there, copy it: @&x
+slarp: not every generic function was tried to the end
+```
+
+Not more than ten.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig f1 (Fn [a] (Array a))) (defn f1 [x] [x x])
+(sig f2 (Fn [a] (Array a))) (defn f2 [x] [x x])
+(sig f3 (Fn [a] (Array a))) (defn f3 [x] [x x])
+(sig f4 (Fn [a] (Array a))) (defn f4 [x] [x x])
+(sig f5 (Fn [a] (Array a))) (defn f5 [x] [x x])
+(sig f6 (Fn [a] (Array a))) (defn f6 [x] [x x])
+(sig f7 (Fn [a] (Array a))) (defn f7 [x] [x x])
+(sig f8 (Fn [a] (Array a))) (defn f8 [x] [x x])
+(sig f9 (Fn [a] (Array a))) (defn f9 [x] [x x])
+(sig f10 (Fn [a] (Array a))) (defn f10 [x] [x x])
+(sig f11 (Fn [a] (Array a))) (defn f11 [x] [x x])
+```
+
+```text
+x.slarp:2: warning: used after move: x, in f1 (Fn [(Fn [Int] Int)] (Array (Fn [Int] Int))), which its sig allows
+  in: (defn f1 [x] [x x])
+  moved at x.slarp:2: (defn f1 [x] [x x])
+  fix: there, copy it: @&x
+x.slarp:3: warning: used after move: x, in f2 (Fn [(Fn [Int] Int)] (Array (Fn [Int] Int))), which its sig allows
+  in: (defn f2 [x] [x x])
+  moved at x.slarp:3: (defn f2 [x] [x x])
+  fix: there, copy it: @&x
+x.slarp:4: warning: used after move: x, in f3 (Fn [(Fn [Int] Int)] (Array (Fn [Int] Int))), which its sig allows
+  in: (defn f3 [x] [x x])
+  moved at x.slarp:4: (defn f3 [x] [x x])
+  fix: there, copy it: @&x
+x.slarp:5: warning: used after move: x, in f4 (Fn [(Fn [Int] Int)] (Array (Fn [Int] Int))), which its sig allows
+  in: (defn f4 [x] [x x])
+  moved at x.slarp:5: (defn f4 [x] [x x])
+  fix: there, copy it: @&x
+x.slarp:6: warning: used after move: x, in f5 (Fn [(Fn [Int] Int)] (Array (Fn [Int] Int))), which its sig allows
+  in: (defn f5 [x] [x x])
+  moved at x.slarp:6: (defn f5 [x] [x x])
+  fix: there, copy it: @&x
+x.slarp:7: warning: used after move: x, in f6 (Fn [(Fn [Int] Int)] (Array (Fn [Int] Int))), which its sig allows
+  in: (defn f6 [x] [x x])
+  moved at x.slarp:7: (defn f6 [x] [x x])
+  fix: there, copy it: @&x
+x.slarp:8: warning: used after move: x, in f7 (Fn [(Fn [Int] Int)] (Array (Fn [Int] Int))), which its sig allows
+  in: (defn f7 [x] [x x])
+  moved at x.slarp:8: (defn f7 [x] [x x])
+  fix: there, copy it: @&x
+x.slarp:9: warning: used after move: x, in f8 (Fn [(Fn [Int] Int)] (Array (Fn [Int] Int))), which its sig allows
+  in: (defn f8 [x] [x x])
+  moved at x.slarp:9: (defn f8 [x] [x x])
+  fix: there, copy it: @&x
+x.slarp:10: warning: used after move: x, in f9 (Fn [(Fn [Int] Int)] (Array (Fn [Int] Int))), which its sig allows
+  in: (defn f9 [x] [x x])
+  moved at x.slarp:10: (defn f9 [x] [x x])
+  fix: there, copy it: @&x
+x.slarp:11: warning: used after move: x, in f10 (Fn [(Fn [Int] Int)] (Array (Fn [Int] Int))), which its sig allows
+  in: (defn f10 [x] [x x])
+  moved at x.slarp:11: (defn f10 [x] [x x])
+  fix: there, copy it: @&x
+slarp: not every generic function was tried to the end
+```
+
+With an error there are no warnings.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig same (Fn [(Ref (Array a))] (Array a)))
+(defn same [xs] @xs)
+(sig keep (Fn [(Array a)] (Array a)))
+(defn keep [xs] (same &xs))
+(defn main [] (+ 1 true))
+```
+
+```text
+x.slarp:6: error: expected Int, got Bool
+  in: (+ 1 true)
+  true is argument 2 of +, which takes two of one type
 ```
 
 ## The allocator

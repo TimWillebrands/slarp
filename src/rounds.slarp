@@ -8,9 +8,10 @@
   (use Output)
   (private said-limit spare max-found found-count index-at node-at start-at end-at blames-at hidden max-shown order
            begins-at number-at number-end blames share-blame follows hide arrange is-known is-said same-text note-error
-           read-round one-round)
+           read-round one-round try-all try-some pair-open os-socketpair)
 
   (register sys-lseek (Fn [Int Int Int] Int) "lseek")
+  (register os-socketpair (Fn [Int Int Int (Ptr Byte)] Int) "socketpair")
 
   (sig fatal-name (Fn [(Ptr Byte) (Ptr Byte)] Unit))
   (defn fatal-name [msg name]
@@ -28,9 +29,10 @@
           fd)))
 
   ; Compile the source on stdin, or open the file `path` for that. Without a path, SLARP_FILE stays what it is. Its tables
-  ; and all else that this program is get used up, so this is the end of it.
-  (sig compile-here (Fn [Bool (Ptr Byte)] Unit))
-  (defn compile-here [opens path]
+  ; and all else that this program is get used up, so this is the end of it. `again` goes on as two processes, as os_again
+  ; in runtime/ does.
+  (sig compile-here (Fn [Bool (Ptr Byte) (Fn [Int] Int)] Unit))
+  (defn compile-here [opens path again]
     (do (when opens
           (do (when (ends-in path ".ir")
                 (fatal-name "slarp: this is IR, only Slarp can be asked about: " path))
@@ -38,7 +40,46 @@
               ()))
         (when (/= (str-len path) 0) (do (os-setenv "SLARP_FILE" path 1) ()))
         (compile)
+        (when (= Ask.asked Ask.for-check) (try-all &again))
         (sys-exit 0)))
+
+  ; Nothing is wrong. Try the generic functions, in a process that goes on until an error ends it. The next one starts behind
+  ; that function. What it says otherwise, such as that a table is full, is not about this program as it is.
+  (sig try-all (Fn [(Ref (Fn [Int] Int))] Unit))
+  (defn try-all [again]
+    (when (Tries.any)
+      (let [going true]
+        (do (while going
+              (let [from Tries.next-try code (try-some again from)]
+                (cond (= code 0) (set! going false)
+                      (or (= from Tries.next-try) (= Tries.warning-count max-shown)) (do (set! Tries.is-partly true) (set! going false))
+                      ())))
+            (when Tries.is-partly (do (sys-write 2 (untried-text) (str-len (untried-text))) ()))))))
+
+  (sig untried-text (Fn [] (Ptr Byte)))
+  (defn untried-text [] "slarp: not every generic function was tried to the end\n")
+
+  ; On Windows the new process starts from the beginning: it compiles once more, and comes by here. So it knows nothing of what
+  ; the ones before it said. `again` gives it -2 until it is at its own number. That starts at 1, and what it gets for a pipe is
+  ; the one of socketpair.
+  (sig try-some (Fn [(Ref (Fn [Int] Int)) Int] Int))
+  (defn try-some [again from]
+    (let [at (+ from 1) pid (do (pair-open) (again at))]
+      (do (while (= pid -2) (do (set! at (+ at 1)) (set! pid (again at))))
+          (when (= pid 0)
+            (do (os-dup2 (file-open "/dev/null") 2) ; to read, so writing fails
+                (Tries.try-from (- at 1) pipe-in)))
+          (os-close pipe-in)
+          (Tries.read-events pipe-out)
+          (os-close pipe-out)
+          (let [code (if (< pid 0) 1 (cmd-wait pid))]
+            (do (when (and (/= code 0) (/= code Tries.stopped)) (set! Tries.is-partly true)) code)))))
+
+  (sig pair-open (Fn [] Unit))
+  (defn pair-open []
+    (do (when (/= (cmd-int (os-socketpair 1 1 0 pipe-fds)) 0) (fatal "cmd: cannot make a pipe\n"))
+        (set! pipe-out (cmd-raise (pipe-fd 0)))
+        (set! pipe-in (cmd-raise (pipe-fd 4)))))
 
   ; ---------------------------------------------------------- what was said
 

@@ -2,7 +2,7 @@
 (defmodule Gen.Lifetimes
   (use Tables Output Diagnostics Broken Facts Fixes Nodes Infer.Terms Types Drops Closures Data Numbers Near Source Expand.State)
   (private max-source source-count source-node source-lo source-hi source-next env-source
-           find-source emit-at emit-made is-written note-copy-fix looking-callee note-fn-copy may-end may-go-before is-live is-alone)
+           find-source emit-at emit-made is-written last-in note-functions same-elements note-copy-fix looking-callee note-fn-copy may-end may-go-before is-live is-alone)
 
   ; By local, as env-moved is. The nodes are 0 if there is none to show.
   (def env-moved-at (static Int 10000))  ; the name that moved it out, or the fn that took it
@@ -103,12 +103,16 @@
       (when (and (and (is-written s) (by-hand taker)) (can-copy (Pointer.get env-type e)))
         (do (fact "fix: give the fn a copy: (let [c @&") (emit-sym s) (emit "] (fn ...)), with c in it for ") (emit-sym s)))))
 
+  ; The error is about local s, and when it ends or moves.
+  (sig about (Fn [Int] Unit))
+  (defn about [s] (do (set! at-name s) (set! at-lifetime true)))
+
   ; Local e was moved, and node n needs it.
   (sig note-moved (Fn [Int Int] Unit))
   (defn note-moved [e n]
     (let [at (Pointer.get env-moved-at e)]
       (do (note-form n)
-          (set! at-name (Pointer.get env-sym e))
+          (about (Pointer.get env-sym e))
           (cond (= at 0) ()
                 (= (kind at) k-list)
                 (do (fact "moved into the fn at ") (emit-at at) (note-fn-copy e at))
@@ -117,7 +121,7 @@
   ; Local e belongs to a fn, and node n wants to move it.
   (sig note-captured (Fn [Int Int] Unit))
   (defn note-captured [e n]
-    (do (note-form n) (set! at-name (Pointer.get env-sym e)) (note-copy-fix e n "")))
+    (do (note-form n) (about (Pointer.get env-sym e)) (note-copy-fix e n "")))
 
   ; Could the let of a local that is bound to `at` end before node x? Not if a macro made that. And neither the
   ; step of its body that x is in nor a later one may use a name that is bound in there.
@@ -155,7 +159,7 @@
           how (if (and own (= taker 0)) (wanted-at n (Pointer.get env-type e)) as-given)
           copy (and own (and (can-copy (Pointer.get env-type e)) (not (in-change-of n s))))]
       (do (note-form (if (= taker 0) n taker))
-          (set! at-name s)
+          (about s)
           (while (and (>= i 0) (= at 0))
             (do (when (is-live i) (set! at (find-source i e))) (when (= at 0) (set! i (- i 1)))))
           (while (and (< i 0) (and (>= j 0) (and (/= (Pointer.get val-lo (Pointer.get arg-val j)) e)
@@ -185,6 +189,22 @@
                 (/= taker 0) (note-fn-copy e taker)
                 (do (fact "fix: copy ") (emit-sym s) (emit ": @&") (emit-sym s))))))
 
+  ; The last form in n: what a defn, a let or a set! gives.
+  (sig last-in (Fn [Int] Int))
+  (defn last-in [n] (let [x (value n)] (do (while (/= (next x) 0) (set! x (next x))) x)))
+
+  ; Why does a new array with copies borrow? Form x gives a value of type t that does, and there is no reference in sight.
+  (sig note-functions (Fn [Int Int] Unit))
+  (defn note-functions [x t]
+    (let [last (tail-of x) called (or (= (kind last) k-sym) (and (= (kind last) k-list) (not (node-is (value last) "fn"))))]
+      (when (and called (and (= (ty-kind t) ty-array) (= (ty-kind (ty-arg t)) ty-fn)))
+        (do (fact "") (emit-term t) (emit " holds functions, and a call that gives those counts as borrowing from all it got")))))
+
+  ; Is a value of type t made of elements that can be copied from local e, if that is what they are?
+  (sig same-elements (Fn [Int Int] Bool))
+  (defn same-elements [e t]
+    (and (= (ty-kind t) ty-array) (and (= t (Pointer.get env-type e)) (and (is-written (Pointer.get env-sym e)) (can-copy t)))))
+
   ; A value of type t that borrows from local e leaves form n, where e ends.
   (sig note-outlives (Fn [Int Int Int] Unit))
   (defn note-outlives [e n t]
@@ -192,14 +212,21 @@
           param (= at 0)
           to (if (is-ref t) (ty-arg t) 0)]
       (do (note-form n)
-          (set! at-name s)
+          (about s)
           (fact "it borrows from ")
           (if (>= s 0) (emit-sym s) (emit "a temporary"))
           (emit (cond (< e capture-count) ", which the fn captured" param ", a parameter, which ends there" ", which ends there"))
           (when (/= at 0) (do (emit ": bound at ") (emit-place (line-of at))))
+          (note-functions (last-in n) t)
           (cond (and param (and (and (is-written s) (by-hand n)) (and (node-is (value n) "defn") (only-looks n s))))
-                (do (fact "fix: take ") (emit-sym s) (emit " as a ") (if (= cur-inst 0) (do (emit "(Ref ") (emit-term own) (put \))) (emit "reference")) (emit ", and write ")
-                    (emit-sym s) (emit " for &") (emit-sym s))
+                (let [elements (same-elements e t)]
+                  (do (fact "fix: ")
+                      (when elements
+                        (do (emit "if these are elements of ") (emit-sym s) (emit ", copy them in a loop: @(Array.nth &") (emit-sym s) (emit " i). Or ")))
+                      (emit "take ") (emit-sym s) (emit " as a ")
+                      (if (= cur-inst 0) (do (emit "(Ref ") (emit-term own) (put \))) (emit "reference")) (emit ", and write ")
+                      (emit-sym s) (emit " for &") (emit-sym s)
+                      (when elements (emit ", if its callers can change"))))
                 (/= cur-inst 0) ()
                 (and (/= at 0) (and (if (< s 0) (by-hand at) (and (is-written s) (by-hand (let-of at))))
                                      (and (not (leaves-function n)) (not (uses-bound at at n 0)))))
@@ -225,11 +252,15 @@
   (defn note-older [e from n]
     (let [s (Pointer.get env-sym from) at (Pointer.get env-bound-at from)]
       (do (note-form n)
-          (set! at-name s)
+          (about s)
           (fact "it borrows from ")
           (if (>= s 0) (emit-sym s) (emit "a temporary"))
           (if (= from e)
-            (emit " itself")
+            (do (emit " itself")
+                (note-functions (last-in n) (Pointer.get env-type e))
+                (when (same-elements e (Pointer.get env-type e))
+                  (do (fact "fix: if these are elements of ") (emit-sym s) (emit ", copy them to a new array in a loop, as @(Array.nth &") (emit-sym s)
+                      (emit " i), and set! ") (emit-sym s) (emit " to that"))))
             (do (when (/= at 0) (do (emit ", bound at ") (emit-place (line-of at))))
                 (emit ", which ends before ")
                 (emit-sym (Pointer.get env-sym e))

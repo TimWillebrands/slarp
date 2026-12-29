@@ -121,7 +121,7 @@ What the systems do in another way has one function in the runtime of each, with
 | `os_name` | The name of the system, as after `--target` |
 | `os_self` | The path of this program |
 | `os_start` | Starts another program with these words, files and time limit. `waitpid` is for how it ended |
-| `os_again` | One more process of this program, for a test: see [below](#check-sigs-look-eval-and-test) |
+| `os_again` | One more process of this program, for a test or the warnings of `check`: see [below](#check-sigs-look-eval-and-test) |
 | `os_run` | Becomes the program in an open file, for a script |
 
 ### Windows
@@ -208,6 +208,7 @@ Each part is a [module](modules.md) with a file of its own in `src/compiler/`.
 | `Ask` | [`ask.slarp`](../src/compiler/ask.slarp) | The value of an expression, or a run of the tests: the same program with another `main` |
 | `Sigs` | [`sigs.slarp`](../src/compiler/sigs.slarp) | What a file defines, with the types |
 | `Look` | [`look.slarp`](../src/compiler/look.slarp) | Definitions by name: what they are, where they are, and what they reach |
+| `Tries` | [`tries.slarp`](../src/compiler/tries.slarp) | Generic functions with types that nothing uses them with, for the warnings of `check` |
 
 Every file starts the same way:
 
@@ -334,6 +335,17 @@ to the IR.
 - `check` is the compiler with its output thrown away. If the compiler wrote no more below an error than the form, the cause and the
   fix come from [`src/explain.slarp`](../src/explain.slarp), which looks the message up in the tables of `docs/errors.md`, next to `slarp`.
   `./nob.slarp docs-test` checks that it finds every message there.
+- If there is no error, `check` goes on with [`Tries`](../src/compiler/tries.slarp). For each generic function with a `sig` in the file it makes instances,
+  and looks for errors as with any other. Each type variable gets another type, as a function that is only wrong if two of them are the same is right for its `sig`.
+  - Whole numbers first. Those can do all there is to do with a value, so any error is a warning.
+  - Then closures. They own memory and may borrow, so they are the hardest to own of all that can be copied. But they have no `+`, and cannot be in raw
+    memory, and a `sig` cannot say that a function asks for that. So the first time an error about ownership does not count, which is one that
+    goes through `Gen.Lifetimes.about`. `Tries.stop` returns then, and the compiler goes on. If there is any other error, the function is not for every type.
+    If not, the second time shows the errors about ownership.
+  - An error ends the process, so `Rounds.try-all` gets one from `os_again` for it, with all tables as they are. It hears through a pipe which function was begun
+    and what the warning is, and starts the next process behind that. If all is well there is one. A table that is full, or a crash, ends only that process.
+    On Windows such a process starts from the beginning, as [for a test](#check-sigs-look-eval-and-test), so it compiles the program once more first.
+- A new error about when a value moves, ends or is borrowed has to call `about`. Otherwise it counts as something that a type cannot do, and gives no warning.
 - `sigs` writes the output of `emit-sigs` instead of the IR, when everything has been checked.
 - `look` does the same with `Look.look`, which finds names in what the expander leaves.
 - If `look` fails, `slarp` compiles once more, with `Ask.again`. `Source` then puts `std.slarp` in front of a program that has none.
