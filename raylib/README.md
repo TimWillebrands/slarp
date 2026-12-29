@@ -2,8 +2,8 @@
 
 | Guide | Include from the repository root |
 | --- | --- |
-| [Raylib](../docs/raylib.md) — a window, mouse input and sound | `(include "raylib/raylib.slarp")` |
-| [R3D](../docs/r3d.md) — a lit cube with a Raylib overlay | `(include "raylib/r3d.slarp")` includes both |
+| [Raylib](../docs/raylib.md): a window, mouse input and sound | `(include "raylib/raylib.slarp")` |
+| [R3D](../docs/r3d.md): a lit cube with a Raylib overlay | `(include "raylib/r3d.slarp")` includes both |
 
 See the [binding reference](../docs/raylib-api.md) for types, loading, pointers and callbacks.
 

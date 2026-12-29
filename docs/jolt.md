@@ -12,9 +12,9 @@ You need Git, CMake and a C++ compiler.
 ./slarp jolt/build.slarp
 ```
 
-The first run downloads the sources into `build/`, and puts the shared library in `build/native/lib`. On a Mac it is for both processors.
+The first run downloads the sources into `build/`, and puts the shared library in `build/native/lib`. On a Mac the library is for both processors.
 For Windows, run `./slarp jolt/build.slarp windows-x64` on macOS or Linux, with MinGW-w64 for x86-64 installed. That makes `joltc.dll`, which needs no other
-file. An x86-64 needs SSE 4.2, which all have since 2011.
+file. An x86-64 processor needs SSE 4.2, which all of them have since 2011.
 
 The library is Jolt 5.7.0 with [JoltC](https://github.com/amerkoleci/joltc), which gives it functions for C.
 
@@ -53,21 +53,21 @@ Save this as `ball.slarp` in the repository root, and run `./slarp ball.slarp`.
       0))
 ```
 
-It prints a height just under `0.5`, the radius of the ball. Jolt lets things sink into each other by up to 2 cm,
+It prints a height just under `0.5`, the radius of the ball. Jolt lets bodies sink into each other by up to 2 cm,
 so that they stay in contact.
 
 1. **Start.** Check `(Jolt.load-default)` before any other call. Then call `RegisterDefaultAllocator`,
    `CreateFactory` and `RegisterTypes`, in that order, once.
-2. **Choose layers.** Each body is in an object layer. The filters say which layers can hit each other. Put what never
-   moves in a layer of its own, as [the example](../jolt/example.slarp) does, so that Jolt does not compare it with itself.
+2. **Choose layers.** Each body is in an object layer. The filters say which layers can hit each other. Put the bodies that never
+   move in a separate layer, as [the example](../jolt/example.slarp) does, so that Jolt does not compare them with each other.
 3. **Step.** Call `PhysicsSystem.Update` with the same small time each step, whatever the frame rate is.
    A body that lies still goes to sleep. `IsActive` is then false.
 
-## Give it to others
+## Compile for another system
 
 The same program compiles for each system: `./slarp com ball.slarp --target windows-x64`, or `linux-x64`, `linux`, `macos-universal`.
-`load-default` looks for `build/native/lib` from the working directory. Put the library next to your program, and give its path to `(Jolt.load "libs/joltc.dll")`
-in place of that. It returns false if it cannot load it.
+`load-default` looks for `build/native/lib` from the working directory. Put the library next to your program, and call `(Jolt.load "libs/joltc.dll")` with its path
+instead. Both return false if they cannot load the library.
 
 ## Find a call
 
@@ -83,27 +83,27 @@ Take the name from `joltc.h`. `JPH_BodyInterface_GetPosition` is `Jolt.BodyInter
 | --- | --- |
 | `JPH_Body *` and other handles | `(Ptr Jolt.Body)` |
 | `const JPH_Vec3 *` and other structs to read | `(Ref Jolt.Vec3)`, as in `&(Vec3.init 0f32 1f32 0f32)` |
-| `JPH_Vec3 *result`, when it is all that the function gives | The function returns a `Jolt.Vec3` |
+| `JPH_Vec3 *result`, when it is the only result | The function returns a `Jolt.Vec3` |
 | More than one result | A `Ref` for each. Pass `&at` for a local `at` that starts as `(Vec3.zero)` |
 | `JPH_BodyID`, `JPH_ObjectLayer` | `UInt32` |
 | `JPH_BroadPhaseLayer` | `Byte` |
 | `float`, `int`, enum | `Float32`, `Int32` |
-| `void *`, callbacks | `(Ptr Byte)`. `(Pointer.null)` is none |
+| `void *`, callbacks | `(Ptr Byte)`. Pass `(Pointer.null)` for none |
 
-`X.zero` makes a struct of zeros. `X.Init`, where there is one, fills in what Jolt wants by default.
+`X.zero` makes a struct of zeros. Some structs also have `X.Init`, which fills in the defaults of Jolt.
 
 A `BoxShape` is a `Shape`, but its pointer has another type. `(Jolt.as Jolt.Shape box)` is the cast.
-Nothing checks that it is right.
+Nothing checks that the cast is right.
 
 ## Who frees what
 
-These are trusted bindings: Slarp frees nothing of Jolt, and does not see that you use something that is gone.
+These are trusted bindings: Slarp frees nothing of Jolt, and does not notice if you use something after you destroyed it.
 
-- What you `Create`, you `Destroy`. A shape counts who uses it, so you can destroy yours once a body has it.
-- Remove a body with `BodyInterface.RemoveAndDestroyBody`. Its number can come back for a new body.
-- `PhysicsSystem.Destroy` leaves the layers and filters, whatever `joltc.h` says. Destroy them after it.
+- Call `Destroy` for everything that you `Create`. A shape counts its users, so you can call `Destroy` on it once a body has it.
+- Remove a body with `BodyInterface.RemoveAndDestroyBody`. Jolt can use its number again for a new body.
+- `PhysicsSystem.Destroy` does not destroy the layers and filters, whatever `joltc.h` says. Destroy them after it.
 
-The program above ends right away, and leaves this to the system. [The example](../jolt/example.slarp) frees everything.
+The program above ends right away, and leaves this to the operating system. [The example](../jolt/example.slarp) frees everything.
 
 ## Callbacks
 
@@ -111,8 +111,8 @@ The program above ends right away, and leaves this to the system. [The example](
 listener in its struct, such as `ContactListener_Procs`, with `(Pointer.null)` for those you leave out.
 Give that to `ContactListener.SetProcs`, which copies it.
 
-There is one such table for each type of listener or filter, and not one for each listener. A second `SetProcs` also changes the
-listeners that you have, so call it between steps. To tell listeners apart, give each `Create` a pointer of its own: every callback gets it first.
+Jolt has one such table for each type of listener or filter, and not one for each listener. A second `SetProcs` also changes the
+listeners that you have, so call it between steps. To tell listeners apart, give each `Create` a different pointer: every callback gets it as its first argument.
 
 A contact listener runs on the threads of the job system, more than one at a time. Avoid allocation and unsynchronised
 shared state there. `jolt/test.slarp` has a contact listener, a collector and a debug renderer.

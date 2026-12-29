@@ -1,12 +1,12 @@
 # WebAssembly
 
-`--target wasm` makes a WebAssembly module: a file that a browser, Node.js or another program can load, to call functions in it. It has
-the whole language, and nothing else has to be installed to make one.
+`--target wasm` makes a WebAssembly module: a file that a browser, Node.js or another program loads to call the functions in it. The
+whole language works in a module, and you need no other tools to make one.
 
 ## A whole one
 
-This keeps a few notes between calls. There is no `main`: the program that loads the module decides what happens when.
-What a [`static`](c.md) holds may not own memory: so no array or closure in `Note`, but another `static`.
+This module keeps a few notes between calls. It has no `main`: the program that loads the module decides when to call what.
+The values in a [`static`](memory.md#raw-memory) may not own memory. So a `Note` cannot have an array or a closure in it. Use another `static` for that.
 
 ```clojure
 (include "std.slarp")
@@ -57,7 +57,7 @@ notes.total_length();         // 1.75
 
 The module has each function that you [`export`](c.md#export-a-function), `main` if there is one, and its `memory`. A function that you
 [`register`](c.md#call-a-c-function) and that is not in the module is an import with that name, from `env`:
-`(register sin (Fn [Float64] Float64))` needs `env.sin`, and `Math.sin` will do.
+`(register sin (Fn [Float64] Float64))` needs `env.sin`, for which you can pass `Math.sin`.
 
 | Slarp | WebAssembly | JavaScript |
 | --- | --- | --- |
@@ -67,28 +67,29 @@ The module has each function that you [`export`](c.md#export-a-function), `main`
 | `Float32`, `Float64` | `f32`, `f64` | A number |
 | `(Ptr T)`, `(Ref T)` | `i32` | A number: the place in `memory.buffer` |
 
-As in C, a struct, a sum, an array or a closure cannot go in or out. Give a pointer, as in
+As with C, you cannot pass or return a struct, a sum, an array or a closure. Use a pointer, and read the memory there, as in
 `new Float64Array(notes.memory.buffer, at, 8)`. Make that view again after each call: the old one is empty once the memory has grown.
 
-- `print` needs `env.write`, and `panic` and `assert` also `env.exit`. These take what `core.slarp` registers: `write` gets the
+- `print` needs `env.write`, and `panic` and `assert` also `env.exit`. These have the types that `core.slarp` registers: `write` gets the
   file descriptor and the size as a `BigInt`, and gives back how much it wrote. `exit` may not return, so let it throw.
-- `malloc`, `free`, `memcpy`, `strlen` and the like come [with the module](../runtime/wasm.slarp).
-- What opens files or starts programs is an import too, and mostly not worth having.
+- `malloc`, `free`, `memcpy`, `strlen` and similar functions are [in the module](../runtime/wasm.slarp).
+- The functions that open files or start programs are imports too, but usually not worth supplying.
 
 A module that needs none of this has no imports.
 
 ## When it stops
 
-A bad index, no memory left, a division by zero and a stack that is full stop the module with a trap, without the message that a program [has elsewhere](errors.md#when-it-runs). JavaScript
-gets that as a `WebAssembly.RuntimeError`, or as a `RangeError` if calls went too deep. The function did not get to its end then, and nothing was dropped. So after a trap, or an `exit` that threw, make a new instance.
+A bad index, no memory left, a division by zero and a stack that is full stop the module with a trap, without the message that a program
+[has elsewhere](errors.md#when-it-runs). JavaScript gets that as a `WebAssembly.RuntimeError`, or as a `RangeError` if calls went too deep. The
+function then stopped halfway, and dropped nothing. So after a trap, or an `exit` that threw, make a new instance.
 
 ## What is different
 
 - An address is 64 bits in Slarp, and the memory has at most 4 GB. So only the lower half of a pointer counts, and a `(Ptr T)` or an array in a struct
   takes 8 bytes for each address.
-- The first megabyte is the stack for values that need an address. It has no message of its own when it is full.
-- A null pointer is place 0 there. Reading it does not stop the module.
-- [`asm`](c.md#instructions) only knows `memory.grow`. That is how `malloc` gets more.
-- A function has one type. If two parts of a program register it with other numbers of values, or with a float in one and an integer in the other,
+- The first megabyte is the stack for values that need an address. If it is full, you get no separate message.
+- A null pointer is address 0 of the memory. Reading it does not stop the module.
+- [`asm`](memory.md#instructions) only knows `memory.grow`, with which `malloc` gets more memory.
+- A function has one type. If two parts of a program register it with different numbers of values, or with a float in one and an integer in the other,
   [that is an error](errors.md#without-a-line) here.
-- There are no threads. [Vectors](vectors.md) are there, and a module that uses them needs an engine that knows them.
+- There are no threads. [Vectors](vectors.md) work, but a module that uses them needs an engine that supports them.

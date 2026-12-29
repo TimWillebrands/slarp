@@ -1,6 +1,6 @@
 # Slarp docs <img src="slop-carp.svg" alt="" width="56" align="middle">
 
-Agents: read the [cheat sheet](cheatsheet.md), and ask the tool what there is. That is quicker than `grep`, and tells more:
+Agents: read the [cheat sheet](cheatsheet.md), and ask `slarp` what a program or the library defines. It is quicker than `grep`, and knows the types:
 
 ```sh
 slarp look x.slarp 'Array.*' Maybe   # what x.slarp and its includes define: type, comment, place
@@ -11,7 +11,7 @@ slarp eval x.slarp '(f 1)'           # what an expression gives, without a main
 Learn
 
 - [Start](start.md): install, run a program, take the tour
-- [Cheat sheet](cheatsheet.md): the whole language on one page, and what trips people and agents up
+- [Cheat sheet](cheatsheet.md): the whole language on one page, and common mistakes
 
 Language
 
@@ -23,25 +23,36 @@ Language
 - [Functions](functions.md): inference, generics, closures
 - [Modules](modules.md): `defmodule`, `use`, `private`, `sealed`, and what a name means
 - [Macros](macros.md): code that writes code, in the compiler
-- [Library](library.md): every function in `std/`
-- [C and raw memory](c.md): calling C, being called by it, pointers, instructions, your own allocator
 - [Safe code](safe-code.md): run code that you do not trust, such as a plugin
+
+C and systems
+
+- [C](c.md): call it, be called by it, make a shared library
+- [Raw memory and instructions](memory.md): pointers, registers of a device, `asm`, your own allocator
 - [Without an operating system](freestanding.md): what a kernel or a driver needs, and what is not there yet
 - [WebAssembly](webassembly.md): a module for a browser, Node.js or another program
 
 Graphics, audio and physics
 
-- [Raylib](raylib.md) — open a window, draw at the mouse and play a sound
-- [R3D](r3d.md) — light a mesh and draw text over the scene
-- [Binding reference](raylib-api.md) — look up a call, pass pointers and manage resources
-- [Filament](filament.md) — draw a 3D scene with materials and light, in a window or without one
-- [Jolt](jolt.md) — let things fall, collide and come to rest
-
-Plans
-
-- [An operating system](os.md): the design of the system that Slarp is meant for, how much of it [`slarpos/`](../slarpos) has, and the open questions
+- [Raylib](raylib.md): open a window, draw at the mouse and play a sound
+- [R3D](r3d.md): light a mesh and draw text over the scene
+- [Binding reference](raylib-api.md): look up a call, pass pointers and manage resources
+- [Filament](filament.md): draw a 3D scene with materials and light, in a window or without one
+- [Jolt](jolt.md): let things fall, collide and come to rest
 
 Look up
 
+- [Commands](commands.md): every command of `slarp`, exit codes, targets
+- [Library](library.md): every function in `std/`
 - [Errors](errors.md): every compiler message, its cause and the fix
-- [Compiler](compiler.md): how it works, how to change it, bootstrapping
+
+Change Slarp
+
+- [Compiler](compiler.md): its parts, how to add something, what to run after a change, bootstrapping
+- [Front end](front-end.md): from source to the IR: types, ownership, macros, limits
+- [Diagnostics](diagnostics.md): how `check`, `sigs`, `look`, `eval` and `test` know what they say
+- [Back end](back-end.md): from the IR to a program: registers, instructions, files, the runtime
+
+Plans
+
+- [An operating system](os.md): the design of the system that Slarp is meant for, what [`slarpos/`](../slarpos) has of it, and the open questions

@@ -90,8 +90,8 @@ With a `Ref` it borrows them, so you can make a chain without allocating anythin
 
 ## Generic types
 
-To give a type parameters, put its name in parentheses with lowercase names after it. Each of
-those stands for any type. The library has `(deftype (Maybe a) Nothing (Just [a]))`.
+To give a type parameters, put its name in parentheses with lowercase names after it. Each lowercase
+name stands for any type. The library has `(deftype (Maybe a) Nothing (Just [a]))`.
 
 ```clojure
 (include "std.slarp")
@@ -121,7 +121,7 @@ hi 2
 
 In a type you write the arguments: `(Pair Int Bool)`, `(Maybe (Array Byte))`. In an
 expression you leave them out, and the compiler infers them for `Pair.init` and `Maybe.Just`.
-If nothing decides an argument, say it, as you would for `[]`: `(the (Maybe Int) (Maybe.Nothing))`.
+If nothing decides an argument, give the type, as you would for `[]`: `(the (Maybe Int) (Maybe.Nothing))`.
 
 Like a [generic function](functions.md#generic-functions), a generic type is compiled once
 for every type you use it with. Each copy has its own layout, and is [managed](ownership.md) only
@@ -131,8 +131,8 @@ So whether you can use a field twice, or change it with `Pair.set-first!`, depen
 arguments. The compiler checks this for each copy of a generic function, and the error says which
 copy it is about.
 
-A `Maybe` holds its value directly, not through a pointer. That makes it cheap, but it
-means that a type cannot contain itself through a `Maybe` either:
+A `Maybe` holds its value directly, not through a pointer. So it allocates nothing, but
+a type cannot contain itself through a `Maybe` either:
 
 ```clojure
 (include "std.slarp")
@@ -164,8 +164,8 @@ Patterns are `(Type.Variant name ...)`, with `_` for a field you do not need. A 
 matches everything else. Patterns do not nest, and only sum types can be matched. For an
 `Int`, use `cond`.
 
-Forgetting a variant is an error. So when you add a variant, the compiler leads you to the
-places to update, one by one.
+Forgetting a variant is an error. So when you add a variant, the compiler shows you every
+`match` to update.
 
 ```clojure
 (deftype Light Red Orange Green)
@@ -220,16 +220,16 @@ leaves `x` as it was. `(println-show &x)`, from the library, prints that text an
 | A struct | `(Point 1 2)` | The type, then the fields in order |
 | A sum | `(Maybe.Just 3)` `(Maybe.Nothing)` | Only the fields of this variant |
 | `(Ref T)` | | What it refers to |
-| `(Ptr T)` | `0x9000000` | The address, not what is there: there may be nothing, and a `(Ptr Byte)` need not be a C string |
+| `(Ptr T)` | `0x9000000` | The address, not the value at that address: there may be none, and a `(Ptr Byte)` need not be a C string |
 | `(Fn [A] B)` | `<fn>` | |
 
 - A type of a [module](modules.md) shows with its full name, as in `(Geo.Point 1 2)`.
 - `show` takes a reference, or a value that owns nothing: `(show 5)`. Lend it an array with `&`,
   because `show` would otherwise use it up.
-- It shows what is [private](modules.md#private) too: whoever has a value can see everything in it
+- It shows [private](modules.md#private) fields too: whoever has a value can see everything in it
   and everything it refers to. The exception is a type that is private in a [sealed](modules.md#sealed)
   module. That shows as `<Door.Key>`, so keep a secret in such a type.
-- It needs an [allocator](c.md#your-own-allocator), as every array does, and nothing else.
+- It needs an [allocator](memory.md#your-own-allocator), as every array does, and nothing else.
 - `show` is not a function value. Write `(fn [x] (show x))`.
 - A program can define its own `show`: a function, a macro, one in a module or a local. The name
   then means that one wherever it is in scope. One at the top level also counts for the files that the
@@ -242,10 +242,10 @@ leaves `x` as it was. `(println-show &x)`, from the library, prints that text an
 - A sum is a tag, then room for its largest variant. The tag is one byte, up to 256 variants.
   Small fields use the padding after the tag. So `Light` above is 1 byte, a sum with
   only a `Byte` in it is 2, and `(Maybe Int)` is 16.
-- An array is 24 bytes: a pointer, a length and a capacity. The elements lie together in a
-  block of their own. A function value is 16 bytes, a reference 8.
+- An array is 24 bytes: a pointer, a length and a capacity. The elements are in one separate
+  block. A function value is 16 bytes, a reference 8.
 - A type with a [drop function](ownership.md#run-code-when-a-value-is-dropped) also has to record that
-  there is a value. A place that a value was moved out of is all zero, and without that mark a file with
+  there is a value. Moving a value leaves zeroes in its place, and without that mark a file with
   descriptor 0 would look the same. So a struct gets one more byte after its last field, which is 1:
   `(deftype File [fd Int])` goes from 8 bytes to 16 with a drop function, and a struct without fields
   from 0 to 1. A sum counts its variants from 1 instead of 0, which costs nothing up to 255 variants.

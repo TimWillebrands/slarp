@@ -1,7 +1,7 @@
 # Macros
 
 A macro is a function that runs in the compiler. It gets the forms of its call as they
-are written, not their values. What it returns takes the place of the call.
+are written, not their values. The code that it returns replaces the call.
 
 Use one for what a function cannot do: change a variable of its caller, take any number
 of arguments, see the text of an expression, or define things.
@@ -24,10 +24,9 @@ of arguments, see the text of an expression, or define things.
 ```
 
 Before the compiler looks at types or ownership, it turns `(swap! low high)` into
-`(let [tmp low] (do (set! low high) (set! high tmp)))`. A macro costs nothing when the
-program runs: the result is the same as if you had written that out.
+`(let [tmp low] (do (set! low high) (set! high tmp)))`. The machine code is the same as if you had written that out.
 
-`tmp` is the macro's own. `(swap! tmp other)` works as well, with a `tmp` of the caller:
+`tmp` belongs to the macro. So `(swap! tmp other)` works too, with a `tmp` of the caller:
 see [where a name comes from](#where-a-name-comes-from).
 
 The [library](library.md#macros) has `for`, `foreach`, `unless` and `->`.
@@ -66,8 +65,8 @@ it to a local if it should run once:
 
 ## Deciding
 
-The body of a macro is code, in a small language of its own. It can look at its arguments
-and choose what to make. `:rest` collects the remaining arguments in a list.
+The body of a macro is written in a small separate language. It can look at its arguments
+and choose which code to make. `:rest` collects the remaining arguments in a list.
 
 ```clojure
 (include "std.slarp")
@@ -102,10 +101,10 @@ caught 8 fish, 2 of them carp
 check failed: (= (sum carp herring) 8)
 ```
 
-A macro can return a call of a macro, itself included: what a macro returns is expanded
-again. Its body cannot call a macro. For that there is `defndynamic`, a function that runs in
-the compiler. Macros can call it, and it can call itself. Its arguments are evaluated first, as for
-any function. `printed` above is one.
+A macro can return a call of a macro, itself included, because the compiler expands the
+result again. The body of a macro cannot call a macro. Use `defndynamic` instead, a function that runs in
+the compiler, such as `printed` above. Macros can call it, and it can call itself. Its arguments are evaluated first, as for
+any function.
 
 | Form | Value |
 | --- | --- |
@@ -124,7 +123,7 @@ any function. `printed` above is one.
 | `(macro-error "text")` | Rejects the program, with this text and the line of the call |
 | `&x` `@x` | The form `&x` or `@x`, around the value of `x` |
 
-A number, a character or a string is itself. A name is a parameter, or a local of `let`.
+A number, a character or a string stands for itself. A name is a parameter, or a local of `let`.
 
 ## At the top level
 
@@ -155,13 +154,13 @@ A macro call at the top level can make definitions. To make more than one, retur
 12
 ```
 
-What a macro defines belongs to the module where it is called, so here the names are
-`Stats.hits!` and `Stats.misses!`. Every definition needs a name. `count#` gives each call a new
-one, such as `count#1` and `count#2`. So the two counters do not share a global, and nothing
-else can name it.
+The definitions belong to the module where the macro is called, so here the names are
+`Stats.hits!` and `Stats.misses!`. `count#` becomes a new name in each call,
+such as `count#1` and `count#2`. So the two counters do not share a global, and no other
+code can name it.
 
-A call can also stand where a type or a `match` pattern is expected:
-`(defmacro Ints [] '(Array Int))` makes `(Ints)` a type. And it can be the value of a
+You can also call a macro where a type or a `match` pattern is expected:
+`(defmacro Ints [] '(Array Int))` makes `(Ints)` a type. A call can also be the value of a
 `def`, or the size in `(static T n)`.
 
 Macros can be used before they are defined, like functions. The one exception is a macro
@@ -170,10 +169,10 @@ makes it.
 
 ## Where a name comes from
 
-A name means what it meant for whoever wrote it. A name in a template is looked up where
-the macro is defined. A name that the caller passes in is looked up where the call is, also
-when the macro puts it in another module, or in a macro that it makes. That holds for locals
-too:
+A name keeps the meaning it has where it was written. The compiler looks up a name in a template where
+the macro is defined. It looks up a name that the caller passes in where the call is, also
+when the macro puts it in another module, or in a macro that it makes. The same goes for
+locals:
 
 ```clojure
 (include "std.slarp")
@@ -195,10 +194,10 @@ too:
 ```
 
 So a template cannot see the locals of its caller, and the caller cannot see the locals
-of a template. Whatever the two should share goes through a parameter, as the name `i`
-does in [`(for [i 0 3] ...)`](library.md#macros).
+of a template. To share a name, pass it as a parameter, as `i`
+in [`(for [i 0 3] ...)`](library.md#macros).
 
-A macro in a [module](modules.md) is called from other places, and brings its module along:
+If you call a macro of a [module](modules.md) from elsewhere, the names in its template still mean those of the module:
 
 ```clojure
 (include "std.slarp")
@@ -224,21 +223,21 @@ A macro in a [module](modules.md) is called from other places, and brings its mo
 So a macro can use the [private](modules.md#private) names of its module, and its caller
 still cannot.
 
-Two kinds of names in a template are looked up where the call is:
+The compiler looks up two kinds of names in a template where the call is:
 
-- A name that the macro also defines there. It means that definition first, whatever else has
-  that name. That is how `defcounter` above finds the `count#` it has just defined in `Stats`. If
-  the macro defines the name more than once, the nearest is meant, from the inside out. The same goes for
-  a `use` of a module that the macro makes. A macro that it makes finds what was defined along with it,
-  wherever that macro is called.
+- A name that the macro also defines there. It means that definition first, even if something else has
+  that name. So `defcounter` above finds the `count#` that it has just defined in `Stats`. If
+  the macro defines the name more than once, the nearest definition counts, from the inside out. The same goes for
+  a `use` of a module that the macro makes. If the macro makes another macro, that one finds the definitions that were made along with it,
+  wherever you call it.
 - A name that means nothing where the macro is defined.
 
-`private` applies to what a macro makes as if you had written it there by hand.
+`private` applies to the code that a macro makes as if you had written it there by hand.
 
 ## When it goes wrong
 
-A mistake in the code a macro made is reported like any other, on the line of the call. A
-mistake in the macro itself names the line in the macro, and the call that got there:
+An error in the code that a macro made has the line of the call. An
+error in the macro itself has the line in the macro, and then the line of the call:
 
 ```clojure
 (defmacro first-of [xs] (car xs))
@@ -250,7 +249,7 @@ mistake in the macro itself names the line in the macro, and the call that got t
 x.slarp:1: error: bad argument in macro: car, in macro first-of from x.slarp:3
 ```
 
-Say what your macro wants with `macro-error`. That message gets the line of the call.
+Use `macro-error` to say what your macro expects. That message gets the line of the call.
 
 | Looks right | But | Do |
 | --- | --- | --- |
@@ -270,8 +269,13 @@ A number with a decimal point or a suffix, such as `1.5` or `2u8`, is a form tha
 can pass on, compare with `=` and write with `str`. A macro cannot calculate with it, and
 `int?` is false for it.
 
-Limits: a template inside a template is not a template of its own. A macro that keeps
-making a call of itself stops with `macro expands without end`, and one that keeps evaluating in
-its body with `macro runs too long`. A `defndynamic` can call itself about 1000 deep, less if the
-call is inside other forms. What a macro builds can nest as deep as a program can, and no deeper.
-The numbers are in [Limits](compiler.md#limits).
+Limits:
+
+- A template inside a template does not work as a separate template.
+- A macro that keeps making a call of itself stops with `macro expands without end`. One that keeps evaluating in
+  its body stops with `macro runs too long`.
+- A `defndynamic` can call itself about 1000 deep, less if the
+  call is inside other forms.
+- The code that a macro makes cannot nest deeper than any other code.
+
+The numbers are in [Limits](front-end.md#limits).

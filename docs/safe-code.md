@@ -1,8 +1,8 @@
 # Safe code
 
-`include-safe` runs code that you do not trust in your own program, such as a plugin that somebody else wrote. That code can
-compute, print, and stop the program. It cannot reach memory that it was not given, and has no authority of its own over the world outside the
-program: no files, no programs, no environment. What it may use, your code gives it as a value.
+With `include-safe` you can run code that you do not trust in your own program, such as a plugin that somebody else wrote. That code can
+compute, print, and stop the program. It cannot reach memory that it was not given, and it cannot use anything outside the
+program by itself: no files, no programs, no environment. If it may use one of those, your code passes it a value for that.
 
 Safe code can still run forever, use all memory, and print what looks like your output. Read [What stays up to you](#what-stays-up-to-you)
 before you run code that you do not trust.
@@ -28,7 +28,7 @@ before you run code that you do not trust.
     (do (print-int (Plugin.price &till 1250)) (println "") 0)))
 ```
 
-It prints `till: ten percent off`, which is the plugin that writes through the `Till`, and then the new price, `1125`.
+The plugin prints `till: ten percent off` through the `Till`, and then the program prints the new price, `1125`.
 
 [`examples/plugin.slarp`](../examples/plugin.slarp) is the plugin. [`examples/plugins.slarp`](../examples/plugins.slarp) is a longer version of this
 program.
@@ -44,8 +44,8 @@ the file itself:
 tests/safe/raw.slarp:2: error: not allowed in safe code: Pointer.get
 ```
 
-Where the `include-safe` stands does not matter. The compiler reads all trusted code first, and a name in trusted code means what
-trusted code defined, if it defined that name.
+You can put the `include-safe` anywhere in the file. The compiler reads all trusted code first. If trusted code defines a name, that name in trusted code always means
+that definition.
 
 ## Give it something to work with
 
@@ -53,14 +53,14 @@ trusted code defined, if it defined that name.
 | --- | --- |
 | Read or write files | A [`Files`](library.md#files), for one directory |
 | Run programs | A [`Programs`](library.md#programs), with the commands that it may run |
-| Know the time, a variable of the environment or what is on stdin | The text or the number, which your code reads |
-| Decide when that is read, or do one other thing | A closure |
+| Know the time, a variable of the environment or the text on stdin | The text or the number, which your code reads |
+| Decide when to read that, or do one other thing | A closure |
 | Use something of your own, such as the `Till` above | A value of a type that is private in a [sealed](modules.md#sealed) module |
 | Call a function of yours that reaches the outside world | [An `offer`](#what-it-can-call) of that function |
 
 The library has two values that stand for a part of the outside world: a `Files`, for one directory, and a `Programs`, for
 starting programs. They come with `(include "system.slarp")`. Your code makes them, and safe code gets them as arguments.
-This is a whole plugin, as somebody else might write it. In a file of its own it does not need the two includes:
+This is a whole plugin, as somebody else might write it. In a separate file it does not need the two includes:
 
 ```clojure
 (include "std.slarp") (include "system.slarp")
@@ -88,30 +88,30 @@ And this is a program that runs one, [`examples/summary-plugin.slarp`](../exampl
     (Result.Err why) (do (println-show &why) 0)))      ; (System.Problem.ReadOnly "summary.txt")
 ```
 
-[`examples/summary.slarp`](../examples/summary.slarp) is about the same.
+[`examples/summary.slarp`](../examples/summary.slarp) is a similar program.
 
-Both types are private in a [sealed](modules.md#sealed) module, so safe code cannot make a value of them. `Files.open` and
-`Programs.any`, which make one from nothing, are refused there. From one that it has, safe code can make another that allows less, never
-one that allows more. [Library](library.md#files-and-programs-for-safe-code) lists all that they do, and exactly where they
-end.
+Both types are private in a [sealed](modules.md#sealed) module, so safe code cannot make a value of them. The compiler refuses `Files.open` and
+`Programs.any` in safe code, because these make a new value from nothing. From a value that it has, safe code can make another that allows less, never
+one that allows more. [Library](library.md#files-and-programs-for-safe-code) lists all their operations and their exact
+limits.
 
-There is no such type for the clock, the environment and stdin. Safe code can only learn something from those, so read them yourself and
+There is no such type for the clock, the environment and stdin, because safe code can only read from those. Read them yourself and
 pass on the text or the number. If the plugin should decide when to read, give it a function. A closure is a permission too:
 `(Plugin.play (fn [] (roll-dice)))`.
 
 ## What it can call
 
-These are refused in safe code, however many calls lie in between, and also if a macro of yours writes the name:
+The compiler refuses these in safe code, directly or through any number of calls, and also if a macro of yours writes the name:
 
 - C functions, except `alloc` and `dealloc` behind an array.
 - `asm`, `Pointer.call`, `Pointer.get-volatile` and `Pointer.set-volatile!`.
 - Making a value of a type that is private in a [sealed](modules.md#sealed) module: with `init`, a variant, or a
   setter such as `set-level`, which makes one out of another.
-- Whatever calls one of these, and whatever calls that. A type counts as calling its
+- Every function that calls one of these, and every function that calls that one. A type counts as calling its
   [drop function](ownership.md#run-code-when-a-value-is-dropped).
 
-So nobody has to keep a list of what is dangerous. A function of yours that opens a file is refused without any work
-from you, and so is a new one in the library:
+So nobody has to keep a list of dangerous functions. The compiler refuses a function of yours that opens a file without any work
+from you, and a new one in the library too:
 
 ```clojure
 (include-safe "tests/safe/reader.slarp")
@@ -124,36 +124,36 @@ from you, and so is a new one in the library:
 tests/safe/reader.slarp:2: error: not allowed in safe code: settings
 ```
 
-To let safe code call it, say so: `(offer settings)`, next to the function, in its module or at the top level. An offer
-ends the search: a function that only calls `settings` is then fine too. Safe code itself cannot offer anything. A stranger can call an
-offered function with any argument, so check for that. A C function stays refused by its own name, offered or not: call it in a
-function that checks what it gets.
+To let safe code call it, write `(offer settings)`, next to the function, in its module or at the top level. The compiler does not look inside an
+offered function, so a function that only calls `settings` is then allowed too. Safe code itself cannot offer anything. Code that you do not trust can
+call an offered function with any argument, so check the arguments. A C function stays refused, also if you offer it: call it in a
+function that checks what it gets, and offer that one.
 
-Printing is the exception. Safe code can do that without being given anything: `print`, `eprint`,
-`print-int`, `print-uint`, `print-float` and `String.print`, and what only calls those, such as `println`. So can it stop the program, with `panic` or
+Printing is the exception. Safe code can always call `print`, `eprint`,
+`print-int`, `print-uint`, `print-float` and `String.print`, and functions that only call those, such as `println`. It can also stop the program, with `panic` or
 `assert`. If your program defines its own function with one of these names, safe code can call that too.
 
 ## What stays up to you
 
 - Safe code can call every function of yours that does not reach the outside world, with any argument. If it changes something in
   your program that a plugin should not touch, make it `private` in a module.
-- Safe code can do everything that the values you give it allow. With a `Files` for `/` or a `Programs` for any program, safe code protects
-  nothing. The same goes for a directory with something in it that you will run later.
-- A function of yours that takes a pointer and a length has to check that itself.
-  Or make it `private` in a module.
-- Only a [sealed](modules.md#sealed) module keeps a value from being forged. Anyone can make a value of a type at the top level.
-- A value that safe code holds can be copied with `@`, and then there are two. Give the type a
-  [drop function](ownership.md#run-code-when-a-value-is-dropped) if there may only be one: such a type cannot be copied.
-- You cannot take back what you gave: there is no way to revoke a `Files`. It ends when the last value does. If you lend it with `&`,
-  safe code can only keep what it makes from it.
+- Safe code can do everything that the values you give it allow. If you give it a `Files` for `/` or a `Programs` for any program, `include-safe` protects
+  nothing. The same goes for a `Files` for a directory with something in it that you will run later.
+- If a function of yours takes a pointer and a length, it has to check these itself.
+  Or make the function `private` in a module.
+- Only a [sealed](modules.md#sealed) module prevents that other code makes a value of your type. Anyone can make a value of a type at the top level.
+- Safe code can copy a value that it holds with `@`. If there may only be one, give the type a
+  [drop function](ownership.md#run-code-when-a-value-is-dropped): such a type cannot be copied.
+- You cannot take back a value that you gave: there is no way to revoke a `Files`. The access ends when the last value is dropped. If you lend a `Files` with `&`,
+  safe code can only keep the values that it makes from it.
 - Safe code can run forever, use all memory and all of the stack, call `panic`, print what looks like your output, and fill the disk in a directory
   where it can write.
-- Safe code can read any file as Slarp, with `include-safe`, while it compiles. If that is a file with Slarp in it, what
-  it defines is then known to the plugin.
+- While the program compiles, safe code can read any file as Slarp with `include-safe`. If the file has Slarp in it, the plugin can use the definitions
+  in it.
 
 ## Which forms are refused
 
-Safe code cannot use what is in this table. It can use all else.
+Safe code cannot use the forms in this table. It can use all others.
 
 | Not in safe code | Because |
 | --- | --- |
@@ -164,18 +164,18 @@ Safe code cannot use what is in this table. It can use all else.
 | `Pointer.get-volatile`, `Pointer.set-volatile!`, `asm`, also outside a function | They reach a device or the processor itself: any instruction, any register |
 | `Pointer.call` | It runs whatever is at an address |
 | `Pointer.of` | It gives a raw pointer |
-| `Pointer.to` | That pointer stays when what it points to is gone |
+| `Pointer.to` | That pointer stays when the value it points to is gone |
 | `export` | It gives a function a name for the linker, which may be one that C or your code already calls |
 | `(def x (static T n))` | Its value is a raw pointer to `n` elements, and nothing remembers `n` |
-| `register`, and calling a C function | The compiler takes your word for the type, and C can do anything |
+| `register`, and calling a C function | The compiler cannot check the type, and C can do anything |
 | Naming a `static` of trusted code | Its value is a raw pointer too, to memory of your code |
-| `alloc`, `dealloc`, `write-bytes`, `Pointer.null`, `cmd-get`, `cmd-more`, `pipe-fd` | Functions of the library that believe what they are told about memory |
+| `alloc`, `dealloc`, `write-bytes`, `Pointer.null`, `cmd-get`, `cmd-more`, `pipe-fd` | Functions of the library that do not check what the caller says about memory |
 | `read-file`, `run`, `env-get`, and [everything else that reaches the outside world](#what-it-can-call) | Safe code gets what it may use as a value |
 | `cmd-reset` | It throws away the command that your code is putting together |
 | `offer` | Only trusted code decides what safe code can call |
-| Defining `main`, `alloc` or `dealloc` | They are the program's. An allocator that hands out the same memory twice breaks all of it |
-| Defining `show` at the top level | It would take the place of the built-in [`show`](data-types.md#show) in your code too. In a module of its own it is fine |
-| `include` | It would be trusted. `include-safe` is fine |
+| Defining `main`, `alloc` or `dealloc` | They belong to the program. An allocator that hands out the same memory twice breaks every guarantee |
+| Defining `show` at the top level | It would replace the built-in [`show`](data-types.md#show) in your code too. In a module of its own it is fine |
+| `include` | The file would become trusted code. `include-safe` is fine |
 | `set!` of a global of trusted code | It may be the length that a check of yours relies on. Reading it is fine |
 | Defining what trusted code defines, or anything in a module of trusted code or of the language, such as `Array` | It would change what your code does, or see what is private there |
 
@@ -186,25 +186,25 @@ These are allowed, although they may look unsafe:
 | `Pointer.address` | A number. Nothing in safe code makes a pointer of it again |
 | `Array.nth`, `Array.aset`, `Array.aset!`, `Array.push-back`, `Array.length` | They check the index, and own what they hold |
 | [Vectors](vectors.md), also `load` and `store!` | These two check that all lanes are inside the array |
-| `/` and `mod` | A division by 0 stops the program in all code. In safe code that of the smallest number of a signed type by -1 does so too. In trusted code nothing looks at that |
+| `/` and `mod` | A division by 0 stops the program in all code. In safe code, dividing the smallest number of a signed type by -1 stops it too. In trusted code nothing checks for that |
 | Other arithmetic, comparing, `cast`, the `bit-` operators | Numbers only. Every result is defined |
 | `let`, `if`, `match`, `while`, `fn`, `set!`, `replace!` and the rest | [Ownership](ownership.md) is checked as everywhere |
 | `the` | Says a type, and does not change one |
 | `defn`, `def` of a number, `sig`, `deftype`, `defmodule`, `use`, `private`, `opaque`, `sealed` | In modules of its own |
-| `implement drop` | Only for a type of its own, as for everyone. That code is safe code too, and runs wherever such a value is dropped, also in your code |
-| `show` | Text of what it holds. A type that is private in a [sealed](modules.md#sealed) module shows as its name only |
+| `implement drop` | Only for its own types, as for everyone. The drop function is safe code too, and runs wherever such a value is dropped, also in your code |
+| `show` | It gives the text of a value that safe code holds. A type that is private in a [sealed](modules.md#sealed) module shows as its name only |
 | `defmacro`, `defndynamic` | They run in the compiler, and only make code |
 
 ## Macros
 
-Macros do not get around the rules. For every name, it counts who wrote it:
+Safe code cannot use macros to get around the rules. For every name, the compiler knows who wrote it:
 
-- A macro of trusted code works in safe code, and brings along what it needs, even a `Pointer.get`.
-  That macro has to check what it was given. Only what reaches the outside world is refused there as well: put
+- Safe code can call a macro of trusted code. The template of that macro may use everything that trusted code can, even a `Pointer.get`,
+  so the macro has to check its arguments. The exception is a function that reaches the outside world, which is refused there as well. Put
   that in a function, and [offer](#what-it-can-call) it.
-- What safe code writes stays safe code, also as an argument of such a macro, or as a piece of a name
-  in `Symbol.concat`. What a `defndynamic` of trusted code returns to a macro of safe code is safe code as well.
-  A `set!` that safe code wrote cannot change a global of trusted code, also not if a macro puts the
-  name after it, be it a macro of safe code or of trusted code.
-- Trusted code cannot call a macro of safe code, because that macro would write code in trusted code. Nor can a trusted
-  macro call a macro that it was given. Use a function for that.
+- Code that safe code writes stays safe code, also as an argument of such a macro, or as a piece of a name
+  in `Symbol.concat`. Code that a `defndynamic` of trusted code returns to a macro of safe code is safe code as well.
+  A `set!` that safe code wrote cannot change a global of trusted code. That is also so if a macro puts the
+  name after it, whether it is a macro of safe code or of trusted code.
+- Trusted code cannot call a macro of safe code, because that macro would write code in trusted code. A trusted
+  macro cannot call a macro that it gets as an argument either. Use a function for that.

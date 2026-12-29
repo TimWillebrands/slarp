@@ -28,10 +28,10 @@ once. Use vectors in a loop over many numbers, such as samples, pixels or the by
 (Float32x4 1.0 2.0 3.0 4.0)
 ```
 
-There is nothing else to learn about them as values. A vector is copied like a number, can be in an array, a struct or a closure, and
-goes in and out of functions. In a struct it [does not start where C would put it](data-types.md#layout). The types are inferred here too: `dot` is a `(Fn [(Ref (Array Float32)) (Ref (Array Float32))] Float32)`.
+A vector is a value like a number: using it copies it, it can be in an array, a struct or a closure, and you can pass it to a function and return it.
+In a struct it [does not start where C would put it](data-types.md#layout). The compiler infers the types: `dot` is a `(Fn [(Ref (Array Float32)) (Ref (Array Float32))] Float32)`.
 
-Slarp never makes vectors of a loop by itself. What you write is what runs.
+Slarp never turns a loop into vectors by itself.
 
 ## The types
 
@@ -48,11 +48,11 @@ The name says what a lane is and how many there are.
 
 ## Operators
 
-`+`, `-` and `*` work on each lane, and wrap as [they do for one number](numbers.md#limits-and-conversions). `/` is there for floats.
+`+`, `-` and `*` work on each lane, and wrap as [they do for one number](numbers.md#limits-and-conversions). `/` works on floats only.
 `bit-and`, `bit-or`, `bit-xor` and `bit-not` work on integers and on masks. `bit-shift-left` and `bit-shift-right` take a vector of integers and one
 `Int`, the number of places for all lanes.
 
-Both sides are vectors of the same type. A number does not become a vector by itself: `splat` puts it in all lanes.
+Both sides have to be vectors of the same type. To use a number, put it in all lanes with `splat`.
 
 ```clojure
 (defn main [] (do (* (Float32x4.splat 1.5f32) 2) 0))
@@ -67,7 +67,7 @@ for vectors too: `(defn square [x] (* x x))`.
 
 ## Functions
 
-The rest are functions in the module of the type, such as `Float32x4.sqrt`. `V` is the vector here, `L` a lane.
+All other operations are functions in the module of the type, such as `Float32x4.sqrt`. In this table `V` is the type of the vector, and `L` that of a lane.
 
 | Function | Gives | For |
 | --- | --- | --- |
@@ -77,7 +77,7 @@ The rest are functions in the module of the type, such as `Float32x4.sqrt`. `V` 
 | `(V.store! xs i v)` | `()`. Writes the lanes in the array from `i` on | Numbers |
 | `(V.lane v 2)` | That lane. The first is 0 | All |
 | `(V.set-lane v 2 x)` | `v` with `x` in that lane | Numbers |
-| `(V.shuffle a b 0 4 1 5)` | The lanes with these numbers. Those of `b` count on where `a` ends | Numbers |
+| `(V.shuffle a b 0 4 1 5)` | The lanes with these numbers. The numbers of `b` start after those of `a` | Numbers |
 | `(V.eq a b)` and `ne` `lt` `le` `gt` `ge` | [A mask](#compare-and-choose) | Numbers |
 | `(V.select mask a b)` | The lane of `a` where the mask is true, else that of `b` | Numbers |
 | `(V.min a b)`, `(V.max a b)` | `(if (< a b) a b)` for each lane, and for `max` with `>`. So if one of the two is NaN, you get `b` | Numbers |
@@ -88,18 +88,18 @@ The rest are functions in the module of the type, such as `Float32x4.sqrt`. `V` 
 | `(V.narrow a b)` | The lanes of two vectors, half as wide | Up to 32 bits |
 | `(V.to-bytes v)`, `(V.from-bytes b)` | The same 16 bytes as a `Bytex16`, and back | Numbers but `Bytex16` |
 
-`slarp look x.slarp 'Float32x4.*'` lists them with their types. Your own go in the same module: after
-`(defmodule Float32x4 (defn dot [a b] (sum (* a b))))` there is a `Float32x4.dot`.
+`slarp look x.slarp 'Float32x4.*'` lists them with their types. You can add functions to the module:
+`(defmodule Float32x4 (defn dot [a b] (sum (* a b))))` defines `Float32x4.dot`.
 
 - `load` and `store!` check their index. If one of the lanes is outside the array,
   [the program stops](errors.md#when-it-runs), as with `Array.nth`. A raw pointer to a vector works with `Pointer.get`, at any address.
-- The number of a lane is part of the instruction, so it is a literal. For one that you only know later, `store!` the vector in an array.
-- `sum` of four floats is `(+ (+ a c) (+ b d))`, on every processor. That can differ in the last digits from adding them in order.
+- The number of a lane is part of the instruction, so it has to be a literal. If you only know the number when the program runs, `store!` the vector in an array.
+- `sum` of four floats is `(+ (+ a c) (+ b d))`, on every processor. The last digits can differ from adding them in order.
 
 ## Compare and choose
 
-`=` and `<` give one `Bool`, and an `if` wants one. Two vectors have an answer for each lane. That is a mask, and the functions that make one have other
-names.
+`=` and `<` give one `Bool`, which is what an `if` needs. Comparing two vectors gives an answer for each lane: a mask. So vectors have other functions
+for it, such as `eq` and `lt`.
 
 ```clojure
 (include "std.slarp")
@@ -139,8 +139,8 @@ have the same mask: what `Float32x4.lt` gives fits in `Int32x4.select`.
 
 ## Other lanes
 
-`(cast Int32x4 v)` converts each lane as [`cast` does for one number](numbers.md#limits-and-conversions). The number of lanes stays the same, so it goes between `Float32x4`,
-`Int32x4` and `UInt32x4`, for example. For lanes of another width there are `low`, `high` and `narrow`.
+`(cast Int32x4 v)` converts each lane as [`cast` does for one number](numbers.md#limits-and-conversions). The number of lanes stays the same, so you
+can convert between `Float32x4`, `Int32x4` and `UInt32x4`, for example. To get lanes of another width, use `low`, `high` and `narrow`.
 
 ```clojure
 (include "std.slarp")
@@ -165,26 +165,26 @@ have the same mask: what `Float32x4.lt` gives fits in `Int32x4.select`.
 (Int32x4 1 -1 2147483647 0)
 ```
 
-`narrow` keeps the low bits of an integer, as a cast does. `middle` has a `sig` because of the shift: for an `x` of which nothing is known, `(bit-shift-right x 1)` is
-about an `Int`, as `1` is one.
+`narrow` keeps the low bits of an integer, as a cast does. `middle` needs its `sig` because of the shift: if the compiler knows nothing about `x`, it
+takes `(bit-shift-right x 1)` for a shift of an `Int`, because `1` is one.
 
 ## On each processor
 
-All results are the same everywhere, to the last bit but for which NaN you get. Where a processor lacks an instruction, Slarp writes a few others.
+Every processor gives the same results, to the last bit, except that a NaN can have other bits. If a processor lacks an instruction, Slarp uses a few others instead.
 
 | Processor | Needs |
 | --- | --- |
-| ARM, 64 bits | Nothing: every one of them has vectors. In a kernel, [turn the registers on](freestanding.md#floats-and-vectors) first, and mind the address |
+| ARM, 64 bits | Nothing: every such processor has vectors. In a kernel, first [turn the registers on](freestanding.md#floats-and-vectors), and mind the address |
 | x86-64 | SSE4.2, the level that is called x86-64-v2. Only for a program that uses vectors. `slarp` itself is one, and `std/` has none |
 | [WebAssembly](webassembly.md) | An engine with vectors of 128 bits, as every browser has since 2023 |
 
-On an M4 Pro, `dot` above takes a quarter of the time of a loop with `Array.nth`, and `find` a ninth. Measure yours: a loop that waits for memory or for the
+On an M4 Pro, `dot` above takes a quarter of the time of a loop with `Array.nth`, and `find` a ninth. Measure your own loop: one that waits for memory or for the
 result of the step before gains less.
 
-## What there is not
+## Not supported
 
-- Vectors of 32 or 64 bytes, and vectors whose size depends on the processor. A value has one size, also in a struct or a file.
+- Vectors of 32 or 64 bytes, and vectors whose size depends on the processor. A vector always takes 16 bytes, also in a struct or a file.
 - Shuffles by lanes that are only known when the program runs, additions that stop at the limit, and `(+ (* a b) c)` that rounds once.
-- Vectors in a call of C. An [exported](c.md#export-a-function) function cannot take one. Nothing refuses one in a `register`, but Slarp does not promise that C finds it
-  where it looks. Pass a pointer: `(Pointer.to &v)`, or `(Array.unsafe-raw &xs)` for the array that you load from.
-- `(def x (Float32x4.init ...))`: a `def` takes a literal. `(def x (static Float32x4 4))` is memory for four of them.
+- Vectors in a call of C. An [exported](c.md#export-a-function) function cannot take one. The compiler accepts one in a `register`, but C may look for it in
+  another place. Pass a pointer: `(Pointer.to &v)`, or `(Array.unsafe-raw &xs)` for the array that you load from.
+- `(def x (Float32x4.init ...))`: a `def` takes a literal. `(def x (static Float32x4 4))` gives you memory for four vectors.

@@ -1,8 +1,8 @@
 # Syntax
 
-A program is a list of forms in parentheses. `;` starts a comment. If the first line
-starts with `#!`, it is skipped, so that a program can be a script. Order does not
-matter: a function may use one that is defined further down. Only data types must
+A program is a list of forms in parentheses. `;` starts a comment. The compiler skips a first line
+that starts with `#!`, so a program can be a script. A function may use one that is defined
+further down. Only data types must
 come before the types that contain them.
 
 ## Top level
@@ -13,12 +13,12 @@ come before the types that contain them.
 | `(sig name (Fn [Int Int] Int))` | Gives its type. [Optional](functions.md#types-are-inferred) |
 | `(def name 0)` | Mutable global. Starts with a number, character or `Bool` literal |
 | `(def name (static T n))` | Room for `n` values of `T`, zeroed. `name` is a `(Ptr T)` |
-| `(def name (static T n 4096))` | The same, at an address that is a multiple of 4096. Any power of two works, but on macOS it is never more than 16384. A larger one gives no error there |
+| `(def name (static T n 4096))` | The same, at an address that is a multiple of 4096. Any power of two works, but macOS never aligns to more than 16384, and a larger number gives no error there |
 | `(deftype Name ...)` | [Struct or sum type](data-types.md) |
 | `(deftype (Name a b) ...)` | [Generic](data-types.md#generic-types) struct or sum type |
 | `(implement drop Name function)` | Calls the function when a value of that type [is dropped](ownership.md#run-code-when-a-value-is-dropped) |
 | `(register name (Fn [Int] Int) "c_name")` | [C function](c.md). Without a string it has the same name, [without the module](modules.md#c-functions) |
-| `(asm "text")` | [Assembler outside any function](c.md#outside-a-function) |
+| `(asm "text")` | [Assembler outside any function](memory.md#outside-a-function) |
 | `(export name "c_name")` | [Lets C call](c.md#export-a-function) the function. Without a string by the same name, without the module |
 | `(include "file.slarp")` | Reads that file here |
 | `(include-safe "file.slarp")` | The same, for a file you do not trust: [it cannot reach memory, files or programs](safe-code.md) |
@@ -35,9 +35,9 @@ come before the types that contain them.
 `main` takes nothing and returns the exit code, an `Int`. It can also
 [take arguments](c.md#command-line-arguments).
 
-An included file is looked for next to the file that includes it, then in `std/`. Each
-file is read once, however often it is included. A dot in a name such as `String.append`
-says which [module](modules.md) it is in.
+Slarp looks for an included file next to the file that includes it, then in `std/`. It reads each
+file once, however often it is included. In a name such as `String.append`, the part before the dot
+is the [module](modules.md).
 
 ## Types
 
@@ -51,7 +51,7 @@ says which [module](modules.md) it is in.
 | `(Array T)` | `[1 2 3]` `[]` |
 | `(Ref T)` | `&x`, a [borrowed](ownership.md#borrow) value |
 | `(Fn [A B] R)` | `(fn [a b] ...)`, or the name of a function |
-| `(Ptr T)` | [Raw memory](c.md#raw-memory). `"text\n"` is a `(Ptr Byte)` that ends in a 0 byte |
+| `(Ptr T)` | [Raw memory](memory.md#raw-memory). `"text\n"` is a `(Ptr Byte)` that ends in a 0 byte |
 
 In a string, `\n`, `\t`, `\"` and `\\` are escapes. So is `\e`, the byte 27 that starts the codes of a terminal, as in `"\e[31mred\e[0m"`.
 
@@ -116,7 +116,7 @@ All take two arguments, except `not` and `bit-not`.
 Arithmetic keeps the operand type. Integer addition, subtraction and multiplication
 wrap at its width. Integer division rounds towards zero, so `(/ -7 2)` is `-3` and
 `(mod -7 2)` is `-1`. An integer divided by zero [stops the program](errors.md#when-it-runs), and a float does not.
-Avoid dividing the smallest signed integer by `-1`: only [safe code](safe-code.md) stops there, and
+Avoid dividing the smallest signed integer by `-1`: [safe code](safe-code.md) stops the program there, but
 in other code the result is not defined.
 
 `+`, `-`, `*`, `/` and the `bit-` operators also work on [vectors](vectors.md#operators), lane by lane.
@@ -153,12 +153,12 @@ only `/=` is true when either operand is NaN.
 
 ## Names
 
-A name is anything without whitespace, brackets, quotes or `;`. The names of built-in
-forms and operators are taken: if you define `mod`, `(mod a b)` still means the built-in.
-Other names can be shadowed by a local. The exception is [`show`](data-types.md#show): if you
-define it, or a local has that name, `show` means yours.
+A name is anything without whitespace, brackets, quotes or `;`. You cannot redefine built-in
+forms and operators: if you define `mod`, `(mod a b)` still means the built-in.
+The exception is [`show`](data-types.md#show): if you
+define it, or a local has that name, `show` means yours. A local can shadow any other name.
 
-A name cannot start with `'`, `` ` `` or `%`: in front of a form these are
-[for macros](macros.md#templates). A name cannot start with a dot either, because `slarp eval` and `slarp test` use such names for
-what they add to a program. A word of a command can, as in `(sh ls .git)`. [Modules](modules.md#what-a-name-means) says what a name
-with or without a dot in it refers to.
+A name cannot start with `'`, `` ` `` or `%`, because these have a meaning
+[in macros](macros.md#templates). A name cannot start with a dot either, because `slarp eval` and `slarp test` use such names for the functions
+that they add to a program. A word of a command can, as in `(sh ls .git)`. For what a name refers to, with or without a dot in it, see
+[Modules](modules.md#what-a-name-means).

@@ -5,11 +5,10 @@
   </picture>
 </h1>
 
-A [Carp](https://github.com/carp-lang/Carp)-inspired Lisp that compiles to machine code without the
-help of another compiler, and [boots as an OS](slarpos/README.md) that compiles itself. It
-is small, self-hosted and statically typed. Its central idea comes from Carp:
-memory is managed at compile time through ownership and borrowing, without a
-garbage collector.
+A small, statically typed Lisp that compiles to machine code without another compiler. It is written in Slarp, and
+[boots as an OS](slarpos/README.md) that compiles itself. Its central idea comes from
+[Carp](https://github.com/carp-lang/Carp): the compiler works out through ownership and borrowing when to free memory, so
+there is no garbage collector.
 
 ## A taste
 
@@ -40,8 +39,7 @@ garbage collector.
 
 Slarp also has generic functions and data types, references in data without lifetime
 annotations, compact sum types, modules, macros, bit operators, [vectors](docs/vectors.md) and raw addresses. Its small
-standard library [runs other programs](docs/library.md#running-programs) without a shell. There
-is no runtime.
+standard library [runs other programs](docs/library.md#running-programs) without a shell.
 
 ## Get started
 
@@ -71,7 +69,7 @@ After that Slarp builds itself, with [`nob.slarp`](nob.slarp), a build script in
 ./nob.slarp windows-test  # make slarp.exe and try it (needs Wine)
 ```
 
-And it runs programs:
+Run a program with it:
 
 ```sh
 ./slarp examples/primes.slarp 60                # as a script
@@ -80,7 +78,7 @@ And it runs programs:
 ./slarpos/build.slarp run                       # or a whole system, in QEMU
 ```
 
-Start a program with `#!/usr/bin/env slarp` and it is a script of its own, if a symlink to `slarp` is in
+A program that starts with `#!/usr/bin/env slarp` runs by its own name, if a symlink to `slarp` is in
 your `PATH`. [Start](docs/start.md) goes through this step by step.
 
 ## What is where
@@ -88,7 +86,7 @@ your `PATH`. [Start](docs/start.md) goes through this step by step.
 | Path | What |
 | --- | --- |
 | `src/` | The compiler, written in Slarp: `compiler/` makes simple instructions of a program, the IR, and `native/` makes machine code of those. `slarp.slarp` is the command around them |
-| `runtime/` | What a program needs from the system it is for: on Linux the calls of the kernel, on macOS nearly nothing |
+| `runtime/` | The Slarp code that connects a program to its system: on Linux the calls of the kernel, on macOS nearly nothing |
 | `bootstrap/` | The compiler, compiled: a WebAssembly module, made by an earlier version of itself, and the script that runs it |
 | `nob.slarp` | The build script, also in Slarp |
 | `formal/` | Lean model of the ownership rules for the core of the language, with [a proof](docs/ownership.md#is-it-true) that a program that passes them never uses freed memory or frees twice |
@@ -96,7 +94,7 @@ your `PATH`. [Start](docs/start.md) goes through this step by step.
 | [`raylib/`](raylib/README.md) | Desktop graphics and audio with the `Raylib` and `R3D` modules |
 | [`filament/`](filament/README.md) | 3D scenes with materials and light: the renderer Filament as the `Filament` module |
 | [`jolt/`](jolt/README.md) | Things that fall and collide: Jolt Physics as the `Jolt` module |
-| `modules/` | [Modules to share](modules/README.md): ciphers, a network, JSON. Slarp that is not in `std/`, but that more than one program uses |
+| `modules/` | [Modules to share](modules/README.md) between programs, that are not in `std/`: ciphers, a network, JSON |
 | `docs/` | The documentation |
 | `examples/` | Small programs |
 | `bench/` | [Tasks for a coding agent](bench/README.md), to measure whether a change of the compiler or the documentation helps it |
@@ -111,18 +109,19 @@ your `PATH`. [Start](docs/start.md) goes through this step by step.
 | Write Slarp now, as a human or an agent | [Cheat sheet](docs/cheatsheet.md) |
 | Choose a numeric type or convert between types | [Numbers](docs/numbers.md) |
 | Work on many numbers at once, with SIMD | [Vectors](docs/vectors.md) |
-| Know how something works | [Syntax](docs/syntax.md), [Ownership](docs/ownership.md), [Data types](docs/data-types.md), [Functions](docs/functions.md), [Modules](docs/modules.md), [Macros](docs/macros.md), [C and raw memory](docs/c.md) |
+| Know how something works | [Syntax](docs/syntax.md), [Ownership](docs/ownership.md), [Data types](docs/data-types.md), [Functions](docs/functions.md), [Modules](docs/modules.md), [Macros](docs/macros.md) |
 | Run code that you do not trust, such as a plugin | [Safe code](docs/safe-code.md) |
-| Write a kernel or a driver | [Without an operating system](docs/freestanding.md) |
+| Call C, or be called by it | [C](docs/c.md) |
+| Write a kernel or a driver | [Without an operating system](docs/freestanding.md), [Raw memory and instructions](docs/memory.md) |
 | Call Slarp from a browser or Node.js | [WebAssembly](docs/webassembly.md) |
 | Draw on the desktop or play sound | [Raylib](docs/raylib.md), [R3D](docs/r3d.md), [Binding reference](docs/raylib-api.md) |
 | Draw a 3D scene, or let things fall and collide | [Filament](docs/filament.md), [Jolt](docs/jolt.md) |
 | See where Slarp is going | [An operating system](docs/os.md) |
-| Look something up | [Library](docs/library.md), [Errors](docs/errors.md) |
-| Change the language | [Compiler](docs/compiler.md), with [bootstrapping](docs/compiler.md#bootstrapping) |
+| Look something up | [Commands](docs/commands.md), [Library](docs/library.md), [Errors](docs/errors.md) |
+| Change the language | [Compiler](docs/compiler.md), which says what is in [Front end](docs/front-end.md), [Diagnostics](docs/diagnostics.md) and [Back end](docs/back-end.md) |
 
-Read them at [timwillebrands.github.io/slarp](https://timwillebrands.github.io/slarp/). CI
-compiles and runs the examples in them.
+Read these pages at [timwillebrands.github.io/slarp](https://timwillebrands.github.io/slarp/). CI
+compiles and runs their examples.
 
 ## License
 
