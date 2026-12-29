@@ -6,7 +6,7 @@ This page is for changing Slarp itself. To add a form, a rule or a function, go 
 The compiler is written in Slarp, in [`src/`](../src). [`src/slarpc.slarp`](../src/slarpc.slarp)
 reads Slarp on stdin and writes the *IR* to stdout, simple instructions as text: that is the front end. [`src/native.slarp`](../src/native.slarp)
 reads that text and makes a program: the back end. [`src/slarp.slarp`](../src/slarp.slarp) is the
-command around them. No other program takes part. Many instructions of the IR start with `llvm.`, but that is only a name: nothing of LLVM is used, and nothing else reads this text.
+command around them. No other program takes part, and nothing else reads this text.
 
 | Step | By | Makes |
 | --- | --- | --- |

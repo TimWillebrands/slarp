@@ -255,8 +255,8 @@ Also without inference.
 ## C call: extended by their sign
 
 ```diff
--          (emit (if (signed-int p) " {llvm.signext}" " {llvm.zeroext}")))))
-+          (emit " {llvm.signext}"))))
+-          (emit (if (signed-int p) " {signext}" " {zeroext}")))))
++          (emit " {signext}"))))
 ```
 
 ## register: result fits the arguments
@@ -2076,15 +2076,15 @@ Also without inference.
 ## volatile: a load that stays
 
 ```diff
--(emit "llvm.load volatile ")
-+(emit "llvm.load ")
+-(emit "load volatile ")
++(emit "load ")
 ```
 
 ## volatile: a store that stays
 
 ```diff
--(emit "  llvm.store volatile ")
-+(emit "  llvm.store ")
+-(emit "  store volatile ")
++(emit "  store ")
 ```
 
 ## volatile: one access
@@ -2195,8 +2195,8 @@ Also without inference.
 ## asm: it has effects
 
 ```diff
--(emit "llvm.inline_asm has_side_effects \"")
-+(emit "llvm.inline_asm \"")
+-(emit "inline_asm has_side_effects \"")
++(emit "inline_asm \"")
 ```
 
 ## asm: memory is not what it was
@@ -2544,17 +2544,17 @@ Also without inference.
 ```
 
 ```diff
--          (emit "(") (emit-val p) (emit ") : (!llvm.ptr) -> ()\n")
+-          (emit "(") (emit-val p) (emit ") : (ptr) -> ()\n")
 -          (emit-drop-data p t)
-+          (emit "(") (emit-val p) (emit ") : (!llvm.ptr) -> ()\n")
++          (emit "(") (emit-val p) (emit ") : (ptr) -> ()\n")
 ```
 
 ## drop function: the fields as well
 
 ```diff
--          (emit "(") (emit-val p) (emit ") : (!llvm.ptr) -> ()\n")
+-          (emit "(") (emit-val p) (emit ") : (ptr) -> ()\n")
 -          (emit-drop-data p t)
-+          (emit "(") (emit-val p) (emit ") : (!llvm.ptr) -> ()\n")
++          (emit "(") (emit-val p) (emit ") : (ptr) -> ()\n")
 ```
 
 ## drop function: mark of a struct
