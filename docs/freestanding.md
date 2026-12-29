@@ -127,6 +127,8 @@ Until the MMU is on, a vector has to be at a multiple of 16. At any other addres
 `(static Float32x4 n 16)` before that. One in a struct [starts at a multiple of 8](data-types.md#layout), one in an array is where your `alloc` put it, and `load` and `store!`
 take any index.
 
+`core.slarp` works from the start: it has no vectors, and only `print-float` has a float. It compares and searches strings eight bytes at a time, always at a multiple of 8.
+
 ## Another machine
 
 An image is always for address `0x80000` and for a 64-bit ARM processor. For a machine with another address, change `0x80000` in the function `bare` of

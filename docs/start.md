@@ -267,11 +267,11 @@ A function also has a line `reaches`, with what it can do outside the program:
   not for `Array.each`: that reaches what it is given.
 - The memory behind arrays and closures does not count, whatever the `alloc` and `dealloc` of the program do for it. A function that calls these by name
   does reach what they reach.
-- `raw memory` is about `Pointer.get` and `Pointer.set!`, wherever the pointer came from: memory, a parameter, `Pointer.add` or C.
+- `raw memory` is about `Pointer.get`, `Pointer.set!` and `Array.append-raw`, wherever the pointer came from: memory, a parameter, `Pointer.add` or C.
   Working with arrays and strings does not give it, nor does a literal for `print` or `String.from-cstr`. Neither does a number as index that is inside a `static`: `(Pointer.get table 3)`. Any other
   index does, as nothing checks it.
-- Of a few functions in the library, such as `print-int` and `cstr-length`, `look` takes for granted that they stay in a buffer of their own, or
-  stop at the 0 of a C string.
+- Of a few functions in the library, such as `print-int`, `cstr-length` and `String.slice`, `look` takes for granted that they stay in a buffer of their own or in
+  the strings that they get, or stop at the 0 of a C string.
 - [Safe code](safe-code.md#what-it-can-call) has a stricter rule about the same mentions. `look` does not check that rule: `check` does.
 
 The file does not have to be a whole program. If it does not compile, `look` tries again with `std.slarp`, and with all code trusted. If there is

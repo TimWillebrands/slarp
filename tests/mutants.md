@@ -439,6 +439,14 @@ Also without inference.
 +      (do (let [v (gen-as
 ```
 
+## Array.append-raw managed
+
+```diff
+-        (check-raw n (ty-arg t))
+-        (let [from
++        (let [from
+```
+
 ## exhaustive
 
 ```diff
@@ -3221,8 +3229,15 @@ Also without inference.
 ## safe: Array.unsafe-raw
 
 ```diff
--(or (sym-is s "Array.unsafe-raw") (or (sym-is s "Pointer.of") (sym-is s "Pointer.to")))
-+(or (sym-is s "Pointer.of") (sym-is s "Pointer.to"))
+-(or (sym-is s "Array.unsafe-raw") (sym-is s "Array.append-raw"))
++(sym-is s "Array.append-raw")
+```
+
+## safe: Array.append-raw
+
+```diff
+-(or (sym-is s "Array.unsafe-raw") (sym-is s "Array.append-raw"))
++(sym-is s "Array.unsafe-raw")
 ```
 
 ## safe: Pointer.to

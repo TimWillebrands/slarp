@@ -1,0 +1,125 @@
+; What std/ and runtime/ do with eight bytes at a time, compared with the same thing done one by one:
+; every length and every distance from a multiple of 8. The allocator hands out a multiple of 8, or each distance in
+; turn. It fills memory with what the strings are made of, so that what is next to a string counts if it should not.
+(include "core.slarp")
+(include "../runtime/memory.slarp")
+
+(register malloc (Fn [Int] (Ptr Byte)))
+(register free (Fn [(Ptr Byte)] Unit))
+
+(def turn 0)
+(def step 0) ; from the distance of one array to that of the next
+(def seed 1)
+
+; One of four bytes. Two of them differ only in the lowest bit, as , and - do.
+(sig any-byte (Fn [] Byte))
+(defn any-byte []
+  (do (set! seed (mod (+ (* seed 1103515245) 12345) 2147483648))
+      (Pointer.get ",-a\n" (mod (/ seed 65536) 4))))
+
+(sig alloc (Fn [Int] (Ptr Byte)))
+(defn alloc [size]
+  (let [p (malloc (+ size 32)) i 0]
+    (do (while (< i (+ size 32)) (do (Pointer.set! p i (any-byte)) (set! i (+ i 1))))
+        (set! turn (mod (+ turn step) 8))
+        (Pointer.set! p (+ turn 7) (cast Byte turn)) ; for dealloc, right in front of what it gives
+        (Pointer.add p (+ turn 8)))))
+(sig dealloc (Fn [(Ptr Byte)] Unit))
+(defn dealloc [p] (free (Pointer.add p (- -8 (cast Int (Pointer.get p -1))))))
+
+; ------------------------------------------------------------ one by one
+
+(defn plain-same [a b]
+  (let [same (= (Array.length a) (Array.length b)) i 0]
+    (do (while (and same (< i (Array.length a)))
+          (do (set! same (= @(Array.nth a i) @(Array.nth b i))) (set! i (+ i 1))))
+        same)))
+
+(defn plain-find [s t start]
+  (let [i start last (- (Array.length s) (Array.length t))]
+    (do (while (and (<= i last) (not (String.at s i t))) (set! i (+ i 1)))
+        (if (<= i last) i -1))))
+
+(defn plain-slice [s low high]
+  (let [r (the (Array Byte) []) i low]
+    (do (while (< i high) (do (set! r (Array.push-back r @(Array.nth s i))) (set! i (+ i 1)))) r)))
+
+(defn plain-split [s c]
+  (let [parts [] low 0]
+    (do (for [i 0 (+ (Array.length s) 1)]
+          (when (or (= i (Array.length s)) (= @(Array.nth s i) c))
+            (do (set! parts (Array.push-back parts (plain-slice s low i))) (set! low (+ i 1)))))
+        parts)))
+
+(defn plain-replace [s old new]
+  (let [r (the (Array Byte) []) i 0]
+    (do (while (< i (Array.length s))
+          (if (String.at s i old)
+            (do (for [k 0 (Array.length new)] (set! r (Array.push-back r @(Array.nth new k)))) (set! i (+ i (Array.length old))))
+            (do (set! r (Array.push-back r @(Array.nth s i))) (set! i (+ i 1)))))
+        r)))
+
+(defn random [len] (let [s (the (Array Byte) [])] (do (for [i 0 len] (set! s (Array.push-back s (any-byte)))) s)))
+
+; ------------------------------------------------------------ the comparisons
+
+(defn strings []
+  (do (for [len 0 40] (for [again 0 16]
+        (let [a (random len) b @&a]
+          (do (assert (and (String.= &a &b) (plain-same &a &b)) "= of a copy")
+              (assert (not (String.= &a &(Array.push-back @&a \a))) "= of a longer one")
+              (when (> len 0)
+                (let [at (mod again len)]
+                  (do (Array.aset! &b at (bit-xor @(Array.nth &b at) 128u8))
+                      (assert (not (String.= &a &b)) "= of another one"))))))))
+      (for [len 0 60] (for [size 0 5]
+        (let [s (random len) t (random size)]
+          (for [start -2 (+ len 3)]
+            (assert (= (String.find &s &t start) (plain-find &s &t start)) "find")))))
+      (for [len 0 80] (for [again 0 4]
+        (let [s (random len) a (String.split &s \,) b (plain-split &s \,)]
+          (do (assert (= (Array.length &a) (Array.length &b)) "split: how many")
+              (for [i 0 (Array.length &a)] (assert (plain-same (Array.nth &a i) (Array.nth &b i)) "split: a part"))
+              (for [size 1 4]
+                (let [old (random size) new (random again)]
+                  (assert (plain-same &(String.replace &s &old &new) &(plain-replace &s &old &new)) "replace")))))))
+      (for [len 0 30] (for [low 0 (+ len 1)]
+        (let [s (random len) part (String.slice &s low len) t (random low)]
+          (do (assert (plain-same &part &(plain-slice &s low len)) "slice")
+              (assert (= (Array.length &(String.slice &s len low)) 0) "slice of nothing")
+              (let [both (String.append @&t &part)]
+                (do (assert (plain-same &t &(plain-slice &both 0 low)) "append: the first")
+                    (assert (plain-same &part &(plain-slice &both low len)) "append: the second")))))))
+      (println "strings")))
+
+; Every number of bytes from every distance to every other, and nothing next to it.
+(def here (static Byte 128 8))
+(def there (static Byte 128 8))
+(defn copies []
+  (do (for [to 0 8] (for [from 0 8] (for [len 0 70]
+        (do (for [i 0 128] (do (Pointer.set! here i (cast Byte (+ i 1))) (Pointer.set! there i 200u8)))
+            (Bytes.copy (Pointer.add there (+ 16 to)) (Pointer.add here (+ 16 from)) len)
+            (for [i 0 128]
+              (let [k (- i (+ 16 to)) inside (and (>= k 0) (< k len))]
+                (assert (= (Pointer.get there i) (if inside (cast Byte (+ k (+ 17 from))) 200u8)) "copy")))))))
+      (println "copies")))
+
+; The length of a C string that starts at every distance. In front of it is a 0, and behind its own are more bytes.
+(defn lengths []
+  (do (for [at 1 9] (for [len 0 40]
+        (do (for [i 0 128] (Pointer.set! here i 1u8)) ; a 1 behind a 0 is what looks most like another 0
+            (Pointer.set! here (- at 1) 0u8)
+            (Pointer.set! here (+ at len) 0u8)
+            (assert (= (cstr-length (Pointer.add here at)) len) "cstr-length"))))
+      (println "lengths")))
+
+; What comes out of an array itself, with room for it and without.
+(defn twice [xs n] (let [p (Array.unsafe-raw &xs)] (Array.append-raw xs p n)))
+(defn arrays []
+  (let [xs [1 2 3]]
+    (do (for [n -1 7] (set! xs (twice xs n)))
+        (println-show &xs)
+        (println-show &(Array.append-raw (the (Array Int) []) (Array.unsafe-raw &xs) 0))
+        (println-show &(Array.append-raw [(Maybe.Just 1)] (Array.unsafe-raw &[(Maybe.Nothing) (Maybe.Just 2)]) 2)))))
+
+(defn main [] (do (strings) (set! step 1) (strings) (copies) (lengths) (arrays) 0))
