@@ -411,10 +411,10 @@ A drop function that makes a new value of its own type drops that one too, and s
 ## Is it true?
 
 For the core of the language there is a proof: [`formal/`](../formal) has a model in Lean of
-arrays, references, locals, `if`, `while` and `set!`, and a theorem that a program that passes
-the checks never uses freed memory or frees twice. `./nob.slarp lean` compares the compiler to
+arrays, references, locals, `if`, `while`, `set!` and one kind of [vector](vectors.md), and a theorem that a program that passes
+the checks never uses freed memory or frees twice. It also says that `Intx2.load` only reads elements that are there. `./nob.slarp lean` compares the compiler to
 that model on thousands of random programs.
 
-Data types, closures, references inside them, generic functions, raw pointers and drop functions
+Writing through a reference, as `Array.aset!` and `store!` do, data types, closures, references inside them, generic functions, raw pointers and drop functions
 are not in the model. Those rest on tests. So the proof does not say that a drop function runs exactly
 once, or that it never looks at what is gone.

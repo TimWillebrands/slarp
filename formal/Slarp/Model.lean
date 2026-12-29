@@ -10,19 +10,20 @@ and freeing twice. `Slarp/Sound.lean` proves that checked programs never do.
 -/
 namespace Slarp
 
-inductive Base | int | bool | arr   -- arr = (Array Int), the managed type
+inductive Base | int | bool | arr | vec   -- arr = (Array Int), the managed type, and vec = Intx2, two numbers
   deriving DecidableEq, Repr
 inductive Ty | unit | base (b : Base) | ref (b : Base)
   deriving DecidableEq, Repr
 
 def Base.name : Base → String
-  | .int => "Int" | .bool => "Bool" | .arr => "(Array Int)"
+  | .int => "Int" | .bool => "Bool" | .arr => "(Array Int)" | .vec => "Intx2"
 def Ty.name : Ty → String
   | .unit => "Unit" | .base b => b.name | .ref b => s!"(Ref {b.name})"
 
 abbrev Ty.int := Ty.base .int
 abbrev Ty.bool := Ty.base .bool
 abbrev Ty.arr := Ty.base .arr
+abbrev Ty.vec := Ty.base .vec
 
 inductive Expr
   | num (n : Int) | bool (b : Bool)
@@ -37,6 +38,9 @@ inductive Expr
   | eat (a : Expr)                    -- (eat a): a function that takes an array and sums it
   | least (a b : Expr)                -- (least a b): a function that returns one of its references
   | add (a b : Expr) | lt (a b : Expr)
+  | splat (e : Expr)                  -- (Intx2.splat e)
+  | load (r i : Expr)                 -- (Intx2.load r i): elements i and i + 1
+  | sum (v : Expr)                    -- (Intx2.sum v)
   | letE (x : String) (a b : Expr)
   | seq (a b : Expr)                  -- (do a b)
   | set (x : String) (e : Expr)
@@ -91,6 +95,9 @@ def loopMoves (before after : Env) : M Unit :=
   match (before.zip after).find? (fun (a, b) => b.moved && !a.moved) with
   | some (a, _) => .error s!"moved in a loop: {a.name.getD ""}"
   | none => .ok ()
+/-- `arithmetic-type`: what both sides of an operator have to be. -/
+def operand : Ty → Ty → Ty
+  | .base .vec, _ => .vec | .base .int, _ => .int | _, .base .vec => .vec | _, _ => .int
 def setMoved (Γ : Env) (i : Nat) (e : Entry) (m : Bool) : Env := Γ.set i { e with moved := m }
 
 /-- `gen`: the type of an expression, what it borrows from and the locals after it. -/
@@ -158,15 +165,29 @@ def check (args : List Range) (Γ : Env) : Expr → M (Ty × Range × Env)
   | .add a b => do                                                      -- gen-arith
     let (τ, _, Γ) ← check args Γ a
     let (σ, _, Γ) ← check args Γ b
-    expect τ .int
-    expect σ .int
-    return (.int, .none, Γ)
+    expect τ (operand τ σ)
+    expect σ (operand τ σ)
+    return (operand τ σ, .none, Γ)
   | .lt a b => do                                                       -- gen-compare
     let (τ, _, Γ) ← check args Γ a
     let (σ, _, Γ) ← check args Γ b
     require (τ = .int || τ = .bool) s!"cannot compare {τ.name}"
     expect σ τ
     return (.bool, .none, Γ)
+  | .splat a => do                                                      -- gen-vector
+    let (τ, _, Γ) ← check args Γ a
+    expect τ .int
+    return (.vec, .none, Γ)
+  | .load a b => do                                                     -- gen-vector
+    let (τ, ρ, Γ) ← check args Γ a
+    expect τ (.ref .arr)
+    let (σ, _, Γ) ← check (ρ :: args) Γ b
+    expect σ .int
+    return (.vec, .none, Γ)
+  | .sum a => do                                                        -- gen-vector
+    let (τ, _, Γ) ← check args Γ a
+    expect τ .vec
+    return (.int, .none, Γ)
   | .letE x a b => do                                                   -- gen-let
     let depth := Γ.length
     let (τ, ρ, Γ) ← check args Γ a
@@ -228,6 +249,7 @@ inductive Val
   | arr (a : Option Nat)              -- owned block, or null once moved out
   | slot (i : Nat)                    -- reference to local i
   | elem (a j : Nat)                  -- reference into block a
+  | vec (lanes : Int × Int)
   deriving Repr
 
 /-- Blocks are never reused; a freed one is `none`. -/
@@ -266,6 +288,14 @@ def endScope (depth : Nat) (s : Stack) (h : Heap) : Res (Stack × Heap) := do
 def getInt : Val → Res Int | .int n => .ok n | _ => .stuck
 def getBool : Val → Res Bool | .bool b => .ok b | _ => .stuck
 def getArr : Val → Res Nat | .arr (some a) => .ok a | _ => .stuck
+/-- One element of a block. What is past the end belongs to something else, so whoever reads it has to check first. -/
+def element (xs : List Int) (j : Nat) : Res Int :=
+  match xs[j]? with | some n => .ok n | none => .stuck
+def getVec : Val → Res (Int × Int) | .vec p => .ok p | _ => .stuck
+def plus : Val → Val → Res Val
+  | .int a, .int b => .ok (.int (a + b))
+  | .vec a, .vec b => .ok (.vec (a.1 + b.1, a.2 + b.2))
+  | _, _ => .stuck
 def local? (s : Stack) (i : Nat) : Res Val :=
   match s[i]? with | some (_, v) => .ok v | none => .stuck
 def find (x : String) (s : Stack) : Res Nat :=
@@ -355,11 +385,30 @@ def eval : Nat → Expr → Stack → Heap → Res (Val × Stack × Heap)
     | .add a b => do
       let (x, s, h) ← eval fuel a s h
       let (y, s, h) ← eval fuel b s h
-      return (.int ((← getInt x) + (← getInt y)), s, h)
+      return (← plus x y, s, h)
     | .lt a b => do
       let (x, s, h) ← eval fuel a s h
       let (y, s, h) ← eval fuel b s h
       return (.bool (← less x y), s, h)
+    | .splat a => do
+      let (v, s, h) ← eval fuel a s h
+      let n ← getInt v
+      return (.vec (n, n), s, h)
+    | .load a b => do                 -- one check for all lanes, as `.lanes` in the generated code
+      let (r, s, h) ← eval fuel a s h
+      let (i, s, h) ← eval fuel b s h
+      let i ← getInt i
+      let a ← getArr (← deref r s h)
+      let xs ← block h a
+      if 0 ≤ i ∧ i.toNat + 1 < xs.length then
+        let x ← element xs i.toNat
+        let y ← element xs (i.toNat + 1)
+        return (.vec (x, y), s, h)
+      else .trap
+    | .sum a => do
+      let (v, s, h) ← eval fuel a s h
+      let p ← getVec v
+      return (.int (p.1 + p.2), s, h)
     | .letE x a b => do
       let depth := s.length
       let (v, s, h) ← eval fuel a s h

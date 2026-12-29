@@ -1,7 +1,8 @@
-; Random programs with every type of number, for tests/native.slarp. They do what a back end can get wrong: narrow
-; numbers, shifts, division, conversions, comparisons with NaN, many arguments, loops, closures, data types, and memory
-; that is written with one width and read with another. What a program does is the same on every system: it never divides
-; by zero, and it notes any NaN as the same number, because the bits of one are up to the processor.
+; Random programs with every type of number and of vector, for tests/native.slarp and tests/wasm.slarp. They do what a back end
+; can get wrong: narrow numbers, shifts, division, conversions, comparisons with NaN, lanes, many arguments, loops, closures,
+; data types, and memory that is written with one width and read with another. What a program does is the same on every
+; system: it never divides by zero, and it notes any NaN as the same number, because the bits of one are up to the processor.
+; For that reason no vector of floats is looked at as bytes. Every second program has vectors.
 (defmodule Random
   (private seed text used room put random between note-type module)
 
@@ -34,18 +35,33 @@
 
   ; 0 to 3 are signed, 4 to 7 unsigned, each of 8, 16, 32 and 64 bits.
   (def single 8) (def double 9) (def bool 10)
-  (def names (static (Ptr Byte) 11))
+  ; Then the vectors: 11 to 20 have lanes of type 0 to 9, and 21 to 24 are the masks with 16, 8, 4 and 2 lanes.
+  (def vector 11) (def mask 21) (def bytes 15)
+  (def has-vectors false)
+  (defn any-type [] (if (and has-vectors (= (random 3) 0)) (+ vector (random 14)) (random 11)))
+  (def names (static (Ptr Byte) 25))
   (def suffixes (static (Ptr Byte) 11))
   (defn name-types []
     (let [all ["Int8" "Int16" "Int32" "Int64" "UInt8" "UInt16" "UInt32" "UInt64" "Float32" "Float64" "Bool"]
-          ends ["i8" "i16" "i32" "i64" "u8" "u16" "u32" "u64" "f32" "f64" ""]]
-      (for [i 0 11] (do (Pointer.set! names i @(Array.nth &all i)) (Pointer.set! suffixes i @(Array.nth &ends i))))))
+          ends ["i8" "i16" "i32" "i64" "u8" "u16" "u32" "u64" "f32" "f64" ""]
+          more ["Int8x16" "Int16x8" "Int32x4" "Int64x2" "UInt8x16" "UInt16x8" "UInt32x4" "UInt64x2" "Float32x4" "Float64x2"
+                "Boolx16" "Boolx8" "Boolx4" "Boolx2"]]
+      (do (for [i 0 11] (do (Pointer.set! names i @(Array.nth &all i)) (Pointer.set! suffixes i @(Array.nth &ends i))))
+          (for [i 0 14] (Pointer.set! names (+ vector i) @(Array.nth &more i))))))
   (defn type [t] (words (Pointer.get names t)))
   (defn suffix [t] (words (Pointer.get suffixes t)))
   (defn is-whole [t] (< t 8))
   (defn width [t] (bit-shift-left 8 (bit-and t 3)))
-  ; How many of them the memory m0 to m10 has. For a whole number that is 64 bits.
-  (defn entries [t] (if (is-whole t) (/ 64 (width t)) 8))
+  ; How many of them the memory m0 to m24 has. For a whole number that is 64 bits.
+  (defn entries [t] (cond (is-whole t) (/ 64 (width t)) (< t vector) 8 4))
+  ; Of a vector: the type of a lane, and how many there are. The lanes of a number in a vector are as many as those of mask `mask-for`.
+  (defn is-number-vector [t] (and (>= t vector) (< t mask)))
+  (defn lane-type [t] (if (>= t mask) bool (- t vector)))
+  (defn mask-for [lane] (+ mask (if (is-whole lane) (bit-and lane 3) (- lane 6))))
+  (defn lanes [t] (bit-shift-right 16 (- (if (>= t mask) t (mask-for (lane-type t))) mask)))
+  ; A vector of numbers with as many lanes as this mask.
+  (defn vector-for [m]
+    (let [size (- m mask) kind (random (if (< size 2) 2 3))] (+ vector (cond (= kind 0) size (= kind 1) (+ size 4) (+ size 6)))))
   ; A small number of this type.
   (defn small [n t] (code (count n) (suffix t)))
 
@@ -105,14 +121,20 @@
                                (= kind 10) "0.5" (= kind 11) "1e-30" (= kind 12) "123456.789" "3e38"))
                   (suffix t)))))
 
+  (sig leaf (Fn [Int] Unit))
   (defn leaf [t]
     (let [v (if (< (random 10) 6) (find t false) -1) kind (random 10)]
       (cond (>= v 0) (var v)
+            (and (>= t vector) (< kind 5)) (code "(" (type t) ".splat " (leaf (lane-type t)) ")")
+            (and (>= t vector) (> kind 5)) (code "(" (type t) ".init" (for [i 0 (lanes t)] (code " " (literal (lane-type t)))) ")")
+            (>= t vector) (code "(Pointer.get m" (count t) " " (count (random (entries t))) ")")
             (= kind 0) (code "g" (count t))
             (= kind 1) (code "(Pointer.get m" (count t) " " (count (random (entries t))) ")")
-            (= t bool) (words (if (= (random 2) 0) "true" "false"))
-            (is-whole t) (whole t)
-            (fraction t))))
+            (literal t))))
+  (defn literal [t]
+    (cond (= t bool) (words (if (= (random 2) 0) "true" "false"))
+          (is-whole t) (whole t)
+          (fraction t)))
 
   (sig expression (Fn [Int Int] Unit))
   (sig effect (Fn [Int] Unit))
@@ -137,6 +159,72 @@
                   (when (and (< t 4) (= (random 3) 0)) (words "-"))
                   (small (if (= (random 2) 0) (between 2 100) (bit-shift-left 1 (between 1 6))) t) ")"))))
 
+  ; The lanes that a shuffle takes: any of them, or in an order that a processor can have one instruction for.
+  (defn lane-numbers [n]
+    (let [kind (random 9) by (random n) of (random (* 2 n))]
+      (for [i 0 n]
+        (code " " (count (cond (= kind 0) (mod (+ i by) n)                                              ; turned
+                               (= kind 1) (+ i by)                                                     ; the end of one and the start of the other
+                               (= kind 2) (- (- n 1) i)                                                ; the other way round
+                               (= kind 3) (+ (/ i 2) (+ (* n (mod i 2)) (if (< by (/ n 2)) 0 (/ n 2)))) ; one from each
+                               (= kind 4) (+ (* 2 i) (mod by 2))                                       ; every second one
+                               (= kind 5) of                                                           ; the same one
+                               (= kind 6) (if (= i by) (+ n i) i)                                      ; one of the other
+                               (random (* 2 n))))))))
+
+  ; A vector of numbers. Most of what there is works on each lane.
+  (defn lanes-operation [t d]
+    (let [lane (lane-type t) n (lanes t) b (- d 1) call (fn [name] (code "(" (type t) (words name))) one (fn [] (code " " (expression t b)))
+          two (fn [] (code " " (expression t b) " " (expression t b) ")"))
+          whole (is-whole lane) size (bit-and lane 3) kind (random 24)]
+      (cond (< kind 3) (code (words (cond (= kind 0) "(+" (= kind 1) "(-" "(*")) (two))
+            (= kind 3) (code (words (if whole "(+" "(/")) (two))
+            (and whole (< kind 6)) (code (words (cond (= (random 3) 0) "(bit-and" (= (random 2) 0) "(bit-or" "(bit-xor")) (two))
+            (and whole (= kind 6)) (code "(bit-not" (one) ")")
+            (and whole (< kind 9))
+            ; The parameter of a closure has no type yet, and an Int as the count would make it one.
+            (code (words (if (= (random 2) 0) "(bit-shift-left" "(bit-shift-right")) " (the " (type t) (one) ") "
+                  (if (= (random 3) 0) (expression 3 b) (count (random (width lane)))) ")")
+            (< kind 11) (code (call (if (= (random 2) 0) ".min" ".max")) (two))
+            (= kind 11) (if (and whole (>= lane 4)) (code (call ".max") (two)) (code (call ".abs") (one) ")"))
+            (and (= kind 12) (not whole)) (code (call ".sqrt") (one) ")")
+            (< kind 14) (code (call ".select ") (expression (mask-for lane) b) (two))
+            (= kind 14) (code (call ".splat ") (expression lane b) ")")
+            (= kind 15) (code (call ".set-lane") (one) " " (count (random n)) " " (expression lane b) ")")
+            (< kind 18) (code (call ".shuffle") (one) (one) (lane-numbers n) ")")
+            ; From lanes that are half as wide, or twice.
+            (and (= kind 18) (or (= lane double) (and whole (> size 0))))
+            (code "(" (type (- t 1)) (words (if (= (random 2) 0) ".low " ".high ")) (expression (- t 1) b) ")")
+            (and (< kind 20) (or (= lane single) (and whole (< size 3))))
+            (code (call ".narrow ") (expression (+ t 1) b) " " (expression (+ t 1) b) ")")
+            (< kind 21) (code "(cast " (type t) " " (expression (vector-for (mask-for lane)) b) ")")
+            (and (< kind 23) whole)
+            (let [from (+ vector (random 8)) look (fn [] (if (= from bytes) (expression from b) (code "(" (type from) ".to-bytes " (expression from b) ")")))]
+              (if (= t bytes) (look) (code (call ".from-bytes ") (look) ")")))
+            (<= n 4) (code (call ".load") " &[" (for [i 0 (+ n 1)] (code (expression lane (- d 3)) " ")) "] (bit-and " (expression 3 1) " 1))")
+            (code (call ".init") (for [i 0 n] (code " " (leaf lane))) ")"))))
+
+  (defn mask-operation [t d]
+    (let [b (- d 1) kind (random 12) of (vector-for t)]
+      (cond (< kind 6)
+            (code "(" (type of) (words (cond (= kind 0) ".eq " (= kind 1) ".ne " (= kind 2) ".lt " (= kind 3) ".le " (= kind 4) ".gt " ".ge "))
+                  (expression of b) " " (expression of b) ")")
+            (< kind 9) (code (words (cond (= kind 6) "(bit-and " (= kind 7) "(bit-or " "(bit-xor ")) (expression t b) " " (expression t b) ")")
+            (= kind 9) (code "(bit-not " (expression t b) ")")
+            (= kind 10) (code "(" (type t) ".splat " (expression bool b) ")")
+            (code "(" (type t) ".init" (for [i 0 (lanes t)] (code " " (leaf bool))) ")"))))
+
+  ; One number or Bool that comes from a vector.
+  (defn from-vector [t d]
+    (let [b (- d 1) of (if (= t bool) (+ mask (random 4)) (+ vector t)) kind (random 5) n (lanes of)]
+      (cond (and (= t 3) (= kind 0)) (let [m (+ mask (random 4))] (code "(" (type m) ".first " (expression m b) ")"))
+            (and (= t bool) (< kind 3)) (code "(" (type of) (words (if (= kind 0) ".all " ".any ")) (expression of b) ")")
+            (and (/= t bool) (< kind 2)) (code "(" (type of) ".sum " (expression of b) ")")
+            (and (and (/= t bool) (= kind 2)) (<= n 4))
+            (code "(let [xs [" (for [i 0 (+ n 1)] (code (leaf t) " ")) "]] (do (" (type of) ".store! &xs " (count (random 2)) " " (expression of b)
+                  ") @(Array.nth &xs " (count (random (+ n 1))) ")))")
+            (code "(" (type of) ".lane " (expression of b) " " (count (random n)) ")"))))
+
   (defn truth [d]
     (let [kind (random 10) b (- d 1) t (random 10)]
       (cond (= kind 0) (code "(and " (expression bool b) " " (expression bool b) ")")
@@ -147,8 +235,8 @@
 
   ; Memory of one type, read or written as if it were another: the bits of floats are not looked at.
   (defn place [t]
-    (let [from (random 8)]
-      (if (and (is-whole t) (= (random 3) 0))
+    (let [vectors (and has-vectors (or (>= t vector) (= (random 3) 0))) from (+ (random 8) (if vectors vector 0))]
+      (if (and (or (is-whole t) (and (is-number-vector t) (is-whole (lane-type t)))) (= (random 3) 0))
         (code "(Pointer.at " (type t) " (Pointer.address m" (count from) "))")
         (code "m" (count t)))))
   (defn index [t d] (if (= (random 2) 0) (count (random (entries t))) (code "(bit-and " (expression 3 d) " " (count (- (entries t) 1)) ")")))
@@ -212,7 +300,7 @@
                   (code (leaf t) "))")))))))
 
   (defn closure [t d]
-    (let [b (- d 1) from (random 11) many (random 2)]
+    (let [b (- d 1) from (any-type) many (random 2)]
       (do (if (= many 0) (code "(let [h (fn [") (code "(repeat (fn ["))
           (inside (closed (let [x (declare (if (= many 0) from t) false)]
                             (often (if (= many 0) 2 8) (code (var x) "] " (expression t b) ")")))))
@@ -226,10 +314,13 @@
       (let [c (random 100) b (- d 1)]
         (cond (< c 8) (leaf t)
               (< c 10) (chain t d)
+              (and (< c 58) (>= t mask)) (mask-operation t d)
+              (and (< c 58) (>= t vector)) (lanes-operation t d)
+              (and has-vectors (and (< c 58) (= (random 4) 0))) (from-vector t d)
               (< c 50) (if (= t bool) (truth d) (operation t d))
               (< c 58) (if (= t bool) (truth d) (code "(cast " (type t) " " (expression (random 10) b) ")"))
               (< c 65) (code "(if " (expression bool b) " " (expression t b) " " (expression t b) ")")
-              (< c 72) (let [of (random 11)]
+              (< c 72) (let [of (any-type)]
                          (do (code "(let [v" (count vars) " " (expression of b) "] ")
                              (inside (do (declare of true) (code "(do " (effect b) " " (expression t b) ")")))
                              (code ")")))
@@ -246,9 +337,9 @@
 
   ; Something that only changes what is known.
   (defn effect [d]
-    (let [c (random 100) t (random 11) b (- d 1) v (find t true)]
+    (let [c (random 100) t (any-type) b (- d 1) v (find t true)]
       (cond (and (< c 30) (>= v 0)) (code "(set! " (var v) " " (expression t b) ")")
-            (< c 40) (code "(set! g" (count t) " " (expression t b) ")")
+            (and (< c 40) (< t vector)) (code "(set! g" (count t) " " (expression t b) ")")
             (or (< c 60) (or (<= d 0) (> used end))) (code "(Pointer.set! " (place t) " " (index t 1) " " (expression t b) ")")
             (< c 70) (code "(note" (count t) " " (expression t b) ")")
             (< c 78) (code "(when " (expression bool b) " " (effect b) ")")
@@ -259,9 +350,9 @@
   ; ------------------------------------------------------------ a program
 
   (defn function [f]
-    (let [n (random 12) deep (and (> n 0) (= (random 5) 0)) t (random 11) length (between 300 3000)]
+    (let [n (random 12) deep (and (> n 0) (= (random 5) 0)) t (any-type) length (between 300 3000)]
       (do (Pointer.set! gives f t) (Pointer.set! takes f n) (Pointer.set! is-deep f deep)
-          (for [i 0 n] (Pointer.set! take-type (+ (* 12 f) i) (if (and deep (= i 0)) 3 (random 11))))
+          (for [i 0 n] (Pointer.set! take-type (+ (* 12 f) i) (if (and deep (= i 0)) 3 (any-type))))
           (code "(sig f" (count f) " (Fn [")
           (for [i 0 n] (code " " (type (Pointer.get take-type (+ (* 12 f) i)))))
           (code "] " (type t) "))\n(defn f" (count f) " [")
@@ -301,12 +392,19 @@
                           (code "(if (= x x) (do (Pointer.set! bits" (count t) " 0 x) (cast Int (Pointer.get (Pointer.at UInt" (words (if (= t single) "32" "64"))
                                 " (Pointer.address bits" (count t) ")) 0))) 12345)"))
                     "))\n")))
+        ; A vector is noted lane by lane.
+        (when has-vectors
+          (for [t vector 25]
+            (do (code "(def m" (count t) " (static " (type t) " " (count (entries t)) " 8))\n"
+                      "(sig note" (count t) " (Fn [" (type t) "] Unit))\n(defn note" (count t) " [x] (do")
+                (for [i 0 (lanes t)] (code " (note" (count (lane-type t)) " (" (type t) ".lane x " (count i) "))"))
+                (code "))\n"))))
         (for [r 0 2]
           (do (code "(deftype R" (count r) " [")
-              (for [i 0 4] (let [t (random 11)] (do (Pointer.set! record-type (+ (* 4 r) i) t) (code (field i) " " (type t) " "))))
+              (for [i 0 4] (let [t (any-type)] (do (Pointer.set! record-type (+ (* 4 r) i) t) (code (field i) " " (type t) " "))))
               (code "])\n")))
         (for [c 0 2]
-          (do (for [i 0 3] (Pointer.set! choice-type (+ (* 3 c) i) (random 11)))
+          (do (for [i 0 3] (Pointer.set! choice-type (+ (* 3 c) i) (any-type)))
               (let [kind (fn [i] (type (Pointer.get choice-type (+ (* 3 c) i))))]
                 (code "(deftype C" (count c) " (A [" (kind 0) "]) (B [" (kind 1) " " (kind 2) "]) N)\n"))))))
 
@@ -328,6 +426,7 @@
     (do (set! seed (+ (* (cast UInt64 n) 11400714819323198485u64) 88172645463325252u64))
         (set! functions 0) (set! makers 0)
         (for [i 0 10] (random 2))
+        (set! has-vectors (= (mod n 2) 0))
         (code "(defmodule P" (count n) "\n")
         (start)
         (maker 0) (maker 1)
