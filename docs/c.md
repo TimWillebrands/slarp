@@ -269,6 +269,9 @@ values cannot go through a pointer, because it owns nothing. Neither can values 
 With `Pointer.to`, C can read a struct of yours, or write in it. Pass the pointer on right away: nothing keeps `x` where
 it is once the reference is gone. The elements of an array are at `(Array.unsafe-raw &xs)`.
 
+The other way around, `(Array.append-raw xs p n)` takes an array and gives it back with copies of the `n` elements at `p` behind it, in one step. With `[]` as `xs`
+you get an array of what C gave you.
+
 ```clojure
 (include "std.slarp")
 (register c-frexp (Fn [Float64 (Ptr Int32)] Float64) "frexp")

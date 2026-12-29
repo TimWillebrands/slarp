@@ -4232,9 +4232,9 @@ type, so each that does has its own.
 ```
 
 ```text
-std/core.slarp:201: error: cannot copy File, as File has a drop function, in Array.filter (Fn [(Ref (Array File)) (Fn [(Ref File)] Bool)] (Array File)) from x.slarp:6
-std/core.slarp:201: error: cannot copy File, as File has a drop function, in Array.filter (Fn [(Ref (Array File)) (Fn [(Ref File)] Bool)] (Array File)) from x.slarp:8
-std/core.slarp:219: error: cannot copy Sock, as Sock has a drop function, in Array.sort (Fn [(Ref (Array Sock)) (Fn [(Ref Sock) (Ref Sock)] Bool)] (Array Sock)) from x.slarp:14
+std/core.slarp:198: error: cannot copy File, as File has a drop function, in Array.filter (Fn [(Ref (Array File)) (Fn [(Ref File)] Bool)] (Array File)) from x.slarp:6
+std/core.slarp:198: error: cannot copy File, as File has a drop function, in Array.filter (Fn [(Ref (Array File)) (Fn [(Ref File)] Bool)] (Array File)) from x.slarp:8
+std/core.slarp:216: error: cannot copy Sock, as Sock has a drop function, in Array.sort (Fn [(Ref (Array Sock)) (Fn [(Ref Sock) (Ref Sock)] Bool)] (Array Sock)) from x.slarp:14
 x.slarp:15: error: unknown function: nope
   in: (nope)
 ```
@@ -4253,7 +4253,7 @@ One without a sig that only hands its argument on is that function, and one that
 ```
 
 ```text
-std/core.slarp:201: error: cannot copy File, as File has a drop function, in Array.filter (Fn [(Ref (Array File)) (Fn [(Ref File)] Bool)] (Array File)) from x.slarp:5
+std/core.slarp:198: error: cannot copy File, as File has a drop function, in Array.filter (Fn [(Ref (Array File)) (Fn [(Ref File)] Bool)] (Array File)) from x.slarp:5
 x.slarp:8: error: unknown function: nope
   in: (nope)
 slarp: there may be errors in more functions than these
@@ -4271,7 +4271,7 @@ slarp: there may be errors in more functions than these
 ```
 
 ```text
-std/core.slarp:201: error: cannot copy File, as File has a drop function, in Array.filter (Fn [(Ref (Array File)) (Fn [(Ref File)] Bool)] (Array File)) from x.slarp:6
+std/core.slarp:198: error: cannot copy File, as File has a drop function, in Array.filter (Fn [(Ref (Array File)) (Fn [(Ref File)] Bool)] (Array File)) from x.slarp:6
 x.slarp:8: error: unknown function: nope
   in: (nope)
 slarp: there may be errors in more functions than these
@@ -5239,6 +5239,13 @@ ___)
 | `(let [p (P.init 1 a)] (do (P.set-x! &p (let [q p] 1)) 0))` | `still borrowed: p` |
 | `(do (Pointer.get (Array.unsafe-raw &[a]) 0) 0)` | `needs an owner, cannot be used here: (Array Int)` |
 | `(do (Pointer.set! (Array.unsafe-raw &[a]) 0 [1]) 0)` | `needs an owner, cannot be used here: (Array Int)` |
+| `(do (Array.append-raw [a] (Array.unsafe-raw &[a]) 1) 0)` | `needs an owner, cannot be used here: (Array Int)` |
+| `(do (Array.append-raw a (Array.unsafe-raw &a) 1) 0)` | `used after move: a` |
+| `(do (Array.append-raw a (Array.unsafe-raw r)) 0)` | `wrong number of arguments: Array.append-raw` |
+| `(do (Array.append-raw a "text" 1) 0)` | `expected (Ptr Int), got (Ptr Byte)` |
+| `(do (Array.append-raw a (Array.unsafe-raw r) true) 0)` | `expected Int, got Bool` |
+| `(do (Array.append-raw r (Array.unsafe-raw r) 1) 0)` | `expected an array, got (Ref (Array Int))` |
+| `(eat (Array.append-raw a (Array.unsafe-raw r) 1))` | accepted |
 | `(do (set! a [1]) 0)` | `cannot set!: a` |
 
 ## Sums that own nothing
@@ -5590,6 +5597,7 @@ A setter with `!` and raw memory cannot take a reference: the owner would not kn
 | `h (H.init &a 1)] (do (H.set-r! &h &b) 0)` | `holds a reference, cannot be used here: (Ref (Array Int))` |
 | `hs [(H.init &a 1)]] (do (Array.aset! &hs 0 (H.init &b 1)) 0)` | `holds a reference, cannot be used here: H` |
 | `hs [(H.init &a 1)]] (len (Pointer.get (Array.unsafe-raw &hs) 0))` | `holds a reference, cannot be used here: H` |
+| `hs [(H.init &a 1)] p (Array.unsafe-raw &hs)] (do (Array.append-raw hs p 1) 0)` | `holds a reference, cannot be used here: H` |
 
 The same holds for closures, although their type does not show what they hold.
 
@@ -7391,6 +7399,7 @@ ___
 | `(defn f [] (Pointer.set! "abc" 0 \a))` | `not allowed in safe code: Pointer.set!` |
 | `(defn f [] (Pointer.eq "abc" (Pointer.add "abc" 64)))` | `not allowed in safe code: Pointer.add` |
 | `(defn f [] (Pointer.eq "abc" (Array.unsafe-raw &[\a])))` | `not allowed in safe code: Array.unsafe-raw` |
+| `(defn f [] (Array.append-raw [\a] "abc" 64))` | `not allowed in safe code: Array.append-raw` |
 | `(defn f [n] (Pointer.eq "abc" (Pointer.to n)))` | `not allowed in safe code: Pointer.to` |
 | `(use Pointer) (defn f [] (get "abc" 64))` | `not allowed in safe code: Pointer.get` |
 | `(defn f [] (do (alloc 8) ()))` | `not allowed in safe code: alloc` |

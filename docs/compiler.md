@@ -376,7 +376,7 @@ to the IR.
   table for safe code and for `look`, so other programs do not pay for it. `check-outside` itself does not run without safe code. It could not answer this either: it
   stops at what is offered, and does not say which C function it found. What the parameters can bring along comes from the types: `is-given`.
 - For raw memory, `Look.find-raw` keeps a mask for each function: a bit for each parameter that it only reads as a C string, and `all-raw` for anything
-  else that goes through a pointer. Every `Pointer.get` and `Pointer.set!` counts, unless `is-inside` sees a `static` with a number as index. `read-before` lists
+  else that goes through a pointer. Every `Pointer.get`, `Pointer.set!` and `Array.append-raw` counts, unless `is-inside` sees a `static` with a number as index. `read-before` lists
   the functions of the library that were read by hand. A new one that uses a pointer is raw memory, until someone adds it there. A new
   built-in form that follows a pointer has to be in `name-use`.
 - `eval` and `test` add a function `.main` to the program. `add-asked` does that after the expander, so that the forms are

@@ -386,7 +386,8 @@ The line is where the `Array.nth`, or what else stopped, is written:
 
 If a program exports a `write` of its own, that one prints the message on macOS, and on Linux with the C library. If a check stops it too, there is no message.
 
-So an executable has the names of its source files in it, as they were given to `slarp com`.
+So an executable has the names of its source files in it, as they were given to `slarp com`. Those of `std/` and `runtime/` have nothing in front, so it does not
+say where Slarp is on your computer, and is the same as one that somebody else makes.
 
 A program that dies from another signal, any other exit code above 128, says nothing. It followed a bad raw pointer, or its
 stack ran out by recursion.

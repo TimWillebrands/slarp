@@ -73,10 +73,7 @@
         ok)))
 
 (sig cstr-length (Fn [(Ptr Byte)] Int))
-(defn cstr-length [s]
-  (let [n 0]
-    (do (while (/= (Pointer.get s n) (Int.to-byte 0)) (set! n (+ n 1)))
-        n)))
+(defn cstr-length [s] (String.Words.until-0 s))
 
 (sig print (Fn [(Ptr Byte)] Unit))
 (defn print [s] (do (write-bytes 1 s (cstr-length s)) ()))
@@ -242,38 +239,104 @@
 ; ------------------------------------------------------------ String
 
 (sig String.append-cstr (Fn [(Array Byte) (Ptr Byte)] (Array Byte)))
-(defn String.append-cstr [s c]
-  (let [r s i 0]
-    (do (while (/= (Pointer.get c i) (Int.to-byte 0))
-          (do (set! r (Array.push-back r (Pointer.get c i))) (set! i (+ i 1))))
-        r)))
+(defn String.append-cstr [s c] (Array.append-raw s c (cstr-length c)))
 
 (sig String.from-cstr (Fn [(Ptr Byte)] (Array Byte)))
 (defn String.from-cstr [c] (String.append-cstr (the (Array Byte) []) c))
 
 (sig String.append (Fn [(Array Byte) (Ref (Array Byte))] (Array Byte)))
-(defn String.append [s t]
-  (let [r s i 0]
-    (do (while (< i (Array.length t))
-          (do (set! r (Array.push-back r @(Array.nth t i))) (set! i (+ i 1))))
-        r)))
+(defn String.append [s t] (Array.append-raw s (Array.unsafe-raw t) (Array.length t)))
+
+; Looks at eight bytes at a time, as an Int, for the functions below. These are no vectors, because a
+; kernel uses this file too: its registers for vectors can be off, or have the numbers of an app in
+; them. An Int is only read at a multiple of 8, which works without page tables. It can have bytes in it
+; from in front of the string or from behind it. Those are always in memory that is there, and do not count.
+(defmodule String.Words
+  (private word zeros first-zero in-all)
+
+  (sig word (Fn [Int] Int))
+  (defn word [address] (Pointer.get (Pointer.at Int address) 0))
+
+  ; c in each of the eight bytes.
+  (sig in-all (Fn [Byte] Int))
+  (defn in-all [c] (* (Byte.to-int c) 0x0101010101010101))
+
+  ; The highest bit of each byte of x that is 0. A byte behind the first one that is 0 can have it too, if it is 1.
+  (sig zeros (Fn [Int] Int))
+  (defn zeros [x] (bit-and (- x 0x0101010101010101) (bit-not (bit-or x 0x7F7F7F7F7F7F7F7F))))
+
+  ; Which byte has the first of those bits, from 0 to 7. There has to be one.
+  (sig first-zero (Fn [Int] Int))
+  (defn first-zero [bits]
+    (let [below (- (bit-and (bit-shift-right bits 7) (- 0 (bit-shift-right bits 7))) 1)]
+      (bit-and (bit-shift-right (* (bit-and below 0x0101010101010101) 0x0101010101010101) 56) 7)))
+
+  ; How many bytes there are before the first one that is 0. A pointer and no address: safe code can call this too.
+  (sig until-0 (Fn [(Ptr Byte)] Int))
+  (defn until-0 [s]
+    (let [p (Pointer.address s) before (bit-and p 7) at (- p before) bits (zeros (bit-or (word at) (bit-not (bit-shift-left -1 (* 8 before)))))]
+      (do (while (= bits 0) (do (set! at (+ at 8)) (set! bits (zeros (word at)))))
+          (- (+ at (first-zero bits)) p))))
+
+  ; Do a and b have the same bytes?
+  (sig same (Fn [(Ref (Array Byte)) (Ref (Array Byte))] Bool))
+  (defn same [a b]
+    (let [i 0 len (Array.length a) p (Pointer.address (Array.unsafe-raw a)) q (Pointer.address (Array.unsafe-raw b))
+          equal (= len (Array.length b))]
+      (do (if (= (bit-and (bit-or p q) 7) 0)
+            (do (while (and equal (<= (+ i 8) len))
+                  (do (set! equal (= (word (+ p i)) (word (+ q i)))) (set! i (+ i 8))))
+                (when (and equal (< i len)) ; what is behind the end goes out at the top
+                  (set! equal (= (bit-shift-left (bit-xor (word (+ p i)) (word (+ q i))) (* 8 (- 8 (- len i)))) 0))))
+            (while (and equal (< i len))
+              (do (set! equal (= @(Array.nth a i) @(Array.nth b i))) (set! i (+ i 1)))))
+          equal)))
+
+  ; The index of the first c in s, from start on, or the length of s. start is not below 0.
+  (sig next (Fn [(Ref (Array Byte)) Byte Int] Int))
+  (defn next [s c start]
+    (let [len (Array.length s) p (Pointer.address (Array.unsafe-raw s)) before (bit-and (+ p (Int.max start 0)) 7)
+          i (- (Int.max start 0) before) wanted (in-all c) bits 0
+          skipped (bit-not (bit-shift-left -1 (* 8 before)))] ; a c in front of start would spoil the byte behind it
+      (do (while (and (= bits 0) (< i len))
+            (do (set! bits (zeros (bit-or (bit-xor (word (+ p i)) wanted) skipped)))
+                (set! skipped 0)
+                (when (= bits 0) (set! i (+ i 8)))))
+          (Int.min (if (= bits 0) len (+ i (first-zero bits))) len))))
+
+  ; The first index of t in s, from start on, or -1. Only looks closer where its first two bytes are.
+  (sig find (Fn [(Ref (Array Byte)) (Ref (Array Byte)) Int] Int))
+  (defn find [s t start]
+    (let [size (Array.length t) last (- (Array.length s) size) from (Int.max start 0) found -1]
+      (cond (> from last) -1
+            (= size 0) from
+            (let [p (Pointer.address (Array.unsafe-raw s)) before (bit-and (+ p from) 7) i (- from before)
+                  one (in-all @(Array.nth t 0)) two (in-all @(Array.nth t (Int.min 1 (- size 1))))
+                  ; the byte behind the last one of a word is in the next word
+                  unknown (if (= size 1) -1 (bit-shift-left -1 56)) counts (bit-shift-left -1 (* 8 before))]
+              (do (while (and (< found 0) (<= i last))
+                    (let [now (word (+ p i))
+                          bits (bit-and (bit-and (zeros (bit-xor now one)) counts)
+                                        (bit-or (bit-shift-right (zeros (bit-xor now two)) 8) unknown))]
+                      (do (while (/= bits 0)
+                            (let [at (+ i (first-zero bits))]
+                              (if (String.at s at t)
+                                (do (set! found at) (set! bits 0))
+                                (set! bits (bit-and bits (- bits 1))))))
+                          (set! counts -1)
+                          (set! i (+ i 8)))))
+                  found))))))
 
 (sig String.= (Fn [(Ref (Array Byte)) (Ref (Array Byte))] Bool))
-(defn String.= [a b]
-  (let [i 0 len (Array.length a)]
-    (if (/= len (Array.length b))
-      false
-      (do (while (and (< i len) (= @(Array.nth a i) @(Array.nth b i)))
-            (set! i (+ i 1)))
-          (= i len)))))
+(defn String.= [a b] (String.Words.same a b))
 
 ; The part from low up to, but not including, high.
 (sig String.slice (Fn [(Ref (Array Byte)) Int Int] (Array Byte)))
 (defn String.slice [s low high]
-  (let [r (the (Array Byte) []) i low]
-    (do (while (< i high)
-          (do (set! r (Array.push-back r @(Array.nth s i))) (set! i (+ i 1))))
-        r)))
+  (if (< low high)
+    (do (Array.nth s low) (Array.nth s (- high 1)) ; stops the program if one of them is outside
+        (Array.append-raw (the (Array Byte) []) (Pointer.add (Array.unsafe-raw s) low) (- high low)))
+    []))
 
 ; Is t in s at this index?
 (sig String.at (Fn [(Ref (Array Byte)) Int (Ref (Array Byte))] Bool))
@@ -287,31 +350,28 @@
 
 ; The first index of t in s, from start on. -1 if it is not there.
 (sig String.find (Fn [(Ref (Array Byte)) (Ref (Array Byte)) Int] Int))
-(defn String.find [s t start]
-  (let [i start last (- (Array.length s) (Array.length t))]
-    (do (while (and (<= i last) (not (String.at s i t))) (set! i (+ i 1)))
-        (if (<= i last) i -1))))
+(defn String.find [s t start] (String.Words.find s t start))
 
 ; The parts between the separators: one more than there are separators.
 (sig String.split (Fn [(Ref (Array Byte)) Byte] (Array (Array Byte))))
 (defn String.split [s separator]
-  (let [parts [] low 0 i 0 len (Array.length s)]
-    (do (while (<= i len)
-          (do (when (or (= i len) (= @(Array.nth s i) separator))
-                (do (set! parts (Array.push-back parts (String.slice s low i)))
-                    (set! low (+ i 1))))
-              (set! i (+ i 1))))
+  (let [parts [] low 0 len (Array.length s)]
+    (do (while (<= low len)
+          (let [end (String.Words.next s separator low)]
+            (do (set! parts (Array.push-back parts (String.slice s low end)))
+                (set! low (+ end 1)))))
         parts)))
 
 ; A copy with every `old` replaced, from left to right. `old` cannot be empty.
 (sig String.replace (Fn [(Ref (Array Byte)) (Ref (Array Byte)) (Ref (Array Byte))] (Array Byte)))
 (defn String.replace [s old new]
-  (let [r (the (Array Byte) []) i 0 len (Array.length s)]
+  (let [r (the (Array Byte) []) i 0 at 0]
     (do (assert (> (Array.length old) 0) "String.replace: nothing to look for")
-        (while (< i len)
-          (if (String.at s i old)
-            (do (set! r (String.append r new)) (set! i (+ i (Array.length old))))
-            (do (set! r (Array.push-back r @(Array.nth s i))) (set! i (+ i 1)))))
+        (while (>= at 0)
+          (do (set! at (String.find s old i))
+              (set! r (String.append r &(String.slice s i (if (< at 0) (Array.length s) at))))
+              (when (>= at 0)
+                (do (set! r (String.append r new)) (set! i (+ at (Array.length old)))))))
         r)))
 
 (sig String.print (Fn [(Ref (Array Byte))] Unit))
@@ -356,11 +416,8 @@
 (defn read-fd [fd]
   (let [s (the (Array Byte) []) n 1]
     (do (while (> n 0)
-          (let [i 0]
-            (do (set! n (c-read fd IO.buffer 65536))
-                (while (< i n)
-                  (do (set! s (Array.push-back s (Pointer.get IO.buffer i)))
-                      (set! i (+ i 1)))))))
+          (do (set! n (c-read fd IO.buffer 65536))
+              (set! s (Array.append-raw s IO.buffer n)))) ; nothing at the end, or after an error
         s)))
 
 (sig read-stdin (Fn [] (Array Byte)))

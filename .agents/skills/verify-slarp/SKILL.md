@@ -74,6 +74,8 @@ The tests are programs in `tests/`, and what they check is mostly data.
 - Something about the `slarp` command: `special-checks` in `tests/cases.slarp`. About `check`, `sigs`, `look`, `eval` or `test`: `tests/commands.slarp`, whose output has to be `tests/commands.out`.
 - A function of a vector: `tests/vectors.slarp`, which compares each one, in all lanes, with the same thing done one by one. Run it for each target. A new type or operation also
   goes in `tests/random.slarp`: every second random program has vectors.
+- Something in `std/` or `runtime/` that works on eight bytes at a time: `tests/bytes.slarp`, which compares it with the same thing done one by one, for every length and every
+  distance from a multiple of 8. No vectors there: the kernel uses these files, and `slarpos/build.slarp` stops if it has an instruction with such a register.
 - Something that the back end got wrong: a line in `tests/machine.slarp`. Let the numbers come out of memory, or they are worked out while compiling.
 - What a WebAssembly module and its host give each other, or what cannot be a module: `boundary-source` or `refusals` in `tests/wasm.slarp`.
 - What is different on Windows: `tests/windows/system.slarp`, with what it prints next to it. If Wine cannot do it, as with links, `tests/windows/links.slarp`. What the compiler says about a

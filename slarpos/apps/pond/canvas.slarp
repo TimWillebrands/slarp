@@ -6,7 +6,7 @@
                  cells (Array Int) cw Int ch Int])
 
 (defmodule Canvas
-  (private corner tone utf colour-of as-seen)
+  (private corner half mix-four tone utf colour-of as-seen)
 
   (sig make (Fn [Int Int Int Int] Canvas))
   (defn make [w h cw ch]
@@ -41,7 +41,9 @@
   (defn fill! [c x y w h colour]
     (let [left (Int.max x @(Canvas.x0 c)) right (Int.min (+ x w) @(Canvas.x1 c)) wide @(Canvas.w c) k (cast UInt32 colour) px (Canvas.px c)]
       (for [j (Int.max y @(Canvas.y0 c)) (Int.min (+ y h) @(Canvas.y1 c))]
-        (let [row (* j wide)] (for [i left right] (Array.aset! px (+ row i) k))))))
+        (let [i (+ (* j wide) left) end (+ (* j wide) right) four (UInt32x4.splat k)]
+          (do (while (<= (+ i 4) end) (do (UInt32x4.store! px i four) (set! i (+ i 4))))
+              (while (< i end) (do (Array.aset! px i k) (set! i (+ i 1)))))))))
 
   ; How much of a pixel lies in a circle around 0 0: the pixel goes from i and j on, and is cut in 4 by 4.
   (sig corner (Fn [Int Int Int] Int))
@@ -63,13 +65,33 @@
               (when (> part 0)
                 (do (dot! c left up colour part) (dot! c right up colour part) (dot! c left down colour part) (dot! c right down colour part)))))))))
 
-  ; A letter: `cover` has w by h numbers from `from` on, how much of each pixel it takes.
+  ; `mix` for four pixels: `part` has how much of each, in all bytes of that pixel. 0 leaves a pixel as it is.
+  (sig half (Fn [UInt16x8 UInt16x8 UInt16x8] UInt16x8))
+  (defn half [a b part]
+    (let [p (+ part (bit-shift-right part 7))] (bit-shift-right (+ (* a (- (UInt16x8.splat 256u16) p)) (* b p)) 8)))
+  (sig mix-four (Fn [UInt32x4 UInt32x4 Bytex16] UInt32x4))
+  (defn mix-four [a b part]
+    (let [x (UInt32x4.to-bytes a) y (UInt32x4.to-bytes b)]
+      (UInt32x4.from-bytes (Bytex16.narrow (half (Bytex16.low x) (Bytex16.low y) (Bytex16.low part))
+                                           (half (Bytex16.high x) (Bytex16.high y) (Bytex16.high part))))))
+
+  ; A letter: `cover` has w by h numbers from `from` on, how much of each pixel it takes. Four pixels at a time, if there are
+  ; 16 numbers left to load.
   (sig stamp! (Fn [(Ref Canvas) (Ref (Array Byte)) Int Int Int Int Int Int] Unit))
   (defn stamp! [c cover from x y w h colour]
-    (for [j (Int.max 0 (- @(Canvas.y0 c) y)) (Int.min h (- @(Canvas.y1 c) y))]
-      (for [i (Int.max 0 (- @(Canvas.x0 c) x)) (Int.min w (- @(Canvas.x1 c) x))]
-        (let [part (cast Int @(Array.nth cover (+ from (+ (* j w) i))))]
-          (when (> part 0) (dot! c (+ x i) (+ y j) colour part))))))
+    (let [px (Canvas.px c) four (UInt32x4.splat (cast UInt32 colour))
+          left (Int.max 0 (- @(Canvas.x0 c) x)) right (Int.min w (- @(Canvas.x1 c) x))]
+      (for [j (Int.max 0 (- @(Canvas.y0 c) y)) (Int.min h (- @(Canvas.y1 c) y))]
+        (let [i left row (+ from (* j w)) to (+ (* (+ y j) @(Canvas.w c)) x)]
+          (do (while (and (<= (+ i 4) right) (<= (+ (+ row i) 16) (Array.length cover)))
+                (let [v (Bytex16.load cover (+ row i))]
+                  (do (when (/= (UInt32x4.lane (UInt32x4.from-bytes v) 0) 0u32)
+                        (UInt32x4.store! px (+ to i)
+                          (mix-four (UInt32x4.load px (+ to i)) four (Bytex16.shuffle v v 0 0 0 0 1 1 1 1 2 2 2 2 3 3 3 3))))
+                      (set! i (+ i 4)))))
+              (while (< i right)
+                (let [part (cast Int @(Array.nth cover (+ row i)))]
+                  (do (when (> part 0) (dot! c (+ x i) (+ y j) colour part)) (set! i (+ i 1))))))))))
 
   ; ---- the same in letters, for a terminal somewhere else
 

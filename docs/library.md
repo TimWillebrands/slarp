@@ -24,6 +24,7 @@ stops the program.
 | `Array.aset` | `(Fn [(Array a) Int a] (Array a))` | Replaces an element |
 | `Array.aset!` | `(Fn [(Ref (Array a)) Int a] Unit)` | In place, [for plain data](ownership.md#change-something) |
 | `Array.unsafe-raw` | `(Fn [(Ref (Array a))] (Ptr a))` | For [C](c.md) |
+| `Array.append-raw` | `(Fn [(Array a) (Ptr a) Int] (Array a))` | Adds that many elements from a pointer, for [plain data](c.md#raw-memory) |
 
 | Function | Type | |
 | --- | --- | --- |

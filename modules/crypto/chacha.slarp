@@ -2,7 +2,7 @@
 (include-safe "../bits.slarp")
 
 (defmodule Chacha
-  (private turn quarter! xor-block! xor-row!)
+  (private turn quarter! xor-block! xor-row! xor-16! xor-lanes! xor-four!)
   ; The 16 numbers of a block are four rows of four. Each step does the same to the four columns, so it works on whole rows.
   (sig turn (Fn [UInt32x4 Int] UInt32x4))
   (defn turn [x n] (bit-or (bit-shift-left x n) (bit-shift-right x (- 32 n))))
@@ -36,21 +36,48 @@
           (xor-row! s (+ at 48) (- n 48) (+ d d0))
           (Array.aset! state 12 (+ @(Array.nth state 12) 1u32)))))
 
+  (sig xor-16! (Fn [(Ref (Array Byte)) Int UInt32x4] Unit))
+  (defn xor-16! [s at v] (Bytex16.store! s at (bit-xor (Bytex16.load s at) (UInt32x4.to-bytes v))))
   ; The same for 16 bytes, or n if that is less.
   (sig xor-row! (Fn [(Ref (Array Byte)) Int Int UInt32x4] Unit))
   (defn xor-row! [s at n row]
-    (let [mask (UInt32x4.to-bytes row)]
-      (cond (>= n 16) (Bytex16.store! s at (bit-xor (Bytex16.load s at) mask))
-            (> n 0)
-            (let [rest (Bits.zeros 16)]
-              (do (Bytex16.store! &rest 0 mask)
-                  (for [i 0 n] (Array.aset! s (+ at i) (bit-xor @(Array.nth s (+ at i)) @(Array.nth &rest i))))))
-            ())))
+    (cond (>= n 16) (xor-16! s at row)
+          (> n 0)
+          (let [rest (Bits.zeros 16)]
+            (do (Bytex16.store! &rest 0 (UInt32x4.to-bytes row))
+                (for [i 0 n] (Array.aset! s (+ at i) (bit-xor @(Array.nth s (+ at i)) @(Array.nth &rest i))))))
+          ()))
+
+  ; Four numbers of each of four blocks: a has the first number of each block, b the second. In s they are the other way
+  ; around: the four of one block next to each other, and 64 bytes further those of the next.
+  (sig xor-lanes! (Fn [(Ref (Array Byte)) Int UInt32x4 UInt32x4 UInt32x4 UInt32x4] Unit))
+  (defn xor-lanes! [s at a b c d]
+    (let [ab (UInt32x4.shuffle a b 0 4 1 5) cd (UInt32x4.shuffle c d 0 4 1 5) ab2 (UInt32x4.shuffle a b 2 6 3 7) cd2 (UInt32x4.shuffle c d 2 6 3 7)]
+      (do (xor-16! s at (UInt32x4.shuffle ab cd 0 1 4 5)) (xor-16! s (+ at 64) (UInt32x4.shuffle ab cd 2 3 6 7))
+          (xor-16! s (+ at 128) (UInt32x4.shuffle ab2 cd2 0 1 4 5)) (xor-16! s (+ at 192) (UInt32x4.shuffle ab2 cd2 2 3 6 7)))))
+
+  ; The same as four times xor-block!, for 256 bytes. Each number of a block has a vector here, with a block in each lane.
+  (sig xor-four! (Fn [(Ref (Array UInt32)) (Ref (Array Byte)) Int] Unit))
+  (defn xor-four! [state s at]
+    (let [all (fn [i] (UInt32x4.splat @(Array.nth state i)))
+          a0 (all 0) b0 (all 1) c0 (all 2) d0 (all 3) e0 (all 4) f0 (all 5) g0 (all 6) h0 (all 7) i0 (all 8) j0 (all 9) k0 (all 10) l0 (all 11)
+          m0 (+ (all 12) (UInt32x4.init 0u32 1u32 2u32 3u32)) n0 (all 13) o0 (all 14) p0 (all 15) ; the 12th is the number of the block
+          a a0 b b0 c c0 d d0 e e0 f f0 g g0 h h0 i i0 j j0 k k0 l l0 m m0 n n0 o o0 p p0]
+      (do (for [round 0 10]
+            (do (quarter! a e i m) (quarter! b f j n) (quarter! c g k o) (quarter! d h l p)
+                (quarter! a f k p) (quarter! b g l m) (quarter! c h i n) (quarter! d e j o)))
+          (xor-lanes! s at (+ a a0) (+ b b0) (+ c c0) (+ d d0))
+          (xor-lanes! s (+ at 16) (+ e e0) (+ f f0) (+ g g0) (+ h h0))
+          (xor-lanes! s (+ at 32) (+ i i0) (+ j j0) (+ k k0) (+ l l0))
+          (xor-lanes! s (+ at 48) (+ m m0) (+ n n0) (+ o o0) (+ p p0))
+          (Array.aset! state 12 (+ @(Array.nth state 12) 4u32)))))
 
   ; Change n bytes of s from `at` on, in place. Doing it twice gives them back.
   (sig xor! (Fn [(Ref (Array UInt32)) (Ref (Array Byte)) Int Int] Unit))
   (defn xor! [state s at n]
-    (for [i 0 (/ (+ n 63) 64)] (xor-block! state s (+ at (* 64 i)) (- n (* 64 i))))))
+    (let [done 0]
+      (do (while (<= (+ done 256) n) (do (xor-four! state s (+ at done)) (set! done (+ done 256))))
+          (while (< done n) (do (xor-block! state s (+ at done) (- n done)) (set! done (+ done 64))))))))
 
 (defmodule Poly
   (private low block!)

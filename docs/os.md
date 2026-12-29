@@ -113,7 +113,9 @@ The three apps in this picture have the same rank.
   could not even reach the array of apps.
 - **Waiting costs nothing.** An app that waits for a key, a message or a moment is skipped. The timer is set to
   the first moment that an app waits for. When all apps wait, the processor sleeps.
-- **The kernel has no floats.** So it only has to keep the floating-point registers of an app when another app goes on, and not at each syscall.
+- **The kernel has no floats and no vectors.** So it only has to keep the registers for those of an app when another app goes on, and not at each syscall.
+  `core.slarp` and `runtime/memory.slarp` are in the kernel too, so they do without: they work on eight bytes at a time. `slarpos/build.slarp` looks at each
+  instruction of the kernel, and stops if one uses such a register.
 
 The price is that long work in the kernel holds up everything. So what takes long has to be cut into steps, or be an app.
 

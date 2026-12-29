@@ -160,6 +160,7 @@ Safe code cannot use what is in this table. It can use all else.
 | `Pointer.get`, `Pointer.set!` | They follow a pointer without looking at bounds or lifetime |
 | `Pointer.at`, `Pointer.add` | They make a pointer to anywhere, and any function that takes a pointer, such as `print`, follows it |
 | `Array.unsafe-raw` | That pointer stays when the array is gone |
+| `Array.append-raw` | It reads as many elements from a pointer as it is told |
 | `Pointer.get-volatile`, `Pointer.set-volatile!`, `asm`, also outside a function | They reach a device or the processor itself: any instruction, any register |
 | `Pointer.call` | It runs whatever is at an address |
 | `Pointer.of` | It gives a raw pointer |

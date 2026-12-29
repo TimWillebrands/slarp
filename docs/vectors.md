@@ -175,7 +175,7 @@ All results are the same everywhere, to the last bit but for which NaN you get. 
 | Processor | Needs |
 | --- | --- |
 | ARM, 64 bits | Nothing: every one of them has vectors. In a kernel, [turn the registers on](freestanding.md#floats-and-vectors) first, and mind the address |
-| x86-64 | SSE4.2, the level that is called x86-64-v2. Only for a program that uses vectors |
+| x86-64 | SSE4.2, the level that is called x86-64-v2. Only for a program that uses vectors. `slarp` itself is one, and `std/` has none |
 | [WebAssembly](webassembly.md) | An engine with vectors of 128 bits, as every browser has since 2023 |
 
 On an M4 Pro, `dot` above takes a quarter of the time of a loop with `Array.nth`, and `find` a ninth. Measure yours: a loop that waits for memory or for the
