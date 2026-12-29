@@ -1,0 +1,248 @@
+;; Generate jolt.slarp from the public header of the pinned JoltC, which jolt/build.slarp fetches.
+;; JoltC passes a struct only by its address, so there is no need for adapters: Pointer.call does all of it.
+(include "std.slarp")
+(include "process.slarp")
+(include "../modules/clang.slarp")
+(use Clang)
+
+(defn headers [options]
+  (output &(Array.reduce options (sh-args -std=c11 -Ibuild/joltc/include -include joltc.h -x c /dev/null)
+                         (fn [words word] (Array.push-back words @word)))))
+
+(defn short [s] (if (starts s "JPH_") (tail s 4) @s))
+(defn last-is [s c] (= (Json.at s (- (Array.length s) 1)) c))
+(defn is-in [words s] (>= (index-of &(String.split &(str-of words) \space) s) 0))
+
+;; What a parameter points to. The header does not say whether that is one value or the first of many.
+(defn arrays [] "ids bodyIDs points triangles vertices samples materialIndices matrices jointMatrices outMatrices outJointMatrices pose1ModelSpace pose2LocalSpace pose2ModelSpace outPose1ModelSpace outPose2ModelSpace neutralPose1 neutralPose2 lockedTranslations outPositions values faces attributes")
+;; These give one value back, but neither their name nor that of the parameter says so.
+(defn results [] "JPH_Quat_FromTo JPH_CharacterVirtual_CancelVelocityTowardsSteepSlopes JPH_Shape_GetSurfaceNormal JPH_BodyInterface_GetPointVelocity")
+
+;; A type without a size is one that the header only declares: there are just pointers to it.
+(sig resolve (Fn [(Ref Types) (Ref (Array Byte))] Type))
+(defn resolve [ts s]
+  (let [i (index-of (Types.keys ts) s) n (Array.length s) a (find s "[")]
+    (cond (>= i 0) @(Array.nth (Types.values ts) i)
+          (starts s "const ") (resolve ts &(tail s 6))
+          (starts s "struct ") (resolve ts &(tail s 7))
+          (starts s "enum ") (scalar "Int32" 4)
+          (>= (find s "(*)") 0) (scalar "(Ptr Byte)" 8)
+          (>= (find s "(") 0) (scalar "Byte" 1)
+          (last-is s \*)
+            (let [base (trim &(String.slice s 0 (- n 1)))]
+              (if (or (eq &base "void") (eq &base "const void")) (scalar "(Ptr Byte)" 8)
+                (scalar-of (cat "(Ptr " (Type.name &(resolve ts &base)) ")") 8)))
+          (>= a 0)
+            (let [count (Maybe.or (String.to-int &(String.slice s (+ a 1) (- n 1))) 0)
+                  t (resolve ts &(String.slice s 0 a))]
+              (do (assert (> count 0) "array size")
+                  (Type.init (cat "(Jolt.Fixed" &(num count) " " (Type.name &t) ")")
+                             (* count @(Type.size &t)) @(Type.align &t) 0 true)))
+          (do (String.print s) (println "") (panic "unknown C type") (scalar "Unit" 0)))))
+(defn scalar-of [name size] (Type.init name size size 0 false))
+
+;; An expression for a value that is all zero.
+(sig zero (Fn [(Ref Type)] (Array Byte)))
+(defn zero [t]
+  (let [name (Type.name t)]
+    (cond (starts name "(Ptr ") (str-of "(Pointer.null)")
+          (starts name "(Jolt.Fixed")
+            (let [space (find name " ") count (Maybe.or (String.to-int &(String.slice name 11 space)) 0)
+                  item (String.slice name (+ space 1) (- (Array.length name) 1))
+                  out (cat &(String.slice name 1 space) ".init") one (zero &(scalar-of item 0))]
+              (do (for [i 0 count] (add out " " &one)) (cat "(" &out ")")))
+          (starts name "Jolt.") (cat "(" name ".zero)")
+          (eq name "Bool") (str-of "false")
+          (eq name "Float32") (str-of "0f32")
+          (eq name "Byte") (str-of "0u8")
+          (eq name "Int32") (str-of "0i32")
+          (eq name "UInt32") (str-of "0u32")
+          (eq name "UInt64") (str-of "0u64")
+          (do (String.print name) (println "") (panic "no zero") []))))
+
+;; code goes in the module. asserts is C that compares each offset, and strides is Slarp that compares each size.
+(deftype Section [table Types code (Array Byte) asserts (Array Byte) strides (Array Byte) count Int])
+(deftype Struct [type Type code (Array Byte) asserts (Array Byte) strides (Array Byte)])
+
+(sig record (Fn [(Ref Types) (Ref (Array Byte)) Int (Ref (Array Byte))] Struct))
+(defn record [ts j node name]
+  (let [size 0 align 1 fields (str-of "") zeros (str-of "") offsets (str-of "") full (cat "Jolt." &(short name))]
+    (do (children j node f
+          (when (kind j f "FieldDecl")
+            (let [t (resolve ts &(qual j f)) a @(Type.align &t) at (round-up size a) key (field j f "name")]
+              (do (assert (> @(Type.size &t) 0) "field of an unknown type")
+                  (when (> size 0) (add fields " "))
+                  (add fields &key " " (Type.name &t))
+                  (add zeros " " &(zero &t))
+                  (add offsets " && offsetof(" name ", " &key ") == " &(num at))
+                  (set! size (+ at @(Type.size &t)))
+                  (set! align (Int.max align a))))))
+        (assert (> size 0) "empty struct")
+        (set! size (round-up size align))
+        (Struct.init (Type.init @&full size align 0 true)
+          (cat "  (deftype " &(short name) " [" &fields "])\n  (defn " &(short name) ".zero [] (" &full ".init" &zeros "))\n")
+          (cat "_Static_assert(sizeof(" name ") == " &(num size) &offsets ", \"" name "\");\n")
+          (cat "  (assert (= (Pointer.address (Pointer.add (Pointer.at " &full " 0) 1)) " &(num size) ") \"" name "\")\n")))))
+
+;; JPH_MotionType_Dynamic becomes MotionType.Dynamic. The names that begin with _ only count the others.
+(defn enumeration [j node name]
+  (let [value 0 out (str-of "") prefix (cat name "_")]
+    (do (children j node e
+          (when (kind j e "EnumConstantDecl")
+            (let [key (field j e "name") c (first j e)]
+              (do (when (kind j c "ConstantExpr")
+                    (set! value (Maybe.or (String.to-int &(field j c "value")) 0)))
+                  (unless (starts &key "_")
+                    (do (assert (String.at &key 0 &prefix) "enum constant with another prefix")
+                        (add out "  (def " &(short name) "." &(tail &key (Array.length &prefix)) " " &(num value) "i32)\n")))
+                  (set! value (+ value 1))))))
+        out)))
+
+;; Keep complete declarations from the header only. A source location
+;; without a file inherits the last file in Clang's dump.
+(defn declarations [j]
+  (let [keep false nodes []]
+    (do (children j 0 i
+          (let [file (field j (Json.field j i "loc") "file")]
+            (do (when (> (Array.length &file) 0) (set! keep (starts &file "build/joltc/include/")))
+                (when keep (set! nodes (Array.push-back nodes i))))))
+        nodes)))
+
+(defn is-record [j node] (and (kind j node "RecordDecl") (Json.is-true j (Json.field j node "completeDefinition"))))
+
+(defn types [j nodes]
+  (let [ts (builtins) code (str-of "") asserts (str-of "") strides (str-of "") count 0 previous -1 defined []]
+    (do (foreach [p nodes] (when (is-record j @p) (set! defined (Array.push-back defined (field j @p "name")))))
+        ; Pointers may come before what they point to, so all that is only declared goes first.
+        (foreach [p nodes]
+          (let [name (field j @p "name")]
+            (when (and (kind j @p "TypedefDecl") (and (starts &(qual j @p) "struct ") (< (index-of &defined &name) 0)))
+              (do (add code "  (opaque " &(short &name) ") (deftype " &(short &name) " [_ Byte])\n")
+                  (enter ts @&name (Type.init (cat "Jolt." &(short &name)) 0 1 0 false))))))
+        (foreach [p nodes]
+          (let [i @p name (field j i "name") t (qual j i)]
+            (do (when (kind j i "TypedefDecl")
+                  (cond (is-record j previous)
+                          (let [r (record &ts j previous &name)]
+                            (do (add code (Struct.code &r))
+                                (add asserts (Struct.asserts &r))
+                                (add strides (Struct.strides &r))
+                                (enter ts @&name @(Struct.type &r))
+                                (set! count (+ count 1))))
+                        (starts &t "struct ") ()
+                        (do (when (starts &t "enum ") (add code &(enumeration j previous &name)))
+                            (enter ts @&name (resolve &ts &t)))))
+                (set! previous i))))
+        (Section.init ts code asserts strides count))))
+
+;; JPH_BodyInterface_SetPosition becomes BodyInterface.SetPosition: a point behind the longest name of a type,
+;; or else behind the first word.
+(defn renamed [ts name]
+  (let [best 0 rest (short name) dot (find &rest "_")]
+    (do (foreach [key (Types.keys ts)]
+          (let [n (Array.length key)]
+            (when (and (> n best) (and (starts key "JPH_") (and (String.at name 0 key) (= (Json.at name n) \_)))) (set! best n))))
+        (when (> best 0) (set! dot (- best 4)))
+        (if (< dot 0) rest (cat &(String.slice &rest 0 dot) "." &(tail &rest (+ dot 1)))))))
+
+(deftype Param [name (Array Byte) type Type pointee Type one Bool many Bool constant Bool])
+(defn param [ts j node]
+  (let [q (qual j node) name (field j node "name") t (resolve ts &q)
+        star (and (last-is &q \*) (< (find &q "(") 0))
+        base (if star (trim &(String.slice &q 0 (- (Array.length &q) 1))) (str-of "void"))
+        to (resolve ts &base)
+        data (and star (and (not (last-is &base \*)) (and (> @(Type.size &to) 0) (not (eq (Type.name &to) "Byte")))))
+        ; The header writes float[2] for these, which C itself makes a pointer.
+        pair (and (eq &q "float *") (is-in "rotation position" &name))
+        many (or pair (and data (is-in (arrays) &name)))]
+    (do (assert (> (Array.length &name) 0) "unnamed parameter")
+        (Param.init name t to (and data (not many)) many (starts &q "const ")))))
+
+(defn contains [s p] (>= (find s p) 0))
+;; Which parameter a function without a result writes its result to, or -1.
+(defn result-of [name ps]
+  (let [named -1 names 0 changed -1 changes 0]
+    (do (for [i 0 (Array.length ps)]
+          (let [p (Array.nth ps i)]
+            (when (and @(Param.one p) (not @(Param.constant p)))
+              (do (set! changed i) (set! changes (+ changes 1))
+                  (when (or (eq (Param.name p) "result") (starts (Param.name p) "out"))
+                    (do (set! named i) (set! names (+ names 1))))))))
+        (cond (is-in (results) name) changed
+              (contains name "_FreeMembers") -1        ; it frees what is in there
+              (= names 1) named
+              (and (= names 0) (and (= changes 1) (or (contains name "_Get") (contains name "_Init")))) changed
+              -1))))
+
+;; module goes in Jolt, and outside behind it.
+(deftype Texts [module (Array Byte) outside (Array Byte)])
+(defn functions [ts j nodes]
+  (let [out (str-of "") regs (str-of "") labels (str-of "") seen [] checks (str-of "") count 0 taken []]
+    (do (foreach [p nodes]
+          (when (kind j @p "FunctionDecl")
+            (let [name (field j @p "name") c (qual j @p) ret (resolve ts &(trim &(String.slice &c 0 (find &c "("))))
+                  ps [] title (renamed ts &name)]
+              (do (assert (< (index-of &taken &title) 0) "two functions with one name")
+                  (set! taken (Array.push-back taken @&title))
+                  (children j @p arg (when (kind j arg "ParmVarDecl") (set! ps (Array.push-back ps (param ts j arg)))))
+                  (let [back (if (eq (Type.name &ret) "Unit") (result-of &name &ps) -1)
+                        names (str-of "") gives (str-of "") takes (str-of "") inputs (str-of "") words 0 reals 0]
+                    (do (for [i 0 (Array.length &ps)]
+                          (let [q (Array.nth &ps i) t (Param.type q) key (Param.name q)
+                                boxed (or @(Param.one q) @(Type.record t)) to (if @(Param.one q) (Param.pointee q) t)
+                                ref (cat "ptr-" &(if (starts (Type.name to) "Jolt.") (tail (Type.name to) 5) @(Type.name to)))]
+                            (do (if (or (eq (Type.name t) "Float32") (eq (Type.name t) "Float64")) (set! reals (+ reals 1)) (set! words (+ words 1)))
+                                ; Slarp gives each argument on the stack 8 bytes, and macOS only what it needs.
+                                (assert (and (<= reals 8) (or (<= words 8) (or boxed (= @(Type.size t) 8)))) "narrow argument on the stack")
+                                (when (and boxed (< (index-of &seen &ref) 0))
+                                  (do (set! seen (Array.push-back seen @&ref))
+                                      (add labels "slarp_jolt_" &(tail &ref 4) ":\n")
+                                      (add regs "  (private " &ref ")\n  (register " &ref " (Fn [(Ref " (Type.name to) ")] (Ptr " (Type.name to)
+                                                ")) \"slarp_jolt_" &(tail &ref 4) "\")\n")))
+                                (add takes &(str-of (if (= i 0) "" " ")) &(if boxed (cat "(Ptr " (Type.name to) ")") @(Type.name t)))
+                                (unless (= i back)
+                                  (do (when (> (Array.length &names) 0) (do (add names " ") (add gives " ")))
+                                      (add names key)
+                                      (add gives &(if @(Param.one q) (cat "(Ref " (Type.name to) ")") @(Type.name t)))))
+                                ; A struct by value: arm64 takes the address of a copy, which the parameter is.
+                                (when (and (not @(Param.one q)) @(Type.record t)) (assert (> @(Type.size t) 16) "small struct by value"))
+                                (add inputs " " &(cond (= i back) (cat "(" &ref " &out)")
+                                                       @(Param.one q) (cat "(" &ref " " key ")")
+                                                       boxed (cat "(" &ref " &" key ")")
+                                                       @key)))))
+                        (let [t (if (>= back 0) @(Param.pointee (Array.nth &ps back)) @&ret)
+                              call (cat "(Pointer.call (Fn [" &takes "] " (Type.name &ret) ") (at " &(num count) " \"" &name "\")" &inputs ")")]
+                          (add out "  (sig " &title " (Fn [" &gives "] " (Type.name &t) "))\n  (defn " &title " [" &names "] "
+                                   &(if (>= back 0) (cat "(let [out " &(zero &t) "] (do " &call " out))") call) ")\n"))
+                        (add checks &(str-of (if (= (mod count 5) 0) "\n" " ")) &name)
+                        (set! count (+ count 1))))))))
+        (print-int count) (println " functions")
+        (assert (= count 1351) "unexpected public API")
+        (Texts.init
+          (cat &regs "\n  (private symbols at)\n  (def symbols (static Int " &(num count) "))\n"
+               "  (defn at [slot name] (Pointer.at Byte (Native.address symbols slot name)))\n"
+               "  (defn load [path] (Native.load symbols path \"\n" &(tail &checks 1) "\"))\n\n" &out)
+          (cat "; A reference is the address of what it refers to, so these give back what they get.\n; That is x0 on an arm64. The mov does nothing there, but stops a program for another processor from compiling.\n(asm \"\n" &labels "  mov x0, x0\n  ret\")\n")))))
+
+(defn fixed []
+  (let [out (str-of "")]
+    (do (foreach [n &[3 4 6 32]]
+          (do (add out "  (deftype (Fixed" &(num @n) " a) [")
+              (for [i 0 @n] (do (when (> i 0) (add out " ")) (add out "v" &(num i) " a")))
+              (add out "])\n")))
+        out)))
+
+(defn main []
+  (let [j (headers &(sh-args -fsyntax-only -Xclang -ast-dump=json))
+        nodes (declarations &j) s (types &j &nodes) code (functions (Section.table &s) &j &nodes)]
+    (do (save "jolt/jolt.slarp"
+              &(cat "; Generated by jolt/generate.slarp. See jolt/README.md.\n(include \"../modules/native.slarp\")\n(defmodule Jolt\n"
+                    &(fixed) (Section.code &s) "\n" (Texts.module &code) ")\n" (Texts.outside &code) "(include \"jolt-values.slarp\")\n"))
+        ; Clang compares the layout with that of C, and then a program does with that of Slarp.
+        (save "build/jolt-layouts.c" &(cat "#include <stddef.h>\n#include <joltc.h>\n" (Section.asserts &s)))
+        (assert (= (run clang -std=c11 -fsyntax-only -Ibuild/joltc/include build/jolt-layouts.c) 0) "C layout mismatch")
+        (save "build/jolt-layouts.slarp" &(cat "(include \"../jolt/jolt.slarp\")\n(defn main [] (do\n" (Section.strides &s) "  0))\n"))
+        (assert (= (run ./slarp build/jolt-layouts.slarp) 0) "Slarp layout mismatch")
+        (assert (= @(Section.count &s) 84) "unexpected number of structs")
+        (println "ok: 84 struct sizes")
+        0)))

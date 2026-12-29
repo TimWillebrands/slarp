@@ -1,0 +1,78 @@
+;; Read the declarations of C and C++ headers with Clang, for a program that generates bindings.
+;; A declaration is a place in the JSON that Clang prints, as in json.slarp. raylib/generate.slarp shows how to use it.
+(include "process.slarp")
+(include "json.slarp")
+
+(defmodule Clang
+  (defndynamic append-parts [s parts]
+    (if (empty? parts) s
+      (let [p (car parts)]
+        (append-parts (if (string? p) `(String.append-cstr %s %p) `(String.append %s %p))
+                      (cdr parts)))))
+  (defmacro add [s :rest parts] `(set! %s %(append-parts s parts)))
+  (defmacro cat [:rest parts] (append-parts '(the (Array Byte) []) parts))
+  (defn str-of [s] (String.from-cstr s))
+  (defn num [n] (Int.to-string n))
+  (defn eq [s p] (String.= s &(str-of p)))
+  (defn starts [s p] (String.at s 0 &(str-of p)))
+  (defn find [s p] (String.find s &(str-of p) 0))
+  (defn tail [s i] (String.slice s i (Array.length s)))
+  (defn trim [s]
+    (let [i 0 j (Array.length s)]
+      (do (while (and (< i j) (Byte.is-space @(Array.nth s i))) (set! i (+ i 1)))
+          (while (and (< i j) (Byte.is-space @(Array.nth s (- j 1)))) (set! j (- j 1)))
+          (String.slice s i j))))
+  (defn index-of [xs x]
+    (let [i 0 n (Array.length xs)]
+      (do (while (and (< i n) (not (String.= (Array.nth xs i) x))) (set! i (+ i 1)))
+          (if (= i n) -1 i))))
+  (defn save [path text] (assert (write-file path text) path))
+  (defn field [j node key] (Json.text j (Json.field j node key)))
+  (defn kind [j node k] (eq &(field j node "kind") k))
+  (defn qual [j node] (field j (Json.field j node "type") "qualType"))
+  (defn first [j node] (Json.first j (Json.field j node "inner")))
+  (defmacro children [j node i body]
+    `(let [%i (first %j %node)]
+       (while (>= %i 0) (do %body (set! %i (Json.next %j %i))))))
+  (defn round-up [n a] (* a (/ (+ n (- a 1)) a)))
+
+  ;; floats counts consecutive float32 members for AAPCS64 homogeneous aggregates.
+  (deftype Type [name (Array Byte) size Int align Int floats Int record Bool])
+  (deftype Types [keys (Array (Array Byte)) values (Array Type)])
+  (defn insert [table key t]
+    (let [ts table ks (Array.push-back (replace! (Types.keys &ts) []) key)
+          vs (Array.push-back (replace! (Types.values &ts) []) t)]
+      (Types.init ks vs)))
+  (defmacro enter [ts key t] `(let [new %t] (set! %ts (insert %ts %key new))))
+  (defn scalar [name size] (Type.init (str-of name) size size 0 false))
+  (defn builtins []
+    (let [ts (Types.init [] [])]
+      (do (enter ts (str-of "void") (scalar "Unit" 0))
+          (enter ts (str-of "bool") (scalar "Bool" 1))
+          (enter ts (str-of "_Bool") (scalar "Bool" 1))
+          (enter ts (str-of "float") (Type.init (str-of "Float32") 4 4 1 false))
+          (enter ts (str-of "double") (scalar "Float64" 8))
+          (enter ts (str-of "int") (scalar "Int32" 4))
+          (enter ts (str-of "unsigned int") (scalar "UInt32" 4))
+          (enter ts (str-of "long") (scalar "Int" 8))
+          (enter ts (str-of "char") (scalar "Byte" 1))
+          (enter ts (str-of "unsigned char") (scalar "Byte" 1))
+          (enter ts (str-of "unsigned short") (scalar "UInt16" 2))
+          (enter ts (str-of "int8_t") (scalar "Int8" 1))
+          (enter ts (str-of "uint8_t") (scalar "Byte" 1))
+          (enter ts (str-of "int16_t") (scalar "Int16" 2))
+          (enter ts (str-of "uint16_t") (scalar "UInt16" 2))
+          (enter ts (str-of "int32_t") (scalar "Int32" 4))
+          (enter ts (str-of "uint32_t") (scalar "UInt32" 4))
+          (enter ts (str-of "int64_t") (scalar "Int" 8))
+          (enter ts (str-of "uint64_t") (scalar "UInt64" 8))
+          (enter ts (str-of "size_t") (scalar "Int" 8))
+          ts)))
+
+  ; Run clang with these words. What it prints, or stop with its exit code.
+  (defmacro sh-args [:rest words] `[%@(sh-words words)])
+  (defn output [options]
+    (match (Command.output
+             (Command.of (Array.reduce options (sh-args clang) (fn [words word] (Array.push-back words @word)))))
+      (Result.Ok text) text
+      (Result.Err n) (do (exit n) []))))

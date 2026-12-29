@@ -24,6 +24,8 @@ what its functions do, and has their types. `./slarp look modules/json.slarp 'Js
 | `adpcm.slarp` | `Adpcm` | Sound in 4 bits a sample, as IMA ADPCM |
 | [`music.slarp`](music.md) | `Music` | Choose phrases and tempo at bar lines and turn a score into timed notes |
 | `unix.slarp` | `Unix` | **Trusted.** Time, random numbers and sockets of macOS and Linux. Not for SlarpOS |
+| `native.slarp` | `Native` | **Trusted.** Loads a shared library and finds its functions, for the bindings in `raylib/`, `filament/` and `jolt/` |
+| `clang.slarp` | `Clang` | **Trusted.** Asks Clang what is in a header of C, for the programs that generate those bindings |
 | `crypto/sha.slarp` | `Sha` `Hmac` | SHA-256, and HMAC with it |
 | `crypto/chacha.slarp` | `Chacha` `Poly` `Aead` | ChaCha20-Poly1305 |
 | `crypto/blake.slarp` | `Blake` | BLAKE2s |
@@ -34,7 +36,7 @@ what its functions do, and has their types. `./slarp look modules/json.slarp 'Js
 | `net/ip.slarp` | `Ip` | Addresses as text |
 | `net/dns.slarp` | `Dns` | A question for the address of a name, and its answer |
 
-All but `unix.slarp` is [safe code](../docs/safe-code.md), and has no way to the system: who uses it says what time it is, brings the random numbers, and moves the bytes. So it is the same on
+All but `unix.slarp`, `native.slarp` and `clang.slarp` is [safe code](../docs/safe-code.md), and has no way to the system: who uses it says what time it is, brings the random numbers, and moves the bytes. So it is the same on
 SlarpOS, on a Mac and in a test.
 
 The ciphers give what the examples of their standards say. Nobody else looked at them, and nobody measured whether they take the same time for each key.
