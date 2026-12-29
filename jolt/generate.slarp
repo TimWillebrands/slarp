@@ -174,10 +174,19 @@
               (and (= names 0) (and (= changes 1) (or (contains name "_Get") (contains name "_Init")))) changed
               -1))))
 
-;; module goes in Jolt, and outside behind it.
-(deftype Texts [module (Array Byte) outside (Array Byte)])
+(defn call [types ret slot name inputs]
+  (cat "(Pointer.call (Fn [" types "] " ret ") (at " &(num slot) " \"" name "\")" inputs ")"))
+;; The same call for where a struct by value goes on the stack. All else is in registers, and there are six of those: fill them, and then
+;; comes the stack.
+(defn stacked [types ret slot name inputs others key size]
+  (let [ts @types xs @inputs]
+    (do (assert (and (<= others 6) (= (mod size 8) 0)) "cannot put this on the stack")
+        (for [i others 6] (do (add ts " Int") (add xs " 0")))
+        (for [i 0 (/ size 8)] (do (add ts " Int") (add xs " (Native.word &" key " " &(num i) ")")))
+        (call &ts ret slot name &xs))))
+
 (defn functions [ts j nodes]
-  (let [out (str-of "") regs (str-of "") labels (str-of "") seen [] checks (str-of "") count 0 copies 0 taken []]
+  (let [out (str-of "") checks (str-of "") count 0 copies 0 taken []]
     (do (foreach [p nodes]
           (when (kind j @p "FunctionDecl")
             (let [name (field j @p "name") c (qual j @p) ret (resolve ts &(trim &(String.slice &c 0 (find &c "("))))
@@ -186,50 +195,54 @@
                   (set! taken (Array.push-back taken @&title))
                   (children j @p arg (when (kind j arg "ParmVarDecl") (set! ps (Array.push-back ps (param ts j arg)))))
                   (let [back (if (eq (Type.name &ret) "Unit") (result-of &name &ps) -1)
-                        names (str-of "") gives (str-of "") takes (str-of "") inputs (str-of "") words 0 reals 0]
+                        names (str-of "") gives (str-of "") takes (str-of "") inputs (str-of "") words 0 reals 0
+                        ; without the struct that goes by value, if there is one
+                        by-value -1 other-takes (str-of "") other-inputs (str-of "")]
                     (do (for [i 0 (Array.length &ps)]
                           (let [q (Array.nth &ps i) t (Param.type q) key (Param.name q)
                                 boxed (or @(Param.one q) @(Type.record t)) to (if @(Param.one q) (Param.pointee q) t)
-                                ref (cat "ptr-" &(if (starts (Type.name to) "Jolt.") (tail (Type.name to) 5) @(Type.name to)))]
+                                kept (cat "kept-" &(tail (Type.name to) (if (starts (Type.name to) "Jolt.") 5 0)))]
                             (do (if (or (eq (Type.name t) "Float32") (eq (Type.name t) "Float64")) (set! reals (+ reals 1)) (set! words (+ words 1)))
                                 ; Slarp gives each argument on the stack 8 bytes, and macOS only what it needs.
                                 (assert (and (<= reals 8) (or (<= words 8) (or boxed (= @(Type.size t) 8)))) "narrow argument on the stack")
-                                (when (and boxed (< (index-of &seen &ref) 0))
-                                  (do (set! seen (Array.push-back seen @&ref))
-                                      (add labels "slarp_jolt_" &(tail &ref 4) ":\n")
-                                      (add regs "  (private " &ref ")\n  (register " &ref " (Fn [(Ref " (Type.name to) ")] (Ptr " (Type.name to)
-                                                ")) \"slarp_jolt_" &(tail &ref 4) "\")\n")))
                                 (add takes &(str-of (if (= i 0) "" " ")) &(if boxed (cat "(Ptr " (Type.name to) ")") @(Type.name t)))
                                 (unless (= i back)
                                   (do (when (> (Array.length &names) 0) (do (add names " ") (add gives " ")))
                                       (add names key)
                                       (add gives &(if @(Param.one q) (cat "(Ref " (Type.name to) ")") @(Type.name t)))))
-                                ; A struct by value: arm64 takes the address of a copy, which the parameter is.
-                                (when (and (not @(Param.one q)) @(Type.record t)) (assert (> @(Type.size t) 16) "small struct by value"))
+                                ; A struct by value: C mostly takes the address of a copy, which the parameter is. See Native.is-struct-on-stack.
+                                (if (and (not @(Param.one q)) @(Type.record t))
+                                  (do (assert (and (> @(Type.size t) 16) (< by-value 0)) "small struct by value, or two") (set! by-value i))
+                                  (do (when (> (Array.length &other-takes) 0) (add other-takes " ")) (add other-takes &(if boxed (cat "(Ptr " (Type.name to) ")") @(Type.name t)))
+                                      (add other-inputs " " &(if boxed (cat "(Pointer.to " key ")") @key))))
                                 ; JoltC keeps the address of such a table, one for each type. So it gets the address of a copy that stays.
                                 (when keeps
                                   (do (assert (and @(Param.one q) (= (Array.length &ps) 1)) "SetProcs without one table")
-                                      (add out "  (private kept-" &(tail &ref 4) ")\n  (def kept-" &(tail &ref 4) " (static " (Type.name to) " 1))\n")
+                                      (add out "  (private " &kept ")\n  (def " &kept " (static " (Type.name to) " 1))\n")
                                       (set! copies (+ copies 1))))
-                                (add inputs " " &(cond keeps (cat "(do (Pointer.set! kept-" &(tail &ref 4) " 0 @" key ") kept-" &(tail &ref 4) ")")
-                                                       (= i back) (cat "(" &ref " &out)")
-                                                       @(Param.one q) (cat "(" &ref " " key ")")
-                                                       boxed (cat "(" &ref " &" key ")")
+                                (add inputs " " &(cond keeps (cat "(do (Pointer.set! " &kept " 0 @" key ") " &kept ")")
+                                                       (= i back) (str-of "(Pointer.to &out)")
+                                                       @(Param.one q) (cat "(Pointer.to " key ")")
+                                                       boxed (cat "(Pointer.to &" key ")")
                                                        @key)))))
                         (let [t (if (>= back 0) @(Param.pointee (Array.nth &ps back)) @&ret)
-                              call (cat "(Pointer.call (Fn [" &takes "] " (Type.name &ret) ") (at " &(num count) " \"" &name "\")" &inputs ")")]
+                              usual (call &takes (Type.name &ret) count &name &inputs)
+                              called (if (< by-value 0) usual
+                                       (let [big (Array.nth &ps by-value)]
+                                         (do (assert (and (= reals 0) (< back 0)) "a float next to a struct by value")
+                                             (cat "(if (Native.is-struct-on-stack)\n    " &(stacked &other-takes (Type.name &ret) count &name &other-inputs (- words 1)
+                                                                                                      (Param.name big) @(Type.size (Param.type big)))
+                                                  "\n    " &usual ")"))))]
                           (add out "  (sig " &title " (Fn [" &gives "] " (Type.name &t) "))\n  (defn " &title " [" &names "] "
-                                   &(if (>= back 0) (cat "(let [out " &(zero &t) "] (do " &call " out))") call) ")\n"))
+                                   &(if (>= back 0) (cat "(let [out " &(zero &t) "] (do " &called " out))") called) ")\n"))
                         (add checks &(str-of (if (= (mod count 5) 0) "\n" " ")) &name)
                         (set! count (+ count 1))))))))
         (print-int count) (println " functions")
         (assert (= count 1351) "unexpected public API")
         (assert (= copies 13) "unexpected number of tables with callbacks")
-        (Texts.init
-          (cat &regs "\n  (private symbols at)\n  (def symbols (static Int " &(num count) "))\n"
-               "  (defn at [slot name] (Pointer.at Byte (Native.address symbols slot name)))\n"
-               "  (defn load [path] (Native.load symbols path \"\n" &(tail &checks 1) "\"))\n\n" &out)
-          (cat "; A reference is the address of what it refers to, so these give back what they get.\n; That is x0 on an arm64. The mov does nothing there, but stops a program for another processor from compiling.\n(asm \"\n" &labels "  mov x0, x0\n  ret\")\n")))))
+        (cat "\n  (private symbols at)\n  (def symbols (static Int " &(num count) "))\n"
+             "  (defn at [slot name] (Pointer.at Byte (Native.address symbols slot name)))\n"
+             "  (defn load [path] (Native.load symbols path \"\n" &(tail &checks 1) "\"))\n\n" &out))))
 
 (defn fixed []
   (let [out (str-of "")]
@@ -244,7 +257,7 @@
         nodes (declarations &j) s (types &j &nodes) code (functions (Section.table &s) &j &nodes)]
     (do (save "jolt/jolt.slarp"
               &(cat "; Generated by jolt/generate.slarp. See jolt/README.md.\n(include \"../modules/native.slarp\")\n(defmodule Jolt\n"
-                    &(fixed) (Section.code &s) "\n" (Texts.module &code) ")\n" (Texts.outside &code) "(include \"jolt-values.slarp\")\n"))
+                    &(fixed) (Section.code &s) "\n" &code ")\n(include \"jolt-values.slarp\")\n"))
         ; Clang compares the layout with that of C, and then a program does with that of Slarp.
         (save "build/jolt-layouts.c" &(cat "#include <stddef.h>\n#include <joltc.h>\n" (Section.asserts &s)))
         (assert (= (run clang -std=c11 -fsyntax-only -Ibuild/joltc/include build/jolt-layouts.c) 0) "C layout mismatch")

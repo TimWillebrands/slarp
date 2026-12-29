@@ -5,14 +5,17 @@ how things move and hit each other. It draws nothing: use [Raylib](raylib.md) or
 
 ## Build once
 
-Start with [Slarp](start.md#run-your-first-program) in the repository root. Use native arm64 macOS or arm64 Linux.
+Start with [Slarp](start.md#run-your-first-program) in the repository root. Use macOS or Linux, on an arm64 or an x86-64.
 You need Git, CMake and a C++ compiler.
 
 ```sh
 ./slarp jolt/build.slarp
 ```
 
-The first run downloads the sources into `build/`, and puts the shared library in `build/native/lib`.
+The first run downloads the sources into `build/`, and puts the shared library in `build/native/lib`. On a Mac it is for both processors.
+For Windows, run `./slarp jolt/build.slarp windows-x64` on macOS or Linux, with MinGW-w64 for x86-64 installed. That makes `joltc.dll`, which needs no other
+file. An x86-64 needs SSE 4.2, which all have since 2011.
+
 The library is Jolt 5.7.0 with [JoltC](https://github.com/amerkoleci/joltc), which gives it functions for C.
 
 ## Drop a ball
@@ -59,6 +62,12 @@ so that they stay in contact.
    moves in a layer of its own, as [the example](../jolt/example.slarp) does, so that Jolt does not compare it with itself.
 3. **Step.** Call `PhysicsSystem.Update` with the same small time each step, whatever the frame rate is.
    A body that lies still goes to sleep. `IsActive` is then false.
+
+## Give it to others
+
+The same program compiles for each system: `./slarp com ball.slarp --target windows-x64`, or `linux-x64`, `linux`, `macos-universal`.
+`load-default` looks for `build/native/lib` from the working directory. Put the library next to your program, and give its path to `(Jolt.load "libs/joltc.dll")`
+in place of that. It returns false if it cannot load it.
 
 ## Find a call
 
