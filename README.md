@@ -85,7 +85,7 @@ your `PATH`. [Start](docs/start.md) goes through this step by step.
 
 | Path | What |
 | --- | --- |
-| `src/` | The compiler, written in Slarp: `compiler/` makes MLIR of a program, and `native/` makes machine code of that. `slarp.slarp` is the command around them |
+| `src/` | The compiler, written in Slarp: `compiler/` makes simple instructions of a program, the IR, and `native/` makes machine code of those. `slarp.slarp` is the command around them |
 | `runtime/` | What a program needs from the system it is for: on Linux the calls of the kernel, on macOS nearly nothing |
 | `bootstrap/` | The compiler, compiled: a program for macOS and two for Linux, made by an earlier version of itself |
 | `nob.slarp` | The build script, also in Slarp |

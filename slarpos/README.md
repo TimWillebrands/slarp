@@ -154,8 +154,8 @@ kernel, and one value owns all that it knows.
 
 ## Compile on SlarpOS
 
-`slarp` starts two apps with a channel between them. `slarpc` is the front end of the compiler, and writes MLIR. `native` is
-[the back end](../docs/compiler.md#from-mlir-to-a-program): it reads that and writes a program, with the runtime of `lib/runtime.mlir` next to it. Both are the code of
+`slarp` starts two apps with a channel between them. `slarpc` is the front end of the compiler, and writes the IR. `native` is
+[the back end](../docs/compiler.md#from-the-ir-to-a-program): it reads that and writes a program, with the runtime of `lib/runtime.ir` next to it. Both are the code of
 [`src/`](../src), the same as everywhere.
 
 For now `native` only makes apps here. The back end can make the kernel too, and the source of that is in the image, but `native` has no way to ask for it yet.

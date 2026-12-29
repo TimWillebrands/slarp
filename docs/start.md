@@ -291,7 +291,7 @@ still an error, stderr has the error, and stdout what is known all the same, wit
 | `slarp com x.slarp --target linux` | Makes it for [another system](#for-another-system) |
 | `slarp com x.slarp --library` | Makes [a shared library](c.md#make-a-shared-library): a `.so`, `.dylib` or `.dll` |
 | `slarp asm x.slarp` | Prints it as assembler, [to use in a program in C](c.md#use-it-from-c) |
-| `slarp mlir x.slarp` | Prints the MLIR. Without a file it reads stdin |
+| `slarp ir x.slarp` | Prints [the IR](compiler.md), the instructions that it compiles to. Without a file it reads stdin |
 | `slarp check x.slarp` | Only looks for errors, and says how to fix them |
 | `slarp sigs x.slarp` | Prints what the file defines, with the types |
 | `slarp look x.slarp 'Array.*'` | [Finds definitions](#look), with their type, place and comment, and what they reach outside the program |

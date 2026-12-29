@@ -4,19 +4,19 @@ This page is for changing Slarp itself. To add a form, a rule or a function, go 
 [Add something to the language](#add-something-to-the-language). To change these pages, go to [Add or change a page](#add-or-change-a-page).
 
 The compiler is written in Slarp, in [`src/`](../src). [`src/slarpc.slarp`](../src/slarpc.slarp)
-reads Slarp on stdin and writes [MLIR](https://mlir.llvm.org/) to stdout: that is the front end. [`src/native.slarp`](../src/native.slarp)
+reads Slarp on stdin and writes the *IR* to stdout, simple instructions as text: that is the front end. [`src/native.slarp`](../src/native.slarp)
 reads that text and makes a program: the back end. [`src/slarp.slarp`](../src/slarp.slarp) is the
-command around them. No other program takes part, and nothing of LLVM: only the language between the two halves comes from there.
+command around them. No other program takes part. Many instructions of the IR start with `llvm.`, but that is only a name: nothing of LLVM is used, and nothing else reads this text.
 
 | Step | By | Makes |
 | --- | --- | --- |
-| Compile the program, and [the runtime](#the-runtime) of the target | The front end, each in a process of its own | MLIR, in files without a name |
+| Compile the program, and [the runtime](#the-runtime) of the target | The front end, each in a process of its own | The IR, in files without a name |
 | `slarp x.slarp` | The back end, in a process of its own. Then `os_run` of the runtime starts what it made | A running program |
 | `slarp com x.slarp` | The back end | An executable, for `--target pi4` [an image](freestanding.md#an-image), or with `--library` [a shared library](c.md#make-a-shared-library) |
 | `slarp asm x.slarp` | The back end | Text for [an assembler](c.md#use-it-from-c) |
 | `slarp check x.slarp`, `slarp sigs x.slarp`, `slarp look x.slarp main` | Only the front end | [The errors, the types, or definitions](#check-sigs-look-eval-and-test) |
 
-To see what happens in between, start with `slarp mlir x.slarp`. `slarp com x.mlir` takes it
+To see what happens in between, start with `slarp ir x.slarp`. `slarp com x.ir` takes it
 from there.
 
 | Variable | Picks | Otherwise |
@@ -27,7 +27,7 @@ from there.
 
 `runtime/` and `std/` are next to `slarp`, or next to the folder that it is in. The second is for `build/` and `bootstrap/`.
 
-## From source to MLIR
+## From source to the IR
 
 1. **Read.** Text becomes a table of nodes. `include` reads the other file on the spot. A line
    number also says which file it is in.
@@ -41,7 +41,7 @@ from there.
    done together. What stays open becomes a type variable. This step writes the types that are
    not obvious, such as that of `[]`, in `node-type`.
 5. **Generate.** `gen` walks the body once more. It checks types and ownership, and writes
-   MLIR as it goes. Every variable gets a stack slot, which the back end removes again. Lambdas
+   the IR as it goes. Every variable gets a stack slot, which the back end removes again. Lambdas
    wait until their function is finished.
 6. **Instances.** Every generic function that was used, for every type it was used with,
    goes through steps 4 and 5 again. That can ask for more instances.
@@ -51,9 +51,9 @@ from there.
 Types are checked twice, by inference and by `gen`. If both see an error, the compiler shows
 the one from `gen`.
 
-## From MLIR to a program
+## From the IR to a program
 
-The front end makes only about 60 kinds of instructions, so the back end does not know all of MLIR: only the lines that come out of `src/compiler/`, as they
+The IR has about 60 kinds of instructions. The back end knows only the lines that come out of `src/compiler/`, as they
 are written there. If you generate something new, teach it to `Native.Reader`. It has the plan of [QBE](https://c9x.me/compile/): a graph for one function at a
 time, and only the steps that [matter for Slarp](os.md#without-llvm). Each is a file in `src/native/` with a module `Native.X`, and starts with what it does:
 
@@ -157,7 +157,7 @@ Each part is a [module](modules.md) with a file of its own in `src/compiler/`.
 | Module | File | What |
 | --- | --- | --- |
 | `Tables` | [`tables.slarp`](../src/compiler/tables.slarp) | The tables that all of the compiler shares, and their limits |
-| `Output` | [`output.slarp`](../src/compiler/output.slarp) | What the compiler writes: the buffer for the MLIR, and a message when it cannot go on |
+| `Output` | [`output.slarp`](../src/compiler/output.slarp) | What the compiler writes: the buffer for the IR, and a message when it cannot go on |
 | `Diagnostics` | [`diagnostics.slarp`](../src/compiler/diagnostics.slarp) | The error that the compiler stops with: where it is, and what led to it |
 | `Broken` | [`broken.slarp`](../src/compiler/broken.slarp) | The functions that have an error, when the program is compiled [again without them](#more-errors-inside) |
 | `Blame` | [`blame.slarp`](../src/compiler/blame.slarp) | What else an error can be the fault of than the function that it is in |
@@ -170,7 +170,7 @@ Each part is a [module](modules.md) with a file of its own in `src/compiler/`.
 | `Brackets` | [`brackets.slarp`](../src/compiler/brackets.slarp) | Where the brackets and the indentation disagree, for the hint below an error about a bracket |
 | `Numbers` | [`numbers.slarp`](../src/compiler/numbers.slarp) | Numeric types and literals |
 | `Source` | [`source.slarp`](../src/compiler/source.slarp) | The files of a program: the one on stdin, and what it includes |
-| `Types` | [`types.slarp`](../src/compiler/types.slarp) | Types: what they are made of, how they are written and how MLIR spells them |
+| `Types` | [`types.slarp`](../src/compiler/types.slarp) | Types: what they are made of, how they are written, in Slarp and in the IR |
 | `Expand.State` | [`expand/state.slarp`](../src/compiler/expand/state.slarp) | The tables of modules and macros |
 | `Expand.Names` | [`expand/names.slarp`](../src/compiler/expand/names.slarp) | What a name means where it is written: modules, use and private |
 | `Expand.Values` | [`expand/values.slarp`](../src/compiler/expand/values.slarp) | The values that macros work with: the nodes of the reader |
@@ -186,12 +186,12 @@ Each part is a [module](modules.md) with a file of its own in `src/compiler/`.
 | `Infer.Syntax` | [`infer/syntax.slarp`](../src/compiler/infer/syntax.slarp) | Type inference: types as they are written, with their variables |
 | `Infer.Functions` | [`infer/functions.slarp`](../src/compiler/infer/functions.slarp) | Type inference: one function, or a group that call each other, at a time |
 | `Infer.Expressions` | [`infer/expressions.slarp`](../src/compiler/infer/expressions.slarp) | Type inference: the type of every form |
-| `Gen.Instructions` | [`gen/instructions.slarp`](../src/compiler/gen/instructions.slarp) | The MLIR instructions that the rest of gen is made of |
+| `Gen.Instructions` | [`gen/instructions.slarp`](../src/compiler/gen/instructions.slarp) | The instructions that the rest of gen is made of |
 | `Gen.Scope` | [`gen/scope.slarp`](../src/compiler/gen/scope.slarp) | The locals that are in scope |
 | `Gen.Ownership` | [`gen/ownership.slarp`](../src/compiler/gen/ownership.slarp) | Moves and borrows: who owns a value, and what a reference may outlive |
 | `Gen.Lifetimes` | [`gen/lifetimes.slarp`](../src/compiler/gen/lifetimes.slarp) | Where a local was bound, moved and lent: for the errors about ownership, and for nothing else |
 | `Gen.Drops` | [`gen/drops.slarp`](../src/compiler/gen/drops.slarp) | Drop functions: which type has one, what may not be copied, and the call |
-| `Gen.Expressions` | [`gen/expressions.slarp`](../src/compiler/gen/expressions.slarp) | Code for expressions: checks types and ownership, and writes MLIR |
+| `Gen.Expressions` | [`gen/expressions.slarp`](../src/compiler/gen/expressions.slarp) | Code for expressions: checks types and ownership, and writes the IR |
 | `Gen.Arrays` | [`gen/arrays.slarp`](../src/compiler/gen/arrays.slarp) | Code for arrays |
 | `Gen.Layout` | [`gen/layout.slarp`](../src/compiler/gen/layout.slarp) | How a sum type lies in memory |
 | `Gen.Data` | [`gen/data.slarp`](../src/compiler/gen/data.slarp) | Code for structs, sums and match |
@@ -252,7 +252,7 @@ two more things, in `Gen.Drops`:
 
 `(show x)` calls `.show<t>`, which adds the text of a value of type `t` to an array. The first use
 of a type asks for its function (`ask-show`), and writing that asks for those of the types inside it,
-until there are no new ones. A program without `show` has none of this in its MLIR.
+until there are no new ones. A program without `show` has none of this in its IR.
 
 - `emit-show-fn` is the one place that decides how a value of a type looks, also when it is inside
   another. If a type could bring its own, that would go there.
@@ -329,12 +329,12 @@ cannot be read twice, such as a pipe, with the line about more errors.
 ## Check, sigs, look, eval and test
 
 For these commands, `slarp` sets `Ask.asked` before it calls `compile`. Without that, the compiler adds none of what follows
-to the MLIR.
+to the IR.
 
 - `check` is the compiler with its output thrown away. If the compiler wrote no more below an error than the form, the cause and the
   fix come from [`src/explain.slarp`](../src/explain.slarp), which looks the message up in the tables of `docs/errors.md`, next to `slarp`.
   `./nob.slarp docs-test` checks that it finds every message there.
-- `sigs` writes the output of `emit-sigs` instead of the MLIR, when everything has been checked.
+- `sigs` writes the output of `emit-sigs` instead of the IR, when everything has been checked.
 - `look` does the same with `Look.look`, which finds names in what the expander leaves.
 - If `look` fails, `slarp` compiles once more, with `Ask.again`. `Source` then puts `std.slarp` in front of a program that has none.
   `sigs` only gets that second try if the first error can come from what is missing: `is-part` in [`src/slarp.slarp`](../src/slarp.slarp). If the second one
@@ -434,10 +434,8 @@ counts as called. A local is not mistaken for a function.
 definition can end up in, and tries to use it from safe code. What may be used has to be in the list in that file, with its reason and
 the C functions it calls.
 
-Why not in MLIR? MLIR has nested modules, and can rewrite itself with patterns. But
-names and macros have to be settled before types are, and types before there is any MLIR
-to write. And a nested `module @Geo` does not help: `func.call` cannot name a function
-in another module. So the front end handles modules and macros, and the back end gets a flat program.
+Names and macros have to be settled before types are, and types before there is any IR to write. So the front end
+handles modules and macros, and the back end gets a flat program.
 
 ## Bootstrapping
 

@@ -49,7 +49,7 @@ While you work on one thing, run only what is about it. Run all ten steps before
 The script keeps what it made, so a second run is quicker than the first.
 
 - `./nob.slarp` keeps `build/stage0` until the bootstrap changes. It skips the last stage when your change leaves the code that the compiler generates as it was.
-- `./nob.slarp test` keeps the executable of a test program while its MLIR stays the same.
+- `./nob.slarp test` keeps the executable of a test program while its IR stays the same.
 - `./nob.slarp mutants` remembers in `build/noticed.txt` which case noticed each mutant, and tries that one first.
 - `./nob.slarp clean` forgets all of this.
 
@@ -97,7 +97,7 @@ A new checker rule also needs an entry in `tests/mutants.md` that removes the ru
   said in the `.txt` files. Make it smaller by hand, or with a script that tries each expression without what is around it, as long as the two still differ.
 - `./nob.slarp wasm-test` says that a program is wrong. If `CompileError` is in its text, the module is not valid: Node.js says at which byte. The files are
   in `build/run-wasm/`: `node build/run-wasm/host.js build/run-wasm/NAME.wasm` runs one again. Those with `-plain` went through `Wasm.dispatch`.
-- `slarp:` with a line of MLIR. The back end does not take what the front end made. One of the two is wrong, never the program.
+- `slarp:` with a line of IR. The back end does not take what the front end made. One of the two is wrong, never the program.
 - `./slarp` crashes or is missing. Copy one of `bootstrap/` again, as in `README.md`.
 
 ## Know what is covered
