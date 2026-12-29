@@ -1,0 +1,167 @@
+; Code for a test that fails: it says what it compared, on stderr. Only `slarp test` asks for this.
+;
+;   shop.slarp:16: test-total: got 7, wanted 8
+;   shop.slarp:17: test-less: (< 9 9) is false
+(defmodule Gen.Verdict
+  (use Tables Output Diagnostics Nodes Source Types Expand.Names Expand.Survey Instructions Ownership Scope Helpers Show Ask)
+  (private max-watched watched watched-count tester watch is-literal is-equality wants here call says says-value can-say
+           told told-off told-len max-told tell-start)
+
+  ; A place where the test gives false if the expression there does: the last thing it does, in each
+  ; branch, and both sides of an `and`. At most one of them is false, and then the test is done. So no
+  ; value is worked out twice, or for this alone, and a test that passes does not come here.
+  (def max-watched 1000)
+  (def watched (static Int 1000)) ; the nodes in such a place, in the test that is being generated
+  (def watched-count 0)
+  (def tester 0) ; the defn of that test
+
+  (sig watch (Fn [Int] Unit))
+  (defn watch [n]
+    (if (or (/= (kind n) k-list) (or (= (value n) 0) (/= (kind (value n)) k-sym)))
+      ()
+      (let [head (value n) a (next head)]
+        (cond
+          (node-is head "do") (when (/= a 0) (do (while (/= (next a) 0) (set! a (next a))) (watch a)))
+          (node-is head "let") (watch (next a))
+          (node-is head "and") (do (watch a) (watch (next a)))
+          (or (node-is head "if") (node-is head "cond"))
+          (while (/= a 0)
+            (if (= (next a) 0)
+              (do (watch a) (set! a 0))
+              (do (watch (next a)) (set! a (next (next a))))))
+          (or (node-is head "match") (node-is head "match-ref"))
+          (let [c (next a)]
+            (while (and (/= c 0) (/= (next c) 0)) (do (watch (next c)) (set! c (next (next c))))))
+          (when (< watched-count max-watched)
+            (do (Pointer.set! watched watched-count n) (set! watched-count (+ watched-count 1))))))))
+
+  ; f is the function that is generated next, which gives a value of type ret.
+  (sig watch-test (Fn [Int Int] Unit))
+  (defn watch-test [f ret]
+    (do (set! watched-count 0)
+        (set! tester f)
+        (when (and (= asked for-tests) (and (= ret t-bool) (is-test f)))
+          (watch (next (next (next (value f))))))))
+
+  (sig is-watched (Fn [Int] Bool))
+  (defn is-watched [n]
+    (let [i 0]
+      (do (while (and (< i watched-count) (/= (Pointer.get watched i) n)) (set! i (+ i 1)))
+          (< i watched-count))))
+
+  ; Is this written out, as 8, [1 2] and &(String.from-cstr "carp") are?
+  (sig is-literal (Fn [Int] Bool))
+  (defn is-literal [n]
+    (let [k (kind n)]
+      (cond (or (= k k-int) (or (= k k-byte) (= k k-number))) true
+            (= k k-sym) (or (node-is n "true") (node-is n "false"))
+            (= k k-ref) (is-literal (value n))
+            (= k k-arr)
+            (let [x (value n)]
+              (do (while (and (/= x 0) (is-literal x)) (set! x (next x)))
+                  (= x 0)))
+            (and (= k k-list) (/= (value n) 0))
+            (and (node-is (value n) "String.from-cstr") (= (kind (next (value n))) k-str))
+            false)))
+
+  ; Two functions that are known to give true for what is the same. The name of another one proves nothing:
+  ; (defn not= [a b] (/= a b)) is a function too.
+  (sig is-equality (Fn [Int] Bool))
+  (defn is-equality [head] (or (node-is head "=") (node-is head "String.=")))
+
+  ; Which side of n is what was wanted, 0 or 1: that of (= x 8) or (String.= x y) that is written out.
+  ; -1 if both are, or none. Then the order would only be a habit.
+  (sig wants (Fn [Int] Int))
+  (defn wants [n]
+    (let [a (next (value n))]
+      (cond (not (is-equality (value n))) -1
+            (= (is-literal a) (is-literal (next a))) -1
+            (is-literal a) 0
+            1)))
+
+  ; The texts for these, in src, for emit-told.
+  (def max-told 10000)
+  (def told 0)
+  (def told-off (static Int 10000))
+  (def told-len (static Int 10000))
+
+  ; "file:line: name: " and "got " or "(f".
+  (sig tell-start (Fn [Int Bool] Unit))
+  (defn tell-start [n got]
+    (let [off (text-begin) line (line-of n)]
+      (do (text-file (/ line line-base))
+          (text-put \:) (text-int (mod line line-base)) (text-cstr ": ")
+          (text-sym (value (next (value tester)))) (text-cstr ": ")
+          (if got (text-cstr "got ") (do (text-put \() (text-sym (value (value n)))))
+          (text-end)
+          (Pointer.set! told-off told off)
+          (Pointer.set! told-len told (- src-len off))
+          (set! told (+ told 1)))))
+
+  ; ---- What follows calls functions of add-tests, which has the text. It is not made with the memory of the
+  ; program, whose alloc may count, or fail, or not be there. Where show writes to an array, it gets the
+  ; address of `.here` instead: then .show.byte gives each byte to .said.
+  (sig here (Fn [] Int))
+  (defn here [] (emit-address (intern-cstr ".here") (make-type ty-ptr t-byte)))
+  (sig call (Fn [(Ptr Byte)] Unit))
+  (defn call [name] (do (emit "func.call ") (emit-link (intern-cstr name)) (emit "(")))
+
+  ; Add the constant @"name", or @"name<id>" if there is an id.
+  (sig says (Fn [(Ptr Byte) Int Int] Unit))
+  (defn says [name id len]
+    (let [size (emit-const t-int len) p (fresh (make-type ty-ptr t-byte))]
+      (do (emit "llvm.mlir.addressof @\"") (emit name) (when (>= id 0) (emit-int id)) (emit "\" : !llvm.ptr\n  ")
+          (call ".words") (emit-val p) (emit ", ") (emit-val size) (emit ") : (!llvm.ptr, i64) -> ()\n"))))
+
+  (sig says-value (Fn [Int] Unit))
+  (defn says-value [v]
+    (let [t (type-of v) to (here)]
+      (do (emit "  ") (call ".value") (emit ") : () -> ()\n")
+          (if (is-ref t) (emit-show v (ty-arg t) to) (emit-show (spill v) t to)))))
+
+  ; What a function took is gone by now. An address or a function says nothing.
+  (sig can-say (Fn [Int] Bool))
+  (defn can-say [base]
+    (let [i base]
+      (do (while (and (< i arg-count)
+                      (let [v (type-of (Pointer.get arg-val i)) t (if (is-ref v) (ty-arg v) v)]
+                        (not (or (managed v) (or (= t t-unit) (or (= (ty-kind t) ty-ptr) (= (ty-kind t) ty-fn)))))))
+            (set! i (+ i 1)))
+          (and (= i arg-count) (> i base)))))
+
+  ; n is a comparison, or a call of a function with a name, and gave `result`. The values that went into
+  ; it are in arg-val, from base on. Gives the result. If it is false, .telling says first whether this is the
+  ; test that runs. Another test may have called this one, and then there is nothing to say, nor to work out.
+  (sig tell (Fn [Int Int Int] Int))
+  (defn tell [n result base]
+    (do (when (and (is-watched n) (and (= (type-of result) t-bool) (and (< told max-told) (can-say base))))
+          (let [want (wants n) id told i base]
+            (do (tell-start n (>= want 0))
+                (emit-if (emit-not result))
+                (let [test (emit-const t-int (value (next (value tester)))) yes (fresh t-bool)]
+                  (do (call ".telling") (emit-val test) (emit ") : (i64) -> i1\n") (emit-if yes)))
+                (says ".told" id (Pointer.get told-len id))
+                (if (>= want 0)
+                  (do (says-value (Pointer.get arg-val (+ base (- 1 want))))
+                      (says ".told.wanted" -1 9)
+                      (says-value (Pointer.get arg-val (+ base want))))
+                  (do (while (< i arg-count)
+                        (do (says ".told.space" -1 1) (says-value (Pointer.get arg-val i)) (set! i (+ i 1))))
+                      (says ".told.false" -1 10)))
+                (emit "  }\n  }\n"))))
+        result))
+
+  ; The constants for tell.
+  (sig emit-told (Fn [] Unit))
+  (defn emit-told []
+    (let [i 0]
+      (when (> told 0)
+        (do (while (< i told)
+              (do (emit "llvm.mlir.global internal constant @\".told") (emit-int i) (emit "\"(\"")
+                  (emit-escaped-source (Pointer.get told-off i) (Pointer.get told-len i))
+                  (emit "\")\n")
+                  (set! i (+ i 1))))
+            (emit "llvm.mlir.global internal constant @\".told.wanted\"(\", wanted \")
+llvm.mlir.global internal constant @\".told.space\"(\" \")
+llvm.mlir.global internal constant @\".told.false\"(\") is false\")
+"))))))

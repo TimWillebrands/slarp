@@ -1,21 +1,66 @@
-; The error that the compiler stops with: where it is, and what led to it.
+; The error that the compiler stops with: where it is, what led to it, and what it knows about it.
 (defmodule Diagnostics
-  (use Tables Output Source Expand.Macros Gen.Instances)
+  (use Tables Output Source Nodes Expand.State Expand.Macros Gen.Instances Broken Blame Facts Ask Look)
+  (private tell-where)
 
   ; Diagnostics reuse the body buffer: (error-begin line) (emit ...) (error-end)
-  ; They look like those of C compilers, "file:line: error: ...", for editors.
+  ; They look like those of C compilers, "file:line: error: ...", for editors. What comes
+  ; after that on lines of its own, each with two spaces in front, are facts: see Facts.
   (sig emit-line (Fn [Int] Unit))
   (defn emit-line [line]
     (do (emit-file (/ line line-base)) (put \:) (emit-int (mod line line-base))))
 
+  (def below false) ; the first line has all it gets
+
   (sig error-begin (Fn [Int] Unit))
   (defn error-begin [line]
-    (do (set! to-body true) (set! body-len 0)
+    (do (set! to-body true) (set! body-len 0) (set! below false) (set! at-node 0) (set! at-part 0)
         (emit-line line) (emit ": error: ")))
 
+  (sig end-first-line (Fn [] Unit))
+  (defn end-first-line []
+    (when (not below) (do (set! below true) (emit-macro-note) (emit-instance-note))))
+
+  ; Start a line below the first one.
+  (sig fact (Fn [(Ptr Byte)] Unit))
+  (defn fact [label] (do (end-first-line) (emit "\n  ") (emit label)))
+
+  ; The message is complete, in the buffer. What happens with it is for error-stop.
+  (sig error-done (Fn [] Unit))
+  (defn error-done [] (do (end-first-line) (put \newline)))
+
+  ; For Rounds, in front of the error: a 0 byte, which of the top-level forms it is in or -1, the node of
+  ; that, whether to go on without it, and what the error can be the fault of. To go on or not is one of
+  ; Broken.ends, goes-on and ends-apart.
+  (sig tell-where (Fn [] Unit))
+  (defn tell-where []
+    (let [form (if (and (= at-form 0) (/= at-string 0)) (top-around at-string) (culprit)) i 0]
+      (do ; what ends the run and is about no function comes from none
+          (when (or (/= at-form 0) (>= at-name 0)) (find-blamed form))
+          (set! to-body false)
+          (set! out-len 0)
+          (put (Int.to-byte 0))
+          (emit-int (index-of form)) (put \space)
+          (emit-int form) (put \space)
+          (emit-int (cond (and (can-go form) (in-program form)) goes-on
+                          looking ends
+                          ends-apart))
+          (while (< i blamed-count)
+            (do (put \space) (emit-int (Pointer.get blamed i)) (set! i (+ i 1))))
+          (when cut-short (do (put \space) (emit-int 0)))
+          (put \newline)
+          (write-all 2 out out-len))))
+
+  (sig error-stop (Fn [] Unit))
+  (defn error-stop []
+    (do (when telling (tell-where))
+        (write-all 2 body body-len)
+        ; what is known already is still worth something, once it is known which names there are
+        (when (and (= asked for-look) (and again ns-final)) (look false))
+        (sys-exit 1)))
+
   (sig error-end (Fn [] Unit))
-  (defn error-end []
-    (do (emit-macro-note) (emit-instance-note) (put \newline) (write-all 2 body body-len) (sys-exit 1)))
+  (defn error-end [] (do (error-done) (error-stop)))
 
   (sig die (Fn [Int (Ptr Byte)] Unit))
   (defn die [line msg]
@@ -23,4 +68,18 @@
 
   (sig die-sym (Fn [Int (Ptr Byte) Int] Unit))
   (defn die-sym [line msg s]
-    (do (error-begin line) (emit msg) (emit ": ") (emit-sym s) (error-end))))
+    (do (error-begin line) (emit msg) (emit ": ") (emit-sym s) (error-end)))
+
+  ; The same for an error in form n, which is shown. It is about how that is written: if a type is wrong, use die-use.
+  (sig die-in (Fn [Int (Ptr Byte)] Unit))
+  (defn die-in [n msg]
+    (do (error-begin (line-of n)) (emit msg) (note-form n) (set! at-part only-form) (error-end)))
+
+  ; Nothing is wrong with form n itself, but with the type of something in it: see Blame.
+  (sig die-use (Fn [Int (Ptr Byte)] Unit))
+  (defn die-use [n msg]
+    (do (error-begin (line-of n)) (emit msg) (note-form n) (error-end)))
+
+  (sig die-sym-in (Fn [Int (Ptr Byte) Int] Unit))
+  (defn die-sym-in [n msg s]
+    (do (error-begin (line-of n)) (emit msg) (emit ": ") (emit-sym s) (note-form n) (set! at-part only-form) (error-end))))

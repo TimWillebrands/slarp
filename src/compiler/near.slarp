@@ -1,0 +1,362 @@
+; Which names are like one that means nothing, or like what is missing.
+(defmodule Near
+  (use Tables Output Diagnostics Broken Nodes Reader Linker Source Numbers Types Infer.Terms Expand.State Expand.Names Expand.Guard
+       Gen.Data Facts Fixes)
+  (private max-word rows lower limit-of differs starts-same last-part max-near near-sym near-type near-score near-count
+           near-of near-from near-safe near-text keep-near near-member near-members near-forms near-global
+           near-globals near-type-name near-locals is-own-module may-set may-change note-near-one note-nearest note-members)
+
+  ; ---------------------------------------------------------- how much two names are alike
+
+  (def max-word 60)
+  (def rows (static Int 3800)) ; (max-word + 2) squared, less is used
+
+  ; A letter as a small one, and _ as -: getValue and get_value are like get-value.
+  (sig lower (Fn [Int] Int))
+  (defn lower [i]
+    (let [c (Byte.to-int (Pointer.get src i))]
+      (cond (and (>= c 65) (<= c 90)) (+ c 32)
+            (= c 95) 45
+            c)))
+
+  ; How many letters have to be added, left out, replaced or swapped with the next to get from
+  ; one name to the other. 100 if that is not worth finding out.
+  (sig differs (Fn [Int Int Int Int] Int))
+  (defn differs [a alen b blen]
+    (if (or (or (> alen max-word) (> blen max-word)) (or (> (- alen blen) 3) (> (- blen alen) 3)))
+      100
+      (let [i 0 j 0 wide (+ blen 1)]
+        (do (while (<= i alen)
+              (do (set! j 0)
+                  (while (<= j blen)
+                    (let [at (+ (* i wide) j) best 0]
+                      (do (cond (= i 0) (set! best j)
+                                (= j 0) (set! best i)
+                                (let [x (lower (+ a (- i 1))) y (lower (+ b (- j 1)))
+                                      change (+ (Pointer.get rows (- (- at wide) 1)) (if (= x y) 0 1))
+                                      less (+ (Pointer.get rows (- at wide)) 1)
+                                      more (+ (Pointer.get rows (- at 1)) 1)]
+                                  (do (set! best change)
+                                      (when (< less best) (set! best less))
+                                      (when (< more best) (set! best more))
+                                      (when (and (and (> i 1) (> j 1))
+                                                 (and (= x (lower (+ b (- j 2)))) (= y (lower (+ a (- i 2))))))
+                                        (let [swap (+ (Pointer.get rows (- (- at (* 2 wide)) 2)) 1)]
+                                          (when (< swap best) (set! best swap)))))))
+                          (Pointer.set! rows at best)
+                          (set! j (+ j 1)))))
+                  (set! i (+ i 1))))
+            (Pointer.get rows (+ (* alen wide) blen))))))
+
+  ; With how many differences a name of this length can still be a slip. Of three letters or less
+  ; it can be anything.
+  (sig limit-of (Fn [Int] Int))
+  (defn limit-of [len] (cond (< len 4) 0 (< len 7) 1 (< len 12) 2 3))
+
+  ; Is the shorter of the two the start of the other, and at least half of it?
+  (sig starts-same (Fn [Int Int Int Int] Bool))
+  (defn starts-same [a alen b blen]
+    (let [len (if (< alen blen) alen blen)]
+      (and (and (>= len 3) (>= (* 2 len) (if (< alen blen) blen alen)))
+           (= (differs a len b len) 0))))
+
+  ; Where the last part of the name from off starts, after its last dot.
+  (sig last-part (Fn [Int Int] Int))
+  (defn last-part [off len]
+    (let [i (- len 1)]
+      (do (while (and (> i 0) (/= (Pointer.get src (+ off (- i 1))) \.)) (set! i (- i 1)))
+          (if (< i 0) 0 i))))
+
+  ; ---------------------------------------------------------- the best ones
+
+  (def max-near 3)
+  (def near-sym (static Int 3))
+  (def near-type (static Int 3)) ; of a local, and 0 for the rest
+  (def near-score (static Int 3))
+  (def near-count 0)
+  (def near-of 0)        ; the name that means nothing
+  (def near-from 0)      ; the context of who wrote it
+  (def near-safe false)  ; and is that safe code?
+
+  ; The context that node n was written in. After the expander only the form that it is in knows.
+  (sig context-of (Fn [Int] Int))
+  (defn context-of [n]
+    (let [head (if (= (kind n) k-list) (value n) n) c (Pointer.get node-ctx head) top (if (= c 0) (top-around n) 0)]
+      (if (or (/= c 0) (= top 0)) c (Pointer.get node-ctx top))))
+
+  (sig is-safe-at (Fn [Int Int] Bool))
+  (defn is-safe-at [n c] (or (Pointer.get node-safe n) (Pointer.get ctx-safe c)))
+
+  ; Can code in context c write r and mean it? Not if it is private to others, or not for safe
+  ; code, or a name that the compiler made.
+  (sig may-name (Fn [Int Int Bool] Bool))
+  (defn may-name [r c safe]
+    (and (and (is-plain-name r) (not (ns-is-own r)))
+         (and (< (ns-hidden r c as-value) 0) (or (not safe) (is-for-safe r)))))
+
+  ; Is r a name as a program has it? What a macro made has a ~ or a # in it.
+  (sig is-plain-name (Fn [Int] Bool))
+  (defn is-plain-name [r]
+    (let [i 0 off (Pointer.get sym-off r) len (Pointer.get sym-len r)]
+      (do (while (and (< i len) (and (/= (Pointer.get src (+ off i)) \~) (/= (Pointer.get src (+ off i)) \#)))
+            (set! i (+ i 1)))
+          (= i len))))
+
+  ; May the code of node n use member s of definition d, a field or a variant?
+  (sig may-member (Fn [Int Int Int] Bool))
+  (defn may-member [n d s]
+    (let [c (context-of n)] (may-name (member-sym d s) c (is-safe-at n c))))
+
+  (sig near-begin (Fn [Int Int] Unit))
+  (defn near-begin [s n]
+    (do (set! near-count 0)
+        (set! near-of s)
+        (set! near-from (context-of n))
+        (set! near-safe (is-safe-at n near-from))))
+
+  (sig keep-near (Fn [Int Int Int] Unit))
+  (defn keep-near [r t score]
+    (let [i near-count known 0]
+      (do (while (and (< known near-count) (/= (Pointer.get near-sym known) r)) (set! known (+ known 1)))
+          (when (= known near-count)
+            (do (while (and (> i 0) (> (Pointer.get near-score (- i 1)) score))
+                  (do (when (< i max-near)
+                        (do (Pointer.set! near-sym i (Pointer.get near-sym (- i 1)))
+                            (Pointer.set! near-type i (Pointer.get near-type (- i 1)))
+                            (Pointer.set! near-score i (Pointer.get near-score (- i 1)))))
+                      (set! i (- i 1))))
+                (when (< i max-near)
+                  (do (Pointer.set! near-sym i r)
+                      (Pointer.set! near-type i t)
+                      (Pointer.set! near-score i score)
+                      (when (< near-count max-near) (set! near-count (+ near-count 1))))))))))
+
+  ; How far this name is from the one that means nothing, or 100. It is near with a slip in its
+  ; module or its last part, or with the same last part in another module, or if one of the two is
+  ; cut short. Every struct has an init, so that says nothing.
+  (sig near-text (Fn [Int Int] Int))
+  (defn near-text [off len]
+    (let [soff (Pointer.get sym-off near-of) slen (Pointer.get sym-len near-of)
+          spart (last-part soff slen) part (last-part off len)
+          a (+ soff spart) alen (- slen spart) b (+ off part) blen (- len part)
+          module (differs soff spart off part) end (differs a alen b blen) slip (<= end (limit-of alen))]
+      (cond (and slip (and (or (= spart 0) (/= part 0)) (<= module (limit-of (- spart 1))))) (+ module end)
+            (and (= end 0) (not (source-is a alen "init"))) 1
+            (and (and (= module 0) (/= spart 0)) (starts-same a alen b blen)) 2
+            (and slip (or (= spart 0) (>= alen 6))) (+ end 1)
+            (and (= spart 0) (starts-same a alen b blen)) 3
+            100)))
+
+  (sig near-global (Fn [Int] Unit))
+  (defn near-global [r]
+    (let [score (near-text (Pointer.get sym-off r) (Pointer.get sym-len r))]
+      (when (and (< score 100) (and (/= r near-of) (may-name r near-from near-safe))) (keep-near r 0 score))))
+
+  ; The functions of definition d, by name: its variants or init, and its getters. A setter only if
+  ; one was asked for.
+  (sig near-members (Fn [Int Bool] Unit))
+  (defn near-members [d all]
+    (let [v (Pointer.get type-variant d) f (Pointer.get type-field d)
+          variants (+ v (Pointer.get type-variants d)) fields (+ f (Pointer.get type-fields d))
+          part (last-part (Pointer.get sym-off near-of) (Pointer.get sym-len near-of))
+          setter (source-starts (+ (Pointer.get sym-off near-of) part) (- (Pointer.get sym-len near-of) part) "set-")]
+      (if (= (ty-kind d) ty-struct)
+        (do (near-member d "init" -1 "" all)
+            (while (and (not all) (< f fields))
+              (do (near-member d "" (Pointer.get field-sym f) "" false)
+                  (when setter
+                    (do (near-member d "set-" (Pointer.get field-sym f) "" false)
+                        (near-member d "set-" (Pointer.get field-sym f) "!" false)))
+                  (set! f (+ f 1)))))
+        (while (< v variants)
+          (do (near-member d "" (Pointer.get variant-sym v) "" all) (set! v (+ v 1)))))))
+
+  ; Type.s, for the type of definition d.
+  (sig member-sym (Fn [Int Int] Int))
+  (defn member-sym [d s]
+    (let [off (text-begin)]
+      (do (text-sym (ty-arg d)) (text-put \.) (text-sym s) (intern-text off))))
+
+  ; The function of definition d that is called before + s + after. The name only stays if it is near.
+  (sig near-member (Fn [Int (Ptr Byte) Int (Ptr Byte) Bool] Unit))
+  (defn near-member [d before s after all]
+    (let [off (text-begin) type (ty-arg d)]
+      (do (text-source (Pointer.get sym-off type) (Pointer.get sym-len type))
+          (text-put \.)
+          (text-cstr before)
+          (when (>= s 0) (text-source (Pointer.get sym-off s) (Pointer.get sym-len s)))
+          (text-cstr after)
+          (let [score (if all 0 (near-text off (- src-len off)))]
+            (if (< score 100)
+              (let [r (intern-text off)] (when (may-name r near-from near-safe) (keep-near r 0 score)))
+              (text-drop off))))))
+
+  ; The built-in forms, in one text with spaces in between.
+  (sig near-forms (Fn [(Ptr Byte)] Unit))
+  (defn near-forms [names]
+    (let [i 0]
+      (while (/= (Pointer.get names i) (Int.to-byte 0))
+        (let [off (text-begin)]
+          (do (while (and (/= (Pointer.get names i) \space) (/= (Pointer.get names i) (Int.to-byte 0)))
+                (do (text-put (Pointer.get names i)) (set! i (+ i 1))))
+              (when (= (Pointer.get names i) \space) (set! i (+ i 1)))
+              (if (< (near-text off (- src-len off)) 100) (near-global (intern-text off)) (text-drop off)))))))
+
+  ; What a set! of the code at hand can change: a def. In safe code not one of trusted code.
+  (sig may-set (Fn [Int] Bool))
+  (defn may-set [r]
+    (and (= (Pointer.get sym-kind r) g-var) (not (and near-safe (Pointer.get ns-of-trusted r)))))
+
+  ; Everything that has a name all over the program. `call`: it has to be something to call.
+  (sig near-globals (Fn [Bool] Unit))
+  (defn near-globals [call]
+    (let [r 0 count sym-count d first-derived types type-count known (Pointer.get sym-typedef near-of)]
+      (do (while (< r count)
+            (let [k (Pointer.get sym-kind r)]
+              (do (when (or (or (= k g-fn) (and (not call) (/= k g-none)))
+                            (and (/= (Pointer.get ns-macro r) 0) (not (Pointer.get ns-dynamic r))))
+                    (near-global r))
+                  (set! r (+ r 1)))))
+          (while (< d types)
+            (do (when (and (is-data d) (= (def-of d) d)) (near-members d (= d known)))
+                (set! d (+ d 1))))
+          (when call
+            (near-forms "let cond when while set! replace! bit-and bit-or bit-xor bit-not bit-shift-left bit-shift-right cast match match-ref show Byte.to-int Int.to-byte Array.length Array.nth Array.push-back Array.aset Array.aset! Array.unsafe-raw Pointer.address Pointer.at Pointer.of Pointer.call Pointer.add Pointer.get Pointer.set!")))))
+
+  ; Can local r of type t be set! at node n? Not a reference, a parameter or what a fn captured.
+  (sig may-change (Fn [Int Int Int] Bool))
+  (defn may-change [n r t]
+    (let [form (binder-of n r)]
+      (and (and (/= form 0) (= (taking-fn n r) 0))
+           (not (or (or (node-is (value form) "defn") (node-is (value form) "fn")) (= (tm-kind-of (tm-find t)) ty-ref))))))
+
+  ; The locals: those of inference, or those of gen. Or of these only what can be set!.
+  (sig near-locals (Fn [Int Bool Bool] Unit))
+  (defn near-locals [n in-gen set]
+    (let [first (if in-gen 0 ienv-base) i (- (if in-gen env-count ienv-count) 1)]
+      (while (>= i first)
+        (let [r (Pointer.get (if in-gen env-sym ienv-sym) i)
+              score (if (< r 0) 100 (near-text (Pointer.get sym-off r) (Pointer.get sym-len r)))
+              t (Pointer.get (if in-gen env-type ienv-term) i)]
+          (do (when (and (< score 100) (and (may-name r near-from false) (or (not set) (may-change n r t))))
+                (keep-near r t score))
+              (set! i (- i 1)))))))
+
+  (sig note-near-one (Fn [Int] Unit))
+  (defn note-near-one [i]
+    (let [r (Pointer.get near-sym i) t (Pointer.get near-type i)]
+      (do (fact "near: ")
+          (emit-sym r)
+          (put \space)
+          (if (/= t 0)
+            (emit-term t)
+            (let [mark (- body-len 1)] (when (not (emit-what r)) (set! body-len mark)))))))
+
+  ; Those that are clearly further away than the best are left out.
+  (sig note-nearest (Fn [] Unit))
+  (defn note-nearest []
+    (let [i 0]
+      (while (and (< i near-count) (<= (Pointer.get near-score i) (+ (Pointer.get near-score 0) 1)))
+        (do (note-near-one i) (set! i (+ i 1))))))
+
+  ; What definition d has to call, by the last part of the name. For who asks: what is private
+  ; there is not in it, and if that is all, there is nothing to say.
+  (sig note-members (Fn [Int] Unit))
+  (defn note-members [d]
+    (let [struct (= (ty-kind d) ty-struct) i (Pointer.get (if struct type-field type-variant) d)
+          end (+ i (Pointer.get (if struct type-fields type-variants) d)) shown 0 mark 0]
+      (do (end-first-line)
+          (set! mark body-len)
+          (fact "")
+          (emit-sym (ty-arg d))
+          (emit " has")
+          (when (and struct (may-name (member-sym d (intern-cstr "init")) near-from near-safe))
+            (do (emit " init") (set! shown 1)))
+          (while (< i end)
+            (let [s (Pointer.get (if struct field-sym variant-sym) i)]
+              (do (when (may-name (member-sym d s) near-from near-safe)
+                    (do (cond (< shown 9) (do (put \space) (emit-sym s))
+                              (= shown 9) (emit " ...")
+                              ())
+                        (set! shown (+ shown 1))))
+                  (set! i (+ i 1)))))
+          (when (= shown 0) (set! body-len mark)))))
+
+  ; Where a name that means nothing was: it had to be a value, a function to call, or what a set! changes.
+  (def to-use 0)
+  (def to-call 1)
+  (def to-set 2)
+
+  ; Does the program itself have something in the module of name s? The words of macros count too.
+  (sig is-own-module (Fn [Int] Bool))
+  (defn is-own-module [s]
+    (or (or (or (sym-is s "quote") (sym-is s "quasiquote")) (or (sym-is s "unquote") (sym-is s "unquote-splicing")))
+        (and (> (last-dot s) 0) (Pointer.get ns-module (intern (Pointer.get sym-off s) (last-dot s))))))
+
+  ; Name s in node n means nothing. Say which ones are like it, or what else there is to say. Of
+  ; what is private, or not for safe code, nothing is said.
+  (sig note-near (Fn [Int Int Int Bool] Unit))
+  (defn note-near [n s place in-gen]
+    (let [call (= place to-call) at (if (= place to-set) (next (value n)) n)
+          d (if (> (last-dot s) 0) (member-type s) 0) k (Pointer.get sym-kind s)]
+      (do (set! at-part only-name)
+          (near-begin s at)
+          ; A template does not see the locals of who calls the macro.
+          (when (and (not call) (= (Pointer.get node-mark at) 0))
+            (near-locals at in-gen (= place to-set)))
+          (if (= place to-set)
+            (let [r 0 count sym-count]
+              (while (< r count) (do (when (may-set r) (near-global r)) (set! r (+ r 1)))))
+            (near-globals call))
+          (cond (or (= k g-var) (= k g-static))
+                (do (fact "") (emit-sym s) (emit " is a variable: ") (emit-term (Pointer.get sym-type s)))
+                (> near-count 0) (note-nearest)
+                (and (/= d 0) (may-name (ty-arg d) near-from near-safe)) (note-members d)
+                (and call (and (= file-count 1) (not (is-own-module s))))
+                (fact "nothing is included: the library is in (include \"std.slarp\")")
+                ()))))
+
+  (sig near-type-name (Fn [Int] Unit))
+  (defn near-type-name [r]
+    (let [score (near-text (Pointer.get sym-off r) (Pointer.get sym-len r))]
+      (when (and (< score 100) (and (/= r near-of) (< (ns-hidden r near-from as-type) 0))) (keep-near r 0 score))))
+
+  ; n is no type. If it is a name, which types are like it?
+  (sig note-no-type (Fn [Int] Unit))
+  (defn note-no-type [n]
+    (let [t t-byte types type-count i 0]
+      (do (note-form n)
+          (set! at-part only-name)
+          (when (= (kind n) k-sym)
+            (do (near-begin (value n) n)
+                (near-type-name (intern-cstr "Unit"))
+                (near-type-name (intern-cstr "Bool"))
+                (while (< t types)
+                  (do (cond (numeric t) (near-type-name (intern-cstr (Pointer.get num-name t)))
+                            (and (is-data t) (= (def-of t) t)) (near-type-name (ty-arg t))
+                            ())
+                      (set! t (+ t 1))))
+                (fact "no type is called ") (emit-sym (value n))
+                (while (< i near-count)
+                  (do (fact "near: ") (emit-sym (Pointer.get near-sym i)) (set! i (+ i 1)))))))))
+
+  ; Form c is no pattern for a value of type t: it has the wrong number of names, or no variant of t.
+  (sig note-no-pattern (Fn [Int Int] Unit))
+  (defn note-no-pattern [c t]
+    (let [variant (find-pattern c t)]
+      (if (>= variant 0)
+        (note-count c (Pointer.get variant-fields variant) 0)
+        (do (note-form c) (note-near-variant c (def-of t))))))
+
+  ; Pattern p names no variant of definition d.
+  (sig note-near-variant (Fn [Int Int] Unit))
+  (defn note-near-variant [p d]
+    (let [head (if (= (kind p) k-list) (value p) p)]
+      (do (set! at-node (form-around p)) ; what is wrong can be the value that is matched
+          (near-begin (if (= (kind head) k-sym) (value head) (ty-arg d)) head)
+          (when (= (kind head) k-sym) (near-members d false))
+          (if (> near-count 0) (note-nearest) (note-members d))
+          (when (and (and (= (kind p) k-sym) (authored p)) (> near-count 0))
+            (do (fact "fix: a pattern has ( ) around it: (")
+                (emit-sym (Pointer.get near-sym 0))
+                (emit (if (= (tm-params (tm-find (member-term (Pointer.get near-sym 0)))) 0) ")" " ...)"))))))))

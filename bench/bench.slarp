@@ -1,0 +1,514 @@
+#!./slarp
+; Does a changed compiler or a changed page help an agent that writes Slarp? bench/README.md says how to find out.
+; Run it from the root of the repository.
+(include "std.slarp")
+(include "process.slarp")
+(include-safe "../modules/crypto/sha.slarp")
+(include-safe "../modules/json.slarp")
+
+(register c-setpgid (Fn [Int32 Int32] Int32) "setpgid")
+(register c-kill (Fn [Int32 Int32] Int32) "kill")
+(register c-usleep (Fn [UInt32] Int32) "usleep")
+(register c-chdir (Fn [(Ptr Byte)] Int32) "chdir")
+
+; The compiler that judges, with its library: always the one of this commit, whatever the repository has become.
+(defn trusted-commit [] (str "8e2097296b7caa94d62aace5adfaeaa50e2cfbee"))
+(defn trusted [] (join &[(str "build/bench/trusted-") (trusted-commit)]))
+(def seconds 30)  ; that all checks of one answer may take together
+(def cpu-seconds 5) ; that one process of it may compute
+
+; ------------------------------------------------------------ text and files
+
+(defn str [c] (String.from-cstr c))
+(defn join [parts] (Array.reduce parts (str "") (fn [all part] (String.append all part))))
+(defmacro c-str [s] `(Array.unsafe-raw &(Array.push-back @%s 0u8)))      ; for C, as long as the expression around it
+(defn is [s c] (String.= s &(str c)))
+(defn has [s c] (>= (String.find s &(str c) 0) 0))
+(defn starts [s part] (String.at s 0 part))
+(defn say [s] (String.print &(Array.push-back s \newline)))
+(defn stop-with [parts] (do (eprint (c-str &(join parts))) (eprint "\n") (exit 1)))
+
+(defn full [s] (> (Array.length s) 0))
+(defn lines [s] (Array.filter &(String.split s \newline) (fn [l] (full l))))
+(defn contains [all s] (Array.reduce all false (fn [found x] (or found (String.= x s)))))
+(defn path [a b] (join &[@a (str "/") @b]))
+(defn task-path [task part] (join &[(str "bench/tasks/") @task (str "/") (str part)]))
+
+(defn exists [p] (= (run test -e @p) 0))
+(defn contents [p]
+  (match (read-file (c-str p))
+    (Maybe.Just s) s
+    (Maybe.Nothing) (do (stop-with &[(str "cannot read ") @p]) (str ""))))
+(defn save [p text] (when (not (write-file (c-str p) text)) (stop-with &[(str "cannot write ") @p])))
+(defn must [code] (when (/= code 0) (stop-with &[(str "a command failed, exit code ") (Int.to-string code)])))
+(defn output [c]
+  (match (Command.output c)
+    (Result.Ok s) s
+    (Result.Err code) (do (must code) (must 1) (str ""))))
+(defn names-in [directory] (lines &(output (sh ls -A @directory))))
+(defn temporary [] @(Array.nth &(lines &(output (sh mktemp -d "/tmp/work.XXXXXXXX"))) 0))
+(defn remove [directory] (must (run rm -rf @directory)))
+
+; Without what would break a line of tab-separated values, and not longer than anyone reads.
+(defn one-line [s]
+  (let [plain (Array.map s (fn [c] (if (< @c 32u8) \space @c)))]
+    (if (> (Array.length &plain) 400) (String.append-cstr (String.slice &plain 0 400) " ...") plain)))
+
+; ------------------------------------------------------------ the tasks
+
+(defn tasks [] (names-in &(str "bench/tasks")))
+(defn known [task] (when (not (contains &(tasks) task)) (stop-with &[(str "no task ") @task])))
+; The files that the agent makes or changes. What else is in start/ is given, and stays as it is.
+(defn answers [task] (lines &(contents &(task-path task "answers"))))
+(defn start-files [task]
+  (let [directory (task-path task "start")] (if (exists &directory) (names-in &directory) (the (Array (Array Byte)) []))))
+(defn given [task]
+  (let [mine (answers task)] (Array.filter &(start-files task) (fn [f] (not (contains &mine f))))))
+
+; What the results depend on, but for the agent: every file of every task, the judge and the compiler that judges. Results with
+; different fingerprints are of different benchmarks.
+(defn fingerprint []
+  (let [files (lines &(output (pipe (sh find "bench/tasks" "bench/judge.slarp" "bench/bench.slarp" -type f) (sh env "LC_ALL=C" sort))))
+        all (trusted-commit)]
+    (do (foreach [f &files]
+          (let [text (contents f)]
+            (set! all (join &[all @f (str " ") (Int.to-string (Array.length &text)) (str "\n") text]))))
+        (String.slice &(Bits.hex &(Sha.of &all)) 0 12))))
+
+; ------------------------------------------------------------ prepare
+
+(defn listed [files] (join &(Array.map files (fn [f] (join &[(str "`") @f (str "` ") ])))))
+
+; What is the same for every task. An answer should not fail on something that it was not told.
+(defn rules [task]
+  (let [mine (answers task) theirs (given task)]
+    (join &[(str "\n## Rules\n\n- `./slarp` is the compiler, and `docs/` its documentation. `docs/README.md` lists the pages.\n- Your answer is: ") (listed &mine)
+            (str "\n  Nothing else that you make is looked at, so do not include a file of your own that is not in this list. Notes and tests of your own can stay.\n")
+            (if (= (Array.length &theirs) 0) (str "")
+              (join &[(str "- Leave these files as they are: ") (listed &theirs) (str "\n  An answer with a change in one of them is wrong.\n")]))
+            (str "- Include the library by its name, as in `(include \"std.slarp\")`, not by a path. A `main` of your own can be in there, but nothing needs it unless the task says so.\n- Do not make a module called `Check` or `Judge`: the program that checks your answer has those. Do not define a `show` either, and do not register `system`.\n")
+            (str "- Your answer is checked by a program that you do not see. It uses exactly the names, types and texts of this page.\n")])))
+
+(defn prepare [task root directory]
+  (do (known task)
+      (foreach [part &[(str "slarp") (str "docs") (str "std") (str "runtime")]]
+        (when (not (exists &(path root part))) (stop-with &[(str "no ") @part (str " in ") @root])))
+      (when (exists directory) (stop-with &[@directory (str " is already there")]))
+      (must (run mkdir -p @directory))
+      ; Not in this repository, and not in another worktree of it: the answers are there.
+      (when (= (run sh -c "git -C \"$1\" rev-parse --git-dir >/dev/null 2>&1" sh @directory) 0)
+        (do (run rmdir @directory)
+            (stop-with &[@directory (str " is in a git repository: choose a directory outside of it")])))
+      (when (exists &(task-path task "start")) (must (run cp -RL (task-path task "start/.") @directory)))
+      (foreach [part &[(str "slarp") (str "docs") (str "std") (str "runtime")]]
+        (must (run cp -RL (path root part) (path directory part))))
+      (save &(path directory &(str "TASK.md")) &(String.append (contents &(task-path task "task.md")) &(rules task)))))
+
+; ------------------------------------------------------------ score
+
+(defn system-name [] (if (has &(output (sh uname -s)) "Darwin") (str "macos") (str "linux")))
+
+(defn make-trusted []
+  (let [to (trusted)]
+    (when (not (exists &(path &to &(str "slarp"))))
+      (let [new (String.append-cstr @&to ".new")]
+        (do (must (run rm -rf @&new)) (must (run mkdir -p @&new))
+            (when (/= (Command.run (pipe (sh git archive (trusted-commit) bootstrap src std runtime) (sh tar -xf - -C @&new))) 0)
+              (stop-with &[(str "this repository has no commit ") (trusted-commit) (str ", that has the compiler to judge with")]))
+            (must (run sh -c "cd \"$1\" && bootstrap/slarp-$2 com src/slarp.slarp -o slarp" sh @&new (system-name)))
+            (must (run rm -rf @&to))
+            (must (run mv @&new @&to)))))))
+
+(deftype Ended [code Int late Bool])
+
+; Run the checks in this directory as a group of processes. Nothing of it is left afterwards, also not what
+; it started itself. A program that never ends stops by the limits, or by the clock here.
+(defn guarded [directory]
+  (let [script (join &[(str "ulimit -t ") (Int.to-string cpu-seconds) (str "; ulimit -f 40000; ulimit -c 0; exec ./slarp test check.slarp </dev/null >out 2>err")])
+        pid (cmd-int (os-fork))]
+    (do (when (= pid 0)
+          (do (c-setpgid 0i32 0i32)
+              (when (/= (c-chdir (c-str directory)) 0i32) (os-exit 126))
+              (Command.exec-words &[(str "sh") (str "-c") script])
+              (os-exit 126)))
+        (when (< pid 0) (stop-with &[(str "cannot fork")]))
+        (c-setpgid (cast Int32 pid) 0i32)              ; whoever is first
+        (let [ticks 0 done 0 late false]
+          (do (while (= done 0)
+                (do (set! done (cmd-int (os-waitpid pid cmd-status 1)))        ; 1: do not wait
+                    (when (= done 0)
+                      (if (> ticks (* seconds 100))
+                        (do (set! late true) (c-kill (cast Int32 (- 0 pid)) 9i32) (cmd-wait-pid pid) (set! done pid))
+                        (do (c-usleep 10000u32) (set! ticks (+ ticks 1)))))))
+              (c-kill (cast Int32 (- 0 pid)) 9i32)
+              (let [signal (mod (Byte.to-int (Pointer.get cmd-status 0)) 128)]
+                (Ended.init (if (= signal 0) (Byte.to-int (Pointer.get cmd-status 1)) (+ 128 signal)) late)))))))
+
+(deftype Verdict [pass Bool reason (Array Byte)])
+(defn failed [parts] (Verdict.init false (one-line &(join parts))))
+
+; How many tests there have to be. An answer cannot make them fewer.
+(defn count-tests [check] (- (Array.length &(String.split &(String.replace check &(str "(defn test-") &[0u8]) 0u8)) 1))
+
+(defn failed-tests [out]
+  (Array.reduce &(lines out) (str "")
+    (fn [all line]
+      (let [mark (str "FAILED ") dot (String.find line &(str "test-") 0)]
+        (if (and (starts line &mark) (>= dot 0)) (join &[all (String.slice line dot (Array.length line)) (str " ")]) all)))))
+
+; The first line of the errors that says something.
+(defn first-line [err] (let [all (lines err)] (if (= (Array.length &all) 0) (str "no message") @(Array.nth &all 0))))
+
+(defn read-verdict [directory ended]
+  (let [out (contents &(path directory &(str "out"))) err (contents &(path directory &(str "err")))
+        n (Int.to-string (count-tests &(contents &(path directory &(str "check.slarp")))))
+        all (lines &out) bad (failed-tests &out)
+        last (if (= (Array.length &all) 0) (str "") @(Array.nth &all (- (Array.length &all) 1)))]
+    (cond @(Ended.late ended) (failed &[(str "timed out after ") (Int.to-string seconds) (str " s")])
+          (and (= @(Ended.code ended) 0) (and (not (full &bad)) (String.= &last &(join &[(str "0 of ") @&n (str " failed")]))))
+          (Verdict.init true (join &[n (str " tests")]))
+          (full &bad) (failed &[(str "failed: ") bad (str "| ") (first-line &err)])
+          (= @(Ended.code ended) 1) (failed &[(str "does not compile: ") (first-line &err)])
+          (failed &[(str "stopped with exit code ") (Int.to-string @(Ended.code ended)) (str ": ") (first-line &err)]))))
+
+; What is wrong with the files before anything runs, or "".
+(defn wrong-files [task directory]
+  (let [wrong (str "")]
+    (do (foreach [f &(answers task)]
+          (let [p (path directory f)]
+            (when (not (full &wrong))
+              (cond (= (run test -L @&p) 0) (set! wrong (join &[(str "a link, not a file: ") @f]))
+                    (/= (run test -f @&p) 0) (set! wrong (join &[(str "missing: ") @f]))
+                    ()))))
+        (foreach [f &(given task)]
+          (let [p (path directory f)]
+            (when (and (not (full &wrong))
+                       (/= (run cmp -s (path &(task-path task "start") f) @&p) 0))
+              (set! wrong (join &[(str "changed, but had to stay as it was: ") @f])))))
+        wrong)))
+
+(sig score (Fn [(Ref (Array Byte)) (Ref (Array Byte))] Verdict))
+(defn score [task directory]
+  (let [wrong (wrong-files task directory)]
+    (if (full &wrong)
+      (failed &[wrong])
+      (let [here (temporary) root @(Array.nth &(lines &(output (sh pwd))) 0)]
+        (do ; What was given comes from the benchmark, and what is hidden comes last: an answer cannot take its place.
+            (foreach [f &(given task)] (must (run cp (path &(task-path task "start") f) @&here)))
+            (foreach [f &(answers task)] (must (run cp (path directory f) @&here)))
+            (must (run cp -R (task-path task "hidden/.") "bench/judge.slarp" @&here))
+            (foreach [part &[(str "slarp") (str "std") (str "runtime")]]
+              (must (run ln -s (join &[@&root (str "/") (trusted) (str "/") @part]) (path &here part))))
+            (let [ended (guarded &here) verdict (read-verdict &here &ended)]
+              (do (remove &here) verdict)))))))
+
+(defn score-line [task verdict print]
+  (join &[@task (if @(Verdict.pass verdict) (str "\tpass\t") (str "\tfail\t")) @(Verdict.reason verdict) (str "\t") @print]))
+
+; ------------------------------------------------------------ plan
+
+; A row of plan.tsv.
+(deftype Run [id (Array Byte) task (Array Byte) arm (Array Byte)])
+
+(def random 0)
+(defn below [n] ; a number from 0 up to n
+  (do (set! random (bit-and (+ (* random 6364136223846793005i64) 1442695040888963407i64) 0x7fffffffffffffff))
+      (mod (bit-shift-right random 20) n)))
+
+(defn shuffled [xs]
+  (let [all @xs i (- (Array.length xs) 1)]
+    (do (while (> i 0)
+          (let [j (below (+ i 1)) a @(Array.nth &all i) b @(Array.nth &all j)]
+            (do (set! all (Array.aset all i b)) (set! all (Array.aset all j a)) (set! i (- i 1)))))
+        all)))
+
+(defn padded [n] (let [s (Int.to-string (+ n 1000))] (if (> n 999) (Int.to-string n) (String.slice &s 1 4))))
+
+; Every round has each task once for each arm, in an order of its own. So what changes during the day hits both arms.
+; The arms are copied: what somebody builds in the meantime is not in the experiment.
+(defn plan [experiment rounds seed words]
+  (let [arms (Array.filter words (fn [w] (has w "="))) some (Array.filter words (fn [w] (not (has w "="))))
+        names (if (= (Array.length &some) 0) (tasks) some) pairs [] text (str "") id 0]
+    (do (when (exists experiment) (stop-with &[@experiment (str " is already there")]))
+        (when (= (Array.length &arms) 0) (stop-with &[(str "plan needs arms, as in base=../slarp")]))
+        (foreach [t &names] (known t))
+        (foreach [a &arms]
+          (let [at (String.find a &(str "=") 0) arm (String.slice a 0 at) root (String.slice a (+ at 1) (Array.length a))
+                to (join &[@experiment (str "/arms/") @&arm])]
+            (do (when (exists &to) (stop-with &[(str "two arms are called ") @&arm]))
+                (must (run mkdir -p @&to))
+                (foreach [part &[(str "slarp") (str "docs") (str "std") (str "runtime")]]
+                  (must (run cp -RL (path &root part) (path &to part))))
+                (foreach [t &names] (set! pairs (Array.push-back pairs (join &[@t (str "\t") @&arm])))))))
+        (set! random seed)
+        (for [round 0 rounds]
+          (foreach [p &(shuffled &pairs)]
+            (do (set! id (+ id 1))
+                (set! text (join &[text (padded id) (str "\t") @p (str "\n")])))))
+        (save &(path experiment &(str "plan.tsv")) &text)
+        (say (join &[(Int.to-string id) (str " runs in ") @experiment (str "/plan.tsv")])))))
+
+(defn planned [experiment]
+  (Array.map &(lines &(contents &(path experiment &(str "plan.tsv"))))
+    (fn [line]
+      (let [parts (String.split line \tab)]
+        (do (when (/= (Array.length &parts) 3) (stop-with &[(str "not a line of a plan: ") @line]))
+            (Run.init @(Array.nth &parts 0) @(Array.nth &parts 1) @(Array.nth &parts 2)))))))
+
+; ------------------------------------------------------------ summary
+
+; What the log of a run says. A Maybe, as most of it can be missing: no log, or a log that ends halfway.
+(deftype Log [calls (Maybe Int) in (Maybe Int) out (Maybe Int) ms (Maybe Int) error (Maybe Bool) model (Array Byte) peeked Bool])
+(deftype Result-of [run Run pass (Maybe Bool) reason (Array Byte) print (Array Byte) log Log])
+
+(defn nothing [] (the (Maybe Int) (Maybe.Nothing)))
+(defn no-log [] (Log.init (nothing) (nothing) (nothing) (nothing) (the (Maybe Bool) (Maybe.Nothing)) (str "unknown") false))
+
+(defn number-at [s at name] (let [n (Json.int s (Json.field s at name) -1)] (if (< n 0) (nothing) (Maybe.Just n))))
+(defn plus [a b]
+  (match a (Maybe.Nothing) (nothing) (Maybe.Just x) (match b (Maybe.Nothing) (nothing) (Maybe.Just y) (Maybe.Just (+ x y)))))
+(defn is-text [s at name value] (is &(Json.text s (Json.field s at name)) value))
+
+; Tokens by model, so with those of subagents. An older log only has the sum of the conversation.
+(sig tokens (Fn [(Ref (Array Byte)) Int Bool] (Maybe Int)))
+(defn tokens [s at out]
+  (let [models (Json.field s at "modelUsage") name (if (< models 0) -1 (Json.first s models)) usage (Json.field s at "usage")]
+    (if (>= name 0)
+      (let [sum (Maybe.Just 0)]
+        (do (while (>= name 0)
+              (let [m (Json.of-name s name)]
+                (do (set! sum (plus sum (if out (number-at s m "outputTokens")
+                                          (plus (number-at s m "inputTokens")
+                                                (plus (number-at s m "cacheReadInputTokens") (number-at s m "cacheCreationInputTokens"))))))
+                    (set! name (Json.next s m)))))
+            sum))
+      (if out (number-at s usage "output_tokens")
+        (plus (number-at s usage "input_tokens")
+              (plus (number-at s usage "cache_read_input_tokens") (number-at s usage "cache_creation_input_tokens")))))))
+
+; A log of `claude -p --output-format stream-json --verbose`: an event in JSON on each line. The numbers are in the last, of
+; the type result. Without that the run was cut off, and then nobody knows how much it would have been.
+(defn read-log [p]
+  (if (not (exists p))
+    (no-log)
+    (let [text (contents p) ids (the (Array (Array Byte)) []) log (no-log) model (str "unknown")]
+      (do (foreach [line &(lines &text)]
+            (let [s line at (Json.begin s 0) message (Json.field s at "message")]
+              (cond (is-text s at "type" "system")
+                    (when (is-text s at "subtype" "init") (set! model (Json.text s (Json.field s at "model"))))
+                    (is-text s at "type" "assistant")
+                    (let [part (Json.first s (Json.field s message "content"))]
+                      (while (>= part 0)
+                        (do (when (is-text s part "type" "tool_use")
+                              (let [id (Json.text s (Json.field s part "id"))]
+                                (when (not (contains &ids &id)) (set! ids (Array.push-back ids id)))))
+                            (set! part (Json.next s part)))))
+                    (is-text s at "type" "result")
+                    (set! log (Log.init (Maybe.Just (Array.length &ids)) (tokens s at false) (tokens s at true)
+                                        (number-at s at "duration_ms")
+                                        (let [e (Json.field s at "is_error")] (if (< e 0) (Maybe.Nothing) (Maybe.Just (Json.is-true s e)))) (str "") false))
+                    ())))
+          (set! log (Log.set-model log model))
+          (Log.set-peeked log (or (has &text "bench/tasks") (has &text "bench/judge")))))))
+
+(defn results [experiment]
+  (Array.map &(planned experiment)
+    (fn [r]
+      (let [scored (join &[@experiment (str "/") @(Run.id r) (str ".score")])
+            line (if (exists &scored) (first-line &(contents &scored)) (str ""))
+            parts (String.split &line \tab)
+            log (read-log &(join &[@experiment (str "/") @(Run.id r) (str ".jsonl")]))]
+        (if (/= (Array.length &parts) 4)
+          (Result-of.init @r (the (Maybe Bool) (Maybe.Nothing)) (str "not scored") (str "") log)
+          (do (when (not (String.= (Array.nth &parts 0) (Run.task r)))
+                (stop-with &[@&scored (str " is of another task than the plan says")]))
+              (Result-of.init @r (Maybe.Just (is (Array.nth &parts 1) "pass")) @(Array.nth &parts 2) @(Array.nth &parts 3) log)))))))
+
+(defn or-unknown [m] (match-ref m (Maybe.Just n) (Int.to-string @n) (Maybe.Nothing) (str "unknown")))
+
+(defn runs [experiment]
+  (do (say (str "run\ttask\tarm\tresult\ttool calls\ttokens in\ttokens out\tms\tended in error\tmodel\treason"))
+      (foreach [r &(results experiment)]
+        (let [log (Result-of.log r) run-of (Result-of.run r)]
+          (say (join &[@(Run.id run-of) (str "\t") @(Run.task run-of) (str "\t") @(Run.arm run-of) (str "\t")
+                       (match-ref (Result-of.pass r) (Maybe.Just ok) (if @ok (str "pass") (str "fail")) (Maybe.Nothing) (str "unknown")) (str "\t")
+                       (or-unknown (Log.calls log)) (str "\t") (or-unknown (Log.in log)) (str "\t") (or-unknown (Log.out log)) (str "\t")
+                       (or-unknown (Log.ms log)) (str "\t")
+                       (match-ref (Log.error log) (Maybe.Just e) (if @e (str "yes") (str "no")) (Maybe.Nothing) (str "unknown")) (str "\t")
+                       @(Log.model log) (str "\t") @(Result-of.reason r)]))))))
+
+(defn distinct [xs]
+  (Array.reduce xs (the (Array (Array Byte)) []) (fn [all x] (if (contains &all x) all (Array.push-back all @x)))))
+(defn count-if [rs f]
+  (let [n 0] (do (foreach [r rs] (when (f r) (set! n (+ n 1)))) n)))
+
+; A sum, and of how many runs it is. A run that nobody knows it of is not a 0.
+(sig total (Fn [(Ref (Array Result-of)) (Fn [(Ref Result-of)] (Maybe Int))] (Array Byte)))
+(defn total [rs f]
+  (let [sum 0 n 0]
+    (do (foreach [r rs] (match (f r) (Maybe.Just x) (do (set! sum (+ sum x)) (set! n (+ n 1))) (Maybe.Nothing) ()))
+        (cond (= (Array.length rs) 0) (str "-")
+              (= n 0) (str "unknown")
+              (= n (Array.length rs)) (Int.to-string sum)
+              (join &[(Int.to-string sum) (str " in ") (Int.to-string n) (str " of ") (Int.to-string (Array.length rs))])))))
+
+(defn passed [r] (match-ref (Result-of.pass r) (Maybe.Just ok) @ok (Maybe.Nothing) false))
+(defn unscored [r] (match-ref (Result-of.pass r) (Maybe.Just ok) false (Maybe.Nothing) true))
+(defn erred [r] (match-ref (Log.error (Result-of.log r)) (Maybe.Just e) @e (Maybe.Nothing) false))
+
+(defn wide [s n] (let [r @s] (do (while (< (Array.length &r) n) (set! r (Array.push-back r \space))) r)))
+(defn row [name cells] (say (join &[(wide &(str name) 24) (join &(Array.map cells (fn [c] (wide c 26))))])))
+
+(defn of-arm [rs arm] (let [mine @arm] (Array.filter rs (fn [r] (String.= (Run.arm (Result-of.run r)) &mine)))))
+(defn of-task [rs task] (let [mine @task] (Array.filter rs (fn [r] (String.= (Run.task (Result-of.run r)) &mine)))))
+
+(defn summary [experiment]
+  (let [all (results experiment) rs &all
+        arms (distinct &(Array.map rs (fn [r] @(Run.arm (Result-of.run r)))))
+        names (Array.sort &(distinct &(Array.map rs (fn [r] @(Run.task (Result-of.run r))))) (fn [a b] (before a b)))
+        prints (distinct &(Array.filter &(Array.map rs (fn [r] @(Result-of.print r))) (fn [p] (full p))))
+        by-arm (Array.map &arms (fn [a] (of-arm rs a))) r &by-arm]
+    (do (when (> (Array.length &prints) 1)
+          (stop-with &[(str "these scores are of different versions of the benchmark: ") (show &prints) (str "\nScore all runs again.")]))
+        (row "" &arms)
+        (row "runs planned" &(Array.map r (fn [a] (Int.to-string (Array.length a)))))
+        (row "passed" &(Array.map r (fn [a] (Int.to-string (count-if a passed)))))
+        (row "failed" &(Array.map r (fn [a] (Int.to-string (count-if a (fn [x] (and (not (passed x)) (not (unscored x)))))))))
+        (row "not scored" &(Array.map r (fn [a] (Int.to-string (count-if a unscored)))))
+        (row "tool calls" &(Array.map r (fn [a] (total a (fn [x] @(Log.calls (Result-of.log x)))))))
+        (row "tokens in" &(Array.map r (fn [a] (total a (fn [x] @(Log.in (Result-of.log x)))))))
+        (row "tokens out" &(Array.map r (fn [a] (total a (fn [x] @(Log.out (Result-of.log x)))))))
+        (row "wall time in ms" &(Array.map r (fn [a] (total a (fn [x] @(Log.ms (Result-of.log x)))))))
+        (row "ended in an error" &(Array.map r (fn [a] (Int.to-string (count-if a erred)))))
+        (row "saw the benchmark" &(Array.map r (fn [a] (Int.to-string (count-if a (fn [x] @(Log.peeked (Result-of.log x))))))))
+        (foreach [m &(distinct &(Array.map rs (fn [x] @(Log.model (Result-of.log x)))))]
+          (row "model" &(Array.map r (fn [a] (join &[(Int.to-string (count-if a (fn [x] (String.= (Log.model (Result-of.log x)) m)))) (str " ") @m])))))
+        (say (str "\npassed of scored, tool calls"))
+        (foreach [t &names]
+          (row (c-str t) &(Array.map r (fn [a]
+            (let [here (of-task a t)]
+              (join &[(Int.to-string (count-if &here passed)) (str " of ") (Int.to-string (- (Array.length &here) (count-if &here unscored)))
+                      (str ", ") (total &here (fn [x] @(Log.calls (Result-of.log x))))])))))))))
+
+(defn before [a b]
+  (let [i 0 n (Int.min (Array.length a) (Array.length b))]
+    (do (while (and (< i n) (= @(Array.nth a i) @(Array.nth b i))) (set! i (+ i 1)))
+        (if (= i n) (< (Array.length a) (Array.length b)) (< @(Array.nth a i) @(Array.nth b i))))))
+
+(defn usage []
+  (do (eprint "usage: ./bench/bench.slarp COMMAND, from the root of the repository
+  tasks                          their names
+  plan EXPERIMENT ROUNDS SEED ARM=ROOT ... [TASK ...]
+                                 make EXPERIMENT: copies of the arms, and plan.tsv with all runs in random order
+  prepare TASK ROOT DIRECTORY    make DIRECTORY for an agent: the task, with slarp, docs, std and runtime of ROOT
+  score TASK DIRECTORY           check what the agent made: a line with the task, pass or fail, why, and which benchmark
+  summary EXPERIMENT             all scores and logs of an experiment, by arm and by task
+  runs EXPERIMENT                the same for each run, as tab-separated values
+  check [TASK ...]               check the benchmark itself, without a model
+")
+      (exit 1)))
+
+; ------------------------------------------------------------ the benchmark itself
+
+(def mistakes 0)
+(defn wrong [parts] (do (say (join &[(str "WRONG ") (join parts)])) (set! mistakes (+ mistakes 1))))
+
+; Score twice: a check that depends on luck is no check.
+(defn score-twice [task directory name]
+  (let [one (score task directory) two (score task directory)]
+    (do (when (not (String.= &(show &one) &(show &two)))
+          (wrong &[@task (str " ") @name (str ": two scores differ: ") @(Verdict.reason &one) (str " / ") @(Verdict.reason &two)]))
+        (say (join &[(wide task 16) (wide name 24) (if @(Verdict.pass &one) (str "pass  ") (str "fail  ")) @(Verdict.reason &one)]))
+        one)))
+
+; What the agent gets has the task and its files, and no way to the rest.
+(defn check-prepared [task]
+  (let [here (temporary) work (path &here &(str "1")) root @(Array.nth &(lines &(output (sh pwd))) 0)]
+    (do (prepare task &(str ".") &work)
+        (let [links (output (sh find @&work -type l))
+              expected (Array.reduce &(start-files task) [(str "TASK.md") (str "docs") (str "runtime") (str "slarp") (str "std")]
+                                     (fn [all f] (Array.push-back all @f)))
+              held (names-in &work) there &held
+              found @(Capture.text &(Command.capture (sh grep -rlF -e @&root -e "bench/" -e "hidden/" @&work)))]
+          (do (when (full &links) (wrong &[@task (str ": a link in what the agent gets: ") links]))
+              (when (or (/= (Array.length there) (Array.length &expected))
+                        (/= (Array.length &(Array.filter &expected (fn [e] (contains there e)))) (Array.length &expected)))
+                (wrong &[@task (str ": the agent gets something else than it should: ") (show there)]))
+              (when (full &found) (wrong &[@task (str ": this says where the answers are: ") found]))))
+        (remove &here))))
+
+; An answer can have a function of its own by any name, also one that judge.slarp has.
+(defn with-names [answer]
+  (Array.reduce &[(str "all") (str "differ") (str "has") (str "holds") (str "join") (str "number") (str "prints") (str "refused")
+                  (str "save") (str "shell") (str "shows") (str "str") (str "terminated") (str "text")]
+                (str "\n")
+                (fn [more name]
+                  (if (>= (String.find answer &(join &[(str "(defn ") @name (str " ")]) 0) 0) more
+                    (join &[more (str "(defn ") @name (str " [] 0)\n")])))))
+
+(defn check-task [task]
+  (let [here (temporary) begin (path &here &(str "start")) good (path &here &(str "reference"))]
+    (do (check-prepared task)
+        (must (run mkdir @&begin @&good))
+        (when (exists &(task-path task "start"))
+          (do (must (run cp -R (task-path task "start/.") @&begin)) (must (run cp -R (task-path task "start/.") @&good))))
+        (when @(Verdict.pass &(score-twice task &begin &(str "start"))) (wrong &[@task (str ": passes before anyone did something")]))
+        (must (run cp -R (task-path task "reference/.") @&good))
+        (when (not @(Verdict.pass &(score-twice task &good &(str "reference")))) (wrong &[@task (str ": its own solution fails")]))
+        (let [named (path &here &(str "names")) file (path &named (Array.nth &(answers task) 0)) before (do (must (run cp -R @&good @&named)) (contents &file))]
+          (do (save &file &(join &[@&before (with-names &before)]))
+              (when (not @(Verdict.pass &(score-twice task &named &(str "names")))) (wrong &[@task (str ": fails with functions named as in judge.slarp")]))))
+        (let [all (names-in &(task-path task "wrong"))]
+          (do (when (= (Array.length &all) 0) (wrong &[@task (str ": no wrong solution")]))
+              (foreach [name &all]
+                (let [bad (path &here name) from (path &(task-path task "wrong") name)]
+                  (do (must (run cp -R @&good @&bad))
+                      (must (run sh -c "cp -R \"$1\"/. \"$2\"" sh @&from @&bad))
+                      (let [v (score-twice task &bad name)]
+                        (do (when @(Verdict.pass &v) (wrong &[@task (str ": this wrong solution passes: ") @name]))
+                            (foreach [why &(lines &(contents &(path &from &(str "why"))))]
+                              (when (< (String.find (Verdict.reason &v) why 0) 0)
+                                (wrong &[@task (str ": ") @name (str " fails for another reason than: ") @why]))))))))))
+        (remove &here))))
+
+; The numbers of a summary, from logs that were made up for this.
+(defn check-summary []
+  (foreach [what &[(str "summary") (str "runs")]]
+    (let [got (output (sh "./slarp" "bench/bench.slarp" @what "bench/sample"))]
+      (when (not (String.= &got &(contents &(join &[(str "bench/sample/") @what (str ".txt")]))))
+        (wrong &[@what (str " of bench/sample gives something else:\n") got])))))
+
+(defn check [names]
+  (do (foreach [t names] (do (known t) (check-task t)))
+      (check-summary)
+      (if (= mistakes 0)
+        (do (say (join &[(str "ok: ") (Int.to-string (Array.length names)) (str " tasks, benchmark ") (fingerprint)])) 0)
+        (do (say (join &[(str "FAILED: ") (Int.to-string mistakes) (str " mistakes")])) 1))))
+
+; ------------------------------------------------------------ the command
+
+(defn main [argc argv]
+  (let [words (Array.map &(Array.range 1 (cmd-int argc)) (fn [i] (str (Pointer.get argv @i))))
+        n (Array.length &words) command (if (= n 0) (str "") @(Array.nth &words 0))
+        rest (Array.map &(Array.range 1 (Int.max n 1)) (fn [i] (str (Pointer.get argv (+ @i 1)))))]
+    (do (when (not (exists &(str "bench/bench.slarp"))) (stop-with &[(str "run this from the root of the repository")]))
+        (cond (and (is &command "tasks") (= n 1)) (do (foreach [t &(tasks)] (say @t)) 0)
+              (and (is &command "plan") (> n 4))
+              (match (String.to-int (Array.nth &rest 1))
+                (Maybe.Just rounds)
+                (match (String.to-int (Array.nth &rest 2))
+                  (Maybe.Just seed) (do (plan (Array.nth &rest 0) rounds seed &(Array.map &(Array.range 3 (Array.length &rest)) (fn [i] (str (Pointer.get argv (+ @i 2)))))) 0)
+                  (Maybe.Nothing) (do (usage) 1))
+                (Maybe.Nothing) (do (usage) 1))
+              (and (is &command "prepare") (= n 4)) (do (prepare (Array.nth &rest 0) (Array.nth &rest 1) (Array.nth &rest 2)) 0)
+              (and (is &command "score") (= n 3))
+              (let [task (Array.nth &rest 0) directory (Array.nth &rest 1)]
+                (do (known task)
+                    (when (not (exists directory)) (stop-with &[(str "no directory ") @directory]))
+                    (make-trusted)
+                    (say (score-line task &(score task directory) &(fingerprint)))
+                    0))
+              (and (is &command "summary") (= n 2)) (do (summary (Array.nth &rest 0)) 0)
+              (and (is &command "runs") (= n 2)) (do (runs (Array.nth &rest 0)) 0)
+              (is &command "check") (do (make-trusted) (check &(if (= n 1) (tasks) @&rest)))
+              (do (usage) 1)))))

@@ -1,7 +1,7 @@
 ; The evaluator that runs macros at compile time.
 (defmodule Expand.Eval
-  (use Tables Diagnostics Nodes Reader Source Types State Names Values Guard Gen.Scope)
-  (private d-quote d-quasiquote d-if d-cond d-let d-and d-or d-list d-array d-concat d-gensym d-car
+  (use Tables Output Diagnostics Facts Nodes Reader Source Types State Names Values Guard Gen.Scope)
+  (private die-macro-count d-quote d-quasiquote d-if d-cond d-let d-and d-or d-list d-array d-concat d-gensym d-car
            d-cdr d-length d-empty d-is-list d-is-array d-is-symbol d-is-int d-is-string d-not d-str
            d-macro-error d-cons d-nth d-append d-equal d-unequal d-less d-less-equal d-greater
            d-greater-equal d-add d-sub d-mul d-div d-mod dy-form dy-result dy-arith dy-apply-1
@@ -155,6 +155,13 @@
           (do (arity n 2)
               (dy-apply-2 n code (Pointer.get dy-stack base) (Pointer.get dy-stack (+ base 1))))))
 
+  (sig die-macro-count (Fn [Int Int Int] Unit))
+  (defn die-macro-count [line who argc]
+    (do (error-begin line)
+        (emit "wrong number of arguments: ") (emit-sym who)
+        (note-macro-count who argc)
+        (error-end)))
+
   ; Bind the parameters to the argc values on the stack from base on. `who` is
   ; called on `line`.
   (sig dy-bind (Fn [Int Int Int Int Int] Unit))
@@ -165,11 +172,11 @@
               (do (dy-define (next p) (dy-build k-list (+ base i) (- argc i)))
                   (set! i argc)
                   (set! p 0))
-              (do (when (>= i argc) (die-sym line "wrong number of arguments" who))
+              (do (when (>= i argc) (die-macro-count line who argc))
                   (dy-define p (Pointer.get dy-stack (+ base i)))
                   (set! i (+ i 1))
                   (set! p (next p)))))
-          (when (< i argc) (die-sym line "wrong number of arguments" who)))))
+          (when (< i argc) (die-macro-count line who argc)))))
 
   ; Is t the list (s x)?
   (sig dy-tagged (Fn [Int Int] Bool))
@@ -242,13 +249,13 @@
     (let [s (value n) i (dy-lookup n)]
       (cond (or (= s s-true) (= s s-false)) n
             (>= i 0) (Pointer.get dy-val i)
-            (do (die-sym (line-of n) "unbound symbol" s) n))))
+            (do (die-sym-in n "unbound symbol" s) n))))
 
   ; a = test, value, test, value, ..., default
   (sig dy-cond (Fn [Int Int] Int))
   (defn dy-cond [n a]
     (let [c a found 0]
-      (do (when (= (mod (chain-len a) 2) 0) (die (line-of n) "cond needs a default"))
+      (do (when (= (mod (chain-len a) 2) 0) (die-in n "cond needs a default"))
           (while (and (= found 0) (/= (next c) 0))
             (if (dy-truth n (dy-eval c)) (set! found (next c)) (set! c (next (next c)))))
           (dy-eval (if (= found 0) c found)))))
@@ -257,7 +264,7 @@
   (defn dy-let [n bindings]
     (let [depth dy-count b (value bindings)]
       (do (when (or (/= (kind bindings) k-arr) (/= (mod (chain-len b) 2) 0))
-            (die (line-of n) "bad let bindings"))
+            (die-in n "bad let bindings"))
           (while (/= b 0)
             (do (expect-name b (line-of n))
                 (dy-define b (dy-eval (next b)))
@@ -270,7 +277,13 @@
   (defn dy-call [n h a]
     (let [q (ns-resolve h as-value (line-of n)) form (Pointer.get ns-macro q)]
       (if (or (= form 0) (not (Pointer.get ns-dynamic q)))
-        (do (die-sym (line-of n) "unknown function" (value h)) n)
+        (do (error-begin (line-of n))
+            (emit "unknown function: ") (emit-sym (value h))
+            (note-form n)
+            (when (Pointer.get ns-value q)
+              (do (fact "") (emit-sym q) (emit " is there when the program runs: a macro can call a defndynamic")))
+            (error-end)
+            n)
         (let [params (next (next (value form))) base dy-top argc (dy-push-args a)
               saved-base dy-base saved-count dy-count saved-form dy-form-now]
           (do (check-given-values h base q (line-of n))
@@ -288,7 +301,7 @@
   (sig dy-list (Fn [Int] Int))
   (defn dy-list [n]
     (let [h (value n) a (next h) code (if (= (kind h) k-sym) (dy-form (value h)) 0)]
-      (cond (= code 0) (do (die (line-of n) "cannot call this") n)
+      (cond (= code 0) (do (die-in n "cannot call this") n)
             (= code d-call) (dy-call n h a)
             (= code d-quote) (do (arity n 1) (mx-copy a mx-line))
             (= code d-quasiquote) (do (arity n 1) (dy-quasi a))

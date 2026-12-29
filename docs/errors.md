@@ -1,12 +1,8 @@
 # Errors
 
-The compiler stops at the first error and prints one line to stderr, with exit code 1:
-
-`x.slarp:12: error: used after move: xs`
-
-[`slarp check`](start.md#the-loop) prints the cause and the fix from this page below it.
-
-Editors know this format and jump to the place. The line is that of the enclosing form, which
+The compiler prints the first error of [each function](#more-than-one) to stderr and exits with code 1. This is
+`x.slarp:12: error: used after move: xs`, and below that line [what the compiler knows](#what-the-compiler-knows)
+about it. Editors know this format and jump to the place. The line is that of the enclosing form, which
 can start a bit above the mistake. If the error is in one copy of a
 [generic function](functions.md#generic-functions), the message ends with that copy and the line that
 asked for it: `..., in same (Fn [Byte Byte] Bool) from x.slarp:5`. The mistake may be on that line.
@@ -16,6 +12,139 @@ one in the macro, and the message ends with the call that got there: `..., in ma
 
 In a type, `_` is a part that is not known yet. A name like `total~7` is a local that a
 macro made, or one that had the name of something a macro meant.
+
+## What the compiler knows
+
+The lines below an error start with two spaces, and are the same for every command. They say only what follows from
+your program. If nothing does, there is only the form.
+
+```clojure
+(defmodule Shop
+  (sig total (Fn [Int Int] Int))
+  (defn total [price amount] (* price amount)))
+
+(defn main [] (Shop.total 5))
+```
+
+```text
+x.slarp:5: error: wrong number of arguments: Shop.total
+  in: (Shop.total 5)
+  wants 2: (Fn [Int Int] Int), defined at x.slarp:2
+  got 1
+```
+
+- `in:` is the innermost form that is wrong. In a long one, `...` stands for what is deep inside. If a macro made
+  it, this is what the macro made.
+- `near:` is a name that you may have meant, with its type. It is one that you can use at that place: no private name of another
+  module, and in [safe code](safe-code.md) nothing that safe code cannot call. No `near:` means that nothing is like it.
+- `wants`, `got` and `defined at` are about the number of arguments. In a type, a small letter is any type. A place in
+  `std/` is in the library.
+- `"s" is argument 2 of` and the like say which part has the wrong type, and what it is for.
+- `moved at` and `borrowed by` say where a value went, or who still looks at it. If a variable borrows from more than one place, it
+  is the line that made it borrow from this one. Some borrow [from none of these](ownership.md#hold-a-reference): then it says so.
+- `hint:` comes with a bracket that is missing or one too many. It says where the indentation and the brackets do not agree, which is
+  where the mistake is. It is only there if one bracket makes both right again.
+- `fix:` is what to write instead. It is only there if it works at that place: a `&` if the value stays for as long as the
+  reference is used, a `@` if the value can be copied, a name by itself if nothing else needs the value, a suffix if the
+  number fits. Where you have to choose between more than that, or the compiler is not sure, there is no `fix:`. There can still be
+  another error after it, about something else.
+- `all~1, which is xs, is argument 1 of` is about a name in the template of a macro: `all` in there stands for the `xs` that you gave
+  it. The `fix:` is then about `xs`. There is none if another place in the macro wants `xs` as it is.
+
+If there is nothing below the error but `in:`, then [`slarp check`](start.md#the-loop), `sigs`, `eval` and `test` add the cause and
+the fix from the tables on this page.
+
+## More than one
+
+One run gives the first error of every function that has one, in the order of the program. So repair all of them before you
+run it again:
+
+```clojure
+(defn area [w h] (* w "h"))
+(defn double [n] (* 2 (area n 1)))
+(defn label [n] (shwo n))
+(defn main [] (double 1 2))
+```
+
+```text
+x.slarp:1: error: expected Int, got (Ptr Byte)
+  in: (* w "h")
+  "h" is argument 2 of *, which takes two of one type
+x.slarp:3: error: unknown function: shwo
+  in: (shwo n)
+  near: show (Fn [(Ref a)] (Array Byte))
+x.slarp:4: error: wrong number of arguments: double
+  in: (double 1 2)
+  wants 1: (Fn [a] Int), defined at x.slarp:2
+  got 2
+slarp: there may be errors in more functions than these
+```
+
+An error that can follow from another one is left out, and comes in the next run if it is still there:
+
+- A function with an error and no `sig` has no type. What depends on that type is not checked, as in `double`.
+- If several calls of one function without a `sig` are wrong, the function itself may be. You see the first. The same goes for a macro of
+  your program.
+- What is written in a wrong way, such as `(let [x] 1)` or a parameter that is no name, follows from nothing. It is always there.
+
+A `sig` is trusted, so with one you see more errors at once.
+
+A function of the library can be wrong for one type and right for another, such as `Array.filter` for a type that cannot be copied. Each function
+of yours that asks for it with such a type gets that error. The line says so at its end: `in Array.filter ... from x.slarp:6`.
+
+Some errors end the run, and hide those that would come later: about brackets, `include`, macros at the top level, types, a `sig`,
+or a name that is defined twice.
+
+`slarp: there may be errors in more functions than these` is the last line if
+
+- an error was left out, or there are more than ten;
+- a function without an error of its own was not checked to the end, such as `double`, or `main` that calls it: it uses one that has no type now;
+- a function with an error uses a generic one of your program, which may be wrong for that type;
+- an error ended the run while the functions were being checked.
+
+Without that line, all functions that are not in the list were checked and have no error. One in the list can still have a second error. An error about brackets or `include`
+comes before all functions, and then the line is not there.
+
+There is only the first error if the program comes out of a pipe, for [`slarp look`](start.md#look), and on
+[SlarpOS](os.md).
+
+## Holes
+
+Write `?`, or a name like `?price`, where you do not know what to write yet. The compiler
+says what fits there:
+
+```clojure
+(deftype Item [price Int amount Int])
+(sig total (Fn [(Ref Item)] Int))
+(defn total [item] (* @(Item.price item) @(Item.amount item)))
+(sig discount (Fn [Int Int] Int))
+(defn discount [price percent] (- price (/ (* price percent) 100)))
+
+(defn main []
+  (let [item (Item.init 5 6)]
+    (discount ? 10)))
+```
+
+```text
+x.slarp:9: error: hole ? wants Int
+  in: (discount ? 10)
+  locals: item Item
+  fits: (total &item) (Fn [(Ref Item)] Int)
+  fits: @(Item.price &item) (Fn [(Ref Item)] (Ref Int))
+  fits: @(Item.amount &item) (Fn [(Ref Item)] (Ref Int))
+  fits: (discount ? ?) (Fn [Int Int] Int)
+```
+
+There are at most 8 lines with `fits:`, the best first: locals, then calls that your locals fill in, and what your
+program defines before the library. A `?` in such a call is what you still have to find. `_` is a type that nothing decides.
+`locals` starts with the innermost. It does not say which ones were moved. A local that owns something only fits as it is if nothing
+else uses it, and otherwise as a copy: `@&xs`.
+
+- A program with a hole never compiles, also not if the function with the hole is not used.
+- Another error in the types of the same function comes first. Of more holes in a function, you see the first that the compiler came to.
+- `(? x y)` is a hole for a function: it wants a `(Fn [...] ...)`.
+- In the template of a macro, a hole does not see the locals of who calls it.
+- `?` is no special word. A name like `list?` is not a hole, and nor is a `?x` that you defined or bound yourself.
 
 ## Ownership
 
@@ -42,7 +171,8 @@ macro made, or one that had the name of something a macro meant.
 
 | Message | Cause | Fix |
 | --- | --- | --- |
-| `expected X, got Y` | Two types do not fit. With `expected (Ref T), got T` you forgot `&`, the other way round `@` | For numbers, [match the operands](numbers.md#match-the-operands) |
+| `expected X, got Y` | Two types do not fit: Y is what was there, and X is what it is for. With `expected (Ref T), got T` you forgot `&`, the other way round `@` | For numbers, [match the operands](numbers.md#match-the-operands) |
+| `hole` | A [hole](#holes) is not filled in yet | Write what fits |
 | `cannot infer type, use the` | Nothing decides the type, or `main` came out generic | `(the (Array Int) [])`, `(the (Maybe Int) (Maybe.Nothing))`, or a `sig` |
 | `expected _, got X`, `expected X, got _` | A type would contain itself, as in `(f [f])` | |
 | `cannot compare` | Only numbers and booleans compare | Compare fields, or `String.=` |
@@ -156,7 +286,7 @@ A message of your own, from [`macro-error`](macros.md#deciding), has no fixed te
 
 | Message | Cause |
 | --- | --- |
-| `unclosed bracket`, `unclosed string` | The line is where it was opened |
+| `unclosed bracket`, `unclosed string` | The line is where it was opened. The one that closes it can be missing much further down |
 | `unexpected character`, `unexpected end of input` | A bracket too many, or `&` and `@` with nothing after it. Or an expression for [`slarp eval`](start.md#the-loop) without anything in it |
 | `more than one expression` | Each argument of [`slarp eval`](start.md#the-loop) is one form. Give the next one in quotes of its own, or put both in a `do` |
 | `bad number` | A malformed decimal, exponent or suffix, such as `1.`, `1e+`, `12ab` or `1.0i8` |
@@ -194,7 +324,10 @@ A message of your own, from [`macro-error`](macros.md#deciding), has no fixed te
 | `asm outside a function cannot go in assembler text` | It is assembler already. For `slarp asm`, put it in a file of its own |
 | `an address that is not aligned` | An `asm` takes `:lo12:` of a name for a load or store that is wider than the name is aligned. Put `.balign` in front of it |
 | `too much of something in this program` | See [limits](compiler.md#limits) |
-| `this is MLIR, only Slarp can be asked about` with a file | `slarp check`, `sigs`, `eval` and `test` read the source |
+| `this is MLIR, only Slarp can be asked about` with a file | `slarp check`, `sigs`, `look`, `eval` and `test` read the source |
+| `nothing here is called` with a pattern | [`slarp look`](start.md#look) wants the full name, or `*` for a part of it. It searches the file and what that includes |
+| `because of this error, some types or what a function reaches can be missing here` | `slarp look` found the definition, but the program has the error above it |
+| `there may be errors in more functions than these` | There were [more than ten](#more-than-one), or the compiler stopped looking |
 | `this crashed` with a step | A bug in Slarp: please keep the program |
 | `cmd: cannot run` with a program | Not there, or not executable |
 | `cmd: command too long`, `cmd: too many arguments` | More than 1 MB of arguments, or 10,000 of them |
@@ -205,11 +338,47 @@ line comes from the back end. That is a bug in Slarp: please keep the program.
 
 ## When it runs
 
-A program that dies from a signal, exit code above 128, hit one of these: an index
-outside an array, no memory left, a bad raw pointer, a stack that ran out by recursion, or a
-division by zero in [safe code](safe-code.md).
-There is no message. Use `assert` to find out where.
+On macOS, Linux and Windows a program says on stderr which of its checks stopped it, and where:
+
+```clojure
+; prices.slarp
+(include "std.slarp")
+
+(defn price [prices i]
+  @(Array.nth prices i))
+(defn test-price [] (= (price &[3 5 8] 7) 8))
+```
+
+```sh
+$ slarp test prices.slarp
+prices.slarp:5: index 7 is outside an array of 3
+test-price: killed by signal 5
+FAILED test-price
+1 of 1 failed
+```
+
+On macOS and Linux it then dies from signal 5: a shell gives exit code 133. That is also so when stderr is closed, or a pipe that nobody reads any more.
+The other reasons are:
+
+- `no memory for 4096 bytes`: `alloc` gave a null pointer.
+- `division by 0`, and `the smallest number divided by -1 is too large`: `/` or `mod` of integers. The second is only
+  for [safe code](safe-code.md). In trusted code nothing looks at that.
+
+The line is where the `Array.nth`, or what else stopped, is written:
+
+- In a generic function or a closure it is the line in there, and not the one that calls it. All types and all calls have that line. To
+  find the caller, `assert` there what you expect.
+- For what a macro made it is the line of the call of the macro.
+- For a function of the library it is a line in `std/`, such as `std/core.slarp:181`.
+- Without a line, it was in code that belongs to no place: a copy with `@`, or `show`, that found no memory.
+
+If a program exports a `write` of its own, that one prints the message on macOS, and on Linux with the C library. If a check stops it too, there is no message.
+
+So an executable has the names of its source files in it, as they were given to `slarp com`.
+
+A program that dies from another signal, any other exit code above 128, says nothing. It followed a bad raw pointer, or its
+stack ran out by recursion.
 
 If a test does not get to its end, [`slarp test`](start.md#the-loop) says how it ended: `test-x: stopped with exit code 1`, as
-after `panic`, or `test-x: killed by signal 5`, which is one of the above. With `cannot start a process` the system is
+after `panic`, or `test-x: killed by signal 5`, below the message of a check. With `cannot start a process` the system is
 out of processes or memory.

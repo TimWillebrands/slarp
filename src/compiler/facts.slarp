@@ -1,0 +1,574 @@
+; What the compiler knows about an error, on the lines below it: the form, the types, the way out.
+(defmodule Facts
+  (use Tables Output Diagnostics Broken Nodes Linker Source Numbers Types Infer.Terms Infer.Functions Expand.State
+       Expand.Names Gen.Data Near Fixes)
+  (private form-stop emit-literal emit-char emit-quoted emit-seq is-own-form
+           form-shape emit-shape applied-self
+           emit-role may-call is-text literal-fits fix-literal fix-number fix-reference fix-lend fix-own note-type-fix fix-nested
+           note-count-fix emit-letters emit-origin is-other-branch)
+
+  ; Everything here works from nodes and types, and only when there is an error: a program that
+  ; compiles pays nothing for it. A fact is a line that starts with two spaces. `in:` is
+  ; for the form, `fix:` for what to write instead. If there is any fact but `in:`,
+  ; `slarp check` leaves out what docs/errors.md says in general.
+
+  ; ---------------------------------------------------------- forms
+
+  ; No form takes more than this many characters. What is deep inside goes first.
+  (def form-room 72)
+  (def part-room 40)
+  (def form-stop 0)
+
+  ; A number with the suffix it needs, as the source has it.
+  (sig emit-literal (Fn [Int] Unit))
+  (defn emit-literal [n]
+    (let [t (Pointer.get node-type n) i 0 len (Pointer.get node-len n) plain (/= t t-f64)]
+      (do (emit-source (value n) len)
+          (while (and (not plain) (< i len))
+            (let [c (Pointer.get src (+ (value n) i))]
+              (do (when (or (= c \.) (or (= c \e) (= c \E))) (set! plain true)) (set! i (+ i 1)))))
+          (when (or (/= t t-f64) (not plain)) (emit (Pointer.get num-suffix t))))))
+
+  (sig emit-char (Fn [Int] Unit))
+  (defn emit-char [c]
+    (cond (= c 32) (emit "\\space")
+          (= c 10) (emit "\\newline")
+          (= c 9) (emit "\\tab")
+          (= c 13) (emit "\\return")
+          (or (< c 32) (> c 126)) (do (emit-int c) (emit "u8"))
+          (do (put \\) (put (Int.to-byte c)))))
+
+  ; A string on one line.
+  (sig emit-quoted (Fn [Int] Unit))
+  (defn emit-quoted [n]
+    (let [i 0]
+      (do (put \")
+          (while (and (< i (Pointer.get node-len n)) (< body-len form-stop))
+            (let [c (Pointer.get src (+ (value n) i))]
+              (do (if (= c \newline) (emit "\\n") (put c)) (set! i (+ i 1)))))
+          (put \"))))
+
+  ; Form n, with only the first word of the lists that are more than `depth` deep in it.
+  (sig emit-node (Fn [Int Int] Unit))
+  (defn emit-node [n depth]
+    (let [k (kind n)]
+      (when (< body-len form-stop)
+        (cond (= k k-int) (emit-int (value n))
+              (= k k-number) (emit-literal n)
+              (= k k-byte) (emit-char (value n))
+              (= k k-str) (emit-quoted n)
+              (= k k-sym) (emit-sym (value n))
+              (= k k-ref) (do (put \&) (emit-node (value n) depth))
+              (= k k-copy) (do (put \@) (emit-node (value n) depth))
+              (= k k-list) (do (put \() (emit-seq (value n) depth) (put \)))
+              (= k k-arr) (do (put \[) (emit-seq (value n) depth) (put \]))
+              ()))))
+
+  (sig emit-seq (Fn [Int Int] Unit))
+  (defn emit-seq [first depth]
+    (let [c first]
+      (if (and (= depth 0) (/= (next first) 0))
+        (do (when (= (kind c) k-sym) (do (emit-sym (value c)) (put \space))) (emit "..."))
+        (while (/= c 0)
+          (do (emit-node c (- depth 1))
+              (set! c (next c))
+              (when (/= c 0) (put \space)))))))
+
+  ; Form n in `room` characters: first without what is deepest in it, and then cut off.
+  (sig emit-form (Fn [Int Int] Unit))
+  (defn emit-form [n room]
+    (let [start body-len depth 5]
+      (do (set! form-stop (+ start (* 2 room)))
+          (emit-node n 1000)
+          (while (and (> (- body-len start) room) (> depth 1))
+            (do (set! depth (- depth 1)) (set! body-len start) (emit-node n depth)))
+          (when (> (- body-len start) room)
+            (do (set! body-len (+ start room))
+                ; not halfway a character of more bytes
+                (while (and (> body-len start) (= (/ (Byte.to-int (Pointer.get body body-len)) 64) 2))
+                  (set! body-len (- body-len 1)))
+                (emit "..."))))))
+
+  ; The innermost list in n that has node x in it. -1 if there is none in between, 0 if x is
+  ; not in n.
+  (sig find-around (Fn [Int Int] Int))
+  (defn find-around [n x]
+    (let [k (kind n) c (value n) found 0]
+      (cond (= n x) -1
+            (or (= k k-ref) (= k k-copy)) (find-around c x)
+            (or (= k k-list) (= k k-arr))
+            (do (while (and (/= c 0) (= found 0)) (do (set! found (find-around c x)) (set! c (next c))))
+                (if (and (= found -1) (= k k-list)) n found))
+            0)))
+
+  ; The top-level form that x is in, or 0.
+  (sig top-around (Fn [Int] Int))
+  (defn top-around [x]
+    (let [f top-first]
+      (do (while (and (/= f 0) (= (find-around f x) 0)) (set! f (next f))) f)))
+
+  ; The list that x is directly in, or 0.
+  (sig form-around (Fn [Int] Int))
+  (defn form-around [x]
+    (let [top (top-around x) found (if (= top 0) 0 (find-around top x))] (if (< found 0) 0 found)))
+
+  ; What the compiler made itself, as (.show x), is nothing to show.
+  (sig is-own-form (Fn [Int] Bool))
+  (defn is-own-form [n]
+    (and (= (kind n) k-list) (and (= (kind (value n)) k-sym) (ns-is-own (value (value n))))))
+
+  ; The form of the error: n, or what it is in if it is no list.
+  (sig note-form (Fn [Int] Unit))
+  (defn note-form [n]
+    (let [form (if (and (= (kind n) k-list) (/= (value n) 0)) n (form-around n))]
+      (do (set! at-node form)
+          (set! at-part 0)
+          (when (and (/= form 0) (not (is-own-form form)))
+            (do (fact "in: ") (emit-form form form-room))))))
+
+  ; A line of the program, as in the error. The library is called std/, wherever it is.
+  (sig emit-place (Fn [Int] Unit))
+  (defn emit-place [line]
+    (let [file (/ line line-base) skip (std-part file)]
+      (if (= skip 0)
+        (emit-line line)
+        (do (emit "std/")
+            (emit-source (+ (Pointer.get file-path file) skip) (- (Pointer.get file-path-len file) skip))
+            (put \:)
+            (emit-int (mod line line-base))))))
+
+  ; ---------------------------------------------------------- what a name is
+
+  ; The type of a built-in function, where a small letter is any type. Empty if s is not one.
+  (sig builtin-type (Fn [Int] (Ptr Byte)))
+  (defn builtin-type [s]
+    (cond (/= (Pointer.get sym-kind s) g-none) ""
+          (or (or (sym-is s "+") (sym-is s "-")) (or (or (sym-is s "*") (sym-is s "/")) (sym-is s "mod"))) "(Fn [a a] a)"
+          (or (or (sym-is s "bit-and") (sym-is s "bit-or")) (sym-is s "bit-xor")) "(Fn [a a] a)"
+          (or (sym-is s "bit-shift-left") (sym-is s "bit-shift-right")) "(Fn [a a] a)"
+          (or (or (sym-is s "=") (sym-is s "/=")) (or (sym-is s "<") (sym-is s "<="))) "(Fn [a a] Bool)"
+          (or (sym-is s ">") (sym-is s ">=")) "(Fn [a a] Bool)"
+          (sym-is s "bit-not") "(Fn [a] a)"
+          (or (sym-is s "and") (sym-is s "or")) "(Fn [Bool Bool] Bool)"
+          (sym-is s "not") "(Fn [Bool] Bool)"
+          (sym-is s "show") "(Fn [(Ref a)] (Array Byte))"
+          (sym-is s "Byte.to-int") "(Fn [Byte] Int)"
+          (sym-is s "Int.to-byte") "(Fn [Int] Byte)"
+          (sym-is s "Array.length") "(Fn [(Ref (Array a))] Int)"
+          (sym-is s "Array.nth") "(Fn [(Ref (Array a)) Int] (Ref a))"
+          (sym-is s "Array.push-back") "(Fn [(Array a) a] (Array a))"
+          (sym-is s "Array.aset") "(Fn [(Array a) Int a] (Array a))"
+          (sym-is s "Array.aset!") "(Fn [(Ref (Array a)) Int a] Unit)"
+          (sym-is s "Array.unsafe-raw") "(Fn [(Ref (Array a))] (Ptr a))"
+          (sym-is s "Pointer.address") "(Fn [(Ptr a)] Int)"
+          (sym-is s "Pointer.add") "(Fn [(Ptr a) Int] (Ptr a))"
+          (or (sym-is s "Pointer.get") (sym-is s "Pointer.get-volatile")) "(Fn [(Ptr a) Int] a)"
+          (or (sym-is s "Pointer.set!") (sym-is s "Pointer.set-volatile!")) "(Fn [(Ptr a) Int a] Unit)"
+          ""))
+
+  ; How to write a form that takes more than values. Empty if s is not one.
+  (sig form-shape (Fn [Int] (Ptr Byte)))
+  (defn form-shape [s]
+    (cond (sym-is s "if") "(if test then else)"
+          (sym-is s "when") "(when test body)"
+          (sym-is s "while") "(while test body)"
+          (sym-is s "let") "(let [name value ...] body)"
+          (sym-is s "fn") "(fn [parameters] body)"
+          (sym-is s "defn") "(defn name [parameters] body)"
+          (sym-is s "do") "(do form ... last)"
+          (sym-is s "cond") "(cond test value ... default)"
+          (sym-is s "match") "(match value (Type.Variant name ...) result ...)"
+          (sym-is s "match-ref") "(match-ref reference (Type.Variant name ...) result ...)"
+          (sym-is s "set!") "(set! name value)"
+          (sym-is s "replace!") "(replace! place value)"
+          (sym-is s "the") "(the type value)"
+          (sym-is s "cast") "(cast type value)"
+          (sym-is s "Pointer.at") "(Pointer.at type address)"
+          (sym-is s "Pointer.of") "(Pointer.of function)"
+          (sym-is s "Pointer.call") "(Pointer.call (Fn [type ...] result) pointer argument ...)"
+          (sym-is s "sig") "(sig name type)"
+          (sym-is s "def") "(def name value)"
+          (sym-is s "register") "(register name type \"linker-name\")"
+          (sym-is s "deftype") "(deftype Name [field type ...]) or (deftype Name Variant (Variant [type ...]) ...)"
+          ""))
+
+  ; A call as the definition f of s has it: (name parameter ...).
+  (sig emit-shape (Fn [Int Int] Unit))
+  (defn emit-shape [s f]
+    (let [params (next (next (value f))) p (if (= (kind params) k-arr) (value params) 0)]
+      (do (put \() (emit-sym s)
+          (while (/= p 0) (do (put \space) (when (= (kind p) k-sym) (emit-sym (value p))) (set! p (next p))))
+          (put \)))))
+
+  ; Definition d as a term, with its own type parameters: (Pair a b).
+  (sig applied-self (Fn [Int] Int))
+  (defn applied-self [d]
+    (let [base ts-count i 0]
+      (if (= (params-of d) 0)
+        d
+        (do (while (< i (params-of d)) (do (ts-push (param-of d i)) (set! i (+ i 1))))
+            (tm-make-applied (ty-kind d) base (ty-arg d))))))
+
+  ; The type of what a deftype provides, with the type parameters of that type. 0 if s is no such thing.
+  (sig member-term (Fn [Int] Int))
+  (defn member-term [s]
+    (let [d (if (= (Pointer.get sym-kind s) g-none) (member-type s) 0)
+          skip (+ (last-dot s) 1) off (+ (Pointer.get sym-off s) skip) len (- (Pointer.get sym-len s) skip)
+          setter (and (> len 4) (source-starts off len "set-"))
+          variant (if (= d 0) -1 (find-variant d off len))
+          field (if (= d 0) -1 (find-field d off len))
+          set (if (and (/= d 0) setter) (find-field d (+ off 4) (- len 4)) -1)
+          set-ref (if (and (/= d 0) (and setter (= (Pointer.get src (+ off (- len 1))) \!)))
+                    (find-field d (+ off 4) (- len 5))
+                    -1)
+          self (if (= d 0) 0 (applied-self d)) base ts-count]
+      (cond (>= variant 0)
+            (let [f (Pointer.get variant-field variant) end (+ f (Pointer.get variant-fields variant))]
+              (do (while (< f end) (do (ts-push (Pointer.get field-type f)) (set! f (+ f 1))))
+                  (tm-make-fn base self)))
+            (>= field 0)
+            (do (ts-push (tm-make ty-ref self)) (tm-make-fn base (tm-make ty-ref (Pointer.get field-type field))))
+            (>= set 0)
+            (do (ts-push self) (ts-push (Pointer.get field-type set)) (tm-make-fn base self))
+            (>= set-ref 0)
+            (do (ts-push (tm-make ty-ref self)) (ts-push (Pointer.get field-type set-ref)) (tm-make-fn base t-unit))
+            0)))
+
+  ; The type of what is called s all over the program, as far as it is known now, or 0.
+  (sig global-term (Fn [Int] Int))
+  (defn global-term [s]
+    (let [i (Pointer.get sym-fn s) k (Pointer.get sym-kind s)]
+      (cond (= k g-none) (member-term s)
+            (or (/= k g-fn) (= i 0)) (Pointer.get sym-type s)
+            (or (= (Pointer.get fn-state i) 0) (Pointer.get fn-lost i)) 0
+            (Pointer.get fn-scheme i))))
+
+  ; What s is: its type, or how to call it. False if that is not known.
+  (sig emit-what (Fn [Int] Bool))
+  (defn emit-what [s]
+    (let [t (global-term s) i (Pointer.get sym-fn s) text (builtin-type s) shape (form-shape s)]
+      (cond (/= t 0) (do (emit-term t) true)
+            (/= (Pointer.get ns-macro s) 0) (do (emit-shape s (Pointer.get ns-macro s)) true)
+            (and (/= i 0) (/= (Pointer.get fn-node i) 0)) (do (emit-shape s (Pointer.get fn-node i)) true)
+            (/= (str-len text) 0) (do (emit text) true)
+            (/= (str-len shape) 0) (do (emit shape) true)
+            false)))
+
+  ; The line where s is defined, that of its sig if it has one. Or 0.
+  (sig defined-line (Fn [Int] Int))
+  (defn defined-line [s]
+    (let [t (if (= (Pointer.get sym-kind s) g-none) (ns-member-of s) -1)]
+      (cond (/= (Pointer.get sym-kind s) g-none) (Pointer.get sym-line s)
+            (/= (Pointer.get ns-macro s) 0) (line-of (Pointer.get ns-macro s))
+            (>= t 0) (line-of (Pointer.get ns-typeform t))
+            0)))
+
+  (sig emit-defined (Fn [Int] Unit))
+  (defn emit-defined [s]
+    (when (/= (defined-line s) 0) (do (emit ", defined at ") (emit-place (defined-line s)))))
+
+  ; ---------------------------------------------------------- the wrong number of arguments
+
+  ; (s (s a b) c), and so on for `got` arguments.
+  (sig fix-nested (Fn [Int Int] Unit))
+  (defn fix-nested [s got]
+    (let [i 1]
+      (do (fact "fix: two at a time: ")
+          (while (< i got) (do (put \() (emit-sym s) (put \space) (set! i (+ i 1))))
+          (put \a)
+          (set! i 1)
+          (while (< i got) (do (put \space) (put (Int.to-byte (+ 97 i))) (put \)) (set! i (+ i 1)))))))
+
+  ; What to do about `got` arguments in form n with head s. Where nesting is not what the
+  ; form would mean, as for a shift, nothing is said.
+  (sig note-count-fix (Fn [Int Int Int] Unit))
+  (defn note-count-fix [n s got]
+    (let [a (next (value n)) b (if (= a 0) 0 (next a)) k (kind b)
+          binds (and (/= a 0) (= (kind (if (sym-is s "defn") b a)) k-arr))]
+      (cond (and (or (or (sym-is s "+") (sym-is s "*")) (or (sym-is s "and") (sym-is s "or"))) (and (> got 2) (< got 9)))
+            (fix-nested s got)
+            (and (sym-is s "-") (= got 1)) (fact "fix: (- 0 a), or (- 0.0 a) for a Float64: the 0 has the type of a")
+            ; b is there twice then, so it cannot be something that has to run once
+            (and (and (cstr-is (builtin-type s) "(Fn [a a] Bool)") (not (sym-is s "/=")))
+                 (and (= got 3) (or (or (= k k-sym) (= k k-int)) (or (= k k-number) (= k k-byte)))))
+            (do (fact "fix: two at a time: (and (") (emit-sym s) (emit " a b) (") (emit-sym s) (emit " b c))"))
+            (and (sym-is s "if") (= got 2)) (fact "fix: say what it is otherwise too, or (when test body) if it gives nothing")
+            (and (sym-is s "if") (> got 3)) (fact "fix: put what belongs together in a (do ...)")
+            (or (and (> got 2) (or (and binds (or (sym-is s "let") (sym-is s "fn"))) (or (sym-is s "when") (sym-is s "while"))))
+                (and binds (and (sym-is s "defn") (> got 3))))
+            (fact "fix: a body is one form: put more of them in a (do ...)")
+            (and binds (and (sym-is s "let") (= got 1))) (fact "fix: the body goes inside the let, after the ]")
+            ())))
+
+  ; Macro m, or a function of the compiler, was called with `got` arguments.
+  (sig note-macro-count (Fn [Int Int] Unit))
+  (defn note-macro-count [m got]
+    (do (fact "wants ") (emit-shape m (Pointer.get ns-macro m)) (emit-defined m)
+        (fact "got ") (emit-int got)))
+
+  ; Form n should have `need` parts after its head. `t` is the type of what is called, or 0 if
+  ; the head says that.
+  (sig note-count (Fn [Int Int Int] Unit))
+  (defn note-count [n need t]
+    (let [head (value n) got (chain-len (next head)) s (if (= (kind head) k-sym) (value head) -1)]
+      (do (note-form n)
+          (set! at-part only-head)
+          (fact "wants ")
+          (emit-int need)
+          (cond (/= t 0) (do (emit ": ") (emit-term t))
+                (< s 0) ()
+                (do (let [mark body-len] (do (emit ": ") (when (not (emit-what s)) (set! body-len mark))))
+                    (emit-defined s)))
+          (fact "got ")
+          (emit-int got)
+          (when (and (by-hand n) (and (>= s 0) (= t 0))) (note-count-fix n s got)))))
+
+  ; ---------------------------------------------------------- a type that does not fit
+
+  ; What a form gives is the last thing in it.
+  (sig tail-of (Fn [Int] Int))
+  (defn tail-of [a]
+    (let [h (if (= (kind a) k-list) (value a) 0) last h]
+      (do (while (/= (next last) 0) (set! last (next last)))
+          (if (or (and (node-is h "do") (/= last h)) (and (node-is h "let") (= (chain-len h) 3)))
+            (tail-of last)
+            a))))
+
+  ; Form a. A name that a macro made says nothing to who called it, so then what it is goes along.
+  (sig emit-origin (Fn [Int] Unit))
+  (defn emit-origin [a]
+    (let [from (if (authored a) 0 (origin-of a))]
+      (do (emit-form a part-room) (when (/= from 0) (do (emit ", which is ") (emit-form from part-room) (put \,))))))
+
+  ; Can x and y be the same type? As unify, but nothing is bound.
+  (sig could-fit (Fn [Int Int] Bool))
+  (defn could-fit [x y]
+    (let [a (tm-find x) b (tm-find y) i 0 k (tm-kind-of a) data (is-data-kind k) ok (= (tm-params a) (tm-params b))]
+      (cond (or (= a b) (or (is-var a) (is-var b))) true
+            (or (and (< a max-types) (< b max-types)) (/= k (tm-kind-of b))) false
+            (= k tk-gen) false
+            (do (while (and ok (< i (tm-params a)))
+                  (do (set! ok (could-fit (tm-param a i) (tm-param b i))) (set! i (+ i 1))))
+                (and ok (if data (= (tm-arg a) (tm-arg b)) (could-fit (tm-arg a) (tm-arg b))))))))
+
+  ; Which part of form n is a? 0 is the head. -1 if it is not one.
+  (sig part-index (Fn [Int Int] Int))
+  (defn part-index [n a]
+    (let [c (value n) i 0]
+      (do (while (and (/= c 0) (/= c a)) (do (set! i (+ i 1)) (set! c (next c))))
+          (if (= c 0) -1 i))))
+
+  ; What part a of form n is for.
+  (sig emit-role (Fn [Int Int Int] Unit))
+  (defn emit-role [n head i]
+    (let [s (if (and (= (kind n) k-list) (= (kind head) k-sym)) (value head) -1)
+          text (if (< s 0) "" (builtin-type s))]
+      (cond (= (kind n) k-arr) (do (emit "element ") (emit-int (+ i 1)) (emit ", and all have the type of the first"))
+            (< s 0) (do (emit "argument ") (emit-int i))
+            (and (is-test head i) (= (str-len text) 0))
+            (do (emit "the test of ") (emit-sym s))
+            (= i 0) (emit "what is called")
+            (or (or (sym-is s "if") (sym-is s "cond")) (or (sym-is s "match") (sym-is s "match-ref")))
+            (do (emit "a branch of ") (emit-sym s) (emit ", and all have one type"))
+            (sym-is s "the") (emit "what `the` gives a type")
+            (sym-is s "set!") (do (emit "the new value of ") (emit-node (next head) 1))
+            (sym-is s "defn")
+            (let [f (value (next head)) i (Pointer.get sym-fn f)]
+              (do (emit "the result of ")
+                  (emit-sym f)
+                  (when (and (/= i 0) (and (Pointer.get fn-sigged i) (/= (Pointer.get sym-line f) 0)))
+                    (do (emit ", with its sig at ") (emit-place (Pointer.get sym-line f))))))
+            (sym-is s "fn") (emit "the result of this fn")
+            (do (emit "argument ") (emit-int i) (emit " of ") (emit-sym s)
+                (cond (or (cstr-is text "(Fn [a a] a)") (cstr-is text "(Fn [a a] Bool)"))
+                      (emit ", which takes two of one type")
+                      (and (or (> (last-dot s) 0) (= (Pointer.get sym-kind s) g-fn)) (= (binder-of n s) 0)) ; a local hides a function
+                      (let [mark body-len]
+                        (do (put \space) (when (not (emit-what s)) (set! body-len mark)) (emit-defined s)))
+                      ())))))
+
+  ; May the code of node n call the function with this name?
+  (sig may-call (Fn [Int (Ptr Byte)] Bool))
+  (defn may-call [n name]
+    (let [s (intern-cstr name) c (context-of n)]
+      (and (= (Pointer.get sym-kind s) g-fn) (may-name s c (is-safe-at n c)))))
+
+  ; Is the number x one of type t?
+  (sig literal-fits (Fn [Int Int] Bool))
+  (defn literal-fits [x t]
+    (let [bits (Pointer.get num-bits t) most (if (signed-int t) (- bits 1) bits)]
+      (cond (floating t) true
+            (< x 0) (and (signed-int t) (or (>= bits 64) (>= x (- 0 (bit-shift-left 1 most)))))
+            (or (>= most 63) (< x (bit-shift-left 1 most))))))
+
+  ; The literal a as a number of type t: 5 is 5u8 or 5.0. Nothing if it is too large for that.
+  (sig fix-literal (Fn [Int Int] Unit))
+  (defn fix-literal [a t]
+    (when (literal-fits (value a) t)
+      (do (fact "fix: ")
+          (emit-int (value a))
+          (when (floating t) (emit ".0"))
+          (when (/= t t-f64) (emit (Pointer.get num-suffix t))))))
+
+  ; Number a of type `got` as a `want`. A literal that would not be the same number after a cast is
+  ; left alone.
+  (sig fix-number (Fn [Int Int Int] Unit))
+  (defn fix-number [a got want]
+    (let [wider (> (Pointer.get num-bits want) (Pointer.get num-bits got))]
+      (cond (= (kind a) k-int) (fix-literal a want)
+            (and (or (= (kind a) k-number) (= (kind a) k-byte))
+                 (not (or (floating want) (and (not (floating got)) (and wider (or (signed-int want) (not (signed-int got))))))))
+            ()
+            (do (fact "fix: (cast ") (emit-term want) (put \space) (emit-form a form-room) (put \))))))
+
+  ; One side is a reference, the other is not.
+  (sig fix-reference (Fn [Int Int Int] Unit))
+  (defn fix-reference [a got want]
+    (if (= (tm-kind-of want) ty-ref)
+      (when (could-fit got (tm-arg want)) (fix-lend a))
+      (when (could-fit (tm-arg got) want) (fix-own a want))))
+
+  ; A reference to a, a t, is wanted. Nothing if that would be gone before it is used.
+  (sig fix-lend (Fn [Int] Unit))
+  (defn fix-lend [a]
+    (when (and (/= a 0) (may-lend a a))
+      (if (= (kind a) k-copy)
+        (do (fact "fix: lend it, without the @: ") (emit-form (value a) form-room))
+        (do (fact "fix: lend it: &") (emit-form a form-room)))))
+
+  ; a is a reference, and the value itself is wanted, a t. A name can be given away if nothing else
+  ; uses it, and be copied if it has no drop function.
+  (sig fix-own (Fn [Int Int] Unit))
+  (defn fix-own [a t]
+    (cond (= a 0) ()
+          (and (= (kind a) k-ref) (or (/= (kind (value a)) k-sym) (may-give (value a) (value (value a)) t)))
+          (do (fact "fix: give it itself, without the &: ") (emit-form (value a) form-room))
+          (and (can-copy t) (or (not (may-borrow t)) (may-pass a (if (= (kind a) k-sym) (value a) -1))))
+          (do (fact "fix: copy it: @") (emit-form a form-room))
+          ()))
+
+  ; Does a form with this head ask if its part i is true? In a cond every other one, but not the last.
+  (sig is-test (Fn [Int Int] Bool))
+  (defn is-test [head i]
+    (or (and (= i 1) (or (or (node-is head "if") (node-is head "when")) (or (node-is head "while") (node-is head "not"))))
+        (or (and (node-is head "cond") (and (= (mod i 2) 1) (/= i (- (chain-len head) 1))))
+            (or (node-is head "and") (node-is head "or")))))
+
+  ; What to write instead of a, if the types say so. A reference on one side only, two
+  ; numbers, and text of C are mistakes with one way out. For the rest there is none to tell.
+  (sig note-type-fix (Fn [Int Int Int Int Bool] Unit))
+  (defn note-type-fix [n a g w test]
+    (let [got (tm-find g) want (tm-find w) text (make-type ty-array t-byte) chars (make-type ty-ptr t-byte)
+          head (if (= (kind n) k-list) (value n) 0)]
+      ; In an instance of a generic function, what helps one type is wrong for another.
+      (cond (or (or (/= cur-inst 0) (= a 0)) (or (is-var got) (or (is-var want) (= got t-unit)))) ()
+            (and (= got (make-type ty-ref chars)) (= (kind a) k-ref)) (note-type-fix n (value a) chars want test)
+            (and (= got chars) (and (or (= want text) (and (= want (make-type ty-ref text)) (stays a -1 true))) (may-call n "String.from-cstr")))
+            (do (fact "fix: ") (when (/= want text) (put \&)) (emit "(String.from-cstr ") (emit-form a form-room) (put \)))
+            (and (or (node-is head "println") (node-is head "print"))
+                 (and (by-hand n) (and (or (= got text) (= got (make-type ty-ref text))) (may-call n "String.print"))))
+            (do (fact "fix: ")
+                (when (node-is head "println") (emit "(do "))
+                (emit "(String.print ") (when (= got text) (put \&)) (emit-form a form-room) (put \))
+                (when (node-is head "println") (emit " (println \"\"))")))
+            (/= (= (tm-kind-of got) ty-ref) (= (tm-kind-of want) ty-ref)) (fix-reference a got want)
+            (and (numeric got) (numeric want))
+            (fix-number a got want)
+            (and test (and (numeric got) (= want t-bool)))
+            (do (fact "fix: (/= ") (emit-form a form-room) (emit (if (floating got) " 0.0" " 0"))
+                (when (and (/= got t-int) (/= got t-f64)) (emit (Pointer.get num-suffix got)))
+                (put \)))
+            ())))
+
+  ; Part i of n is a `got`, and the branches before it are a `want`. Is that what is wrong, because the
+  ; place of n wants what this one is?
+  (sig is-other-branch (Fn [Int Int Int] Bool))
+  (defn is-other-branch [n i got]
+    (let [head (if (= (kind n) k-list) (value n) 0)
+          branch (cond (= head 0) false
+                       (or (node-is head "if") (node-is head "cond")) (not (is-test head i))
+                       (or (node-is head "match") (node-is head "match-ref")) (> i 2)
+                       false)]
+      (and branch (= (fits-at n got) as-given))))
+
+  ; Part a of form n has type `got`, and not `want`.
+  (sig note-mismatch (Fn [Int Int Int Int] Unit))
+  (defn note-mismatch [n a got want]
+    (let [last (tail-of a) i (part-index n a)]
+      (do (note-form n)
+          (when (= n at-node) (set! at-part a))
+          (when (>= i 0)
+            (do (fact "")
+                (emit-origin last)
+                (when (/= (line-of last) (line-of n)) (do (emit " at ") (emit-place (line-of last))))
+                (emit " is ")
+                (emit-role n (value n) i)
+                (note-type-fix n (if (is-other-branch n i got) 0 (place-of last want)) got want (and (= (kind n) k-list) (is-test (value n) i))))))))
+
+  (sig is-text (Fn [Int Int] Bool))
+  (defn is-text [t inner] (let [text (make-type ty-array t-byte)] (or (= t text) (= inner text))))
+
+  ; Part a of form n is a t. It has to be of kind k, or a number if that is 0.
+  (sig note-part (Fn [Int Int Int Int] Unit))
+  (defn note-part [n a t k]
+    (let [got (tm-find t) last (tail-of a) i (part-index n a) head (if (= (kind n) k-list) (value n) 0)
+          inner (if (= (tm-kind-of got) ty-ref) (tm-find (tm-arg got)) 0)]
+      (do (note-form n)
+          (when (= n at-node) (set! at-part a))
+          (when (and (>= i 0) (= (kind n) k-list)) (do (fact "") (emit-origin last) (emit " is ") (emit-role n head i)))
+          (cond (/= cur-inst 0) ()
+                (= (kind n) k-copy)
+                (cond (not (and (by-hand n) (is-single a))) ()
+                      (or (/= (kind a) k-sym) (may-give a (value a) got)) (do (fact "fix: leave out the @: ") (emit-form a form-room))
+                      (can-copy got) (do (fact "fix: copy it: @&") (emit-form a form-room))
+                      ())
+                (or (< i 0) (or (node-is head "replace!") (and (node-is head "cast") (= i 1)))) ()
+                (= k ty-ref)
+                (when (or (node-is head "show") (= (tm-kind-of got) ty-array)) (fix-lend (place-of last (tm-make ty-ref got))))
+                (and (or (node-is head "=") (node-is head "/="))
+                     (and (and (by-hand n) (is-text got inner)) (may-call n "String.=")))
+                (fact (if (node-is head "=") "fix: (String.= a b), with two references to a (Array Byte)"
+                        "fix: (not (String.= a b)), with two references to a (Array Byte)"))
+                (= inner 0) ()
+                (or (and (/= k 0) (= (tm-kind-of inner) k)) (and (= k 0) (or (numeric inner) (= inner t-bool))))
+                (fix-own (place-of last inner) inner)
+                ()))))
+
+  ; Form n calls something of type t, which is no function.
+  (sig note-not-called (Fn [Int Int] Unit))
+  (defn note-not-called [n t]
+    (do (note-form n)
+        (fact "") (emit-form (value n) part-room) (emit " is ") (emit-term t)
+        (when (and (and (by-hand n) (and (is-single (value n)) (= (next (value n)) 0)))
+                   (or (/= (kind (value n)) k-sym) (may-give (value n) (value (value n)) t)))
+          (do (fact "fix: leave out the ( ): ") (emit-form (value n) form-room)))))
+
+  ; ---------------------------------------------------------- types and patterns
+
+  ; (Name a b), as the deftype of definition d has it.
+  (sig note-type-count (Fn [Int Int] Unit))
+  (defn note-type-count [n d]
+    (do (note-form n)
+        (fact "wants ")
+        (emit-int (params-of d))
+        (emit ": ")
+        (emit-term d)
+        (emit-defined (ty-arg d))))
+
+  ; (s a b), a pattern with `count` names.
+  (sig emit-letters (Fn [Int Int] Unit))
+  (defn emit-letters [s count]
+    (let [i 0]
+      (do (put \() (emit-sym s)
+          (while (< i count) (do (put \space) (put (Int.to-byte (+ 97 (mod i 26)))) (set! i (+ i 1))))
+          (put \)))))
+
+  ; The match n of a value of type t has nothing for variant i. That can be private here.
+  (sig note-missing-case (Fn [Int Int Int] Unit))
+  (defn note-missing-case [n t i]
+    (let [s (member-sym (def-of t) (Pointer.get variant-sym i))]
+      (cond (not (by-hand n)) ()
+        (and (< (Pointer.get variant-fields i) 27) (may-member n (def-of t) (Pointer.get variant-sym i)))
+        (do (fact "fix: add ") (emit-letters s (Pointer.get variant-fields i))
+            (emit " and what it gives, or _ and a value for all the rest"))
+        (fact "fix: add _ and a value for all the rest")))))

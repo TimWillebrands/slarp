@@ -1,7 +1,7 @@
 ; Moves and borrows: who owns a value, and what a reference may outlive.
 (defmodule Gen.Ownership
-  (use Tables Output Diagnostics Types Instructions Drops)
-  (private walk seen-by part-walk part-seen-by find-borrow is-part absorb)
+  (use Tables Output Diagnostics Nodes Types Instructions Drops Lifetimes)
+  (private walk seen-by part-walk part-seen-by find-borrow is-part absorb die-borrowed)
 
   ; Which types were seen in the walk at hand. Walks can be inside each other.
   (def walk 0)
@@ -137,36 +137,55 @@
                 (set! i (+ i 1))))
           sum)))
 
+  ; Node n takes local e away, from which something borrows.
+  (sig die-borrowed (Fn [Int Int] Unit))
+  (defn die-borrowed [e n]
+    (do (error-begin (line-of n))
+        (emit "still borrowed: ") (emit-sym (Pointer.get env-sym e))
+        (note-borrowed e n)
+        (error-end)))
+
   ; Local e is about to lose its value: no live reference may point into it. What
   ; was moved out of a local is no longer its concern. What a reference points to
   ; borrows only from what is still in another local, so that needs no check here.
   ; If it was moved in one branch only, the other still drops it, see env-kept.
   (sig check-unborrowed (Fn [Int Int] Unit))
-  (defn check-unborrowed [e line]
+  (defn check-unborrowed [e n]
     (let [i 0]
       (do
         (while (< i env-count)
           (do (when (and (or (not (Pointer.get env-moved i)) (Pointer.get env-kept i))
                          (and (<= (Pointer.get env-lo i) e) (>= (Pointer.get env-hi i) e)))
-                (die-sym line "still borrowed" (Pointer.get env-sym e)))
+                (die-borrowed e n))
               (set! i (+ i 1))))
         (set! i 0)
         (while (< i arg-count)
           (let [v (Pointer.get arg-val i)]
             (do (when (and (<= (Pointer.get val-lo v) e) (>= (Pointer.get val-hi v) e))
-                  (die-sym line "still borrowed" (Pointer.get env-sym e)))
+                  (die-borrowed e n))
                 (set! i (+ i 1))))))))
 
   (sig check-unmoved (Fn [Int Int] Unit))
-  (defn check-unmoved [e line]
+  (defn check-unmoved [e n]
     (when (Pointer.get env-moved e)
-      (die-sym line "used after move" (Pointer.get env-sym e))))
+      (do (error-begin (line-of n))
+          (emit "used after move: ") (emit-sym (Pointer.get env-sym e))
+          (note-moved e n)
+          (error-end))))
 
-  ; Leave a scope with result v: drop every local from index `depth` on.
+  ; What form n gives, v, borrows from local e, which ends there.
+  (sig die-outlives (Fn [Int Int Int] Unit))
+  (defn die-outlives [e n v]
+    (do (error-begin (line-of n))
+        (emit "reference outlives the value it borrows")
+        (note-outlives e n (type-of v))
+        (error-end)))
+
+  ; Leave a scope, form n, with result v: drop every local from index `depth` on.
   (sig scope-end (Fn [Int Int Int] Unit))
-  (defn scope-end [depth v line]
+  (defn scope-end [depth v n]
     (do (when (>= (Pointer.get val-hi v) depth)
-          (die line "reference outlives the value it borrows"))
+          (die-outlives (Pointer.get val-hi v) n v))
         (while (> env-count depth)
           (do (set! env-count (- env-count 1))
               (emit-drop (Pointer.get env-val env-count) (Pointer.get env-type env-count))))))
@@ -180,6 +199,7 @@
           (while (< i env-count)
             (do (Pointer.set! snap (+ snap-top i) (Pointer.get env-moved i))
                 (Pointer.set! snap-kept (+ snap-top i) (Pointer.get env-kept i))
+                (Pointer.set! snap-at (+ snap-top i) (Pointer.get env-moved-at i))
                 (set! i (+ i 1))))
           (set! snap-top (+ snap-top env-count)))))
 
@@ -187,9 +207,11 @@
   (defn moves-swap []
     (let [i 0 base (- snap-top env-count)]
       (while (< i env-count)
-        (let [saved (Pointer.get snap (+ base i)) kept (Pointer.get snap-kept (+ base i))]
+        (let [saved (Pointer.get snap (+ base i)) kept (Pointer.get snap-kept (+ base i)) at (Pointer.get snap-at (+ base i))]
           (do (Pointer.set! snap (+ base i) (Pointer.get env-moved i))
               (Pointer.set! snap-kept (+ base i) (Pointer.get env-kept i))
+              (Pointer.set! snap-at (+ base i) (Pointer.get env-moved-at i))
+              (Pointer.set! env-moved-at i at)
               (Pointer.set! env-kept i kept)
               (Pointer.set! env-moved i saved)
               (set! i (+ i 1)))))))
@@ -203,21 +225,28 @@
                           (and (/= (Pointer.get snap (+ snap-top i)) (Pointer.get env-moved i))
                                (/= (find-owned (Pointer.get env-type i) a-look) 0)))
                   (Pointer.set! env-kept i true))
+                (when (and (Pointer.get snap (+ snap-top i)) (not (Pointer.get env-moved i)))
+                  (Pointer.set! env-moved-at i (Pointer.get snap-at (+ snap-top i))))
                 (when (Pointer.get snap (+ snap-top i)) (Pointer.set! env-moved i true))
                 (set! i (+ i 1)))))))
 
   ; A loop runs again, so it cannot leave an outer local moved.
   (sig check-loop-moves (Fn [Int] Unit))
-  (defn check-loop-moves [line]
+  (defn check-loop-moves [n]
     (let [i 0 base (- snap-top env-count)]
       (while (< i env-count)
         (do (when (and (Pointer.get env-moved i) (not (Pointer.get snap (+ base i))))
-              (die-sym line "moved in a loop" (Pointer.get env-sym i)))
+              (do (error-begin (line-of n))
+                  (emit "moved in a loop: ") (emit-sym (Pointer.get env-sym i))
+                  (note-moved i n)
+                  (error-end)))
             (set! i (+ i 1))))))
 
-  (sig push-arg (Fn [Int] Int))
-  (defn push-arg [v]
+  ; v, which node n made, waits for the rest of a form.
+  (sig push-arg (Fn [Int Int] Int))
+  (defn push-arg [v n]
     (do (check-room arg-count max-env)
         (Pointer.set! arg-val arg-count v)
+        (Pointer.set! arg-at arg-count n)
         (set! arg-count (+ arg-count 1))
         v)))

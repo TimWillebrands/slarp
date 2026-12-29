@@ -14,7 +14,7 @@ command around them. No other program takes part, and nothing of LLVM: only the 
 | `slarp x.slarp` | The back end, in a process of its own. Then `os_run` of the runtime starts what it made | A running program |
 | `slarp com x.slarp` | The back end | An executable, for `--target pi4` [an image](freestanding.md#an-image), or with `--library` [a shared library](c.md#make-a-shared-library) |
 | `slarp asm x.slarp` | The back end | Text for [an assembler](c.md#use-it-from-c) |
-| `slarp check x.slarp`, `slarp sigs x.slarp` | Only the front end | [The errors, or the types](#check-sigs-eval-and-test) |
+| `slarp check x.slarp`, `slarp sigs x.slarp`, `slarp look x.slarp main` | Only the front end | [The errors, the types, or definitions](#check-sigs-look-eval-and-test) |
 
 To see what happens in between, start with `slarp mlir x.slarp`. `slarp com x.mlir` takes it
 from there.
@@ -97,17 +97,28 @@ fit in an instruction, which registers there are, and which of those a call chan
 | `libc` | Only how a program starts with the C library of Linux. It takes the place of `linux` for a program that [needs more of C](c.md#where-c-functions-come-from) |
 | `linux-x64`, `libc-x64` | The same two for an x86-64, whose kernel has other numbers for its calls. What they share with `linux` is in `linux-calls` |
 | `macos` | How a script starts. The rest is in the C library of macOS |
-| `macos-x64` | Only the name of the system |
+| `macos-x64` | Only the name of the system, and `stopped` |
 | `windows-x64` | How a program starts on Windows |
 | `windows-calls` | What has another name in the C library of Windows than elsewhere |
-| `library` | For a [shared library](c.md#make-a-shared-library) on Linux and macOS: nothing but `wide`, as the C library is there already |
+| `library` | For a [shared library](c.md#make-a-shared-library) on Linux and macOS: nothing but `wide` and `stopped`, as the C library is there already |
 | `slarpos` | The same C functions, made of calls of SlarpOS |
 | `wasm` | An allocator that lets the memory grow. The host has the rest |
 | `pi4` | Nothing but `wide` |
+| `stopped`, `stopped-in-c` | For macOS, Linux and Windows: the message of a program that one of its checks stops. The second is for who has the C library to write it |
 | `c`, `memory`, `wide` | What the others share: C functions that need no system, an allocator, and the large numbers that `show` of a float counts in |
 
 A new C function in `std/` also has to go in `linux-calls` and `slarpos`. Without the first, every program that uses it gets the C library of Linux. If Windows has it
 by another name, put that in `windows-calls`.
+
+### A check that stops the program
+
+`emit-trap` in `Gen.Instructions` writes two instructions: a call of `.trap<why>` with two numbers and the line, and the trap itself. `Native.Reader`
+makes them one, `Op.stop` with a list. So it is no call for the function around it, which keeps nothing in memory for it, and that code comes after the
+rest of the function. The way on costs what it did without a message. For a target that says nothing, `Image.says-why`, the reader leaves the call out.
+On an x86-64 `EmitX64.call-to-stop` first makes the stack ready for a call, as such a function may not have done that.
+
+A table from the address of each trap to its line would be smaller. But then a handler for signals has to find the numbers in the registers, with a
+layout of its own for each system, and every program has to install it when it starts.
 
 ## Where things are
 
@@ -119,8 +130,15 @@ Each part is a [module](modules.md) with a file of its own in `src/compiler/`.
 | `Tables` | [`tables.slarp`](../src/compiler/tables.slarp) | The tables that all of the compiler shares, and their limits |
 | `Output` | [`output.slarp`](../src/compiler/output.slarp) | What the compiler writes: the buffer for the MLIR, and a message when it cannot go on |
 | `Diagnostics` | [`diagnostics.slarp`](../src/compiler/diagnostics.slarp) | The error that the compiler stops with: where it is, and what led to it |
+| `Broken` | [`broken.slarp`](../src/compiler/broken.slarp) | The functions that have an error, when the program is compiled [again without them](#more-errors-inside) |
+| `Blame` | [`blame.slarp`](../src/compiler/blame.slarp) | What else an error can be the fault of than the function that it is in |
+| `Facts` | [`facts.slarp`](../src/compiler/facts.slarp) | What the compiler knows about an error, on the lines below it: the form, the types, the way out |
+| `Fixes` | [`fixes.slarp`](../src/compiler/fixes.slarp) | Would it work? What `Facts`, `Gen.Lifetimes` and `Holes` ask before they say what to write instead |
+| `Near` | [`near.slarp`](../src/compiler/near.slarp) | Which names are like one that means nothing, or like what is missing |
+| `Holes` | [`holes.slarp`](../src/compiler/holes.slarp) | Holes: a `?` where an expression goes. The program does not compile, but says what fits there |
 | `Nodes` | [`nodes.slarp`](../src/compiler/nodes.slarp) | The forms of the program as the reader left them, and the names in it |
 | `Reader` | [`reader.slarp`](../src/compiler/reader.slarp) | Text becomes nodes |
+| `Brackets` | [`brackets.slarp`](../src/compiler/brackets.slarp) | Where the brackets and the indentation disagree, for the hint below an error about a bracket |
 | `Numbers` | [`numbers.slarp`](../src/compiler/numbers.slarp) | Numeric types and literals |
 | `Source` | [`source.slarp`](../src/compiler/source.slarp) | The files of a program: the one on stdin, and what it includes |
 | `Types` | [`types.slarp`](../src/compiler/types.slarp) | Types: what they are made of, how they are written and how MLIR spells them |
@@ -142,6 +160,7 @@ Each part is a [module](modules.md) with a file of its own in `src/compiler/`.
 | `Gen.Instructions` | [`gen/instructions.slarp`](../src/compiler/gen/instructions.slarp) | The MLIR instructions that the rest of gen is made of |
 | `Gen.Scope` | [`gen/scope.slarp`](../src/compiler/gen/scope.slarp) | The locals that are in scope |
 | `Gen.Ownership` | [`gen/ownership.slarp`](../src/compiler/gen/ownership.slarp) | Moves and borrows: who owns a value, and what a reference may outlive |
+| `Gen.Lifetimes` | [`gen/lifetimes.slarp`](../src/compiler/gen/lifetimes.slarp) | Where a local was bound, moved and lent: for the errors about ownership, and for nothing else |
 | `Gen.Drops` | [`gen/drops.slarp`](../src/compiler/gen/drops.slarp) | Drop functions: which type has one, what may not be copied, and the call |
 | `Gen.Expressions` | [`gen/expressions.slarp`](../src/compiler/gen/expressions.slarp) | Code for expressions: checks types and ownership, and writes MLIR |
 | `Gen.Arrays` | [`gen/arrays.slarp`](../src/compiler/gen/arrays.slarp) | Code for arrays |
@@ -153,11 +172,13 @@ Each part is a [module](modules.md) with a file of its own in `src/compiler/`.
 | `Gen.Instances` | [`gen/instances.slarp`](../src/compiler/gen/instances.slarp) | A generic function, once for each type it is used with |
 | `Gen.Helpers` | [`gen/helpers.slarp`](../src/compiler/gen/helpers.slarp) | The functions that the compiler writes itself: drop, copy, and the strings |
 | `Gen.Show` | [`gen/show.slarp`](../src/compiler/gen/show.slarp) | The same for `show`: what a value of each type looks like |
+| `Gen.Verdict` | [`gen/verdict.slarp`](../src/compiler/gen/verdict.slarp) | What a test that fails says about its comparison |
 | `Declare` | [`declare.slarp`](../src/compiler/declare.slarp) | The top-level forms: types, globals and signatures |
 | `Settle` | [`settle.slarp`](../src/compiler/settle.slarp) | Give every type that is used its fields and layout, and generate each function |
 | `Linker` | [`linker.slarp`](../src/compiler/linker.slarp) | The names that the linker sees: what is registered, and what is exported |
 | `Ask` | [`ask.slarp`](../src/compiler/ask.slarp) | The value of an expression, or a run of the tests: the same program with another `main` |
 | `Sigs` | [`sigs.slarp`](../src/compiler/sigs.slarp) | What a file defines, with the types |
+| `Look` | [`look.slarp`](../src/compiler/look.slarp) | Definitions by name: what they are, where they are, and what they reach |
 
 Every file starts the same way:
 
@@ -211,21 +232,107 @@ until there are no new ones. A program without `show` has none of this in its ML
 - The digits of a float are worked out exactly, in integers of 1152 bits. So that needs no table of
   powers and no C function. The code for it is only there if the program shows a float.
 
-## Check, sigs, eval and test
+## Errors, inside
+
+An error is one line, and below it the [facts](errors.md#what-the-compiler-knows). `error-begin` starts the message in the
+body buffer, `fact` starts a line below the first, and `error-done` completes it. Only `error-stop` writes it and
+ends the process.
+
+- What reports an error gets the node that is wrong, not its line: `die-in`, `die-count`, `die-part`, and `expect v t n a` for part
+  `a` of form `n`. Inference has the same with `ifail` in front. It keeps its error if `gen` may find
+  a better one, with the facts that were true at that moment.
+- A program that compiles pays for none of this. The exception is `Gen.Lifetimes`: it writes down where each local was bound and
+  moved, and which value made it borrow from what, as that is too late to find out afterwards.
+- Suggest no name without `may-name`. It keeps out what is private there, what safe code cannot use, and what a macro made.
+- A fact is true, and a `fix:` or `fits:` works when somebody does it. If that is not sure, say nothing. `could-fit` compares two types
+  without binding a variable. The rest is for `Fixes`: `can-copy` for a `@`, `may-lend` for a `&`, `may-give` for a name
+  by itself. It goes by the forms, after the expander.
+- Before you write a `fix:`, ask two things. Does this place want this type? An error about ownership can come before one in the
+  types of the same function, which waits in `deferred`. The missing `&` is then the cause of both, so `wanted-at` says if
+  the place wants the value, a reference, or if that is unknown. And did the author write this? `authored` says so for a form with all that
+  is in it, and `by-hand` for the form alone. `place-of` goes from a name in a template to what the author gave to the macro.
+- All errors of inference are in one function, `mistake`, and the `ifail` functions are short ways to call it. Inference is as deep as the calls
+  of the program, and what the back end inlines into `infer` and what that calls takes room on the stack at every step.
+  So keep what is rare out of these, as `max-infer-depth` has to fit in 8 MB. The test `deep calls that fit` notices.
+- Inference takes a hole for a value of a new type variable. From the first hole on, `define-top` generates nothing, but infers the
+  rest. Then `check-holes` knows all there is to know about the type, and stops. The function with the hole is then broken as any other.
+
+## More errors, inside
+
+An error ends the process, and all tables with it. So [`Rounds`](../src/rounds.slarp), in the `slarp` command, compiles the program again for the
+next one: each round is a process of its own, and gets the functions that had an error in the rounds before. The last round finds nothing new.
+A program without errors takes one round, so it does not pay for this.
+
+- With `Broken.telling`, `error-stop` writes a line for `Rounds` in front of the error: a 0 byte, which of the top-level forms it is in, the node of
+  that, how it goes on, and what the error can be the fault of. The forms are counted after **Flatten**, which gives the same ones each round.
+- How it goes on: `goes-on` without that form, `ends` if the program cannot do without it, or `ends-apart` if no functions were being looked at.
+- Set `Broken.at-form` where you start on a form, before the first check of it, and 0 where an error is about more than one. 0 ends the run. A check that
+  comes later, about a copy or `main`, has to set it again. If it is still that of the caller, the caller gets the error, and loses its own.
+- An error in an instance of a function of the library is one of the function of the program that asked for it: `Blame.culprit` goes up from there.
+- **A broken function** loses its body before **Walk**, so nothing in it is looked at. With a `sig` it keeps its type. Without one it is in
+  `fn-lost`, and every use of it gets a new type variable.
+- **Unsure** is a function whose type or body has such a variable in it: `fn-unsure`. It is inferred, as an error that is there with a variable is there with
+  any type. It is not generated, as `gen` wants to know all types. So its errors about ownership wait for the next run. A new check
+  that needs the type of a function has to leave these out.
+- **Blame.** A function without a `sig` can be wrong and still have a type. Then the errors are in its callers. So each error comes with the
+  functions without a `sig`, and the macros, that its types can come from. `Rounds.hide` shows one error for each of those, and none if that
+  function has an error itself. `Blame` looks at the forms only, and names too many if in doubt.
+- **How it is written, or a type.** `die-in` and `ifail` are for a form that is wrong whatever the types are, and blame nobody. Use `die-use` or
+  `ifail-use` if a type in it is wrong. An error about a local that was moved or borrowed, or about the type of a function as a whole, sets `at-name`. One that
+  only knows its line sets `at-line`.
+- **The first error** that the first round finds is always shown. It is the one that there would be without all this.
+- **What is not looked at.** `Broken.skip` is for a function that is left out without an error of its own. `missed-instances` asks if a function that had
+  one can have asked for an instance, and `lacks-alloc` if there would have been an error about `alloc`. Then the last round exits with `round-partly` and not `round-done`,
+  and `Rounds.more` makes the line that there may be more errors. It is there too if an error was hidden, or ended the run.
+- After an error `compile` stops before it writes the helpers, as a function that is left out may have asked for `alloc`.
+
+If you add a check, ask of every error: can this follow from a mistake in another function? Then it needs one of these. To find out, break one function
+at a time in a large program: each should give one error. Then break several. Each function that has an error alone has one in the list, or the line
+about more errors is there.
+
+Two other ways were left out. To go on in the same process, every check needs a value for what went wrong, in about 190 places that now never
+return, and the tables have to be right again after half a function. A process for each function costs time for programs without errors, and cannot share
+which instances and strings there are.
+
+SlarpOS has no `fork`, and starts the front end as a program of its own. It does not set `telling`, and has the first error only. So has a source that
+cannot be read twice, such as a pipe, with the line about more errors.
+
+## Check, sigs, look, eval and test
 
 For these commands, `slarp` sets `Ask.asked` before it calls `compile`. Without that, the compiler adds none of what follows
 to the MLIR.
 
-- `check` is the compiler with its output thrown away. The cause and the fix come from
-  [`src/explain.slarp`](../src/explain.slarp), which looks the message up in the tables of `docs/errors.md`, next to `slarp`.
+- `check` is the compiler with its output thrown away. If the compiler wrote no more below an error than the form, the cause and the
+  fix come from [`src/explain.slarp`](../src/explain.slarp), which looks the message up in the tables of `docs/errors.md`, next to `slarp`.
   `./nob.slarp docs-test` checks that it finds every message there.
 - `sigs` writes the output of `emit-sigs` instead of the MLIR, when everything has been checked.
+- `look` does the same with `Look.look`, which finds names in what the expander leaves.
+- If `look` fails, `slarp` compiles once more, with `Ask.again`. `Source` then puts `std.slarp` in front of a program that has none.
+  `sigs` only gets that second try if the first error can come from what is missing: `is-part` in [`src/slarp.slarp`](../src/slarp.slarp). If the second one
+  fails too, `sigs` shows the first error, so that it never says anything else than `check`.
+- `look` reads what is in `include-safe` as trusted code, as it is no check: `minds-safety`. All else, `sigs` too, minds which code is safe.
+- If `look` fails again, `error-end` calls it all the same, once all definitions are known (`ns-final`). It takes a type from inference
+  if that is done, and otherwise from the source. `Ask.expanded` says whether every name was written in full. Without
+  that it says nothing about what a function reaches.
+- For what a function reaches, `look` follows the same table of names as `check-outside`, from [the expander](#modules-and-macros-inside). `note-used` only fills that
+  table for safe code and for `look`, so other programs do not pay for it. `check-outside` itself does not run without safe code. It could not answer this either: it
+  stops at what is offered, and does not say which C function it found. What the parameters can bring along comes from the types: `is-given`.
+- For raw memory, `Look.find-raw` keeps a mask for each function: a bit for each parameter that it only reads as a C string, and `all-raw` for anything
+  else that goes through a pointer. Every `Pointer.get` and `Pointer.set!` counts, unless `is-inside` sees a `static` with a number as index. `read-before` lists
+  the functions of the library that were read by hand. A new one that uses a pointer is raw memory, until someone adds it there. A new
+  built-in form that follows a pointer has to be in `name-use`.
 - `eval` and `test` add a function `.main` to the program. `add-asked` does that after the expander, so that the forms are
   known and flat.
   - `is-main` says that the system calls `.main`. The `main` of the program is then a function like any other.
   - `Ask` also adds what `.main` needs, written in Slarp, because the program may not include the library.
   - No program can use a name with a dot in front: `ns-meaning` only takes one from a node in `own-ctx`, which `Ask` gives to
     the names it writes. So safe code cannot call `.fork`.
+  - `Gen.Verdict` looks where a comparison that is false makes the test false. There it adds code for that case only, which uses the values that were
+    compared. So each is worked out once, and inference and the messages of the compiler are those of the same program without tests.
+  - It writes that text itself, with functions of `add-tests` such as `.words`: the `alloc` of the program may count, fail or not be there. The `show` of the
+    program writes to an array. With the address of `.here` instead of one, `.show.byte` gives each byte to `.said`, which cuts the value off and
+    takes care of what a terminal obeys. After that `.going` is false, and no `.show` starts on another part. So a large value costs little, although an array is still walked to its end.
+  - All of this is behind `.telling`, with the number of the test: a test that another one calls builds nothing.
   - A test reports how it went on a socket that the tests share, because the test itself decides its exit code.
 - Two forms only mean something in there. `(.show x)` is a `show` that takes `x`, whatever its type. `(.test ...)`
   becomes its argument if inference finds that the test gives a `Bool`, and nothing otherwise: see `settle-test`.
@@ -251,6 +358,9 @@ if it had been written out by hand: `tests/run.slarp` compares the two.
 For every name, the compiler keeps where it was written (`node-ctx`) and by whom (`node-mark`): the
 program, or one expansion of a macro. A name is looked up where it was written, so a template keeps
 its meaning where the macro is called, private names included.
+
+A list, a `&` or a `@` has no name to look up. For those there is `node-made`: a macro made it while it ran (`now-made`). Only
+errors use that, to tell what the author wrote.
 
 A local binds only the names of its own writer. So does a definition, and `ns-own` looks for that
 before anything else: the nearest that the same expansion defined, or else, for a macro that a macro
@@ -280,7 +390,7 @@ order. `Expand.Guard` then checks at three moments:
 - During the walk, `check-name` and `check-set` look at what its names mean.
 - After the walk, `check-forms` looks at the program that comes out.
 
-The steps after that treat safe code as any other, except that `gen-arith` makes a bad division in it stop the program.
+The steps after that treat safe code as any other, except that `gen-arith` makes the smallest number divided by -1 stop the program in it. A division by 0 does that in all code.
 
 What safe code can do outside the program does not come from a list of names. During the walk, `note-used` writes down every name that is not
 a local, with the top-level form it ends up in. Then `check-outside` marks what reaches C, the machine, or a value that only a sealed

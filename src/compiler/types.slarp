@@ -1,6 +1,6 @@
 ; Types: what they are made of, how they are written and how MLIR spells them.
 (defmodule Types
-  (use Tables Output Diagnostics Nodes Numbers Infer.Terms Infer.Syntax Gen.Layout Gen.Drops Settle)
+  (use Tables Output Diagnostics Facts Near Nodes Numbers Infer.Terms Infer.Syntax Gen.Layout Gen.Drops Settle)
   (private is-applied parse-fn-type parse-data-type parse-element)
 
   (sig ty-kind (Fn [Int] Int))
@@ -105,10 +105,10 @@
   (sig parse-fn-type (Fn [Int] Int))
   (defn parse-fn-type [n]
     (let [args (next (value n)) p (value args) base ts-count]
-      (do (when (/= (kind args) k-arr) (die (line-of n) "expected (Fn [args] ret)"))
+      (do (when (/= (kind args) k-arr) (die-in n "expected (Fn [args] ret)"))
           (while (/= p 0)
             (let [t (parse-type p)]
-              (do (when (= t t-unit) (die (line-of n) "bad type"))
+              (do (when (= t t-unit) (die-in n "bad type"))
                   (ts-push t)
                   (set! p (next p)))))
           (tm-make-fn base (parse-type (next args))))))
@@ -133,7 +133,9 @@
   (defn parse-data-type [n d]
     (let [a (type-args n) base ts-count]
       (do (when (not (type-args-fit n d))
-            (die-sym (line-of n) "wrong number of type arguments" (ty-arg d)))
+            (do (error-begin (line-of n))
+                (emit "wrong number of type arguments: ") (emit-sym (ty-arg d)) (note-type-count n d)
+                (error-end)))
           (while (/= a 0) (do (ts-push (parse-pointee a)) (set! a (next a))))
           (set! inf-line (line-of n))
           (if (= ts-count base) d (tm-make-applied (ty-kind d) base (ty-arg d))))))
@@ -152,13 +154,13 @@
           (/= (named-type n) 0) (parse-data-type n (named-type n))
           (and (= (kind n) k-sym) (>= (scoped-type n) 0))
           (scoped-type n)
-          (do (die (line-of n) "bad type") 0)))
+          (do (die-no-type n) 0)))
 
   ; Storage cannot hold Unit.
   (sig parse-element (Fn [Int] Int))
   (defn parse-element [n]
     (let [t (parse-type n)]
-      (do (when (= t t-unit) (die (line-of n) "bad type"))
+      (do (when (= t t-unit) (die-in n "bad type"))
           t)))
 
   ; Nobody knows what raw memory borrows from, so it cannot hold references. A type
@@ -166,7 +168,7 @@
   (sig parse-pointee (Fn [Int] Int))
   (defn parse-pointee [n]
     (let [t (parse-element n)]
-      (do (when (is-ref t) (die (line-of n) "bad type"))
+      (do (when (is-ref t) (die-in n "bad type"))
           t)))
 
   (sig type-of (Fn [Int] Int))
@@ -176,16 +178,45 @@
   (defn die-type [line msg t]
     (do (error-begin line) (emit msg) (emit-term t) (error-end)))
 
-  (sig expect (Fn [Int Int Int] Unit))
-  (defn expect [v t line]
+  (sig die-type-in (Fn [Int (Ptr Byte) Int] Unit))
+  (defn die-type-in [n msg t]
+    (do (error-begin (line-of n)) (emit msg) (emit-term t) (note-form n) (error-end)))
+
+  ; Part a of form n is a t. It has to be of kind k, or a number if that is 0.
+  (sig die-part (Fn [Int (Ptr Byte) Int Int Int] Unit))
+  (defn die-part [n msg t a k]
+    (do (error-begin (line-of n)) (emit msg) (emit-term t) (note-part n a t k) (error-end)))
+
+  ; Nothing is called s, in node n. `place` is what it was for, see note-near.
+  (sig die-unknown (Fn [Int (Ptr Byte) Int Int] Unit))
+  (defn die-unknown [n msg s place]
+    (do (error-begin (line-of n)) (emit msg) (emit ": ") (emit-sym s)
+        (note-form n) (note-near n s place true) (error-end)))
+
+  ; n is no type.
+  (sig die-no-type (Fn [Int] Unit))
+  (defn die-no-type [n]
+    (do (error-begin (line-of n)) (emit "bad type") (note-no-type n) (error-end)))
+
+  ; v, which part a of form n made, has to be a t.
+  (sig expect (Fn [Int Int Int Int] Unit))
+  (defn expect [v t n a]
     (when (/= (type-of v) t)
-      (do (error-begin line)
+      (do (error-begin (line-of n))
           (emit "expected ") (emit-term t)
           (emit ", got ") (emit-term (type-of v))
+          (note-mismatch n a (type-of v) t)
           (error-end))))
+
+  (sig die-count (Fn [Int Int] Unit))
+  (defn die-count [n k]
+    (do (error-begin (line-of n))
+        (emit "wrong number of arguments: ") (emit-sym (value (value n)))
+        (note-count n k 0)
+        (error-end)))
 
   ; Check that list n has k arguments after its head.
   (sig arity (Fn [Int Int] Unit))
   (defn arity [n k]
     (when (/= (chain-len (next (value n))) k)
-      (die-sym (line-of n) "wrong number of arguments" (value (value n))))))
+      (die-count n k))))

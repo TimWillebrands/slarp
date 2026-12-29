@@ -1,9 +1,9 @@
 ; The files of a program: the one on stdin, and what it includes.
 (defmodule Source
-  (use Tables Output Diagnostics Nodes Reader Linker Expand.Guard)
+  (use Tables Output Diagnostics Nodes Reader Linker Expand.Guard Expand.Survey Ask)
   (private sys-open sys-getenv text-read dir-len
            is-absolute parent-len path-beside path-in-std find-file include-file include-path
-           include read-top read-safe-files)
+           include read-top read-safe-files has-library clashes add-library)
 
   (sig read-source (Fn [] Unit))
   (defn read-source []
@@ -85,6 +85,15 @@
       (while (/= (Pointer.get s i) (Int.to-byte 0))
         (do (text-put (Pointer.get s i)) (set! i (+ i 1))))))
 
+  ; The path of a file for a program to keep. What is in the standard library is std/..., wherever that is.
+  (sig text-file (Fn [Int] Unit))
+  (defn text-file [file]
+    (let [std (sys-getenv "SLARP_STD") n (str-len std) path (Pointer.get file-path file) len (Pointer.get file-path-len file)]
+      (cond (= len 0) (text-cstr "<stdin>")
+            (and (> len n) (and (= (Pointer.get src (+ path n)) \/) (source-starts path len std)))
+            (do (text-cstr "std") (text-source (+ path n) (- len n)))
+            (text-source path len))))
+
   ; Append all of a file. False when it cannot be read, as for a directory.
   (sig text-read (Fn [Int] Bool))
   (defn text-read [fd]
@@ -141,6 +150,15 @@
       (do (when (not (is-absolute name)) (do (text-cstr (sys-getenv "SLARP_STD")) (text-put \/)))
           (text-source (value name) (Pointer.get node-len name))
           off)))
+
+  ; How much of the path of this file is the way to the standard library. 0 if it is not in there.
+  (sig std-part (Fn [Int] Int))
+  (defn std-part [file]
+    (let [std (sys-getenv "SLARP_STD") len (str-len std) off (Pointer.get file-path file)]
+      (if (and (> (Pointer.get file-path-len file) len)
+               (and (same-bytes std (Pointer.add src off) len) (= (Pointer.get src (+ off len)) \/)))
+        (+ len 1)
+        0)))
 
   ; File with this path, or -1. Paths are compared as written, not resolved.
   (sig find-file (Fn [Int Int] Int))
@@ -234,13 +252,53 @@
           (let [after (next f)]
             (do (if (= before 0) (set! top-first 0) (Pointer.set! node-next before 0))
                 (set! top-last before)
-                (set! now-safe true)
+                (set! now-safe (minds-safety))
                 (include f)
                 (set! now-safe false)
                 (if (= top-last 0) (set! top-first after) (Pointer.set! node-next top-last after))
                 ; what was read may have such forms too
                 (set! f (if (= before 0) top-first (next before)))))
           (do (set! before f) (set! f (next f)))))))
+
+  ; Did the program read the library? Only with core.slarp it brings its own allocator.
+  (sig has-library (Fn [] Bool))
+  (defn has-library []
+    (let [i 1 found false]
+      (do (while (and (< i file-count) (not found))
+            (let [end (+ (Pointer.get file-path i) (Pointer.get file-path-len i))]
+              (do (when (>= (Pointer.get file-path-len i) 11)
+                    (set! found (or (source-is (- end 10) 10 "/std.slarp") (source-is (- end 11) 11 "/core.slarp"))))
+                  (set! i (+ i 1)))))
+          found)))
+
+  ; Do the forms from a on define a name that those from b on define too?
+  (sig clashes (Fn [Int Int] Bool))
+  (defn clashes [a b]
+    (let [f a found false]
+      (do (while (and (/= f 0) (not found))
+            (let [name (ns-defined-name f) g b]
+              (do (while (and (/= name 0) (and (/= g 0) (not found)))
+                    (let [other (ns-defined-name g)]
+                      (do (set! found (and (/= other 0) (= (value name) (value other)))) (set! g (next g)))))
+                  (set! f (next f)))))
+          found)))
+
+  ; The library in front of a program that has none: see Ask.again. A program with a print of
+  ; its own does well without, and has another mistake.
+  (sig add-library (Fn [] Unit))
+  (defn add-library []
+    (let [first top-first last top-last files file-count off (text-begin)]
+      (do (set! top-first 0)
+          (set! top-last 0)
+          (text-cstr (sys-getenv "SLARP_STD"))
+          (text-cstr "/std.slarp")
+          (include-path (new-node k-list 0 1) off)
+          (if (or (= top-last 0) (clashes top-first first))
+            (do (set! top-first first) (set! top-last last))
+            (do (set! library-first files)
+                (set! library-end file-count)
+                (Pointer.set! node-next top-last first)
+                (when (/= last 0) (set! top-last last)))))))
 
   ; Read the forms of the program, which is in src. The driver says where it came
   ; from and where the standard library is; without, both are the current directory.
@@ -256,4 +314,5 @@
         (Pointer.set! file-path-len 0 (- src-len (Pointer.get file-path 0)))
         (text-end)
         (read-top)
-        (read-safe-files))))
+        (read-safe-files)
+        (when (and again (not (has-library))) (add-library)))))

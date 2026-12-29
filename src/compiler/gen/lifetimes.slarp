@@ -1,0 +1,255 @@
+; Where a local was bound, moved and lent: for the errors about ownership, and for nothing else.
+(defmodule Gen.Lifetimes
+  (use Tables Output Diagnostics Broken Facts Fixes Nodes Infer.Terms Types Drops Closures Data Numbers Near Source Expand.State)
+  (private max-source source-count source-node source-lo source-hi source-next env-source
+           find-source emit-at emit-made is-written note-copy-fix looking-callee note-fn-copy may-end may-go-before is-live is-alone)
+
+  ; By local, as env-moved is. The nodes are 0 if there is none to show.
+  (def env-moved-at (static Int 10000))  ; the name that moved it out, or the fn that took it
+  (def env-bound-at (static Int 10000))  ; the value it was bound to
+  (def snap-at (static Int 1000000))     ; env-moved-at of enclosing branches, beside snap
+  (def arg-at (static Int 10000))        ; by waiting argument, as arg-val is: the node that made it
+
+  ; What a local borrows is one range, that only grows. Which value brought which part of it is
+  ; here: a list for each local, the newest first. If the table is full, an error says less.
+  (def max-source 20000)
+  (def source-count 0)
+  (def source-node (static Int 20000))
+  (def source-lo (static Int 20000))
+  (def source-hi (static Int 20000))
+  (def source-next (static Int 20000)) ; index + 1, and 0 at the end
+  (def env-source (static Int 10000))  ; the same, by local
+
+  ; Local e got the value of node n, which borrows from the locals lo to hi. A loop is generated
+  ; more than once, so the node can be there already.
+  (sig source-at (Fn [Int Int Int Int] Unit))
+  (defn source-at [e n lo hi]
+    (when (>= hi 0)
+      (let [i (Pointer.get env-source e)]
+        (do (while (and (/= i 0) (/= (Pointer.get source-node (- i 1)) n)) (set! i (Pointer.get source-next (- i 1))))
+            (when (and (= i 0) (< source-count max-source))
+              (do (Pointer.set! source-node source-count n)
+                  (Pointer.set! source-next source-count (Pointer.get env-source e))
+                  (set! source-count (+ source-count 1))
+                  (set! i source-count)
+                  (Pointer.set! env-source e i)))
+            (when (/= i 0)
+              (do (Pointer.set! source-lo (- i 1) lo) (Pointer.set! source-hi (- i 1) hi)))))))
+
+  ; Local e got the value that node n makes, or is a parameter or a capture if that is 0.
+  (sig bound-at (Fn [Int Int] Unit))
+  (defn bound-at [e n]
+    (do (when (= e 0) (set! source-count 0))
+        (Pointer.set! env-bound-at e n)
+        (Pointer.set! env-source e 0)
+        (when (/= n 0) (source-at e n (Pointer.get env-lo e) (Pointer.get env-hi e)))))
+
+  ; The newest value that made local i borrow from e, or 0. The ends of a range are borrowed for
+  ; sure. What is in between only counts as that.
+  (sig find-source (Fn [Int Int] Int))
+  (defn find-source [i e]
+    (let [at (Pointer.get env-source i)]
+      (do (while (and (/= at 0) (and (/= (Pointer.get source-lo (- at 1)) e) (/= (Pointer.get source-hi (- at 1)) e)))
+            (set! at (Pointer.get source-next (- at 1))))
+          (if (= at 0) 0 (Pointer.get source-node (- at 1))))))
+
+  ; ", at LINE: FORM", for what node n makes.
+  (sig emit-made (Fn [Int] Unit))
+  (defn emit-made [n]
+    (do (emit ", at ") (emit-place (line-of n)) (emit ": ") (emit-form n part-room)))
+
+  ; "LINE: FORM", with the form that node n is in.
+  (sig emit-at (Fn [Int] Unit))
+  (defn emit-at [n]
+    (let [form (if (= (kind n) k-list) n (form-around n))]
+      (do (emit-place (line-of n)) (emit ": ") (emit-form (if (= form 0) n form) part-room))))
+
+  ; Is s a name that the program has, and none that a macro made?
+  (sig is-written (Fn [Int] Bool))
+  (defn is-written [s] (and (>= s 0) (is-plain-name s)))
+
+  ; Node x gives local e to a function of the program that only looks at it. Its name node, or 0.
+  (sig looking-callee (Fn [Int] Int))
+  (defn looking-callee [x]
+    (let [p (form-around x) head (if (= p 0) 0 (value p)) i (if (= p 0) -1 (part-index p x))]
+      (if (or (= head 0) (or (< i 1) (or (/= (kind head) k-sym) (or (/= cur-inst 0) (/= (binder-of p (value head)) 0)))))
+        0
+        (let [f (if (= (Pointer.get sym-kind (value head)) g-fn) (Pointer.get fn-node (Pointer.get sym-fn (value head))) 0)]
+          (if (or (= f 0) (/= (std-part (/ (line-of f) line-base)) 0))
+            0
+            (let [param (value (next (next (value f)))) j 1]
+              (do (while (and (/= param 0) (< j i)) (do (set! param (next param)) (set! j (+ j 1))))
+                  (if (and (/= param 0) (only-looks f (value param))) head 0))))))))
+
+  ; Node x moves local e, and should not: it is a use of the name by itself. Without a & where a
+  ; reference is wanted, that is all that is wrong.
+  (sig note-copy-fix (Fn [Int Int (Ptr Byte)] Unit))
+  (defn note-copy-fix [e x where]
+    (let [s (Pointer.get env-sym e) t (Pointer.get env-type e) copy (can-copy t) callee (looking-callee x)
+          how (if (and (is-written s) (and (= (kind x) k-sym) (authored x))) (wanted-at x t) unknown)]
+      (cond (= how as-reference) (when (may-lend x x) (do (fact "fix: ") (emit where) (emit "lend it: &") (emit-sym s)))
+            (or (= how unknown) (not (or copy (/= callee 0)))) ()
+        (do (fact "fix: ") (emit where)
+            (when copy (do (emit "copy it: @&") (emit-sym s)))
+            (when (/= callee 0)
+              (do (when copy (emit ", or "))
+                  (emit "let ") (emit-sym (value callee)) (emit " take a (Ref ") (emit-term t)
+                  (emit "), as it only looks at it, and give it &") (emit-sym s)))))))
+
+  ; The fn of node `taker` takes local e, and should not.
+  (sig note-fn-copy (Fn [Int Int] Unit))
+  (defn note-fn-copy [e taker]
+    (let [s (Pointer.get env-sym e)]
+      (when (and (and (is-written s) (by-hand taker)) (can-copy (Pointer.get env-type e)))
+        (do (fact "fix: give the fn a copy: (let [c @&") (emit-sym s) (emit "] (fn ...)), with c in it for ") (emit-sym s)))))
+
+  ; Local e was moved, and node n needs it.
+  (sig note-moved (Fn [Int Int] Unit))
+  (defn note-moved [e n]
+    (let [at (Pointer.get env-moved-at e)]
+      (do (note-form n)
+          (set! at-name (Pointer.get env-sym e))
+          (cond (= at 0) ()
+                (= (kind at) k-list)
+                (do (fact "moved into the fn at ") (emit-at at) (note-fn-copy e at))
+                (do (fact "moved at ") (emit-at at) (note-copy-fix e at "there, "))))))
+
+  ; Local e belongs to a fn, and node n wants to move it.
+  (sig note-captured (Fn [Int Int] Unit))
+  (defn note-captured [e n]
+    (do (note-form n) (set! at-name (Pointer.get env-sym e)) (note-copy-fix e n "")))
+
+  ; Could the let of a local that is bound to `at` end before node x? Not if a macro made that. And neither the
+  ; step of its body that x is in nor a later one may use a name that is bound in there.
+  (sig may-end (Fn [Int Int] Bool))
+  (defn may-end [at x]
+    (let [form (let-of at) body (if (= form 0) 0 (next (next (value form))))]
+      (if (or (or (= body 0) (not (by-hand form))) (or (/= (next body) 0) (= (find-around body x) 0)))
+        false
+        (let [step (if (and (= (kind body) k-list) (node-is (value body) "do")) (next (value body)) body)]
+          (do (while (and (/= step 0) (= (find-around step x) 0)) (set! step (next step)))
+              (while (and (/= step 0) (not (uses-bound step step form (name-of at)))) (set! step (next step)))
+              (= step 0))))))
+
+  (sig is-live (Fn [Int] Bool))
+  (defn is-live [i] (or (not (Pointer.get env-moved i)) (Pointer.get env-kept i)))
+
+  ; Is local i all that borrows from e?
+  (sig is-alone (Fn [Int Int] Bool))
+  (defn is-alone [i e]
+    (let [k 0 j 0 count 0]
+      (do (while (< k env-count)
+            (do (when (and (is-live k) (and (<= (Pointer.get env-lo k) e) (>= (Pointer.get env-hi k) e))) (set! count (+ count 1)))
+                (set! k (+ k 1))))
+          (while (< j arg-count)
+            (do (when (and (<= (Pointer.get val-lo (Pointer.get arg-val j)) e) (>= (Pointer.get val-hi (Pointer.get arg-val j)) e))
+                  (set! count (+ count 1)))
+                (set! j (+ j 1))))
+          (= count 1))))
+
+  ; Node n wants to take local e away, and a local or a waiting argument borrows from it.
+  (sig note-borrowed (Fn [Int Int] Unit))
+  (defn note-borrowed [e n]
+    (let [s (Pointer.get env-sym e) i (- env-count 1) j (- arg-count 1) at 0 taker (taking-fn n s)
+          own (and (is-written s) (and (= (kind n) k-sym) (authored n)))
+          how (if (and own (= taker 0)) (wanted-at n (Pointer.get env-type e)) as-given)
+          copy (and own (and (can-copy (Pointer.get env-type e)) (not (in-change-of n s))))]
+      (do (note-form (if (= taker 0) n taker))
+          (set! at-name s)
+          (while (and (>= i 0) (= at 0))
+            (do (when (is-live i) (set! at (find-source i e))) (when (= at 0) (set! i (- i 1)))))
+          (while (and (< i 0) (and (>= j 0) (and (/= (Pointer.get val-lo (Pointer.get arg-val j)) e)
+                                                 (/= (Pointer.get val-hi (Pointer.get arg-val j)) e))))
+            (set! j (- j 1)))
+          (cond (>= i 0)
+                (let [by (Pointer.get env-sym i)]
+                  (do (fact "borrowed by ")
+                      (if (>= by 0) (emit-sym by) (emit "a temporary"))
+                      (emit-made at)
+                      (when (and (and (is-written by) (and (= how as-given) (is-alone i e)))
+                                 (may-end (Pointer.get env-bound-at i) (if (= taker 0) n taker)))
+                        (do (fact "fix: first end the let of ") (emit-sym by)
+                            (when (and copy (= taker 0)) (do (emit ", or copy ") (emit-sym s) (emit ": @&") (emit-sym s)))
+                            (set! copy false)))))
+                (>= j 0)
+                (do (fact "borrowed by what comes before it") (emit-made (Pointer.get arg-at j)))
+                (do (set! i (- env-count 1))
+                    (while (and (>= i 0) (not (and (is-live i) (and (<= (Pointer.get env-lo i) e) (>= (Pointer.get env-hi i) e)))))
+                      (set! i (- i 1)))
+                    (fact "")
+                    (if (and (>= i 0) (>= (Pointer.get env-sym i) 0)) (emit-sym (Pointer.get env-sym i)) (emit "what comes before it"))
+                    (emit " borrows from a local that is older than ") (emit-sym s)
+                    (emit " and from one that is newer, and then all in between count")))
+          (cond (= how as-reference) (when (and (may-lend n n) (not (in-change-of n s))) (do (fact "fix: lend it: &") (emit-sym s)))
+                (or (not copy) (= how unknown)) ()
+                (/= taker 0) (note-fn-copy e taker)
+                (do (fact "fix: copy ") (emit-sym s) (emit ": @&") (emit-sym s))))))
+
+  ; A value of type t that borrows from local e leaves form n, where e ends.
+  (sig note-outlives (Fn [Int Int Int] Unit))
+  (defn note-outlives [e n t]
+    (let [s (Pointer.get env-sym e) at (Pointer.get env-bound-at e) own (Pointer.get env-type e)
+          param (= at 0)
+          to (if (is-ref t) (ty-arg t) 0)]
+      (do (note-form n)
+          (set! at-name s)
+          (fact "it borrows from ")
+          (if (>= s 0) (emit-sym s) (emit "a temporary"))
+          (emit (cond (< e capture-count) ", which the fn captured" param ", a parameter, which ends there" ", which ends there"))
+          (when (/= at 0) (do (emit ": bound at ") (emit-place (line-of at))))
+          (cond (and param (and (and (is-written s) (by-hand n)) (and (node-is (value n) "defn") (only-looks n s))))
+                (do (fact "fix: take ") (emit-sym s) (emit " as a ") (if (= cur-inst 0) (do (emit "(Ref ") (emit-term own) (put \))) (emit "reference")) (emit ", and write ")
+                    (emit-sym s) (emit " for &") (emit-sym s))
+                (/= cur-inst 0) ()
+                (and (/= at 0) (and (if (< s 0) (by-hand at) (and (is-written s) (by-hand (let-of at))))
+                                     (and (not (leaves-function n)) (not (uses-bound at at n 0)))))
+                (do (fact "fix: bind ") (if (>= s 0) (emit-sym s) (emit "it")) (emit " further out"))
+                (and (and (/= to 0) (and (by-hand n) (leaves-function n))) (and (can-copy to) (not (may-borrow to))))
+                (do (fact "fix: give back a copy, with a @ in front: what comes out is a ") (emit-term to) (emit " then"))
+                ()))))
+
+  ; Could local `from`, bound to `at`, be bound before local e? Not if its value needs something that
+  ; is newer than e, is made again in every round of a loop, or is given away.
+  (sig may-go-before (Fn [Int Int] Bool))
+  (defn may-go-before [from e]
+    (let [at (Pointer.get env-bound-at from) old (Pointer.get env-bound-at e) form (let-of old) s (Pointer.get env-sym from)]
+      (cond (or (= at 0) (not (by-hand form))) false
+            (or (between at form) (uses-bound at at form (name-of old))) false
+            (< s 0) (by-hand at)
+            (and (is-written s)
+                 (and (by-hand (let-of at))
+                      (do (count-in (let-of at) 0 s) (and (= bound 1) (or (owns-nothing (Pointer.get env-type from)) (= taken 0)))))))))
+
+  ; set! gives local e something that borrows from local `from`, which is newer, or is e.
+  (sig note-older (Fn [Int Int Int] Unit))
+  (defn note-older [e from n]
+    (let [s (Pointer.get env-sym from) at (Pointer.get env-bound-at from)]
+      (do (note-form n)
+          (set! at-name s)
+          (fact "it borrows from ")
+          (if (>= s 0) (emit-sym s) (emit "a temporary"))
+          (if (= from e)
+            (emit " itself")
+            (do (when (/= at 0) (do (emit ", bound at ") (emit-place (line-of at))))
+                (emit ", which ends before ")
+                (emit-sym (Pointer.get env-sym e))
+                (when (and (is-written (Pointer.get env-sym e)) (may-go-before from e))
+                  (do (fact "fix: bind ")
+                      (if (>= s 0) (emit-sym s) (emit "it"))
+                      (emit " before ")
+                      (emit-sym (Pointer.get env-sym e)))))))))
+
+  ; Local e cannot be set!.
+  (sig note-fixed (Fn [Int Int] Unit))
+  (defn note-fixed [e n]
+    (let [s (Pointer.get env-sym e)]
+      (do (note-form n)
+          (set! at-name s)
+          (fact "")
+          (emit-sym s)
+          (cond (is-ref (Pointer.get env-type e)) (emit " holds a reference: that stays what it is")
+                (< e capture-count) (emit " is captured: a fn cannot change that")
+                (do (emit " is a parameter")
+                    (when (is-written s)
+                      (do (fact "fix: give it a local of its own: (let [")
+                          (emit-sym s) (put \space) (emit-sym s) (emit "] ...)")))))))))

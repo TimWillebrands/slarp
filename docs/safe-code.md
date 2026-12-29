@@ -139,7 +139,7 @@ Printing is the exception. Safe code can do that without being given anything: `
   your program that a plugin should not touch, make it `private` in a module.
 - Safe code can do everything that the values you give it allow. With a `Files` for `/` or a `Programs` for any program, safe code protects
   nothing. The same goes for a directory with something in it that you will run later.
-- A function of yours that takes a pointer and a length, or that divides by what it gets, has to check that itself.
+- A function of yours that takes a pointer and a length has to check that itself.
   Or make it `private` in a module.
 - Only a [sealed](modules.md#sealed) module keeps a value from being forged. Anyone can make a value of a type at the top level.
 - A value that safe code holds can be copied with `@`, and then there are two. Give the type a
@@ -183,7 +183,7 @@ These are allowed, although they may look unsafe:
 | --- | --- |
 | `Pointer.address` | A number. Nothing in safe code makes a pointer of it again |
 | `Array.nth`, `Array.aset`, `Array.aset!`, `Array.push-back`, `Array.length` | They check the index, and own what they hold |
-| `/` and `mod` | In safe code they stop the program when they divide by 0, or the smallest number of a signed type by -1. In trusted code nothing looks at that |
+| `/` and `mod` | A division by 0 stops the program in all code. In safe code that of the smallest number of a signed type by -1 does so too. In trusted code nothing looks at that |
 | Other arithmetic, comparing, `cast`, the `bit-` operators | Numbers only. Every result is defined |
 | `let`, `if`, `match`, `while`, `fn`, `set!`, `replace!` and the rest | [Ownership](ownership.md) is checked as everywhere |
 | `the` | Says a type, and does not change one |

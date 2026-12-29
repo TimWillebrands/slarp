@@ -104,7 +104,7 @@ More programs are in [`examples/`](../examples). The tests run them.
 
 ## The loop
 
-Write, check, look at the types, try a function, test, run. Each step is one command. To try them, save this as
+Write, check, look things up, try a function, test, run. Each step is one command. To try them, save this as
 `shop.slarp`. One of its tests is wrong on purpose:
 
 ```clojure
@@ -114,6 +114,7 @@ Write, check, look at the types, try a function, test, run. Each step is one com
 (defmodule Shop
   (deftype Item [name (Array Byte) price Int])
   (defn item [name price] (Item.init (String.from-cstr name) price))
+  ; What all of these cost.
   (defn total [items] (Array.reduce items 0 (fn [sum item] (+ sum @(Item.price item))))))
 
 (defn discount [price percent] (- price (/ (* price percent) 100)))
@@ -134,15 +135,28 @@ discount (Fn [Int Int] Int)
 test-discount (Fn [] Bool)
 test-total (Fn [] Bool)
 main (Fn [] Int)
+$ slarp look shop.slarp Shop.total main Array.length
+Shop.total (Fn [(Ref (Array Shop.Item))] Int)
+  shop.slarp:8
+  ; What all of these cost.
+  reaches nothing
+main (Fn [] Int)
+  shop.slarp:15
+  reaches write
+Array.length (Fn [(Ref (Array a))] Int)
+  built in
+$ slarp look shop.slarp total
+slarp: nothing here is called total. Close: Shop.total
 $ slarp eval shop.slarp '(Shop.item "carp" 7)' '(discount 200 25)'
 (Shop.Item "carp" 7)
 150
 $ slarp eval shop.slarp '(discount "carp" 25)'
 <expression>:1: error: expected Int, got (Ptr Byte)
-  cause: Two types do not fit. With `expected (Ref T), got T` you forgot `&`, the other way round `@`
-  fix: For numbers, match the operands (docs/numbers.md#match-the-operands)
+  in: (discount "carp" 25)
+  "carp" is argument 1 of discount (Fn [Int Int] Int), defined at shop.slarp:10
 $ slarp test shop.slarp
 ok test-discount
+shop.slarp:13: test-total: got 7, wanted 8
 FAILED test-total
 1 of 2 failed
 $ echo $?
@@ -151,19 +165,27 @@ $ slarp shop.slarp
 open
 ```
 
-The four commands write what they say about your program to stdout, and errors to stderr. If the program has an
-error, they print it as `slarp shop.slarp` would, with the cause and the fix from [Errors](errors.md) below it,
-and exit with 1. If that page does not have the message, they print only the message.
+These commands write what they say about your program to stdout, and errors to stderr. If the program has
+errors, they print [the first of each function](errors.md#more-than-one) as `slarp shop.slarp` would, with
+[what the compiler knows](errors.md#what-the-compiler-knows) about it,
+and exit with 1. If that is only the form that is wrong, they add the cause and the fix from [Errors](errors.md). `look` is [milder](#look).
+
+Write a `?` for what you do not know yet, and `check` says [what fits there](errors.md#holes).
 
 **`check`** makes no program, so it only takes a few milliseconds. No output and exit
 code 0 mean that there is no error.
 
 **`sigs`** prints one definition on each line, in the order of the file: functions, C functions, globals and types.
-It leaves out what the file includes: ask for the `sigs` of that file. It also leaves out macros, which have no type.
+It leaves out what the file includes, and macros, which have no type: use `look` for those.
+
+- It says no to the same programs as `check`, with the same error. There is one exception: a file that
+  relies on its user for `std.slarp`, as many in [`modules/`](../modules/README.md) do. If the file is right with that, it prints the types.
 
 - After a function or a global comes its type. A small letter in it is a type variable. Put `(sig ...)` around the
   line of a function to use it in your program.
 - After a type comes what its `deftype` has: `Shape Dot (Circle [Int])`, or `(Pair a b) [first a second b]`.
+
+**`look`** finds a definition by its name, wherever it is. [Look](#look) says what all of it means.
 
 **`eval`** prints the [`show`](data-types.md#show) of each expression on a line of its own. It always uses the built-in
 `show`, also if the program has another.
@@ -180,13 +202,66 @@ It leaves out what the file includes: ask for the `sigs` of that file. It also l
 gives a `Bool`. The function may be in a module, and private. Then `test` says how many failed. The exit code is 1 if
 a test failed, and also if there are no tests.
 
+- If the last thing that a test does is a comparison that is false, stderr says what was compared. That can be in a branch of an `if`, `cond` or
+  `match`, and on either side of an `and`.
+  - `got 7, wanted 8` is for `=` and `String.=`, if one of the two is written out: a number, `true`, `[1 2]`,
+    or `&(String.from-cstr "carp")`. That is the one that was wanted, whether it comes first or last.
+  - Otherwise it is the comparison with its values, such as `(< 9 9) is false`. The same goes for a call of a function with a name: `(fresh? (Fish.Carp 3)) is false`.
+    A `not=` of your own is such a function too: only its name says what it does.
+  - Values look as with `show`, but end after 300 bytes: `[0 1 2 ...(more)`. Two that only differ after that look the same.
+  - A byte that a terminal obeys is written as `\e`, or with its number as `\x07`. The language can read the first, and not the second.
+  - Nothing is said if one of the values is a function or a raw pointer, or if the function that was called took it.
+  - A test that is called by another one says nothing: it is that other one that runs.
 - Tests of an included file do not run. So `shop-test.slarp` can include `shop.slarp`, `main` and all, and test it.
 - Each test runs in a process of its own. A test that panics, traps or exits has failed, whatever the exit code, and stderr says
   how it ended. The others still run, and none sees a global that another one changed.
 - `eval` and `test` add functions to the program, with names like `.main`, and the C functions `writev`, `fork`,
   `wait4`, `socketpair` and `readv`. For a program without `alloc`, `eval` adds `malloc` and `free` too. They do not work
-  for a program that registers one of these with another type, or that has an `alloc` that gives no memory.
+  for a program that registers one of these with another type. Nor does `eval` if the `alloc` of the program gives no memory.
 - If a function has such a name and no parameters but gives something else than a `Bool`, stderr says that it is not run.
+
+### Look
+
+`slarp look FILE PATTERN ...` finds definitions in the file and in all that it includes, the library too. Use it instead of
+`grep`: it knows that `(defn total` in `(defmodule Shop` is `Shop.total`, and what a macro defines.
+
+- A pattern is a full name. `*` in it is any text, so put it in quotes: `'Array.*'`, `'*total*'`. `Shop.Item.price` finds the type `Shop.Item`,
+  whose line has the field.
+- For each definition it prints the name and the type as `sigs` does, the file and line, and the comment right above it or its `sig`. For a
+  macro it prints `defmacro` and the parameters. A name that is `private` is there too, and says so. `built in` is for what the
+  language has itself, such as `Array.nth`. It does not have forms such as `let` and `+`.
+- If nothing fits a pattern, stderr says so, with the closest names, and the exit code is 1.
+
+A function also has a line `reaches`, with what it can do outside the program:
+
+| It says | It means |
+| --- | --- |
+| `reaches write, open` | These C functions, by the name that C has for them, or `asm`, `Pointer.get-volatile`, `Pointer.set-volatile!` and `Pointer.at` with an address that is not 0. The function mentions them, or something that it mentions does, however many calls lie in between |
+| `raw memory` | It reads or writes through a [raw pointer](c.md#raw-memory), and `look` cannot tell that this stays in memory of the program. It can be a device |
+| `a C string that it is given` | It reads through a pointer among its parameters, up to the 0 at the end, as `print` does. Whoever calls it with a literal does not get this. With any other pointer that is `raw memory` |
+| `what it is given` | Its parameters can bring code along, and it is not known which: a function, a value with a [drop function](ownership.md#run-code-when-a-value-is-dropped), or a value of any type, such as `a` |
+| `unknown: f is not defined` | The program has an error, and what `f` does cannot be known |
+| `reaches nothing` | None of these. It can still use arrays, change globals, stop at a mistake such as a bad index, or never end |
+
+- A mention counts as a call, so the list can have too much in it. `(Array.each &xs print-int)` counts as `write` for the function that this is in, and
+  not for `Array.each`: that reaches what it is given.
+- The memory behind arrays and closures does not count, whatever the `alloc` and `dealloc` of the program do for it. A function that calls these by name
+  does reach what they reach.
+- `raw memory` is about `Pointer.get` and `Pointer.set!`, wherever the pointer came from: memory, a parameter, `Pointer.add` or C.
+  Working with arrays and strings does not give it, nor does a literal for `print` or `String.from-cstr`. Neither does a number as index that is inside a `static`: `(Pointer.get table 3)`. Any other
+  index does, as nothing checks it.
+- Of a few functions in the library, such as `print-int` and `cstr-length`, `look` takes for granted that they stay in a buffer of their own, or
+  stop at the 0 of a C string.
+- [Safe code](safe-code.md#what-it-can-call) has a stricter rule about the same mentions. `look` does not check that rule: `check` does.
+
+The file does not have to be a whole program. If it does not compile, `look` tries again with `std.slarp`, and with all code trusted. If there is
+still an error, stderr has the error, and stdout what is known all the same, with exit code 0:
+
+- A type that is in a `sig` is always there. Where one had to be inferred and was not, it says `type not inferred`.
+- If the names could not be worked out, as with an unknown module in a `use`, types are as they are written in the file, there is no `reaches`,
+  and `std.slarp` is only searched if the file includes it. That is so for the files in `src/compiler/`. Ask about the program that
+  includes them to get everything: `slarp look src/slarp.slarp 'Expand.Guard.*'`.
+- If a bracket is missing, there is only the error.
 
 ## Scripts and executables
 
@@ -200,10 +275,11 @@ a test failed, and also if there are no tests.
 | `slarp mlir x.slarp` | Prints the MLIR. Without a file it reads stdin |
 | `slarp check x.slarp` | Only looks for errors, and says how to fix them |
 | `slarp sigs x.slarp` | Prints what the file defines, with the types |
+| `slarp look x.slarp 'Array.*'` | [Finds definitions](#look), with their type, place and comment, and what they reach outside the program |
 | `slarp eval x.slarp '(f 1)'` | Prints the value of an expression |
 | `slarp test x.slarp` | Runs the tests in the file |
 
-The last four are for [while you write](#the-loop). `slarp ./check` runs a file that is called `check`.
+The last five are for [while you write](#the-loop). `slarp ./check` runs a file that is called `check`.
 
 A script is the same machine code as an executable, so it is as fast once it runs. It is compiled each time that you start it. For a
 small one that takes about 15 milliseconds. If that is too long, make an executable.

@@ -152,6 +152,4028 @@ x.slarp:2: error: already defined: x
 | `12ab` | `bad number` |
 | `\bogus` | `unknown character name` |
 
+## What the compiler knows
+
+Below an error comes what the compiler knows about it, on lines that start with two spaces.
+[`docs/errors.md`](../docs/errors.md#what-the-compiler-knows) says what they are. Everywhere else in this file only the first
+line of an error is given, and then the tests do not look at the rest, unless there is a `hint:`. Here it has to be exactly this.
+
+### Names
+
+One letter wrong, the right name in another module, or a name cut short.
+
+```clojure
+(defn main [] (let [xs [1 2]] (Array.len &xs)))
+```
+
+```text
+x.slarp:1: error: unknown function: Array.len
+  in: (Array.len &xs)
+  near: Array.length (Fn [(Ref (Array a))] Int)
+```
+
+```clojure
+(deftype Point [x Int y Int])
+(defn main [] (Point.innit 1 2))
+```
+
+```text
+x.slarp:2: error: unknown function: Point.innit
+  in: (Point.innit 1 2)
+  near: Point.init (Fn [Int Int] Point)
+```
+
+```clojure
+(defmodule Shop (defn total [a b] (+ a b)))
+(defn main [] (total 1 2))
+```
+
+```text
+x.slarp:2: error: unknown function: total
+  in: (total 1 2)
+  near: Shop.total (Fn [a a] a)
+slarp: there may be errors in more functions than these
+```
+
+```clojure
+(defn main [] (let [total 1] (+ totla 1)))
+```
+
+```text
+x.slarp:1: error: unbound symbol: totla
+  in: (+ totla 1)
+  near: total Int
+```
+
+The name of a type, and what a type does not have.
+
+```clojure
+(deftype Point [x Int y Int])
+(defn main [] (let [p (Point 1 2)] 0))
+```
+
+```text
+x.slarp:2: error: unknown function: Point
+  in: (Point 1 2)
+  near: Point.init (Fn [Int Int] Point)
+```
+
+```clojure
+(deftype Point [x Int y Int])
+(defn main [] (let [p (Point.init 1 2)] @(Point.z &p)))
+```
+
+```text
+x.slarp:2: error: unknown function: Point.z
+  in: (Point.z &p)
+  Point has init x y
+```
+
+```clojure
+(def limit 5)
+(defn main [] (limit 1))
+```
+
+```text
+x.slarp:2: error: unknown function: limit
+  in: (limit 1)
+  limit is a variable: Int
+```
+
+Nothing is like it, so nothing is said. A name of three letters or less can be anything.
+
+```clojure
+(include "macros.slarp")
+(defn cat [x] x)
+(defn main [] (car 1))
+```
+
+```text
+x.slarp:3: error: unknown function: car
+  in: (car 1)
+```
+
+What the library has is not there without an include.
+
+```clojure
+(defn main [] (println "a"))
+```
+
+```text
+x.slarp:1: error: unknown function: println
+  in: (println "a")
+  nothing is included: the library is in (include "std.slarp")
+```
+
+A private name is never suggested outside its module, but it is inside.
+
+```clojure
+(include "macros.slarp")
+(defmodule Bank (private secret) (defn secret [] 1) (defn open [] (secret)))
+(defn main [] (Bank.secre))
+```
+
+```text
+x.slarp:3: error: unknown function: Bank.secre
+  in: (Bank.secre)
+```
+
+```clojure
+(defmodule Bank (private secret) (defn secret [] 1) (defn open [] (secre)))
+(defn main [] (Bank.open))
+```
+
+```text
+x.slarp:1: error: unknown function: secre
+  in: (secre)
+  near: Bank.secret (Fn [] Int)
+slarp: there may be errors in more functions than these
+```
+
+Nor is what safe code cannot use suggested to safe code.
+
+```clojure
+(include-safe "plugin.slarp")
+(defn main [] (Guest.go))
+
+; plugin.slarp
+(defmodule Guest (defn go [] (Array.unsafe-rav &[1])))
+```
+
+```text
+plugin.slarp:1: error: unknown function: Array.unsafe-rav
+  in: (Array.unsafe-rav &[1])
+slarp: there may be errors in more functions than these
+```
+
+```clojure
+(include-safe "plugin.slarp")
+(defn main [] (Guest.go))
+
+; plugin.slarp
+(defmodule Guest (defn go [] (Array.lengt &[1])))
+```
+
+```text
+plugin.slarp:1: error: unknown function: Array.lengt
+  in: (Array.lengt &[1])
+  near: Array.length (Fn [(Ref (Array a))] Int)
+slarp: there may be errors in more functions than these
+```
+
+A type, and a variant.
+
+```clojure
+(sig f (Fn [Pont] Int))
+(deftype Point [x Int])
+(defn f [p] 1)
+```
+
+```text
+x.slarp:1: error: bad type
+  in: (Fn [Pont] Int)
+  no type is called Pont
+  near: Point
+```
+
+```clojure
+(deftype Shape (Circle [Int]) (Rect [Int Int]) None)
+(defn main [] (match (Shape.Circle 1) (Shape.Circel r) r _ 0))
+```
+
+```text
+x.slarp:2: error: not a pattern for Shape
+  in: (Shape.Circel r)
+  near: Shape.Circle (Fn [Int] Shape)
+```
+
+```clojure
+(deftype Shape (Circle [Int]) (Rect [Int Int]) None)
+(defn main [] (match (Shape.Circle 1) Shape.None 0 _ 1))
+```
+
+```text
+x.slarp:2: error: not a pattern for Shape
+  in: (match (Shape.Circle 1) Shape.None 0 _ 1)
+  near: Shape.None (Fn [] Shape)
+  fix: a pattern has ( ) around it: (Shape.None)
+```
+
+```clojure
+(deftype Shape (Circle [Int]) (Rect [Int Int]) None)
+(defn main [] (match (Shape.Circle 1) (Shape.Circle r) r))
+```
+
+```text
+x.slarp:2: error: match does not cover: Rect
+  in: (match (Shape.Circle 1) (Shape.Circle r) r)
+  fix: add (Shape.Rect a b) and what it gives, or _ and a value for all the rest
+```
+
+A macro runs before the program does.
+
+```clojure
+(defn f [] 1)
+(defmacro m [] (f))
+(defn main [] (m))
+```
+
+```text
+x.slarp:2: error: unknown function: f, in macro m from x.slarp:3
+  in: (f)
+  f is there when the program runs: a macro can call a defndynamic
+```
+
+A `set!` is only offered what it can change: no function, no parameter, nothing that a `fn` captured.
+
+```clojure
+(def total 1)
+(defn totals [] 1)
+(defn main [] (do (set! totl 5) total))
+```
+
+```text
+x.slarp:3: error: cannot set!: totl
+  in: (set! totl 5)
+  near: total Int
+```
+
+```clojure
+(defn totl2 [] 1)
+(defn f [totl3 r] (let [totl4 &5 g (fn [] (do (set! totl 5) totl3))] (g)))
+(defn main [] (f 1 2))
+```
+
+```text
+x.slarp:2: error: cannot set!: totl
+  in: (set! totl 5)
+slarp: there may be errors in more functions than these
+```
+
+Safe code cannot change what is of trusted code, so it does not hear of it.
+
+```clojure
+(include-safe "plugin.slarp")
+(def counter 0)
+(defn main [] (P.go))
+
+; plugin.slarp
+(defmodule P (def countr2 1) (defn go [] (do (set! countr 5) 1)))
+```
+
+```text
+plugin.slarp:1: error: cannot set!: countr
+  in: (set! countr 5)
+  near: P.countr2 Int
+slarp: there may be errors in more functions than these
+```
+
+The template of a macro does not see the locals of who calls it, and neither does the caller see those of the template.
+
+```clojure
+(defmacro bump [] `(+ totl 1))
+(defn main [] (let [total 1] (bump)))
+```
+
+```text
+x.slarp:2: error: unbound symbol: totl
+  in: (+ totl 1)
+```
+
+What is private or opaque outside a module is not named there. Inside it is.
+
+```clojure
+(defmodule Box
+  (sealed)
+  (opaque T)
+  (deftype T (Secret [Int]) (Hidden [Int]))
+  (defn make [] (T.Secret 1)))
+(defn main [] (match (Box.make) (Other x) x _ 0))
+```
+
+```text
+x.slarp:6: error: not a pattern for Box.T
+  in: (Other x)
+```
+
+```clojure
+(defmodule Box
+  (sealed)
+  (opaque T)
+  (deftype T (Secret [Int]) (Hidden [Int]))
+  (defn make [] (T.Secret 1)))
+(defn main [] (match (Box.make) (T.Secrt x) x _ 0))
+```
+
+```text
+x.slarp:6: error: not a pattern for Box.T
+  in: (T.Secrt x)
+```
+
+```clojure
+(defmodule Box
+  (sealed)
+  (opaque T)
+  (deftype T (Secret [Int]) (Hidden [Int]))
+  (defn open [t] (match t (Other x) x _ 0))
+  (defn make [] (T.Secret 1)))
+(defn main [] (Box.open (Box.make)))
+```
+
+```text
+x.slarp:5: error: not a pattern for Box.T, in Box.open (Fn [Box.T] Int) from x.slarp:7
+  in: (Other x)
+  Box.T has Secret Hidden
+slarp: there may be errors in more functions than these
+```
+
+### The number of arguments
+
+```clojure
+(defmodule Shop
+  (sig total (Fn [Int Int] Int))
+  (defn total [a b] (+ a b)))
+(defn main [] (Shop.total 1))
+```
+
+```text
+x.slarp:4: error: wrong number of arguments: Shop.total
+  in: (Shop.total 1)
+  wants 2: (Fn [Int Int] Int), defined at x.slarp:2
+  got 1
+```
+
+```clojure
+(defn main [] (let [f (fn [x] (+ x 1))] (f 1 2)))
+```
+
+```text
+x.slarp:1: error: wrong number of arguments: f
+  in: (f 1 2)
+  wants 1: (Fn [Int] Int)
+  got 2
+```
+
+```clojure
+(defn main [] (+ 1 2 3))
+```
+
+```text
+x.slarp:1: error: wrong number of arguments: +
+  in: (+ 1 2 3)
+  wants 2: (Fn [a a] a)
+  got 3
+  fix: two at a time: (+ (+ a b) c)
+```
+
+```clojure
+(defn main [] (- 5))
+```
+
+```text
+x.slarp:1: error: wrong number of arguments: -
+  in: (- 5)
+  wants 2: (Fn [a a] a)
+  got 1
+  fix: (- 0 a), or (- 0.0 a) for a Float64: the 0 has the type of a
+```
+
+```clojure
+(defn main [] (< 1 2 3))
+```
+
+```text
+x.slarp:1: error: wrong number of arguments: <
+  in: (< 1 2 3)
+  wants 2: (Fn [a a] Bool)
+  got 3
+  fix: two at a time: (and (< a b) (< b c))
+```
+
+```clojure
+(defn main [] (if (< 1 2) 3))
+```
+
+```text
+x.slarp:1: error: wrong number of arguments: if
+  in: (if (< 1 2) 3)
+  wants 3: (if test then else)
+  got 2
+  fix: say what it is otherwise too, or (when test body) if it gives nothing
+```
+
+```clojure
+(defn main [] (let [x 1] (show &x) x))
+```
+
+```text
+x.slarp:1: error: wrong number of arguments: let
+  in: (let [x 1] (show &x) x)
+  wants 2: (let [name value ...] body)
+  got 3
+  fix: a body is one form: put more of them in a (do ...)
+```
+
+```clojure
+(deftype Shape (Circle [Int]) None)
+(defn main [] (match (Shape.None) (Shape.Circle a b) 0 _ 1))
+```
+
+```text
+x.slarp:2: error: wrong number of arguments: Shape.Circle
+  in: (Shape.Circle a b)
+  wants 1: (Fn [Int] Shape), defined at x.slarp:1
+  got 2
+```
+
+```clojure
+(deftype (Pair a b) [l a r b])
+(sig f (Fn [(Ref (Pair Int))] Int))
+(defn f [p] 1)
+```
+
+```text
+x.slarp:2: error: wrong number of type arguments: Pair
+  in: (Pair Int)
+  wants 2: (Pair a b)
+```
+
+The library is called `std/`, wherever it is.
+
+```clojure
+(include "macros.slarp")
+(defn main [] (unless true))
+```
+
+```text
+x.slarp:2: error: wrong number of arguments: unless
+  wants (unless test body), defined at std/macros.slarp:5
+  got 1
+```
+
+Nesting a shift, or a `-`, would mean something else. And what is there twice would run twice.
+
+```clojure
+(defn main [] (bit-shift-left 1 2 3))
+```
+
+```text
+x.slarp:1: error: wrong number of arguments: bit-shift-left
+  in: (bit-shift-left 1 2 3)
+  wants 2: (Fn [a a] a)
+  got 3
+```
+
+```clojure
+(defn main [] (- 9 2 3))
+```
+
+```text
+x.slarp:1: error: wrong number of arguments: -
+  in: (- 9 2 3)
+  wants 2: (Fn [a a] a)
+  got 3
+```
+
+```clojure
+(defn main [] (if (or true false true false) 1 0))
+```
+
+```text
+x.slarp:1: error: wrong number of arguments: or
+  in: (or true false true false)
+  wants 2: (Fn [Bool Bool] Bool)
+  got 4
+  fix: two at a time: (or (or (or a b) c) d)
+```
+
+```clojure
+(defn f [] 1)
+(defn main [] (if (< 1 (f) 3) 1 0))
+```
+
+```text
+x.slarp:2: error: wrong number of arguments: <
+  in: (< 1 (f) 3)
+  wants 2: (Fn [a a] Bool)
+  got 3
+```
+
+```clojure
+(defn main [] (if (/= 1 2 3) 1 0))
+```
+
+```text
+x.slarp:1: error: wrong number of arguments: /=
+  in: (/= 1 2 3)
+  wants 2: (Fn [a a] Bool)
+  got 3
+```
+
+### Types
+
+The part that is wrong and what it is for. There is only a fix if the types say what it is: a `&` or `@` if one of
+the two is a reference to the other, a number of another type, a number for a test.
+
+```clojure
+(defn main [] (let [x 1] (+ x "s")))
+```
+
+```text
+x.slarp:1: error: expected Int, got (Ptr Byte)
+  in: (+ x "s")
+  "s" is argument 2 of +, which takes two of one type
+```
+
+```clojure
+(sig half (Fn [Int32] Int))
+(defn half [x] 1)
+(defn main [] (half 7))
+```
+
+```text
+x.slarp:3: error: expected Int32, got Int
+  in: (half 7)
+  7 is argument 1 of half (Fn [Int32] Int), defined at x.slarp:1
+  fix: 7i32
+```
+
+```clojure
+(defn main [] (let [x 1 y 2.5] (+ y x)))
+```
+
+```text
+x.slarp:1: error: expected Float64, got Int
+  in: (+ y x)
+  x is argument 2 of +, which takes two of one type
+  fix: (cast Float64 x)
+```
+
+```clojure
+(deftype Point [x Int y Int])
+(defn main [] (let [p (Point.init 1 2)] @(Point.x p)))
+```
+
+```text
+x.slarp:2: error: expected (Ref Point), got Point
+  in: (Point.x p)
+  p is argument 1 of Point.x (Fn [(Ref Point)] (Ref Int)), defined at x.slarp:1
+  fix: lend it: &p
+```
+
+```clojure
+(sig next (Fn [Int] Int))
+(defn next [x] (+ x 1))
+(defn f [x] (next &(+ x 1)))
+```
+
+```text
+x.slarp:3: error: expected Int, got (Ref Int)
+  in: (next &(+ x 1))
+  &(+ x 1) is argument 1 of next (Fn [Int] Int), defined at x.slarp:1
+  fix: give it itself, without the &: (+ x 1)
+```
+
+```clojure
+(sig next (Fn [Int] Int))
+(defn next [x] (+ x 1))
+(sig f (Fn [(Ref Int)] Int))
+(defn f [r] (next r))
+```
+
+```text
+x.slarp:4: error: expected Int, got (Ref Int)
+  in: (next r)
+  r is argument 1 of next (Fn [Int] Int), defined at x.slarp:1
+  fix: copy it: @r
+```
+
+```clojure
+(sig next (Fn [Int] Int))
+(defn next [x] (+ x 1))
+(sig f (Fn [(Ref Bool)] Int))
+(defn f [r] (next r))
+```
+
+```text
+x.slarp:4: error: expected Int, got (Ref Bool)
+  in: (next r)
+  r is argument 1 of next (Fn [Int] Int), defined at x.slarp:1
+```
+
+```clojure
+(defn main [] (let [xs [1 2]] (Array.length xs)))
+```
+
+```text
+x.slarp:1: error: expected a reference, got (Array Int)
+  in: (Array.length xs)
+  xs is argument 1 of Array.length (Fn [(Ref (Array a))] Int)
+  fix: lend it: &xs
+```
+
+```clojure
+(defn main [] (if 1 2 3))
+```
+
+```text
+x.slarp:1: error: expected Bool, got Int
+  in: (if 1 2 3)
+  1 is the test of if
+  fix: (/= 1 0)
+```
+
+```clojure
+(defn main [] (if true 2 "s"))
+```
+
+```text
+x.slarp:1: error: expected Int, got (Ptr Byte)
+  in: (if true 2 "s")
+  "s" is a branch of if, and all have one type
+```
+
+```clojure
+(defn main [] [1 2.5])
+```
+
+```text
+x.slarp:1: error: expected Int, got Float64
+  in: (defn main [] [1 2.5])
+  2.5 is element 2, and all have the type of the first
+```
+
+```clojure
+(sig f (Fn [Int] Bool))
+(defn f [x]
+  (let [y (+ x 1)]
+    (do (+ y 1)
+        y)))
+```
+
+```text
+x.slarp:2: error: expected Bool, got Int
+  in: (defn f [x] (let [y (+ x 1)] (do (+ y 1) y)))
+  y at x.slarp:5 is the result of f, with its sig at x.slarp:1
+```
+
+```clojure
+(defn main [] (let [x 1] (x)))
+```
+
+```text
+x.slarp:1: error: cannot call this
+  in: (x)
+  x is Int
+  fix: leave out the ( ): x
+```
+
+```clojure
+(defn main [] @5)
+```
+
+```text
+x.slarp:1: error: expected a reference, got Int
+  in: (defn main [] @5)
+  fix: leave out the @: 5
+```
+
+A long form is cut off: first what is deep inside, then the end.
+
+```clojure
+(defn main [] (+ "one" (* (+ 1000000 (- 2000000 3000000)) (+ 4000000 (- 5000000 6000000)))))
+```
+
+```text
+x.slarp:1: error: expected Int, got (Ptr Byte)
+  in: (+ "one" (* (+ 1000000 (- ...)) (+ 4000000 (- ...))))
+  "one" is argument 1 of +, which takes two of one type
+```
+
+```clojure
+(sig f (Fn [Int Int Int Int Int Int Int Int] Int))
+(defn f [a b c d e g h i] 1)
+(defn main [] (f 100000000000 200000000000 300000000000 400000000000 500000000000 600000000000 700000000000 "eight"))
+```
+
+```text
+x.slarp:3: error: expected Int, got (Ptr Byte)
+  in: (f 100000000000 200000000000 300000000000 400000000000 500000000000 6000...
+  "eight" is argument 8 of f (Fn [Int Int Int Int Int Int Int Int] Int), defined at x.slarp:1
+```
+
+A literal that is no number of that type stays wrong with a suffix or a cast.
+
+```clojure
+(defn main [] (Byte.to-int 300))
+```
+
+```text
+x.slarp:1: error: expected Byte, got Int
+  in: (Byte.to-int 300)
+  300 is argument 1 of Byte.to-int (Fn [Byte] Int)
+```
+
+```clojure
+(defn main [] (Byte.to-int 200))
+```
+
+```text
+x.slarp:1: error: expected Byte, got Int
+  in: (Byte.to-int 200)
+  200 is argument 1 of Byte.to-int (Fn [Byte] Int)
+  fix: 200u8
+```
+
+```clojure
+(sig f (Fn [Int8] Int))
+(defn f [x] 1)
+(defn main [] (f 128))
+```
+
+```text
+x.slarp:3: error: expected Int8, got Int
+  in: (f 128)
+  128 is argument 1 of f (Fn [Int8] Int), defined at x.slarp:1
+```
+
+A reference to a value without a name is good in a call, but not when it leaves the function.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig len (Fn [(Ref (Array Int))] Int))
+(defn len [xs] (Array.length xs))
+(defn main [] (len [1 2]))
+```
+
+```text
+x.slarp:4: error: expected (Ref (Array Int)), got (Array Int)
+  in: (len [1 2])
+  [1 2] is argument 1 of len (Fn [(Ref (Array Int))] Int), defined at x.slarp:2
+  fix: lend it: &[1 2]
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig f (Fn [] (Ref (Array Int))))
+(defn f [] [1 2])
+```
+
+```text
+x.slarp:3: error: expected (Ref (Array Int)), got (Array Int)
+  in: (defn f [] [1 2])
+  [1 2] is the result of f, with its sig at x.slarp:2
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig f (Fn [(Array Int)] (Ref (Array Int))))
+(defn f [xs] xs)
+```
+
+```text
+x.slarp:3: error: expected (Ref (Array Int)), got (Array Int)
+  in: (defn f [xs] xs)
+  xs is the result of f, with its sig at x.slarp:2
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(deftype View [r (Ref (Array Int))])
+(defn main []
+  (let [a [1] v (View.init &a)]
+    (do (set! v (View.init [2])) 0)))
+```
+
+```text
+x.slarp:5: error: expected (Ref (Array Int)), got (Array Int)
+  in: (View.init [2])
+  [2] is argument 1 of View.init (Fn [(Ref (Array Int))] View), defined at x.slarp:2
+```
+
+What has a drop function cannot be copied, and neither can a function, as it can have captured such a value.
+
+```clojure
+(deftype File [fd Int]) (defn close [f] ()) (implement drop File close)
+(sig f (Fn [(Ref File)] File))
+(defn f [r] r)
+```
+
+```text
+x.slarp:3: error: expected File, got (Ref File)
+  in: (defn f [r] r)
+  r is the result of f, with its sig at x.slarp:2
+```
+
+```clojure
+(deftype File [fd Int]) (defn close [f] ()) (implement drop File close)
+(sig hold (Fn [(Fn [] Int)] Int))
+(defn hold [g] (g))
+(defn main []
+  (let [f (File.init 1)
+        g (fn [] @(File.fd &f))
+        h &g]
+    (hold h)))
+```
+
+```text
+x.slarp:8: error: expected (Fn [] Int), got (Ref (Fn [] Int))
+  in: (hold h)
+  h is argument 1 of hold (Fn [(Fn [] Int)] Int), defined at x.slarp:2
+```
+
+A name can be given away if nothing else needs the value.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig eat (Fn [(Array Int)] Int))
+(defn eat [xs] (Array.length &xs))
+(defn main [] (let [xs [1 2]] (eat &xs)))
+```
+
+```text
+x.slarp:4: error: expected (Array Int), got (Ref (Array Int))
+  in: (eat &xs)
+  &xs is argument 1 of eat (Fn [(Array Int)] Int), defined at x.slarp:2
+  fix: give it itself, without the &: xs
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig eat (Fn [(Array Int)] Int))
+(defn eat [xs] (Array.length &xs))
+(defn main [] (let [xs [1 2]] (+ (eat &xs) (Array.length &xs))))
+```
+
+```text
+x.slarp:4: error: expected (Array Int), got (Ref (Array Int))
+  in: (eat &xs)
+  &xs is argument 1 of eat (Fn [(Array Int)] Int), defined at x.slarp:2
+  fix: copy it: @&xs
+```
+
+```clojure
+(defn main [] (let [xs 5] @xs))
+```
+
+```text
+x.slarp:1: error: expected a reference, got Int
+  in: (let [xs 5] @xs)
+  fix: leave out the @: xs
+```
+
+### Moves and borrows
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig eat (Fn [(Array Int)] Int))
+(defn eat [xs] (Array.length &xs))
+(defn main []
+  (let [xs [1 2 3]
+        n (eat xs)]
+    (+ n (Array.length &xs))))
+```
+
+```text
+x.slarp:7: error: used after move: xs
+  in: (Array.length &xs)
+  moved at x.slarp:6: (eat xs)
+  fix: there, copy it: @&xs, or let eat take a (Ref (Array Int)), as it only looks at it, and give it &xs
+```
+
+In a branch, the one that moved it.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig eat (Fn [(Array Int)] Int))
+(defn eat [xs] (Array.length &xs))
+(sig f (Fn [Bool] Int))
+(defn f [b]
+  (let [xs [1 2 3]
+        n (if b
+            (eat xs)
+            (Array.length &xs))]
+    (eat xs)))
+```
+
+```text
+x.slarp:10: error: used after move: xs
+  in: (eat xs)
+  moved at x.slarp:8: (eat xs)
+  fix: there, copy it: @&xs, or let eat take a (Ref (Array Int)), as it only looks at it, and give it &xs
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig eat (Fn [(Array Int)] Int))
+(defn eat [xs] (Array.length &xs))
+(defn main []
+  (let [xs [1 2 3]]
+    (do (while (< 1 2)
+          (eat xs))
+        1)))
+```
+
+```text
+x.slarp:6: error: moved in a loop: xs
+  in: (while (< 1 2) (eat xs))
+  moved at x.slarp:7: (eat xs)
+  fix: there, copy it: @&xs, or let eat take a (Ref (Array Int)), as it only looks at it, and give it &xs
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (defn dealloc [p] ())
+(defn main []
+  (let [xs [1 2 3]
+        f (fn [] (Array.length &xs))]
+    (+ (f) (Array.length &xs))))
+```
+
+```text
+x.slarp:5: error: used after move: xs
+  in: (Array.length &xs)
+  moved into the fn at x.slarp:4: (fn [] (Array.length &xs))
+  fix: give the fn a copy: (let [c @&xs] (fn ...)), with c in it for xs
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig eat (Fn [(Array Int)] Int))
+(defn eat [xs] (Array.length &xs))
+(defn main []
+  (let [xs [1 2 3]
+        first (Array.nth &xs 0)
+        n (eat xs)]
+    (+ n @first)))
+```
+
+```text
+x.slarp:7: error: still borrowed: xs
+  in: (eat xs)
+  borrowed by first, at x.slarp:6: (Array.nth &xs 0)
+  fix: copy xs: @&xs
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (defn dealloc [p] ())
+(defn main []
+  (let [xs [1 2 3]
+        first (Array.nth &xs 0)]
+    (do (set! xs [4])
+        @first)))
+```
+
+```text
+x.slarp:5: error: still borrowed: xs
+  in: (set! xs [4])
+  borrowed by first, at x.slarp:4: (Array.nth &xs 0)
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig both (Fn [(Ref (Array Int)) (Array Int)] Int))
+(defn both [a b] 1)
+(defn main []
+  (let [xs [1 2 3]]
+    (both &xs xs)))
+```
+
+```text
+x.slarp:6: error: still borrowed: xs
+  in: (both &xs xs)
+  borrowed by what comes before it, at x.slarp:6: &xs
+  fix: copy xs: @&xs
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (defn dealloc [p] ())
+(defn main []
+  @(let [xs [1 2 3]]
+     (Array.nth &xs 0)))
+```
+
+```text
+x.slarp:3: error: reference outlives the value it borrows
+  in: (let [xs [1 2 3]] (Array.nth &xs 0))
+  it borrows from xs, which ends there: bound at x.slarp:3
+  fix: bind xs further out
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig first (Fn [(Array Int)] (Ref Int)))
+(defn first [xs] (Array.nth &xs 0))
+```
+
+```text
+x.slarp:3: error: reference outlives the value it borrows
+  in: (defn first [xs] (Array.nth &xs 0))
+  it borrows from xs, a parameter, which ends there
+  fix: take xs as a (Ref (Array Int)), and write xs for &xs
+```
+
+```clojure
+(deftype Box [r (Ref Int)])
+(defn main []
+  (let [a 1
+        box (Box.init &a)
+        b 2]
+    (do (set! box (Box.init &b))
+        0)))
+```
+
+```text
+x.slarp:6: error: reference outlives the value it borrows
+  in: (set! box (Box.init &b))
+  it borrows from b, bound at x.slarp:5, which ends before box
+  fix: bind b before box
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig eat (Fn [(Array Int)] Int))
+(defn eat [xs] (Array.length &xs))
+(defn main []
+  (let [xs [1 2 3]
+        f (fn [] (eat xs))]
+    (f)))
+```
+
+```text
+x.slarp:6: error: cannot move out of a closure: xs
+  in: (eat xs)
+  fix: copy it: @&xs, or let eat take a (Ref (Array Int)), as it only looks at it, and give it &xs
+```
+
+What has a drop function cannot be copied, so that is no way out.
+
+```clojure
+(deftype File [fd Int])
+(defn close [f] ())
+(implement drop File close)
+(sig eat (Fn [File] Int))
+(defn eat [f] 1)
+(defn main []
+  (let [f (File.init 3)]
+    (+ (eat f) (eat f))))
+```
+
+```text
+x.slarp:8: error: used after move: f
+  in: (eat f)
+  moved at x.slarp:8: (eat f)
+```
+
+```clojure
+(sig f (Fn [Int] Int))
+(defn f [x]
+  (do (set! x 2) x))
+```
+
+```text
+x.slarp:3: error: cannot set!: x
+  in: (set! x 2)
+  x is a parameter
+  fix: give it a local of its own: (let [x x] ...)
+```
+
+Every value that a local was given is remembered, so an older borrow has its own line.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(deftype View [r (Ref (Array Int))])
+(sig eat (Fn [(Array Int)] Int))
+(defn eat [xs] (Array.length &xs))
+(defn main []
+  (let [a [1] b [2]
+        v (View.init &a)]
+    (do (set! v (View.init &b))
+        (eat a)
+        (Array.length @(View.r &v)))))
+```
+
+```text
+x.slarp:9: error: still borrowed: a
+  in: (eat a)
+  borrowed by v, at x.slarp:7: (View.init &a)
+  fix: copy a: @&a
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(deftype View [r (Ref (Array Int))])
+(sig eat (Fn [(Array Int)] Int))
+(defn eat [xs] (Array.length &xs))
+(defn main []
+  (let [a [1] b [2]
+        v (View.init &a)]
+    (do (set! v (View.init &b))
+        (eat b)
+        (Array.length @(View.r &v)))))
+```
+
+```text
+x.slarp:9: error: still borrowed: b
+  in: (eat b)
+  borrowed by v, at x.slarp:8: (View.init &b)
+  fix: copy b: @&b
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(deftype View [r (Ref (Array Int))])
+(deftype Pair [v View n Int])
+(sig eat (Fn [(Array Int)] Int))
+(defn eat [xs] (Array.length &xs))
+(defn main []
+  (let [a [1] b [2]
+        p (Pair.init (View.init &a) 1)]
+    (do (replace! (Pair.v &p) (View.init &b))
+        (eat b)
+        @(Pair.n &p))))
+```
+
+```text
+x.slarp:10: error: still borrowed: b
+  in: (eat b)
+  borrowed by p, at x.slarp:9: (View.init &b)
+  fix: copy b: @&b
+```
+
+A copy does not help in a `set!` of the same local, as that needs it to be free too.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (defn dealloc [p] ())
+(defn main []
+  (let [xs [1 2 3]
+        first (Array.nth &xs 0)]
+    (do (set! xs (Array.push-back xs 4))
+        @first)))
+```
+
+```text
+x.slarp:5: error: still borrowed: xs
+  in: (Array.push-back xs 4)
+  borrowed by first, at x.slarp:4: (Array.nth &xs 0)
+```
+
+What is between two locals that are borrowed counts as borrowed too. Nothing borrows `b` here.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(deftype View [r (Ref (Array Int))])
+(sig eat (Fn [(Array Int)] Int))
+(defn eat [xs] (Array.length &xs))
+(defn main []
+  (let [a [1] b [2] c [3]
+        v (View.init &a)]
+    (do (set! v (View.init &c))
+        (eat b)
+        (Array.length @(View.r &v)))))
+```
+
+```text
+x.slarp:9: error: still borrowed: b
+  in: (eat b)
+  v borrows from a local that is older than b and from one that is newer, and then all in between count
+  fix: copy b: @&b
+```
+
+Of the arguments that wait, the one that borrows.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig pick (Fn [(Ref (Array Int))] (Ref (Array Int))))
+(defn pick [xs] xs)
+(sig three (Fn [(Ref (Array Int)) Int (Array Int)] Int))
+(defn three [r n xs] n)
+(defn main []
+  (let [xs [1 2]]
+    (three (pick &xs)
+           (Array.length &xs)
+           xs)))
+```
+
+```text
+x.slarp:10: error: still borrowed: xs
+  in: (three (pick &xs) (Array.length &xs) xs)
+  borrowed by what comes before it, at x.slarp:8: (pick &xs)
+  fix: copy xs: @&xs
+```
+
+The let of who borrows can end first if nothing after it needs that.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig eat (Fn [(Array Int)] Int))
+(defn eat [xs] (Array.length &xs))
+(defn main []
+  (let [xs [1 2]
+        first (Array.nth &xs 0)
+        n @first]
+    (do (+ n @first)
+        (eat xs))))
+```
+
+```text
+x.slarp:9: error: still borrowed: xs
+  in: (eat xs)
+  borrowed by first, at x.slarp:6: (Array.nth &xs 0)
+  fix: first end the let of first, or copy xs: @&xs
+```
+
+Not if something else borrows too, or if the `let` is of a macro.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig eat (Fn [(Array Int)] Int))
+(defn eat [xs] (Array.length &xs))
+(defn main []
+  (let [xs [1 2]
+        r &xs]
+    (let [q &xs]
+      (do (Array.length q)
+          (eat xs)
+          0))))
+```
+
+```text
+x.slarp:9: error: still borrowed: xs
+  in: (eat xs)
+  borrowed by q, at x.slarp:7: &xs
+  fix: copy xs: @&xs
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig eat (Fn [(Array Int)] Int))
+(defn eat [xs] (Array.length &xs))
+(defmacro with-first [x xs body] `(let [%x (Array.nth %xs 0)] %body))
+(defn main []
+  (let [xs [1 2]]
+    (with-first x &xs (do (+ @x 1) (eat xs)))))
+```
+
+```text
+x.slarp:7: error: still borrowed: xs
+  in: (eat xs)
+  borrowed by x, at x.slarp:7: (Array.nth &xs 0)
+  fix: copy xs: @&xs
+```
+
+A local that a `fn` captured is no parameter.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (defn dealloc [p] ())
+(defn main []
+  (let [xs [1 2]
+        f (fn [] &xs)]
+    (Array.length (f))))
+```
+
+```text
+x.slarp:4: error: reference outlives the value it borrows
+  in: (fn [] &xs)
+  it borrows from xs, which the fn captured
+  fix: give back a copy, with a @ in front: what comes out is a (Array Int) then
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig eat (Fn [(Array Int)] Int))
+(defn eat [xs] (Array.length &xs))
+(defn main []
+  (let [xs [1 2]
+        r &xs
+        f (fn [] (Array.length &xs))]
+    (f)))
+```
+
+```text
+x.slarp:7: error: still borrowed: xs
+  in: (fn [] (Array.length &xs))
+  borrowed by r, at x.slarp:6: &xs
+  fix: give the fn a copy: (let [c @&xs] (fn ...)), with c in it for xs
+```
+
+A closure that is returned cannot have a reference, but it can have a copy.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig eat (Fn [(Array Int)] Int))
+(defn eat [xs] (Array.length &xs))
+(defn make [xs]
+  (let [f (fn [] (Array.length &xs))]
+    (do (eat xs) f)))
+(defn main [] ((make [1])))
+```
+
+```text
+x.slarp:6: error: used after move: xs
+  in: (eat xs)
+  moved into the fn at x.slarp:5: (fn [] (Array.length &xs))
+  fix: give the fn a copy: (let [c @&xs] (fn ...)), with c in it for xs
+slarp: there may be errors in more functions than these
+```
+
+```clojure
+(deftype File [fd Int]) (defn close [f] ()) (implement drop File close)
+(defn main []
+  (let [file (File.init 1)
+        f (fn [] @(File.fd &file))]
+    (+ (f) @(File.fd &file))))
+```
+
+```text
+x.slarp:5: error: used after move: file
+  in: (File.fd &file)
+  moved into the fn at x.slarp:4: (fn [] @(File.fd &file))
+```
+
+A local cannot be bound before itself, and not before what its value needs.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig same (Fn [(Ref (Array (Fn [] Int)))] (Array (Fn [] Int))))
+(defn same [fs] [])
+(defn main []
+  (let [hooks [(fn [] 1)]]
+    (do (set! hooks (same &hooks)) 0)))
+```
+
+```text
+x.slarp:6: error: reference outlives the value it borrows
+  in: (set! hooks (same &hooks))
+  it borrows from hooks itself
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(deftype View [r (Ref (Array Int))])
+(defn main []
+  (let [a [1]
+        v (View.init &a)
+        n 5
+        b [n]]
+    (do (set! v (View.init &b)) 0)))
+```
+
+```text
+x.slarp:8: error: reference outlives the value it borrows
+  in: (set! v (View.init &b))
+  it borrows from b, bound at x.slarp:7, which ends before v
+```
+
+A reference that leaves the function can be a copy instead.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig f (Fn [Int] (Ref (Array Int))))
+(defn f [n] (let [xs [n]] &xs))
+```
+
+```text
+x.slarp:3: error: reference outlives the value it borrows
+  in: (let [xs [n]] &xs)
+  it borrows from xs, which ends there: bound at x.slarp:3
+  fix: give back a copy, with a @ in front: what comes out is a (Array Int) then
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (defn dealloc [p] ())
+(defn main []
+  (Array.length (let [n 1 xs [n]] &xs)))
+```
+
+```text
+x.slarp:3: error: reference outlives the value it borrows
+  in: (let [n 1 xs [n]] &xs)
+  it borrows from xs, which ends there: bound at x.slarp:3
+```
+
+### What the place wants
+
+A `&` that is missing is an error in the types, but the one about ownership comes first. Its `fix:` is for both.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig len (Fn [(Ref (Array Int))] Int))
+(defn len [xs] (Array.length xs))
+(sig main (Fn [] Int))
+(defn main []
+  (let [a [1 2] r &a]
+    (+ (len a) (len r))))
+```
+
+```text
+x.slarp:7: error: still borrowed: a
+  in: (len a)
+  borrowed by r, at x.slarp:6: &a
+  fix: lend it: &a
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (defn dealloc [p] ())
+(sig main (Fn [] Int))
+(defn main []
+  (let [xs [1 2] first (Array.nth &xs 0)]
+    (do (Array.aset! xs 1 5)
+        @first)))
+```
+
+```text
+x.slarp:5: error: still borrowed: xs
+  in: (Array.aset! xs 1 5)
+  borrowed by first, at x.slarp:4: (Array.nth &xs 0)
+  fix: lend it: &xs
+```
+
+`show` has no type to check before.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (defn dealloc [p] ())
+(sig main (Fn [] Int))
+(defn main []
+  (let [xs [1 2] first (Array.nth &xs 0)]
+    (do (show xs) @first)))
+```
+
+```text
+x.slarp:5: error: still borrowed: xs
+  in: (show xs)
+  borrowed by first, at x.slarp:4: (Array.nth &xs 0)
+  fix: lend it: &xs
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (defn dealloc [p] ())
+(sig pick (Fn [] (Fn [Int] Int)))
+(defn pick []
+  (let [r [1 2]] (fn [k] @(Array.nth r k))))
+(sig main (Fn [] Int))
+(defn main [] ((pick) 0))
+```
+
+```text
+x.slarp:4: error: cannot move out of a closure: r
+  in: (Array.nth r k)
+  fix: lend it: &r
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(deftype View [r (Ref (Array Int))])
+(sig view (Fn [(Ref (Array Int))] View))
+(defn view [xs] (View.init xs))
+(sig f (Fn [(Array Int)] (Fn [] View)))
+(defn f [xs] (fn [] (view xs)))
+(defn main [] 0)
+```
+
+```text
+x.slarp:6: error: cannot move out of a closure: xs
+  in: (view xs)
+```
+
+What cannot be copied can be lent.
+
+```clojure
+(deftype File [fd Int]) (defn close [f] ()) (implement drop File close)
+(sig look (Fn [(Ref File)] Int))
+(defn look [f] 1)
+(sig main (Fn [] Int))
+(defn main []
+  (let [f (File.init 1) r &f]
+    (+ (look f) @(File.fd r))))
+```
+
+```text
+x.slarp:7: error: still borrowed: f
+  in: (look f)
+  borrowed by r, at x.slarp:6: &f
+  fix: lend it: &f
+```
+
+What a `do` or a `let` gives goes to the same place.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig len (Fn [(Ref (Array Int))] Int))
+(defn len [xs] (Array.length xs))
+(sig main (Fn [] Int))
+(defn main []
+  (let [a [1 2] r &a]
+    (+ (len (do 1 a)) (len r))))
+```
+
+```text
+x.slarp:7: error: still borrowed: a
+  in: (do 1 a)
+  borrowed by r, at x.slarp:6: &a
+  fix: lend it: &a
+```
+
+One branch of an `if` is not enough.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig len (Fn [(Ref (Array Int))] Int))
+(defn len [xs] (Array.length xs))
+(sig main (Fn [] Int))
+(defn main []
+  (let [a [1 2] r &a]
+    (+ (len (if true a [3])) (len r))))
+```
+
+```text
+x.slarp:7: error: still borrowed: a
+  in: (if true a [3])
+  borrowed by r, at x.slarp:6: &a
+```
+
+The branches have to agree, but on what the place wants.
+
+```clojure
+(sig f (Fn [Int] Int))
+(defn f [x] x)
+(sig g (Fn [(Ref Int)] Int))
+(defn g [x] 1)
+(defn main [] (let [n 1] (f (if true &n n))))
+```
+
+```text
+x.slarp:5: error: expected (Ref Int), got Int
+  in: (if true &n n)
+  n is a branch of if, and all have one type
+```
+
+```clojure
+(sig f (Fn [Int] Int))
+(defn f [x] x)
+(sig g (Fn [(Ref Int)] Int))
+(defn g [x] 1)
+(defn main [] (let [n 1] (g (if true &n n))))
+```
+
+```text
+x.slarp:5: error: expected (Ref Int), got Int
+  in: (if true &n n)
+  n is a branch of if, and all have one type
+  fix: lend it: &n
+```
+
+```clojure
+(deftype Maybe No (Yes [Int])) (deftype Box (Full [(Array Int)]) Empty)
+(sig f (Fn [Int] Int))
+(defn f [x] x)
+(sig g (Fn [(Ref Int)] Int))
+(defn g [x] 1)
+(defn main [] (let [n 1] (f (match (Maybe.Yes 1) (Maybe.Yes m) &n _ n))))
+```
+
+```text
+x.slarp:6: error: expected (Ref Int), got Int
+  in: (match (Maybe.Yes 1) (Maybe.Yes m) &n _ n)
+  n is a branch of match, and all have one type
+slarp: there may be errors in more functions than these
+```
+
+To end the `let` of `first` would leave the error in the types.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig len (Fn [(Ref (Array Int))] Int))
+(defn len [xs] (Array.length xs))
+(sig main (Fn [] Int))
+(defn main []
+  (let [xs [1 2]]
+    (let [first (Array.nth &xs 0)] (len xs))))
+```
+
+```text
+x.slarp:7: error: still borrowed: xs
+  in: (len xs)
+  borrowed by first, at x.slarp:7: (Array.nth &xs 0)
+  fix: lend it: &xs
+```
+
+A copy is for a place that wants the value, also if something else in the function is wrong.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig eat (Fn [(Array Int)] Int))
+(defn eat [xs] (Array.length &xs))
+(sig len (Fn [(Ref (Array Int))] Int))
+(defn len [xs] (Array.length xs))
+(sig main (Fn [] Int))
+(defn main []
+  (let [xs [1 2] n (eat xs)]
+    (+ n (len xs))))
+```
+
+```text
+x.slarp:9: error: used after move: xs
+  in: (len xs)
+  moved at x.slarp:8: (eat xs)
+  fix: there, copy it: @&xs, or let eat take a (Ref (Array Int)), as it only looks at it, and give it &xs
+```
+
+```clojure
+(deftype Maybe No (Yes [Int])) (deftype Box (Full [(Array Int)]) Empty)
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig main (Fn [] Int))
+(defn main []
+  (let [b (Box.Full [1]) r &b n (match b (Box.Full xs) 1 _ 0)]
+    (+ n (+ "s" (match-ref r (Box.Full xs) 1 _ 0)))))
+```
+
+```text
+x.slarp:5: error: still borrowed: b
+  in: (match b (Box.Full xs) 1 _ 0)
+  borrowed by r, at x.slarp:5: &b
+  fix: copy b: @&b
+```
+
+```clojure
+(deftype Maybe No (Yes [Int])) (deftype Box (Full [(Array Int)]) Empty)
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig main (Fn [] Int))
+(defn main []
+  (let [b (Box.Full [1]) r &b n (match-ref b (Box.Full xs) 1 _ 0)]
+    (+ n (match-ref r (Box.Full xs) 1 _ 0))))
+```
+
+```text
+x.slarp:5: error: still borrowed: b
+  in: (match-ref b (Box.Full xs) 1 _ 0)
+  borrowed by r, at x.slarp:5: &b
+  fix: lend it: &b
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (defn dealloc [p] ())
+(sig main (Fn [] Int))
+(defn main []
+  (let [xs [1 2] r &xs ys @xs]
+    (Array.length r)))
+```
+
+```text
+x.slarp:4: error: still borrowed: xs
+  in: (let [xs [1 2] r &xs ys @xs] (Array.length r))
+  borrowed by r, at x.slarp:4: &xs
+  fix: copy xs: @&xs
+```
+
+```clojure
+(deftype File [fd Int]) (defn close [f] ()) (implement drop File close)
+(sig look (Fn [(Ref File)] Int))
+(defn look [f] 1)
+(sig main (Fn [] Int))
+(defn main []
+  (let [f (File.init 1) r &f g @f]
+    @(File.fd r)))
+```
+
+```text
+x.slarp:6: error: still borrowed: f
+  in: (let [f (File.init 1) r &f g @f] @(File.fd r))
+  borrowed by r, at x.slarp:6: &f
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (defn dealloc [p] ())
+(sig main (Fn [] Int))
+(defn main []
+  (let [xs [1 2]]
+    (let [r &xs] (Array.length @xs))))
+```
+
+```text
+x.slarp:5: error: still borrowed: xs
+  in: (Array.length @xs)
+  borrowed by r, at x.slarp:5: &xs
+  fix: copy xs: @&xs
+```
+
+Any type goes here, so it can be this one that is wrong.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig eat (Fn [(Array Int)] Int))
+(defn eat [xs] (Array.length &xs))
+(defn same [x] x)
+(sig main (Fn [] Int))
+(defn main []
+  (let [xs [1 2] ys (same xs)]
+    (+ (eat xs) (+ 1 "s"))))
+```
+
+```text
+x.slarp:8: error: used after move: xs
+  in: (eat xs)
+  moved at x.slarp:7: (same xs)
+slarp: there may be errors in more functions than these
+```
+
+A local can have the name of a function. Then neither the type of that function nor its place says anything.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig len (Fn [(Ref (Array Int))] Int))
+(defn len [xs] (Array.length xs))
+(sig main (Fn [] Int))
+(defn main []
+  (let [xs [1 2] r &xs len (fn [ys] (Array.length &ys)) n (len xs)]
+    (+ n (+ "s" (Array.length r)))))
+```
+
+```text
+x.slarp:6: error: still borrowed: xs
+  in: (len xs)
+  borrowed by r, at x.slarp:6: &xs
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig eat (Fn [(Array Int)] Int))
+(defn eat [xs] (Array.length &xs))
+(sig main (Fn [] Int))
+(defn main []
+  (let [xs [1 2] r &xs eat (fn [ys] (Array.length ys)) n (eat xs)]
+    (+ n (Array.length r))))
+```
+
+```text
+x.slarp:6: error: expected (Ref (Array _)), got (Array Int)
+  in: (eat xs)
+  xs is argument 1 of eat
+  fix: lend it: &xs
+```
+
+A reference that would not stay is no way out.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(deftype View [r (Ref (Array Int))])
+(sig eat (Fn [(Array Int)] Int))
+(defn eat [xs] (Array.length &xs))
+(sig view (Fn [(Ref (Array Int))] View))
+(defn view [xs] (View.init xs))
+(sig main (Fn [] Int))
+(defn main []
+  (let [a [1] v (View.init &a) xs [1 2] r &xs]
+    (do (set! v (view xs))
+        (Array.length r))))
+```
+
+```text
+x.slarp:10: error: still borrowed: xs
+  in: (view xs)
+  borrowed by r, at x.slarp:9: &xs
+```
+
+Neither is one in the new value of the same local.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig more (Fn [(Ref (Array Int))] (Array Int)))
+(defn more [xs] @xs)
+(sig main (Fn [] Int))
+(defn main []
+  (let [xs [1 2] r &xs]
+    (do (set! xs (more xs)) (Array.length r))))
+```
+
+```text
+x.slarp:7: error: still borrowed: xs
+  in: (more xs)
+  borrowed by r, at x.slarp:6: &xs
+```
+
+What these say does compile.
+
+```clojure
+(deftype File [fd Int]) (defn close [f] ()) (implement drop File close)
+(sig look (Fn [(Ref File)] Int))
+(defn look [f] 1)
+(deftype Maybe No (Yes [Int]))(register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
+(deftype Box (Full [(Array Int)]) Empty)
+(sig eat (Fn [(Array Int)] Int))
+(defn eat [xs] (Array.length &xs))
+(sig len (Fn [(Ref (Array Int))] Int))
+(defn len [xs] (Array.length xs))
+(sig more (Fn [(Ref (Array Int))] (Array Int)))
+(defn more [xs] @xs)
+(sig main (Fn [] Int))
+(defn main []
+___)
+```
+
+| Program | Error |
+| --- | --- |
+| `(let [a [1 2] r &a] (+ (len &a) (len r)))` | accepted |
+| `(let [xs [1 2] first (Array.nth &xs 0)] (do (Array.aset! &xs 1 5) @first))` | accepted |
+| `(let [xs [1 2] first (Array.nth &xs 0)] (do (show &xs) @first))` | accepted |
+| `((let [r [1 2]] (fn [k] @(Array.nth &r k))) 0)` | accepted |
+| `(let [f (File.init 1) r &f] (+ (look &f) @(File.fd r)))` | accepted |
+| `(let [a [1 2] r &a] (+ (len (do 1 &a)) (len r)))` | accepted |
+| `(let [a [1 2] r &a] (+ (len &(if true @&a [3])) (len r)))` | accepted |
+| `(let [xs [1 2]] (let [first (Array.nth &xs 0)] (len &xs)))` | accepted |
+| `(let [xs [1 2] n (eat @&xs)] (+ n (len &xs)))` | accepted |
+| `(let [b (Box.Full [1]) r &b n (match @&b (Box.Full xs) 1 _ 0)] (+ n (match-ref r (Box.Full xs) 1 _ 0)))` | accepted |
+| `(let [b (Box.Full [1]) r &b n (match-ref &b (Box.Full xs) 1 _ 0)] (+ n (match-ref r (Box.Full xs) 1 _ 0)))` | accepted |
+| `(let [xs [1 2] r &xs ys @&xs] (+ (Array.length r) (len &ys)))` | accepted |
+| `(let [xs [1 2] n (len &xs)] (do (set! xs (more &xs)) n))` | accepted |
+
+### What the author wrote
+
+A name in a template is no name for who calls the macro. If all it does wants the same, what was given to it can change.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(defmacro size [a] `(let [all %a] (+ (Array.length all) @(Array.nth all 0))))
+(defn main [] (let [xs [1 2]] (size xs)))
+```
+
+```text
+x.slarp:3: error: expected a reference, got (Array Int)
+  in: (Array.length all~1)
+  all~1, which is xs, is argument 1 of Array.length (Fn [(Ref (Array a))] Int)
+  fix: lend it: &xs
+```
+
+```clojure
+(defmacro count-to [to] `(let [end %to i 0] (while (< i end) (set! i (+ i 1)))))
+(defn main [] (let [n 3] (do (count-to &n) n)))
+```
+
+```text
+x.slarp:2: error: expected Int, got (Ref Int)
+  in: (< i~1 end~1)
+  end~1, which is &n, is argument 2 of <, which takes two of one type
+  fix: give it itself, without the &: n
+```
+
+Here one use wants a reference, and the other does not.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig eat (Fn [(Array Int)] Int))
+(defn eat [xs] (Array.length &xs))
+(defmacro size [a] `(let [all %a] (+ (Array.length all) (eat all))))
+(defn main [] (let [xs [1 2]] (size xs)))
+```
+
+```text
+x.slarp:5: error: expected a reference, got (Array Int)
+  in: (Array.length all~1)
+  all~1, which is xs, is argument 1 of Array.length (Fn [(Ref (Array a))] Int)
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(defmacro size [a] `(let [all (Array.push-back %a 1)] (Array.length all)))
+(defn main [] (let [xs [1 2]] (size xs)))
+```
+
+```text
+x.slarp:3: error: expected a reference, got (Array Int)
+  in: (Array.length all~1)
+  all~1 is argument 1 of Array.length (Fn [(Ref (Array a))] Int)
+```
+
+```clojure
+(defmacro size [a] `(let [n %a] (if n (if n 1 2) 0)))
+(defn main [] (size 1))
+```
+
+```text
+x.slarp:2: error: expected Bool, got Int
+  in: (if n~1 (if n~1 1 2) 0)
+  n~1, which is 1, is the test of if
+  fix: (/= 1 0)
+```
+
+The same goes for an argument that the macro puts in two places.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig len (Fn [(Ref (Array Int))] Int))
+(defn len [xs] (Array.length xs))
+(defmacro size [a] `(+ (Array.length %a) (len %a)))
+(defn main [] (let [xs [1 2]] (size xs)))
+```
+
+```text
+x.slarp:5: error: expected a reference, got (Array Int)
+  in: (Array.length xs)
+  xs is argument 1 of Array.length (Fn [(Ref (Array a))] Int)
+  fix: lend it: &xs
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig eat (Fn [(Array Int)] Int))
+(defn eat [xs] (Array.length &xs))
+(defmacro size [a] `(+ (Array.length %a) (eat %a)))
+(defn main [] (let [xs [1 2]] (size xs)))
+```
+
+```text
+x.slarp:5: error: expected a reference, got (Array Int)
+  in: (Array.length xs)
+  xs is argument 1 of Array.length (Fn [(Ref (Array a))] Int)
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig eat (Fn [(Array Int)] Int))
+(defn eat [xs] (Array.length &xs))
+(defmacro size [a] `(+ (Array.length [%a 2]) 1))
+(defn main [] (size 1))
+```
+
+```text
+x.slarp:5: error: expected a reference, got (Array Int)
+  in: (Array.length [1 2])
+  [1 2] is argument 1 of Array.length (Fn [(Ref (Array a))] Int)
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(defmacro size [a] (list (car (quote (Array.length))) (list (car (quote (Array.push-back))) a 1)))
+(defn main [] (let [xs [1 2]] (size xs)))
+```
+
+```text
+x.slarp:3: error: expected a reference, got (Array Int)
+  in: (Array.length (Array.push-back xs 1))
+  (Array.push-back xs 1) is argument 1 of Array.length (Fn [(Ref (Array a))] Int)
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig eat (Fn [(Array Int)] Int))
+(defn eat [xs] (Array.length &xs))
+(sig len (Fn [(Ref (Array Int))] Int))
+(defn len [xs] (Array.length xs))
+(defmacro size [a] `(+ (len %a) (eat %a)))
+(sig main (Fn [] Int))
+(defn main []
+  (let [xs [1 2] r &xs] (+ (size xs) (len r))))
+```
+
+```text
+x.slarp:9: error: still borrowed: xs
+  in: (len xs)
+  borrowed by r, at x.slarp:9: &xs
+```
+
+A form with a call of a macro in it is not here as the author wrote it.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(defmacro size [a] `(+ %a 1))
+(defn main [] (Array.length [(size 1)]))
+```
+
+```text
+x.slarp:3: error: expected a reference, got (Array Int)
+  in: (Array.length [(+ 1 1)])
+  [(+ 1 1)] is argument 1 of Array.length (Fn [(Ref (Array a))] Int)
+```
+
+What a macro made cannot be written in another way by who calls it.
+
+```clojure
+(defmacro size [a] `(+ %a 1 2))
+(defn main [] (size 1))
+```
+
+```text
+x.slarp:2: error: wrong number of arguments: +
+  in: (+ 1 1 2)
+  wants 2: (Fn [a a] a)
+  got 3
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(defmodule String (defn print [s] ()))
+(sig println (Fn [(Ptr Byte)] Unit))
+(defn println [s] ())
+(defmacro size [a] `(println %a))
+(defn main [] (do (size [\a]) 0))
+```
+
+```text
+x.slarp:6: error: expected (Ptr Byte), got (Array Byte)
+  in: (println [\a])
+  [\a] is argument 1 of println (Fn [(Ptr Byte)] Unit), defined at x.slarp:3
+slarp: there may be errors in more functions than these
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(defmodule String (defn from-cstr [s] [\a]))
+(sig need (Fn [(Array Byte)] Int))
+(defn need [s] 1)
+(defmacro size [a] `(+ (need %a) (need %a)))
+(defn main [] (size "s"))
+```
+
+```text
+x.slarp:6: error: expected (Array Byte), got (Ptr Byte)
+  in: (need "s")
+  "s" is argument 1 of need (Fn [(Array Byte)] Int), defined at x.slarp:3
+  fix: (String.from-cstr "s")
+slarp: there may be errors in more functions than these
+```
+
+```clojure
+(sig small (Fn [Int8] Int))
+(defn small [x] 1)
+(defmacro size [a] `(+ (small %a) %a))
+(defn main [] (size 1))
+```
+
+```text
+x.slarp:4: error: expected Int8, got Int
+  in: (small 1)
+  1 is argument 1 of small (Fn [Int8] Int), defined at x.slarp:1
+```
+
+```clojure
+(defmacro size [a] `(let [n %a] (if n 1 0)))
+(defn main [] (size 1))
+```
+
+```text
+x.slarp:2: error: expected Bool, got Int
+  in: (if n~1 1 0)
+  n~1, which is 1, is the test of if
+  fix: (/= 1 0)
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig eat (Fn [(Array Int)] Int))
+(defn eat [xs] (Array.length &xs))
+(defmacro size [a] `(let [xs [1] v %a] (do (eat xs) (Array.length &xs))))
+(defn main [] (size 1))
+```
+
+```text
+x.slarp:5: error: used after move: xs~1
+  in: (Array.length &xs~1)
+  moved at x.slarp:5: (eat xs~1)
+```
+
+```clojure
+(defmacro size [a] `@%a)
+(defn main [] (size 1))
+```
+
+```text
+x.slarp:2: error: expected a reference, got Int
+  in: (defn main [] @1)
+```
+
+```clojure
+(defmacro size [a] `(%a))
+(defn main [] (let [n 1] (size n)))
+```
+
+```text
+x.slarp:2: error: cannot call this
+  in: (n)
+  n is Int
+```
+
+```clojure
+(deftype Maybe No (Yes [Int])) (deftype Box (Full [(Array Int)]) Empty)
+(defmacro size [a] `(match %a (Maybe.Yes n) n))
+(defn main [] (size (Maybe.Yes 1)))
+```
+
+```text
+x.slarp:3: error: match does not cover: No
+  in: (match (Maybe.Yes 1) (Maybe.Yes n~1) n~1)
+slarp: there may be errors in more functions than these
+```
+
+```clojure
+(deftype Maybe No (Yes [Int])) (deftype Box (Full [(Array Int)]) Empty)
+(defmacro size [a] `(match %a Maybe.Yess 1 _ 2))
+(defn main [] (size (Maybe.Yes 1)))
+```
+
+```text
+x.slarp:3: error: not a pattern for Maybe
+  in: (match (Maybe.Yes 1) Maybe.Yess 1 _ 2)
+  near: Maybe.Yes (Fn [Int] Maybe)
+slarp: there may be errors in more functions than these
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig eat (Fn [(Array Int)] Int))
+(defn eat [xs] (Array.length &xs))
+(defmacro size [a] `(fn [] (eat %a)))
+(defn main [] (let [xs [1 2] f (size xs)] (+ (f) (eat xs))))
+```
+
+```text
+x.slarp:5: error: used after move: xs
+  in: (eat xs)
+  moved into the fn at x.slarp:5: (fn [] (eat xs))
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(defmacro size [a] `(let [ys %a] &ys))
+(defn main [] (Array.length (size [1])))
+```
+
+```text
+x.slarp:3: error: reference outlives the value it borrows
+  in: (let [ys~1 [1]] &ys~1)
+  it borrows from ys~1, which ends there: bound at x.slarp:3
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(defmacro size [a] `(+ 1 @(let [n 1] (Array.nth &[%a] 0))))
+(defn main [] (size 1))
+```
+
+```text
+x.slarp:3: error: reference outlives the value it borrows
+  in: (let [n~1 1] (Array.nth &[1] 0))
+  it borrows from a temporary, which ends there: bound at x.slarp:3
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(defmacro size [a] `(+ 1 @(let [ys [%a]] (Array.nth &ys 0))))
+(defn main [] (size 1))
+```
+
+```text
+x.slarp:3: error: reference outlives the value it borrows
+  in: (let [ys~1 [1]] (Array.nth &ys~1 0))
+  it borrows from ys~1, which ends there: bound at x.slarp:3
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig eat (Fn [(Array Int)] Int))
+(defn eat [xs] (Array.length &xs))
+(defmacro size [a b] `(let [r (Array.nth %a 0)] (do @r %b)))
+(defn main [] (let [xs [1 2]] (size &xs (eat xs))))
+```
+
+```text
+x.slarp:5: error: still borrowed: xs
+  in: (eat xs)
+  borrowed by r~1, at x.slarp:5: (Array.nth &xs 0)
+  fix: copy xs: @&xs
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(deftype View [r (Ref (Array Int))])
+(defmacro size [a] `(let [v (View.init &[1])] (let [b [2]] (do (set! v (View.init &b)) %a))))
+(defn main [] (size 1))
+```
+
+```text
+x.slarp:4: error: reference outlives the value it borrows
+  in: (set! v~1 (View.init &b~1))
+  it borrows from b~1, bound at x.slarp:4, which ends before v~1
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(deftype View [r (Ref (Array Int))])
+(defmacro size [v a] `(let [b [2]] (do (set! %v (View.init &b)) %a)))
+(defn main [] (let [a [1] v (View.init &a)] (size v 1)))
+```
+
+```text
+x.slarp:4: error: reference outlives the value it borrows
+  in: (set! v (View.init &b~1))
+  it borrows from b~1, bound at x.slarp:4, which ends before v
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(deftype View [r (Ref (Array Int))])
+(defmacro size [v] `(do (set! %v (View.init &[2])) 1))
+(defn main [] (let [a [1] v (View.init &a)] (size v)))
+```
+
+```text
+x.slarp:4: error: reference outlives the value it borrows
+  in: (set! v (View.init &[2]))
+  it borrows from a temporary, bound at x.slarp:4, which ends before v
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig String.= (Fn [(Ref (Array Byte)) (Ref (Array Byte))] Bool))
+(defn String.= [a b] true)
+(defmacro size [a] `(= %a %a))
+(defn main [] (let [xs [1 2]] (if (size &[\a]) 1 0)))
+```
+
+```text
+x.slarp:5: error: cannot compare (Ref (Array Byte))
+  in: (= &[\a] &[\a])
+  &[\a] is argument 1 of =, which takes two of one type
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig give (Fn [(Array Int)] (Ref (Array Int))))
+(defmacro giver [name x] `(defn %name [%x] &%x))
+(giver give xs)
+```
+
+```text
+x.slarp:4: error: reference outlives the value it borrows
+  in: (defn give [xs] &xs)
+  it borrows from xs, a parameter, which ends there
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig give (Fn [Int] (Ref (Array Int))))
+(defmacro giver [name] `(defn %name [n] (let [xs [n]] &xs)))
+(giver give)
+```
+
+```text
+x.slarp:4: error: reference outlives the value it borrows
+  in: (let [xs~1 [n~1]] &xs~1)
+  it borrows from xs~1, which ends there: bound at x.slarp:4
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(defmacro size [x a] `(let [%x %a] &%x))
+(defn main [] (Array.length (size ys [1])))
+```
+
+```text
+x.slarp:3: error: reference outlives the value it borrows
+  in: (let [ys [1]] &ys)
+  it borrows from ys, which ends there: bound at x.slarp:3
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(deftype View [r (Ref (Array Int))])
+(defmacro size [v a] `(let [%v (View.init &[1])] %a))
+(defn main [] (size v (let [b [2]] (do (set! v (View.init &b)) 1))))
+```
+
+```text
+x.slarp:4: error: reference outlives the value it borrows
+  in: (set! v (View.init &b))
+  it borrows from b, bound at x.slarp:4, which ends before v
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(deftype View [r (Ref (Array Int))])
+(defmacro size [b a] `(let [%b [2]] %a))
+(defn main [] (let [a [1] v (View.init &a)] (size b (do (set! v (View.init &b)) 1))))
+```
+
+```text
+x.slarp:4: error: reference outlives the value it borrows
+  in: (set! v (View.init &b))
+  it borrows from b, bound at x.slarp:4, which ends before v
+```
+
+A hole in two places can be two types.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig eat (Fn [(Array Int)] Int))
+(defn eat [xs] (Array.length &xs))
+(sig len (Fn [(Ref (Array Int))] Int))
+(defn len [xs] (Array.length xs))
+(defmacro size [a] `(+ (len %a) (eat %a)))
+(defn main [] (let [xs [1 2]] (size ?)))
+```
+
+```text
+x.slarp:7: error: hole ? wants (Ref (Array Int))
+  in: (len ?)
+  locals: xs (Array Int)
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig len (Fn [(Ref (Array Int))] Int))
+(defn len [xs] (Array.length xs))
+(defmacro size [a] `(len %a))
+(defn main [] (let [xs [1 2]] (size ?)))
+```
+
+```text
+x.slarp:5: error: hole ? wants (Ref (Array Int))
+  in: (len ?)
+  locals: xs (Array Int)
+  fits: &xs
+```
+
+What these say does compile too.
+
+```clojure
+(register alloc (Fn [Int] (Ptr Byte)) "malloc") (register dealloc (Fn [(Ptr Byte)] Unit) "free")
+(sig eat (Fn [(Array Int)] Int))
+(defn eat [xs] (Array.length &xs))
+(sig len (Fn [(Ref (Array Int))] Int))
+(defn len [xs] (Array.length xs))
+(defmacro size [a] `(let [all %a] (+ (Array.length all) @(Array.nth all 0))))
+(defmacro both [a] `(+ (Array.length %a) (len %a)))
+(defmacro count-to [to] `(let [end %to i 0] (while (< i end) (set! i (+ i 1)))))
+(defmacro one [a] `(len %a))
+(sig main (Fn [] Int))
+(defn main []
+___)
+```
+
+| Program | Error |
+| --- | --- |
+| `(let [xs [1 2]] (size &xs))` | accepted |
+| `(let [xs [1 2]] (both &xs))` | accepted |
+| `(let [n 3] (do (count-to n) n))` | accepted |
+| `(let [xs [1 2]] (one &xs))` | accepted |
+### Brackets
+
+The reader sees a missing bracket at the end of the file, and one too many where nothing is open any more. If the
+indentation says where it should have been, so does the hint.
+
+```clojure
+(defn f [x]
+  (let [y (+ x 1)
+    (* y 2)))
+(defn g [] 1)
+```
+
+```text
+x.slarp:3: error: unexpected character
+  hint: [y on line 2 is still open at line 3, which is not indented further
+```
+
+```clojure
+(defn f [x]
+  (do
+    (let [y (+ x 1)]
+      (* y 2)))
+(defn g [] 1)
+(defn main [] (g))
+```
+
+```text
+x.slarp:1: error: unclosed bracket
+  hint: (defn on line 1 is still open at line 5, which starts at the left margin
+```
+
+```clojure
+(defn f [x]
+  (do
+    (g (+ x 1)
+    (g (+ x 2))
+    x))
+(defn g [x] x)
+```
+
+```text
+x.slarp:1: error: unclosed bracket
+  hint: (g on line 3 is still open at line 4, which is not indented further
+```
+
+```clojure
+(defn f [x]
+  (do
+    (g x
+    )
+    (g x))
+(defn g [x] x)
+```
+
+```text
+x.slarp:1: error: unclosed bracket
+  hint: (defn on line 1 is still open at line 6, which starts at the left margin
+```
+
+```clojure
+(defn f [x]
+  (let [y (+ x 1)])
+    (* y 2)))
+(defn g [] 1)
+```
+
+```text
+x.slarp:3: error: unexpected character
+  hint: (let on line 2 is closed before line 3, which is indented as if it is still open
+```
+
+```clojure
+(defn f [x] (g x))
+  (+ x 1))
+(defn g [x] x)
+```
+
+```text
+x.slarp:2: error: unexpected character
+  hint: (defn on line 1 is closed before line 2, which is indented as if it is still open
+```
+
+In a module every definition is indented, or none.
+
+```clojure
+(defmodule Shop
+  (defn total [a b]
+    (+ a (* b 2))
+  (defn half [x] (/ x 2)))
+(defn main [] 0)
+```
+
+```text
+x.slarp:1: error: unclosed bracket
+  hint: (defn on line 2 is still open at line 4, which is not indented further
+```
+
+```clojure
+(defmodule Shop
+(defn total [a b] (+ a b))
+(defn half [x]
+  (/ x 2)
+(defn third [x] (/ x 3))
+)
+(defn main [] 0)
+```
+
+```text
+x.slarp:1: error: unclosed bracket
+  hint: (defn on line 3 is still open at line 5, which starts at the left margin
+```
+
+With two mistakes in a function it is only certain that the function is not closed.
+
+```clojure
+(defn f [x]
+  (do
+    (g (+ x 1)
+    (g (+ x 2)))
+    (g (+ x 3)
+    x))
+(defn g [x] x)
+```
+
+```text
+x.slarp:1: error: unclosed bracket
+  hint: (defn on line 1 is still open at line 7, which starts at the left margin
+```
+
+Nothing is said if the brackets are not right again with that one change, or if other lines are indented that way too.
+
+```clojure
+(defn f [x]
+  (+ x 1)))
+(defn g [] 1)
+```
+
+```text
+x.slarp:2: error: unexpected character
+```
+
+```clojure
+(defn f [x]
+  (let [y (+ x 1)])
+    (* y 2))))
+(defn g [] 1)
+```
+
+```text
+x.slarp:3: error: unexpected character
+```
+
+```clojure
+(defn main []
+(do (f)
+(g))))
+```
+
+```text
+x.slarp:3: error: unexpected character
+```
+
+```clojure
+(defn f [x]
+  (cond (= x 1)
+          (g)
+        (= x 2)
+          (g))))
+(defn g [] 1)
+```
+
+```text
+x.slarp:5: error: unexpected character
+```
+
+A line in a text is no line of the program, and a bracket in a text, a comment or a character is none.
+
+```clojure
+(defn f [x]
+  (do (g "a (
+b" \( ) ; and (
+      (g "\"(" \a))
+(defn g [s c] ())
+```
+
+```text
+x.slarp:1: error: unclosed bracket
+  hint: (defn on line 1 is still open at line 5, which starts at the left margin
+```
+
+What closes a bracket of the other kind is where the reader stops, so that line is enough.
+
+```clojure
+(defn f [x]
+  (let [y (+ x 1))
+    (* y 2)))
+```
+
+```text
+x.slarp:2: error: unexpected character
+```
+
+In another file the lines are those of that file.
+
+```clojure
+(include "plugin.slarp")
+(defn main [] (f 1))
+
+; plugin.slarp
+(defn g [] 1)
+(defn f [x]
+  (+ x (g))
+(defn h [] 1)
+```
+
+```text
+plugin.slarp:2: error: unclosed bracket
+  hint: (defn on line 2 is still open at line 4, which starts at the left margin
+```
+
+## Errors in several functions
+
+One run gives the first error of every function that has one, in the order of the program. The others in the same
+function wait for the next run.
+
+```clojure
+(defn area [w h] (* w "h"))
+(defn label [n] (shwo n))
+(defn both [a b] (label a))
+(defn main [] (both 1))
+```
+
+```text
+x.slarp:1: error: expected Int, got (Ptr Byte)
+  in: (* w "h")
+  "h" is argument 2 of *, which takes two of one type
+x.slarp:2: error: unknown function: shwo
+  in: (shwo n)
+  near: show (Fn [(Ref a)] (Array Byte))
+x.slarp:4: error: wrong number of arguments: both
+  in: (both 1)
+  wants 2: (Fn [a b] c), defined at x.slarp:3
+  got 1
+slarp: there may be errors in more functions than these
+```
+
+What can follow from another error is not said. `half` has no sig, so nobody knows its type: whoever calls it stays silent.
+
+```clojure
+(defn half [x] (/ x "2"))
+(defn twice [x] (* 2 (half x)))
+(defn describe [x] (if (half x) "yes" (half "no")))
+(defn main [] (do (describe 1) (twice 4)))
+```
+
+```text
+x.slarp:1: error: expected Int, got (Ptr Byte)
+  in: (/ x "2")
+  "2" is argument 2 of /, which takes two of one type
+slarp: there may be errors in more functions than these
+```
+
+A sig is still good if the function has an error, so a wrong call is one too.
+
+```clojure
+(sig half (Fn [Int] Int))
+(defn half [x] (/ x "2"))
+(defn right [x] (half x))
+(defn wrong [x] (half "x"))
+(defn main [] (+ (right 4) (wrong 4)))
+```
+
+```text
+x.slarp:2: error: expected Int, got (Ptr Byte)
+  in: (/ x "2")
+  "2" is argument 2 of /, which takes two of one type
+x.slarp:4: error: expected Int, got (Ptr Byte)
+  in: (half "x")
+  "x" is argument 1 of half (Fn [Int] Int), defined at x.slarp:1
+slarp: there may be errors in more functions than these
+```
+
+Unless the sig does not fit the function.
+
+```clojure
+(sig half (Fn [Int] Int))
+(defn half [x y] (/ x y))
+(defn first [x] (half "x"))
+(defn second [x] (half "x" 2))
+(defn main [] 0)
+```
+
+```text
+x.slarp:2: error: parameters do not match sig
+```
+
+Then its type is as unknown as without a sig, also to what uses it, and to what uses that.
+
+```clojure
+(sig make (Fn [Int] (Array Int)))
+(defn make [] [1])
+(defn again [] (make 1))
+(defn sink [xs] (Array.length &xs))
+(defn twice [] (let [xs (make 1)] (do (sink xs) (sink xs))))
+(defn thrice [] (let [xs (again)] (do (sink xs) (sink xs))))
+(export again "again")
+(defn main [] (again))
+```
+
+```text
+x.slarp:2: error: parameters do not match sig
+```
+
+A generic function, one that has its type from a sig and one that has not.
+
+```clojure
+(sig pick (Fn [Bool a a] a))
+(defn pick [c x y] (if c x (+ y 1)))
+(defn number [] (pick true 1 2))
+(defn text [] (pick true "a" "b"))
+(defn mixed [] (pick true 1 "b"))
+(defn swap [c x y] (if c [y x] (nope x y)))
+(defn main [] (do (swap true 1 2) (swap true "a" "b") 0))
+```
+
+```text
+x.slarp:2: error: expected Int, got a
+  in: (+ y 1)
+  y is argument 1 of +, which takes two of one type
+x.slarp:5: error: expected Int, got (Ptr Byte)
+  in: (pick true 1 "b")
+  "b" is argument 3 of pick (Fn [Bool a a] a), defined at x.slarp:1
+x.slarp:6: error: unknown function: nope
+  in: (nope x y)
+  nothing is included: the library is in (include "std.slarp")
+slarp: there may be errors in more functions than these
+```
+
+A closure is a part of the function that it is in.
+
+```clojure
+(defn apply-to [f x] (f x))
+(defn adder [n] (fn [x] (+ x (nope n))))
+(defn six [] (let [f (adder 2)] (f 4)))
+(defn local [] (let [n 1 g (fn [x] (+ x "n"))] (g n)))
+(defn given [] (apply-to (fn [x] (* x 2)) 3))
+(defn main [] (+ (six) (given)))
+```
+
+```text
+x.slarp:2: error: unknown function: nope
+  in: (nope n)
+  nothing is included: the library is in (include "std.slarp")
+x.slarp:4: error: expected Int, got (Ptr Byte)
+  in: (+ x "n")
+  "n" is argument 2 of +, which takes two of one type
+slarp: there may be errors in more functions than these
+```
+
+An error about ownership is found later than one in the types. In a function that has nothing to do with that, it is
+still said.
+
+```clojure
+(defn sink [xs] (Array.length &xs))
+(defn twice [xs] (do (sink xs) (sink xs)))
+(defn wrong [] (+ 1 "s"))
+(defn main [] (twice [1 2]))
+```
+
+```text
+x.slarp:2: error: used after move: xs, in twice (Fn [(Array Int)] Int) from x.slarp:4
+  in: (sink xs)
+  moved at x.slarp:2: (sink xs)
+  fix: there, copy it: @&xs
+x.slarp:3: error: expected Int, got (Ptr Byte)
+  in: (+ 1 "s")
+  "s" is argument 2 of +, which takes two of one type
+slarp: there may be errors in more functions than these
+```
+
+But in one that uses it, it has to wait: what `sink` takes is known, but not what `make` gives.
+
+```clojure
+(defn make [] [1 "s"])
+(defn sink [xs] (Array.length &xs))
+(defn twice [] (let [xs (make)] (do (sink xs) (sink xs))))
+(defn main [] (twice))
+```
+
+```text
+x.slarp:1: error: expected Int, got (Ptr Byte)
+  in: (defn make [] [1 "s"])
+  "s" is element 2, and all have the type of the first
+slarp: there may be errors in more functions than these
+```
+
+If the mistake is in `size`, which has no sig, its calls are wrong although it has no error itself. So of all errors
+that can be the fault of one function, only the first is said.
+
+```clojure
+(defn size [xs] (Array.length xs))
+(defn first [] (size [1 2]))
+(defn second [] (size [3]))
+(defn main [] (+ (first) (second)))
+```
+
+```text
+x.slarp:2: error: expected (Ref (Array _)), got (Array Int)
+  in: (size [1 2])
+  [1 2] is argument 1 of size (Fn [(Ref (Array a))] Int), defined at x.slarp:1
+  fix: lend it: &[1 2]
+slarp: there may be errors in more functions than these
+```
+
+With a sig, both calls are wrong.
+
+```clojure
+(sig size (Fn [(Ref (Array Int))] Int))
+(defn size [xs] (Array.length xs))
+(defn first [] (size [1 2]))
+(defn second [] (size [3]))
+(defn main [] (+ (first) (second)))
+```
+
+```text
+x.slarp:3: error: expected (Ref (Array Int)), got (Array Int)
+  in: (size [1 2])
+  [1 2] is argument 1 of size (Fn [(Ref (Array Int))] Int), defined at x.slarp:1
+  fix: lend it: &[1 2]
+x.slarp:4: error: expected (Ref (Array Int)), got (Array Int)
+  in: (size [3])
+  [3] is argument 1 of size (Fn [(Ref (Array Int))] Int), defined at x.slarp:1
+  fix: lend it: &[3]
+slarp: there may be errors in more functions than these
+```
+
+`size` has its type from `length`.
+
+```clojure
+(defn length [xs] (Array.length xs))
+(defn size [ys] (do (length ys) 1))
+(defn first [] (length [1 2]))
+(defn second [] (size [3]))
+(defn main [] (+ (first) (second)))
+```
+
+```text
+x.slarp:3: error: expected (Ref (Array _)), got (Array Int)
+  in: (length [1 2])
+  [1 2] is argument 1 of length (Fn [(Ref (Array a))] Int), defined at x.slarp:1
+  fix: lend it: &[1 2]
+slarp: there may be errors in more functions than these
+```
+
+So has what it gives back.
+
+```clojure
+(defn size [xs] (if (= (Array.length xs) 0) "none" "some"))
+(defn three [] (size &[1 2 3]))
+(defn first [] (+ 1 (size &[1 2])))
+(defn second [] (let [n (three)] (* 2 n)))
+(defn main [] (+ (first) (second)))
+```
+
+```text
+x.slarp:3: error: expected Int, got (Ptr Byte)
+  in: (+ 1 (size &[1 2]))
+  (size &[1 2]) is argument 2 of +, which takes two of one type
+slarp: there may be errors in more functions than these
+```
+
+A macro of the program is the same.
+
+```clojure
+(defmacro plus-one [x] `(+ %x "1"))
+(defn first [] (plus-one 1))
+(defn second [] (plus-one 2))
+(defn main [] (+ (first) (second)))
+```
+
+```text
+x.slarp:2: error: expected Int, got (Ptr Byte)
+  in: (+ 1 "1")
+  "1" is argument 2 of +, which takes two of one type
+slarp: there may be errors in more functions than these
+```
+
+How many arguments a function takes is only its own fault.
+
+```clojure
+(defn sum [a b c] (+ a (+ b c)))
+(defn first [] (sum 1 2))
+(defn second [] (+ (sum 3 4) 1))
+(defn third [] (sum 1 2 "3"))
+(sig twice (Fn [Int] Int))
+(defn twice [a] (* a 2))
+(defn fourth [] (twice))
+(defn fifth [] (twice 1 2))
+(defn main [] 0)
+```
+
+```text
+x.slarp:2: error: wrong number of arguments: sum
+  in: (sum 1 2)
+  wants 3: (Fn [a a a] a), defined at x.slarp:1
+  got 2
+x.slarp:7: error: wrong number of arguments: twice
+  in: (twice)
+  wants 1: (Fn [Int] Int), defined at x.slarp:5
+  got 0
+x.slarp:8: error: wrong number of arguments: twice
+  in: (twice 1 2)
+  wants 1: (Fn [Int] Int), defined at x.slarp:5
+  got 2
+slarp: there may be errors in more functions than these
+```
+
+A move can be the fault of what it was given to.
+
+```clojure
+(defn sink [xs] 1)
+(defn first [] (let [xs [1 2]] (do (sink xs) (Array.length &xs))))
+(defn second [] (let [xs [1 2]] (do (sink xs) (Array.length &xs))))
+(defn main [] 0)
+```
+
+```text
+x.slarp:2: error: used after move: xs
+  in: (Array.length &xs)
+  moved at x.slarp:2: (sink xs)
+  fix: there, copy it: @&xs
+slarp: there may be errors in more functions than these
+```
+
+And an export can be that of the function. Here `twice` has no error, but it has another type than `c-twice` says.
+
+```clojure
+(defn twice [n] (do (* n 2) ()))
+(export twice "slarp_twice")
+(register c-twice (Fn [Int] Int) "slarp_twice")
+(defn wrong [] (+ 1 (twice 2)))
+(defn main [] 0)
+```
+
+```text
+x.slarp:4: error: expected Int, got Unit
+  in: (+ 1 (twice 2))
+  (twice 2) is argument 2 of +, which takes two of one type
+slarp: there may be errors in more functions than these
+```
+
+Functions that call each other have their types together. If one of them uses a function without a type, none is sure.
+
+```clojure
+(defn start [] (nope))
+(defn even [n x] (if (= n 0) (start) (odd (- n 1) x)))
+(defn odd [n x] (if (= n 0) x (even (- n 1) x)))
+(export even "even")
+(defn main [] (odd 3 (start)))
+```
+
+```text
+x.slarp:1: error: unknown function: nope
+  in: (nope)
+  nothing is included: the library is in (include "std.slarp")
+slarp: there may be errors in more functions than these
+```
+
+```clojure
+(sig start (Fn [Int] (Array Int)))
+(defn start [] [1])
+(defn sink [xs] (Array.length &xs))
+(defn one [n] (two n))
+(defn two [n] (three n))
+(defn three [n] (if (= n 0) (start 1) (one (- n 1))))
+(defn four [] (let [xs (one 1)] (do (sink xs) (sink xs))))
+(defn five [] (let [xs (two 1)] (do (sink xs) (sink xs))))
+(defn main [] 0)
+```
+
+```text
+x.slarp:2: error: parameters do not match sig
+```
+
+If two errors can follow from each other, one is left.
+
+```clojure
+(defn even [n] (if (= n 0) "yes" (+ 1 (odd (- n 1)))))
+(defn odd [n] (if (= n 0) "no" (* 2 (even (- n 1)))))
+(defn other [] (nope))
+(defn main [] 0)
+```
+
+```text
+x.slarp:2: error: expected (Ptr Byte), got Int
+  in: (if (= n 0) "no" (* 2 (even (- n 1))))
+  (* 2 (even (- n 1))) is a branch of if, and all have one type
+x.slarp:3: error: unknown function: nope
+  in: (nope)
+  nothing is included: the library is in (include "std.slarp")
+slarp: there may be errors in more functions than these
+```
+
+`main` is a function like any other.
+
+```clojure
+(defn main [] (+ 1 "s"))
+(defn f [] (nope))
+```
+
+```text
+x.slarp:1: error: expected Int, got (Ptr Byte)
+  in: (+ 1 "s")
+  "s" is argument 2 of +, which takes two of one type
+x.slarp:2: error: unknown function: nope
+  in: (nope)
+  nothing is included: the library is in (include "std.slarp")
+```
+
+A hole in a function that uses a broken one is still a hole, if its type does not come from there.
+
+```clojure
+(defn broken [] (nope))
+(defn f [] (do (broken) (+ 1 ?)))
+(defn g [] (+ (broken) ?))
+(defn main [] 0)
+```
+
+```text
+x.slarp:1: error: unknown function: nope
+  in: (nope)
+  nothing is included: the library is in (include "std.slarp")
+x.slarp:2: error: hole ? wants Int
+  in: (+ 1 ?)
+  fits: (f) (Fn [] Int)
+slarp: there may be errors in more functions than these
+```
+
+Two texts that cannot be written.
+
+```clojure
+(defn first [] "a\q")
+(defn second [] "b\q")
+(defn main [] 0)
+```
+
+```text
+x.slarp:1: error: unknown string escape
+x.slarp:2: error: unknown string escape
+```
+
+What is not in a function ends the run, with that error only.
+
+```clojure
+(defn f [] (+ 1 "s"))
+(def x (nope))
+(defn g [] (nope))
+(defn main [] 0)
+```
+
+```text
+x.slarp:2: error: def needs a literal or (static T n)
+```
+
+```clojure
+(defn f [] (+ 1 "s"))
+(defn f [] 1)
+(defn g [] (nope))
+(defn main [] 0)
+```
+
+```text
+x.slarp:1: error: expected Int, got (Ptr Byte)
+  in: (+ 1 "s")
+  "s" is argument 2 of +, which takes two of one type
+x.slarp:2: error: already defined: f
+slarp: there may be errors in more functions than these
+```
+
+An error in the parameters is one of the function that has them, and not of the one that calls it first. The caller keeps its own.
+
+```clojure
+(defn one [] (do (take 1) (nope)))
+(defn take [a 1] a)
+(defn two [] (take 2))
+(defn main [] 0)
+```
+
+```text
+x.slarp:1: error: unknown function: nope
+  in: (nope)
+  nothing is included: the library is in (include "std.slarp")
+x.slarp:2: error: expected a name
+```
+
+```clojure
+(defn one [] (do (take 1) (nope)))
+(defn take x x)
+(defn main [] 0)
+```
+
+```text
+x.slarp:1: error: unknown function: nope
+  in: (nope)
+  nothing is included: the library is in (include "std.slarp")
+x.slarp:2: error: bad parameters
+```
+
+```clojure
+(defn one [] (do (take 1 2) (nope)))
+(defn take [a b] (+ a b))
+(defn main [] 0)
+```
+
+```text
+x.slarp:1: error: unknown function: nope
+  in: (nope)
+  nothing is included: the library is in (include "std.slarp")
+slarp: there may be errors in more functions than these
+```
+
+What is written in a wrong way cannot follow from another function, whatever that gives.
+
+```clojure
+(defn one [x] (let [y] (two x)))
+(defn two [x] (let [y x] 1 2))
+(defn main [] 0)
+```
+
+```text
+x.slarp:1: error: bad let bindings
+  in: (let [y] (two x))
+x.slarp:2: error: wrong number of arguments: let
+  in: (let [y x] 1 2)
+  wants 2: (let [name value ...] body)
+  got 3
+  fix: a body is one form: put more of them in a (do ...)
+```
+
+```clojure
+(defn one [x] (fn x (two x)))
+(defn two [x] (cond (= x 1) 5))
+(defn three [x] (let [5 (two x)] x))
+(defn main [] 0)
+```
+
+```text
+x.slarp:1: error: bad parameters
+  in: (fn x (two x))
+x.slarp:2: error: cond needs a default
+  in: (cond (= x 1) 5)
+x.slarp:3: error: expected a name
+  in: (let [5 (two x)] x)
+```
+
+```clojure
+(deftype Shape Dot (Circle [Int]))
+(defn two [s] (match s (Shape.Dot) 1))
+(defn one [n] (do (set! n (two (Shape.Dot))) (nope)))
+(defn main [] 0)
+```
+
+```text
+x.slarp:2: error: match does not cover: Circle
+  in: (match s (Shape.Dot) 1)
+  fix: add (Shape.Circle a) and what it gives, or _ and a value for all the rest
+x.slarp:3: error: unknown function: nope
+  in: (nope)
+  nothing is included: the library is in (include "std.slarp")
+```
+
+```clojure
+(deftype Shape Dot (Circle [Int]))
+(defn make [] (Shape.Dot))
+(defn one [] (match (make) (Shape.Dot) 1))
+(defn two [] (match (make) (Shape.Dot) 1))
+(defn main [] 0)
+```
+
+```text
+x.slarp:3: error: match does not cover: Circle
+  in: (match (make) (Shape.Dot) 1)
+  fix: add (Shape.Circle a) and what it gives, or _ and a value for all the rest
+x.slarp:4: error: match does not cover: Circle
+  in: (match (make) (Shape.Dot) 1)
+  fix: add (Shape.Circle a) and what it gives, or _ and a value for all the rest
+```
+
+```clojure
+(defn count [] 1)
+(defn one [] (let [n (count) f (fn [] (set! n (count)))] 1))
+(defn two [] (let [n (count) f (fn [] (set! n (count)))] 1))
+(defn main [] 0)
+```
+
+```text
+x.slarp:2: error: cannot set!: n
+  in: (set! n (count))
+  n is captured: a fn cannot change that
+x.slarp:3: error: cannot set!: n
+  in: (set! n (count))
+  n is captured: a fn cannot change that
+```
+
+```clojure
+(deftype Box [x Int])
+(defn lend [b] (Box.x b))
+(defn one [] (let [b (Box.init 1)] (do (replace! (lend &b) 2) 1)))
+(defn two [] (let [b (Box.init 1)] (do (replace! (lend &b) 3) 1)))
+(defn main [] 0)
+```
+
+```text
+x.slarp:3: error: replace! needs a field or an element of a local
+  in: (replace! (lend &b) 2)
+x.slarp:4: error: replace! needs a field or an element of a local
+  in: (replace! (lend &b) 3)
+```
+
+A wrong type can. Two functions that use one without a sig then have one error, and both have theirs if there is a sig.
+
+```clojure
+(defn nothing [] ())
+(defn one [] (let [a (nothing)] 1))
+(defn two [] (let [a (nothing)] 1))
+(defn main [] 0)
+```
+
+```text
+x.slarp:2: error: cannot bind Unit
+  in: (let [a (nothing)] 1)
+slarp: there may be errors in more functions than these
+```
+
+```clojure
+(defn nothing [] ())
+(defn one [] (do &(nothing) 1))
+(defn two [] (do &(nothing) 1))
+(defn main [] 0)
+```
+
+```text
+x.slarp:2: error: cannot borrow Unit
+  in: (do &(nothing) 1)
+slarp: there may be errors in more functions than these
+```
+
+```clojure
+(defn lend [xs] (Array.nth xs 0))
+(defn one [xs] (do &(lend xs) 1))
+(defn two [xs] (do &(lend xs) 1))
+(defn main [] 0)
+```
+
+```text
+x.slarp:2: error: cannot borrow a reference
+  in: (do &(lend xs) 1)
+slarp: there may be errors in more functions than these
+```
+
+```clojure
+(defn half [] 0.5)
+(defn one [] (mod (half) 2.0))
+(defn two [] (bit-and (half) 2.0))
+(defn three [] (bit-not (half)))
+(defn main [] 0)
+```
+
+```text
+x.slarp:2: error: mod needs integers
+  in: (mod (half) 2.0)
+slarp: there may be errors in more functions than these
+```
+
+```clojure
+(sig half (Fn [] Float64))
+(defn half [] 0.5)
+(defn one [] (mod (half) 2.0))
+(defn two [] (bit-and (half) 2.0))
+(defn main [] 0)
+```
+
+```text
+x.slarp:3: error: mod needs integers
+  in: (mod (half) 2.0)
+x.slarp:4: error: bit operations need integers
+  in: (bit-and (half) 2.0)
+```
+
+```clojure
+(defn dup [x] (fn [f] (f x x)))
+(defn d2 [x] (dup (dup (dup (dup (dup (dup x)))))))
+(defn one [] (do (d2 (d2 (d2 (d2 1)))) 1))
+(defn two [] (do (d2 (d2 (d2 (d2 1)))) 1))
+(defn other [] (nope))
+(defn main [] 0)
+```
+
+```text
+x.slarp:3: error: type too large
+x.slarp:5: error: unknown function: nope
+  in: (nope)
+  nothing is included: the library is in (include "std.slarp")
+slarp: there may be errors in more functions than these
+```
+
+```clojure
+(deftype File [fd Int])
+(defn close [f] (do @(File.fd f) ()))
+(implement drop File close)
+(defn make [] (File.init 1))
+(defn one [] (let [f (make)] (do @&f 1)))
+(defn two [] (let [f (make)] (do @&f 1)))
+(defn main [] (nope))
+```
+
+```text
+x.slarp:5: error: cannot copy File, as File has a drop function
+x.slarp:7: error: unknown function: nope
+  in: (nope)
+  nothing is included: the library is in (include "std.slarp")
+slarp: there may be errors in more functions than these
+```
+
+```clojure
+(deftype File [fd Int])
+(defn count [] "one")
+(defn close [f] (count))
+(implement drop File close)
+(defn other [] (+ 1 (count)))
+(defn main [] 0)
+```
+
+```text
+x.slarp:5: error: expected Int, got (Ptr Byte)
+  in: (+ 1 (count))
+  (count) is argument 2 of +, which takes two of one type
+slarp: there may be errors in more functions than these
+```
+
+```clojure
+(defn main [] (count))
+(defn count [] "one")
+(defn other [] (+ 1 (count)))
+```
+
+```text
+x.slarp:3: error: expected Int, got (Ptr Byte)
+  in: (+ 1 (count))
+  (count) is argument 2 of +, which takes two of one type
+slarp: there may be errors in more functions than these
+```
+
+```clojure
+(defn never [] (never))
+(defn main [] (never))
+(defn other [] (never 1))
+(defn wrong [] (nope))
+```
+
+```text
+x.slarp:2: error: cannot infer type, use the
+x.slarp:4: error: unknown function: nope
+  in: (nope)
+  nothing is included: the library is in (include "std.slarp")
+slarp: there may be errors in more functions than these
+```
+
+A function of the library is right, but not for every type. The error is one of the function that asked for it with that
+type, so each that does has its own.
+
+```clojure
+(include "std.slarp")
+(deftype File [fd Int])
+(defn close [f] (do @(File.fd f) ()))
+(implement drop File close)
+(sig one (Fn [(Ref (Array File))] (Array File)))
+(defn one [fs] (Array.filter fs (fn [f] true)))
+(sig two (Fn [(Ref (Array File))] (Array File)))
+(defn two [fs] (Array.filter fs (fn [f] false)))
+(deftype Sock [fd Int])
+(sig Sock.close (Fn [(Ref Sock)] Unit))
+(defn Sock.close [s] ())
+(implement drop Sock Sock.close)
+(sig three (Fn [(Ref (Array Sock))] (Array Sock)))
+(defn three [ss] (Array.sort ss (fn [a b] true)))
+(defn main [] (nope))
+```
+
+```text
+std/core.slarp:201: error: cannot copy File, as File has a drop function, in Array.filter (Fn [(Ref (Array File)) (Fn [(Ref File)] Bool)] (Array File)) from x.slarp:6
+std/core.slarp:201: error: cannot copy File, as File has a drop function, in Array.filter (Fn [(Ref (Array File)) (Fn [(Ref File)] Bool)] (Array File)) from x.slarp:8
+std/core.slarp:219: error: cannot copy Sock, as Sock has a drop function, in Array.sort (Fn [(Ref (Array Sock)) (Fn [(Ref Sock) (Ref Sock)] Bool)] (Array Sock)) from x.slarp:14
+x.slarp:15: error: unknown function: nope
+  in: (nope)
+```
+
+One without a sig that only hands its argument on is that function, and one that made the wrong type can be at fault for all.
+
+```clojure
+(include "std.slarp")
+(deftype File [fd Int])
+(defn close [f] (do @(File.fd f) ()))
+(implement drop File close)
+(defn keep [xs] (Array.filter xs (fn [x] true)))
+(defn one [] (let [fs [(File.init 1)]] (Array.length &(keep &fs))))
+(defn two [] (let [fs [[(File.init 1)]]] (Array.length &(keep &fs))))
+(defn main [] (nope))
+```
+
+```text
+std/core.slarp:201: error: cannot copy File, as File has a drop function, in Array.filter (Fn [(Ref (Array File)) (Fn [(Ref File)] Bool)] (Array File)) from x.slarp:5
+x.slarp:8: error: unknown function: nope
+  in: (nope)
+slarp: there may be errors in more functions than these
+```
+
+```clojure
+(include "std.slarp")
+(deftype File [fd Int])
+(defn close [f] (do @(File.fd f) ()))
+(implement drop File close)
+(defn make [] [(File.init 1)])
+(defn one [] (Array.length &(Array.filter &(make) (fn [f] true))))
+(defn two [] (Array.length &(Array.filter &(make) (fn [f] true))))
+(defn main [] (nope))
+```
+
+```text
+std/core.slarp:201: error: cannot copy File, as File has a drop function, in Array.filter (Fn [(Ref (Array File)) (Fn [(Ref File)] Bool)] (Array File)) from x.slarp:6
+x.slarp:8: error: unknown function: nope
+  in: (nope)
+slarp: there may be errors in more functions than these
+```
+
+```clojure
+(include "std.slarp")
+(deftype File [fd Int])
+(defn close [f] (do @(File.fd f) ()))
+(implement drop File close)
+(sig make (Fn [] (Fn [] Int)))
+(defn make [] (let [f (File.init 1)] (fn [] @(File.fd &f))))
+(sig one (Fn [] Int))
+(defn one [] (let [g (make)] (do @&g 1)))
+(defn two [] (let [f (File.init 1) h (fn [x] (+ x @(File.fd &f)))] (do @&h (h 1))))
+(defn main [] 0)
+```
+
+```text
+x.slarp:8: error: cannot copy (Fn [] Int), as x.slarp:6 makes a (Fn [] Int) that holds File, which has a drop function
+x.slarp:9: error: cannot copy (Fn [Int] Int), as x.slarp:9 makes a (Fn [Int] Int) that holds File, which has a drop function
+```
+
+```clojure
+(include "std.slarp")
+(deftype File [fd Int])
+(defn close [f] (do @(File.fd f) ()))
+(implement drop File close)
+(defn make [] (let [f (File.init 1)] (fn [] @(File.fd &f))))
+(defn one [] (let [g (make)] (do @&g 1)))
+(defn two [] (+ 1 (make)))
+(defn main [] 0)
+```
+
+```text
+x.slarp:7: error: expected Int, got (Fn [] Int)
+  in: (+ 1 (make))
+  (make) is argument 2 of +, which takes two of one type
+slarp: there may be errors in more functions than these
+```
+
+The line about more errors comes if there is one that is not said, or if something was not looked at. Here `Shop.pick`
+could be wrong for the types that `one` has.
+
+```clojure
+(defmodule Shop (defn pick [a b] a) (defn zero [] 0))
+(defn one [] (do (Shop.pick 1 2) (nope)))
+(defn main [] 0)
+```
+
+```text
+x.slarp:2: error: unknown function: nope
+  in: (nope)
+  nothing is included: the library is in (include "std.slarp")
+slarp: there may be errors in more functions than these
+```
+
+```clojure
+(defmodule Shop (defn pick [a b] a) (defn zero [] (do (pick 1 2) (nope))))
+(defn main [] 0)
+```
+
+```text
+x.slarp:1: error: unknown function: nope
+  in: (nope)
+  nothing is included: the library is in (include "std.slarp")
+slarp: there may be errors in more functions than these
+```
+
+```clojure
+(defn pick [a b] a)
+(defmacro first [a b] `(pick %a %b))
+(defn one [] (do (first 1 2) (nope)))
+(defn main [] 0)
+```
+
+```text
+x.slarp:3: error: unknown function: nope
+  in: (nope)
+  nothing is included: the library is in (include "std.slarp")
+slarp: there may be errors in more functions than these
+```
+
+```clojure
+(defn pick [a b] a)
+(defmacro first [a b] a)
+(defn one [] (nope))
+(defn main [] (first (pick 1 2) 3))
+```
+
+```text
+x.slarp:3: error: unknown function: nope
+  in: (nope)
+  nothing is included: the library is in (include "std.slarp")
+```
+
+```clojure
+(defn pe [a b] a)
+(defn one [] (nope))
+(defn main [] 0)
+```
+
+```text
+x.slarp:2: error: unknown function: nope
+  in: (nope)
+  nothing is included: the library is in (include "std.slarp")
+```
+
+```clojure
+(defmacro first [a b] a)
+(defn one [] (do (first 1 2) (nope)))
+(defn main [] 0)
+```
+
+```text
+x.slarp:2: error: unknown function: nope
+  in: (nope)
+  nothing is included: the library is in (include "std.slarp")
+```
+
+Whoever uses a function without a type waits, also as a drop function, an export, `main` or for a type of its own.
+
+```clojure
+(deftype File [fd Int])
+(defn close [f] (nothing))
+(defn nothing [] (nope))
+(implement drop File close)
+(defn main [] 0)
+```
+
+```text
+x.slarp:3: error: unknown function: nope
+  in: (nope)
+  nothing is included: the library is in (include "std.slarp")
+slarp: there may be errors in more functions than these
+```
+
+```clojure
+(deftype (Box a) [x a])
+(defn close [b] (nothing))
+(defn nothing [] (nope))
+(implement drop Box close)
+(defn main [] 0)
+```
+
+```text
+x.slarp:3: error: unknown function: nope
+  in: (nope)
+  nothing is included: the library is in (include "std.slarp")
+slarp: there may be errors in more functions than these
+```
+
+```clojure
+(defn one [] (nope))
+(defn two [x] (one))
+(export two "two")
+(defn main [] 0)
+```
+
+```text
+x.slarp:1: error: unknown function: nope
+  in: (nope)
+  nothing is included: the library is in (include "std.slarp")
+slarp: there may be errors in more functions than these
+```
+
+```clojure
+(defn one [] (nope))
+(defn main [x] (one))
+```
+
+```text
+x.slarp:1: error: unknown function: nope
+  in: (nope)
+  nothing is included: the library is in (include "std.slarp")
+slarp: there may be errors in more functions than these
+```
+
+```clojure
+(defn one [] (nope))
+(sig two (Fn [a] Int))
+(defn two [x] (do (one) 1))
+(defn main [] (two 1))
+```
+
+```text
+x.slarp:1: error: unknown function: nope
+  in: (nope)
+  nothing is included: the library is in (include "std.slarp")
+slarp: there may be errors in more functions than these
+```
+
+```clojure
+(defn one [] (nope))
+(defn two [] (+ (one) 1))
+(defn main [] 0)
+```
+
+```text
+x.slarp:1: error: unknown function: nope
+  in: (nope)
+  nothing is included: the library is in (include "std.slarp")
+slarp: there may be errors in more functions than these
+```
+
+A function with an error waits for nothing else: that is its one error.
+
+```clojure
+(deftype File [fd Int])
+(defn close [f] (nope))
+(implement drop File close)
+(defn two [] (nope))
+(export two "two")
+(defn main [] (nope))
+```
+
+```text
+x.slarp:2: error: unknown function: nope
+  in: (nope)
+  nothing is included: the library is in (include "std.slarp")
+x.slarp:4: error: unknown function: nope
+  in: (nope)
+  nothing is included: the library is in (include "std.slarp")
+x.slarp:6: error: unknown function: nope
+  in: (nope)
+  nothing is included: the library is in (include "std.slarp")
+```
+
+An array without `alloc` is an error of the program. It is only given if there is no other.
+
+```clojure
+(defn one [] (nope))
+(defn two [] (Array.length &[1 2]))
+(defn main [] 0)
+```
+
+```text
+x.slarp:1: error: unknown function: nope
+  in: (nope)
+  nothing is included: the library is in (include "std.slarp")
+slarp: there may be errors in more functions than these
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0))
+(sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(defn one [] (nope))
+(defn two [] (Array.length &[1 2]))
+(defn main [] 0)
+```
+
+```text
+x.slarp:3: error: unknown function: nope
+  in: (nope)
+  nothing is included: the library is in (include "std.slarp")
+```
+
+```clojure
+(defn one [] (nope))
+(defn two [n] (fn [] n))
+(defn main [] ((two 1)))
+```
+
+```text
+x.slarp:1: error: unknown function: nope
+  in: (nope)
+  nothing is included: the library is in (include "std.slarp")
+slarp: there may be errors in more functions than these
+```
+
+One that ends the run while the functions are looked at leaves some that were not.
+
+```clojure
+(sig one (Fn [] Int))
+(defn two [] (+ 1 "s"))
+(defn main [] 0)
+```
+
+```text
+x.slarp:2: error: expected Int, got (Ptr Byte)
+  in: (+ 1 "s")
+  "s" is argument 2 of +, which takes two of one type
+x.slarp:1: error: sig without defn: one
+slarp: there may be errors in more functions than these
+```
+
+The first error that was found is always there, also if it can follow from a later one. That is then left out.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0))
+(sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig eat (Fn [(Array Int)] Int))
+(defn eat [xs] (Array.length &xs))
+(defn one [] (+ 1 (two)))
+(defn two [] (let [xs [1] n (eat xs)] (do (eat xs) "s")))
+(defn main [] 0)
+```
+
+```text
+x.slarp:5: error: expected Int, got (Ptr Byte)
+  in: (+ 1 (two))
+  (two) is argument 2 of +, which takes two of one type
+slarp: there may be errors in more functions than these
+```
+
+Of two later ones that can follow from each other, one is left.
+
+```clojure
+(defn first [] (nope))
+(defn even [n] (if (= n 0) "yes" (+ 1 (odd (- n 1)))))
+(defn odd [n] (if (= n 0) "no" (* 2 (even (- n 1)))))
+(defn main [] 0)
+```
+
+```text
+x.slarp:1: error: unknown function: nope
+  in: (nope)
+  nothing is included: the library is in (include "std.slarp")
+x.slarp:3: error: expected (Ptr Byte), got Int
+  in: (if (= n 0) "no" (* 2 (even (- n 1))))
+  (* 2 (even (- n 1))) is a branch of if, and all have one type
+slarp: there may be errors in more functions than these
+```
+
+The same error at the same line is not said twice, though both functions have it. What comes after it is.
+
+```clojure
+(defn one [] (nope)) (defn two [] (nope))
+(defn other [] (nope))
+(defn main [] 0)
+```
+
+```text
+x.slarp:1: error: unknown function: nope
+  in: (nope)
+  nothing is included: the library is in (include "std.slarp")
+x.slarp:2: error: unknown function: nope
+  in: (nope)
+  nothing is included: the library is in (include "std.slarp")
+slarp: there may be errors in more functions than these
+```
+
+```clojure
+(defn one [] "a\q") (defn two [] "a\q")
+(defn other [] (nope))
+(defn main [] 0)
+```
+
+```text
+x.slarp:1: error: unknown string escape
+x.slarp:2: error: unknown function: nope
+  in: (nope)
+  nothing is included: the library is in (include "std.slarp")
+slarp: there may be errors in more functions than these
+```
+
+Functions that call each other get their types together, but an error is of the one that has it.
+
+```clojure
+(defn b [n] (if (= n 0) 0 (let [f a] n)))
+(defn c [n] (nope))
+(defn a [n u] (do (b n) (do (set! n (+ n 1)) (the Unit u))))
+(defn main [] 0)
+```
+
+```text
+x.slarp:2: error: unknown function: nope
+  in: (nope)
+  nothing is included: the library is in (include "std.slarp")
+x.slarp:3: error: bad type: (Fn [Int Unit] Unit)
+  in: (defn a [n u] (do (b n) (do (set! n (+ n 1)) (the Unit u))))
+slarp: there may be errors in more functions than these
+```
+
+## Holes
+
+A name that starts with a `?` and means nothing is a hole. The program does not compile, but the compiler
+says what goes there: the type, the locals, and what fits, the best first.
+
+```clojure
+(defmodule Shop
+  (deftype Item [price Int amount Int])
+  (private secret)
+  (sig secret (Fn [Int] Int))
+  (defn secret [x] x)
+  (sig total (Fn [(Ref Item)] Int))
+  (defn total [item] (* @(Item.price item) @(Item.amount item)))
+  (sig discount (Fn [Int Int] Int))
+  (defn discount [price percent] (- price (/ (* price percent) 100)))
+  (sig is-dear (Fn [(Ref Item)] Bool))
+  (defn is-dear [item] (> (total item) 1000)))
+(defn main []
+  (let [item (Shop.Item.init 5 6)
+        percent 10]
+    (Shop.discount ? percent)))
+```
+
+```text
+x.slarp:15: error: hole ? wants Int
+  in: (Shop.discount ? percent)
+  locals: percent Int, item Shop.Item
+  fits: percent
+  fits: (Shop.total &item) (Fn [(Ref Shop.Item)] Int)
+  fits: @(Shop.Item.price &item) (Fn [(Ref Shop.Item)] (Ref Int))
+  fits: @(Shop.Item.amount &item) (Fn [(Ref Shop.Item)] (Ref Int))
+  fits: (Shop.discount percent ?) (Fn [Int Int] Int)
+```
+
+```clojure
+(deftype Shape (Circle [Int]) (Rect [Int Int]) None)
+(sig area (Fn [Shape] Int))
+(defn area [s] 1)
+(defn main [] (area ?shape))
+```
+
+```text
+x.slarp:4: error: hole ?shape wants Shape
+  in: (area ?shape)
+  fits: (Shape.None) (Fn [] Shape)
+  fits: (Shape.Circle ?) (Fn [Int] Shape)
+  fits: (Shape.Rect ? ?) (Fn [Int Int] Shape)
+```
+
+A function by its name, and one that is called.
+
+```clojure
+(sig apply (Fn [(Fn [Int] Int) Int] Int))
+(defn apply [f x] (f x))
+(defn twice [x] (* 2 x))
+(defn main [] (apply ? 1))
+```
+
+```text
+x.slarp:4: error: hole ? wants (Fn [Int] Int)
+  in: (apply ? 1)
+  fits: twice (Fn [Int] Int)
+```
+
+```clojure
+(defn main [] (let [x 1 b true] (+ 1 (?f x b))))
+```
+
+```text
+x.slarp:1: error: hole ?f wants (Fn [Int Bool] Int)
+  in: (?f x b)
+  locals: b Bool, x Int
+```
+
+Nothing says what goes here.
+
+```clojure
+(defn main [] (let [x ?] 0))
+```
+
+```text
+x.slarp:1: error: hole ? wants _
+  in: (let [x ?] 0)
+```
+
+The type variables are those of the sig.
+
+```clojure
+(sig pick (Fn [(Ref (Array a)) a] a))
+(defn pick [xs other] ?)
+```
+
+```text
+x.slarp:2: error: hole ? wants a
+  in: (defn pick [xs other] ?)
+  locals: other a, xs (Ref (Array a))
+  fits: other
+  fits: (pick xs other) (Fn [(Ref (Array a)) a] a)
+```
+
+An error in the types of the same function comes first, also if it is after the hole. An error in another function
+does not hide it.
+
+```clojure
+(defn f [] (do (+ 1 ?) (+ 2 "s")))
+(defn main [] (f))
+```
+
+```text
+x.slarp:1: error: expected Int, got (Ptr Byte)
+  in: (+ 2 "s")
+  "s" is argument 2 of +, which takes two of one type
+slarp: there may be errors in more functions than these
+```
+
+```clojure
+(defn f [] (+ 1 ?))
+(defn g [] (+ 1 "s"))
+```
+
+```text
+x.slarp:1: error: hole ? wants Int
+  in: (+ 1 ?)
+  fits: (f) (Fn [] Int)
+x.slarp:2: error: expected Int, got (Ptr Byte)
+  in: (+ 1 "s")
+  "s" is argument 2 of +, which takes two of one type
+```
+
+A hole is never compiled, also not in a function that nobody calls.
+
+```clojure
+(defn nobody [x] (+ x ?))
+(defn main [] 0)
+```
+
+```text
+x.slarp:1: error: hole ? wants a
+  in: (+ x ?)
+  locals: x a
+  fits: x
+  fits: (nobody x) (Fn [a] a)
+```
+
+In safe code nothing is said that safe code cannot use: here `raw` and `leak`.
+
+```clojure
+(include-safe "plugin.slarp")
+(register raw (Fn [] Int) "getpid")
+(defn leak [] (raw))
+(defn fine [] 7)
+(defn main [] (Guest.go))
+
+; plugin.slarp
+(defmodule Guest (defn go [] (+ 1 ?)))
+```
+
+```text
+plugin.slarp:1: error: hole ? wants Int
+  in: (+ 1 ?)
+  fits: (fine) (Fn [] Int)
+  fits: (Guest.go) (Fn [] Int)
+slarp: there may be errors in more functions than these
+```
+
+These are names like any other: a `?` elsewhere in a name, and one that is bound or defined.
+
+```clojure
+(defn list? [x] 1)
+(defn f [?x] ?x)
+(defn ?g [] 2)
+(defn main [] (let [? 3] (+ (list? 2) (+ (f ?) (?g)))))
+```
+
+```clojure
+(defmacro ?twice [x] `(* 2 %x))
+(defn main [] (?twice 4))
+```
+
+A copy only fits of what can be copied, and a value only once if it owns something.
+
+```clojure
+(deftype File [fd Int]) (defn close [f] ()) (implement drop File close)
+(sig f (Fn [(Ref File)] File))
+(defn f [r] ?)
+```
+
+```text
+x.slarp:3: error: hole ? wants File
+  in: (defn f [r] ?)
+  locals: r (Ref File)
+  fits: (File.init ?) (Fn [Int] File)
+  fits: (f r) (Fn [(Ref File)] File)
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig eat (Fn [(Array Int)] Int))
+(defn eat [xs] (Array.length &xs))
+(defn main [] (let [xs [1 2]] (+ (Array.length &xs) (eat ?))))
+```
+
+```text
+x.slarp:4: error: hole ? wants (Array Int)
+  in: (eat ?)
+  locals: xs (Array Int)
+  fits: @&xs
+  fits: (Array.push-back @&xs ?) (Fn [(Array a) a] (Array a))
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig eat (Fn [(Array Int)] Int))
+(defn eat [xs] (Array.length &xs))
+(defn main [] (let [xs [1 2]] (eat ?)))
+```
+
+```text
+x.slarp:4: error: hole ? wants (Array Int)
+  in: (eat ?)
+  locals: xs (Array Int)
+  fits: xs
+  fits: (Array.push-back xs ?) (Fn [(Array a) a] (Array a))
+```
+
+A reference only fits if it is good for long enough, and no type can have one as its argument: no `(or ? xs)`.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(deftype (Maybe a) (Just [a]) Nothing)
+(sig or-else (Fn [(Maybe a) a] a))
+(defn or-else [m x] x)
+(sig f (Fn [(Ref (Array Int))] (Ref (Array Int))))
+(defn f [xs] (let [ys [1]] ?))
+```
+
+```text
+x.slarp:6: error: hole ? wants (Ref (Array Int))
+  in: (let [ys [1]] ?)
+  locals: ys (Array Int), xs (Ref (Array Int))
+  fits: xs
+  fits: (f xs) (Fn [(Ref (Array Int))] (Ref (Array Int)))
+```
+
+A hole in a template does not see the locals of who calls the macro.
+
+```clojure
+(defmacro m [x] `(+ %x ?))
+(defn main [] (let [k 4] (+ k (m 1))))
+```
+
+```text
+x.slarp:2: error: hole ? wants Int
+  in: (+ 1 ?)
+```
+
 ## Numbers
 
 Literals, operations and casts, in declared and in inferred functions.
@@ -2330,6 +6352,23 @@ ___
 | `(defn f [] (cmd-more "abc"))` | `not allowed in safe code: cmd-more` |
 | `(defn f [] (do (pipe-fd 1000) ()))` | `not allowed in safe code: pipe-fd` |
 | `(use Array) (defn f [] (length &(sort &[3 1 2] (fn [a b] (< @a @b)))))` | accepted |
+
+Nor can it run what is at an address, by a function of trusted code that does so.
+
+```clojure
+(include "std/std.slarp")
+(defn jump [p] (Pointer.call (Fn [Int] Int) p 1)) (defn jump-twice [p] (+ (jump p) (jump p))) (defn place [p] (Pointer.address p))
+(include-safe "plugin.slarp")
+(defn main [] 0)
+; plugin.slarp
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn f [] (jump "abc"))` | `not allowed in safe code: jump` |
+| `(defn f [] (jump-twice "abc"))` | `not allowed in safe code: jump-twice` |
+| `(defn f [] (place "abc"))` | accepted |
 
 What it defines is new, and never in a module that trusted code has a part in. Trusted code keeps meaning its own.
 

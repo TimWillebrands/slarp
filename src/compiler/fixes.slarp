@@ -1,0 +1,469 @@
+; Would it work? What Facts, Gen.Lifetimes and Holes ask before they say what to write instead.
+(defmodule Fixes
+  (use Tables Nodes Reader Source Numbers Types Infer.Terms Infer.Expressions Expand.Names Gen.Scope Gen.Data Gen.Drops
+       Gen.Ownership Facts Near Expand.State)
+  (private builtin-term same-form twins-agree wants-all
+           parent-in binds-before binds gives-reference count-uses count-all looked)
+
+  ; A `fix:` or `fits:` that does not work costs more than none: whoever follows it has a
+  ; new error, and trusts the next one less. So each of these is only true if it is sure, from
+  ; the forms and the types alone. All of them walk the top-level form, which is fine for an error.
+
+  ; ---------------------------------------------------------- types
+
+  ; Does a value of type t own nothing? Then its name can be used any number of times.
+  (sig owns-nothing (Fn [Int] Bool))
+  (defn owns-nothing [x]
+    (let [t (tm-find x) k (tm-kind-of t)]
+      (cond (is-var t) false
+            (or (= k ty-ptr) (= k ty-ref)) true
+            (< t max-types) (not (managed t))
+            false)))
+
+  ; Can @ copy a value of type t? Not with a drop function in it. A function can have captured such a
+  ; value, and a type variable can stand for one.
+  (sig can-copy (Fn [Int] Bool))
+  (defn can-copy [x]
+    (let [t (tm-find x)]
+      (cond (is-var t) false
+            (= drop-count 0) true
+            (or (>= t max-types) (/= cur-inst 0)) (owns-nothing t)
+            (and (= (find-owned t a-drop) 0) (= (find-owned t a-function) 0)))))
+
+  ; Can there be a reference in a value of type t?
+  (sig may-borrow (Fn [Int] Bool))
+  (defn may-borrow [x]
+    (let [t (tm-find x)]
+      (cond (< t max-types) (borrows t)
+            (or (= (tm-kind-of t) ty-ptr) (= (tm-kind-of t) ty-array)) (may-borrow (tm-arg t))
+            true)))
+
+  ; ---------------------------------------------------------- where a form is
+
+  ; What x is directly in, of n and all that is in it. Or 0.
+  (sig parent-in (Fn [Int Int] Int))
+  (defn parent-in [n x]
+    (let [k (kind n) c (value n) found 0]
+      (do (cond (or (= k k-ref) (= k k-copy)) (set! found (if (= c x) n (parent-in c x)))
+                (or (= k k-list) (= k k-arr))
+                (while (and (/= c 0) (= found 0))
+                  (do (set! found (if (= c x) n (parent-in c x))) (set! c (next c))))
+                ())
+          found)))
+
+  (sig parent-of (Fn [Int] Int))
+  (defn parent-of [x] (let [top (top-around x)] (if (= top 0) 0 (parent-in top x))))
+
+  ; The let that gives a name to the value x, or 0.
+  (sig let-of (Fn [Int] Int))
+  (defn let-of [x]
+    (let [p (if (= x 0) 0 (parent-of x)) form (if (and (/= p 0) (= (kind p) k-arr)) (parent-of p) 0)]
+      (if (and (/= form 0) (and (= (kind form) k-list) (and (node-is (value form) "let") (= (next (value form)) p))))
+        form
+        0)))
+
+  ; Is s one of the names first, after `step` nodes the next, and so on, before node c?
+  (sig binds-before (Fn [Int Int Int Int] Bool))
+  (defn binds-before [first step c s]
+    (let [n first i 0 found false]
+      (do (while (and (/= n 0) (/= n c))
+            (do (when (and (= (mod i step) 0) (and (= (kind n) k-sym) (= (value n) s))) (set! found true))
+                (set! i (+ i 1))
+                (set! n (next n))))
+          found)))
+
+  ; Does form p bind s for c, which is directly in it?
+  (sig binds (Fn [Int Int Int] Bool))
+  (defn binds [p c s]
+    (let [head (if (= (kind p) k-list) (value p) 0) a (if (= head 0) 0 (next head)) i (part-index p c)]
+      (cond (= (kind p) k-arr) (and (/= (let-of (value p)) 0) (binds-before (value p) 2 c s))
+            (= head 0) false
+            (node-is head "let") (and (>= i 2) (binds-before (value a) 2 0 s))
+            (node-is head "fn") (and (>= i 2) (binds-before (value a) 1 0 s))
+            (node-is head "defn") (and (>= i 3) (binds-before (value (next a)) 1 0 s))
+            (or (node-is head "match") (node-is head "match-ref"))
+            (and (>= i 3)
+                 (let [pattern a]
+                   (do (while (/= (next pattern) c) (set! pattern (next pattern)))
+                       (and (= (kind pattern) k-list) (binds-before (next (value pattern)) 1 0 s)))))
+            false)))
+
+  ; The form that binds name s where x is. Or 0, for what is no local.
+  (sig binder-of (Fn [Int Int] Int))
+  (defn binder-of [x s]
+    (let [c x p (parent-of x)]
+      (do (while (and (/= p 0) (not (binds p c s))) (do (set! c p) (set! p (parent-of p))))
+          (if (and (/= p 0) (= (kind p) k-arr)) (parent-of p) p))))
+
+  ; Is there a loop or a fn around x, within `outer`? A value that is given away there goes more
+  ; than once, or belongs to the fn.
+  (sig between (Fn [Int Int] Bool))
+  (defn between [x outer]
+    (let [p (parent-of x) found false]
+      (do (while (and (/= p 0) (/= p outer))
+            (do (when (and (= (kind p) k-list) (or (node-is (value p) "while") (node-is (value p) "fn"))) (set! found true))
+                (set! p (parent-of p))))
+          found)))
+
+  ; The outermost fn that is between x and what binds s, or 0. It takes s then.
+  (sig taking-fn (Fn [Int Int] Int))
+  (defn taking-fn [x s]
+    (let [p (parent-of x) outer (binder-of x s) found 0]
+      (do (while (and (/= p 0) (/= p outer))
+            (do (when (and (= (kind p) k-list) (node-is (value p) "fn")) (set! found p)) (set! p (parent-of p))))
+          (if (= outer 0) 0 found))))
+
+  ; Is x in the new value of s, in a set! or in a replace! in s? Then s has to be free of borrows at the
+  ; end of that too, and a copy in between changes nothing.
+  (sig in-change-of (Fn [Int Int] Bool))
+  (defn in-change-of [x s]
+    (let [p (parent-of x) outer (binder-of x s) found false]
+      (do (while (and (/= p 0) (/= p outer))
+            (do (when (and (= (kind p) k-list) (or (node-is (value p) "set!") (node-is (value p) "replace!")))
+                  (do (count-in (next (value p)) 0 s) (when (> (+ taken looked) 0) (set! found true))))
+                (set! p (parent-of p))))
+          found)))
+
+  ; Does n, a part of `top`, use a local that `outer` or a form in it binds outside `top`? Of the
+  ; names of outer itself those from node `from` on count, or all if that is 0.
+  (sig uses-bound (Fn [Int Int Int Int] Bool))
+  (defn uses-bound [n top outer from]
+    (let [k (kind n) c (value n) found false]
+      (cond (= k k-sym)
+            (let [form (binder-of n c)]
+              (cond (or (= form 0) (/= (find-around top form) 0)) false
+                    (= form outer) (or (= from 0) (binds-before from 2 0 c))
+                    (/= (find-around outer form) 0)))
+            (or (= k k-ref) (= k k-copy)) (uses-bound c top outer from)
+            (or (= k k-list) (= k k-arr))
+            (do (while (and (/= c 0) (not found)) (do (set! found (uses-bound c top outer from)) (set! c (next c)))) found)
+            false)))
+
+  ; The node before x in the array that it is in: the name that a let gives it.
+  (sig name-of (Fn [Int] Int))
+  (defn name-of [x]
+    (let [c (value (parent-of x))] (do (while (and (/= c 0) (/= (next c) x)) (set! c (next c))) c)))
+
+  ; ---------------------------------------------------------- who wrote it
+
+  ; Did somebody write node n where it is, or give it to a macro? Its parts can still be made by one.
+  (sig by-hand (Fn [Int] Bool))
+  (defn by-hand [n] (and (/= n 0) (and (= (Pointer.get node-mark n) 0) (not (Pointer.get node-made n)))))
+
+  ; The same for all that is in it. Only that can be in a `fix:`: all~1 is no name to write.
+  (sig authored (Fn [Int] Bool))
+  (defn authored [n]
+    (let [k (kind n) c (value n) good (by-hand n)]
+      (cond (not good) false
+            (= k k-sym) (is-plain-name c)
+            (or (= k k-ref) (= k k-copy)) (authored c)
+            (or (= k k-list) (= k k-arr))
+            (do (while (and good (/= c 0)) (do (set! good (authored c)) (set! c (next c)))) good)
+            true)))
+
+  ; Is x the name in a let that gets a value there?
+  (sig is-binding (Fn [Int] Bool))
+  (defn is-binding [x] (and (/= (let-of x) 0) (= (mod (part-index (parent-of x) x) 2) 0)))
+
+  ; The value that a let gives to the name at x, or 0.
+  (sig value-of (Fn [Int] Int))
+  (defn value-of [x]
+    (let [form (binder-of x (value x)) c (if (= form 0) 0 (next (value form))) found 0]
+      (if (or (= c 0) (not (node-is (value form) "let")))
+        0
+        (do (set! c (value c))
+            (while (and (/= c 0) (/= c x))
+              (do (when (and (is-binding c) (and (= (kind c) k-sym) (= (value c) (value x)))) (set! found (next c)))
+                  (set! c (next c))))
+            found))))
+
+  ; What a is where the author wrote it: a itself, or what a macro gave the name a to. Or 0.
+  (sig origin-of (Fn [Int] Int))
+  (defn origin-of [a]
+    (cond (authored a) a
+          (/= (kind a) k-sym) 0
+          (let [v (value-of a)] (if (= v 0) 0 (origin-of v)))))
+
+  ; Are a and b the same text, at the same line?
+  (sig same-form (Fn [Int Int] Bool))
+  (defn same-form [a b]
+    (let [k (kind a) c (value a) d (value b)]
+      (cond (or (/= k (kind b)) (/= (line-of a) (line-of b))) false
+            (or (= k k-ref) (= k k-copy)) (same-form c d)
+            (or (= k k-list) (= k k-arr))
+            (do (while (and (and (/= c 0) (/= d 0)) (same-form c d)) (do (set! c (next c)) (set! d (next d))))
+                (and (= c 0) (= d 0)))
+            (= c d))))
+
+  ; ---------------------------------------------------------- what a place wants
+
+  (def unknown 0)
+  (def as-given 1)     ; what is there, as it is
+  (def as-reference 2) ; a reference to it
+  (def as-copy 3)      ; a copy of it: a @ is there already, and a & belongs after that
+
+  ; The type of a built-in function that works on arrays, or of show, or 0.
+  (sig builtin-term (Fn [Int] Int))
+  (defn builtin-term [r]
+    (let [base ts-count e (new-var) array (tm-make ty-array e) lent (tm-make ty-ref array)]
+      (cond (/= (Pointer.get sym-kind r) g-none) 0
+            (sym-is r "show") (do (ts-push (tm-make ty-ref e)) (tm-make-fn base (make-type ty-array t-byte)))
+            (sym-is r "Array.length") (do (ts-push lent) (tm-make-fn base t-int))
+            (sym-is r "Array.nth") (do (ts-push lent) (ts-push t-int) (tm-make-fn base (tm-make ty-ref e)))
+            (sym-is r "Array.push-back") (do (ts-push array) (ts-push e) (tm-make-fn base array))
+            (sym-is r "Array.aset") (do (ts-push array) (ts-push t-int) (ts-push e) (tm-make-fn base array))
+            (sym-is r "Array.unsafe-raw") (do (ts-push lent) (tm-make-fn base (tm-make ty-ptr e)))
+            (sym-is r "Array.aset!") (do (ts-push lent) (ts-push t-int) (ts-push e) (tm-make-fn base t-unit))
+            0)))
+
+  ; The type of r for one use, with variables of its own. 0 if that is not known.
+  (sig use-type (Fn [Int] Int))
+  (defn use-type [r]
+    (let [t (global-term r) start mp-start count mp-count]
+      (if (= t 0)
+        (builtin-term r)
+        (do (set! mp-start count)
+            (set! t (tm-find (copy-term t 0)))
+            (set! mp-start start)
+            (set! mp-count count)
+            t))))
+
+  ; x is a t. Does the form that x is in want that, or a reference to it? This only looks at what is
+  ; called there, and at what gives its last part.
+  (sig fits-at (Fn [Int Int] Int))
+  (defn fits-at [x t]
+    (let [p (parent-of x) list (and (/= p 0) (= (kind p) k-list)) head (if list (value p) 0) i (if list (part-index p x) 0)
+          s (if (and list (= (kind head) k-sym)) (value head) -1) last (= (next x) 0)]
+      (cond (and (/= p 0) (= (kind p) k-copy)) as-copy
+            (or (< s 0) (= i 0)) unknown
+            (/= (binder-of p s) 0) unknown
+            (is-test head i) (if (could-fit t t-bool) as-given unknown)
+            (or (node-is head "do") (node-is head "let")) (if (and last (> i 1)) (fits-at p t) unknown)
+            (and (node-is head "match") (= i 1)) as-given
+            (and (node-is head "match-ref") (= i 1)) as-reference
+            (let [result (and (node-is head "defn") (and last (> i 2))) f (use-type (if result (value (next head)) s))
+                  want (cond (or (= f 0) (/= (tm-kind-of f) ty-fn)) 0
+                             result (tm-find (tm-arg f))
+                             (> i (tm-params f)) 0
+                             (tm-find (tm-param f (- i 1))))]
+              (cond (or (= want 0) (is-var want)) unknown
+                    (could-fit t want) as-given
+                    (and (= (tm-kind-of want) ty-ref) (could-fit t (tm-arg want))) as-reference
+                    unknown)))))
+
+  ; A macro can put an argument in more than one place, and whoever changes it changes them all. In n,
+  ; which `made` says a macro made, does every other copy of a have a place that wants a t like `how`?
+  (sig twins-agree (Fn [Int Bool Int Int Int] Bool))
+  (defn twins-agree [n made a t how]
+    (let [k (kind n) c (value n) good true inside (not (by-hand n))]
+      (cond (= n a) true
+            (and made (and (not inside) (same-form n a))) (and (/= how unknown) (= (fits-at n t) how))
+            (or (= k k-ref) (= k k-copy)) (twins-agree c inside a t how)
+            (or (= k k-list) (= k k-arr))
+            (do (while (and good (/= c 0)) (do (set! good (twins-agree c inside a t how)) (set! c (next c)))) good)
+            true)))
+
+  (sig agrees (Fn [Int Int Int] Bool))
+  (defn agrees [a t how]
+    (let [p (parent-of a)] (or (= p 0) (or (by-hand p) (twins-agree (top-around a) false a t how)))))
+
+  ; Is a what the author wrote, and is it nowhere else too?
+  (sig is-single (Fn [Int] Bool))
+  (defn is-single [a] (and (authored a) (agrees a 0 unknown)))
+
+  ; Does every use of the name s in n want a t? For `but` that is known.
+  (sig wants-all (Fn [Int Int Int Int] Bool))
+  (defn wants-all [n but s t]
+    (let [k (kind n) c (value n) good true]
+      (cond (= n but) true
+            (= k k-sym) (or (/= c s) (or (is-binding n) (= (fits-at n t) as-given)))
+            (or (= k k-ref) (= k k-copy)) (wants-all c but s t)
+            (or (= k k-list) (= k k-arr))
+            (do (while (and good (/= c 0)) (do (set! good (wants-all c but s t)) (set! c (next c)))) good)
+            true)))
+
+  ; A t is wanted instead of a. What has to be another form for that? That is a, if the author wrote it.
+  ; It is what the author gave to a macro, if that gave it the name a, and all it does with that name
+  ; wants a t. Or 0.
+  (sig place-of (Fn [Int Int] Int))
+  (defn place-of [a t]
+    (cond (authored a) (if (agrees a t as-given) a 0)
+          (/= (kind a) k-sym) 0
+          (let [v (value-of a)]
+            (if (and (/= v 0) (wants-all (let-of v) a (value a) t)) (place-of v t) 0))))
+
+  ; Where local x moves, a t: is a t wanted there? With no error in the types of the function it is, but
+  ; for show, which has no type to check before. With one, which waits for this error to go, it can be
+  ; the same mistake.
+  (sig wanted-at (Fn [Int Int] Int))
+  (defn wanted-at [x t]
+    (let [how (fits-at x t)]
+      (cond (and (= deferred-len 0) (/= how as-reference)) as-given
+            (agrees x t how) how
+            unknown)))
+
+  ; ---------------------------------------------------------- how a local is used
+
+  (def taken 0)  ; the uses of the name by itself, which gives the value away. What a fn captures is given to that
+  (def looked 0) ; the uses with a &, and by set!
+  (def bound 0)  ; how many times the name is bound
+
+  (sig count-all (Fn [Int Int Int Bool] Unit))
+  (defn count-all [first x s in-fn]
+    (let [c first] (while (/= c 0) (do (count-uses c x s in-fn) (set! c (next c))))))
+
+  ; Add the uses of s in n, but for node x.
+  (sig count-uses (Fn [Int Int Int Bool] Unit))
+  (defn count-uses [n x s in-fn]
+    (let [k (kind n) c (value n)]
+      (cond (= n x) ()
+            (= k k-sym) (when (= c s) (set! taken (+ taken 1)))
+            (and (= k k-ref) (= (kind c) k-sym))
+            (when (and (= (value c) s) (/= c x)) (if in-fn (set! taken (+ taken 1)) (set! looked (+ looked 1))))
+            (or (= k k-ref) (= k k-copy)) (count-uses c x s in-fn)
+            (= k k-arr) (count-all c x s in-fn)
+            (or (/= k k-list) (= c 0)) ()
+            (and (node-is c "let") (and (/= (next c) 0) (= (kind (next c)) k-arr)))
+            (let [b (value (next c)) name true]
+              (do (while (/= b 0)
+                    (do (if name
+                          (when (and (= (kind b) k-sym) (= (value b) s)) (set! bound (+ bound 1)))
+                          (count-uses b x s in-fn))
+                        (set! name (not name))
+                        (set! b (next b))))
+                  (count-all (next (next c)) x s in-fn)))
+            (or (node-is c "fn") (node-is c "defn"))
+            (let [params (if (node-is c "fn") (next c) (next (next c)))]
+              (when (/= params 0)
+                (do (when (and (= (kind params) k-arr) (binds-before (value params) 1 0 s)) (set! bound (+ bound 1)))
+                    (count-all (next params) x s (or in-fn (and (node-is c "fn") (= (find-around n x) 0)))))))
+            (and (or (node-is c "match") (node-is c "match-ref")) (/= (next c) 0))
+            (let [part (next (next c)) pattern true]
+              (do (count-uses (next c) x s in-fn)
+                  (while (/= part 0)
+                    (do (cond (not pattern) (count-uses part x s in-fn)
+                              (and (= (kind part) k-list) (binds-before (next (value part)) 1 0 s)) (set! bound (+ bound 1))
+                              ())
+                        (set! pattern (not pattern))
+                        (set! part (next part))))))
+            (and (node-is c "set!") (and (/= (next c) 0) (and (= (kind (next c)) k-sym) (= (value (next c)) s))))
+            ; What the new value takes from s, s gets back.
+            (let [before taken]
+              (do (count-all (next (next c)) x s in-fn) (set! taken before) (set! looked (+ looked 1))))
+            (count-all c x s in-fn))))
+
+  (sig count-in (Fn [Int Int Int] Unit))
+  (defn count-in [form x s]
+    (do (set! taken 0) (set! looked 0) (set! bound 0) (count-uses form x s false)))
+
+  ; May the local s, of type t, stand by itself where x is? That gives away what it owns, so then
+  ; nothing else can use it.
+  (sig may-give (Fn [Int Int Int] Bool))
+  (defn may-give [x s t]
+    (or (owns-nothing t)
+        (let [form (binder-of x s)]
+          (and (/= form 0)
+               (and (not (between x form))
+                    (do (count-in form x s) (and (= taken 0) (and (= looked 0) (= bound 1)))))))))
+
+  ; May &s stand where x is? Not if something else gives the value away, before or after. A fn
+  ; that x is in takes it.
+  (sig may-look (Fn [Int Int Int] Bool))
+  (defn may-look [x s t]
+    (or (owns-nothing t)
+        (let [form (binder-of x s)]
+          (and (/= form 0)
+               (do (count-in form x s)
+                   (and (= bound 1) (and (= taken 0) (or (= looked 0) (not (between x form))))))))))
+
+  ; Does definition f of a function only use its parameter p, a name, as &p?
+  (sig only-looks (Fn [Int Int] Bool))
+  (defn only-looks [f p] (do (count-in f 0 p) (and (= taken 0) (and (= bound 1) (> looked 0)))))
+
+  ; ---------------------------------------------------------- how long a reference is good
+
+  ; Can the result of form p hold a reference that part i of it had?
+  (sig gives-reference (Fn [Int Int] Bool))
+  (defn gives-reference [p i]
+    (let [s (if (= (kind (value p)) k-sym) (value (value p)) -1) form (if (< s 0) f-call (form-of s))
+          t (if (< s 0) 0 (global-term s))]
+      (cond (and (/= form f-call) (/= form f-member))
+            (or (or (sym-is s "the") (sym-is s "Array.nth")) (or (sym-is s "Array.push-back") (sym-is s "Array.aset")))
+            (or (= t 0) (/= (binder-of p s) 0)) true
+            (= (tm-kind-of (tm-find t)) ty-fn) (may-borrow (tm-arg (tm-find t)))
+            true)))
+
+  ; x stands where a reference is wanted. Is one good there for as long as it is used? It is to local s
+  ; with `own`. Without, s has the reference, and that may be a parameter, which is good after the
+  ; function too. If s is -1, it is to a value without a name, which ends with the scope that it is made in.
+  (sig stays (Fn [Int Int Bool] Bool))
+  (defn stays [x s own]
+    (let [form (if (< s 0) 0 (binder-of x s)) c x p (parent-of x) answer (if (and (>= s 0) (= form 0)) 1 0)]
+      (do (while (= answer 0)
+            (let [head (if (and (/= p 0) (= (kind p) k-list)) (value p) 0) i (if (= p 0) 0 (part-index p c)) last (= (next c) 0)
+                  a-let (if (and (/= p 0) (= (kind p) k-arr)) (let-of c) 0)]
+              (cond (or (= p 0) (= (kind p) k-ref)) (set! answer -1)
+                    (= (kind p) k-copy) (set! answer 1)
+                    (/= a-let 0)
+                    ; It gets a name. It goes on if that is what the let gives.
+                    (let [name (value p) body (next (next (value a-let)))]
+                      (do (while (/= (next name) c) (set! name (next name)))
+                          (if (and (/= body 0) (and (= (kind (tail-of body)) k-sym) (= (value (tail-of body)) (value name))))
+                            (set! answer (if (and (>= s 0) (/= form a-let)) 0 -1))
+                            (set! answer 1))
+                          (when (= answer 0) (do (set! c a-let) (set! p (parent-of a-let))))))
+                    (= (kind p) k-arr) (do (set! c p) (set! p (parent-of p)))
+                    (= head 0) (set! answer -1)
+                    (or (node-is head "fn") (node-is head "defn")) (set! answer (if (and (= p form) (not own)) 1 -1))
+                    (= p form) (set! answer -1)
+                    (or (node-is head "set!") (node-is head "replace!")) (set! answer -1)
+                    (or (node-is head "when") (node-is head "while")) (set! answer 1)
+                    (and (node-is head "do") (not last)) (set! answer 1)
+                    (or (node-is head "do") (and (node-is head "let") (>= s 0))) (do (set! c p) (set! p (parent-of p)))
+                    (node-is head "let") (set! answer -1)
+                    (is-test head i) (set! answer 1)
+                    (or (node-is head "if") (or (node-is head "cond") (or (node-is head "match") (node-is head "match-ref"))))
+                    (cond (and (= i 1) (or (node-is head "match") (node-is head "match-ref"))) (set! answer 1)
+                          (< s 0) (set! answer -1)
+                          (do (set! c p) (set! p (parent-of p))))
+                    (gives-reference p i) (do (set! c p) (set! p (parent-of p)))
+                    (set! answer 1))))
+          (> answer 0))))
+
+  ; May a reference to a, which stands where x is, take its place?
+  (sig may-lend (Fn [Int Int] Bool))
+  (defn may-lend [a x]
+    (cond (= (kind a) k-copy)
+          (cond (= (kind (value a)) k-ref) (may-lend (value (value a)) x)
+                (= (kind (value a)) k-sym) (stays x (value (value a)) false)
+                (stays x -1 true))
+          (and (= (kind a) k-sym)
+               (or (/= (binder-of x (value a)) 0) (= (Pointer.get sym-kind (value a)) g-var)))
+          (stays x (value a) true)
+          (stays x -1 true)))
+
+  ; May the reference that local s holds, or a value with one in it, stand where x is?
+  (sig may-pass (Fn [Int Int] Bool))
+  (defn may-pass [x s] (stays x s false))
+
+  ; Does what form x gives leave the function that it is in?
+  (sig leaves-function (Fn [Int] Bool))
+  (defn leaves-function [x]
+    (let [c x p (parent-of x) answer (if (and (= (kind x) k-list) (node-is (value x) "fn")) 1 0)]
+      (do (while (= answer 0)
+            (let [head (if (and (/= p 0) (= (kind p) k-list)) (value p) 0) last (= (next c) 0)]
+              (cond (or (= p 0) (or (node-is head "fn") (node-is head "defn"))) (set! answer 1)
+                    (= (kind p) k-copy) (set! answer -1)
+                    (or (= (kind p) k-ref) (= (kind p) k-arr)) (set! answer 1)
+                    (or (node-is head "set!") (node-is head "replace!")) (set! answer 1)
+                    (or (node-is head "when") (node-is head "while")) (set! answer -1)
+                    (and (node-is head "do") (not last)) (set! answer -1)
+                    (is-test head (part-index p c)) (set! answer -1)
+                    (or (or (node-is head "do") (node-is head "let")) (or (node-is head "if") (node-is head "cond")))
+                    (do (set! c p) (set! p (parent-of p)))
+                    (or (node-is head "match") (node-is head "match-ref"))
+                    (if (= (part-index p c) 1) (set! answer 1) (do (set! c p) (set! p (parent-of p))))
+                    (gives-reference p (part-index p c)) (do (set! c p) (set! p (parent-of p)))
+                    (set! answer -1))))
+          (> answer 0))))
+)

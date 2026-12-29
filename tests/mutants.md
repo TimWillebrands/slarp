@@ -13,16 +13,18 @@ Inference finds most type errors too and reports what `gen` misses. Breaking a r
 shows without that. So the entries that say "Also without inference." get this change as well.
 
 ```diff
--              (define f)
+-              (when (not (or (has-hole) unsure)) (define f))
 -              (report-deferred)
-+              (define f)
++              (when (not (or (has-hole) unsure)) (define f))
 ```
 
 ## borrow check: env
 
 ```diff
--(and (<= (Pointer.get env-lo i) e) (>= (Pointer.get env-hi i) e))
-+false
+-(and (<= (Pointer.get env-lo i) e) (>= (Pointer.get env-hi i) e)))
+-                (die-borrowed
++false)
++                (die-borrowed
 ```
 
 ## borrow check: moved locals
@@ -83,15 +85,15 @@ shows without that. So the entries that say "Also without inference." get this c
 ## move: borrow check
 
 ```diff
--          (when (managed t) (check-unborrowed e (line-of n)))
+-          (when (managed t) (check-unborrowed e n))
 ```
 
 ## move: zero slot
 
 ```diff
 -(do (emit-store (emit-zero t) slot)
--                      (Pointer.set! env-moved e true))
-+(Pointer.set! env-moved e true)
+-                      (Pointer.set! env-moved e true)
++(do (Pointer.set! env-moved e true)
 ```
 
 ## read ref keeps borrow
@@ -137,7 +139,7 @@ shows without that. So the entries that say "Also without inference." get this c
 ## ref: unmoved
 
 ```diff
--(do (check-unmoved e (line-of n))
+-(do (check-unmoved e n)
 -                (emit-ref
 +(do (emit-ref
 ```
@@ -146,7 +148,7 @@ shows without that. So the entries that say "Also without inference." get this c
 
 ```diff
 -                    (when (or (managed (type-of v)) (or (overlaps (type-of v)) (borrows (type-of v))))
--                      (check-unborrowed e (line-of n)))
+-                      (check-unborrowed e n))
 ```
 
 ## set!: borrower is borrowed
@@ -159,10 +161,9 @@ shows without that. So the entries that say "Also without inference." get this c
 ## set!: older only
 
 ```diff
--(when (>= (Pointer.get val-hi v) e)
--                      (die
-+(when false
-+                      (die
+-                    (check-older e v n)
+-                    (widen-local e v)
++                    (widen-local e v)
 ```
 
 ## set!: borrows
@@ -208,7 +209,7 @@ shows without that. So the entries that say "Also without inference." get this c
 Also without inference.
 
 ```diff
--(do (expect v (Pointer.get env-type e) (line-of n))
+-(do (expect v (Pointer.get env-type e) n (next name))
 +(do
 ```
 
@@ -303,34 +304,34 @@ Also without inference.
 ## push-back: pending array
 
 ```diff
--array (push-arg (gen a)) t (type-of array)]
+-array (push-arg (gen a) a) t (type-of array)]
 -      (do
--        (check-array n t)
+-        (check-array n t a)
 -        (let [x 
 +array (gen a) t (type-of array)]
 +      (do
-+        (check-array n t)
++        (check-array n t a)
 +        (let [x 
 ```
 
 ## aset: pending array
 
 ```diff
--array (push-arg (gen a)) t (type-of array)]
+-array (push-arg (gen a) a) t (type-of array)]
 -      (do
--        (check-array n t)
+-        (check-array n t a)
 -        (let [i 
 +array (gen a) t (type-of array)]
 +      (do
-+        (check-array n t)
++        (check-array n t a)
 +        (let [i 
 ```
 
 ## set-field: pending
 
 ```diff
--v (push-arg (gen-as a t (line-of n)))
-+v (gen-as a t (line-of n))
+-v (push-arg (gen-as a t n) a)
++v (gen-as a t n)
 ```
 
 ## match: field borrows
@@ -349,7 +350,7 @@ Also without inference.
 ## nth: pending array
 
 ```diff
--r (push-arg (gen-array-ref n a))
+-r (push-arg (gen-array-ref n a) a)
 -          i
 +r (gen-array-ref n a)
 +          i
@@ -365,8 +366,8 @@ Also without inference.
 ## match-ref: binding borrows
 
 ```diff
--(do (borrow-from fp r) (bind-value (value name) fp))
-+(bind-value (value name) fp)
+-(do (borrow-from fp r) (bind-value (value name) fp)
++(do (bind-value (value name) fp)
 ```
 
 ## match: zero moved field
@@ -388,7 +389,7 @@ Also without inference.
 ## aset!: pending array
 
 ```diff
--r (push-arg (gen-array-ref n a)) t (ty-arg
+-r (push-arg (gen-array-ref n a) a) t (ty-arg
 +r (gen-array-ref n a) t (ty-arg
 ```
 
@@ -408,8 +409,8 @@ Also without inference.
 ## set-field!: pending
 
 ```diff
--r (push-arg (gen-as a (make-type ty-ref t) (line-of n)))
-+r (gen-as a (make-type ty-ref t) (line-of n))
+-r (push-arg (gen-as a (make-type ty-ref t) n) a)
++r (gen-as a (make-type ty-ref t) n)
 ```
 
 ## set-field: drop old
@@ -446,8 +447,8 @@ Also without inference.
 Also without inference.
 
 ```diff
--(push-arg (gen-as arg (param-of t (- arg-count base)) (line-of n)))
-+(push-arg (gen arg))
+-(push-arg (gen-as arg (param-of t (- arg-count base)) n) arg)
++(push-arg (gen arg) arg)
 ```
 
 ## return type
@@ -455,7 +456,7 @@ Also without inference.
 Also without inference.
 
 ```diff
--(do (expect v ret (line-of f))
+-(do (expect v ret f (next params))
 +(do
 ```
 
@@ -464,29 +465,29 @@ Also without inference.
 Also without inference.
 
 ```diff
--              (expect y t (line-of n))
--              (emit-binary t-bool
-+              (emit-binary t-bool
+-              (expect y t n (next a))
+-              (let [base arg-count
++              (let [base arg-count
 ```
 
 ## discard: drop
 
 ```diff
--(do (drop-value v) (scope-end depth 0 (line-of n)))
-+(scope-end depth 0 (line-of n))
+-(do (drop-value v) (scope-end depth 0 n))
++(scope-end depth 0 n)
 ```
 
 ## no refs in raw memory
 
 ```diff
--(do (when (is-ref t) (die (line-of n) "bad type"))
+-(do (when (is-ref t) (die-in n "bad type"))
 +(do
 ```
 
 ## no borrows in raw memory
 
 ```diff
--        (when (borrows t) (die-type (line-of n) "holds a reference, cannot be used here: " t))
+-        (when (borrows t) (die-type-in n "holds a reference, cannot be used here: " t))
 +        ()
 ```
 
@@ -495,7 +496,7 @@ Also without inference.
 Also without inference.
 
 ```diff
--    (do (when (is-ref t) (die (line-of n) "cannot borrow a reference"))
+-    (do (when (is-ref t) (die-use n "cannot borrow a reference"))
 +    (do
 ```
 
@@ -513,6 +514,7 @@ Also without inference.
 -                    (push-env (value p) v t false false))
 -                  (set! p (next p))
 -                  (set! v (+ v 1))))))
+-        (watch-test f ret)
 -        (let [v (gen (next params))]
 -          (if (= ret t-unit)
 -            (do (drop-value v)
@@ -521,6 +523,7 @@ Also without inference.
 +                    (push-env (value p) v t false false))
 +                  (set! p (next p))
 +                  (set! v (+ v 1))))))
++        (watch-test f ret)
 +        (let [v (gen (next params))]
 +          (if (= ret t-unit)
 +            (do (drop-value v)
@@ -551,7 +554,7 @@ Also without inference.
 ## sum: in place
 
 ```diff
--(when (overlaps t) (die-type (line-of n) "cannot be replaced in place: " t))
+-(when (overlaps t) (die-type-in n "cannot be replaced in place: " t))
 +()
 ```
 
@@ -565,7 +568,7 @@ Also without inference.
 ## closure: captures stay
 
 ```diff
--          (when (managed t) (check-not-captured e (line-of n)))
+-          (when (managed t) (check-not-captured e n))
 ```
 
 ## closure: borrows captures
@@ -601,7 +604,7 @@ Also without inference.
 ## closure: pending callee
 
 ```diff
--r (push-arg (gen-callee n head))
+-r (push-arg (gen-callee n head) head)
 +r (gen-callee n head)
 ```
 
@@ -636,8 +639,8 @@ Also without inference.
 ## main: type
 
 ```diff
--(when (and (= (Pointer.get sym-kind s) g-fn) (is-main s)) (check-main s))
-+()
+-(set! at-form (Pointer.get fn-node i)) (check-main s)
++(set! at-form (Pointer.get fn-node i)) ()
 ```
 
 ## generic data: number of arguments
@@ -785,9 +788,9 @@ Also without inference.
 Also without inference.
 
 ```diff
--(do (expect x t (line-of n))
--              (expect y t (line-of n))
-+(do (expect y t (line-of n))
+-(do (expect x t n a)
+-              (expect y t n (next a))
++(do (expect y t n (next a))
 ```
 
 ## numeric: same operands
@@ -795,7 +798,7 @@ Also without inference.
 Also without inference.
 
 ```diff
--              (expect y t (line-of n))
+-              (expect y t n (next a))
 -              (when (and (sym-is h "mod")
 +              (when (and (sym-is h "mod")
 ```
@@ -878,7 +881,7 @@ Also without inference.
 Also without inference.
 
 ```diff
--      (do (expect x t (line-of n))
+-      (do (expect x t n a)
 -          (when (floating t) (die
 +      (do (when (floating t) (die
 ```
@@ -886,7 +889,7 @@ Also without inference.
 ## bits: inferred bit-not takes a number
 
 ```diff
--      (do (expect-term x t (line-of n))
+-      (do (expect-term x t n a)
 -          (when (floating t) (ifail
 +      (do (when (floating t) (ifail
 ```
@@ -912,7 +915,7 @@ Also without inference.
 ## pointer: inferred address of a pointer
 
 ```diff
--(when (< (tm-open p ty-ptr) 0) (ifail-term (line-of n) "expected a pointer, got " p))
+-(when (< (tm-open p ty-ptr) 0) (ifail-part n "expected a pointer, got " p a ty-ptr))
 -          t-int)))
 +t-int)))
 ```
@@ -922,14 +925,14 @@ Also without inference.
 Also without inference.
 
 ```diff
--(parse-pointee a)) i (gen-as (next a) t-int (line-of n))
+-(parse-pointee a)) i (gen-as (next a) t-int n)
 +(parse-pointee a)) i (gen (next a))
 ```
 
 ## pointer: inferred address is an Int
 
 ```diff
--          (expect-term (infer (next a)) t-int (line-of n))
+-          (expect-term (infer (next a)) t-int n (next a))
 -          (tm-make ty-ptr e))))
 +          (tm-make ty-ptr e))))
 ```
@@ -946,8 +949,8 @@ Also without inference.
 ## pointer: inferred what is at an address
 
 ```diff
--(when (or (= e t-unit) (= (tm-kind-of e) ty-ref)) (ifail (line-of n) "bad type"))
-+(when false (ifail (line-of n) "bad type"))
+-(when (or (= e t-unit) (= (tm-kind-of e) ty-ref)) (ifail n "bad type"))
++(when false (ifail n "bad type"))
 ```
 
 ## pointer: a type is not captured
@@ -1025,9 +1028,9 @@ Also without inference.
 ## inference: kept error
 
 ```diff
--            (do (report-deferred) (die (line-of n) "cannot infer type, use the")))
+-            (do (report-deferred) (die-use n "cannot infer type, use the")))
 -          t)))
-+            (die (line-of n) "cannot infer type, use the"))
++            (die-in n "cannot infer type, use the"))
 +          t)))
 ```
 
@@ -1441,7 +1444,7 @@ Also without inference.
 ## macro: too many arguments
 
 ```diff
--          (when (< i argc) (die-sym line "wrong number of arguments" who)))))
+-          (when (< i argc) (die-macro-count line who argc)))))
 +          ())))
 ```
 
@@ -1521,8 +1524,8 @@ Also without inference.
 ## macro: cond has a default
 
 ```diff
--      (do (when (= (mod (chain-len a) 2) 0) (die (line-of n) "cond needs a default"))
-+      (do (when (= a 0) (die (line-of n) "cond needs a default"))
+-      (do (when (= (mod (chain-len a) 2) 0) (die-in n "cond needs a default"))
++      (do (when (= a 0) (die-in n "cond needs a default"))
 ```
 
 ## macro: numbers that can be written
@@ -1894,7 +1897,7 @@ Also without inference.
 ## macro: too few arguments
 
 ```diff
--              (do (when (>= i argc) (die-sym line "wrong number of arguments" who))
+-              (do (when (>= i argc) (die-macro-count line who argc))
 +              (do
 ```
 
@@ -1977,21 +1980,27 @@ Also without inference.
 ## macro: no such name
 
 ```diff
--            (do (die-sym (line-of n) "unbound symbol" s) n))))
+-            (do (die-sym-in n "unbound symbol" s) n))))
 +            n)))
 ```
 
 ## macro: no such function
 
 ```diff
--        (do (die-sym (line-of n) "unknown function" (value h)) n)
+-        (do (error-begin (line-of n))
+-            (emit "unknown function: ") (emit-sym (value h))
+-            (note-form n)
+-            (when (Pointer.get ns-value q)
+-              (do (fact "") (emit-sym q) (emit " is there when the program runs: a macro can call a defndynamic")))
+-            (error-end)
+-            n)
 +        n
 ```
 
 ## macro: calls a name
 
 ```diff
--      (cond (= code 0) (do (die (line-of n) "cannot call this") n)
+-      (cond (= code 0) (do (die-in n "cannot call this") n)
 +      (cond (= code 0) n
 ```
 
@@ -2000,7 +2009,7 @@ Also without inference.
 ```diff
 -    (let [depth dy-count b (value bindings)]
 -      (do (when (or (/= (kind bindings) k-arr) (/= (mod (chain-len b) 2) 0))
--            (die (line-of n) "bad let bindings"))
+-            (die-in n "bad let bindings"))
 +    (let [depth dy-count b (value bindings)]
 +      (do
 ```
@@ -2142,22 +2151,20 @@ Also without inference.
 ## Pointer.call: number of arguments
 
 ```diff
--          (when (/= (chain-len arg) (params-of t))
-+          (when false
+-          (arity n (+ (params-of t) 2))
 ```
 
 ## Pointer.call: a type and a pointer
 
 ```diff
--(when (< (chain-len a) 2) (die-sym
-+(when false (die-sym
+-      (when (= a 0) (die-count n 2))
 ```
 
 ## Pointer.call: the type of a function
 
 ```diff
--(when (/= (ty-kind t) ty-fn) (die (line-of n) "expected (Fn [args] ret)"))
-+(when false (die (line-of n) "expected (Fn [args] ret)"))
+-(when (/= (ty-kind t) ty-fn) (die-in n "expected (Fn [args] ret)"))
++()
 ```
 
 ## Pointer.call: what C can take
@@ -2177,21 +2184,21 @@ Also without inference.
 ## Pointer.call: a reference is not for C
 
 ```diff
--(when (not (is-plain t)) (die-type (line-of n) "cannot be passed to or from C: " t))
-+(when (not (or (is-ref t) (is-plain t))) (die-type (line-of n) "cannot be passed to or from C: " t))
+-(when (not (is-plain t)) (die-type-in n "cannot be passed to or from C: " t))
++(when (not (or (is-ref t) (is-plain t))) (die-type-in n "cannot be passed to or from C: " t))
 ```
 
 ## Pointer.call: arguments are inferred
 
 ```diff
--(do (expect-term (infer arg) (tm-param t i) (line-of n))
+-(do (expect-term (infer arg) (tm-param t i) n arg)
 +(do (infer arg)
 ```
 
 ## Pointer.call: a pointer, says inference
 
 ```diff
--(do (ifail-term (line-of n) "expected a pointer, got " p) (new-var))
+-(do (ifail-part n "expected a pointer, got " p (next a) ty-ptr) (new-var))
 +(tm-arg t)
 ```
 
@@ -2221,14 +2228,14 @@ Also without inference.
 Also without inference.
 
 ```diff
--      (do (when (/= (kind a) k-str) (die (line-of n) "asm needs its text in quotes"))
+-      (do (when (/= (kind a) k-str) (die-in n "asm needs its text in quotes"))
 +      (do
 ```
 
 ## asm: text, inference
 
 ```diff
--      (do (when (/= (kind a) k-str) (ifail (line-of n) "asm needs its text in quotes"))
+-      (do (when (/= (kind a) k-str) (ifail n "asm needs its text in quotes"))
 +      (do
 ```
 
@@ -2237,13 +2244,13 @@ Also without inference.
 Also without inference.
 
 ```diff
--          (when (< need 0) (die (line-of n) "bad asm constraints"))
+-          (when (< need 0) (die-in n "bad asm constraints"))
 ```
 
 ## asm: constraints, inference
 
 ```diff
--          (when (< need 0) (ifail (line-of n) "bad asm constraints"))
+-          (when (< need 0) (ifail n "bad asm constraints"))
 ```
 
 ## asm: constraints are text
@@ -2303,18 +2310,18 @@ Also without inference.
 
 ```diff
 -          (when (/= (chain-len arg) need)
--            (die-sym (line-of n)
+-            (die-count n
 +          (when false
-+            (die-sym (line-of n)
++            (die-count n
 ```
 
 ## asm: as many inputs as constraints, inference
 
 ```diff
 -          (when (/= (chain-len arg) need)
--            (ifail-sym (line-of n)
+-            (iarity n
 +          (when false
-+            (ifail-sym (line-of n)
++            (iarity n
 ```
 
 ## asm: inputs are Int
@@ -2322,14 +2329,14 @@ Also without inference.
 Also without inference.
 
 ```diff
--(push-arg (gen-as arg t-int (line-of n)))
-+(push-arg (gen arg))
+-(push-arg (gen-as arg t-int n) arg)
++(push-arg (gen arg) arg)
 ```
 
 ## asm: inputs are Int, inference
 
 ```diff
--(expect-term (infer arg) t-int (line-of n))
+-(expect-term (infer arg) t-int n arg)
 +(infer arg)
 ```
 
@@ -2415,29 +2422,29 @@ Also without inference.
 ## export: not generic
 
 ```diff
--          (do (when (Pointer.get fn-generic (Pointer.get sym-fn s))
-+          (do (when false
+-          (when (Pointer.get fn-generic (Pointer.get sym-fn s))
++          (when false
 ```
 
 ## export: parameters
 
 ```diff
--                (do (when (not (passes-c (param-of t p)))
-+                (do (when false
+-            (do (when (not (passes-c (param-of t p)))
++            (do (when false
 ```
 
 ## export: result
 
 ```diff
--              (when (not (or (= ret t-unit) (passes-c ret)))
-+              (when false
+-          (when (not (or (= ret t-unit) (passes-c ret)))
++          (when false
 ```
 
 ## export: a type that was registered
 
 ```diff
--              (when (and (>= other 0) (/= (Pointer.get sym-type other) t))
-+              (when false
+-          (when (and (>= other 0) (/= (Pointer.get sym-type other) t))
++          (when false
 ```
 
 ## export: takes the place of a declaration
@@ -3412,7 +3419,7 @@ Also without inference.
 ## safe: what it includes
 
 ```diff
--                (set! now-safe true)
+-                (set! now-safe (minds-safety))
 -
 +                (set! now-safe (not (Pointer.get node-safe f)))
 +
@@ -3449,7 +3456,7 @@ Also without inference.
 ## safe: division
 
 ```diff
--(emit-divisible t x y)
+-(emit-divisible n t x y)
 +()
 ```
 
@@ -3463,35 +3470,51 @@ Also without inference.
 ## safe: division of the least by -1
 
 ```diff
--(when (signed-int t)
--            (let [least
+-(when (and (Pointer.get node-safe (value n)) (signed-int t))
 +(when false
-+            (let [least
 ```
 
 ## safe: division without a sign
 
 ```diff
--(when (signed-int t)
--            (let [least
-+(when true
-+            (let [least
+-(when (and (Pointer.get node-safe (value n)) (signed-int t))
++(when (Pointer.get node-safe (value n))
 ```
 
 ## safe: mod
 
 ```diff
--(or (sym-is h "/") (sym-is h "mod")))
--                (emit
-+(sym-is h "/"))
-+                (emit
+-(and (not (floating t)) (or (sym-is h "/") (sym-is h "mod")))
++(and (not (floating t)) (sym-is h "/"))
 ```
 
-## safe: division in trusted code
+## division: trusted code does not look for -1
 
 ```diff
--(and (Pointer.get node-safe (value n)) (not (floating t)))
-+(not (floating t))
+-(when (and (Pointer.get node-safe (value n)) (signed-int t))
++(when (signed-int t)
+```
+
+## division: trusted code looks for 0
+
+```diff
+-(or (/= (kind (next a)) k-int) (= (value (next a)) 0))
++false
+```
+
+## division: also for a literal 0
+
+```diff
+-(or (/= (kind (next a)) k-int) (= (value (next a)) 0))
++(/= (kind (next a)) k-int)
+```
+
+## division: safe code looks at a literal too
+
+```diff
+-(or (Pointer.get node-safe (value n))
+-                             (or (/= (kind (next a)) k-int) (= (value (next a)) 0)))
++(or (/= (kind (next a)) k-int) (= (value (next a)) 0))
 ```
 
 ## safe: trusted code goes first
@@ -3666,6 +3689,13 @@ Also without inference.
 +(ns-walk-all a)
 ```
 
+## outside: Pointer.call, seen
+
+```diff
+-(= form f-pointer-call) (note-used head)
++(= form f-pointer-call) ()
+```
+
 ## outside: names
 
 ```diff
@@ -3811,20 +3841,20 @@ Also without inference.
 ## replace!: a local that can change
 
 ```diff
--        (when (not (Pointer.get env-mut e)) (die-sym (line-of n) "cannot set!" (Pointer.get env-sym e)))
+-        (when (not (Pointer.get env-mut e)) (die-fixed n (Pointer.get env-sym e) e))
 ```
 
 ## replace!: the place is in use
 
 ```diff
--(push-arg (gen a)) t (ty-arg
+-(push-arg (gen a) a) t (ty-arg
 +(gen a) t (ty-arg
 ```
 
 ## replace!: borrow check
 
 ```diff
--            (when (or (managed t) (or (overlaps t) (borrows t))) (check-unborrowed e (line-of n)))
+-            (when (or (managed t) (or (overlaps t) (borrows t))) (check-unborrowed e n))
 ```
 
 ## replace!: borrower is borrowed
@@ -3837,18 +3867,19 @@ Also without inference.
 ## replace!: older only
 
 ```diff
--(when (>= (Pointer.get val-hi v) e)
--              (die
-+(when false
-+              (die
+-            (check-older e v n)
+-            (widen-local e v)
+-            (source-at e (next a)
++            (widen-local e v)
++            (source-at e (next a)
 ```
 
 ## replace!: borrows
 
 ```diff
--              (die (line-of n) "reference outlives the value it borrows"))
+-            (check-older e v n)
 -            (widen-local e v)
-+              (die (line-of n) "reference outlives the value it borrows"))
++            (check-older e v n)
 ```
 
 ## replace!: what was there borrows
@@ -3914,4 +3945,1356 @@ Also without inference.
 -(do (arity f 1)
 -              (when (/= (kind name) k-str)
 +(do (when (/= (kind name) k-str)
+```
+
+## hole: a name with a ? in front is one
+
+```diff
+-(defn is-hole [s] (= (Pointer.get src (Pointer.get sym-off s)) \?))
++(defn is-hole [s] false)
+```
+
+## hole: only a name with a ? in front
+
+```diff
+-(defn is-hole [s] (= (Pointer.get src (Pointer.get sym-off s)) \?))
++(defn is-hole [s] true)
+```
+
+## hole: a program with one is rejected
+
+```diff
+-    (check-holes)
+```
+
+## hole: what fits has the right type
+
+```diff
+-(or (> n max-fill) (not (could-fit (tm-arg t) want)))
++(> n max-fill)
+```
+
+## near: no private names
+
+```diff
+-(< (ns-hidden r c as-value) 0)
++true
+```
+
+## near: nothing that safe code cannot use
+
+```diff
+-(or (not safe) (is-for-safe r))
++true
+```
+
+## fix: a & or @ only if the rest fits
+
+```diff
+-(when (could-fit (tm-arg got) want) (fix-own a want))
++(fix-own a want)
+```
+
+## moved at: the branch that moved it
+
+```diff
+-                  (Pointer.set! env-moved-at i (Pointer.get snap-at (+ snap-top i))))
++                  ())
+```
+
+## borrowed by: the value that did it
+
+```diff
+-(do (while (and (/= at 0) (and (/= (Pointer.get source-lo (- at 1)) e) (/= (Pointer.get source-hi (- at 1)) e)))
++(do (while false
+```
+
+## borrowed by: a set! counts
+
+```diff
+-                    (source-at e (next name) (Pointer.get val-lo v) (Pointer.get val-hi v))
+```
+
+## borrowed by: a replace! counts
+
+```diff
+-            (source-at e (next a) (Pointer.get val-lo v) (Pointer.get val-hi v))
+```
+
+## borrowed by: the argument that borrows
+
+```diff
+-(while (and (< i 0) (and (>= j 0)
++(while (and false (and (>= j 0)
+```
+
+## fix: a let ends only after its last use
+
+```diff
+-              (while (and (/= step 0) (not (uses-bound step step form (name-of at)))) (set! step (next step)))
+-              (= step 0)
++              true
+```
+
+## outlives: a capture is no parameter
+
+```diff
+-(cond (< e capture-count) ", which the fn captured" param
++(cond param
+```
+
+## fix: bind further out, only within the function
+
+```diff
+-(and (not (leaves-function n)) (not (uses-bound at at n 0)))
++(not (uses-bound at at n 0))
+```
+
+## fix: bind further out, only what can
+
+```diff
+-(and (not (leaves-function n)) (not (uses-bound at at n 0)))
++(not (leaves-function n))
+```
+
+## fix: bind before, not itself
+
+```diff
+-(if (= from e)
++(if false
+```
+
+## fix: bind before, only what can
+
+```diff
+-(or (between at form) (uses-bound at at form (name-of old))) false
++(between at form) false
+```
+
+## fix: copy only what can be copied
+
+```diff
+-            (and (= (find-owned t a-drop) 0) (= (find-owned t a-function) 0)))))
++            true)))
+```
+
+## fix: a function cannot be copied for sure
+
+```diff
+-(and (= (find-owned t a-drop) 0) (= (find-owned t a-function) 0))
++(= (find-owned t a-drop) 0)
+```
+
+## fix: lend only what stays
+
+```diff
+-    (when (and (/= a 0) (may-lend a a))
++    (when (/= a 0)
+```
+
+## fix: give away only what is not used
+
+```diff
+-(and (= taken 0) (and (= looked 0) (= bound 1)))
++true
+```
+
+## fix: a literal has to fit
+
+```diff
+-    (when (literal-fits (value a) t)
++    (when true
+```
+
+## fix: nest only what can be nested
+
+```diff
+-(cond (and (or (or (sym-is s "+") (sym-is s "*")) (or (sym-is s "and") (sym-is s "or"))) (and (> got 2) (< got 9)))
++(cond (and (/= (str-len (builtin-type s)) 0) (and (> got 2) (< got 9)))
+```
+
+## fix: compare twice only without effects
+
+```diff
+-(and (= got 3) (or (or (= k k-sym) (= k k-int)) (or (= k k-number) (= k k-byte))))
++(= got 3)
+```
+
+## members: only what may be named
+
+```diff
+-(do (when (may-name (member-sym d s) near-from near-safe)
++(do (when true
+```
+
+## near: a template has no locals of the caller
+
+```diff
+-(= (Pointer.get node-mark at) 0)
++true
+```
+
+## near: set! only offers what it can change
+
+```diff
+-          (if (= place to-set)
+-
++          (if false
++
+```
+
+## near: set! offers no parameter
+
+```diff
+-(or (not set) (may-change n r t))
++true
+```
+
+## near: safe code cannot change what is trusted
+
+```diff
+-(not (and near-safe (Pointer.get ns-of-trusted r)))
++true
+```
+
+## hole: a template has no locals of the caller
+
+```diff
+-(and (= (Pointer.get node-mark n) 0) (and (>= i ienv-base) (< hole-count max-hole-locals)))
++(and (>= i ienv-base) (< hole-count max-hole-locals))
+```
+
+## hole: a copy only of what can be copied
+
+```diff
+-(if (and (can-copy (tm-arg t)) (or (not (may-borrow (tm-arg t))) (may-hold s false))) 3 0)
++3
+```
+
+## hole: a value goes once
+
+```diff
+-(or (may-give hole-node s t) (and (is-operand) (= t (tm-find hole-type)))) 1
++true 1
+```
+
+## hole: a reference has to stay
+
+```diff
+-(if (and (may-look hole-node s t) (may-hold s true)) 2 0)
++2
+```
+
+## hole: no type that cannot be made
+
+```diff
+-            (if (can-exist t) left -1)
++            left
+```
+
+## fix: no copy inside a set! of the same local
+
+```diff
+-(and (can-copy (Pointer.get env-type e)) (not (in-change-of n s)))
++(can-copy (Pointer.get env-type e))
+```
+
+## fix: a let only ends if nothing else borrows
+
+```diff
+-(and (is-written by) (and (= how as-given) (is-alone i e)))
++(and (is-written by) (= how as-given))
+```
+
+## fix: the let of a macro cannot end
+
+```diff
+-(if (or (or (= body 0) (not (by-hand form))) (or (/= (next body) 0)
++(if (or (= body 0) (or (/= (next body) 0)
+```
+
+## more errors: a broken function has no type
+
+```diff
+-(when (is-broken f) (lose-type f))
++()
+```
+
+## more errors: a sig is still good
+
+```diff
+-(when (not (and (Pointer.get fn-sigged i) (= (chain-len (value params)) (tm-params (Pointer.get fn-scheme i)))))
++(when true
+```
+
+## more errors: only a sig that fits
+
+```diff
+-(when (not (and (Pointer.get fn-sigged i) (= (chain-len (value params)) (tm-params (Pointer.get fn-scheme i)))))
++(when (not (Pointer.get fn-sigged i))
+```
+
+## more errors: what uses it is unsure
+
+```diff
+-(Pointer.get fn-lost i) (do (set! unsure true) (new-var))
++(Pointer.get fn-lost i) (new-var)
+```
+
+## more errors: so is what uses that
+
+```diff
+-(do (when (Pointer.get fn-unsure i) (set! unsure true))
+-        (if (Pointer.get fn-generic i)
++(do ()
++        (if (Pointer.get fn-generic i)
+```
+
+## more errors: and what calls each other
+
+```diff
+-(do (when (> broken-count 0) (set! unsure true))
++(do ()
+```
+
+## more errors: unsure is not generated
+
+```diff
+-(when (not (or (has-hole) unsure)) (define f))
++(when (not (has-hole)) (define f))
+```
+
+## more errors: unsure is not exported
+
+```diff
+-(if (Pointer.get fn-unsure f) (skip (Pointer.get fn-node f)) (check-export i))
++(check-export i)
+```
+
+## more errors: main can be unsure
+
+```diff
+-(is-main s) (not (or (has-hole) (Pointer.get fn-unsure i)))
++(is-main s) (not (has-hole))
+```
+
+## more errors: no helpers after an error
+
+```diff
+-(emit-strings) (sys-exit (if
++(emit-strings) (when false (if
+```
+
+## more errors: two of one name end it
+
+```diff
+-(set! at-form 0) ; two of one name: which of them the callers mean is not known, so that ends it
++()
+```
+
+## blame: one error for each function
+
+```diff
+-(and (< i e) (and (not (Pointer.get hidden i)) (share-blame e i)))
++false
+```
+
+## blame: a function with an error itself
+
+```diff
+-(and (/= i e) (and (follows e i)
++(and false (and (follows e i)
+```
+
+## blame: something is left
+
+```diff
+-(or (< i e) (not (follows i e)))
++true
+```
+
+## blame: not what has a sig
+
+```diff
+-(or (= i 0) (Pointer.get fn-sigged i)) ()
++(= i 0) ()
+```
+
+## blame: what a parameter is given to
+
+```diff
+-(while (/= p 0) (do (when (= (kind p) k-sym) (blame-uses (value p) f)) (set! p (next p))))
++()
+```
+
+## blame: what gives the result
+
+```diff
+-(when (/= last params) (blame last))
++()
+```
+
+## blame: a local has the type of its value
+
+```diff
+-(cond (= (Pointer.get sym-kind s) g-none) (blame-local s)
++(cond (= (Pointer.get sym-kind s) g-none) ()
+```
+
+## blame: a macro
+
+```diff
+-(do (when (>= mx-name 0) (add (Pointer.get ns-macro mx-name)))
+-          (when (> mark 1) (add (Pointer.get mx-form mark))))
++()
+```
+
+## blame: a wrong number of arguments
+
+```diff
+-(= at-part only-head) (blame-count head)
++(= at-part only-head) ()
+```
+
+## blame: a wrong number is no type
+
+```diff
+-(= at-part only-head) (blame-count head)
++(= at-part only-head) (blame head)
+```
+
+## blame: what a value was moved to
+
+```diff
+-(do (blame-name at-name) (when (/= at-form 0) (blame-uses at-name at-form)))
++(blame-name at-name)
+```
+
+## blame: what is exported
+
+```diff
+-(do (set! at-name s)
+-          (when (Pointer.get fn-generic
++(do (when (Pointer.get fn-generic
+```
+
+## blame: the first error is always said
+
+```diff
+-    (let [e 1]
+-      (while (< e found-count)
++    (let [e 0]
++      (while (< e found-count)
+```
+
+## blame: the first can follow from a later one
+
+```diff
+-(and (= i 0) (follows 0 e))
++false
+```
+
+## blame: parameters are of the function itself
+
+```diff
+-(do (set! at-form f) ; from here on an error is that of f, and not of the function that asks for its type
+-          (check-params f i params)
++(do (check-params f i params)
++          (set! at-form f)
+```
+
+## blame: the form of inference
+
+```diff
+-(= what m-form) (do (note-form n) (set! at-part only-form))
++(= what m-form) (note-form n)
+```
+
+## blame: the form of a call
+
+```diff
+-(emit msg) (note-form n) (set! at-part only-form) (error-end)
++(emit msg) (note-form n) (error-end)
+```
+
+## blame: the form of a match
+
+```diff
+-(note-missing-case n t i)
+-                    (set! at-part only-form)
++(note-missing-case n t i)
+```
+
+## blame: what cannot be set
+
+```diff
+-(do (set! at-name -1) (set! at-part only-form))
++()
+```
+
+## blame: Unit of a let
+
+```diff
+-(ifail-use n "cannot bind Unit")
++(ifail n "cannot bind Unit")
+```
+
+## blame: Unit that is borrowed
+
+```diff
+-(ifail-use n "cannot borrow Unit")
++(ifail n "cannot borrow Unit")
+```
+
+## blame: a reference that is borrowed
+
+```diff
+-(ifail-use n "cannot borrow a reference")
++(ifail n "cannot borrow a reference")
+```
+
+## blame: mod of a float
+
+```diff
+-(ifail-use n "mod needs integers")
++(ifail n "mod needs integers")
+```
+
+## blame: bits of a float
+
+```diff
+-(when (and (bit-op s) (floating t)) (ifail-use
++(when (and (bit-op s) (floating t)) (ifail
+```
+
+## blame: bit-not of a float
+
+```diff
+-(when (floating t) (ifail-use
++(when (floating t) (ifail
+```
+
+## blame: a type too large
+
+```diff
+-(do (set! at-line inf-line) (die inf-line "type too large"))
++(die inf-line "type too large")
+```
+
+## blame: a copy
+
+```diff
+-(set! at-line line)
+-
++()
++
+```
+
+## blame: the form of a copied closure
+
+```diff
+-(set! at-form (Pointer.get copy-form t))
+-
++()
++
+```
+
+## blame: the line of a copied closure
+
+```diff
+-(set! at-line (Pointer.get copy-line t))
+-
++()
++
+```
+
+## blame: the type of a drop function
+
+```diff
+-(set! at-name s)
+-                (error-end)
++(error-end)
+```
+
+## blame: the type of main
+
+```diff
+-(do (set! at-name s)
+-            (die-type
++(do (die-type
+```
+
+## blame: main is generic
+
+```diff
+-(do (set! at-name s) (die (line-of f) "cannot infer type, use the"))
++(die (line-of f) "cannot infer type, use the")
+```
+
+## blame: a function of the library is not at fault
+
+```diff
+-(and (/= k 0) (not (in-program form)))
++false
+```
+
+## blame: up to the first function of the program
+
+```diff
+-(and (/= k 0) (not (in-program form)))
++(/= k 0)
+```
+
+## blame: the line that asked for the library
+
+```diff
+-(set! asked-line (Pointer.get inst-line k))
++()
+```
+
+## more errors: one is said once
+
+```diff
+-(let [i 0 hide-it (is-said e)]
++(let [i 0 hide-it false]
+```
+
+## blame: whose type cannot be
+
+```diff
+-(do (set! at-form (Pointer.get fn-node m)) (set! inf-line line) (term-type t))
++(do (set! inf-line line) (term-type t))
+```
+
+## more errors: that is hidden is told
+
+```diff
+-(when hide-it (set! more true))
++()
+```
+
+## more errors: one that ends it
+
+```diff
+-(when (= how Broken.ends) (set! more true))
++()
+```
+
+## more errors: one that ends it before the functions
+
+```diff
+-                          looking ends
+-                          ends-apart
++                          ends
+```
+
+## more errors: while functions are looked at
+
+```diff
+-          (link-exports)
+-          (set! looking true)
++          (link-exports)
+```
+
+## more errors: one that was left out is told
+
+```diff
+-(if (or skipped (or (missed-instances) (lacks-alloc)))
++(if (or (missed-instances) (lacks-alloc))
+```
+
+## more errors: not one that has an error
+
+```diff
+-(when (not (is-broken f)) (set! skipped true))
++(set! skipped true)
+```
+
+## more errors: a function that waits
+
+```diff
+-(when unsure (skip f))
++()
+```
+
+## more errors: an instance that waits
+
+```diff
+-(if unsure (skip f) (define f))
++(when (not unsure) (define f))
+```
+
+## more errors: main waits
+
+```diff
+-                    (skip (Pointer.get fn-node i))
+-
++                    ()
++
+```
+
+## more errors: an export waits
+
+```diff
+-(skip (Pointer.get fn-node f)) (check-export i)
++() (check-export i)
+```
+
+## more errors: a drop function waits
+
+```diff
+-(skip (Pointer.get fn-node f)) (check-drop
++() (check-drop
+```
+
+## more errors: an instance that nobody asked for
+
+```diff
+-(or skipped (or (missed-instances) (lacks-alloc)))
++(or skipped (lacks-alloc))
+```
+
+## more errors: only what the function names
+
+```diff
+-(when (is-mentioned s) (set! named true))
++(set! named true)
+```
+
+## more errors: or a macro
+
+```diff
+-(or named (and generic macro))
++named
+```
+
+## more errors: a macro that has no generic function
+
+```diff
+-(or named (and generic macro))
++(or named macro)
+```
+
+## more errors: a macro that the function names
+
+```diff
+-(and (in-program (Pointer.get ns-macro s)) (is-mentioned s))
++(in-program (Pointer.get ns-macro s))
+```
+
+## more errors: a name without its module
+
+```diff
+-(same-end s (Pointer.get mentions m))
++(= s (Pointer.get mentions m))
+```
+
+## more errors: only a whole name
+
+```diff
+-(set! same (= (if more-a 1 0) (if more-b 1 0)))
++()
+```
+
+## more errors: no allocator
+
+```diff
+-(or (missed-instances) (lacks-alloc))
++(missed-instances)
+```
+
+## more errors: an allocator that is there
+
+```diff
+-(or (/= first-array-line 0) (/= first-capture-line 0))
+-         (or (< (find-hook "alloc" t-int bytes) 0) (< (find-hook "dealloc" bytes t-unit) 0))
++(or (/= first-array-line 0) (/= first-capture-line 0))
++         true
+```
+
+## more errors: a closure without an allocator
+
+```diff
+-(or (/= first-array-line 0) (/= first-capture-line 0))
+-         (or (< (find-hook "alloc" t-int bytes) 0) (< (find-hook "dealloc" bytes t-unit) 0))
++(/= first-array-line 0)
++         (or (< (find-hook "alloc" t-int bytes) 0) (< (find-hook "dealloc" bytes t-unit) 0))
+```
+
+## more errors: an array without an allocator
+
+```diff
+-(or (/= first-array-line 0) (/= first-capture-line 0))
+-         (or (< (find-hook "alloc" t-int bytes) 0) (< (find-hook "dealloc" bytes t-unit) 0))
++(/= first-capture-line 0)
++         (or (< (find-hook "alloc" t-int bytes) 0) (< (find-hook "dealloc" bytes t-unit) 0))
+```
+
+## brackets: the rest has to agree
+
+```diff
+-(if (track at) (set! at (take)) (do (set! good false) (set! going false)))
++(do (track at) (set! at (take)))
+```
+
+## brackets: and its indentation
+
+```diff
+-(and (not other) (reaches col)) (do (set! good false) (set! going false))
++false ()
+```
+
+## brackets: nothing is missing where none is open
+
+```diff
+-(set! missing (> depth 0))
++(set! missing true)
+```
+
+## brackets: a file that is indented in another way
+
+```diff
+-(do (set! trust-shut false) (set! tried at) (set! again true))
++(do (set! tried at) (set! again true))
+```
+
+## brackets: a module at the left margin
+
+```diff
+-(when (>= (Pointer.get open-col top) col) (Pointer.set! open-col top -1))
++()
+```
+
+## brackets: not in a text
+
+```diff
+-(do (while (and (not (at-end)) (/= (peek) \"))
+-                            (do (when (= (peek) \\) (advance)) (advance)))
+-                          (advance))
++()
+```
+
+## brackets: a line that starts with one
+
+```diff
+-(not (closes (Pointer.get src at)))
++true
+```
+
+## a failed test: another name is no equality
+
+```diff
+-(or (node-is head "=") (node-is head "String.="))
++(or (node-is head "not=") (or (node-is head "=") (node-is head "String.=")))
+```
+
+## a failed test: nor is the = of a module
+
+```diff
+-(or (node-is head "=") (node-is head "String.="))
++(or (node-is head "Mine.=") (or (node-is head "=") (node-is head "String.=")))
+```
+
+## a failed test: a test and not its line
+
+```diff
+-(let [test (emit-const t-int (value (next (value tester)))) yes
++(let [test (emit-const t-int (line-of tester)) yes
+```
+
+## a failed test: only the test that runs
+
+```diff
+-(if (and .child (= test .running)) (do (set! .used 0) true) false)
++(if .child (do (set! .used 0) true) false)
+```
+
+## a failed test: nothing is made for another
+
+```diff
+-(emit ") : (i64) -> i1\n") (emit-if yes)
++(emit ") : (i64) -> i1\n") (do yes (emit-if (emit-const t-bool 1)))
+```
+
+## a failed test: only if it failed
+
+```diff
+-(when (and .child (and (not ok) (> .used 0)))
++(when (and .child (> .used 0))
+```
+
+## a failed test: a value has an end
+
+```diff
+-(when (> (- .used .start) 300)
++(when false
+```
+
+## a failed test: and no sooner
+
+```diff
+-(when (> (- .used .start) 300)
++(when (>= (- .used .start) 300)
+```
+
+## a failed test: each value has its own
+
+```diff
+-(set! .digits false) (set! .full false))
++(set! .digits false))
+```
+
+## a failed test: nothing more is shown after that
+
+```diff
+-(not (and .full (.is-here to)))
++true
+```
+
+## a failed test: what is left out is left out
+
+```diff
+-(when (not .full)
++(when true
+```
+
+## a failed test: a show of the program has no end
+
+```diff
+-(not (and .full (.is-here to)))
++(not .full)
+```
+
+## a failed test: not in the middle of a character
+
+```diff
+-(and (and (>= c 128) (< c 192)) (< size 4))
++false
+```
+
+## a failed test: a character has an end
+
+```diff
+-(and (and (>= c 128) (< c 192)) (< size 4))
++(and (>= c 128) (< size 300))
+```
+
+## a failed test: not in the middle of an escape
+
+```diff
+-(when (not (or .escape (or (and (and
++(when (not (or false (or (and (and
+```
+
+## a failed test: two backslashes are one escape
+
+```diff
+-(set! .escape (and (= c 92) (not .escape)))
++(set! .escape (= c 92))
+```
+
+## a failed test: not in the middle of a number
+
+```diff
+-(and (and digit .digits) (< size 30))
++false
+```
+
+## a failed test: escape
+
+```diff
+-(cond (= c 27) (do (.put 92) (.put 101))
++(cond (= c 270) (do (.put 92) (.put 101))
+```
+
+## a failed test: other bytes that a terminal obeys
+
+```diff
+-(or (< c 32) (= c 127)) (do (.put 92) (.put 120)
++(< c 32) (do (.put 92) (.put 120)
+```
+
+## a failed test: a program without arrays
+
+```diff
+-(when (or (/= asked for-tests) (/= first-array-line 0))
++(when true
+```
+
+## place: a reference to what is captured
+
+```diff
+-(= how as-reference) (when (may-lend x x)
++false (when (may-lend x x)
+```
+
+## place: only one that stays, for a fn
+
+```diff
+-(= how as-reference) (when (may-lend x x)
++(= how as-reference) (when true
+```
+
+## place: no copy where it is not known
+
+```diff
+-(or (= how unknown) (not (or copy (/= callee 0)))) ()
++(not (or copy (/= callee 0))) ()
+```
+
+## place: a reference to what is borrowed
+
+```diff
+-(= how as-reference) (when (and (may-lend n n) (not (in-change-of n s)))
++false (when (and (may-lend n n) (not (in-change-of n s)))
+```
+
+## place: only one that stays
+
+```diff
+-(when (and (may-lend n n) (not (in-change-of n s)))
++(when (not (in-change-of n s))
+```
+
+## place: no reference in a set! of the same local
+
+```diff
+-(when (and (may-lend n n) (not (in-change-of n s)))
++(when (may-lend n n)
+```
+
+## place: no copy of what is borrowed either
+
+```diff
+-(or (not copy) (= how unknown)) ()
++(not copy) ()
+```
+
+## place: the end of a let does not help the types
+
+```diff
+-(and (= how as-given) (is-alone i e))
++(is-alone i e)
+```
+
+## place: show has no type
+
+```diff
+-(and (= deferred-len 0) (/= how as-reference)) as-given
++(= deferred-len 0) as-given
+```
+
+## place: an error in the types can be the same one
+
+```diff
+-(and (= deferred-len 0) (/= how as-reference)) as-given
++(/= how as-reference) as-given
+```
+
+## place: every copy of the argument
+
+```diff
+-            (agrees x t how) how
+-
++            true how
++
+```
+
+## place: a @ is there already
+
+```diff
+-as-copy
+-            (or (< s 0) (= i 0)) unknown
++as-given
++            (or (< s 0) (= i 0)) unknown
+```
+
+## place: a local is no global
+
+```diff
+-            (/= (binder-of p s) 0) unknown
+-
++
+```
+
+## place: the last part of a do
+
+```diff
+-(if (and last (> i 1)) (fits-at p t) unknown)
++unknown
+```
+
+## place: match takes a value
+
+```diff
+-(and (node-is head "match") (= i 1)) as-given
++false as-given
+```
+
+## place: match-ref takes a reference
+
+```diff
+-(and (node-is head "match-ref") (= i 1)) as-reference
++false as-reference
+```
+
+## place: any type says nothing
+
+```diff
+-(or (= want 0) (is-var want)) unknown
++(= want 0) unknown
+```
+
+## place: the test of an if
+
+```diff
+-(is-test head i) (if (could-fit t t-bool) as-given unknown)
++(is-test head i) unknown
+```
+
+## place: built-in functions
+
+```diff
+-        (builtin-term r)
+-
++        0
++
+```
+
+## place: a local has no type of a function
+
+```diff
+-(and (or (> (last-dot s) 0) (= (Pointer.get sym-kind s) g-fn)) (= (binder-of n s) 0))
++(or (> (last-dot s) 0) (= (Pointer.get sym-kind s) g-fn))
+```
+
+## author: a form that a macro made
+
+```diff
+-(and (= (Pointer.get node-mark n) 0) (not (Pointer.get node-made n)))
++(= (Pointer.get node-mark n) 0)
+```
+
+## author: a name in a template
+
+```diff
+-(and (= (Pointer.get node-mark n) 0) (not (Pointer.get node-made n)))
++(not (Pointer.get node-made n))
+```
+
+## author: a list that a function of the compiler made
+
+```diff
+-          (Pointer.set! node-made c (Pointer.get node-made n))
+-
++
+```
+
+## author: what the call became
+
+```diff
+-                (Pointer.set! node-made n (Pointer.get node-made v))
+-
++
+```
+
+## author: all that is in it
+
+```diff
+-(do (while (and good (/= c 0)) (do (set! good (authored c)) (set! c (next c)))) good)
++true
+```
+
+## author: what a macro named
+
+```diff
+-(let [v (value-of a)] (if (= v 0) 0 (origin-of v)))
++0
+```
+
+## author: what can change is what was given
+
+```diff
+-(if (and (/= v 0) (wants-all (let-of v) a (value a) t)) (place-of v t) 0)
++0
+```
+
+## author: every use of the name
+
+```diff
+-(if (and (/= v 0) (wants-all (let-of v) a (value a) t)) (place-of v t) 0)
++(if (/= v 0) (place-of v t) 0)
+```
+
+## author: the use at hand is known
+
+```diff
+-      (cond (= n but) true
+-
++      (cond false true
++
+```
+
+## author: every place of the argument
+
+```diff
+-(if (agrees a t as-given) a 0)
++a
+```
+
+## author: a twin comes from the same place
+
+```diff
+-(and made (and (not inside) (same-form n a)))
++(and made (same-form n a))
+```
+
+## author: something is said of twins
+
+```diff
+-(and made (and (not inside) (same-form n a))) (and (/= how unknown) (= (fits-at n t) how))
++(and made (and (not inside) (same-form n a))) false
+```
+
+## author: a test in two places
+
+```diff
+-(and (authored a) (agrees a 0 unknown))
++(authored a)
+```
+
+## author: the number of arguments
+
+```diff
+-(when (and (by-hand n) (and (>= s 0) (= t 0)))
++(when (and (>= s 0) (= t 0))
+```
+
+## author: println
+
+```diff
+-(and (by-hand n) (and (or (= got text) (= got (make-type ty-ref text))) (may-call n "String.print")))
++(and (or (= got text) (= got (make-type ty-ref text))) (may-call n "String.print"))
+```
+
+## author: a @
+
+```diff
+-(cond (not (and (by-hand n) (is-single a))) ()
++(cond (not (is-single a)) ()
+```
+
+## author: String.=
+
+```diff
+-(and (and (by-hand n) (is-text got inner)) (may-call n "String.="))
++(and (is-text got inner) (may-call n "String.="))
+```
+
+## author: a call
+
+```diff
+-(and (by-hand n) (and (is-single (value n)) (= (next (value n)) 0)))
++(and (is-single (value n)) (= (next (value n)) 0))
+```
+
+## author: a match
+
+```diff
+-(cond (not (by-hand n)) ()
+-        (and (< (Pointer.get variant-fields i) 27)
++(cond false ()
++        (and (< (Pointer.get variant-fields i) 27)
+```
+
+## author: a pattern
+
+```diff
+-(and (and (= (kind p) k-sym) (authored p)) (> near-count 0))
++(and (= (kind p) k-sym) (> near-count 0))
+```
+
+## author: a hole
+
+```diff
+-(and (not (is-var (tm-find hole-type))) (is-single hole-node))
++(not (is-var (tm-find hole-type)))
+```
+
+## author: a fn
+
+```diff
+-(and (is-written s) (by-hand taker))
++(is-written s)
+```
+
+## author: the parameters of a function
+
+```diff
+-(and (and (is-written s) (by-hand n)) (and (node-is (value n) "defn")
++(and (is-written s) (and (node-is (value n) "defn")
+```
+
+## author: what a function gives
+
+```diff
+-(and (by-hand n) (leaves-function n))
++(leaves-function n)
+```
+
+## author: a value without a name
+
+```diff
+-(if (< s 0) (by-hand at) (and (is-written s) (by-hand (let-of at))))
++(if (< s 0) true (and (is-written s) (by-hand (let-of at))))
+```
+
+## author: a let further out
+
+```diff
+-(if (< s 0) (by-hand at) (and (is-written s) (by-hand (let-of at))))
++(if (< s 0) (by-hand at) (is-written s))
+```
+
+## author: the let to go before
+
+```diff
+-(or (= at 0) (not (by-hand form))) false
++(or (= at 0) (= form 0)) false
+```
+
+## author: the value to go before
+
+```diff
+-            (< s 0) (by-hand at)
++            (< s 0) true
+```
+
+## author: the let that goes before
+
+```diff
+-(and (by-hand (let-of at))
++(and (/= (let-of at) 0)
+```
+
+## place: the branch that is wrong
+
+```diff
+-(if (is-other-branch n i got) 0 (place-of last want))
++(place-of last want)
+```
+
+## place: the branch that is right
+
+```diff
+-(and branch (= (fits-at n got) as-given))
++branch
+```
+
+## place: the branches of a match
+
+```diff
+-(or (node-is head "match") (node-is head "match-ref")) (> i 2)
+-                       false)]
++false)]
 ```

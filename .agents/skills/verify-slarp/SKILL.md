@@ -61,11 +61,13 @@ The tests are programs in `tests/`, and what they check is mostly data.
 
 - An error: a row or a block in `tests/errors.md`. The top of that file says how it works. The message and line have to be exact.
 - Something a rule must not reject: the same, with `accepted` instead of the message.
+- A check that stops a program when it runs, with its message: `tests/stopped.slarp`.
+- What a test says that fails: a test in `tests/fails.slarp`, or in `tests/fails-bare.slarp` for a program without arrays. `slarp test` has to print the `.out` next to it. Mutants see these too.
 - Something about safe code: put the line `; plugin.slarp` after the program. What comes after that line goes in that file, for an `(include-safe "plugin.slarp")` above it.
-- A program that runs: `tests/NAME.slarp` and `tests/NAME.out`, which ends in its exit code or `trapped`. Add it to `programs` in `tests/run.slarp`. It runs as a script and as an executable.
+- A program that runs: `tests/NAME.slarp` and `tests/NAME.out`, which ends in its exit code or `trapped`. What it says on stderr counts too. Add it to `programs` in `tests/run.slarp`. It runs as a script and as an executable.
 - A function in `std/` that calls C: add nothing if it is not for safe code. `tests/authority.slarp` finds it, and fails if safe code can use it. If safe code should be able to use it, `(offer ...)` it and add it to `exceptions` in that file, with a reason and all C functions it ends up in.
 - What safe code can do with a `Files` or `Programs`: `tests/safe/agent.slarp`, which `tests/capabilities.slarp` runs.
-- Something about the `slarp` command: `special-checks` in `tests/run.slarp`. About `check`, `sigs`, `eval` or `test`: `tests/commands.slarp`, whose output has to be `tests/commands.out`.
+- Something about the `slarp` command: `special-checks` in `tests/run.slarp`. About `check`, `sigs`, `look`, `eval` or `test`: `tests/commands.slarp`, whose output has to be `tests/commands.out`.
 - Something that the back end got wrong: a line in `tests/machine.slarp`. Let the numbers come out of memory, or they are worked out while compiling.
 - What a WebAssembly module and its host give each other, or what cannot be a module: `boundary-source` or `refusals` in `tests/wasm.slarp`.
 - An instruction for the assembler: a line in `tests/assembler.txt`, with its number from the manual of ARM or from another assembler. For an x86-64 in `tests/assembler-x64.txt`, with its bytes.
@@ -99,7 +101,7 @@ A new checker rule also needs an entry in `tests/mutants.md` that removes the ru
 
 The model has `Int`, `Bool`, `(Array Int)`, references to them, locals, temporaries, `let`, `do`, `if`, `while`, `set!`, `@`, `&`, `Array.length`, `Array.nth` and `Array.push-back`.
 
-Only `./nob.slarp test` covers numeric types other than `Int`, numeric literals, `cast`, the `bit-` operators, `Pointer.address` and `Pointer.at`, `process.slarp`, the commands `check`, `sigs`, `eval` and `test`, `deftype`, generic data types, `match`, nested arrays, `Array.aset`, setters, parameters, `cond`, `when`, `and`, `or`, raw pointers, inference, generic functions, closures, references inside data types, arrays and closures, drop functions (`implement drop`), `include`, `include-safe`, `offer`, what safe code can reach, modules, sealed modules, macros, `show`, volatile access, `asm`, `export` and `std/`.
+Only `./nob.slarp test` covers numeric types other than `Int`, numeric literals, `cast`, the `bit-` operators, `Pointer.address` and `Pointer.at`, `process.slarp`, the commands `check`, `sigs`, `look`, `eval` and `test`, `deftype`, generic data types, `match`, nested arrays, `Array.aset`, setters, parameters, `cond`, `when`, `and`, `or`, raw pointers, inference, generic functions, closures, references inside data types, arrays and closures, drop functions (`implement drop`), `include`, `include-safe`, `offer`, what safe code can reach, modules, sealed modules, macros, `show`, volatile access, `asm`, `export` and `std/`.
 
 `tests/outside.slarp` checks what is left of volatile accesses, that C can call an exported function and load a shared library, and what a program for a bare machine wants from outside. That list is also in `docs/freestanding.md`. The part with C is the only test that needs a C compiler, `cc`.
 
@@ -107,11 +109,11 @@ Only `./nob.slarp test` covers numeric types other than `Int`, numeric literals,
 
 Nothing covers these:
 
-- the trap when `alloc` returns null
+- the message of a place that is never reached (`trap-never`)
 - a full disk, or a system without room for a process, for `Files.write` and `Programs.output`
 - the compiler's table limits in `check-room`
 - the example of a kernel in `docs/freestanding.md` is only compiled. Boot it by hand after a change to it
-- integer division by zero in trusted code. In safe code it stops the program, and `tests/safe.slarp` covers that
+- the smallest integer divided by -1 in trusted code. In safe code it stops the program, and `tests/safe.slarp` covers that
 - a real Raspberry Pi 4. The tests run in the emulator, which shows no mistakes with caches and no late errors of devices. The kernel of the own back end never ran on one. `docs/os.md#on-a-real-raspberry-pi-4` says how to try that
 - `asm` for another processor than aarch64 and x86-64. The assembler knows no other
 - what is too large for the tables of `src/native/`: it stops and says so

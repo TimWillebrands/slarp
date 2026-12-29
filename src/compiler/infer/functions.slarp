@@ -1,6 +1,6 @@
 ; Type inference: one function, or a group that call each other, at a time.
 (defmodule Infer.Functions
-  (use Tables Output Diagnostics Nodes Types Terms Errors Syntax Expressions Gen.Scope Declare)
+  (use Tables Output Diagnostics Broken Nodes Types Terms Errors Syntax Expressions Gen.Scope Declare)
   (private new-fn infer-body finish-fn finish-scc inst-scc begin-inference scope-sig release-terms
            resolve-records resolve-scoped fn-use lower)
 
@@ -48,6 +48,16 @@
             (do (Pointer.set! fn-node i f) (Pointer.set! sym-defined s true))
             ())))
 
+  ; The type of a function that had an error is lost, unless a sig says it.
+  (sig lose-type (Fn [Int] Unit))
+  (defn lose-type [f]
+    (let [i (Pointer.get sym-fn (value (next (value f)))) params (next (next (value f)))]
+      (when (not (and (Pointer.get fn-sigged i) (= (chain-len (value params)) (tm-params (Pointer.get fn-scheme i)))))
+        (do (Pointer.set! fn-state i 2)
+            (Pointer.set! fn-generic i false)
+            (Pointer.set! fn-lost i true)
+            (Pointer.set! fn-unsure i true)))))
+
   (sig check-params (Fn [Int Int Int] Unit))
   (defn check-params [f i params]
     (let [p (value params) sigged (Pointer.get fn-sigged i)]
@@ -79,7 +89,7 @@
           (let [b (infer (next params))]
             (when (not (and (Pointer.get fn-sigged i)
                             (= (tm-find (tm-arg (Pointer.get fn-scheme i))) t-unit)))
-              (expect-term b (tm-arg t) (line-of f)))))))
+              (expect-term b (tm-arg t) f (next params)))))))
 
   ; Function m is inferred: what is still free in its type makes it generic.
   (sig finish-fn (Fn [Int Int] Unit))
@@ -90,8 +100,8 @@
           (set! gen-count 0)
           (if (> (generalize t) 0)
             (Pointer.set! fn-generic m true)
-            (let [ft (do (set! inf-line line) (term-type t))]
-              (do (when (< ft 0) (ifail-term line "bad type: " t))
+            (let [ft (do (set! at-form (Pointer.get fn-node m)) (set! inf-line line) (term-type t))]
+              (do (when (< ft 0) (ifail-term (Pointer.get fn-node m) "bad type: " t))
                   (Pointer.set! fn-scheme m ft)
                   (Pointer.set! sym-type (Pointer.get fn-sym m) ft)))))))
 
@@ -111,9 +121,10 @@
   (defn infer-scheme [i]
     (let [f (Pointer.get fn-node i) params (next (next (value f))) p 0
           outer inf-fn base ienv-base depth ienv-count scope sv-base scoped sv-count
-          records rec-count defer defer-errors inst cur-inst
+          records rec-count defer defer-errors inst cur-inst outer-unsure unsure form at-form
           index tj-next args ts-count]
-      (do (check-params f i params)
+      (do (set! at-form f) ; from here on an error is that of f, and not of the function that asks for its type
+          (check-params f i params)
           (set! tj-next (+ index 1))
           (Pointer.set! fn-state i 1)
           (Pointer.set! fn-index i index)
@@ -121,6 +132,7 @@
           (Pointer.set! tj-stack tj-count i)
           (set! tj-count (+ tj-count 1))
           (set! inf-fn i)
+          (set! unsure false)
           (set! ienv-base depth)
           (set! sv-base scoped)
           (set! defer-errors false)
@@ -129,7 +141,10 @@
           (while (/= p 0) (do (ts-push (new-var)) (set! p (next p))))
           (Pointer.set! fn-scheme i (tm-make-fn args (new-var)))
           (infer-body i (Pointer.get fn-scheme i))
+          (when unsure (Pointer.set! fn-unsure i true))
           (when (= (Pointer.get fn-low i) index) (finish-scc i))
+          (set! unsure outer-unsure)
+          (set! at-form form)
           (set! inf-fn outer)
           (set! ienv-base base)
           (set! ienv-count depth)
@@ -145,6 +160,7 @@
   (defn begin-inference []
     (do (set! work 0)
         (set! mp-keep 0)
+        (set! unsure false)
         (set! inst-scc 0)
         (set! ienv-count 0)
         (set! ienv-base 0)
@@ -184,7 +200,7 @@
       (while (< i rec-count)
         (let [n (Pointer.get rec-node i)
               t (do (set! inf-line (line-of n)) (term-type (Pointer.get rec-term i)))]
-          (do (when (= t -2) (ifail-term (line-of n) "bad type: " (Pointer.get rec-term i)))
+          (do (when (= t -2) (ifail-term n "bad type: " (Pointer.get rec-term i)))
               (Pointer.set! node-type n (if (< t 0) 0 t))
               (set! i (+ i 1)))))))
 
@@ -228,13 +244,14 @@
   ; calls of each other keep what the scheme variables of that instance stand for.
   (sig fn-use (Fn [Int Int] Int))
   (defn fn-use [n i]
-    (if (Pointer.get fn-generic i)
-      (let [together (and (/= inst-scc 0) (= (Pointer.get fn-scc i) inst-scc))
-            t (do (set! mp-start (if together 0 mp-keep))
-                  (set! mp-count mp-keep)
-                  (copy-term (Pointer.get fn-scheme i) 0))]
-        (do (record n t) t))
-      (Pointer.get fn-scheme i)))
+    (do (when (Pointer.get fn-unsure i) (set! unsure true))
+        (if (Pointer.get fn-generic i)
+          (let [together (and (/= inst-scc 0) (= (Pointer.get fn-scc i) inst-scc))
+                t (do (set! mp-start (if together 0 mp-keep))
+                      (set! mp-count mp-keep)
+                      (copy-term (Pointer.get fn-scheme i) 0))]
+            (do (record n t) t))
+          (Pointer.get fn-scheme i))))
 
   (sig lower (Fn [Int Int] Unit))
   (defn lower [i v]
@@ -242,14 +259,21 @@
 
   ; Type of top-level function s, used at symbol node n. One without a sig is
   ; inferred now if need be. If it turns out to call the function being inferred,
-  ; directly or not, they share one type until all of them are done.
+  ; directly or not, they share one type until all of them are done. After an error none of those is sure, as
+  ; another one of them can turn out to be unsure.
   (sig fn-ref (Fn [Int Int] Int))
   (defn fn-ref [n s]
     (let [i (Pointer.get sym-fn s) state (Pointer.get fn-state i)]
       (cond (= i 0) (Pointer.get sym-type s)
+            (Pointer.get fn-lost i) (do (set! unsure true) (new-var))
             (= state 2) (fn-use n i)
-            (= state 1) (do (lower inf-fn (Pointer.get fn-index i)) (Pointer.get fn-scheme i))
+            (= state 1)
+            (do (when (and (> broken-count 0) (/= i inf-fn)) (set! unsure true))
+                (lower inf-fn (Pointer.get fn-index i))
+                (Pointer.get fn-scheme i))
             (do (infer-scheme i)
                 (if (= (Pointer.get fn-state i) 2)
                   (fn-use n i)
-                  (do (lower inf-fn (Pointer.get fn-low i)) (Pointer.get fn-scheme i))))))))
+                  (do (when (> broken-count 0) (set! unsure true))
+                      (lower inf-fn (Pointer.get fn-low i))
+                      (Pointer.get fn-scheme i))))))))

@@ -1,0 +1,271 @@
+; What else an error can be the fault of than the function that it is in.
+(defmodule Blame
+  (use Tables Nodes Broken Source Expand.State Infer.Terms)
+  (private is-blamed add max-steps steps max-deep deep enter max-looked looked-count looked-name looked-in blame-all blame-call
+           blame-function blame-local blame-binding blame-uses inside is-named has-param
+           blame-count blame-macro blame-names blame-line asked-line same-end is-mentioned)
+
+  ; The type of a function without a sig comes from what is in it. If that has a mistake but its types agree, the
+  ; errors are where it is called, one in every caller. The same goes for a macro of the program. Nobody can tell
+  ; if a caller has the mistake, or what it calls. So with an error goes what it can be the fault of, and Rounds only
+  ; gives one error for each of those.
+  ;
+  ; This looks at the forms and not at how the types were found. If in doubt it blames more: then an error
+  ; waits until another one is gone. What has a sig is trusted, and so is the library.
+
+  (def max-blamed 100)
+  (def blamed-count 0)
+  (def blamed (static Int 100)) ; the defn or the defmacro
+
+  (sig in-program (Fn [Int] Bool))
+  (defn in-program [f] (and (/= f 0) (= (std-part (/ (line-of f) line-base)) 0)))
+
+  (sig is-blamed (Fn [Int] Bool))
+  (defn is-blamed [f]
+    (let [i 0]
+      (do (while (and (< i blamed-count) (/= (Pointer.get blamed i) f)) (set! i (+ i 1)))
+          (< i blamed-count))))
+
+  (sig add (Fn [Int] Unit))
+  (defn add [f]
+    (when (and (in-program f) (not (is-blamed f)))
+      (if (= blamed-count max-blamed)
+        (set! cut-short true)
+        (do (Pointer.set! blamed blamed-count f) (set! blamed-count (+ blamed-count 1))))))
+
+  ; An error can come from deep in the program, when there is little left of the stack. So this does not go deep itself.
+  ; If that is not enough, the error can be the fault of anything.
+  (def cut-short false)
+  (def max-steps 100000)
+  (def steps 0)
+  (def max-deep 1000)
+  (def deep 0)
+  ; Go into a form. False if that is too much. Take one from `deep` after it.
+  (sig enter (Fn [] Bool))
+  (defn enter []
+    (do (set! steps (+ steps 1))
+        (set! deep (+ deep 1))
+        (when (or (> steps max-steps) (> deep max-deep)) (set! cut-short true))
+        (not cut-short)))
+
+  (def inside 0) ; the top-level form that the names at hand are in
+  (def max-looked 200)
+  (def looked-count 0)
+  (def looked-name (static Int 200)) ; the locals that were followed
+  (def looked-in (static Int 200))   ; and the top-level form of each
+
+  (sig blame-all (Fn [Int] Unit))
+  (defn blame-all [first]
+    (let [n first] (while (/= n 0) (do (blame n) (set! n (next n))))))
+
+  ; What the type of n comes from.
+  (sig blame (Fn [Int] Unit))
+  (defn blame [n]
+    (let [k (kind n)]
+      (do (cond (not (enter)) ()
+                (= k k-sym) (blame-name (value n))
+                (or (= k k-ref) (= k k-copy)) (blame (value n))
+                (= k k-arr) (blame-all (value n))
+                (and (= k k-list) (/= (value n) 0)) (blame-call (value n))
+                ())
+          (set! deep (- deep 1)))))
+
+  (sig blame-name (Fn [Int] Unit))
+  (defn blame-name [s]
+    (let [i (Pointer.get sym-fn s)]
+      (cond (= (Pointer.get sym-kind s) g-none) (blame-local s)
+            (or (= i 0) (Pointer.get fn-sigged i)) ()
+            (blame-function (Pointer.get fn-node i)))))
+
+  ; The types of f come from what it does with its parameters, and from what it gives back.
+  (sig blame-function (Fn [Int] Unit))
+  (defn blame-function [f]
+    (when (and (in-program f) (not (is-blamed f)))
+      (let [outer inside params (next (next (value f))) p (if (= (kind params) k-arr) (value params) 0) last params]
+        (do (add f)
+            (set! inside f)
+            (while (/= p 0) (do (when (= (kind p) k-sym) (blame-uses (value p) f)) (set! p (next p))))
+            (while (/= (next last) 0) (set! last (next last)))
+            (when (/= last params) (blame last))
+            (set! inside outer)))))
+
+  ; A list with this head. If that has a sig without type variables, its type is certain.
+  (sig blame-call (Fn [Int] Unit))
+  (defn blame-call [head]
+    (let [last head i (if (= (kind head) k-sym) (Pointer.get sym-fn (value head)) 0)]
+      (cond (or (node-is head "the") (node-is head "cast")) ()
+            (or (node-is head "do") (node-is head "let"))
+            (do (while (/= (next last) 0) (set! last (next last))) (when (/= last head) (blame last)))
+            (and (/= i 0) (and (Pointer.get fn-sigged i) (not (Pointer.get fn-generic i)))) ()
+            (blame-all head))))
+
+  (sig is-named (Fn [Int Int] Bool))
+  (defn is-named [n s]
+    (let [x (if (or (= (kind n) k-ref) (= (kind n) k-copy)) (value n) n)] (and (= (kind x) k-sym) (= (value x) s))))
+
+  ; Local s has the type of what it was bound to. A parameter has the one that its uses give it.
+  (sig blame-local (Fn [Int] Unit))
+  (defn blame-local [s]
+    (let [i 0]
+      (do (while (and (< i looked-count) (or (/= (Pointer.get looked-name i) s) (/= (Pointer.get looked-in i) inside)))
+            (set! i (+ i 1)))
+          (when (= i max-looked) (set! cut-short true))
+          (when (and (= i looked-count) (and (< i max-looked) (/= inside 0)))
+            (do (Pointer.set! looked-name i s)
+                (Pointer.set! looked-in i inside)
+                (set! looked-count (+ i 1))
+                (blame-binding s inside))))))
+
+  ; Go through n for the place where s is bound.
+  (sig blame-binding (Fn [Int Int] Unit))
+  (defn blame-binding [s n]
+    (let [k (kind n) head (if (= k k-list) (value n) 0) a (if (= head 0) 0 (next head)) c a]
+      (do (cond (not (enter)) ()
+                (and (node-is head "let") (= (kind a) k-arr))
+                (do (set! c (value a))
+                    (while (and (/= c 0) (/= (next c) 0))
+                      (do (when (is-named c s) (blame (next c))) (set! c (next (next c))))))
+                (and (or (node-is head "match") (node-is head "match-ref")) (/= a 0))
+                (do (set! c (next a))
+                    (while (and (/= c 0) (/= (next c) 0))
+                      (let [p (if (= (kind c) k-list) (value c) 0)]
+                        (do (while (/= p 0) (do (when (is-named p s) (blame a)) (set! p (next p))))
+                            (set! c (next (next c)))))))
+                (or (node-is head "fn") (node-is head "defn"))
+                (let [params (if (node-is head "fn") a (next a)) p (if (= (kind params) k-arr) (value params) 0)]
+                  (while (/= p 0) (do (when (is-named p s) (blame-uses s inside)) (set! p (next p)))))
+                ())
+          (when (and (not cut-short) (or (= k k-list) (or (= k k-arr) (or (= k k-ref) (= k k-copy)))))
+            (do (set! c (value n))
+                (while (/= c 0) (do (blame-binding s c) (set! c (if (or (= k k-ref) (= k k-copy)) 0 (next c)))))))
+          (set! deep (- deep 1)))))
+
+  ; Does n have a parameter s, as a fn?
+  (sig has-param (Fn [Int Int] Bool))
+  (defn has-param [n s]
+    (let [head (if (= (kind n) k-list) (value n) 0) params (if (node-is head "fn") (next head) 0)
+          p (if (= (kind params) k-arr) (value params) 0)]
+      (do (while (and (/= p 0) (not (is-named p s))) (set! p (next p))) (/= p 0))))
+
+  ; Every form that s is a part of, and for a parameter of a fn what that fn is given to. What else is in the form
+  ; counts if its type can be that of s: not if what is called is a function that is not generic.
+  (sig blame-uses (Fn [Int Int] Unit))
+  (defn blame-uses [s n]
+    (let [k (kind n) c (value n) lists (or (= k k-list) (= k k-arr)) here false
+          called (if (and (= k k-list) (= (kind c) k-sym)) (Pointer.get sym-fn (value c)) 0)]
+      (do (when (and (enter) (or lists (or (= k k-ref) (= k k-copy))))
+            (while (/= c 0)
+              (do (when (or (is-named c s) (has-param c s)) (set! here true))
+                  (blame-uses s c)
+                  (set! c (if lists (next c) 0)))))
+          (when (and here (and (= k k-list) (not (node-is (value n) "defn"))))
+            (do (blame (value n))
+                (when (or (= called 0) (Pointer.get fn-generic called)) (blame-all (next (value n))))))
+          (set! deep (- deep 1)))))
+
+  ; It is called with a wrong number of arguments. That comes from the function itself, and from nothing in it.
+  (sig blame-count (Fn [Int] Unit))
+  (defn blame-count [head]
+    (let [i (if (= (kind head) k-sym) (Pointer.get sym-fn (value head)) 0)]
+      (cond (= i 0) (blame head)
+            (not (Pointer.get fn-sigged i)) (add (Pointer.get fn-node i))
+            ())))
+
+  ; The macro that is running, or that made the form.
+  (sig blame-macro (Fn [Int] Unit))
+  (defn blame-macro [n]
+    (let [head (if (= (kind n) k-list) (value n) n) mark (Pointer.get node-mark head)]
+      (do (when (>= mx-name 0) (add (Pointer.get ns-macro mx-name)))
+          (when (> mark 1) (add (Pointer.get mx-form mark))))))
+
+  ; All functions that are named in n and what comes after it.
+  (sig blame-names (Fn [Int] Unit))
+  (defn blame-names [first]
+    (let [n first]
+      (while (/= n 0)
+        (do (when (enter)
+              (cond (= (kind n) k-sym) (blame-name (value n))
+                    (or (or (= (kind n) k-list) (= (kind n) k-arr)) (or (= (kind n) k-ref) (= (kind n) k-copy))) (blame-names (value n))
+                    ()))
+            (set! deep (- deep 1))
+            (set! n (next n))))))
+
+  ; The same for the forms on this line only.
+  (sig blame-line (Fn [Int Int] Unit))
+  (defn blame-line [first line]
+    (let [n first]
+      (while (/= n 0)
+        (let [k (kind n)]
+          (do (when (enter)
+                (cond (and (= k k-list) (= (line-of n) line)) (blame-names (value n))
+                      (or (or (= k k-list) (= k k-arr)) (or (= k k-ref) (= k k-copy))) (blame-line (value n) line)
+                      ()))
+              (set! deep (- deep 1))
+              (set! n (next n)))))))
+
+  (def asked-line 0)  ; the line in the culprit that asked for the instance with the error, or 0
+
+  ; The form that has the error at hand. If that is in an instance of a function of the library, it is the one of the
+  ; program that asked for it: the library is right, but not for those types.
+  (sig culprit (Fn [] Int))
+  (defn culprit []
+    (let [form at-form k cur-inst]
+      (do (when (and (/= k 0) (= form (Pointer.get fn-node (Pointer.get inst-fn k))))
+            (do (while (and (/= k 0) (not (in-program form)))
+                  (do (set! asked-line (Pointer.get inst-line k))
+                      (set! form (Pointer.get inst-form k))
+                      (set! k (Pointer.get inst-parent k))))))
+          form)))
+
+  ; Are these the same name, but for the module in front?
+  (sig same-end (Fn [Int Int] Bool))
+  (defn same-end [a b]
+    (let [i (- (+ (Pointer.get sym-off a) (Pointer.get sym-len a)) 1) j (- (+ (Pointer.get sym-off b) (Pointer.get sym-len b)) 1)
+          same true going true]
+      (do (while going
+            (let [more-a (and (>= i (Pointer.get sym-off a)) (/= (Pointer.get src i) \.))
+                  more-b (and (>= j (Pointer.get sym-off b)) (/= (Pointer.get src j) \.))]
+              (cond (not (and more-a more-b)) (do (set! same (= (if more-a 1 0) (if more-b 1 0))) (set! going false))
+                    (/= (Pointer.get src i) (Pointer.get src j)) (do (set! same false) (set! going false))
+                    (do (set! i (- i 1)) (set! j (- j 1))))))
+          same)))
+
+  ; Is s in a function that had an error?
+  (sig is-mentioned (Fn [Int] Bool))
+  (defn is-mentioned [s]
+    (let [m 0]
+      (do (while (and (< m mention-count) (not (same-end s (Pointer.get mentions m)))) (set! m (+ m 1)))
+          (< m mention-count))))
+
+  ; Can a function that had an error have asked for an instance that nobody looked at now? That is so if it names
+  ; a generic function of the program, or a macro, which can name one.
+  (sig missed-instances (Fn [] Bool))
+  (defn missed-instances []
+    (let [s 0 generic false named false macro false]
+      (do (while (< s sym-count)
+            (let [i (Pointer.get sym-fn s) f (if (= i 0) 0 (Pointer.get fn-node i))]
+              (do (when (and (Pointer.get fn-generic i) (and (in-program f) (not (is-broken f))))
+                    (do (set! generic true) (when (is-mentioned s) (set! named true))))
+                  (when (and (in-program (Pointer.get ns-macro s)) (is-mentioned s)) (set! macro true))
+                  (set! s (+ s 1)))))
+          (or named (and generic macro)))))
+
+  ; Fill `blamed` for the error at hand, which `form` has: see at-node and at-part.
+  (sig find-blamed (Fn [Int] Unit))
+  (defn find-blamed [form]
+    (let [n at-node head (if (= (kind n) k-list) (value n) 0)]
+      (do (set! inside at-form)
+          (blame-macro n)
+          (when (>= at-name 0)
+            (do (blame-name at-name) (when (/= at-form 0) (blame-uses at-name at-form))))
+          (when (/= at-line 0) (blame-line at-form at-line))
+          (when (and (/= asked-line 0) (/= form 0))
+            (do (set! inside form) (blame-line (next (next (value form))) asked-line)))
+          (cond (or (= n 0) (or (= at-part only-name) (= at-part only-form))) ()
+                (= at-part only-head) (blame-count head)
+                (= at-part 0) (blame-all (value n))
+                (do (when (= (kind head) k-sym) (blame head))
+                    (blame at-part)
+                    ; elements of an array, and branches, have to be of one type
+                    (when (or (= head 0) (= (Pointer.get sym-fn (value head)) 0))
+                      (when (not (or (node-is head "defn") (or (node-is head "do") (node-is head "let")))) (blame-all (value n))))))))))

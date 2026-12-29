@@ -186,14 +186,19 @@ Use `(+ (cast Float64 n) 0.5)` to add half to an integer.
 
 ## For agents
 
+- Look a name up with `./slarp look x.slarp 'Array.*' Shop.total`, not with `grep`. It searches the file and all it includes, and gives
+  the full name, type, place, comment and [what it reaches](start.md#look): C functions, raw memory. It also takes a file of `modules/`, and one
+  with an error in it.
 - Work in [the loop](start.md#the-loop): `./slarp check x.slarp` for errors with their fix, `./slarp sigs x.slarp` for the types
   that were inferred, `./slarp eval x.slarp '(f 1)'` to try a function without a `main`, `./slarp test x.slarp` for the
-  functions called `test-...`.
+  functions called `test-...`. A test that ends in `(= (f 1) 8)` says `got 7, wanted 8` with its line when it fails.
 - Then run it: `./slarp x.slarp; echo $?`. If you make an executable, keep the `&&` in
   `./slarp com x.slarp -o build/x && build/x`, or a failed compile runs the previous one.
-- The compiler stops at the first error. Its line is that of the enclosing form, so
-  look inside that form.
-- Do not guess a library function. [Library](library.md) lists all of them.
+- One run gives the first error of [each function](errors.md#more-than-one). Repair all of them, then run it again. Read the lines below
+  an error: [they say](errors.md#what-the-compiler-knows) which form is wrong, what was wanted there, and the names that are like yours.
+- Write `?` for an expression that you do not know yet, as in `(discount ? 10)`. `./slarp check` then gives its type, your
+  locals and [what fits](errors.md#holes).
+- Do not guess a library function. `look` finds it, and [Library](library.md) lists all of them.
 - Do not work around an ownership error with `@&` before you read
   [what it means](ownership.md#when-the-compiler-says-no). A copy is right only if you need two values.
 - `./slarp check x.slarp` takes milliseconds. Do it after every change.
