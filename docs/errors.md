@@ -42,8 +42,10 @@ x.slarp:5: error: wrong number of arguments: Shop.total
 - `"s" is argument 2 of` and the like say which part has the wrong type, and what it is for.
 - `moved at` and `borrowed by` say where a value went, or who still looks at it. If a variable borrows from more than one place, it
   is the line that made it borrow from this one. Some borrow [from none of these](ownership.md#hold-a-reference): then it says so.
-- `hint:` comes with a bracket that is missing or one too many. It says where the indentation and the brackets do not agree, which is
-  where the mistake is. It is only there if one bracket makes both right again.
+- `hint:` comes with a bracket that is missing or one too many. It is a line with other brackets at its end, so that they agree
+  with the indentation. There is one for each line that has to change: copy all of them, and the brackets close. It is a guess: if
+  the indentation is wrong, so is the hint. A tab is one column. There is no hint if the indentation says nothing, or if more than
+  six lines would change.
 - `fix:` is what to write instead. It is only there if it works at that place: a `&` if the value stays for as long as the
   reference is used, a `@` if the value can be copied, a name by itself if nothing else needs the value, a suffix if the
   number fits. Where you have to choose between more than that, or the compiler is not sure, there is no `fix:`. There can still be

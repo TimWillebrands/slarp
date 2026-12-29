@@ -26,8 +26,6 @@ ___
 
 | Program | Error |
 | --- | --- |
-| `(def x 1` | `unclosed bracket` |
-| `)` | `unexpected character` |
 | `1` | `bad top-level form` |
 | `#!` | accepted |
 | `(nope)` | `unknown top-level form: nope` |
@@ -2657,8 +2655,8 @@ ___)
 | `(let [xs [1 2]] (one &xs))` | accepted |
 ### Brackets
 
-The reader sees a missing bracket at the end of the file, and one too many where nothing is open any more. If the
-indentation says where it should have been, so does the hint.
+The reader sees a missing bracket at the end of the file, and one too many where nothing is open any more. The hint goes
+by the indentation: it is the whole line, with the brackets that make it agree with the next one.
 
 ```clojure
 (defn f [x]
@@ -2669,7 +2667,7 @@ indentation says where it should have been, so does the hint.
 
 ```text
 x.slarp:3: error: unexpected character
-  hint: [y on line 2 is still open at line 3, which is not indented further
+  hint: going by the indentation, 1 bracket is missing at the end of line 2. Write: (let [y (+ x 1)]
 ```
 
 ```clojure
@@ -2683,35 +2681,7 @@ x.slarp:3: error: unexpected character
 
 ```text
 x.slarp:1: error: unclosed bracket
-  hint: (defn on line 1 is still open at line 5, which starts at the left margin
-```
-
-```clojure
-(defn f [x]
-  (do
-    (g (+ x 1)
-    (g (+ x 2))
-    x))
-(defn g [x] x)
-```
-
-```text
-x.slarp:1: error: unclosed bracket
-  hint: (g on line 3 is still open at line 4, which is not indented further
-```
-
-```clojure
-(defn f [x]
-  (do
-    (g x
-    )
-    (g x))
-(defn g [x] x)
-```
-
-```text
-x.slarp:1: error: unclosed bracket
-  hint: (defn on line 1 is still open at line 6, which starts at the left margin
+  hint: going by the indentation, 1 bracket is missing at the end of line 4. Write: (* y 2))))
 ```
 
 ```clojure
@@ -2723,18 +2693,365 @@ x.slarp:1: error: unclosed bracket
 
 ```text
 x.slarp:3: error: unexpected character
-  hint: (let on line 2 is closed before line 3, which is indented as if it is still open
+  hint: going by the indentation, 1 bracket is too many at the end of line 2. Write: (let [y (+ x 1)]
 ```
 
 ```clojure
-(defn f [x] (g x))
-  (+ x 1))
-(defn g [x] x)
+(defn f [x]
+  (+ x 1)))
+(defn g [] 1)
 ```
 
 ```text
 x.slarp:2: error: unexpected character
-  hint: (defn on line 1 is closed before line 2, which is indented as if it is still open
+  hint: going by the indentation, 1 bracket is too many at the end of line 2. Write: (+ x 1))
+```
+
+What is behind the brackets stays. A character that looks like one, or one in a text or a comment, is none.
+
+```clojure
+(defn f [x]
+  (do (g "a (
+b" \( ) ; and (
+      (g "\"(" \a) ; )
+(defn g [s c] ())
+```
+
+```text
+x.slarp:2: error: unclosed bracket
+  hint: going by the indentation, 2 brackets are missing at the end of line 4. Write: (g "\"(" \a))) ; )
+```
+
+```clojure
+(defn f [x]
+  (g "one (
+two" (h x
+      x))))
+(defn g [s c] ())
+```
+
+```text
+x.slarp:4: error: unexpected character
+  hint: going by the indentation, 1 bracket is too many at the end of line 4. Write: x)))
+```
+
+There can be more than one mistake, also in several functions.
+
+```clojure
+(defn f [x]
+  (do
+    (g (+ x 1)
+    (g (+ x 2))
+    (g (+ x 3)
+    x))
+(defn g [x]
+  (* x 2)))))
+```
+
+```text
+x.slarp:8: error: unexpected character
+  hint: going by the indentation, 1 bracket is missing at the end of line 3. Write: (g (+ x 1))
+  hint: going by the indentation, 1 bracket is missing at the end of line 5. Write: (g (+ x 3))
+  hint: going by the indentation, 3 brackets are too many at the end of line 8. Write: (* x 2))
+```
+
+A wrong bracket at the end of a line is replaced. In the middle of one, nothing says what it should be.
+
+```clojure
+(defn f [x]
+  (let [y (+ x 1))
+    (* y 2)))
+```
+
+```text
+x.slarp:2: error: unexpected character
+  hint: going by the indentation, the brackets at the end of line 2 are of the wrong kind. Write: (let [y (+ x 1)]
+```
+
+```clojure
+(defn f [x] x)) (defn g [] 1)
+```
+
+```text
+x.slarp:1: error: unexpected character
+```
+
+```clojure
+(defn f [x]
+  (do (g [1 x)
+      x))
+(defn g [xs] ())
+```
+
+```text
+x.slarp:2: error: unexpected character
+  hint: going by the indentation, 1 bracket is missing at the end of line 2. Write: (do (g [1 x])
+```
+
+```clojure
+(defn f [x]
+  (let [y (+ x 1)) z 2]
+    (* y z)))
+```
+
+```text
+x.slarp:2: error: unexpected character
+```
+
+Indentation is no rule. What is closed at its end is right, so there is no hint about the first function here. If only one
+line has to change to get there, the others may be indented in any way.
+
+```clojure
+(defn f [x]
+  (do (h (g x)
+      (g x)
+      (g x))))
+(defn g [x]
+  (+ x 1)))
+```
+
+```text
+x.slarp:6: error: unexpected character
+  hint: going by the indentation, 1 bracket is too many at the end of line 6. Write: (+ x 1))
+```
+
+```clojure
+(defn f [x]
+  (g (+ x
+    1) (+ x
+    2) (+ x
+    3))
+(defn g [a b c] a)
+```
+
+```text
+x.slarp:1: error: unclosed bracket
+  hint: going by the indentation, 1 bracket is missing at the end of line 5. Write: 3)))
+```
+
+The result of a `cond` or a `match` can be further to the right than what is before it.
+
+```clojure
+(defn f [x]
+  (cond (= x 1) (g)
+        (big x)
+          (g)
+        (g))))
+(defn g [] 1)
+```
+
+```text
+x.slarp:5: error: unexpected character
+  hint: going by the indentation, 1 bracket is too many at the end of line 5. Write: (g)))
+```
+
+```clojure
+(defn f [m]
+  (match m
+    (Maybe.Nothing) (g)
+    (Maybe.Just x)
+      (do (g)
+          (g)))))
+(defn h [m]
+  (match-ref m
+    (Maybe.Nothing) (g)
+    (Maybe.Just x)
+      (do (g)
+          (g)))))
+(defn g [] ())
+```
+
+```text
+x.slarp:6: error: unexpected character
+  hint: going by the indentation, 1 bracket is too many at the end of line 6. Write: (g))))
+  hint: going by the indentation, 1 bracket is too many at the end of line 12. Write: (g))))
+```
+
+But that can also be a form that was closed too early. A `cond` has a result for each test, and one more.
+
+```clojure
+(defn f [x]
+  (cond (= x 1) 2
+        (and (= x 2))
+             (= x 3)) 4
+        5))
+```
+
+```text
+x.slarp:5: error: unexpected character
+  hint: going by the indentation, 1 bracket is too many at the end of line 3. Write: (and (= x 2)
+```
+
+```clojure
+(defn f [x]
+  (cond (= x 1) (do (g))
+                    (g))
+        (g)))
+(defn g [] 1)
+```
+
+```text
+x.slarp:4: error: unexpected character
+  hint: going by the indentation, 1 bracket is too many at the end of line 2. Write: (cond (= x 1) (do (g)
+```
+
+What a built-in form takes counts too: a `when` and a `set!` take two things, and a `let` has one body.
+
+```clojure
+(defn f [x]
+  (do (let [y 1]
+        (when (> x y)
+        (g x))
+      x))
+(defn g [x] ())
+```
+
+```text
+x.slarp:1: error: unclosed bracket
+  hint: going by the indentation, 1 bracket is missing at the end of line 4. Write: (g x)))
+```
+
+```clojure
+(defn f [xs]
+  (let [ys []]
+    (do (set! ys (Array.push-back ys
+          (g @(Array.nth xs 0)))))
+        ys)))
+(defn g [x] x)
+```
+
+```text
+x.slarp:5: error: unexpected character
+  hint: going by the indentation, 1 bracket is too many at the end of line 4. Write: (g @(Array.nth xs 0))))
+```
+
+```clojure
+(defn f [m
+  (match m
+    (Both a b)
+    (let [c (g a)
+          d (g b)])
+      (g c d))))
+(defn g [a b] a)
+```
+
+```text
+x.slarp:6: error: unexpected character
+  hint: going by the indentation, 1 bracket is missing at the end of line 1. Write: (defn f [m]
+  hint: going by the indentation, 1 bracket is too many at the end of line 5. Write: d (g b)]
+```
+
+```clojure
+(defn f [r]
+  (cond (= r 1) false
+        (= r 2) true
+        (let [t (g r)])
+          (and (>= t 0) (or (g t) (h r t)))))))
+```
+
+```text
+x.slarp:5: error: unexpected character
+  hint: going by the indentation, 1 bracket is too many at the end of line 4. Write: (let [t (g r)]
+  hint: going by the indentation, 1 bracket is too many at the end of line 5. Write: (and (>= t 0) (or (g t) (h r t))))))
+```
+
+```clojure
+(defn f [op x])
+  (match-ref op
+    (Op.Nop)
+      x
+    (Op.Bin f y)
+      (f x @y))
+    (Op.Un f) (f x)))
+```
+
+```text
+x.slarp:7: error: unexpected character
+  hint: going by the indentation, 1 bracket is too many at the end of line 1. Write: (defn f [op x]
+  hint: going by the indentation, 1 bracket is too many at the end of line 6. Write: (f x @y)
+```
+
+Too many of them can be a `do` that was forgotten. So the loop stays a loop here.
+
+```clojure
+(defn f [n]
+  (let [i 0]
+    (do (while (< i n)
+          (when (> i 3)
+            (g i)))
+          (set! i (+ i 1)))
+        i)))
+(defn g [x] ())
+```
+
+```text
+x.slarp:7: error: unexpected character
+  hint: going by the indentation, 1 bracket is too many at the end of line 5. Write: (g i))
+```
+
+No line gets a form without all that it needs. With `@` in front a part is still one.
+
+```clojure
+(defn f [x]
+  (when @x
+  (g x))
+(defn g [x]
+  (do
+  (f x)
+  x)
+```
+
+```text
+x.slarp:4: error: unclosed bracket
+  hint: going by the indentation, 1 bracket is missing at the end of line 3. Write: (g x)))
+  hint: going by the indentation, 1 bracket is missing at the end of line 7. Write: x))
+```
+
+More lines at the column of the same bracket are one thing that is odd, and not three.
+
+```clojure
+(defn f [xs]
+  (do (g (h 1)
+      (each xs (fn [p]
+        (g p)
+        (g p)
+        (g p)))
+      0))
+(defn g [x] x)
+```
+
+```text
+x.slarp:1: error: unclosed bracket
+  hint: going by the indentation, 1 bracket is missing at the end of line 2. Write: (do (g (h 1))
+```
+
+There is no hint without indentation, and none if more than six lines would change.
+
+```clojure
+(defn main []
+(do (f)
+(g))))
+```
+
+```text
+x.slarp:3: error: unexpected character
+```
+
+```clojure
+(defn f [x]
+  (do (g x
+      (g x
+      (g x
+      (g x
+      (g x
+      (g x
+      (g x
+      x))
+(defn g [x] ())
+```
+
+```text
+x.slarp:6: error: unclosed bracket
 ```
 
 In a module every definition is indented, or none.
@@ -2749,7 +3066,7 @@ In a module every definition is indented, or none.
 
 ```text
 x.slarp:1: error: unclosed bracket
-  hint: (defn on line 2 is still open at line 4, which is not indented further
+  hint: going by the indentation, 1 bracket is missing at the end of line 3. Write: (+ a (* b 2)))
 ```
 
 ```clojure
@@ -2764,97 +3081,121 @@ x.slarp:1: error: unclosed bracket
 
 ```text
 x.slarp:1: error: unclosed bracket
-  hint: (defn on line 3 is still open at line 5, which starts at the left margin
+  hint: going by the indentation, 1 bracket is missing at the end of line 4. Write: (/ x 2))
 ```
 
-With two mistakes in a function it is only certain that the function is not closed.
+```clojure
+(defmodule Shop
+(defn total [a b] (+ a b))
+(defn half [x]
+  (/ x 2)))
+(defn third [x]
+  (/ x 3)
+```
+
+```text
+x.slarp:5: error: unclosed bracket
+  hint: going by the indentation, 1 bracket is missing at the end of line 6. Write: (/ x 3))
+```
+
+Only the brackets say where such a module ends. So there is no hint if that one is missing.
+
+```clojure
+(defmodule Shop
+(defn total [a b]
+  (+ a b))
+(defn main [] 0)
+```
+
+```text
+x.slarp:1: error: unclosed bracket
+```
+
+```clojure
+(defmodule Shop
+  (use Prices)
+  (defn half [x]
+    (/ x 2))
+(defn main [] 0)
+```
+
+```text
+x.slarp:1: error: unclosed bracket
+  hint: going by the indentation, 1 bracket is missing at the end of line 4. Write: (/ x 2)))
+```
+
+```clojure
+(defmodule Shop
+  (defn half [x]
+    (/ x 2))
+)
+  (defn third [x] (/ x 3)))
+```
+
+```text
+x.slarp:5: error: unexpected character
+  hint: going by the indentation, 1 bracket is too many at the end of line 4. Leave out that line
+```
+
+A bracket can have a line of its own.
 
 ```clojure
 (defn f [x]
   (do
-    (g (+ x 1)
-    (g (+ x 2)))
-    (g (+ x 3)
-    x))
+    (g x
+    )
+    (g x))
 (defn g [x] x)
 ```
 
 ```text
 x.slarp:1: error: unclosed bracket
-  hint: (defn on line 1 is still open at line 7, which starts at the left margin
-```
-
-Nothing is said if the brackets are not right again with that one change, or if other lines are indented that way too.
-
-```clojure
-(defn f [x]
-  (+ x 1)))
-(defn g [] 1)
-```
-
-```text
-x.slarp:2: error: unexpected character
+  hint: going by the indentation, 1 bracket is missing at the end of line 5. Write: (g x)))
 ```
 
 ```clojure
 (defn f [x]
-  (let [y (+ x 1)])
-    (* y 2))))
-(defn g [] 1)
+  (+ x 1))
+)
+(defn g [x] x)
 ```
 
 ```text
 x.slarp:3: error: unexpected character
+  hint: going by the indentation, 1 bracket is too many at the end of line 3. Leave out that line
 ```
+
+Neither needs a line behind it.
 
 ```clojure
-(defn main []
-(do (f)
-(g))))
-```
-
-```text
-x.slarp:3: error: unexpected character
-```
-
-```clojure
-(defn f [x]
-  (cond (= x 1)
-          (g)
-        (= x 2)
-          (g))))
-(defn g [] 1)
-```
-
-```text
-x.slarp:5: error: unexpected character
-```
-
-A line in a text is no line of the program, and a bracket in a text, a comment or a character is none.
-
-```clojure
-(defn f [x]
-  (do (g "a (
-b" \( ) ; and (
-      (g "\"(" \a))
-(defn g [s c] ())
+(def x 1
 ```
 
 ```text
 x.slarp:1: error: unclosed bracket
-  hint: (defn on line 1 is still open at line 5, which starts at the left margin
+  hint: going by the indentation, 1 bracket is missing at the end of line 1. Write: (def x 1)
 ```
 
-What closes a bracket of the other kind is where the reader stops, so that line is enough.
-
 ```clojure
-(defn f [x]
-  (let [y (+ x 1))
-    (* y 2)))
+)
 ```
 
 ```text
-x.slarp:2: error: unexpected character
+x.slarp:1: error: unexpected character
+  hint: going by the indentation, 1 bracket is too many at the end of line 1. Leave out that line
+```
+
+The first line can be for the system.
+
+```clojure
+#!/usr/bin/env slarp ("
+(defn f [x]
+  (+ x 1)
+```
+
+```text
+x.slarp:2: error: unclosed bracket
+  hint: going by the indentation, 1 bracket is missing at the end of line 3. Write: (+ x 1))
 ```
 
 In another file the lines are those of that file.
@@ -2872,7 +3213,7 @@ In another file the lines are those of that file.
 
 ```text
 plugin.slarp:2: error: unclosed bracket
-  hint: (defn on line 2 is still open at line 4, which starts at the left margin
+  hint: going by the indentation, 1 bracket is missing at the end of line 3. Write: (+ x (g)))
 ```
 
 ## Errors in several functions
@@ -5993,6 +6334,7 @@ tests/include/missing.slarp:2: error: include not found: nope.slarp
 
 ```text
 tests/include/unclosed.slarp:3: error: unclosed bracket
+  hint: going by the indentation, 2 brackets are missing at the end of line 3. Write: (def x (f))
 ```
 
 ```clojure
