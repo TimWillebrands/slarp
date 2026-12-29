@@ -3,6 +3,7 @@
   (use Text)
   (def round-constants (static Int 64))
   (def words (static Int 64))
+  (def start (static Int 8))           ; the state before the first block
   (def state (static Int 8))
   (def block (static Byte 128))
 
@@ -11,7 +12,10 @@
   (defn prepare []
     (let [p 2 n 0]
       (while (< n 64)
-        (do (when (is-prime p) (do (Pointer.set! round-constants n (bit-and (root p 3) 0xFFFFFFFF)) (set! n (+ n 1))))
+        (do (when (is-prime p)
+              (do (Pointer.set! round-constants n (bit-and (root p 3) 0xFFFFFFFF))
+                  (when (< n 8) (Pointer.set! start n (bit-and (root p 2) 0xFFFFFFFF)))
+                  (set! n (+ n 1))))
             (set! p (+ p 1))))))
   (sig is-prime (Fn [Int] Bool))
   (defn is-prime [p] (let [d 2 yes true] (do (while (and yes (<= (* d d) p)) (do (when (= (mod p d) 0) (set! yes false)) (set! d (+ d 1)))) yes)))
@@ -66,8 +70,8 @@
   ; Put the hash of these bytes at the end of the file.
   (sig put (Fn [(Ptr Byte) Int] Unit))
   (defn put [from size]
-    (let [i 0 n 0 p 2]
-      (do (while (< n 8) (do (when (is-prime p) (do (Pointer.set! state n (bit-and (root p 2) 0xFFFFFFFF)) (set! n (+ n 1)))) (set! p (+ p 1))))
+    (let [i 0 n 0]
+      (do (while (< n 8) (do (Pointer.set! state n (Pointer.get start n)) (set! n (+ n 1))))
           (while (<= (+ i 64) size) (do (mix (Pointer.add from i)) (set! i (+ i 64))))
           (set! n 0)
           (while (< n 128) (do (Pointer.set! block n (cond (< (+ i n) size) (Pointer.get from (+ i n)) (= (+ i n) size) 128u8 0u8)) (set! n (+ n 1))))
@@ -77,4 +81,56 @@
                 (mix block)
                 (when (= last 128) (mix (Pointer.add block 64)))))
           (set! n 0)
-          (while (< n 8) (do (File.big (Pointer.get state n)) (set! n (+ n 1))))))))
+          (while (< n 8) (do (File.big (Pointer.get state n)) (set! n (+ n 1)))))))
+
+  ; ------------------------------------------------------------ four pages at once
+  ;
+  ; Nearly all of what is hashed is pages of 4096 bytes, each on its own. So this does the same as `mix` and `put` for
+  ; four of them, with a page in each lane.
+  (def words-of-four (static UInt32x4 64))
+  (def state-of-four (static UInt32x4 8))
+  (def ends (static Byte 256))         ; the last block of each, 64 bytes apart. A page fills its blocks, so they are all the same
+
+  (sig turn-four (Fn [UInt32x4 Int] UInt32x4))
+  (defn turn-four [x n] (bit-or (bit-shift-right x n) (bit-shift-left x (- 32 n))))
+
+  ; Word i of four texts that are `apart` bytes from each other. The highest byte of a word comes first.
+  (sig words-at (Fn [Int Int Int] UInt32x4))
+  (defn words-at [from apart i]
+    (let [word (fn [n] (Pointer.get (Pointer.at UInt32 (+ (+ from (* n apart)) (* 4 i))) 0))
+          v (UInt32x4.to-bytes (UInt32x4.init (word 0) (word 1) (word 2) (word 3)))]
+      (UInt32x4.from-bytes (Bytex16.shuffle v v 3 2 1 0 7 6 5 4 11 10 9 8 15 14 13 12))))
+
+  (sig mix-four (Fn [Int Int] Unit))
+  (defn mix-four [from apart]
+    (let [i 0 was (fn [i] (Pointer.get state-of-four i)) a (was 0) b (was 1) c (was 2) d (was 3) e (was 4) f (was 5) g (was 6) h (was 7)
+          add (fn [i x] (Pointer.set! state-of-four i (+ (Pointer.get state-of-four i) x)))]
+      (do (while (< i 16) (do (Pointer.set! words-of-four i (words-at from apart i)) (set! i (+ i 1))))
+          (while (< i 64)
+            (let [x (Pointer.get words-of-four (- i 15)) y (Pointer.get words-of-four (- i 2))]
+              (do (Pointer.set! words-of-four i
+                    (+ (+ (Pointer.get words-of-four (- i 16)) (bit-xor (bit-xor (turn-four x 7) (turn-four x 18)) (bit-shift-right x 3)))
+                       (+ (Pointer.get words-of-four (- i 7)) (bit-xor (bit-xor (turn-four y 17) (turn-four y 19)) (bit-shift-right y 10)))))
+                  (set! i (+ i 1)))))
+          (set! i 0)
+          (while (< i 64)
+            (let [t (+ (+ (+ h (bit-xor (bit-xor (turn-four e 6) (turn-four e 11)) (turn-four e 25))) (bit-xor (bit-and e f) (bit-and (bit-not e) g)))
+                       (+ (UInt32x4.splat (cast UInt32 (Pointer.get round-constants i))) (Pointer.get words-of-four i)))
+                  u (+ (bit-xor (bit-xor (turn-four a 2) (turn-four a 13)) (turn-four a 22))
+                       (bit-xor (bit-xor (bit-and a b) (bit-and a c)) (bit-and b c)))]
+              (do (set! h g) (set! g f) (set! f e) (set! e (+ d t)) (set! d c) (set! c b) (set! b a) (set! a (+ t u))
+                  (set! i (+ i 1)))))
+          (add 0 a) (add 1 b) (add 2 c) (add 3 d) (add 4 e) (add 5 f) (add 6 g) (add 7 h))))
+
+  ; Put the hashes of the four pages from here on at the end of the file.
+  (sig put-four-pages (Fn [(Ptr Byte)] Unit))
+  (defn put-four-pages [from]
+    (let [n 0 i 0 lane (Pointer.at UInt32 (Pointer.address state-of-four))]
+      (do (while (< n 8) (do (Pointer.set! state-of-four n (UInt32x4.splat (cast UInt32 (Pointer.get start n)))) (set! n (+ n 1))))
+          (while (< i 4096) (do (mix-four (+ (Pointer.address from) i) 4096) (set! i (+ i 64))))
+          (set! n 0)
+          (while (< n 4)               ; a one behind the text, and at the end how many bits it has: 0x8000
+            (do (Pointer.set! ends (* 64 n) 128u8) (Pointer.set! ends (+ (* 64 n) 62) 128u8) (set! n (+ n 1))))
+          (mix-four (Pointer.address ends) 64)
+          (set! n 0)
+          (while (< n 32) (do (File.big (cast Int (Pointer.get lane (+ (* 4 (mod n 8)) (/ n 8))))) (set! n (+ n 1))))))))
