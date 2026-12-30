@@ -1,0 +1,644 @@
+; What a script does that would otherwise be in sh, make or Python: (include "script.slarp"), after std.slarp. It has
+; process.slarp, for running other programs, and next to that files, folders, paths, the environment and the clock.
+;
+;   (defn main [argc argv]
+;     (let [args (Script.begin argc argv) out (str "build/" (env "TARGET" "game"))]
+;       (do (make-folder out)
+;           (foreach [file &(files-like "src/*.c")]
+;             (must cc -c file -o [out "/" (Path.stem file) ".o"]))
+;           0)))
+;
+; There are two layers. A function of File or Folder says in its answer whether it worked. A macro without a module in front, such
+; as read-text or must, stops the script if it does not work, and says why. That is what most of a script wants.
+;
+; A macro that takes a path takes a "literal", &text, or the [parts] of it, all as `str` does: (read-text [&folder "/names.txt"]).
+(include "process.slarp")
+
+(register os-list (Fn [(Ptr Byte) (Ptr Byte) Int] Int) "os_list")
+(register os-about (Fn [(Ptr Byte) Bool (Ptr Int)] Int) "os_about")
+(register os-processors (Fn [] Int) "os_processors")
+(register os-system (Fn [] (Ptr Byte)) "os_name")
+(register os-mkdir (Fn [(Ptr Byte) Int32] Int32) "mkdir")
+(register os-rmdir (Fn [(Ptr Byte)] Int32) "rmdir")
+(register os-unlink (Fn [(Ptr Byte)] Int32) "unlink")
+(register os-rename (Fn [(Ptr Byte) (Ptr Byte)] Int32) "rename")
+(register os-chmod (Fn [(Ptr Byte) Int32] Int32) "chmod")
+(register os-symlink (Fn [(Ptr Byte) (Ptr Byte)] Int32) "symlink")
+(register os-readlink (Fn [(Ptr Byte) (Ptr Byte) Int] Int) "readlink")
+(register os-realpath (Fn [(Ptr Byte) (Ptr Byte)] (Ptr Byte)) "realpath")
+(register os-utimes (Fn [(Ptr Byte) (Ptr Int)] Int32) "utimes")
+(register os-getcwd (Fn [(Ptr Byte) Int] (Ptr Byte)) "getcwd")
+(register os-chdir (Fn [(Ptr Byte)] Int32) "chdir")
+(register os-mkstemp (Fn [(Ptr Byte)] Int32) "mkstemp")
+(register os-lseek (Fn [Int32 Int Int32] Int) "lseek")
+(register os-flock (Fn [Int32 Int32] Int32) "flock")
+(register os-kill (Fn [Int32 Int32] Int32) "kill")
+(register os-getpid (Fn [] Int32) "getpid")
+(register os-signal (Fn [Int32 (Ptr Byte)] (Ptr Byte)) "signal")
+(register os-atexit (Fn [(Ptr Byte)] Int32) "atexit")
+(register os-usleep (Fn [UInt32] Int32) "usleep")
+(register os-clock (Fn [(Ptr Int) (Ptr Byte)] Int32) "gettimeofday")
+(register os-fork (Fn [] Int32) "fork")
+
+; ------------------------------------------------------------ paths
+
+; A path is a String with / between its parts. These only look at the text, and not at what is there.
+(defmodule Path
+  (private fits fits-one)
+  ; "a/b.txt": what is behind the last /.
+  (sig name (Fn [(Ref (Array Byte))] (Array Byte)))
+  (defn name [path] (let [p (without-end path)] (String.slice &p (+ (String.last &p \/) 1) (Array.length &p))))
+
+  ; What is in front of the last /: "a" for "a/b.txt", "." for "b.txt" and "/" for "/b.txt".
+  (sig folder (Fn [(Ref (Array Byte))] (Array Byte)))
+  (defn folder [path]
+    (let [p (without-end path) i (String.last &p \/)]
+      (cond (< i 0) (String.of ".") (= i 0) (String.of "/") (without-end &(String.slice &p 0 i)))))
+
+  ; Where this path leads from that folder, without . and .. in it: "a/c" for "../c" from "a/b".
+  (sig joined (Fn [(Ref (Array Byte)) (Ref (Array Byte))] (Array Byte)))
+  (defn joined [folder path]
+    (let [root (or (String.is folder "/") (or (String.starts folder "/") (String.starts path "/"))) out (the (Array (Array Byte)) [])
+          parts (String.split &(if (String.starts path "/") @path (String.of folder "/" path)) \/)]
+      (do (foreach [part &parts]
+            (let [n (Array.length &out)]
+              (cond (or (String.is part "") (String.is part ".")) ()
+                    (not (String.is part "..")) (set! out (Array.push-back out @part))
+                    (and (> n 0) (not (String.is (Array.nth &out (- n 1)) ".."))) (set! out (Array.slice &out 0 (- n 1)))
+                    root ()
+                    (set! out (Array.push-back out @part)))))
+          (let [text (String.join &out "/")] (cond root (String.of "/" &text) (= (Array.length &out) 0) (String.of ".") text)))))
+
+  ; Without the / that a path can end in.
+  (sig without-end (Fn [(Ref (Array Byte))] (Array Byte)))
+  (defn without-end [path]
+    (let [n (Array.length path)] (do (while (and (> n 1) (= @(Array.nth path (- n 1)) \/)) (set! n (- n 1))) (String.slice path 0 n))))
+
+  ; The end of the name, with its dot: ".gz" for "a/b.tar.gz", and "" if there is none, as in ".profile".
+  (sig ending (Fn [(Ref (Array Byte))] (Array Byte)))
+  (defn ending [path] (let [n (name path) i (String.last &n \.)] (if (< i 1) (String.of "") (String.slice &n i (Array.length &n)))))
+
+  ; The name without that: "b.tar".
+  (sig stem (Fn [(Ref (Array Byte))] (Array Byte)))
+  (defn stem [path] (let [n (name path) i (String.last &n \.)] (if (< i 1) n (String.slice &n 0 i))))
+
+  ; Does a name fit this pattern? In that a * is for any text, a ? for any character, [abc] or [a-z] for one of those and [!abc]
+  ; for one that is none of them. The * and ? are not for a /.
+  (sig matches (Fn [(Ref (Array Byte)) (Ref (Array Byte))] Bool))
+  (defn matches [name pattern] (fits name 0 pattern 0))
+  (sig fits (Fn [(Ref (Array Byte)) Int (Ref (Array Byte)) Int] Bool))
+  (defn fits [s i p k]
+    (let [n (Array.length s) m (Array.length p)]
+      (cond (= k m) (= i n)
+            (= @(Array.nth p k) \*)
+            (let [j i ok (fits s i p (+ k 1))]
+              (do (while (and (not ok) (and (< j n) (/= @(Array.nth s j) \/))) (do (set! j (+ j 1)) (set! ok (fits s j p (+ k 1)))))
+                  ok))
+            (= i n) false
+            (= @(Array.nth p k) \?) (and (/= @(Array.nth s i) \/) (fits s (+ i 1) p (+ k 1)))
+            (= @(Array.nth p k) \[)
+            (let [end (String.find p &[\]] (+ k 2))]
+              (and (>= end 0) (and (fits-one @(Array.nth s i) p (+ k 1) end) (fits s (+ i 1) p (+ end 1)))))
+            (and (= @(Array.nth s i) @(Array.nth p k)) (fits s (+ i 1) p (+ k 1))))))
+  (sig fits-one (Fn [Byte (Ref (Array Byte)) Int Int] Bool))
+  (defn fits-one [c p from end]
+    (let [other (= @(Array.nth p from) \!) k (if other (+ from 1) from) found false]
+      (do (while (< k end)
+            (let [low @(Array.nth p k) range (and (< (+ k 2) end) (= @(Array.nth p (+ k 1)) \-)) high (if range @(Array.nth p (+ k 2)) low)]
+              (do (when (and (>= c low) (<= c high)) (set! found true)) (set! k (+ k (if range 3 1))))))
+          (/= found other)))))
+
+; ------------------------------------------------------------ files
+
+; What is at a path: a file, a folder, a link or something else, how many bytes a file has, when it was last written, in
+; microseconds since 1970, and who can read (4), write (2) and run (1) it, as in 0x1ED for rwxr-xr-x.
+(deftype About [kind Int size Int time Int mode Int])
+
+(defmodule File
+  (private numbers room buffer)
+  (def file 1) (def folder 2) (def link 3) (def other 4) ; the kinds
+
+  (sig text (Fn [(Ref (Array Byte))] (Array Byte)))      ; as C wants it, with a 0 behind it
+  (defn text [s] (Array.push-back @s 0u8))
+
+  (def numbers (static Int 4))
+  ; `follow` is for a link: whether this is about what it leads to, or about the link itself. Nothing if there is nothing.
+  (sig about (Fn [(Ref (Array Byte)) Bool] (Maybe About)))
+  (defn about [path follow]
+    (if (/= (os-about (Array.unsafe-raw &(text path)) follow numbers) 0) (Maybe.Nothing)
+      (Maybe.Just (About.init (Pointer.get numbers 0) (Pointer.get numbers 1) (Pointer.get numbers 2) (Pointer.get numbers 3)))))
+
+  ; Its kind, or 0 if there is nothing.
+  (sig kind (Fn [(Ref (Array Byte)) Bool] Int))
+  (defn kind [path follow] (match (about path follow) (Maybe.Just a) @(About.kind &a) (Maybe.Nothing) 0))
+  ; A file that somebody may run.
+  (sig can-run (Fn [(Ref (Array Byte))] Bool))
+  (defn can-run [path]
+    (match (about path true) (Maybe.Just a) (and (= @(About.kind &a) file) (/= (bit-and @(About.mode &a) 0x49) 0)) (Maybe.Nothing) false))
+  (sig size (Fn [(Ref (Array Byte))] Int))
+  (defn size [path] (match (about path true) (Maybe.Just a) @(About.size &a) (Maybe.Nothing) -1))
+  (sig time (Fn [(Ref (Array Byte))] Int))
+  (defn time [path] (match (about path true) (Maybe.Just a) @(About.time &a) (Maybe.Nothing) -1))
+
+  ; All of a file. A folder cannot be read.
+  (sig read (Fn [(Ref (Array Byte))] (Maybe (Array Byte))))
+  (defn read [path] (if (= (kind path true) folder) (Maybe.Nothing) (read-file (Array.unsafe-raw &(text path)))))
+  ; Make it, or replace what is in it.
+  (sig write (Fn [(Ref (Array Byte)) (Ref (Array Byte))] Bool))
+  (defn write [path s] (write-file (Array.unsafe-raw &(text path)) s))
+
+  ; A copy, that can be run if the first one can. It goes over a file that is there, but as a new file: one that is running, or
+  ; that somebody reads, stays what it was for them.
+  (def room 65536)
+  (def buffer (static Byte 65536))
+  (sig copy (Fn [(Ref (Array Byte)) (Ref (Array Byte))] Bool))
+  (defn copy [from to]
+    (match (about from true)
+      (Maybe.Nothing) false
+      (Maybe.Just a)
+      (if (/= @(About.kind &a) file) false
+        (let [target (text to) in (file-open (Array.unsafe-raw &(text from)))
+              out (if (< in 0) -1 (do (os-unlink (Array.unsafe-raw &target)) (file-create (Array.unsafe-raw &target)))) ok (>= out 0) n 1]
+          (do (while (and ok (> n 0))
+                (do (set! n (c-read in buffer room))
+                    (when (> n 0) (set! ok (write-bytes out buffer n)))))
+              (when (>= in 0) (do (os-close in) ()))
+              (when (>= out 0) (do (when (/= (cmd-int (os-close out)) 0) (set! ok false)) (os-chmod (Array.unsafe-raw &target) (cast Int32 @(About.mode &a))) ()))
+              (and ok (>= n 0)))))))
+
+  ; Within one disk. The macro `move` also goes to another.
+  (sig move (Fn [(Ref (Array Byte)) (Ref (Array Byte))] Bool))
+  (defn move [from to] (= (os-rename (Array.unsafe-raw &(text from)) (Array.unsafe-raw &(text to))) 0i32))
+  ; A link at `path`, that leads to `target`: a path as seen from the folder of the link. A link that is there already goes.
+  (sig link-to (Fn [(Ref (Array Byte)) (Ref (Array Byte))] Bool))
+  (defn link-to [target path]
+    (let [to (text target) new (text &(String.of path "." (cast Int (os-getpid)))) place (text path) made (fn [at] (= (os-symlink (Array.unsafe-raw &to) at) 0i32))]
+      (cond (made (Array.unsafe-raw &place)) true
+            (or (/= (kind path false) link) (not (made (Array.unsafe-raw &new)))) false
+            ; In one step, as another script may do or need the same.
+            (= (os-rename (Array.unsafe-raw &new) (Array.unsafe-raw &place)) 0i32) true
+            (do (os-unlink (Array.unsafe-raw &new)) (os-unlink (Array.unsafe-raw &place)) (made (Array.unsafe-raw &place))))))
+  ; Where a link leads.
+  (sig link-of (Fn [(Ref (Array Byte))] (Maybe (Array Byte))))
+  (defn link-of [path]
+    (let [n (os-readlink (Array.unsafe-raw &(text path)) buffer 4096)]
+      (if (< n 0) (Maybe.Nothing) (Maybe.Just (Array.append-raw (the (Array Byte) []) buffer n)))))
+  ; The whole path, without a link in it. Nothing if there is nothing.
+  (sig whole-path (Fn [(Ref (Array Byte))] (Maybe (Array Byte))))
+  (defn whole-path [path]
+    (if (Pointer.null? (os-realpath (Array.unsafe-raw &(text path)) buffer)) (Maybe.Nothing) (Maybe.Just (String.from-cstr buffer))))
+  ; Let it be written just now, and make it if it is not there.
+  (sig touch (Fn [(Ref (Array Byte))] Bool))
+  (defn touch [path]
+    (if (= (kind path true) 0) (write path &[]) (= (os-utimes (Array.unsafe-raw &(text path)) (Pointer.null)) 0i32)))
+  (sig set-mode (Fn [(Ref (Array Byte)) Int] Bool))
+  (defn set-mode [path mode] (= (os-chmod (Array.unsafe-raw &(text path)) (cast Int32 mode)) 0i32))
+
+  ; Remove what is there, a folder with all that is in it. Never what a link leads to. It is fine if there is nothing.
+  (sig remove (Fn [(Ref (Array Byte))] Bool))
+  (defn remove [path]
+    (let [kind (kind path false)]
+      (cond (= kind 0) true
+            (/= kind folder) (= (os-unlink (Array.unsafe-raw &(text path))) 0i32)
+            (match (Folder.list path)
+              (Maybe.Nothing) false
+              (Maybe.Just names)
+              (let [ok true]
+                (do (foreach [name &names] (unless (remove &(String.of path "/" name)) (set! ok false)))
+                    (and (= (os-rmdir (Array.unsafe-raw &(text path))) 0i32) ok))))))))
+
+; ------------------------------------------------------------ folders
+
+(defmodule Folder
+  (private names room expand)
+  (def names (static Byte 1000000))
+  (def room 1000000)
+
+  ; What is in a folder: names, in order. Nothing if it is no folder.
+  (sig list (Fn [(Ref (Array Byte))] (Maybe (Array (Array Byte)))))
+  (defn list [path]
+    (let [size (os-list (Array.unsafe-raw &(File.text path)) names room)]
+      (cond (< size 0) (Maybe.Nothing)
+            (> size room) (do (panic "a folder has too many names") (Maybe.Nothing))
+            (let [found [] at 0]
+              (do (while (< at size)
+                    (let [name (String.from-cstr (Pointer.add names at))]
+                      (do (set! at (+ (+ at (Array.length &name)) 1)) (set! found (Array.push-back found name)))))
+                  (Maybe.Just (Array.sort &found (fn [a b] (String.< a b)))))))))
+
+  ; A folder, with those that it is in.
+  (sig make (Fn [(Ref (Array Byte))] Bool))
+  (defn make [path]
+    (cond (= (File.kind path true) File.folder) true
+          (= (Array.length path) 0) false
+          (and (make &(Path.folder path))
+               (or (= (os-mkdir (Array.unsafe-raw &(File.text path)) 511i32) 0i32) (= (File.kind path true) File.folder))))) ; or another did
+
+  ; A copy with all that is in it, over what is there. A link stays that link.
+  (sig copy (Fn [(Ref (Array Byte)) (Ref (Array Byte))] Bool))
+  (defn copy [from to]
+    (let [kind (File.kind from false)]
+      (cond (= kind File.link)
+            (match (File.link-of from) (Maybe.Just target) (do (File.remove to) (File.link-to &target to)) (Maybe.Nothing) false)
+            (/= kind File.folder) (File.copy from to)
+            (match (list from)
+              (Maybe.Nothing) false
+              (Maybe.Just names)
+              (let [ok (make to)]
+                (do (foreach [name &names] (when ok (set! ok (copy &(String.of from "/" name) &(String.of to "/" name))))) ok))))))
+
+  ; The path of every file in it, and in the folders in it, in order. It does not go into a folder behind a link, or one that
+  ; `skip` says true to: that gets a path.
+  (sig files (Fn [(Ref (Array Byte)) (Ref (Fn [(Ref (Array Byte))] Bool))] (Array (Array Byte))))
+  (defn files [path skip]
+    (let [all (the (Array (Array Byte)) [])]
+      (do (foreach [name &(Maybe.or (list path) [])]
+            (let [one (if (String.is path ".") @name (String.of path "/" name)) kind (File.kind &one false)]
+              (cond (/= kind File.folder) (set! all (Array.push-back all one))
+                    (skip &one) ()
+                    (foreach [file &(files &one skip)] (set! all (Array.push-back all @file))))))
+          all)))
+
+  ; The path of every folder in it, and in those, each in front of what is in it. It does not go into a folder behind a link.
+  (sig folders (Fn [(Ref (Array Byte))] (Array (Array Byte))))
+  (defn folders [path]
+    (let [all (the (Array (Array Byte)) [])]
+      (do (foreach [name &(Maybe.or (list path) [])]
+            (let [one (if (String.is path ".") @name (String.of path "/" name))]
+              (when (= (File.kind &one false) File.folder) (set! all (Array.append (Array.push-back all @&one) &(folders &one))))))
+          all)))
+
+  ; The paths that fit a pattern, as Path.matches has it, in order. A name that begins with a dot only fits a pattern that does so too.
+  (sig like (Fn [(Ref (Array Byte))] (Array (Array Byte))))
+  (defn like [pattern]
+    (let [parts (String.split pattern \/)]
+      (if (and (> (Array.length &parts) 1) (String.is (Array.nth &parts 0) ""))
+        (expand (String.of "/") &parts 1)
+        (expand (String.of "") &parts 0))))
+  ; From part i on, in this folder: "" or something that ends in a /.
+  (sig expand (Fn [(Array Byte) (Ref (Array (Array Byte))) Int] (Array (Array Byte))))
+  (defn expand [folder parts i]
+    (let [part (Array.nth parts i) last (= (+ i 1) (Array.length parts)) all (the (Array (Array Byte)) [])
+          names (if (or (String.has part "*") (or (String.has part "?") (String.has part "[")))
+                  (let [hidden (String.starts part ".") wanted @part]
+                    (Array.filter &(Maybe.or (list &(if (String.is &folder "") (String.of ".") @&folder)) [])
+                                  (fn [name] (and (or hidden (not (String.starts name "."))) (Path.matches name &wanted)))))
+                  [@part])]
+      (do (foreach [name &names]
+            (let [path (String.of &folder name)]
+              (cond last (unless (= (File.kind &path false) 0) (set! all (Array.push-back all path)))
+                    (/= (File.kind &path true) File.folder) ()
+                    (foreach [one &(expand (String.of &path "/") parts (+ i 1))] (set! all (Array.push-back all @one))))))
+          all)))
+
+  ; The one that the program works in.
+  (sig here (Fn [] (Array Byte)))
+  (defn here [] (if (Pointer.null? (os-getcwd names 4096)) (String.of ".") (String.from-cstr names)))
+  (sig enter (Fn [(Ref (Array Byte))] Bool))
+  (defn enter [path] (= (os-chdir (Array.unsafe-raw &(File.text path))) 0i32)))
+
+; ------------------------------------------------------------ the script itself
+
+(defmodule Script
+  (private own-path own-whole temp temp-size remember-temp clean stopped words end-one hold)
+  (def own-path (static (Ptr Byte) 1))
+  (def own-whole (static Byte 4096)) ; from /, as it was when the script began
+
+  ; What main does first. It gives the arguments, without the name of the script. If a key or a signal ends the script, what it
+  ; started stops too, and its temporary folders go, as when it ends by itself.
+  (sig begin (Fn [Int (Ptr (Ptr Byte))] (Array (Array Byte))))
+  (defn begin [argc argv]
+    (let [args [] windows (cstr= (os-system) "windows-x64")]
+      (do (Pointer.set! own-path 0 (if (> (Int.from-c-int argc) 0) (Pointer.get argv 0) "script"))
+          (let [whole (Maybe.or (File.whole-path &(path)) (path))]
+            (for [i 0 (Int.min (Array.length &whole) 4095)] (Pointer.set! own-whole i @(Array.nth &whole i))))
+          (for [i 1 (Int.from-c-int argc)] (set! args (Array.push-back args (String.from-cstr (Pointer.get argv i)))))
+          (os-atexit (Pointer.of clean))
+          (foreach [signal &(if windows [2 15] [1 2 14 15])]
+            ; One that was told to be ignored, as by nohup, stays so.
+            (when (= (Pointer.address (os-signal (cast Int32 @signal) (Pointer.of stopped))) 1) (do (os-signal (cast Int32 @signal) (Pointer.at Byte 1)) ())))
+          args)))
+
+  ; Its path, as it was started, and its name without .slarp: that stands in front of what `die` and `warn` say.
+  (sig path (Fn [] (Array Byte)))
+  (defn path [] (if (Pointer.null? (Pointer.get own-path 0)) (String.of "script") (String.from-cstr (Pointer.get own-path 0))))
+  (sig name (Fn [] (Array Byte)))
+  (defn name [] (let [p (path)] (if (String.is &(Path.ending &p) ".slarp") (Path.stem &p) (Path.name &p))))
+  ; The whole path of the folder that it is in, whatever folder it was started from.
+  (sig folder (Fn [] (Array Byte)))
+  (defn folder [] (Path.folder &(String.from-cstr own-whole)))
+  ; The system that it runs on, as after --target: "macos", "linux", "linux-x64" or "windows-x64".
+  (sig system (Fn [] (Array Byte)))
+  (defn system [] (String.from-cstr (os-system)))
+  ; Argument i, or `other` if there are not so many.
+  (sig argument (Fn [(Ref (Array (Array Byte))) Int (Ptr Byte)] (Array Byte)))
+  (defn argument [args i other] (if (< i (Array.length args)) @(Array.nth args i) (String.from-cstr other)))
+
+  (sig say (Fn [(Ref (Array Byte)) Int] Unit))
+  (defn say [text fd] (do (write-bytes fd (Array.unsafe-raw text) (Array.length text)) ()))
+  ; Stop, with this message and exit code 1.
+  (sig fail (Fn [(Ref (Array Byte))] Unit))
+  (defn fail [why] (do (say &(String.of (name) ": " why "\n") 2) (exit 1)))
+
+  ; ---------------------------------------------------------- temporary folders
+
+  (def temp (static Byte 65536))       ; their paths, each with a 0 behind it
+  (def temp-size 0)
+  (sig remember-temp (Fn [(Ref (Array Byte))] Unit))
+  (defn remember-temp [path]
+    (do (assert (< (+ temp-size (Array.length path)) 65000) "too many temporary folders")
+        (foreach [c &(File.text path)] (do (Pointer.set! temp temp-size @c) (set! temp-size (+ temp-size 1))))))
+
+  ; A new empty folder in this one, that stays. With "" it is where the system wants temporary folders.
+  (sig new-folder (Fn [(Ref (Array Byte))] (Array Byte)))
+  (defn new-folder [in]
+    (let [parent (env-get "TMPDIR") other (env-get "TEMP")
+          base (cond (not (String.is in "")) (Maybe.or (File.whole-path in) @in)
+                     (Path.without-end &(cond (not (cstr= parent "")) (String.from-cstr parent) (not (cstr= other "")) (String.from-cstr other) (String.of "/tmp"))))
+          path (String.of "") n 0]
+      (do (while (String.is &path "")
+            (let [try (String.of &base "/" (name) "-" (cast Int (os-getpid)) "-" (now) "-" n)]
+              (do (set! n (+ n 1))
+                  (when (> n 100) (fail &(String.of "cannot make a folder in " &base)))
+                  (when (= (os-mkdir (Array.unsafe-raw &(File.text &try)) 448i32) 0i32) (set! path try)))))
+          path)))
+  ; The same, that goes when the script ends.
+  (sig temp-folder (Fn [(Ref (Array Byte))] (Array Byte)))
+  (defn temp-folder [in] (let [path (new-folder in)] (do (remember-temp &path) path)))
+
+  (sig clean (Fn [] Unit))
+  (defn clean []
+    (let [size temp-size at 0]
+      (do (set! temp-size 0)
+          (while (< at size)
+            (let [path (String.from-cstr (Pointer.add temp at))] (do (File.remove &path) (set! at (+ (+ at (Array.length &path)) 1))))))))
+  (export clean "os_script_clean")
+
+  ; A signal can come in the middle of anything, also of malloc. So this allocates nothing, and leaves the folders to `rm`.
+  (def words (static (Ptr Byte) 4))
+  (sig stopped (Fn [Int32] Unit))
+  (defn stopped [signal]
+    (let [i 0 at 0]
+      (do (while (< i cmd-running-count) (do (os-kill (cast Int32 (Pointer.get cmd-running i)) 15i32) (set! i (+ i 1))))
+          (while (> cmd-running-count 0) (end-one (Pointer.get cmd-running 0)))
+          (set! cmd-timeout 0)
+          (while (< at temp-size)
+            (do (Pointer.set! words 0 "rm") (Pointer.set! words 1 "-rf") (Pointer.set! words 2 (Pointer.add temp at))
+                (os-waitpid (os-start words -1 1 2 0) cmd-status 0)
+                (set! at (+ at (+ (cstr-len (Pointer.add temp at)) 1)))))
+          (os-exit (+ 128 (cast Int signal))))))
+  (export stopped "os_script_stopped")
+  ; Wait five seconds for this one, and then end it without asking.
+  (sig end-one (Fn [Int] Unit))
+  (defn end-one [pid]
+    (let [tries 0]
+      (do (while (and (= (cmd-poll-pid pid) 0) (< tries 500)) (do (os-usleep 10000u32) (set! tries (+ tries 1))))
+          (when (>= tries 500) (do (os-kill (cast Int32 pid) 9i32) (cmd-wait-pid pid) ()))
+          (cmd-ended pid)))) ; also if nobody can wait for it
+
+  ; ---------------------------------------------------------- where output goes
+
+  ; Let file descriptor `fd` be this other one from now on. Returns what it was, for `restore`.
+  (sig divert (Fn [Int Int] Int))
+  (defn divert [fd to] (let [kept (cmd-above fd)] (do (os-dup2 to fd) (Command.close to) kept)))
+  (sig restore (Fn [Int Int] Unit))
+  (defn restore [fd kept] (if (< kept 0) (do (os-close fd) ()) (do (os-dup2 kept fd) (Command.close kept))))
+  (sig new-file (Fn [(Ref (Array Byte))] Int))
+  (defn new-file [path]
+    (let [fd (file-create (Array.unsafe-raw &(File.text path)))] (do (when (< fd 0) (fail &(String.of "cannot write " path))) fd)))
+
+  ; An open file without a name, that has this text to read.
+  (sig spool (Fn [(Ref (Array Byte))] Int))
+  (defn spool [text]
+    (let [base (env-get "TMPDIR") path (File.text &(String.of (if (cstr= base "") "/tmp" base) "/slarp-XXXXXX")) fd (cmd-raise (cast Int (os-mkstemp (Array.unsafe-raw &path))))]
+      (do (when (< fd 0) (fail &(String.of "cannot make a temporary file")))
+          (os-unlink (Array.unsafe-raw &path))
+          (unless (write-bytes fd (Array.unsafe-raw text) (Array.length text)) (fail &(String.of "cannot write a temporary file")))
+          (os-lseek (cast Int32 fd) 0 0i32)
+          fd)))
+
+  ; What a macro such as with-output changes for as long as its body runs. The change is undone when this value goes, so the
+  ; body can give anything, also nothing.
+  (deftype Undo
+    (Stream [Int Int])                 ; a file descriptor, and what it was
+    (Folder [(Array Byte)])            ; the one before
+    (Variable [(Array Byte) (Array Byte)])
+    (Timeout [Int]))
+  (sig undo (Fn [(Ref Undo)] Unit))
+  (defn undo [change]
+    (match-ref change
+      (Undo.Stream fd kept) (restore @fd @kept)
+      (Undo.Folder before) (check (Folder.enter before) "go back to" before)
+      (Undo.Variable name before) (set-variable (Array.unsafe-raw name) before)
+      (Undo.Timeout before) (set! cmd-timeout @before)))
+  (implement drop Undo undo)
+
+  (sig to-stream (Fn [Int Int] Undo))
+  (defn to-stream [fd to] (Undo.Stream fd (divert fd to)))
+  (sig to-folder (Fn [(Ref (Array Byte))] Undo))
+  (defn to-folder [path] (let [before (Folder.here)] (do (check (Folder.enter path) "go to" path) (Undo.Folder before))))
+  (sig to-variable (Fn [(Ptr Byte) (Ref (Array Byte))] Undo))
+  (defn to-variable [name value]
+    (let [before (variable name &[])] (do (set-variable name value) (Undo.Variable (File.text &(String.from-cstr name)) before))))
+  (sig to-timeout (Fn [Int] Undo))
+  (defn to-timeout [seconds] (let [before cmd-timeout] (do (set! cmd-timeout seconds) (Undo.Timeout before))))
+
+  ; ---------------------------------------------------------- the environment
+
+  (sig variable (Fn [(Ptr Byte) (Ref (Array Byte))] (Array Byte)))
+  (defn variable [name other] (let [value (env-get name)] (if (cstr= value "") @other (String.from-cstr value))))
+  (sig set-variable (Fn [(Ptr Byte) (Ref (Array Byte))] Unit))
+  (defn set-variable [name value]
+    (do (if (= (Array.length value) 0) (os-unsetenv name) (os-setenv name (Array.unsafe-raw &(File.text value)) 1)) ()))
+
+  ; ---------------------------------------------------------- programs
+
+  ; Where a program is that has this name: as it is if there is a / in it, and else in the folders of PATH.
+  (sig find-program (Fn [(Ref (Array Byte))] (Maybe (Array Byte))))
+  (defn find-program [name]
+    (let [windows (cstr= (os-system) "windows-x64") found (the (Maybe (Array Byte)) (Maybe.Nothing)) searching true]
+      (if (String.has name "/") (if (File.can-run name) (Maybe.Just @name) (Maybe.Nothing))
+        (do (foreach [folder &(String.split &(String.from-cstr (env-get "PATH")) (if windows \; \:))]
+              (let [path (String.of (if (String.is folder "") (String.of ".") @folder) "/" name (if (and windows (not (String.ends name ".exe"))) ".exe" ""))]
+                (when (and searching (File.can-run &path)) (do (set! searching false) (set! found (Maybe.Just path))))))
+            found))))
+
+  ; The words of a command as you would type them, to show.
+  (sig show-command (Fn [(Ref Command)] (Array Byte)))
+  (defn show-command [c] (String.join &(Array.map (Command.stages c) (fn [words] (String.join words " "))) " | "))
+
+  (sig must-run (Fn [Command] Unit))
+  (defn must-run [c]
+    (let [shown (show-command &c) code (Command.run c)]
+      (when (/= code 0) (do (say &(String.of (name) ": this ended with " code ": " &shown "\n") 2) (exit code)))))
+  ; What it says on stdout, without the newlines at the end.
+  (sig output-of (Fn [Command] (Array Byte)))
+  (defn output-of [c]
+    (let [shown (show-command &c) out (Command.capture c) code @(Capture.code &out) n (Array.length (Capture.text &out))]
+      (do (when (/= code 0) (do (say &(String.of (name) ": this ended with " code ": " &shown "\n") 2) (exit code)))
+          (while (and (> n 0) (= @(Array.nth (Capture.text &out) (- n 1)) \newline)) (set! n (- n 1)))
+          (String.slice (Capture.text &out) 0 n))))
+
+  ; Start a command and go on. It reads nothing. Returns its process id, that of the last one for a pipeline.
+  (sig start (Fn [Command] Int))
+  (defn start [c]
+    (let [in (file-open "/dev/null") pids (Command.start &c in 1)]
+      (do (Command.close in) @(Array.nth &pids (- (Array.length &pids) 1)))))
+  ; Wait for a program at most so many milliseconds. Its exit code, or Nothing if it still runs.
+  (sig wait (Fn [Int Int] (Maybe Int)))
+  (defn wait [pid ms]
+    (let [end (+ (now) (* 1000 ms)) done (cmd-poll-pid pid)]
+      (do (while (and (= done 0) (< (now) end)) (do (sleep 5) (set! done (cmd-poll-pid pid))))
+          (if (= done 0) (Maybe.Nothing) (Maybe.Just cmd-code)))))
+  ; Ask a program that this script started to end, and end it if it does not within five seconds.
+  (sig stop (Fn [Int] Unit))
+  (defn stop [pid] (do (os-kill (cast Int32 pid) 15i32) (end-one pid)))
+  ; Is there a program with this process id? One that ended counts until somebody waited for it.
+  (sig is-running (Fn [Int] Bool))
+  (defn is-running [pid] (= (os-kill (cast Int32 pid) 0i32) 0i32))
+
+  ; Hold this file for as long as the script runs, or until `unlock`: nobody else can hold it then. Returns its file descriptor, or
+  ; -1 if somebody has it already. With `wait` it waits until that is over.
+  (sig lock (Fn [(Ref (Array Byte)) Bool] Int))
+  (defn lock [path wait] (hold path (if wait 2i32 6i32)))
+  ; Wait until nobody has it alone, and hold it with all others who share it.
+  (sig share (Fn [(Ref (Array Byte))] Int))
+  (defn share [path] (hold path 1i32))
+  (sig hold (Fn [(Ref (Array Byte)) Int32] Int))
+  (defn hold [path how]
+    (let [text (File.text path) fd (do (unless (/= (File.kind path true) 0) (do (File.write path &[]) ())) (file-open (Array.unsafe-raw &text)))]
+      (cond (< fd 0) (do (fail &(String.of "cannot open " path)) -1)
+            (/= (os-flock (cast Int32 fd) how) 0i32) (do (os-close fd) -1)
+            fd)))
+  (sig unlock (Fn [Int] Unit))
+  (defn unlock [fd] (do (os-flock (cast Int32 fd) 8i32) (os-close fd) ()))
+
+  ; How many programs can run at once without waiting for each other.
+  (sig processors (Fn [] Int))
+  (defn processors [] (os-processors))
+
+  ; Call (f 0) up to (f (n - 1)), each in a copy of this process, at most `most` at once. Returns what each gave: an exit code from
+  ; 0 to 100, or 128 and a signal. What f changes in memory is lost, so let it write files. Not on Windows, that has no such copies.
+  (sig each-apart (Fn [Int Int (Fn [Int] Int)] (Array Int)))
+  (defn each-apart [n most f]
+    (let [codes [] pids [] running 0]
+      (do (while (or (< (Array.length &pids) n) (> running 0))
+            (if (and (< (Array.length &pids) n) (< running most))
+              (let [pid (cast Int (os-fork))]
+                (do (when (= pid 0) (do (set! temp-size 0) (set! cmd-running-count 0) (let [code (f (Array.length &pids))] (do (clean) (os-exit code)))))
+                    (when (< pid 0) (fail &(String.of "cannot start another process")))
+                    (Pointer.set! cmd-running cmd-running-count pid)
+                    (set! cmd-running-count (+ cmd-running-count 1))
+                    (set! pids (Array.push-back pids pid))
+                    (set! codes (Array.push-back codes 0))
+                    (set! running (+ running 1))))
+              (let [pid (cmd-wait-pid -1)]
+                (for [i 0 (Array.length &pids)]
+                  (when (= @(Array.nth &pids i) pid) (do (Array.aset! &codes i cmd-code) (set! running (- running 1))))))))
+          codes)))
+
+  ; The same for an f that gives a text: all those texts. The script stops if one of the copies did.
+  (sig texts-apart (Fn [Int Int (Fn [Int] (Array Byte))] (Array (Array Byte))))
+  (defn texts-apart [n most f]
+    (let [folder (temp-folder &(String.of "")) path (fn [folder i] (String.append (String.append-cstr folder "/") &(Int.to-string i)))
+          codes (each-apart n most (let [folder &folder path &path] (fn [i] (if (File.write &(path @folder i) &(f i)) 0 1))))]
+      (do (foreach [code &codes] (when (/= @code 0) (do (clean) (os-exit @code))))
+          (let [all (Array.map &(Array.range 0 n) (let [folder &folder path &path] (fn [i] (read &(path @folder @i)))))]
+            (do (File.remove &folder) all)))))
+
+  ; ---------------------------------------------------------- what the macros below stop for
+
+  (sig read (Fn [(Ref (Array Byte))] (Array Byte)))
+  (defn read [path] (match (File.read path) (Maybe.Just s) s (Maybe.Nothing) (do (fail &(String.of "cannot read " path)) [])))
+  (sig move (Fn [(Ref (Array Byte)) (Ref (Array Byte))] Bool))
+  (defn move [from to]
+    (or (File.move from to)
+        (and (/= (File.kind from false) 0)
+             (and (if (= (File.kind from false) File.folder) (Folder.copy from to) (File.copy from to)) (File.remove from)))))
+  (sig check (Fn [Bool (Ptr Byte) (Ref (Array Byte))] Unit))
+  (defn check [ok what path] (unless ok (fail &(String.of "cannot " what " " path))))
+  (sig list (Fn [(Ref (Array Byte))] (Array (Array Byte))))
+  (defn list [path] (match (Folder.list path) (Maybe.Just names) names (Maybe.Nothing) (do (fail &(String.of "cannot open the folder " path)) []))))
+
+; ------------------------------------------------------------ the clock
+
+(def clock-parts (static Int 2))
+; Microseconds since 1970.
+(sig now (Fn [] Int))
+(defn now []
+  (do (Pointer.set! clock-parts 1 0)
+      (os-clock clock-parts (Pointer.null))
+      (+ (* 1000000 (Pointer.get clock-parts 0)) (cast Int (cast Int32 (Pointer.get clock-parts 1))))))
+; Do nothing for so many milliseconds.
+(sig sleep (Fn [Int] Unit))
+(defn sleep [ms] (let [left (* 1000 ms)] (while (> left 0) (do (os-usleep (cast UInt32 (Int.min left 500000))) (set! left (- left 500000))))))
+
+; ------------------------------------------------------------ as you would say it
+
+(defndynamic a-path [path] (str-ref path))
+
+; (say "made " n " files") writes a line to stdout, (warn ...) one to stderr with the name of the script in front, and
+; (die ...) does that and stops the script with exit code 1.
+(defmacro say [:rest parts] `(Script.say &(String.of %@parts "\n") 1))
+(defmacro warn [:rest parts] `(Script.say &(String.of (Script.name) ": " %@parts "\n") 2))
+(defmacro die [:rest parts] `(Script.fail &(String.of %@parts)))
+; (add! text "a" n): put these parts behind the text in this variable.
+(defmacro add! [name :rest parts] `(set! %name (String.append %name &(String.of %@parts))))
+
+(defmacro is-there [path] `(/= (File.kind %(a-path path) true) 0))
+(defmacro is-file [path] `(= (File.kind %(a-path path) true) File.file))
+(defmacro is-folder [path] `(= (File.kind %(a-path path) true) File.folder))
+(defmacro is-link [path] `(= (File.kind %(a-path path) false) File.link))
+(defmacro is-program [path] `(File.can-run %(a-path path)))
+(defmacro size-of [path] `(File.size %(a-path path)))     ; -1 if there is nothing
+(defmacro time-of [path] `(File.time %(a-path path)))     ; when it was last written: -1 if there is nothing
+(defmacro whole-path [path] `(Maybe.or (File.whole-path %(a-path path)) (String.of "")))
+
+(defmacro read-text [path] `(Script.read %(a-path path)))
+(defmacro write-text [path text] `(let [path %(a-path path)] (Script.check (File.write path %text) "write" path)))
+(defmacro copy-file [from to] `(let [to %(a-path to)] (Script.check (File.copy %(a-path from) to) "copy a file to" to)))
+(defmacro copy-folder [from to] `(let [to %(a-path to)] (Script.check (Folder.copy %(a-path from) to) "copy a folder to" to)))
+(defmacro move [from to] `(let [to %(a-path to)] (Script.check (Script.move %(a-path from) to) "move to" to)))
+(defmacro remove [path] `(let [path %(a-path path)] (Script.check (File.remove path) "remove" path)))
+(defmacro make-folder [path] `(let [path %(a-path path)] (Script.check (Folder.make path) "make the folder" path)))
+(defmacro link-to [target path] `(let [path %(a-path path)] (Script.check (File.link-to %(a-path target) path) "make the link" path)))
+(defmacro touch [path] `(let [path %(a-path path)] (Script.check (File.touch path) "write" path)))
+(defmacro list-folder [path] `(Script.list %(a-path path)))
+(defmacro files-like [pattern] `(Folder.like %(a-path pattern)))
+(defmacro files-in [path] `(Folder.files %(a-path path) &(fn [_] false)))
+(defmacro folders-in [path] `(Folder.folders %(a-path path)))
+(defmacro new-folder [:rest in] `(Script.new-folder %(if (empty? in) '&(String.of "") (a-path (car in)))))
+(defmacro temp-folder [:rest in] `(Script.temp-folder %(if (empty? in) '&(String.of "") (a-path (car in)))))
+
+(defmacro go-to [path] `(let [path %(a-path path)] (Script.check (Folder.enter path) "go to" path)))
+; (in-folder "build" body): body with that as the folder that the script works in.
+(defmacro in-folder [path body] `(let [change (Script.to-folder %(a-path path))] %body))
+
+; (env "HOME"): a variable of the environment, or "". With something behind it, that if it is empty or not there.
+(defmacro env [name :rest other] `(Script.variable %name %(str-ref (if (empty? other) "" (car other)))))
+; (set-env "CC" "clang"), for this script and what it starts from now on. "" takes it away.
+(defmacro set-env [name value] `(Script.set-variable %name %(a-path value)))
+; (with-env ["CC" "clang" "V" 1] body): only for body.
+(defmacro with-env [pairs body]
+  (if (empty? pairs) body
+    `(let [change (Script.to-variable %(nth pairs 0) %(a-path (nth pairs 1)))] (with-env [%@(cdr (cdr pairs))] %body))))
+
+; (with-output "log.txt" body): what body and the programs that it runs write to stdout and stderr goes to that file.
+(defmacro with-output [path body]
+  `(let [out (Script.to-stream 1 (Script.new-file %(a-path path))) err (Script.to-stream 2 (cmd-above 1))] %body))
+; (all-to-stderr body): what goes to stdout in body goes to stderr, for a script whose own output is an answer.
+(defmacro all-to-stderr [body] `(let [out (Script.to-stream 1 (cmd-above 2))] %body))
+; (quietly body): nobody sees any of that.
+(defmacro quietly [body] `(with-output "/dev/null" %body))
+; (with-input &text body): what body runs gets this to read on stdin.
+(defmacro with-input [text body] `(let [change (Script.to-stream 0 (Script.spool %text))] %body))
+; (with-timeout 30 body): a program that body starts dies of signal 14 after so many seconds.
+(defmacro with-timeout [seconds body] `(let [change (Script.to-timeout %seconds)] %body))
+
+; (must make -j 4): as `run`, but stops the script if it fails, with the same exit code.
+(defmacro must [:rest words] `(Script.must-run (sh %@words)))
+; (output-of git rev-parse HEAD): what it wrote, without the newline at the end. Stops the script if it fails.
+(defmacro output-of [:rest words] `(Script.output-of (sh %@words)))
+; (start godot --headless): run it next to this script. Its process id, for Script.wait and Script.stop.
+(defmacro start [:rest words] `(Script.start (sh %@words)))
+(defmacro has-program [name] `(match (Script.find-program %(a-path name)) (Maybe.Just _) true (Maybe.Nothing) false))

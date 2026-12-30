@@ -235,6 +235,29 @@ leaves `x` as it was. `(println-show &x)`, from the library, prints that text an
   then means that one wherever it is in scope. One at the top level also counts for the files that the
   program includes, so `println-show` uses it as well.
 
+## Str
+
+`(str "carp " n &names)` puts the text of any number of values together, in a new `(Array Byte)`.
+
+```clojure
+(include "std.slarp")
+
+(defn main []
+  (let [name (str "ca" "rp") kilos 7.5 others ["eel" "bream"]]
+    (do (String.print &(str &name \space kilos " kg, " (Array.length &others) " more: " (Array.nth &others 0) "\n"))
+        0)))
+```
+
+```text
+carp 7.5 kg, 2 more: eel
+```
+
+- A C string, an `(Array Byte)` and a `Byte` are text already. They are put in as they are. Any other value is as `show` writes it, also what is in it: `(str [\a])` is
+  `[97]`.
+- Lend it a variable that owns memory, as in `&name`. What a call makes, such as `(Path.name &p)`, can go in as it is.
+- It needs an [allocator](memory.md#your-own-allocator), and nothing else.
+- A program can define its own `str`, as it can `show`. `(String.of ...)` is the same as the built-in `str`, and always means that. The library uses that name.
+
 ## Layout
 
 - A struct is laid out as in C, in the order you wrote. The exception is a [vector](vectors.md): it takes 16 bytes, and starts at a multiple of 8 where C

@@ -44,6 +44,7 @@ Look up
 
 - [Commands](commands.md): every command of `slarp`, exit codes, targets
 - [Library](library.md): every function in `std/`
+- [Scripts](scripts.md): files, folders and other programs, instead of `sh`
 - [Errors](errors.md): every compiler message, its cause and the fix
 
 Change Slarp

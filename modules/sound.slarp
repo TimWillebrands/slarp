@@ -1,0 +1,103 @@
+; Sound in numbers. A sound is an (Array Float64) of samples from -1 to 1, and this file has what you do to a whole one at once.
+;
+;   (Sound.over [i 44100] (Maths.sin (* 0.06 (cast Float64 i))))   ; a second of a tone
+;
+; Functions that take the array itself change it and give it back, so they can go one around the other without copies. It includes
+; Fourier (its spectrum), Filter, and Wav (files). Trusted, as those work in raw memory.
+(include "sound/filter.slarp")
+(include "sound/wav.slarp")
+
+(defmodule Sound
+  ; A new array: what the body gives for each i from 0 up to n.
+  (defmacro over [range body]
+    `(let [n %(nth range 1) out (the (Array Float64) []) i 0]
+       (do (while (< i n) (do (set! out (Array.push-back out (let [%(nth range 0) i] %body))) (set! i (+ i 1)))) out)))
+  ; Every sample x of xs, at place i, becomes what the body gives: (Sound.each [x i xs] body).
+  (defmacro each [names body]
+    `(let [out %(nth names 2) p (Array.unsafe-raw &out) n (Array.length &out) i 0]
+       (do (while (< i n) (do (Pointer.set! p i (let [%(nth names 0) (Pointer.get p i) %(nth names 1) i] %body)) (set! i (+ i 1)))) out)))
+  ; + and * for any number of values, from the left.
+  (defmacro sum [a :rest more] (cond (empty? more) a `(sum (+ %a %(car more)) %@(cdr more))))
+  (defmacro product [a :rest more] (cond (empty? more) a `(product (* %a %(car more)) %@(cdr more))))
+
+  (sig zeros (Fn [Int] (Array Float64)))
+  (defn zeros [n] (over [_ n] 0.0))
+  ; n numbers from a to b, both in it, in equal steps.
+  (sig line (Fn [Int Float64 Float64] (Array Float64)))
+  (defn line [n a b] (let [step (/ (- b a) (cast Float64 (Int.max (- n 1) 1)))] (over [i n] (if (and (= i (- n 1)) (> i 0)) b (+ a (* step (cast Float64 i)))))))
+  ; A hill of n samples: 0 at both ends, and 1 in the middle.
+  (sig hill (Fn [Int] (Array Float64)))
+  (defn hill [n] (if (= n 1) [1.0] (let [by (cast Float64 (- n 1))] (over [i n] (+ 0.5 (* 0.5 (Maths.cos (/ (* Maths.pi (cast Float64 (+ (- 1 n) (* 2 i)))) by))))))))
+
+  (sig scaled (Fn [(Array Float64) Float64] (Array Float64)))
+  (defn scaled [xs by] (each [x _ xs] (* x by)))
+  ; Sample by sample, with one that is as long.
+  (sig times (Fn [(Array Float64) (Ref (Array Float64))] (Array Float64)))
+  (defn times [xs ys] (each [x i xs] (* x @(Array.nth ys i))))
+  ; ys goes in with this gain, from sample `at` on. xs grows if that is needed.
+  (sig mixed (Fn [(Array Float64) Float64 (Ref (Array Float64)) Int] (Array Float64)))
+  (defn mixed [xs gain ys at]
+    (let [out xs n (Array.length ys)]
+      (do (while (< (Array.length &out) (+ at n)) (set! out (Array.push-back out 0.0)))
+          (let [p (Pointer.add (Array.unsafe-raw &out) at) q (Array.unsafe-raw ys)] (for [i 0 n] (Pointer.set! p i (+ (Pointer.get p i) (* (Pointer.get q i) gain)))))
+          out)))
+  ; Each sample becomes the sum of all up to and with it.
+  (sig running (Fn [(Array Float64)] (Array Float64)))
+  (defn running [xs] (let [sum 0.0] (each [x _ xs] (do (set! sum (+ sum x)) sum))))
+
+  (sig total (Fn [(Ref (Array Float64))] Float64))
+  (defn total [xs] (let [sum 0.0] (do (foreach [x xs] (set! sum (+ sum @x))) sum)))
+  (sig mean (Fn [(Ref (Array Float64))] Float64))
+  (defn mean [xs] (/ (total xs) (cast Float64 (Array.length xs))))
+  ; How loud it is: the root of the mean of the squares.
+  (sig rms (Fn [(Ref (Array Float64))] Float64))
+  (defn rms [xs] (let [sum 0.0] (do (foreach [x xs] (set! sum (+ sum (* @x @x)))) (Maths.sqrt (/ sum (cast Float64 (Array.length xs)))))))
+  ; How far its samples lie from their mean, in the same way.
+  (sig spread (Fn [(Ref (Array Float64))] Float64))
+  (defn spread [xs] (let [m (mean xs) sum 0.0] (do (foreach [x xs] (set! sum (+ sum (* (- @x m) (- @x m))))) (Maths.sqrt (/ sum (cast Float64 (Array.length xs)))))))
+  ; The largest without its sign.
+  (sig peak (Fn [(Ref (Array Float64))] Float64))
+  (defn peak [xs] (let [most 0.0] (do (foreach [x xs] (set! most (Maths.max most (Maths.abs @x)))) most)))
+  ; Where the largest is: the first, if there are more.
+  (sig top (Fn [(Ref (Array Float64))] Int))
+  (defn top [xs] (let [best 0] (do (for [i 1 (Array.length xs)] (when (> @(Array.nth xs i) @(Array.nth xs best)) (set! best i))) best)))
+  ; The value that so many percent of them are below, between two if need be. 50 gives the middle one.
+  (sig percentile (Fn [(Ref (Array Float64)) Float64] Float64))
+  (defn percentile [xs percent]
+    (let [all (Array.sort xs (fn [a b] (< @a @b))) at (* (/ percent 100.0) (cast Float64 (- (Array.length &all) 1))) i (Maths.down at) low @(Array.nth &all i)]
+      (if (= (+ i 1) (Array.length &all)) low (Maths.mix low @(Array.nth &all (+ i 1)) (- at (cast Float64 i))))))
+  ; The value at x of the line through the points (xs, ys), with xs going up. Past the ends it is that of the end.
+  (sig at-line (Fn [Float64 (Ref (Array Float64)) (Ref (Array Float64))] Float64))
+  (defn at-line [x xs ys]
+    (let [low 0 high (- (Array.length xs) 1)]
+      (cond (<= x @(Array.nth xs 0)) @(Array.nth ys 0)
+            (>= x @(Array.nth xs high)) @(Array.nth ys high)
+            (do (while (> (- high low) 1) (let [m (/ (+ low high) 2)] (if (<= @(Array.nth xs m) x) (set! low m) (set! high m))))
+                (let [a @(Array.nth ys low) slope (/ (- @(Array.nth ys high) a) (- @(Array.nth xs high) @(Array.nth xs low)))] (+ (* slope (- x @(Array.nth xs low))) a))))))
+  ; The places that are higher than both neighbours. Of a flat top it is the middle.
+  (sig tops (Fn [(Ref (Array Float64))] (Array Int)))
+  (defn tops [xs]
+    (let [i 1 last (- (Array.length xs) 1) out (the (Array Int) [])]
+      (do (while (< i last)
+            (let [x @(Array.nth xs i)]
+              (if (< @(Array.nth xs (- i 1)) x)
+                (let [j (+ i 1)]
+                  (do (while (and (< j last) (= @(Array.nth xs j) x)) (set! j (+ j 1)))
+                      (if (< @(Array.nth xs j) x) (do (set! out (Array.push-back out (/ (+ i (- j 1)) 2))) (set! i j)) (set! i (+ i 1)))))
+                (set! i (+ i 1)))))
+          out)))
+
+  ; Whole numbers for a file of 16 bits, with 1 as 32767.
+  (sig whole (Fn [(Ref (Array Float64))] (Array Int)))
+  (defn whole [xs] (Array.map xs (fn [x] (Maths.round (* @x 32767.0)))))
+  (sig decibels (Fn [Float64] Float64))
+  (defn decibels [x] (* 20.0 (Maths.log10 (Maths.max x 1e-9))))
+  ; How many times as large so many decibels are.
+  (sig gain (Fn [Float64] Float64))
+  (defn gain [decibels] (Maths.pow 10.0 (/ decibels 20.0)))
+  ; The check CRC-32 of a text. A good seed for the noise of a sound: Noise.of of the check of its name.
+  (sig check (Fn [(Ref (Array Byte))] Int))
+  (defn check [s]
+    (let [c 0xFFFFFFFF]
+      (do (foreach [b s] (do (set! c (bit-xor c (cast Int @b))) (for [_ 0 8] (set! c (bit-xor (bit-shift-right c 1) (if (= (bit-and c 1) 1) 0xEDB88320 0))))))
+          (bit-xor c 0xFFFFFFFF)))))

@@ -1,11 +1,11 @@
 # Modules
 
 Slarp code for more than one program, such as ciphers, a network and JSON. The programs in [`apps/`](../apps) and [SlarpOS](../slarpos/README.md)
-share it. Include a file by its path:
+share it. Include a file by its path in this folder:
 
 ```clojure
 (include "std.slarp")
-(include-safe "modules/crypto/sha.slarp")
+(include-safe "crypto/sha.slarp")
 
 (defn main []
   (do (String.print &(Bits.hex &(Sha.of &(String.from-cstr "abc")))) (println "") 0))
@@ -19,9 +19,16 @@ Comments in the file explain its functions. `./slarp look modules/json.slarp 'Js
 | `bits.slarp` | `Bits` | Bytes: numbers with the lowest byte first, copy, compare in a fixed time, hex, base64 |
 | `pile.slarp` | `Pile` | A buffer of a fixed size for a stream: add at the end, take from the start |
 | `queue.slarp` | `Queue` | Messages that wait, in memory of a fixed size. A message that does not fit is lost |
-| `json.slarp` | `Json` | Reads JSON in place, without building values from it. It also writes a text as a JSON string |
+| `json.slarp` | `Json` | Reads JSON in place, or makes a value of it that you can change and write again |
+| `pattern.slarp` | `Pattern` | Finds and replaces patterns in text, as grep does: regular expressions |
+| `xml.slarp` | `Xml` | Reads XML and makes a value of it, to find elements, attributes and text in |
+| `table.slarp` | `Table` | Values that you look up by a text |
 | `png.slarp` | `Png` | Writes a picture of a screen as a PNG |
+| `picture.slarp` | `Picture` | **Trusted.** A picture as a value: draw, scale, blur, blend, and choose fewer colours, all as Pillow does, and read and write PNG and read JPEG. `picture/` has its parts, of which `Flate` (zlib) and `Jpeg` are safe code |
 | `curves.slarp` | `Curves` | Sine, cosine, powers of 2 and which power of 2 something is, for a system without a library for them |
+| `maths.slarp` | `Maths` | **Trusted.** The functions of the maths library of C, such as `sin` and `pow`, and rounding, limits and angles |
+| `random.slarp` | `Random` `Noise` | **Trusted.** Random numbers that come back for the same seed: those of Python's `random`, and those of numpy, with a bell curve |
+| `sound.slarp` | `Sound` `Fourier` `Filter` `Wav` | **Trusted.** Sound as an array of numbers: loudness, peaks and mixing, the spectrum of any length and back, filters and another rate, all as numpy and scipy do, and WAV files. `sound/` has its parts |
 | `adpcm.slarp` | `Adpcm` | Sound in 4 bits a sample, as IMA ADPCM |
 | [`music.slarp`](music.md) | `Music` | Choose phrases and tempo at bar lines and turn a score into timed notes |
 | `unix.slarp` | `Unix` | **Trusted.** Time, random numbers and sockets of macOS and Linux. Not for SlarpOS |
@@ -37,7 +44,7 @@ Comments in the file explain its functions. `./slarp look modules/json.slarp 'Js
 | `net/ip.slarp` | `Ip` | Addresses as text |
 | `net/dns.slarp` | `Dns` | A question for the address of a name, and its answer |
 
-All files except `unix.slarp`, `native.slarp` and `clang.slarp` are [safe code](../docs/safe-code.md), and cannot use the system: your program gives
+All files except those that say **Trusted** are [safe code](../docs/safe-code.md), and cannot use the system: your program gives
 them the time and random numbers, and moves the bytes. So they work the same on SlarpOS, on a Mac and in a test.
 
 The ciphers give the results of the examples in their standards. Nobody else reviewed them, and nobody measured whether they take the same time for each key.

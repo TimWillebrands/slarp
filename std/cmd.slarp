@@ -141,13 +141,33 @@
     (let [copy (cmd-above fd)] (do (os-close fd) copy))
     fd))
 
+; The programs that were started and that nobody waited for yet: who stops can stop these first.
+(def cmd-running (static Int 1000))
+(def cmd-running-count 0)
+
+; os-start, that writes this down. More than 1000 at once also run, but are not in the list.
+(sig cmd-launch (Fn [(Ptr (Ptr Byte)) Int Int Int] Int))
+(defn cmd-launch [words in out err]
+  (let [pid (os-start words in out err cmd-timeout)]
+    (do (when (and (>= pid 0) (< cmd-running-count 1000))
+          (do (Pointer.set! cmd-running cmd-running-count pid) (set! cmd-running-count (+ cmd-running-count 1))))
+        pid)))
+
+(sig cmd-ended (Fn [Int] Unit))
+(defn cmd-ended [pid]
+  (let [i 0]
+    (do (while (and (< i cmd-running-count) (/= (Pointer.get cmd-running i) pid)) (set! i (+ i 1)))
+        (when (< i cmd-running-count)
+          (do (set! cmd-running-count (- cmd-running-count 1))
+              (Pointer.set! cmd-running i (Pointer.get cmd-running cmd-running-count)))))))
+
 ; Start the command with these file descriptors as its stdin, stdout and
 ; stderr. Returns its process id, for cmd-wait. If there is no such program,
 ; it says so there and ends with 127.
 (sig cmd-start (Fn [Int Int Int] Int))
 (defn cmd-start [in out err]
   (do (Pointer.set! cmd-argv cmd-argc (Pointer.get cmd-null 0))
-      (let [pid (os-start cmd-argv in out err cmd-timeout)]
+      (let [pid (cmd-launch cmd-argv in out err)]
         (do (when (< pid 0) (do (os-write 2 "cmd: cannot start another program\n" 34) (os-exit 1)))
             (cmd-reset)
             pid))))
@@ -157,10 +177,19 @@
 
 ; Wait for this process, or for any with -1. Returns which one it was, or -1.
 (sig cmd-wait-pid (Fn [Int] Int))
-(defn cmd-wait-pid [pid]
-  (let [done (cmd-int (os-waitpid pid cmd-status 0))
+(defn cmd-wait-pid [pid] (cmd-look pid 0))
+
+; The same, but 0 if it has not ended yet: this does not wait.
+(sig cmd-poll-pid (Fn [Int] Int))
+(defn cmd-poll-pid [pid] (cmd-look pid 1))
+
+(sig cmd-look (Fn [Int Int] Int))
+(defn cmd-look [pid how]
+  (let [done (cmd-int (os-waitpid pid cmd-status how))
         signal (mod (Byte.to-int (Pointer.get cmd-status 0)) 128)]
-    (do (set! cmd-code (if (= signal 0) (Byte.to-int (Pointer.get cmd-status 1)) (+ 128 signal)))
+    (do (when (/= done 0)
+          (do (set! cmd-code (if (= signal 0) (Byte.to-int (Pointer.get cmd-status 1)) (+ 128 signal)))
+              (cmd-ended done)))
         done)))
 
 ; Wait for this process. Returns its exit code, or 128 and the signal it died of.

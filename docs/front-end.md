@@ -139,6 +139,8 @@ until there are no new ones. A program without `show` has none of this in its IR
   another one. If types could ever define their own `show`, that would go here.
 - `show` is not a reserved name, unlike the other built-in forms. `classify` only sees it in a program that
   defines no `show`, `ns-classify` treats it as any other name, and a local comes first.
+- `(str a b ...)` is a form of its own, `f-text`, in the same file. It adds text as it is, and calls `.show<t>` for the rest. `String.of` is the same
+  form under a name that is reserved, for the library. `(String.word "ls" ls)` is what `sh` makes of a name: its text, and an error if that is a local.
 - `show` works out the digits of a float exactly, in integers of 1152 bits, without a table of
   powers or a C function. The code for this is only in programs that show a float.
 
@@ -212,7 +214,8 @@ the C functions that it calls.
 The compiler allocates no memory while it runs. All its tables have a fixed size, and
 `check-room` stops the compiler when one is full. A limit is a `def` whose name starts with `max-`, right above its tables.
 To raise it, change both that number and the size of each table below it. The back end has its own tables, in `src/native/`. If one of those is full, the message is
-`too much of something in this program`.
+`too much of something in this program`. A table that is empty again at every
+function has `check-function` instead: `this function is too large, split it in two:` with the name of the function.
 
 These are the main ones. The source has the others.
 

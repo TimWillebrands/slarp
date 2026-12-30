@@ -91,6 +91,9 @@ handler has to find the numbers in the registers, which are laid out differently
 | `wasm` | An allocator that lets the memory grow. The host supplies the rest |
 | `pi4` | Nothing but `wide` |
 | `stopped` | For macOS, Linux and Windows: the message when a check stops the program |
+| `kernel`, `kernel-x64` | How a program calls the kernel of Linux, on each processor, with the numbers of the calls |
+| `linux-files`, `macos-files`, `windows-folders` | `os_list` and `os_about` |
+| `entries` | What those of Linux and macOS share: adding names to a list |
 | `unix-calls` | The calls that `stopped` and `start` need, for programs that use the C library of macOS or Linux |
 | `c`, `memory`, `wide` | What the others share: C functions that need no system, an allocator, and the large numbers that `show` of a float counts in |
 
@@ -107,6 +110,9 @@ on which system they run:
 | `os_start` | Starts another program with the given words, files and time limit. Use `waitpid` to see how it ended |
 | `os_again` | Starts another process of this program, for a test or the warnings of `check`: see [Diagnostics](diagnostics.md#eval-and-test) |
 | `os_run` | Replaces this process by the program in an open file, for a script |
+| `os_list` | The names in a folder, each with a 0 behind it, in memory of a given size. How many bytes that takes, or -1 |
+| `os_about` | Of a path: what it is (0 nothing, 1 a file, 2 a folder, 3 a link, 4 something else), its size, when it was written and its mode |
+| `os_processors` | How many processors the program may use |
 
 ## Windows
 

@@ -1238,14 +1238,14 @@ Also without inference.
 ## show: so does one in a module
 
 ```diff
--(if (sym-is s "show") f-call (classify s))
+-(if (or (sym-is s "show") (sym-is s "str")) f-call (classify s))
 +(classify s)
 ```
 
 ## show: so does a local
 
 ```diff
--(if (and (= (form-of s) f-show) (>= (ienv-lookup s) 0)) f-call (form-of s))
+-(if (and (gives-way s) (>= (ienv-lookup s) 0)) f-call (form-of s))
 +(form-of s)
 ```
 
@@ -1261,7 +1261,7 @@ Also without inference.
 ## show: a closure captures that local
 
 ```diff
--(and (/= (form-of s) f-member) (/= (form-of s) f-show))
+-(and (/= (form-of s) f-member) (not (gives-way s)))
 +(/= (form-of s) f-member)
 ```
 
@@ -2222,6 +2222,34 @@ Also without inference.
 -    (do (when (/= (kind x) k-str) (dy-bad n))
 -        (error-begin mx-line)
 +    (do (error-begin mx-line)
+```
+
+## macro: a hexadecimal number as it is written
+
+```diff
+-          (written (new-node k-int x line) start))))
++          (new-node k-int x line))))
+```
+
+## macro: the minus of a number as it is written
+
+```diff
+-(if neg (- start 1) start)
++start
+```
+
+## macro: a number that was calculated has no place in the source
+
+```diff
+-              (if (= start 0) (text-int (value v)) ; a macro calculated it
++              (if (= start -1) (text-int (value v)) ; a macro calculated it
+```
+
+## macro: a decimal is a number too
+
+```diff
+-(or (= (kind x) k-int) (= (kind x) k-number))
++(= (kind x) k-int)
 ```
 
 ## macro: no such name
@@ -3832,7 +3860,7 @@ Also without inference.
 ## safe: define show
 
 ```diff
--                                (when (sym-is q "show") (not-safe (line-of f) q))
+-                                (when (or (sym-is q "show") (sym-is q "str")) (not-safe (line-of f) q))
 ```
 
 ## show: what is private in a sealed module stays in
@@ -3840,6 +3868,34 @@ Also without inference.
 ```diff
 -              (and (is-data t) (is-closed t))
 +              false
+```
+
+## str: a variable has to be lent
+
+```diff
+-          (do (when (= (kind a) k-sym) (die-part n "str needs a reference, got " t a ty-ref))
++          (do
+```
+
+## str: a program can have its own
+
+```diff
+-(and (sym-is s "str") (= (Pointer.get sym-kind s) g-none))
++(sym-is s "str")
+```
+
+## str: but not String.of
+
+```diff
+-(and (= (form-of s) f-text) (sym-is s "str"))
++(= (form-of s) f-text)
+```
+
+## sh: a word that is a variable
+
+```diff
+-(and (= (kind name) k-sym) (>= (ns-bound-at name) 0))
++false
 ```
 
 ## show: only if the module is sealed
@@ -3891,22 +3947,29 @@ Also without inference.
 ## outside: may print-float
 
 ```diff
--(or (sym-is s "print-float") (sym-is s "String.print"))
-+(sym-is s "String.print")
+-(or (sym-is s "print-float") (sym-is s "panic"))
++(sym-is s "panic")
 ```
 
 ## outside: may String.print
 
 ```diff
--(or (sym-is s "print-float") (sym-is s "String.print"))
-+(sym-is s "print-float")
+-(or (sym-is s "String.print") (sym-is s "String.eprint"))
++(sym-is s "String.eprint")
+```
+
+## outside: may String.eprint
+
+```diff
+-(or (sym-is s "String.print") (sym-is s "String.eprint"))
++(sym-is s "String.print")
 ```
 
 ## outside: may panic
 
 ```diff
--(or (or (sym-is s "print-float") (sym-is s "String.print")) (sym-is s "panic"))
-+(or (sym-is s "print-float") (sym-is s "String.print"))
+-(or (sym-is s "print-float") (sym-is s "panic"))
++(sym-is s "print-float")
 ```
 
 ## outside: call cmd-reset

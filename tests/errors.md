@@ -1091,7 +1091,7 @@ x.slarp:6: error: moved in a loop: xs
 x.slarp:5: error: used after move: xs
   in: (Array.length &xs)
   moved into the fn at x.slarp:4: (fn [] (Array.length &xs))
-  fix: give the fn a copy: (let [c @&xs] (fn ...)), with c in it for xs
+  fix: lend it to the fn: (let [c &xs] (fn ...)), with c in it for &xs. If the fn stays longer, give it a copy: @&xs
 ```
 
 ```clojure
@@ -1451,7 +1451,7 @@ x.slarp:4: error: reference outlives the value it borrows
 x.slarp:7: error: still borrowed: xs
   in: (fn [] (Array.length &xs))
   borrowed by r, at x.slarp:6: &xs
-  fix: give the fn a copy: (let [c @&xs] (fn ...)), with c in it for xs
+  fix: lend it to the fn: (let [c &xs] (fn ...)), with c in it for &xs. If the fn stays longer, give it a copy: @&xs
 ```
 
 A closure that is returned cannot have a reference, but it can have a copy.
@@ -1470,7 +1470,7 @@ A closure that is returned cannot have a reference, but it can have a copy.
 x.slarp:6: error: used after move: xs
   in: (eat xs)
   moved into the fn at x.slarp:5: (fn [] (Array.length &xs))
-  fix: give the fn a copy: (let [c @&xs] (fn ...)), with c in it for xs
+  fix: lend it to the fn: (let [c &xs] (fn ...)), with c in it for &xs. If the fn stays longer, give it a copy: @&xs
 slarp: there may be errors in more functions than these
 ```
 
@@ -4234,7 +4234,7 @@ type, so each that does has its own.
 ```text
 std/core.slarp:198: error: cannot copy File, as File has a drop function, in Array.filter (Fn [(Ref (Array File)) (Fn [(Ref File)] Bool)] (Array File)) from x.slarp:6
 std/core.slarp:198: error: cannot copy File, as File has a drop function, in Array.filter (Fn [(Ref (Array File)) (Fn [(Ref File)] Bool)] (Array File)) from x.slarp:8
-std/core.slarp:216: error: cannot copy Sock, as Sock has a drop function, in Array.sort (Fn [(Ref (Array Sock)) (Fn [(Ref Sock) (Ref Sock)] Bool)] (Array Sock)) from x.slarp:14
+std/core.slarp:241: error: cannot copy Sock, as Sock has a drop function, in Array.sort (Fn [(Ref (Array Sock)) (Fn [(Ref Sock) (Ref Sock)] Bool)] (Array Sock)) from x.slarp:14
 x.slarp:15: error: unknown function: nope
   in: (nope)
 ```
@@ -6269,7 +6269,7 @@ What is wrong for every type is tried with numbers. A warning does not stop the 
 x.slarp:3: warning: used after move: f, in twice (Fn [(Fn [Int] Int) Int] (Array Int)), which its sig allows
   in: (f y)
   moved into the fn at x.slarp:3: (fn [y] (f y))
-  fix: give the fn a copy: (let [c @&f] (fn ...)), with c in it for f
+  fix: lend it to the fn: (let [c &f] (fn ...)), with c in it for &f. If the fn stays longer, give it a copy: @&f
 x.slarp:7: warning: used after move: x, in both (Fn [(Fn [Int] Int)] (Array (Fn [Int] Int))), which its sig allows
   in: (defn both [x] [x x])
   moved at x.slarp:7: (defn both [x] [x x])
@@ -6506,6 +6506,46 @@ ___
 | `(defn main [] (Array.length &(show 1 2)))` | `wrong number of arguments: show` |
 | `(defn main [] (Array.length &(show [])))` | `cannot infer type, use the` |
 | `(defn main [] (Array.length &(Array.map &[1] show)))` | `unbound symbol: show` |
+
+In a command a name is a text, so it cannot be a variable too.
+
+```clojure
+(include "std/std.slarp") (include "std/process.slarp")
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn main [] (run echo file))` | accepted |
+| `(defn main [] (let [file "x"] (run echo file)))` | `a word, and also a variable: file` |
+| `(defn f [file] (run echo -n file)) (defn main [] (f 1))` | `a word, and also a variable: file` |
+| `(defn main [] (let [file "x" f (fn [] (run echo file))] (f)))` | `a word, and also a variable: file` |
+| `(defn main [] (let [file "x"] (run echo "file" [file] file.txt)))` | accepted |
+| `(defn file [] 1) (defn main [] (run echo file))` | accepted |
+| `(defn main [] (run ./file ../a .b file.))` | accepted |
+| `(defn main [] (do (let [file 1] file) (run echo file)))` | accepted |
+
+`str` takes any number of those, and lets go of what a call made for it.
+
+```clojure
+(include "std/std.slarp") (deftype S [xs (Array Int)])
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn main [] (Array.length &(str)))` | accepted |
+| `(defn main [] (Array.length &(str 1 "a" [1] (S.init [1]))))` | accepted |
+| `(defn main [] (let [xs [1]] (Array.length &(str 1 &xs &xs))))` | accepted |
+| `(defn main [] (let [xs [1]] (Array.length &(str 1 xs))))` | `str needs a reference, got (Array Int)` |
+| `(defn main [] (let [s (S.init [1])] (Array.length &(str s))))` | `str needs a reference, got S` |
+| `(defn main [] (let [xs [1] s (str &xs)] (+ (Array.length &xs) (Array.length &s))))` | accepted |
+| `(defn main [] (Array.length (str 1)))` | `expected a reference, got (Array Byte)` |
+| `(defn str [n] (+ n 1)) (defn main [] (str 1))` | accepted |
+| `(defn str [n] (+ n 1)) (defn main [] (Array.length &(String.of 1 2)))` | accepted |
+| `(defn main [] (let [str (fn [n] (+ n 1))] (str 1)))` | accepted |
+| `(defn main [] (let [text str] 0))` | `unbound symbol: str` |
+| `(defn main [] (let [String.of 1] (Array.length &(String.of 1))))` | accepted |
 
 The text that `show` gives is an array.
 
@@ -7714,7 +7754,7 @@ ___
 | `(defn f [] (sh ls))` | accepted |
 | `(defn f [] (Result.Err (System.Problem.Failed 1)))` | accepted |
 | `(defn f [] (do (print "a") (println "b") (eprint "c") (print-int 1) (print-uint 1u64) (print-float 1.5) (println-show 1)))` | accepted |
-| `(defn f [] (do (String.print &[\a]) (assert true "no") (panic "no")))` | accepted |
+| `(defn f [] (do (String.print &[\a]) (String.eprint &[\a]) (assert true "no") (panic "no")))` | accepted |
 | `(defn f [] (let [g read-file] (g "x")))` | `not allowed in safe code: read-file` |
 | `(defn f [] (Array.map &["x"] (fn [p] (read-file @p))))` | `not allowed in safe code: read-file` |
 | `(defmodule Mine (deftype T [n Int]) (implement drop T erase))` | `not allowed in safe code: erase` |
@@ -8944,6 +8984,12 @@ ___
 | --- | --- |
 | `(defn main [] (do (for [i 0] ()) 0))` | `for needs [name from to]` |
 | `(defn main [] (do (foreach x ()) 0))` | `foreach needs [name &array]` |
+| `(defn main [] (do (each-row [a b] [[1]] ()) 0))` | `each-row needs a value for each name in every row` |
+| `(defn main [] (do (each-row [a] [[1 2]] ()) 0))` | `each-row needs a value for each name in every row` |
+| `(defn main [] (do (each-row a [[1 2]] ()) 0))` | `each-row needs [name ...] [[value ...] ...]` |
+| `(defn main [] (do (each-row [a b] [[1 "x"] [2.5 3]] ()) 0))` | accepted |
+| `(defmacro f [:rest more] (value-named 'a more 0)) (defn main [] (f a))` | `a name needs a value behind it` |
+| `(defmacro f [:rest more] (length (values-not-named more '(a)))) (defn main [] (f b))` | `a name needs a value behind it` |
 | `(defn unless [] 1)` | `already defined: unless` |
 | `(defn main [] (-> 1 ()))` | `-> needs a function in every step` |
 | `(defn main [] (Result.or (try [x] (Result.Ok 1)) 0))` | `try needs [name result ...]` |

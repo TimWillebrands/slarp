@@ -225,11 +225,12 @@ start the file with this line:
 a script
 ```
 
-Then `chmod +x hello.slarp` and `./hello.slarp`.
+Then `chmod +x hello.slarp` and `./hello.slarp`. [Scripts](scripts.md) is about programs that work with files and with other programs.
 
 ## Where to go next
 
 - Writing Slarp: keep the [cheat sheet](cheatsheet.md) open.
+- Writing a script: read [Scripts](scripts.md).
 - Looking for a command or an option: see [Commands](commands.md).
 - Stuck on a message: look it up in [Errors](errors.md).
 - Running code that you do not trust: read [Safe code](safe-code.md).
