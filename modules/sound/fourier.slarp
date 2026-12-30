@@ -1,0 +1,228 @@
+; The spectrum of a sound, and the sound of a spectrum, for any length: a fast Fourier transform.
+;
+;   (let [s (Fourier.spectrum &xs 1024)]    ; 513 frequencies: re im re im ..., the first is the mean times 1024
+;     (Fourier.back &s 1024))               ; xs again
+;
+; Lengths that are a product of 2, 3, 5 and 7 are the quickest. The tables of a length are kept for the next call. Trusted: it
+; works in raw memory.
+(include "../maths.slarp")
+
+(defmodule Fourier
+  (private room release most lengths tables count table circle twist fourier! smooth other! complex! part)
+
+  (sig room (Fn [Int] (Ptr Float64)))
+  (defn room [n] (Pointer.at Float64 (Pointer.address (alloc (* 8 (Int.max n 1))))))
+  (sig release (Fn [(Ptr Float64)] Unit))
+  (defn release [p] (dealloc (Pointer.at Byte (Pointer.address p))))
+
+  ; The tables that are kept, by length. That of a twist has its length below 0.
+  (def most 64)
+  (def lengths (static Int 64))
+  (def tables (static (Ptr Float64) 64))
+  (def count 0)
+  (sig table (Fn [Int (Fn [Int] (Ptr Float64))] (Ptr Float64)))
+  (defn table [n make]
+    (let [i 0]
+      (do (while (and (< i count) (/= (Pointer.get lengths i) n)) (set! i (+ i 1)))
+          (when (= i most) (do (for [k 0 most] (release (Pointer.get tables k))) (set! count 0) (set! i 0)))
+          (when (= i count) (do (Pointer.set! lengths i n) (Pointer.set! tables i (make (Int.abs n))) (set! count (+ count 1))))
+          (Pointer.get tables i))))
+  ; Cosine and sine of k/n of a turn, for each k below n.
+  (sig circle (Fn [Int] (Ptr Float64)))
+  (defn circle [n]
+    (let [p (room (* 2 n)) by (cast Float64 n)]
+      (do (for [k 0 n]
+            (let [x (/ (* Maths.tau (cast Float64 k)) by)] (do (Pointer.set! p (* 2 k) (Maths.cos x)) (Pointer.set! p (+ (* 2 k) 1) (Maths.sin x)))))
+          p)))
+  ; The same of (8k + 1) / 16n of a turn, for each k below n/2.
+  (sig twist (Fn [Int] (Ptr Float64)))
+  (defn twist [n]
+    (let [p (room n) by (cast Float64 (* 8 n))]
+      (do (for [k 0 (/ n 2)]
+            (let [x (/ (* Maths.pi (cast Float64 (+ (* 8 k) 1))) by)] (do (Pointer.set! p (* 2 k) (Maths.cos x)) (Pointer.set! p (+ (* 2 k) 1) (Maths.sin x)))))
+          p)))
+
+  ; The transform of n complex numbers at x, n a product of small numbers. It goes from x to y and back in steps of 4, 2, 3 and so on,
+  ; and gives where the answer is. `turn` is the circle of n.
+  (sig fourier! (Fn [(Ptr Float64) (Ptr Float64) Int (Ptr Float64)] (Ptr Float64)))
+  (defn fourier! [x y n turn]
+    (let [from x to y left n s 1]
+      (do (while (> left 1)
+            (let [p (cond (= (mod left 4) 0) 4 (= (mod left 2) 0) 2 (let [d 3] (do (while (/= (mod left d) 0) (set! d (+ d 2))) d))) m (/ left p)]
+              (do (for [q 0 m]
+                    (if (= p 4)
+                      (let [t1 (Pointer.add turn (* 2 (* q s))) t2 (Pointer.add turn (* 4 (* q s))) t3 (Pointer.add turn (* 6 (* q s)))
+                            c1 (Pointer.get t1 0) z1 (Pointer.get t1 1) c2 (Pointer.get t2 0) z2 (Pointer.get t2 1) c3 (Pointer.get t3 0) z3 (Pointer.get t3 1)
+                            gap (* 2 (* s m)) wide (* 2 s) a (Pointer.add from (* wide q)) a1 (Pointer.add a gap) a2 (Pointer.add a1 gap) a3 (Pointer.add a2 gap)
+                            b (Pointer.add to (* wide (* 4 q))) b1 (Pointer.add b wide) b2 (Pointer.add b1 wide) b3 (Pointer.add b2 wide) i 0]
+                        (while (< i wide)
+                          (let [j (+ i 1) ar (Pointer.get a i) ai (Pointer.get a j) br (Pointer.get a1 i) bi (Pointer.get a1 j)
+                                cr (Pointer.get a2 i) ci (Pointer.get a2 j) dr (Pointer.get a3 i) di (Pointer.get a3 j)
+                                er (+ ar cr) ei (+ ai ci) fr (- ar cr) fi (- ai ci) gr (+ br dr) gi (+ bi di) hr (- br dr) hi (- bi di)
+                                pr (+ fr hi) pi (- fi hr) qr (- er gr) qi (- ei gi) rr (- fr hi) ri (+ fi hr)]
+                            (do (Pointer.set! b i (+ er gr)) (Pointer.set! b j (+ ei gi))
+                                (Pointer.set! b1 i (+ (* pr c1) (* pi z1))) (Pointer.set! b1 j (- (* pi c1) (* pr z1)))
+                                (Pointer.set! b2 i (+ (* qr c2) (* qi z2))) (Pointer.set! b2 j (- (* qi c2) (* qr z2)))
+                                (Pointer.set! b3 i (+ (* rr c3) (* ri z3))) (Pointer.set! b3 j (- (* ri c3) (* rr z3)))
+                                (set! i (+ i 2))))))
+                      (for [k 0 p]
+                        (let [w (Pointer.add turn (* 2 (* (* q k) s))) c (Pointer.get w 0) z (Pointer.get w 1)]
+                          (for [j 0 s]
+                            (let [re 0.0 im 0.0 at (* 2 (+ j (* s (+ (* p q) k)))) step (* k (/ n p)) turned 0]
+                              (do (for [a 0 p]
+                                    (let [v (Pointer.add turn (* 2 turned)) f (Pointer.add from (* 2 (+ j (* s (+ q (* m a))))))
+                                          vr (Pointer.get v 0) vi (Pointer.get v 1) fr (Pointer.get f 0) fi (Pointer.get f 1)]
+                                      (do (set! re (+ re (+ (* fr vr) (* fi vi)))) (set! im (+ im (- (* fi vr) (* fr vi))))
+                                          (set! turned (+ turned step)) (when (>= turned n) (set! turned (- turned n))))))
+                                  (Pointer.set! to at (+ (* re c) (* im z)))
+                                  (Pointer.set! to (+ at 1) (- (* im c) (* re z))))))))))
+                  (let [other from] (do (set! from to) (set! to other)))
+                  (set! left m) (set! s (* s p)))))
+          from)))
+
+  ; Is n a product of numbers below 32?
+  (sig smooth (Fn [Int] Bool))
+  (defn smooth [n] (let [m n] (do (for [p 2 32] (while (= (mod m p) 0) (set! m (/ m p)))) (= m 1))))
+
+  ; For any other n: as a convolution, of a length that is a power of 2 (Bluestein).
+  (sig other! (Fn [(Ptr Float64) Int] Unit))
+  (defn other! [x n]
+    (let [m 1]
+      (do (while (< m (* 2 n)) (set! m (* m 2)))
+          (let [w (room (* 2 n)) a (room (* 2 m)) b (room (* 2 m)) work (room (* 2 m)) turn (table m circle)]
+            (do (for [k 0 n]                                             ; the angle of k k / 2n
+                  (let [z (/ (* Maths.pi (cast Float64 (mod (* k k) (* 2 n)))) (cast Float64 n))]
+                    (do (Pointer.set! w (* 2 k) (Maths.cos z)) (Pointer.set! w (+ (* 2 k) 1) (Maths.sin z)))))
+                (for [k 0 (* 2 m)] (do (Pointer.set! a k 0.0) (Pointer.set! b k 0.0)))
+                (for [k 0 n]
+                  (let [i (* 2 k) c (Pointer.get w i) z (Pointer.get w (+ i 1)) re (Pointer.get x i) im (Pointer.get x (+ i 1)) far (* 2 (mod (- m k) m))]
+                    (do (Pointer.set! a i (+ (* re c) (* im z))) (Pointer.set! a (+ i 1) (- (* im c) (* re z)))
+                        (Pointer.set! b i c) (Pointer.set! b (+ i 1) z) (Pointer.set! b far c) (Pointer.set! b (+ far 1) z))))
+                (let [f (fourier! a work m turn) other (if (Pointer.eq f a) work a) g (room (* 2 m)) h (fourier! b g m turn)]
+                  (do (for [k 0 m]                                       ; their product, mirrored for the way back
+                        (let [i (* 2 k) j (+ i 1) re (Pointer.get f i) im (Pointer.get f j) c (Pointer.get h i) z (Pointer.get h j)]
+                          (do (Pointer.set! f i (- (* re c) (* im z))) (Pointer.set! f j (- 0.0 (+ (* re z) (* im c)))))))
+                      (let [y (fourier! f other m turn) by (/ 1.0 (cast Float64 m))]
+                        (for [k 0 n]
+                          (let [i (* 2 k) c (Pointer.get w i) z (Pointer.get w (+ i 1)) re (* by (Pointer.get y i)) im (* by (- 0.0 (Pointer.get y (+ i 1))))]
+                            (do (Pointer.set! x i (+ (* re c) (* im z))) (Pointer.set! x (+ i 1) (- (* im c) (* re z)))))))
+                      (release g)))
+                (release w) (release a) (release b) (release work))))))
+
+  ; n complex numbers, in place.
+  (sig complex! (Fn [(Ptr Float64) Int] Unit))
+  (defn complex! [x n]
+    (if (smooth n)
+      (let [y (room (* 2 n)) f (fourier! x y n (table n circle))]
+        (do (unless (Pointer.eq f x) (for [i 0 (* 2 n)] (Pointer.set! x i (Pointer.get f i)))) (release y)))
+      (other! x n)))
+
+  ; Of the first n samples of xs, with zeros behind them if there are not so many: the frequencies 0 to n/2, each as two numbers.
+  (sig spectrum (Fn [(Ref (Array Float64)) Int] (Array Float64)))
+  (defn spectrum [xs n]
+    (let [have (Int.min n (Array.length xs)) from (Array.unsafe-raw xs) even (= (mod n 2) 0) h (if even (/ n 2) n)
+          a (room (* 2 h)) bins (+ (/ n 2) 1) out (room (* 2 bins))]
+      (do (if even
+            (do (for [i 0 have] (Pointer.set! a i (Pointer.get from i))) (for [i have n] (Pointer.set! a i 0.0)))
+            (for [i 0 n] (do (Pointer.set! a (* 2 i) (if (< i have) (Pointer.get from i) 0.0)) (Pointer.set! a (+ (* 2 i) 1) 0.0))))
+          (complex! a h)
+          (if (not even) (for [i 0 (* 2 bins)] (Pointer.set! out i (Pointer.get a i)))
+            (let [t (table n circle)]                                   ; the even and the odd samples went as one
+              (for [k 0 bins]
+                (let [p (* 2 (mod k h)) q (* 2 (mod (- h k) h)) zr (Pointer.get a p) zi (Pointer.get a (+ p 1)) yr (Pointer.get a q) yi (- 0.0 (Pointer.get a (+ q 1)))
+                      er (* 0.5 (+ zr yr)) ei (* 0.5 (+ zi yi)) or (* 0.5 (- zi yi)) oi (* 0.5 (- yr zr))
+                      c (Pointer.get t (* 2 k)) s (Pointer.get t (+ (* 2 k) 1))]
+                  (do (Pointer.set! out (* 2 k) (+ er (+ (* c or) (* s oi)))) (Pointer.set! out (+ (* 2 k) 1) (+ ei (- (* c oi) (* s or)))))))))
+          (let [made (Array.append-raw [] out (* 2 bins))] (do (release a) (release out) made)))))
+
+  ; What is at this place, or 0 after the end.
+  (sig part (Fn [(Ref (Array Float64)) Int] Float64))
+  (defn part [xs i] (if (< i (Array.length xs)) @(Array.nth xs i) 0.0))
+  ; The n samples that have this spectrum.
+  (sig back (Fn [(Ref (Array Float64)) Int] (Array Float64)))
+  (defn back [s n]
+    (let [even (= (mod n 2) 0) h (if even (/ n 2) n) a (room (* 2 h)) out (room n) by (/ 1.0 (cast Float64 h))]
+      (do (if even
+            (let [t (table n circle)]
+              (for [k 0 h]
+                (let [j (- h k) xr (part s (* 2 k)) xi (if (= k 0) 0.0 (part s (+ (* 2 k) 1))) yr (part s (* 2 j)) yi (if (= k 0) 0.0 (- 0.0 (part s (+ (* 2 j) 1))))
+                      er (* 0.5 (+ xr yr)) ei (* 0.5 (+ xi yi)) dr (* 0.5 (- xr yr)) di (* 0.5 (- xi yi)) c (Pointer.get t (* 2 k)) z (Pointer.get t (+ (* 2 k) 1))
+                      or (- (* dr c) (* di z)) oi (+ (* dr z) (* di c))]
+                  (do (Pointer.set! a (* 2 k) (- er oi)) (Pointer.set! a (+ (* 2 k) 1) (- 0.0 (+ ei or)))))))
+            (for [k 0 n]                                                 ; the second half is the first in a mirror
+              (let [mirror (> k (/ n 2)) j (* 2 (if mirror (- n k) k)) im (if (= k 0) 0.0 (part s (+ j 1)))]
+                (do (Pointer.set! a (* 2 k) (part s j)) (Pointer.set! a (+ (* 2 k) 1) (if mirror im (- 0.0 im)))))))
+          (complex! a h)
+          (if even
+            (for [i 0 h] (do (Pointer.set! out (* 2 i) (* by (Pointer.get a (* 2 i)))) (Pointer.set! out (+ (* 2 i) 1) (- 0.0 (* by (Pointer.get a (+ (* 2 i) 1)))))))
+            (for [i 0 n] (Pointer.set! out i (* by (Pointer.get a (* 2 i))))))
+          (let [made (Array.append-raw [] out n)] (do (release a) (release out) made)))))
+
+  ; Which frequency, in Hz, is at place k of a spectrum of n samples.
+  (sig frequency (Fn [Int Int Float64] Float64))
+  (defn frequency [k n hz] (/ (* (cast Float64 k) hz) (cast Float64 n)))
+  ; How strong each frequency is: its size, squared.
+  (sig power (Fn [(Ref (Array Float64))] (Array Float64)))
+  (defn power [s]
+    (let [p (Array.unsafe-raw s) n (/ (Array.length s) 2) out (the (Array Float64) [])]
+      (do (for [k 0 n] (let [re (Pointer.get p (* 2 k)) im (Pointer.get p (+ (* 2 k) 1))] (set! out (Array.push-back out (+ (* re re) (* im im)))))) out)))
+  ; Every frequency k times number k.
+  (sig scaled (Fn [(Array Float64) (Ref (Array Float64))] (Array Float64)))
+  (defn scaled [s by]
+    (let [out s p (Array.unsafe-raw &out)]
+      (do (for [k 0 (/ (Array.length &out) 2)]
+            (let [x @(Array.nth by k)] (do (Pointer.set! p (* 2 k) (* x (Pointer.get p (* 2 k)))) (Pointer.set! p (+ (* 2 k) 1) (* x (Pointer.get p (+ (* 2 k) 1)))))))
+          out)))
+
+  ; The smallest product of 2, 3 and 5 that is at least n.
+  (sig fast-size (Fn [Int] Int))
+  (defn fast-size [n]
+    (let [best 1 five 1]
+      (do (while (< best n) (set! best (* best 2)))
+          (while (< five best)
+            (let [three five]
+              (do (while (< three best)
+                    (let [m three] (do (while (< m n) (set! m (* m 2))) (when (< m best) (set! best m)) (set! three (* three 3)))))
+                  (set! five (* five 5)))))
+          best)))
+
+  ; The convolution of two sounds: each sample of the one plays the other. As long as both together, less 1.
+  (sig convolved (Fn [(Ref (Array Float64)) (Ref (Array Float64))] (Array Float64)))
+  (defn convolved [xs ys]
+    (let [n (- (+ (Array.length xs) (Array.length ys)) 1) size (* 2 (fast-size (/ (+ n 1) 2))) a (spectrum xs size) b (spectrum ys size) p (Array.unsafe-raw &a) q (Array.unsafe-raw &b)]
+      (do (for [k 0 (+ (/ size 2) 1)]
+            (let [i (* 2 k) j (+ i 1) re (Pointer.get p i) im (Pointer.get p j) c (Pointer.get q i) z (Pointer.get q j)]
+              (do (Pointer.set! p i (- (* re c) (* im z))) (Pointer.set! p j (+ (* re z) (* im c))))))
+          (Array.slice &(back &a size) 0 n))))
+
+  ; The cosine transform of type 4 of n samples, n even, in place. It undoes itself, and keeps the energy.
+  (sig cosines! (Fn [(Ptr Float64) Int] Unit))
+  (defn cosines! [x n]
+    (let [half (/ n 2) t (table (- 0 n) twist) a (room n) by (Maths.sqrt (/ 2.0 (cast Float64 n)))]
+      (do (for [i 0 half]
+            (let [re (Pointer.get x (* 2 i)) im (Pointer.get x (- (- n 1) (* 2 i))) c (Pointer.get t (* 2 i)) z (Pointer.get t (+ (* 2 i) 1))]
+              (do (Pointer.set! a (* 2 i) (+ (* re c) (* im z))) (Pointer.set! a (+ (* 2 i) 1) (- (* im c) (* re z))))))
+          (complex! a half)
+          (for [i 0 half]
+            (let [re (Pointer.get a (* 2 i)) im (Pointer.get a (+ (* 2 i) 1)) c (Pointer.get t (* 2 i)) z (Pointer.get t (+ (* 2 i) 1))]
+              (do (Pointer.set! x (* 2 i) (* by (+ (* re c) (* im z)))) (Pointer.set! x (- (- n 1) (* 2 i)) (* by (- (* re z) (* im c)))))))
+          (release a))))
+
+  ; Goes over a sound in pieces of `size` that lie `step` apart and fade into each other, and changes each in its spectrum.
+  ; `gains` fills in how much of each frequency stays: (fn [piece by] ...), with a piece for every `step` samples of xs.
+  (sig reshaped (Fn [(Ref (Array Float64)) Int Int (Ref (Fn [Int (Ref (Array Float64))] Unit))] (Array Float64)))
+  (defn reshaped [xs size step gains]
+    (let [half (/ size 2) n (Array.length xs) all (+ size (* step (/ (+ n (- step 1)) step))) pieces (+ 1 (/ (- all size) step))
+          fade (Array.map &(Array.range 0 size) (let [by size] (fn [i] (- 0.5 (* 0.5 (Maths.cos (/ (* Maths.tau (cast Float64 @i)) (cast Float64 by)))))))) ; from 0 up and down again
+          whole (room all) weight (room all) piece (Array.map &fade (fn [_] 0.0)) by (Array.map &(Array.range 0 (+ half 1)) (fn [_] 1.0)) out (the (Array Float64) [])]
+      (do (for [i 0 all] (do (Pointer.set! whole i 0.0) (Pointer.set! weight i 0.0)))
+          (for [k 0 pieces]
+            (let [at (* k step)]
+              (do (for [i 0 size] (let [j (- (+ at i) half)] (Array.aset! &piece i (if (and (>= j 0) (< j n)) (* @(Array.nth xs j) @(Array.nth &fade i)) 0.0))))
+                  (gains k &by)
+                  (let [y (back &(scaled (spectrum &piece size) &by) size)]
+                    (for [i 0 size]
+                      (let [f @(Array.nth &fade i) j (+ at i)]
+                        (do (Pointer.set! whole j (+ (Pointer.get whole j) (* f @(Array.nth &y i)))) (Pointer.set! weight j (+ (Pointer.get weight j) (* f f))))))))))
+          (for [i half (+ half n)] (let [w (Pointer.get weight i)] (set! out (Array.push-back out (if (> w 1e-10) (/ (Pointer.get whole i) w) (Pointer.get whole i))))))
+          (release whole) (release weight) out))))

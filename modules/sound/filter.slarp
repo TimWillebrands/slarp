@@ -1,0 +1,110 @@
+; Filters: what lets the low, the high or the middle of a sound through, as scipy makes and runs them.
+;
+;   (Filter.run &(Filter.high 2 30.0 44100.0) xs)     ; xs without what is below 30 Hz
+(include "fourier.slarp")
+
+(defmodule Filter
+  (private section)
+  ; One part of a filter: out = b0 x + b1 x' + b2 x'' - a1 out' - a2 out'', with ' for the sample before.
+  (deftype Part [b0 Float64 b1 Float64 b2 Float64 a1 Float64 a2 Float64])
+
+  ; A part with these two zeros, and poles with this sum and product, that gives 1 at the angle (re im) on the circle.
+  (sig section (Fn [Float64 Float64 Float64 Float64 Float64 Float64] Part))
+  (defn section [zeros around sum product re im]
+    (let [c2 (- (* re re) (* im im)) s2 (* 2.0 (* re im))               ; the angle twice
+          b1 (- 0.0 zeros) b2 around a1 (- 0.0 sum) a2 product
+          tr (+ c2 (+ (* b1 re) b2)) ti (+ s2 (* b1 im)) nr (+ c2 (+ (* a1 re) a2)) ni (+ s2 (* a1 im))
+          k (Maths.sqrt (/ (+ (* nr nr) (* ni ni)) (+ (* tr tr) (* ti ti))))]
+      (Part.init k (* k b1) (* k b2) a1 a2)))
+
+  ; Butterworth: as flat as can be where it lets through. `order` says how steep it is. `kind` is -1 for what is below `low` Hz, 1
+  ; for what is above it, and 0 for what is between low and high.
+  (sig butter (Fn [Int Int Float64 Float64 Float64] (Array Part)))
+  (defn butter [kind order low high hz]
+    (let [warp (fn [f] (* 4.0 (Maths.tan (/ (* Maths.pi f) hz)))) from (warp low) to (if (= kind 0) (warp high) 0.0) out (the (Array Part) [])
+          k 0 middle (* from to) half (/ (- to from) 2.0) turn (* 2.0 (Maths.atan (/ (Maths.sqrt middle) 4.0)))]
+      (do (while (< (* 2 k) order)
+            (let [angle (/ (* Maths.pi (cast Float64 (+ (+ (* 2 k) order) 1))) (cast Float64 (* 2 order))) single (= (+ (* 2 k) 1) order)
+                  pr (if single -1.0 (Maths.cos angle)) pi (if single 0.0 (Maths.sin angle))
+                  ; a pole s becomes (4 + s) / (4 - s): that and its mirror have a sum and a product
+                  sum-of (fn [sr si] (let [d (+ (* (- 4.0 sr) (- 4.0 sr)) (* si si))] (* 2.0 (/ (- 16.0 (+ (* sr sr) (* si si))) d))))
+                  product-of (fn [sr si] (/ (+ (* (+ 4.0 sr) (+ 4.0 sr)) (* si si)) (+ (* (- 4.0 sr) (- 4.0 sr)) (* si si))))]
+              (do (if (/= kind 0)
+                    (let [sr (* pr from) si (if (< kind 0) (* pi from) (* -1.0 (* pi from))) edge (if (< kind 0) -1.0 1.0) at (- 0.0 edge)]
+                      (if single
+                        (let [p (/ (+ 4.0 sr) (- 4.0 sr))] (set! out (Array.push-back out (section edge 0.0 p 0.0 at 0.0))))
+                        (set! out (Array.push-back out (section (* 2.0 edge) 1.0 (sum-of sr si) (product-of sr si) at 0.0)))))
+                    ; each pole p becomes two: h + r and h - r, with h = p half and r the root of h h - middle
+                    (let [hr (* pr half) hi (* pi half) xr (- (- (* hr hr) (* hi hi)) middle) xi (* 2.0 (* hr hi)) size (Maths.hypot xr xi)
+                          rr (Maths.sqrt (Maths.max (/ (+ size xr) 2.0) 0.0)) ri (* (if (< xi 0.0) -1.0 1.0) (Maths.sqrt (Maths.max (/ (- size xr) 2.0) 0.0)))
+                          cr (Maths.cos turn) ci (Maths.sin turn)]
+                      (if single                                         ; the two are each other's mirror, or both on the line
+                        (let [ar (+ hr rr) br (- hr rr) p (/ (+ 4.0 ar) (- 4.0 ar)) q (/ (+ 4.0 br) (- 4.0 br))]
+                          (set! out (Array.push-back out
+                            (if (> rr 0.0) (section 0.0 -1.0 (+ p q) (* p q) cr ci) (section 0.0 -1.0 (sum-of hr ri) (product-of hr ri) cr ci)))))
+                        (do (set! out (Array.push-back out (section 0.0 -1.0 (sum-of (+ hr rr) (+ hi ri)) (product-of (+ hr rr) (+ hi ri)) cr ci)))
+                            (set! out (Array.push-back out (section 0.0 -1.0 (sum-of (- hr rr) (- hi ri)) (product-of (- hr rr) (- hi ri)) cr ci)))))))
+                  (set! k (+ k 1)))))
+          out)))
+  (sig low (Fn [Int Float64 Float64] (Array Part)))
+  (defn low [order edge hz] (butter -1 order edge 0.0 hz))
+  (sig high (Fn [Int Float64 Float64] (Array Part)))
+  (defn high [order edge hz] (butter 1 order edge 0.0 hz))
+  (sig between (Fn [Int Float64 Float64 Float64] (Array Part)))
+  (defn between [order from to hz] (butter 0 order from to hz))
+  ; `gain` dB more or less of what is around `centre` Hz, as on a mixing desk. q says how narrow.
+  (sig bell (Fn [Float64 Float64 Float64 Float64] (Array Part)))
+  (defn bell [centre gain q hz]
+    (let [a (Maths.pow 10.0 (/ gain 40.0)) w (/ (* Maths.tau centre) hz) wide (/ (Maths.sin w) (* 2.0 q)) d (+ 1.0 (/ wide a)) turn (/ (* -2.0 (Maths.cos w)) d)]
+      [(Part.init (/ (+ 1.0 (* wide a)) d) turn (/ (- 1.0 (* wide a)) d) turn (/ (- 1.0 (/ wide a)) d))]))
+
+  ; Runs a sound through all parts. `settled`: as if the first sample was there for ever, so that nothing rings at the start.
+  (sig through (Fn [(Ref (Array Part)) (Array Float64) Bool] (Array Float64)))
+  (defn through [parts xs settled]
+    (let [out xs n (Array.length &out) p (Array.unsafe-raw &out)]
+      (do (foreach [part parts]
+            (let [b0 @(Part.b0 part) b1 @(Part.b1 part) b2 @(Part.b2 part) a1 @(Part.a1 part) a2 @(Part.a2 part) first (if (> n 0) (Pointer.get p 0) 0.0)
+                  level (if settled (/ (* first (+ (+ b0 b1) b2)) (+ (+ 1.0 a1) a2)) 0.0)
+                  s1 (if settled (- (* b2 first) (* a2 level)) 0.0) s0 (if settled (+ (- (* b1 first) (* a1 level)) s1) 0.0)]
+              (for [i 0 n]
+                (let [x (Pointer.get p i) y (+ (* b0 x) s0)]
+                  (do (set! s0 (+ (- (* b1 x) (* a1 y)) s1)) (set! s1 (- (* b2 x) (* a2 y))) (Pointer.set! p i y))))))
+          out)))
+  (sig run (Fn [(Ref (Array Part)) (Array Float64)] (Array Float64)))
+  (defn run [parts xs] (through parts xs false))
+  ; Forward and then back, so that nothing shifts in time. Beyond its ends the sound goes on as in a mirror.
+  (sig both-ways (Fn [(Ref (Array Part)) (Ref (Array Float64))] (Array Float64)))
+  (defn both-ways [parts xs]
+    (let [edge (* 3 (+ (* 2 (Array.length parts)) 1)) n (Array.length xs) all (+ n (* 2 edge)) at (fn [i] @(Array.nth xs i))
+          turned (fn [ys] (let [n (- (Array.length &ys) 1) ys ys] (Array.map &(Array.range 0 (+ n 1)) (fn [i] @(Array.nth &ys (- n @i))))))
+          wide (Array.map &(Array.range 0 all) (let [at &at] (fn [i] (let [j (- @i edge)]
+                 (cond (< j 0) (- (* 2.0 (at 0)) (at (- 0 j))) (>= j n) (- (* 2.0 (at (- n 1))) (at (- (- (* 2 n) 2) j))) (at j))))))]
+      (Array.slice &(turned (through parts (turned (through parts wide true)) true)) edge (+ edge n))))
+
+  ; The sound at another rate: `up` samples for every `down` that there were. What fits no more is filtered out.
+  (sig resampled (Fn [(Ref (Array Float64)) Int Int] (Array Float64)))
+  (defn resampled [xs up down]
+    (let [n (Array.length xs) most (Int.max up down) half (* 10 most) size (+ (* 2 half) 1) count (/ (+ (* n up) (- down 1)) down) out (the (Array Float64) []) sum 0.0
+          low (/ 1.0 (cast Float64 most)) around (Maths.bessel 5.0)
+          h (Array.map &(Array.range 0 size) (fn [i]
+              (let [d (cast Float64 (- @i half)) far (/ d (cast Float64 half))]
+                (* (* low (Maths.sinc (* low d))) (/ (Maths.bessel (* 5.0 (Maths.sqrt (Maths.max (- 1.0 (* far far)) 0.0)))) around)))))]
+      (do (foreach [v &h] (set! sum (+ sum @v)))
+          (for [i 0 size] (Array.aset! &h i (/ (* @(Array.nth &h i) (cast Float64 up)) sum)))
+          (let [p (Array.unsafe-raw xs) f (Array.unsafe-raw &h)]
+            (for [m 0 count]                                             ; sample k of xs lies at k up, and this one at m down
+              (let [middle (+ (* m down) half) k (Int.max 0 (/ (+ (- middle (* 2 half)) (- up 1)) up)) last (Int.min (- n 1) (/ middle up)) y 0.0]
+                (do (when (< middle (* 2 half)) (set! k 0))
+                    (while (<= k last) (do (set! y (+ y (* (Pointer.get p k) (Pointer.get f (- middle (* k up)))))) (set! k (+ k 1))))
+                    (set! out (Array.push-back out y))))))
+          out))))
+
+(defmodule Maths
+  ; sin(pi x) / (pi x), and 1 for 0.
+  (sig sinc (Fn [Float64] Float64))
+  (defn sinc [x] (if (= x 0.0) 1.0 (/ (sin (* pi x)) (* pi x))))
+  ; The Bessel function I0, of which the window of Kaiser is made.
+  (sig bessel (Fn [Float64] Float64))
+  (defn bessel [x]
+    (let [y (/ (* x x) 4.0) term 1.0 sum 1.0 k 1.0]
+      (do (while (> term (* sum 1e-17)) (do (set! term (/ (* term y) (* k k))) (set! sum (+ sum term)) (set! k (+ k 1.0)))) sum))))

@@ -21,11 +21,14 @@ Comments in the file explain its functions. `./slarp look modules/json.slarp 'Js
 | `queue.slarp` | `Queue` | Messages that wait, in memory of a fixed size. A message that does not fit is lost |
 | `json.slarp` | `Json` | Reads JSON in place, or makes a value of it that you can change and write again |
 | `pattern.slarp` | `Pattern` | Finds and replaces patterns in text, as grep does: regular expressions |
+| `xml.slarp` | `Xml` | Reads XML and makes a value of it, to find elements, attributes and text in |
 | `table.slarp` | `Table` | Values that you look up by a text |
 | `png.slarp` | `Png` | Writes a picture of a screen as a PNG |
+| `picture.slarp` | `Picture` | **Trusted.** A picture as a value: draw, scale, blur, blend, and choose fewer colours, all as Pillow does, and read and write PNG and read JPEG. `picture/` has its parts, of which `Flate` (zlib) and `Jpeg` are safe code |
 | `curves.slarp` | `Curves` | Sine, cosine, powers of 2 and which power of 2 something is, for a system without a library for them |
 | `maths.slarp` | `Maths` | **Trusted.** The functions of the maths library of C, such as `sin` and `pow`, and rounding, limits and angles |
 | `random.slarp` | `Random` `Noise` | **Trusted.** Random numbers that come back for the same seed: those of Python's `random`, and those of numpy, with a bell curve |
+| `sound.slarp` | `Sound` `Fourier` `Filter` `Wav` | **Trusted.** Sound as an array of numbers: loudness, peaks and mixing, the spectrum of any length and back, filters and another rate, all as numpy and scipy do, and WAV files. `sound/` has its parts |
 | `adpcm.slarp` | `Adpcm` | Sound in 4 bits a sample, as IMA ADPCM |
 | [`music.slarp`](music.md) | `Music` | Choose phrases and tempo at bar lines and turn a score into timed notes |
 | `unix.slarp` | `Unix` | **Trusted.** Time, random numbers and sockets of macOS and Linux. Not for SlarpOS |

@@ -1,0 +1,190 @@
+; Reads a JPEG: ISO 10918-1, the baseline kind that nearly every camera and program writes. Safe code. It cannot read a progressive one, nor
+; one for print with four colours. The pixels are those of libjpeg.
+(defmodule Jpeg
+  (private Part Table Reader two table fill! bits! code! signed! block! wave range smooth-up colour zigzag)
+
+  ; What was read: `bands` is 1 for grey, or 3.
+  (deftype Read [width Int height Int bands Int bytes (Array Byte)])
+  ; One colour of three: how many blocks of it are side by side and on top of each other in one step, which table it divides by, which
+  ; codes it has, and its pixels.
+  (deftype Part [id Int wide Int high Int divide Int first Int rest Int last Int across Int bytes (Array Byte)])
+  ; For every next 16 bits: 16 or more bits up, how many of them the code takes, and what it means. -1 for no code.
+  (deftype Table [codes (Array Int)])
+  (deftype Reader [at Int hold Int count Int])
+
+  (sig two (Fn [(Ref (Array Byte)) Int] Int))
+  (defn two [s i] (if (< (+ i 1) (Array.length s)) (+ (* 256 (cast Int @(Array.nth s i))) (cast Int @(Array.nth s (+ i 1)))) 0))
+
+  ; From how many codes there are of each length, at `at`, and then what each means. The codes themselves just count up.
+  (sig table (Fn [(Ref (Array Byte)) Int] Table))
+  (defn table [s at]
+    (let [out (the (Array Int) []) next (+ at 16)]
+      (do (for [n 1 17]
+            (for [_ 0 (cast Int @(Array.nth s (+ at (- n 1))))]
+              (do (when (<= (+ (Array.length &out) (bit-shift-left 1 (- 16 n))) 65536)
+                    (for [_ 0 (bit-shift-left 1 (- 16 n))] (set! out (Array.push-back out (+ (* 65536 n) (cast Int @(Array.nth s next)))))))
+                  (set! next (+ next 1)))))
+          (while (< (Array.length &out) 65536) (set! out (Array.push-back out -1)))
+          (Table.init out))))
+
+  ; Bits, the highest first. After FF comes a 0 that does not count; anything else there is a sign that the data ends, and then come zeroes.
+  (sig fill! (Fn [(Ref Reader) (Ref (Array Byte))] Unit))
+  (defn fill! [r s]
+    (let [at @(Reader.at r) hold @(Reader.hold r) count @(Reader.count r)]
+      (do (while (<= count 40)
+            (let [b (if (< at (Array.length s)) (cast Int @(Array.nth s at)) -1) sign (and (= b 255) (/= (two s at) 65280))]
+              (do (set! hold (bit-or (bit-shift-left hold 8) (if (or sign (< b 0)) 0 b))) (set! count (+ count 8))
+                  (unless (or sign (< b 0)) (set! at (+ at (if (= b 255) 2 1)))))))
+          (Reader.set-at! r at) (Reader.set-hold! r hold) (Reader.set-count! r count))))
+  (sig bits! (Fn [(Ref Reader) (Ref (Array Byte)) Int] Int))
+  (defn bits! [r s n]
+    (do (when (< @(Reader.count r) n) (fill! r s))
+        (let [left (- @(Reader.count r) n) out (bit-shift-right @(Reader.hold r) left)]
+          (do (Reader.set-count! r left) (Reader.set-hold! r (bit-and @(Reader.hold r) (- (bit-shift-left 1 left) 1))) out))))
+  (sig code! (Fn [(Ref Reader) (Ref (Array Byte)) (Ref Table)] Int))
+  (defn code! [r s with]
+    (do (when (< @(Reader.count r) 16) (fill! r s))
+        (let [i (bit-shift-right @(Reader.hold r) (- @(Reader.count r) 16)) found (if (< i (Array.length (Table.codes with))) @(Array.nth (Table.codes with) i) -1)]
+          (if (< found 0) -1 (do (bits! r s (/ found 65536)) (mod found 65536))))))
+  ; A number of n bits, where the lower half stands for what is below 0.
+  (sig signed! (Fn [(Ref Reader) (Ref (Array Byte)) Int] Int))
+  (defn signed! [r s n] (if (= n 0) 0 (let [v (bits! r s n)] (if (< v (bit-shift-left 1 (- n 1))) (+ (- v (bit-shift-left 1 n)) 1) v))))
+
+  (sig zigzag (Fn [] (Array Int)))
+  (defn zigzag []
+    [0 1 8 16 9 2 3 10 17 24 32 25 18 11 4 5 12 19 26 33 40 48 41 34 27 20 13 6 7 14 21 28
+     35 42 49 56 57 50 43 36 29 22 15 23 30 37 44 51 58 59 52 45 38 31 39 46 53 60 61 54 47 55 62 63])
+
+  ; Eight numbers, `step` apart, from waves to what those add up to: the slow whole-number one of libjpeg. The result has `down` bits more
+  ; cut off.
+  (sig wave (Fn [(Ref (Array Int)) Int Int Int] Unit))
+  (defn wave [v at step down]
+    (let [x (fn [i] @(Array.nth v (+ at (* i step)))) set (fn [i n] (Array.aset! v (+ at (* i step)) (bit-shift-right (+ n (bit-shift-left 1 (- down 1))) down)))
+          a (* (+ (x 2) (x 6)) 4433) t2 (- a (* (x 6) 15137)) t3 (+ a (* (x 2) 6270)) t0 (* (+ (x 0) (x 4)) 8192) t1 (* (- (x 0) (x 4)) 8192)
+          e0 (+ t0 t3) e3 (- t0 t3) e1 (+ t1 t2) e2 (- t1 t2)
+          z1 (* (+ (x 7) (x 1)) -7373) z2 (* (+ (x 5) (x 3)) -20995) z5 (* (+ (+ (x 7) (x 3)) (+ (x 5) (x 1))) 9633)
+          z3 (+ (* (+ (x 7) (x 3)) -16069) z5) z4 (+ (* (+ (x 5) (x 1)) -3196) z5)
+          o0 (+ (* (x 7) 2446) (+ z1 z3)) o1 (+ (* (x 5) 16819) (+ z2 z4)) o2 (+ (* (x 3) 25172) (+ z2 z3)) o3 (+ (* (x 1) 12299) (+ z1 z4))]
+      (do (set 0 (+ e0 o3)) (set 7 (- e0 o3)) (set 1 (+ e1 o2)) (set 6 (- e1 o2)) (set 2 (+ e2 o1)) (set 5 (- e2 o1)) (set 3 (+ e3 o0)) (set 4 (- e3 o0)))))
+
+  ; Reads one block of 8 by 8 to these pixels. False if it has no such code.
+  (sig block! (Fn [(Ref Reader) (Ref (Array Byte)) (Ref Part) Int (Ref (Array Int)) (Ref (Array Table)) (Ref (Array Int)) (Ref (Array Int))] Bool))
+  (defn block! [r s part to divide tables order v]
+    (let [n (code! r s (Array.nth tables @(Part.first part))) good (>= n 0) k 1]
+      (do (for [i 0 64] (Array.aset! v i 0))
+          (when good
+            (do (Part.set-last! part (+ @(Part.last part) (signed! r s (bit-and n 15))))
+                (Array.aset! v 0 (* @(Part.last part) @(Array.nth divide 0)))
+                (while (and good (< k 64))
+                  (let [c (code! r s (Array.nth tables (+ 4 @(Part.rest part)))) zeros (bit-shift-right c 4) size (bit-and c 15)]
+                    (cond (< c 0) (set! good false)
+                          (and (= size 0) (< zeros 15)) (set! k 64)
+                          (= size 0) (set! k (+ k 16))
+                          (do (set! k (+ k zeros))
+                              (let [value (signed! r s size)] (if (> k 63) (set! good false) (Array.aset! v @(Array.nth order k) (* value @(Array.nth divide k)))))
+                              (set! k (+ k 1))))))
+                (for [x 0 8] (wave v x 8 11))
+                (for [y 0 8]
+                  (do (wave v (* y 8) 1 18)
+                      (for [x 0 8] (Array.aset! (Part.bytes part) (+ to (+ (* y @(Part.across part)) x)) (range (+ @(Array.nth v (+ (* y 8) x)) 128))))))))
+          good)))
+  (sig range (Fn [Int] Byte))
+  (defn range [x] (cast Byte (cond (< x 0) 0 (> x 255) 255 x)))
+
+  ; A colour with fewer pixels than the picture, as large as that: each new pixel is three parts of the nearest old one and one part of the
+  ; next. That is for half as wide, or half as wide and half as high. Any other size is just repeated.
+  (sig smooth-up (Fn [(Ref Part) Int Int Int Int] (Array Byte)))
+  (defn smooth-up [part width height wide high]
+    (let [across (/ wide @(Part.wide part)) down (/ high @(Part.high part)) w (/ (+ width (- across 1)) across) h (/ (+ height (- down 1)) down)
+          at (fn [x y] (cast Int @(Array.nth (Part.bytes part) (+ (* y @(Part.across part)) x)))) out (the (Array Byte) [])]
+      (do (for [y 0 height]
+            (let [row (/ y down) other (Int.max 0 (Int.min (- h 1) (if (= (mod y 2) 0) (- row 1) (+ row 1))))]
+              (if (and (= across 2) (and (<= down 2) (> w 2)))
+                (let [at &at sum (fn [x] (if (= down 1) (at x row) (+ (* 3 (at x row)) (at x other))))]
+                  (for [x 0 width]
+                    (let [k (/ x 2) odd (mod x 2) edge (if (= odd 0) (= k 0) (= k (- w 1))) near (sum k) far (if edge near (sum (if (= odd 0) (- k 1) (+ k 1))))]
+                      (set! out (Array.push-back out (cast Byte
+                        (if (= down 1) (if edge near (bit-shift-right (+ (+ (* 3 near) far) (+ odd 1)) 2))
+                          (if edge (bit-shift-right (+ (* 4 near) (if (= odd 0) 8 7)) 4) (bit-shift-right (+ (+ (* 3 near) far) (if (= odd 0) 8 7)) 4)))))))))
+                (for [x 0 width] (set! out (Array.push-back out (cast Byte (at (/ x across) row))))))))
+          out)))
+
+  (sig read (Fn [(Ref (Array Byte))] (Maybe Read)))
+  (defn read [s]
+    (let [n (Array.length s) at 2 good (and (> n 4) (= (two s 0) 0xffd8)) going good width 0 height 0 every 0 as-is false seen false
+          divide (Array.repeat 4 (Array.repeat 64 1)) tables (Array.repeat 8 (Table.init []))
+          parts (the (Array Part) []) order (zigzag) byte (fn [i] (if (< i (Array.length s)) (cast Int @(Array.nth s i)) 0))]
+      (do (while going
+            (let [mark (two s at) size (two s (+ at 2)) from (+ at 4) end (+ (+ at 2) size)]
+              (do (when (or (< mark 0xff00) (or (< size 2) (> end n))) (do (set! good false) (set! going false)))
+                  (when going
+                    (cond (= mark 0xffdb)
+                            (while (< from end)
+                              (let [which (bit-and (byte from) 3) double (> (byte from) 15) all (Array.map &(Array.range 0 64)
+                                                                                                           (let [from from byte &byte]
+                                                                                                           (fn [i] (if double (two s (+ (+ from 1) (* 2 @i))) (byte (+ (+ from 1) @i))))))]
+                                (do (set! divide (Array.aset divide which all)) (set! from (+ from (if double 129 65))))))
+                          (= mark 0xffc4)
+                            (while (< from end)
+                              (let [which (+ (bit-and (byte from) 3) (if (> (byte from) 15) 4 0)) sum 0]
+                                (do (for [i 1 17] (set! sum (+ sum (byte (+ from i)))))
+                                    (if (> (+ from (+ 17 sum)) end) (do (set! good false) (set! going false) (set! from end))
+                                      (do (set! tables (Array.aset tables which (table s (+ from 1)))) (set! from (+ from (+ 17 sum))))))))
+                          (or (= mark 0xffc0) (= mark 0xffc1))
+                            (do (set! height (two s (+ from 1))) (set! width (two s (+ from 3))) (set! seen true)
+                                (when (or (/= (byte from) 8) (or (= height 0) (= width 0))) (do (set! good false) (set! going false)))
+                                (for [i 0 (byte (+ from 5))]
+                                  (let [p (+ (+ from 6) (* 3 i))]
+                                    (set! parts (Array.push-back parts (Part.init (byte p) (bit-shift-right (byte (+ p 1)) 4) (bit-and (byte (+ p 1)) 15) (bit-and (byte (+ p 2)) 3)
+                                                                                  0 0 0 0 (the (Array Byte) [])))))))
+                          (and (>= mark 0xffc2) (<= mark 0xffcf)) (do (set! good false) (set! going false))
+                          (= mark 0xffdd) (set! every (two s from))
+                          (and (= mark 0xffee) (and (= (two s from) 0x4164) (= (byte (+ from 11)) 0))) (set! as-is true) ; Adobe: these are red, green and blue
+                          (= mark 0xffda) (set! going false)
+                          ()))
+                  (when going (set! at end)))))
+          (let [bands (Array.length &parts) wide 1 high 1]
+            (do (foreach [p &parts] (do (when (or (= @(Part.wide p) 0) (= @(Part.high p) 0)) (set! good false))
+                                        (set! wide (Int.max wide @(Part.wide p))) (set! high (Int.max high @(Part.high p)))))
+                (when (or (not seen) (or (/= (byte (+ at 4)) bands) (and (/= bands 1) (/= bands 3)))) (set! good false))
+                (when good
+                  (foreach [p &parts] (when (or (/= (mod wide @(Part.wide p)) 0) (/= (mod high @(Part.high p)) 0)) (set! good false))))
+                (if (not good) (Maybe.Nothing)
+                  (do (when (= bands 1) (do (Part.set-wide! (Array.nth &parts 0) 1) (Part.set-high! (Array.nth &parts 0) 1) (set! wide 1) (set! high 1)))
+                      (let [columns (/ (+ width (- (* 8 wide) 1)) (* 8 wide)) rows (/ (+ height (- (* 8 high) 1)) (* 8 high)) r (Reader.init (+ (+ at 2) (two s (+ at 2))) 0 0)
+                            v (Array.repeat 64 0) step 0]
+                        (do (set! parts
+                              (let [old &parts byte &byte]
+                                (Array.map &(Array.range 0 bands)
+                                  (fn [i] (let [p (Array.nth old @i) codes (byte (+ (+ at 6) (* 2 @i))) across (* columns (* 8 @(Part.wide p))) bytes (the (Array Byte) [])]
+                                            (do (for [_ 0 (* across (* rows (* 8 @(Part.high p))))] (set! bytes (Array.push-back bytes 0u8)))
+                                                (Part.init @(Part.id p) @(Part.wide p) @(Part.high p) @(Part.divide p)
+                                                           (bit-and (bit-shift-right codes 4) 3) (bit-and codes 3) 0 across bytes)))))))
+                            (while (and good (< step (* columns rows)))
+                              (do (when (and (> every 0) (and (> step 0) (= (mod step every) 0)))
+                                    ; a mark to begin anew at
+                                    (let [i @(Reader.at &r)]
+                                      (do (while (and (< i n) (not (and (>= (two s i) 0xffd0) (<= (two s i) 0xffd7)))) (set! i (+ i 1)))
+                                          (Reader.set-at! &r (+ i 2)) (Reader.set-hold! &r 0) (Reader.set-count! &r 0)
+                                          (foreach [p &parts] (Part.set-last! p 0)))))
+                                  (foreach [p &parts]
+                                    (for [y 0 @(Part.high p)]
+                                      (for [x 0 @(Part.wide p)]
+                                        (let [column (* 8 (+ (* (mod step columns) @(Part.wide p)) x)) row (* 8 (+ (* (/ step columns) @(Part.high p)) y))]
+                                          (when (and good (not (block! &r s p (+ (* row @(Part.across p)) column) (Array.nth &divide @(Part.divide p))
+                                                                       &tables &order &v))) (set! good false))))))
+                                  (set! step (+ step 1))))
+                            (if (not good) (Maybe.Nothing)
+                              (Maybe.Just (Read.init width height bands (colour &(Array.map &parts (fn [p] (smooth-up p width height wide high))) as-is)))))))))))))
+
+  ; Light, and how far to blue and to red, as red, green and blue.
+  (sig colour (Fn [(Ref (Array (Array Byte))) Bool] (Array Byte)))
+  (defn colour [parts as-is]
+    (let [bands (Array.length parts) n (Array.length (Array.nth parts 0)) at (fn [b i] (cast Int @(Array.nth (Array.nth parts b) i))) out (the (Array Byte) [])]
+      (do (for [i 0 n]
+            (if (or as-is (= bands 1)) (for [b 0 bands] (set! out (Array.push-back out (cast Byte (at b i)))))
+              (let [y (at 0 i) blue (- (at 1 i) 128) red (- (at 2 i) 128)]
+                (do (set! out (Array.push-back out (range (+ y (bit-shift-right (+ (* 91881 red) 32768) 16)))))
+                    (set! out (Array.push-back out (range (+ y (bit-shift-right (+ (+ (* -22554 blue) 32768) (* -46802 red)) 16)))))
+                    (set! out (Array.push-back out (range (+ y (bit-shift-right (+ (* 116130 blue) 32768) 16)))))))))
+          out))))
