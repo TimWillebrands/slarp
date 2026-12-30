@@ -111,6 +111,9 @@ The compiler refuses these in safe code, directly or through any number of calls
 - Every function that calls one of these, and every function that calls that one. A type counts as calling its
   [drop function](ownership.md#run-code-when-a-value-is-dropped).
 
+The function of [an operator](data-types.md#operators) has no name where it is called. So if the program has safe code, and that function does one of these,
+its `implement` is an error, unless you offer the function.
+
 So nobody has to keep a list of dangerous functions. The compiler refuses a function of yours that opens a file without any work
 from you, and a new one in the library too:
 
@@ -196,6 +199,7 @@ These are allowed, although they may look unsafe:
 | `the` | Says a type, and does not change one |
 | `defn`, `def` of a number, `sig`, `deftype`, `defmodule`, `use`, `private`, `opaque`, `sealed` | In modules of its own |
 | `implement drop` | Only for its own types, as for everyone. The drop function is safe code too, and runs wherever such a value is dropped, also in your code |
+| `implement` of an operator, `(.x v)` | An operator only for its own types, as for everyone. `(+ a b)` calls a function then, which has to be one that [safe code can call](#what-it-can-call). `(.x v)` reads no field of a type that is private or opaque in another module |
 | `show` | It gives the text of a value that safe code holds. A type that is private in a [sealed](modules.md#sealed) module shows as its name only |
 | `defmacro`, `defndynamic` | They run in the compiler, and only make code |
 

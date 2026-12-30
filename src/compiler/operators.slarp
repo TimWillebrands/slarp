@@ -1,0 +1,243 @@
+; Operators and fields of the types of the program: (+ a b) for two structs, and (.xy v).
+;
+; (implement + Vec3 Vec3.add) makes (+ a b) a call of Vec3.add, if a and b have the types that it takes. An operator can
+; have more than one function, as * has for a vector and a number. The types of the operands choose, and nothing else: so
+; the function needs a sig, and inference has to know at least one of the two types when it gets there.
+;
+; (.x v) is a copy of field x of v, that can be a reference too. With more letters, as in (.zyx v), it is what the function
+; of (implement swizzle Vec3 Vec3.of) makes of those fields, all of one type.
+(defmodule Operators
+  (use Tables Output Diagnostics Broken Nodes Types Facts Near Infer.Terms Infer.Errors Infer.Syntax Infer.Functions Expand.State Expand.Names
+       Expand.Guard Gen.Instructions Gen.Ownership Gen.Expressions Gen.Data Gen.Drops Gen.Instances Gen.Reach)
+  (private infer-operator infer-field max-operators operator-form operator-of param same-params no-operator emit-operator-call
+           letter-field part-field swizzle-for not-a-field check-visible field-name gen-part)
+
+  (def max-operators 1000)
+  (def operator-count 0)
+  (def operator-form (static Int 1000)) ; its implement form: (implement + Type function)
+
+  (sig operator-of (Fn [Int] Int))
+  (defn operator-of [i] (value (next (value (Pointer.get operator-form i)))))
+  (sig function-of (Fn [Int] Int))
+  (defn function-of [i] (value (next (next (next (value (Pointer.get operator-form i)))))))
+  ; Parameter j of the function, as a type.
+  (sig param (Fn [Int Int] Int))
+  (defn param [i j] (param-of (Pointer.get sym-type (function-of i)) j))
+
+  (sig is-operator (Fn [Int] Bool))
+  (defn is-operator [n]
+    (or (or (or (node-is n "+") (node-is n "-")) (or (node-is n "*") (node-is n "/"))) (or (node-is n "mod") (node-is n "swizzle"))))
+
+  ; f = (implement + Type function)
+  (sig declare-operator (Fn [Int] Unit))
+  (defn declare-operator [f]
+    (let [s (value (next (next (value f)))) d (Pointer.get sym-typedef s)]
+      (do (when (= d 0) (die-sym (line-of f) "only a deftype can have an operator" s))
+          (when (> (params-of d) 0) (die-sym (line-of f) "a type with parameters cannot have an operator" s))
+          (when (not (is-at-home f (Pointer.get ns-typeform s)))
+            (die-sym (line-of f) "operator outside the module or file of its type" s))
+          (check-room operator-count max-operators)
+          (Pointer.set! operator-form operator-count f)
+          (set! operator-count (+ operator-count 1)))))
+
+  (sig same-params (Fn [Int Int] Bool))
+  (defn same-params [i j]
+    (let [n (params-of (Pointer.get sym-type (function-of i))) k 0]
+      (and (= n (params-of (Pointer.get sym-type (function-of j))))
+           (do (while (and (< k n) (= (param i k) (param j k))) (set! k (+ k 1))) (= k n)))))
+
+  ; Can name r in the program be a call of the function of operator i? For Look, that knows no types.
+  (sig may-call (Fn [Int Int] Bool))
+  (defn may-call [r i] (if (is-field-form r) (node-is (next (value (Pointer.get operator-form i))) "swizzle") (= (operator-of i) r)))
+
+  ; Once the types of all functions with a sig are known.
+  (sig check-operators (Fn [] Unit))
+  (defn check-operators []
+    (let [i 0]
+      (while (< i operator-count)
+        (let [f (Pointer.get operator-form i) s (function-of i) t (Pointer.get sym-type s) what (next (value f))
+              d (Pointer.get sym-typedef (value (next what))) j 0]
+          (do (set! at-form f)
+              (when (/= (Pointer.get sym-kind s) g-fn) (die-sym (line-of f) "unknown function" s))
+              (when (or (not (Pointer.get fn-sigged (Pointer.get sym-fn s))) (Pointer.get fn-generic (Pointer.get sym-fn s)))
+                (die-sym (line-of f) "an operator needs a function with a sig and no type variables" s))
+              ; What calls this function through the operator does not name it, so check-outside does not see that.
+              (when (and Source.safe-code (reaches-outside s)) (die-sym (line-of f) "safe code can use this operator, so its function needs an offer" s))
+              (if (node-is what "swizzle")
+                (let [k 1]
+                  (do (while (and (< k (params-of t)) (= (param-of t k) (param-of t 0))) (set! k (+ k 1)))
+                      (when (or (or (< (params-of t) 2) (/= k (params-of t))) (/= (ty-arg t) d))
+                        (die-type (line-of f) "a swizzle needs a function of fields with one type, that makes the type, got " t))))
+                (when (or (or (/= (params-of t) 2) (= (ty-arg t) t-unit))
+                          (and (/= (param-of t 0) d) (/= (param-of t 1) d)))
+                  (die-type (line-of f) "an operator needs a function of two values, one of them of the type, got " t)))
+              (while (< j i)
+                (do (when (and (= (operator-of i) (operator-of j)) (same-params i j))
+                      (die-sym (line-of f) "already has a function for these types" (value what)))
+                    (set! j (+ j 1))))
+              (set! at-form 0)
+              (set! i (+ i 1)))))))
+
+  ; ---------------------------------------------------------- (+ a b)
+
+  ; The operator s for operands of type x and y, or -1. If one of them is not known, it is taken to have the type of the other, or else what the
+  ; only operator for that other takes.
+  (sig find-operator (Fn [Int Int Int] Int))
+  (defn find-operator [s x y]
+    (let [i 0 a (if (is-var x) y x) b (if (is-var y) x y) found -1 fits 0 one -1]
+      (do (while (and (< found 0) (< i operator-count))
+            (do (when (and (= (operator-of i) s) (and (= (param i 0) a) (= (param i 1) b))) (set! found i))
+                (when (and (= (operator-of i) s) (or (and (is-var y) (= (param i 0) x)) (and (is-var x) (= (param i 1) y)))) (do (set! fits (+ fits 1)) (set! one i)))
+                (set! i (+ i 1))))
+          (if (and (< found 0) (= fits 1)) one found))))
+
+  ; Does type t of the program have operator s? A number beside it, as in (* 2f32 v), does not count.
+  (sig has-operator (Fn [Int Int] Bool))
+  (defn has-operator [s t]
+    (let [i 0]
+      (do (while (and (< i operator-count) (not (and (= (operator-of i) s) (or (= (param i 0) t) (= (param i 1) t))))) (set! i (+ i 1)))
+          (and (< i operator-count) (is-data-kind (tm-kind-of t))))))
+
+  (sig no-operator (Fn [Int Int Int Int] Unit))
+  (defn no-operator [n s x y] (do (emit "no ") (emit-sym s) (emit " for ") (emit-term x) (emit " and ") (emit-term y) (note-form n)))
+
+  ; The type of (s a b), form n, or -1 if that is not about a type of the program.
+  (sig infer-operator (Fn [Int Int Int Int Int] Int))
+  (defn infer-operator [n a s x y]
+    (let [i (if (= operator-count 0) -1 (find-operator s x y))]
+      (cond (>= i 0) (do (expect-term x (param i 0) n a)
+                         (expect-term y (param i 1) n (next a))
+                         (ty-arg (Pointer.get sym-type (function-of i))))
+            (and (> operator-count 0) (or (has-operator s x) (has-operator s y)))
+            (do (when (ierr n) (do (no-operator n s x y) (ierr-end))) (new-var))
+            -1)))
+
+  ; Call function s with the arguments that wait from `base` on.
+  (sig emit-operator-call (Fn [Int Int Int] Int))
+  (defn emit-operator-call [n s base]
+    (let [t (Pointer.get sym-type s) ret (ty-arg t) r (fresh ret) i base]
+      (do (emit "func.call ") (emit-fn-link s t (line-of n)) (put \()
+          (while (< i arg-count)
+            (do (when (> i base) (emit ", "))
+                (emit-val (Pointer.get arg-val i))
+                (absorb-result r s ret (Pointer.get arg-val i))
+                (set! i (+ i 1))))
+          (emit ") : (") (emit-params t) (emit ") -> ") (emit-type ret) (put \newline)
+          (note-call n s t base)
+          (set! arg-count base)
+          r)))
+
+  ; Does the program have an operator for a type of its own?
+  (sig has-operators (Fn [] Bool))
+  (defn has-operators [] (> operator-count 0))
+  ; Is (s a b) with these types for a function of the program?
+  (sig is-for-function (Fn [Int Int Int] Bool))
+  (defn is-for-function [s x y] (and (> operator-count 0) (or (has-operator s x) (has-operator s y))))
+  ; x and y wait as arguments, from `base` on.
+  (sig gen-operator (Fn [Int Int Int Int Int] Int))
+  (defn gen-operator [n s x y base]
+    (let [i (find-operator s (type-of x) (type-of y))]
+      (do (when (< i 0) (do (error-begin (line-of n)) (no-operator n s (type-of x) (type-of y)) (error-end)))
+          (emit-operator-call n (function-of i) base))))
+
+  ; ---------------------------------------------------------- (.x v)
+
+  ; The walk writes the head of (.x v) as ..x: names with one dot are those of the compiler itself, see Ask.
+  (sig is-field-form (Fn [Int] Bool))
+  (defn is-field-form [s]
+    (let [off (Pointer.get sym-off s)]
+      (and (> (Pointer.get sym-len s) 2) (and (= (Pointer.get src off) \.) (= (Pointer.get src (+ off 1)) \.)))))
+
+  ; The field that is meant by the letter at `off`, of a struct with definition d. r, g, b and a are other names for x, y, z and w.
+  (sig letter-field (Fn [Int Int] Int))
+  (defn letter-field [d off]
+    (let [f (find-field d off 1) c (Pointer.get src off) other (cond (= c \r) \x (= c \g) \y (= c \b) \z (= c \a) \w \space)]
+      (if (or (>= f 0) (= other \space))
+        f
+        (let [i (Pointer.get type-field d) end (+ i (Pointer.get type-fields d))]
+          (do (while (and (< i end)
+                          (not (let [s (Pointer.get field-sym i)] (and (= (Pointer.get sym-len s) 1) (= (Pointer.get src (Pointer.get sym-off s)) other)))))
+                (set! i (+ i 1)))
+              (if (< i end) i -1))))))
+
+  ; Is there one field with the whole name of ..name? Else -1, and each letter is one.
+  (sig part-field (Fn [Int Int] Int))
+  (defn part-field [d s] (let [f (find-field d (+ (Pointer.get sym-off s) 2) (- (Pointer.get sym-len s) 2))]
+                           (if (and (< f 0) (= (Pointer.get sym-len s) 3)) (letter-field d (+ (Pointer.get sym-off s) 2)) f)))
+
+  ; The function that makes something of n values of type t, or -1.
+  (sig swizzle-for (Fn [Int Int] Int))
+  (defn swizzle-for [t n]
+    (let [i 0 found -1]
+      (do (while (and (< found 0) (< i operator-count))
+            (do (when (and (node-is (next (value (Pointer.get operator-form i))) "swizzle")
+                           (and (= (params-of (Pointer.get sym-type (function-of i))) n) (= (param i 0) t)))
+                  (set! found (function-of i)))
+                (set! i (+ i 1))))
+          found)))
+
+  ; What a private type has in it is for its module only.
+  (sig check-visible (Fn [Int Int] Unit))
+  (defn check-visible [n d]
+    (when (> (Pointer.get ns-private (ty-arg d)) 0)
+      (let [hidden (ns-hidden (ty-arg d) (context-of n) as-value)]
+        (when (>= hidden 0) (die-sym (line-of n) "private" hidden)))))
+
+  (sig field-name (Fn [Int] Unit))
+  (defn field-name [s] (emit-source (+ (Pointer.get sym-off s) 2) (- (Pointer.get sym-len s) 2)))
+  (sig not-a-field (Fn [Int Int Int] Unit))
+  (defn not-a-field [n s t] (do (emit "no field ") (field-name s) (emit " in ") (emit-term t) (note-form n)))
+
+  ; (..name a), form n, with an a of type `of`
+  (sig infer-field (Fn [Int Int Int] Int))
+  (defn infer-field [n s of]
+    (let [x (tm-find of) t (if (= (tm-kind-of x) ty-ref) (tm-find (tm-arg x)) x)]
+      (cond (is-var t) (do (when (not unsure) (ifail-use n "the type of this is not known here, add a sig")) (new-var))
+            (/= (tm-kind-of t) ty-struct) (do (ifail-term n "expected a struct, got " t) (new-var))
+            (let [d (def-of t) f (part-field d s) len (- (Pointer.get sym-len s) 2) off (+ (Pointer.get sym-off s) 2) i 0 e -1 fine true]
+              (do (check-visible n d)
+                  (if (>= f 0)
+                    (field-term t f)
+                    (do (while (and fine (< i len))
+                          (let [p (letter-field d (+ off i))]
+                            (if (< p 0) (set! fine false)
+                              (let [q (tm-find (field-term t p))]
+                                (do (when (and (>= e 0) (/= e q)) (set! fine false)) (set! e q) (set! i (+ i 1)))))))
+                        (let [g (if fine (swizzle-for e len) -1)]
+                          (if (>= g 0)
+                            (ty-arg (Pointer.get sym-type g))
+                            (do (when (ierr n) (do (not-a-field n s t) (ierr-end))) (new-var)))))))))))
+
+  ; What inference asks: the type of (s a b), with an a of type x and a b of type y, or of the field form (s a). -1 if this is
+  ; for numbers. One function, that is called from two places: inference goes as deep as the calls in a program do, and what is
+  ; called once goes in the place of its call, where it makes each of those frames larger. For the same reason a is not
+  ; inferred here. See mistake in Infer.Errors.
+  (sig infer-own (Fn [Int Int Int Int Int] Int))
+  (defn infer-own [n a s x y] (if (is-field-form s) (infer-field n s x) (infer-operator n a s x y)))
+
+  ; Field f of x, which is a t or a reference to one.
+  (sig gen-part (Fn [Int Int Int Int] Int))
+  (defn gen-part [n x t f]
+    (let [ft (Pointer.get field-type f) i (- f (Pointer.get type-field t))]
+      (do (when (managed ft) (die-type-in n "a field that owns memory cannot be copied like this: " ft))
+          (if (is-ref (type-of x))
+            (let [v (emit-load (emit-member x t i (make-type ty-ref ft)) ft)] (do (absorb-inner v x) v))
+            (let [v (emit-extract x i ft)] (do (absorb-value v x) v))))))
+
+  (sig gen-field-form (Fn [Int Int Int] Int))
+  (defn gen-field-form [n s a]
+    (let [x (gen a) t (if (is-ref (type-of x)) (ty-arg (type-of x)) (type-of x))]
+      (do (when (/= (ty-kind t) ty-struct) (die-type-in n "expected a struct, got " t))
+          (when (and (managed t) (not (is-ref (type-of x)))) (die-type-in n "this would use it up, lend it with &: " t))
+          (let [f (part-field t s) len (- (Pointer.get sym-len s) 2) off (+ (Pointer.get sym-off s) 2) i 0 base arg-count e -1]
+            (if (>= f 0)
+              (gen-part n x t f)
+              (do (while (< i len)
+                    (let [p (letter-field t (+ off i))]
+                      (do (when (or (< p 0) (and (>= e 0) (/= e (Pointer.get field-type p))))
+                            (do (error-begin (line-of n)) (not-a-field n s t) (error-end)))
+                          (set! e (Pointer.get field-type p))
+                          (push-arg (gen-part n x t p) a)
+                          (set! i (+ i 1)))))
+                  (when (< (swizzle-for e len) 0) (do (error-begin (line-of n)) (not-a-field n s t) (error-end)))
+                  (emit-operator-call n (swizzle-for e len) base))))))))

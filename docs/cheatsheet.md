@@ -113,6 +113,12 @@ that is dropped: at the end of its scope, when it is replaced, or together with 
 happen for a variable that was moved, nor after `exit` or `panic`. Put the `implement` next to the `deftype`. You cannot copy a `File`, or
 a value that holds one, with `@`. [Read more](ownership.md#run-code-when-a-value-is-dropped).
 
+## Fields and operators
+
+`(.x p)` is a copy of field `x` of a struct, or of what a reference points at. The type of `p` has to be known there, so give a parameter a
+`sig`. `(implement + Vec2 Vec2.add)` makes `(+ a b)` work for a type of yours, and `(implement swizzle Vec2 Vec2.of)` makes `(.yx v)` work.
+[Read more](data-types.md#operators).
+
 ## Numbers
 
 `42` is an `Int`, `1.5` a `Float64`, `0xFF` an `Int` in hexadecimal. Pick the width with a

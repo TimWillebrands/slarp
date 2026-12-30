@@ -244,10 +244,10 @@ Also without inference.
 ## call: result borrows args
 
 ```diff
--                  (when (or (borrows ret) (and noting (leads-away ret)))
--                    (do (set! coming-out
-+                  (when (and (not (borrows ret)) (and noting (leads-away ret)))
-+                    (do (set! coming-out
+-(when (or (borrows ret) (and noting (leads-away ret)))
+-      (do (set! coming-out (comes-out s ret (type-of x)))
++(when (and (not (borrows ret)) (and noting (leads-away ret)))
++      (do (set! coming-out (comes-out s ret (type-of x)))
 ```
 
 ## C call: small integers are extended
@@ -796,9 +796,9 @@ Also without inference.
 Also without inference.
 
 ```diff
--(do (expect x t n a)
--              (expect y (if
-+(do (expect y (if
+-                  (expect x t n a)
+-                  (expect y (if
++                  (expect y (if
 ```
 
 ## numeric: same operands
@@ -4084,8 +4084,8 @@ Also without inference.
 ## outside: the type of a drop function
 
 ```diff
--(node-is (value f) "implement") (value (next (next (value f))))
-+(node-is (value f) "implement") -1
+-(if (node-is (next (value f)) "drop") (value (next (next (value f)))) -1)
++-1
 ```
 
 ## outside: what only a sealed module can make
@@ -4950,9 +4950,9 @@ Also without inference.
 ## more errors: while functions are looked at
 
 ```diff
--          (link-exports)
+-          (check-operators)
 -          (set! looking true)
-+          (link-exports)
++          (check-operators)
 ```
 
 ## more errors: one that was left out is told
@@ -5953,6 +5953,171 @@ Also without inference.
 +(can-copy t)
 ```
 
+## operators: only for a deftype
+
+```diff
+-(when (= d 0) (die-sym (line-of f) "only a deftype can have an operator" s))
++()
+```
+
+## operators: not for a type with parameters
+
+```diff
+-(when (> (params-of d) 0) (die-sym (line-of f) "a type with parameters cannot have an operator" s))
++()
+```
+
+## operators: at home
+
+```diff
+-(when (not (is-at-home f (Pointer.get ns-typeform s)))
+-            (die-sym (line-of f) "operator outside
++(when false
++            (die-sym (line-of f) "operator outside
+```
+
+## operators: a sig without type variables
+
+```diff
+-(when (or (not (Pointer.get fn-sigged (Pointer.get sym-fn s))) (Pointer.get fn-generic (Pointer.get sym-fn s)))
++(when false
+```
+
+## operators: two values, one of the type
+
+```diff
+-(and (/= (param-of t 0) d) (/= (param-of t 1) d)))
++false)
+```
+
+## operators: one function for the same types
+
+```diff
+-(when (and (= (operator-of i) (operator-of j)) (same-params i j))
++(when false
+```
+
+## swizzle: fields of one type, that make the type
+
+```diff
+-(when (or (or (< (params-of t) 2) (/= k (params-of t))) (/= (ty-arg t) d))
++(when false
+```
+
+## operators: the types choose the function
+
+```diff
+-(when (and (= (operator-of i) s) (and (= (param i 0) a) (= (param i 1) b))) (set! found i))
++(when (= (operator-of i) s) (set! found i))
+```
+
+## operators: the only one that fits an operand that is not known
+
+```diff
+-(if (and (< found 0) (= fits 1)) one found)
++found
+```
+
+## operators: and only if there is one
+
+```diff
+-(if (and (< found 0) (= fits 1)) one found)
++(if (< found 0) one found)
+```
+
+## operators: a number beside it has none
+
+```diff
+-(and (< i operator-count) (is-data-kind (tm-kind-of t)))
++(< i operator-count)
+```
+
+## operators: one that reaches outside needs an offer
+
+```diff
+-(when (and Source.safe-code (reaches-outside s)) (die-sym (line-of f) "safe code can use this operator, so its function needs an offer" s))
++()
+```
+
+## operators: what comes out can borrow from what went in
+
+```diff
+-(absorb-result r s ret (Pointer.get arg-val i))
+-                (set! i (+ i 1))))
+-          (emit
++(set! i (+ i 1))))
++          (emit
+```
+
+## operators: lanes see the call
+
+```diff
+-(put \newline)
+-          (note-call n s t base)
++(put \newline)
+```
+
+## fields: a copy through a reference borrows what the field does
+
+```diff
+-(let [v (emit-load (emit-member x t i (make-type ty-ref ft)) ft)] (do (absorb-inner v x) v))
++(emit-load (emit-member x t i (make-type ty-ref ft)) ft)
+```
+
+## fields: a copy of a value borrows what the value does
+
+```diff
+-(let [v (emit-extract x i ft)] (do (absorb-value v x) v))
++(emit-extract x i ft)
+```
+
+## fields: also what a reference in it points to
+
+```diff
+-(let [v (emit-extract x i ft)] (do (absorb-value v x) v))
++(let [v (emit-extract x i ft)] (do (borrow-from v x) v))
+```
+
+## fields: the type has to be known
+
+```diff
+-(do (when (not unsure) (ifail-use n "the type of this is not known here, add a sig")) (new-var))
++(new-var)
+```
+
+## fields: not of what is private
+
+```diff
+-(when (>= hidden 0) (die-sym (line-of n) "private" hidden))
++()
+```
+
+## fields: no copy of what owns memory
+
+```diff
+-(when (managed ft) (die-type-in n "a field that owns memory cannot be copied like this: " ft))
++()
+```
+
+## fields: not out of a value that owns memory
+
+```diff
+-(when (and (managed t) (not (is-ref (type-of x)))) (die-type-in n "this would use it up, lend it with &: " t))
++()
+```
+
+## swizzle: letters of one type
+
+```diff
+-(when (and (>= e 0) (/= e q)) (set! fine false))
++()
+```
+
+```diff
+-(or (< p 0) (and (>= e 0) (/= e (Pointer.get field-type p))))
++(< p 0)
+```
+
 ## race: writing what others can be in
 
 ```diff
@@ -6687,7 +6852,7 @@ Also without inference.
 ## race: what comes out of a channel is not the channel
 
 ```diff
--(set! coming-out (comes-out s ret (type-of (Pointer.get arg-val i))))
+-(set! coming-out (comes-out s ret (type-of x)))
 +()
 ```
 

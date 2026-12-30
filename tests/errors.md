@@ -5998,6 +5998,161 @@ ___))
 | `(do (done t) (while c (do (set! a [2]) (set! t (T.init &a)) (done t))) (eat a))` | accepted |
 | `(let [x [1] q (P.init [] &x)] (do (when c (done q)) (eat x)))` | accepted |
 
+## Operators
+
+`(implement + Type function)`. The types of the two operands choose the function, so it needs a sig. One of them is the type, which is a `deftype` from
+the same module or file.
+
+```clojure
+(deftype V [x Float32 y Float32]) (deftype (G a) [x a]) (defmodule M (deftype T [n Int]))
+(sig add (Fn [V V] V)) (defn add [a b] a) (sig scale (Fn [V Float32] V)) (defn scale [a k] a) (sig lone (Fn [V] V)) (defn lone [a] a)
+(sig quiet (Fn [V V] Unit)) (defn quiet [a b] ()) (sig other (Fn [Int Int] V)) (defn other [a b] (V.init 1f32 2f32))
+(sig any (Fn [V a] V)) (defn any [v x] v) (defn guess [a b] (add a b)) (sig of (Fn [Float32 Float32] V)) (defn of [x y] (V.init x y))
+(sig mixed (Fn [Float32 Int] V)) (defn mixed [x y] (V.init x x)) (sig m-add (Fn [M.T M.T] M.T)) (defn m-add [a b] a)
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(implement + V add)` | accepted |
+| `(implement * V scale) (implement * V add)` | accepted |
+| `(implement + V add) (implement - V add)` | accepted |
+| `(implement + V add) (implement + V add)` | `already has a function for these types: +` |
+| `(implement + Int add)` | `only a deftype can have an operator: Int` |
+| `(implement + G add)` | `a type with parameters cannot have an operator: G` |
+| `(implement + M.T m-add)` | `operator outside the module or file of its type: M.T` |
+| `(implement + V nope)` | `unknown function: nope` |
+| `(implement + V guess)` | `an operator needs a function with a sig and no type variables: guess` |
+| `(implement + V any)` | `an operator needs a function with a sig and no type variables: any` |
+| `(implement + V lone)` | `an operator needs a function of two values, one of them of the type, got (Fn [V] V)` |
+| `(implement + V quiet)` | `an operator needs a function of two values, one of them of the type, got (Fn [V V] Unit)` |
+| `(implement + V other)` | `an operator needs a function of two values, one of them of the type, got (Fn [Int Int] V)` |
+| `(implement swizzle V of)` | accepted |
+| `(implement swizzle V lone)` | `a swizzle needs a function of fields with one type, that makes the type, got (Fn [V] V)` |
+| `(implement swizzle V mixed)` | `a swizzle needs a function of fields with one type, that makes the type, got (Fn [Float32 Int] V)` |
+| `(implement bit-and V add)` | `cannot implement: bit-and` |
+
+What an operator is used for:
+
+```clojure
+(deftype V [x Float32 y Float32]) (deftype W [x Float32]) (sig of (Fn [Float32 Float32] V)) (defn of [x y] (V.init x y))
+(sig add (Fn [V V] V)) (defn add [a b] a) (sig scale (Fn [V Float32] V)) (defn scale [a k] a) (implement + V add) (implement * V scale) (implement swizzle V of)
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn f [] (+ (of 1f32 2f32) (of 1f32 2f32)))` | accepted |
+| `(defn f [a] (+ a (of 1f32 2f32)))` | accepted |
+| `(defn f [k] (* (of 1f32 2f32) k))` | accepted |
+| `(defn f [k] (* k 2f32))` | accepted |
+| `(defn f [k] (- (of 1f32 2f32) k))` | `expected Int, got V` |
+| `(sig moved (Fn [V Int] V)) (defn moved [a k] a) (implement * V moved) (defn f [k] (* (of 1f32 2f32) k))` | `no * for V and _` |
+| `(defn f [] (* (of 1f32 2f32) 2f32))` | accepted |
+| `(defn f [] (* 2f32 (of 1f32 2f32)))` | `no * for Float32 and V` |
+| `(defn f [] (+ (of 1f32 2f32) 1))` | `no + for V and Int` |
+| `(defn f [] (- (of 1f32 2f32) (of 1f32 2f32)))` | `expected Int, got V` |
+| `(defn f [] (* 2f32 3f32))` | accepted |
+| `(defn f [] (+ (W.init 1f32) (W.init 1f32)))` | `expected Int, got W` |
+
+What an operator or a field gives can borrow from what it got.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte n)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(deftype L [of (Ref (Array Int)) n Int]) (deftype In [l (Ref L) n Int]) (deftype Two [a L b L]) (sig add (Fn [L L] L)) (defn add [a b] b) (implement + L add)
+(sig join (Fn [(Ref (Array Int)) (Ref (Array Int))] L)) (defn join [a b] (L.init b 0)) (deftype P [x (Ref (Array Int)) y (Ref (Array Int))]) (implement swizzle L join)
+(sig size (Fn [(Ref (Array Int))] Int)) (defn size [xs] (Array.length xs)) (sig keep (Fn [L] Int)) (defn keep [l] (.n l))
+(sig f (Fn [(Ref (Array Int))] (Ref (Array Int)))) (defn f [a] (let [b [2]] ___))
+```
+
+| Program | Error |
+| --- | --- |
+| `(.of (+ (L.init a 0) (L.init a 0)))` | accepted |
+| `(.of (+ (L.init a 0) (L.init &b 0)))` | `reference outlives the value it borrows` |
+| `(.of (+ (L.init &b 0) (L.init a 0)))` | `reference outlives the value it borrows` |
+| `(if (= (keep (+ (L.init a 0) (L.init &b 0))) 0) a a)` | accepted |
+| `(.of (L.init a 0))` | accepted |
+| `(.of (L.init &b 0))` | `reference outlives the value it borrows` |
+| `(if (= (.n (L.init &b 0)) 0) a a)` | accepted |
+| `(let [l (L.init a 0)] (.of &l))` | accepted |
+| `(let [l (L.init &b 0)] (.of &l))` | `reference outlives the value it borrows` |
+| `(let [l (L.init &b 0) i (In.init &l 0)] (.of (.l i)))` | `reference outlives the value it borrows` |
+| `(let [l (L.init &b 0) i (In.init &l 0)] (if (= (.n (.l i)) 0) a a))` | accepted |
+| `(let [t (Two.init (L.init a 0) (L.init &b 0))] (.of (.b t)))` | `reference outlives the value it borrows` |
+| `(let [t (Two.init (L.init a 0) (L.init a 1))] (.of (.b t)))` | accepted |
+| `(let [p (P.init a &b)] (.of (.xy p)))` | `reference outlives the value it borrows` |
+| `(let [p (P.init a a)] (.of (.xy p)))` | accepted |
+| `(let [r (.of (L.init &b 0)) c b] (if (= (size r) 0) a a))` | `still borrowed: b` |
+| `(let [n (.n (L.init &b 0)) c b] (if (= n 0) a a))` | accepted |
+
+## Fields by name
+
+`(.x v)` is a copy of a field, of a struct or through a reference. The type of `v` has to be known at that place.
+
+```clojure
+(deftype V [x Float32 y Float32]) (deftype B [xs (Array Int) n Int]) (deftype S A (C [Int])) (deftype M [x Float32 n Int]) (deftype N [x Int y Float32])
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte n)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig of (Fn [Float32 Float32] V)) (defn of [x y] (V.init x y)) (implement swizzle V of)
+(defmodule P (private T) (deftype T [n Int]) (defn make [] (T.init 1)) (sig get (Fn [T] Int)) (defn get [t] (.n t)))
+(defmodule O (opaque T) (deftype T [n Int]) (defn make [] (T.init 1))) ___
+```
+
+| Program | Error |
+| --- | --- |
+| `(sig f (Fn [V] Float32)) (defn f [v] (.x v))` | accepted |
+| `(sig f (Fn [(Ref V)] Float32)) (defn f [v] (.x v))` | accepted |
+| `(sig f (Fn [V] V)) (defn f [v] (.yx v))` | accepted |
+| `(sig f (Fn [V] V)) (defn f [v] (.gr v))` | accepted |
+| `(defn f [v] (.x v))` | `the type of this is not known here, add a sig` |
+| `(sig f (Fn [V] Float32)) (defn f [v] (.z v))` | `no field z in V` |
+| `(sig f (Fn [V] Float32)) (defn f [v] (.b v))` | `no field b in V` |
+| `(sig f (Fn [V] V)) (defn f [v] (.xz v))` | `no field xz in V` |
+| `(sig f (Fn [V] V)) (defn f [v] (.xyx v))` | `no field xyx in V` |
+| `(sig f (Fn [M] V)) (defn f [v] (.xn v))` | `no field xn in M` |
+| `(sig f (Fn [N] V)) (defn f [v] (.xy v))` | `no field xy in N` |
+| `(sig f (Fn [N] Int)) (defn f [v] (.x v))` | accepted |
+| `(defn f [] (.x 5))` | `expected a struct, got Int` |
+| `(defn f [] (.x (S.A)))` | `expected a struct, got S` |
+| `(defn f [] (.n &(B.init [1] 2)))` | accepted |
+| `(defn f [] (.n (B.init [1] 2)))` | `this would use it up, lend it with &: B` |
+| `(defn f [] (.xs &(B.init [1] 2)))` | `a field that owns memory cannot be copied like this: (Array Int)` |
+| `(defn f [] (P.get (P.make)))` | accepted |
+| `(defn f [] (.n (P.make)))` | `private: P.T` |
+| `(defn f [] (.n (O.make)))` | `private: O.T` |
+| `(sig f (Fn [V] Float32)) (defn f [v] (.x v v))` | `wrong number of arguments: .x` |
+
+Safe code cannot reach the outside world with an operator either. It does not name the function, and it can call one of trusted code that takes any type. So
+that function needs an offer.
+
+```clojure
+(register say (Fn [Int] Int) "putchar") (deftype V [n Int m Int]) (sig loud (Fn [V V] V)) (defn loud [a b] (do (say 1) a)) (sig calm (Fn [V V] V)) (defn calm [a b] a)
+(defn louder [a b] (loud a b)) (sig through (Fn [V V] V)) (defn through [a b] (louder b a)) (sig pair (Fn [Int Int] V)) (defn pair [a b] (do (say 1) (V.init a b)))
+___
+(include-safe "plugin.slarp")
+(defn main [] 0)
+; plugin.slarp
+(defn use-it [] 1)
+```
+
+| Program | Error |
+| --- | --- |
+| `(implement + V calm)` | accepted |
+| `(implement + V loud)` | `safe code can use this operator, so its function needs an offer: loud` |
+| `(implement + V loud) (offer loud)` | accepted |
+| `(implement mod V through)` | `safe code can use this operator, so its function needs an offer: through` |
+| `(implement swizzle V pair)` | `safe code can use this operator, so its function needs an offer: pair` |
+| `(implement swizzle V pair) (offer pair)` | accepted |
+
+Without safe code it can do anything.
+
+```clojure
+(register say (Fn [Int] Int) "putchar") (deftype V [n Int]) (sig loud (Fn [V V] V)) (defn loud [a b] (do (say 1) a)) ___
+```
+
+| Program | Error |
+| --- | --- |
+| `(implement + V loud) (defn main [] (.n (+ (V.init 1) (V.init 2))))` | accepted |
+
 ## Inference
 
 Without a `sig`, code generation does not run before inference, so inference reports the error.
@@ -7933,6 +8088,36 @@ atomic. [Lanes](../docs/concurrency.md) only read what they share.
 | `(let [n 5 f (fn [] n)] (do (Lanes.map &[f] (fn [h] (let [g @h] (Thread.join (Thread.spawn g))))) ()))` | accepted |
 | `(do (Array.each &[tick] (fn [f] (let [g @f] (g)))) (Lanes.each 3 (fn [i] (let [run (fn [g] (g))] (run (fn [] ()))))))` | accepted |
 | `(do (Array.each &[tick] (fn [f] (let [g @f] (g)))) (Lanes.each 3 (fn [i] (let [run (fn [g] (g))] (run tick)))))` | `data race: count is shared by the whole program, and written here` |
+
+[An operator](../docs/data-types.md#operators) of a type is a call too, and a field leads to what the struct leads to.
+
+```clojure
+(include "std.slarp") (include "threads.slarp") (def count 0) (def table (static Int 8))
+(deftype V [xs (Ref (Array Int)) n Int]) (sig same (Fn [V V] V)) (defn same [a b] a) (implement - V same)
+(deftype P [x (Ref (Array Int)) y (Ref (Array Int))])
+(sig join (Fn [(Ref (Array Int)) (Ref (Array Int))] P)) (defn join [a b] (P.init a b)) (implement swizzle P join) (deftype R [at (Ptr Int) n Int]) (sig first (Fn [R R] R)) (defn first [a b] a) (implement - R first)
+(sig loud (Fn [V V] V)) (defn loud [a b] (do (set! count 1) a)) (implement + V loud) (sig fill (Fn [V Int] Int)) (defn fill [a i] (do (Array.aset! (.xs a) i 1) i)) (implement * V fill) (sig go (Fn [V P] Unit)) (defn go [v p] ___)
+(defn main [] (do (go (V.init &[1 2 3] 0) (P.init &[1 2 3] &[1 2 3])) 0))
+```
+
+| Program | Error |
+| --- | --- |
+| `(Lanes.each 3 (fn [i] (do (- v v) ())))` | accepted |
+| `(Lanes.each 3 (fn [i] (do (+ v v) ())))` | `data race: count is shared by the whole program, and written here` |
+| `(do (+ v v) ())` | accepted |
+| `(Lanes.each 3 (fn [i] (do (* v i) ())))` | `data race: v is shared, and written here` |
+| `(Lanes.each 3 (fn [i] (let [own [0 0 0]] (do (* (V.init &own 0) i) ()))))` | accepted |
+| `(Lanes.each 3 (fn [i] (Array.aset! (.xs v) i 1)))` | `data race: v is shared, and written here` |
+| `(Lanes.each 3 (fn [i] (print-int @(Array.nth (.xs v) i))))` | accepted |
+| `(let [r &v] (Lanes.each 3 (fn [i] (Array.aset! (.xs r) i 1))))` | `data race: r is shared, and written here` |
+| `(let [r &v] (Lanes.each 3 (fn [i] (print-int (+ (.n r) @(Array.nth (.xs r) i))))))` | accepted |
+| `(Lanes.each 3 (fn [i] (Array.aset! (.xs (- v v)) i 1)))` | `data race: v is shared, and written here` |
+| `(Lanes.each 3 (fn [i] (let [own [0 0 0] o (V.init &own 0)] (Array.aset! (.xs (- o o)) i 1))))` | accepted |
+| `(Lanes.each 3 (fn [i] (Array.aset! (.x (.yx p)) i 1)))` | `data race: p is shared, and written here` |
+| `(Lanes.each 3 (fn [i] (print-int @(Array.nth (.x (.yx p)) i))))` | accepted |
+| `(Lanes.each 3 (fn [i] (let [q (R.init table 0)] (Pointer.set! (.at q) i 1))))` | `data race: others can use this memory, and it is written here` |
+| `(Lanes.each 3 (fn [i] (let [q (R.init table 0)] (Pointer.set! (.at (- q q)) i 1))))` | `data race: others can use this memory, and it is written here` |
+| `(Lanes.each 3 (fn [i] (let [q (R.init table 0)] (print-int (Pointer.get (.at (- q q)) i)))))` | accepted |
 
 What a function can reach is known by where a pointer came from: a parameter, a capture, the memory of the program, or the function itself.
 

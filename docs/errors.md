@@ -212,10 +212,31 @@ wrong type gives `expected (Fn [(Ref T)] Unit), got`.
 
 | Message | Cause | Fix |
 | --- | --- | --- |
-| `cannot implement` | Only `drop` can be implemented | |
+| `cannot implement` | Only `drop`, `swizzle` and [the operators `+`, `-`, `*`, `/` and `mod`](data-types.md#operators) can be implemented | |
 | `only a deftype can have a drop function` | A built-in type, or no type at all | Put it in your own struct |
 | `already has a drop function` | A type can have only one | |
 | `drop function outside the module or file of its type` | Only the module or file that defines a type can give it a drop function | Put your own struct around it |
+
+## Operators and fields
+
+These are about [operators](data-types.md#operators) and [fields by their name](data-types.md#a-field-by-its-name).
+
+| Message | Cause | Fix |
+| --- | --- | --- |
+| `only a deftype can have an operator` | `implement` for a built-in type, or no type at all | Put it in your own struct |
+| `a type with parameters cannot have an operator` | `implement` of an operator for a generic type | A function, or a type without parameters |
+| `operator outside the module or file of its type` | Only the module or file that defines a type can say what an operator does for it | Put your own struct around it |
+| `an operator needs a function with a sig and no type variables` | The function has no `sig`, or is generic | Write its `sig` |
+| `an operator needs a function of two values, one of them of the type, got` | | |
+| `a swizzle needs a function of fields with one type, that makes the type, got` | `(implement swizzle Vec2 f)` wants an `f` such as `(Fn [Float32 Float32] Vec2)` | |
+| `safe code can use this operator, so its function needs an offer` | The function reaches the outside world, and the program has [safe code](safe-code.md#what-it-can-call) | `(offer function)` if safe code may do that. Otherwise make it a function without an operator |
+| `already has a function for these types` | Two functions for one operator take the same types | |
+| `no + for X and Y`, `no - for`, `no * for`, `no / for`, `no mod for` | The operator has no function for these two types, in this order | `implement` one. Between two number types, [match the operands](numbers.md#match-the-operands) |
+| `no field` | The struct has no such field. With more letters: a letter without a field, fields of different types, or no `swizzle` for that many | |
+| `the type of this is not known here, add a sig` | `(.x v)` needs to know what `v` is | A `sig`, or `(the Point v)` |
+| `expected a struct, got` | `(.x v)` of something else | |
+| `this would use it up, lend it with &` | `(.x v)` of a struct that owns memory | `(.x &v)` |
+| `a field that owns memory cannot be copied like this` | `(.xs &v)` of an array, for example | `(T.xs &v)` for a reference to it, and `@` of that for a copy |
 
 ## Threads and lanes
 
@@ -245,7 +266,7 @@ that function, and below it which calls lead there and where the lanes or the th
 | --- | --- | --- |
 | `unbound symbol` | No variable with this name. In the code of a macro: not a parameter or a local of the macro. In what a macro made: a template and its caller [do not see each other's locals](macros.md#where-a-name-comes-from). In `private`: the module has no such name | In a template, `%x` |
 | `unknown function` | No function with this name. Also for a field or variant that does not exist. `quote` or `unquote`: a `'` or `%` outside a macro | See [Library](library.md) |
-| `a name cannot start with a dot` | `.name` is defined or used. Such names are for what `slarp eval` and `slarp test` [add to a program](commands.md#test) | Another name. As a word of a [command](library.md) it is fine: `(sh ls .git)` |
+| `a name cannot start with a dot` | `.name` is defined, or used as a value. Such names are for what `slarp eval` and `slarp test` [add to a program](commands.md#test) | Another name. As the head of a form it is [a field](data-types.md#a-field-by-its-name). As a word of a [command](library.md) it is fine: `(sh ls .git)` |
 | `already defined` | Two things with one name. A macro and a function count. Or the name of a form of the language, such as `mod`, `not` or `Pointer.at`: a call would never reach your definition. Or a macro with a name that is [taken](macros.md#when-it-goes-wrong) | Included files share your names. A [module](modules.md) keeps them apart |
 | `cannot set!` | A parameter, reference, captured value, function or `static` | Bind a new local with `let` |
 | `wrong number of arguments` | Often a body with two expressions, or `(+ 1 2 3)`. Also for a macro | `do`, or nest |

@@ -49,6 +49,7 @@ Each part is a [module](modules.md) with its own file in `src/compiler/`.
 | `Brackets` | [`brackets.slarp`](../src/compiler/brackets.slarp) | Which lines need other brackets to agree with the indentation, for the hint below an error about a bracket |
 | `Numbers` | [`numbers.slarp`](../src/compiler/numbers.slarp) | Numeric types and literals |
 | `Source` | [`source.slarp`](../src/compiler/source.slarp) | The files of a program: the one on stdin, and what it includes |
+| `Operators` | [`operators.slarp`](../src/compiler/operators.slarp) | [Operators](data-types.md#operators) for the types of a program, and [fields by their name](data-types.md#a-field-by-its-name) |
 | `Vectors` | [`vectors.slarp`](../src/compiler/vectors.slarp) | [Vectors](back-end.md#vectors): what there is for them besides the operators, and the code for it |
 | `Types` | [`types.slarp`](../src/compiler/types.slarp) | Types: what they are made of, how they are written, in Slarp and in the IR |
 | `Expand.State` | [`expand/state.slarp`](../src/compiler/expand/state.slarp) | The tables of modules and macros |
