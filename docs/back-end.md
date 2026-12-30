@@ -87,10 +87,14 @@ handler has to find the numbers in the registers, which are laid out differently
 | `windows-start`, `windows-files` | How a program starts another one there, and how it opens one name in a directory without following a link |
 | `windows.names` | No code: which functions the libraries of Windows have. See [below](#windows) |
 | `start` | How a program starts another one on macOS and Linux |
-| `library` | For a [shared library](c.md#make-a-shared-library) on Linux and macOS: nothing but `wide` and `stopped`, as the C library is there already |
+| `library-linux`, `library-linux-x64`, `library-macos` | For a [shared library](c.md#make-a-shared-library), and for the output of `slarp asm`: nothing but `wide`, `stopped` and threads, as the C library is there already |
 | `slarpos` | The same C functions as `linux`, written with calls of SlarpOS |
 | `wasm` | An allocator that lets the memory grow. The host supplies the rest |
-| `pi4` | Nothing but `wide` |
+| `pi4` | Nothing but `wide`, and `no-threads` |
+| `threads` | What the threads of every system share: the name of each one, and which one may end the program |
+| `linux-threads`, `unix-threads`, `windows-threads` | Starting a thread: with a call of the kernel, with the C library of Linux and macOS, and on Windows. The first also has the lock of the heap |
+| `futex`, `macos-threads` | Waiting and waking on Linux and on macOS, and how many processors there are |
+| `no-threads` | The same functions for WebAssembly, SlarpOS and a program without a system. Every `os_thread` fails there |
 | `stopped` | For macOS, Linux and Windows: the message when a check stops the program |
 | `kernel`, `kernel-x64` | How a program calls the kernel of Linux, on each processor, with the numbers of the calls |
 | `linux-files`, `macos-files`, `windows-folders` | `os_list` and `os_about` |
@@ -114,6 +118,13 @@ on which system they run:
 | `os_list` | The names in a folder, each with a 0 behind it, in memory of a given size. How many bytes that takes, or -1 |
 | `os_about` | Of a path: what it is (0 nothing, 1 a file, 2 a folder, 3 a link, 4 something else), its size, when it was written and its mode |
 | `os_processors` | How many processors the program may use |
+| `os_thread` | Starts a thread. It gets a record of 8 numbers that has to stay in place: a function, its one argument and [its name](../runtime/threads.slarp). 0 if it runs, else -1 |
+| `os_join` | Waits for the thread of a record, and gives its stack back |
+| `os_wait`, `os_wake` | Sleep while a `UInt32` in memory still has this value, and wake one thread or all that do. It can also wake up for no reason |
+| `os_called` | Gives the thread another name, that a check says when it stops the program. The answer is the name before that |
+
+The heap of `linux` takes its lock only once the program has started a thread. `exit` and a check that fails go through `Threads.alone`: the first
+thread ends the program, and any other one that comes there sleeps until it is gone.
 
 ## Windows
 
