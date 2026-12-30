@@ -1,0 +1,55 @@
+; What std/script.slarp needs of Linux that C has no simple function for. These ask the kernel, also in a program that has the C
+; library: there `struct stat` differs with the processor, and with the age of the library.
+;
+;   os_list         the names in a folder, see entries.slarp: how many bytes that takes, or -1. If there was no room for all of
+;                   them, call it again with more
+;   os_about        what is at a path: 0, or -1 if there is nothing. In the four numbers: 1 for a file, 2 for a folder, 3 for a
+;                   link and 4 for anything else, its size, when it was last written, in microseconds, and who can do what
+;   os_processors   how many this program can run on
+(include "entries.slarp")
+
+(defmodule Folder
+  (private ask buffer)
+  (sig ask (Fn [Int Int Int Int Int Int] Int))
+  (defn ask [n a b c d e] (let [r (Kernel.call n a b c d e 0)] (if (and (< r 0) (>= r -4095)) -1 r)))
+  (def here -100)                      ; the folder that the program works in
+  (def buffer (static Int 4096))
+
+  ; Of each entry the kernel says at 16 how large it is, and its name is at 19.
+  (sig list (Fn [(Ptr Byte) (Ptr Byte) Int] Int))
+  (defn list [path to room]
+    (let [fd (ask Kernel.openat here (Pointer.address path) 0x80000 0 0) n 1] ; O_CLOEXEC
+      (if (< fd 0) -1
+        (do (set! Entries.size 0)
+            (while (> n 0)
+              (let [i 0]
+                (do (set! n (ask Kernel.getdents64 fd (Pointer.address buffer) 32768 0 0))
+                    (while (< i n)
+                      (let [entry (Pointer.at Byte (+ (Pointer.address buffer) i))]
+                        (do (Entries.add (Pointer.add entry 19) to room)
+                            (set! i (+ i (+ (cast Int (Pointer.get entry 16)) (* 256 (cast Int (Pointer.get entry 17))))))))))))
+            (ask Kernel.close fd 0 0 0 0)
+            (if (< n 0) -1 Entries.size)))))
+  (export list "os_list")
+
+  ; statx puts the mode at 28, the size at 40, and at 112 when it was last written: seconds, and then nanoseconds.
+  (sig about (Fn [(Ptr Byte) Bool (Ptr Int)] Int))
+  (defn about [path follow to]
+    (if (< (ask Kernel.statx here (Pointer.address path) (if follow 0 0x100) 0x7FF (Pointer.address buffer)) 0) -1
+      (let [half (Pointer.at UInt32 (Pointer.address buffer)) mode (bit-and (cast Int (Pointer.get half 7)) 0xFFFF)
+            kind (bit-and mode 0xF000)]
+        (do (Pointer.set! to 0 (cond (= kind 0x8000) 1 (= kind 0x4000) 2 (= kind 0xA000) 3 4))
+            (Pointer.set! to 1 (Pointer.get buffer 5))
+            (Pointer.set! to 2 (+ (* 1000000 (Pointer.get buffer 14)) (/ (cast Int (Pointer.get half 30)) 1000)))
+            (Pointer.set! to 3 (bit-and mode 0xFFF))
+            0))))
+  (export about "os_about")
+
+  (sig processors (Fn [] Int))
+  (defn processors []
+    (let [n (/ (ask Kernel.getaffinity 0 1024 (Pointer.address buffer) 0 0) 8) i 0 count 0]
+      (do (while (< i n)
+            (let [bits (Pointer.get buffer i)]
+              (do (while (/= bits 0) (do (set! bits (bit-and bits (- bits 1))) (set! count (+ count 1)))) (set! i (+ i 1)))))
+          (if (< count 1) 1 count))))
+  (export processors "os_processors"))

@@ -5,9 +5,10 @@ layer over C. Functions that you do not use do not end up in your program. Ciphe
 
 | Include | For | Needs |
 | --- | --- | --- |
-| `std.slarp` | Everything on this page that the other rows do not have. It includes `malloc.slarp`, the allocator, and `core.slarp` | |
+| `std.slarp` | Everything on this page that the other rows do not have. It includes `malloc.slarp`, the allocator, `core.slarp` and `floats.slarp` | |
 | `core.slarp` | The same, without an allocator | [Your own allocator](memory.md#your-own-allocator) |
 | `process.slarp` | [Running programs](#running-programs) | `std.slarp` before it |
+| `script.slarp` | [Scripts](scripts.md): files, folders, paths, the environment. It includes `process.slarp` | `std.slarp` before it |
 | `cmd.slarp` | [Running programs without allocating](#without-allocating) | Nothing |
 | `system.slarp` | [Files and programs for safe code](#files-and-programs-for-safe-code) | `std.slarp` before it |
 
@@ -34,6 +35,9 @@ stops the program.
 | `Array.filter` | `(Fn [(Ref (Array a)) (Fn [(Ref a)] Bool)] (Array a))` | Copies what it keeps |
 | `Array.reduce` | `(Fn [(Ref (Array a)) b (Fn [b (Ref a)] b)] b)` | Array, start value, function |
 | `Array.sort` | `(Fn [(Ref (Array a)) (Fn [(Ref a) (Ref a)] Bool)] (Array a))` | Sorted copy. The function says whether the first comes first. Equal elements keep their order |
+| `Array.append` | `(Fn [(Array a) (Ref (Array a))] (Array a))` | The first, with copies of the elements of the second behind it |
+| `Array.slice` | `(Fn [(Ref (Array a)) Int Int] (Array a))` | Copies of the elements from the first index up to, not including, the second |
+| `Array.any` `Array.all` | `(Fn [(Ref (Array a)) (Fn [(Ref a)] Bool)] Bool)` | Does the function say true to one of them, or to all? |
 
 `Array.sort-part` is the function behind `Array.sort`. It returns the positions in order.
 
@@ -107,6 +111,8 @@ There are two kinds of text. A literal such as `"hi"` is a *C string*: a `(Ptr B
 a 0 byte and never changes. A *String* is an `(Array Byte)`: it has a length, can grow, and
 is freed like any array. Text is bytes: the library does not know Unicode.
 
+The built-in [`(str "a" n &x)`](data-types.md#str) makes a String of any number of values.
+
 | Function | Type | |
 | --- | --- | --- |
 | `String.from-cstr` | `(Fn [(Ptr Byte)] (Array Byte))` | |
@@ -119,8 +125,19 @@ is freed like any array. Text is bytes: the library does not know Unicode.
 | `String.at` | `(Fn [(Ref (Array Byte)) Int (Ref (Array Byte))] Bool)` | Is it at this index? |
 | `String.split` | `(Fn [(Ref (Array Byte)) Byte] (Array (Array Byte)))` | The parts between a separator |
 | `String.replace` | `(Fn [(Ref (Array Byte)) (Ref (Array Byte)) (Ref (Array Byte))] (Array Byte))` | Copy with the second replaced by the third, everywhere |
+| `String.join` | `(Fn [(Ref (Array (Array Byte))) (Ptr Byte)] (Array Byte))` | The parts with this between them |
+| `String.lines` | `(Fn [(Ref (Array Byte))] (Array (Array Byte)))` | Without the `\n`, or `\r\n`, at their end |
+| `String.words` | `(Fn [(Ref (Array Byte))] (Array (Array Byte)))` | What is between spaces, tabs and newlines. None is empty |
+| `String.trim` | `(Fn [(Ref (Array Byte))] (Array Byte))` | Without those at both ends |
+| `String.last` | `(Fn [(Ref (Array Byte)) Byte] Int)` | Last index of the byte. Otherwise -1 |
+| `String.<` | `(Fn [(Ref (Array Byte)) (Ref (Array Byte))] Bool)` | By their bytes, for `Array.sort` |
+| `String.is-in` | `(Fn [(Ref (Array Byte)) (Ref (Array (Array Byte)))] Bool)` | Is it one of these? |
+| `String.lower` `String.upper` | `(Fn [(Ref (Array Byte))] (Array Byte))` | Only the letters a to z |
+| `String.pad` `String.pad-left` | `(Fn [(Array Byte) Int] (Array Byte))` | With spaces behind or in front of it, up to this many bytes |
+| `String.has` `String.starts` `String.ends` `String.is` | Macros | `(String.has &s "eel")`: is that in it, at its start, at its end, or all of it? What to look for can be all that `str` takes |
 | `cstr-length` | `(Fn [(Ptr Byte)] Int)` | Without the 0 |
-| `Byte.is-digit` `Byte.is-space` | `(Fn [Byte] Bool)` | |
+| `Byte.is-digit` `Byte.is-space` `Byte.is-letter` | `(Fn [Byte] Bool)` | |
+| `Byte.lower` `Byte.upper` | `(Fn [Byte] Byte)` | |
 
 ```clojure
 (include "std.slarp")
@@ -151,6 +168,9 @@ The functions below work on `Int`. See [Output](#output) for printing other widt
 | `Int.abs` | `(Fn [Int] Int)` | |
 | `Int.to-string` | `(Fn [Int] (Array Byte))` | |
 | `Int.from-c-int` | `(Fn [Int] Int)` | For [results of C functions](c.md#c-int) |
+| `Float64.to-string` | `(Fn [Float64 Int] (Array Byte))` | With so many decimals, rounded as C does. `str` gives as many as it takes to read the same value back |
+| `String.to-float` | `(Fn [(Ref (Array Byte))] (Maybe Float64))` | The nearest `Float64`. Digits, with a sign, a `.` and an exponent if you like |
+| `Float64.is-finite` | `(Fn [Float64] Bool)` | False for infinity and NaN |
 | `Int.format` | `(Fn [Int] Int)` | Used by `print-int`: writes digits at the end of `Int.buffer`, returns where they start |
 
 ## Output
@@ -304,7 +324,7 @@ passed on as exactly one argument, so a space or a `*` in a file name has no spe
 
 (defn main []
   (let [name (String.from-cstr "two words") year 2026]
-    (do (run echo hello "to you" @&name (Int.to-string year))     ; its exit code
+    (do (run echo hello "to you" &name (+ year 0))                ; its exit code
         (print-int (run sh -c "exit 3")) (println "")
         (let [sorted (Command.capture (pipe (sh printf "carp\neel\nbream\n") (sh sort) (sh head -2)))]
           (do (String.print (Capture.text &sorted))
@@ -325,7 +345,9 @@ carp
 | A name: `ls`, `-O2`, `src/x.c` | That text |
 | A whole number: `7`, `-3` | Its value in decimal. `007` and `0x7` are both `7`: write `"007"` to keep the zeroes |
 | `"a string"` | That text. For what cannot be a name: text with a space, `;`, quotes or brackets, with a `.` in a number, or with `&`, `@`, `%`, `'` or a backtick in front |
-| Anything else | An expression that gives a String, which becomes one word: `(Int.to-string n)`, or `@&s` to keep `s` |
+| `[&folder "/" n]` | These parts as one word, as [`str`](data-types.md#str) puts them together |
+| `%@words` | All words that are in an array. `words` is a reference to it, such as `&options` |
+| Anything else | An expression. Its value becomes one word, as `str` writes it: `&s`, or `(+ n 1)` |
 
 | Form | Gives | |
 | --- | --- | --- |
@@ -337,6 +359,7 @@ carp
 | --- | --- | --- |
 | `Command.run` | `(Fn [Command] Int)` | Exit code, or 128 plus the signal that stopped it. In a pipe, that of the last program. 127 if it could not be started, which is also reported on stderr |
 | `Command.capture` | `(Fn [Command] Capture)` | The exit code and what it wrote to stdout: `Capture.code` and `Capture.text` |
+| `Command.capture-all` | `(Fn [Command] Capture)` | The same, with what it wrote to stderr in between |
 | `Command.output` | `(Fn [Command] (Result (Array Byte) Int))` | What it wrote to stdout if it ended with 0, or else how it ended. For [`try`](#result) |
 | `Command.exec` | `(Fn [Command] Unit)` | Replaces your program by the command. Only returns if that fails |
 | `Command.of` | `(Fn [(Array (Array Byte))] Command)` | From words you already have. `sh` makes this |
@@ -380,6 +403,7 @@ hi
 | `cmd-start` | `(Fn [Int Int Int] Int)` | Starts it with these file descriptors as stdin, stdout and stderr. Process id |
 | `cmd-wait` | `(Fn [Int] Int)` | Waits for a process id. Exit code, as `cmd-run` |
 | `cmd-wait-pid` | `(Fn [Int] Int)` | Same, but returns which process it was. -1 waits for any. The exit code is in `cmd-code` |
+| `cmd-poll-pid` | `(Fn [Int] Int)` | The process id if that one ended, with its exit code in `cmd-code`. 0 if it still runs |
 | `pipe-open` | `(Fn [] Unit)` | Makes a pipe: write to `pipe-in`, read from `pipe-out`. Neither is 0, 1 or 2 |
 | `file-open` `file-create` | `(Fn [(Ptr Byte)] Int)` | File descriptor to read, or to write a new file. -1 if that fails. Never 0, 1 or 2, also if the program was started without one of those |
 | `env-get` | `(Fn [(Ptr Byte)] (Ptr Byte))` | Environment variable, or `""` |
@@ -389,7 +413,7 @@ hi
 Set `cmd-timeout` to a number of seconds to stop programs that take longer. [`nob.slarp`](../nob.slarp)
 is a larger example.
 
-The other functions in the file support these: `cmd-put`, `cmd-above`, `cmd-raise`, `cmd-int` and `pipe-fd`.
+The other functions in the file support these: `cmd-put`, `cmd-above`, `cmd-raise`, `cmd-int`, `cmd-launch`, `cmd-ended`, `cmd-look` and `pipe-fd`.
 
 ### On Windows
 

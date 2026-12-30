@@ -69,7 +69,8 @@
 ; Something with a name: `uses` is every word in its definition. That is more than it calls,
 ; as a local can have the name of a function too, and never less.
 (deftype Definition
-  [name (Array Byte)
+  [file Int                  ; which one it is in
+   name (Array Byte)
    module (Array Byte)       ; with a dot at the end, or empty
    form (Array Byte)         ; defn, defmacro, register ...
    uses (Array (Array Byte))])
@@ -78,8 +79,8 @@
   (or (or (or (is w "defn") (is w "def")) (or (is w "defmacro") (is w "defndynamic")))
       (or (is w "register") (is w "implement"))))
 
-; Everything that a source defines, and the names that it offers. A defmodule can hold others.
-(defn definitions [before source]
+; Everything that a source defines, the names that it offers and the files that it includes. A defmodule can hold others.
+(defn definitions [before file source]
   (let [all before words (words-of source) i 0 depth 0 n (Array.length &words)
         module (str "") modules (the (Array Int) []) ; the depth that each open one is at
         around (the (Array (Array Byte)) [])]        ; and the module that it is in
@@ -93,11 +94,15 @@
                               (set! modules (Array.push-back modules depth))
                               (set! depth (+ depth 1))
                               (set! i (+ i 3)))
+                          (is head "include")
+                          (let [w (Array.nth &words (+ i 2)) path (String.slice w 1 (Array.length w))]
+                            (do (set! all (Array.push-back all (Definition.init file path (str "") (str "include") [])))
+                                (set! i (+ i 4))))
                           (is head "offer") ; each name in it
                           (do (set! i (+ i 2))
                               (while (and (< i n) (not (is (Array.nth &words i) ")")))
                                 (do (set! all (Array.push-back all
-                                      (Definition.init (join &[@&module @(Array.nth &words i)]) @&module (str "offer") [])))
+                                      (Definition.init file (join &[@&module @(Array.nth &words i)]) @&module (str "offer") [])))
                                     (set! i (+ i 1))))
                               (set! i (+ i 1)))
                           (is-definition head)
@@ -110,7 +115,7 @@
                                               (or (is u ")") (is u "]")) (set! inside (- inside 1))
                                               (set! uses (Array.push-back uses @u)))
                                         (set! at (+ at 1)))))
-                                (set! all (Array.push-back all (Definition.init name @&module @head uses)))
+                                (set! all (Array.push-back all (Definition.init file name @&module @head uses)))
                                 (set! i at)))
                           (do (set! depth (+ depth 1)) (set! i (+ i 1)))))
                   (is w "(") (do (set! depth (+ depth 1)) (set! i (+ i 1)))
@@ -151,16 +156,40 @@
               (if (= (Array.length &m) 0) (set! going false) (set! m (outer &m)))))
         found)))
 
+; Is that the file at this path?
+(defn is-named [path file]
+  (let [n (- (Array.length path) (Array.length file))]
+    (and (> n 0) (and (String.at path n file) (= @(Array.nth path (- n 1)) \/)))))
+
+; For each file, which of them are there when it is: std.slarp, what it includes, and what those include. A name in it cannot
+; mean what is in another file. The first `library` of them are the library, and the others can use all of that.
+(defn visible [paths library found]
+  (Array.map &(Array.range 0 (Array.length paths))
+    (let [paths @paths includes (Array.filter found (fn [d] (is (Definition.form d) "include")))]
+      (fn [k]
+        (let [seen (Array.map &(Array.range 0 (Array.length &paths))
+                          (let [me @k all @&paths]
+                            (fn [i] (or (= @i me) (or (is (Array.nth &all @i) "std/std.slarp") (and (>= me library) (< @i library))))))) more true]
+          (do (while more
+                (do (set! more false)
+                    (foreach [d &includes]
+                      (when @(Array.nth &seen @(Definition.file d))
+                        (for [i 0 (Array.length &paths)]
+                          (when (and (not @(Array.nth &seen i)) (is-named (Array.nth &paths i) (Definition.name d)))
+                            (do (set! seen (Array.aset seen i true)) (set! more true))))))))
+              seen))))))
+
 ; For each definition, the others that it names.
-(defn edges [all]
+(defn edges [all seen]
   (Array.map all
-    (let [mine @all]
+    (let [mine @all seen @seen]
       (fn [d]
-        (let [out (the (Array Int) []) words (sorted-set (Definition.uses d))]
+        (let [out (the (Array Int) []) words (sorted-set (Definition.uses d)) here (Array.nth &seen @(Definition.file d))]
           (do (for [j 0 (Array.length &mine)]
                 (let [other (Array.nth &mine j) hit false]
                   (do (foreach [w &words]
-                        (when (and (not hit) (names w (Definition.module d) other)) (set! hit true)))
+                        (when (and (not hit) (and @(Array.nth here @(Definition.file other)) (names w (Definition.module d) other)))
+                          (set! hit true)))
                       (when hit (set! out (Array.push-back out j))))))
               out))))))
 
@@ -215,13 +244,13 @@
   (let [all (str "")] (do (for [i 0 n] (set! all (String.append-cstr all text))) all)))
 
 ; What the compiler says about safe code that uses definition d. A macro is called with
-; so many strings. The number i is for the files.
+; so many strings, or from 7 on with the same number and one more, each in a [list]. The number i is for the files.
 (defn answer [directory files d parameters i]
   (let [base (join &[@directory (str "/") (Int.to-string i) (str "-") (Int.to-string parameters)])
         plugin (String.append-cstr @&base "-safe.slarp") input (String.append-cstr @&base ".slarp")]
     (do (write-text &plugin
           &(if (is (Definition.form d) "defmacro")
-             (join &[(str "(defn try-it [] (") @(Definition.name d) (repeated " \"x\"" parameters) (str "))\n")])
+             (join &[(str "(defn try-it [] (") @(Definition.name d) (if (< parameters 7) (repeated " \"x\"" parameters) (repeated " [\"x\" \"x\"]" (- parameters 6))) (str "))\n")])
              (join &[(str "(defn try-it [] (do ") @(Definition.name d) (str " ()))\n")])))
         (write-text &input &(join &[@files (str "(include-safe \"") plugin (str "\")\n(defn main [] 0)\n")]))
         (cmd "./slarp ir")
@@ -234,7 +263,7 @@
 ; a macro has is found out by trying.
 (defn ask [directory files all i reached]
   (let [d (Array.nth all i) last (str "") ok false p 0]
-    (do (while (and (not ok) (< p (if (is (Definition.form d) "defmacro") 5 1)))
+    (do (while (and (not ok) (< p (if (is (Definition.form d) "defmacro") 10 1)))
           (do (set! last (answer directory files d p i))
               (set! ok (refused &last))
               (set! p (+ p 1))))
@@ -250,7 +279,7 @@
   (let [paths (Array.map &(Array.filter &(String.split &(output-of (sh ls std)) \newline)
                              (fn [name] (> (Array.length name) 0)))
                          (fn [name] (String.append (str "std/") name)))
-        i 1 failed 0
+        i 1 failed 0 library (Array.length &paths)
         ; the tests run this twice at once, with and without files
         directory (str (if (> (cmd-int argc) 1) "build/authority-with" "build/authority"))
         found (the (Array Definition) []) files (str "")]
@@ -258,13 +287,13 @@
         (while (< i (cmd-int argc))
           (do (set! paths (Array.push-back paths (str (Pointer.get argv i)))) (set! i (+ i 1))))
         (fresh-directory (Array.unsafe-raw &(terminated &directory)))
-        (foreach [path &paths]
-          (let [source (read-text path)]
-            (do (set! found (definitions found &source))
+        (for [k 0 (Array.length &paths)]
+          (let [path (Array.nth &paths k) source (read-text path)]
+            (do (set! found (definitions found k &source))
                 (set! files (join &[files (str "(include \"") @path (str "\") ")])))))
-        (let [all (Array.filter &found (fn [d] (not (is (Definition.form d) "offer"))))
+        (let [all (Array.filter &found (fn [d] (not (or (is (Definition.form d) "offer") (is (Definition.form d) "include")))))
               offers (Array.filter &found (fn [d] (is (Definition.form d) "offer")))
-              out (edges &all)
+              out (edges &all &(visible &paths library &found))
               reached (Array.map &(Array.range 0 (Array.length &all))
                         (let [a @&all o @&out] (fn [k] (calls @k &a &o true))))
               listed (exceptions)]

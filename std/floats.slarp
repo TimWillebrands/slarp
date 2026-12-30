@@ -1,0 +1,159 @@
+; A Float64 as text with so many decimals, and back: part of std.slarp. Both are exact. A float is a whole number times a power of
+; 2, so it has an end in decimal too: this makes all of those digits, and only then rounds. `show` is for the shortest text that
+; is read as the same number again.
+(defmodule Float64
+  (private bits-of of-bits times digits-of whole rounded one-more compare power-of-10 nearest midpoint value-of)
+
+  (sig bits-of (Fn [Float64] Int))
+  (defn bits-of [x] (let [y x] (Pointer.get (Pointer.at Int (Pointer.address (Pointer.to &y))) 0)))
+  (sig of-bits (Fn [Int] Float64))
+  (defn of-bits [n] (let [y n] (Pointer.get (Pointer.at Float64 (Pointer.address (Pointer.to &y))) 0)))
+
+  (sig is-finite (Fn [Float64] Bool))
+  (defn is-finite [x] (= (- x x) 0.0))
+
+  ; A large whole number has nine digits in each element, the lowest first. n is less than a billion.
+  (sig times (Fn [(Array Int) Int] (Array Int)))
+  (defn times [number n]
+    (let [r number i 0 carry 0]
+      (do (while (< i (Array.length &r))
+            (let [x (+ (* @(Array.nth &r i) n) carry)]
+              (do (Array.aset! &r i (mod x 1000000000)) (set! carry (/ x 1000000000)) (set! i (+ i 1)))))
+          (while (> carry 0) (do (set! r (Array.push-back r (mod carry 1000000000))) (set! carry (/ carry 1000000000))))
+          r)))
+
+  ; Its digits, the first one first and never a 0.
+  (sig digits-of (Fn [(Ref (Array Int))] (Array Byte)))
+  (defn digits-of [number]
+    (let [s (the (Array Byte) []) i (- (Array.length number) 1)]
+      (do (while (>= i 0)
+            (let [x @(Array.nth number i) unit 100000000]
+              (do (while (> unit 0)
+                    (let [d (mod (/ x unit) 10)]
+                      (do (when (or (> d 0) (> (Array.length &s) 0)) (set! s (Array.push-back s (cast Byte (+ 48 d)))))
+                          (set! unit (/ unit 10)))))
+                  (set! i (- i 1)))))
+          s)))
+
+  ; part times 2 to the power, as digits and how many of them are behind the point.
+  (deftype Decimal [digits (Array Byte) behind Int])
+  (sig whole (Fn [Int Int] Decimal))
+  (defn whole [part power]
+    (let [number [(mod part 1000000000) (/ part 1000000000)] left (Int.abs power)] ; a part has at most 55 bits
+      (do (while (> left 0) ; 1/2 is 5/10
+            (let [step (Int.min left 12) n 1]
+              (do (for [i 0 step] (set! n (* n (if (< power 0) 5 2))))
+                  (set! number (times number n))
+                  (set! left (- left step)))))
+          (Decimal.init (digits-of &number) (Int.max 0 (- 0 power))))))
+
+  ; ------------------------------------------------------------ to text
+
+  ; (Float64.to-string 2.5 1) is "2.5", and with 0 decimals it is "2": what is exactly in between goes to the even one.
+  (sig to-string (Fn [Float64 Int] (Array Byte)))
+  (defn to-string [x decimals]
+    (let [bits (bits-of x) power (bit-and (bit-shift-right bits 52) 2047) part (bit-and bits 0xFFFFFFFFFFFFF)
+          s (if (< bits 0) [\-] (the (Array Byte) []))]
+      (cond (= power 2047) (if (= part 0) (String.append-cstr s "inf") (String.from-cstr "nan"))
+            (let [d (whole (if (= power 0) part (+ part 0x10000000000000)) (- (Int.max power 1) 1075))
+                  n (Array.length (Decimal.digits &d))
+                  keep (+ (- n @(Decimal.behind &d)) decimals) ; how many digits stay, at most
+                  kept (rounded (Decimal.digits &d) keep)
+                  ahead (- (Array.length &kept) decimals)]
+              (do (when (<= ahead 0) (set! s (Array.push-back s \0)))
+                  (for [i (Int.min ahead 0) (Array.length &kept)]
+                    (do (when (and (= i ahead) (> decimals 0)) (set! s (Array.push-back s \.)))
+                        (set! s (Array.push-back s (if (< i 0) \0 @(Array.nth &kept i))))))
+                  (when (and (> decimals 0) (= (Array.length &kept) ahead)) (set! s (Array.push-back s \.)))
+                  s)))))
+
+  ; The first `keep` digits, one higher if what comes after that is more than half, or half behind an odd one.
+  (sig rounded (Fn [(Ref (Array Byte)) Int] (Array Byte)))
+  (defn rounded [digits keep]
+    (let [n (Array.length digits)]
+      (cond (< keep 0) []
+            (>= keep n) (let [s @digits] (do (while (< (Array.length &s) keep) (set! s (Array.push-back s \0))) s))
+            (let [s (String.slice digits 0 keep) next @(Array.nth digits keep) rest false i (+ keep 1)
+                  odd (and (> keep 0) (= (mod (cast Int @(Array.nth digits (- keep 1))) 2) 1))]
+              (do (while (and (not rest) (< i n)) (do (set! rest (/= @(Array.nth digits i) \0)) (set! i (+ i 1))))
+                  (if (or (> next \5) (and (= next \5) (or rest odd))) (one-more s) s))))))
+  (sig one-more (Fn [(Array Byte)] (Array Byte)))
+  (defn one-more [digits]
+    (let [s digits i (- (Array.length &s) 1)]
+      (do (while (and (>= i 0) (= @(Array.nth &s i) \9)) (do (Array.aset! &s i \0) (set! i (- i 1))))
+          (if (>= i 0) (do (Array.aset! &s i (+ @(Array.nth &s i) 1u8)) s) (String.append [\1] &s)))))
+
+  ; ------------------------------------------------------------ from text
+
+  ; Is a more than b? 1 if so, 0 if they are the same and -1 if it is less. Neither begins with a 0.
+  (sig compare (Fn [(Ref Decimal) (Ref Decimal)] Int))
+  (defn compare [a b]
+    (let [p (Decimal.digits a) q (Decimal.digits b) n (Array.length p) m (Array.length q) i 0 r 0
+          ahead (- (- n @(Decimal.behind a)) (- m @(Decimal.behind b)))]
+      (cond (or (= n 0) (= m 0)) (- (Int.min n 1) (Int.min m 1))
+            (/= ahead 0) (if (> ahead 0) 1 -1)
+            (do (while (and (= r 0) (< i (Int.max n m)))
+                  (let [c (if (< i n) @(Array.nth p i) \0) d (if (< i m) @(Array.nth q i) \0)]
+                    (do (set! r (cond (> c d) 1 (< c d) -1 0)) (set! i (+ i 1)))))
+                r))))
+
+  ; What is halfway between the float with these bits and the next one.
+  (sig midpoint (Fn [Int] Decimal))
+  (defn midpoint [bits]
+    (let [power (bit-shift-right bits 52) part (bit-and bits 0xFFFFFFFFFFFFF)]
+      (whole (+ (* 2 (if (= power 0) part (+ part 0x10000000000000))) 1) (- (Int.max power 1) 1076))))
+
+  (sig power-of-10 (Fn [Int] Float64))
+  (defn power-of-10 [n] (let [x 1.0] (do (for [i 0 n] (set! x (* x 10.0))) x)))
+
+  ; The float that is nearest to d, from one that is close to it.
+  (sig nearest (Fn [(Ref Decimal) Float64] Float64))
+  (defn nearest [d guess]
+    (let [bits (Int.min (bits-of guess) 0x7FEFFFFFFFFFFFFF) going true]
+      (do (while going
+            (let [above (compare d &(midpoint bits)) even (= (bit-and bits 1) 0)]
+              (cond (and (< bits 0x7FF0000000000000) (or (> above 0) (and (= above 0) (not even)))) (set! bits (+ bits 1))
+                    (= bits 0) (set! going false)
+                    (let [below (compare d &(midpoint (- bits 1)))]
+                      (if (or (< below 0) (and (= below 0) (not even))) (set! bits (- bits 1)) (set! going false))))))
+          (of-bits bits))))
+
+  ; A number as in 12, -0.5, .5 or 1.5e-3, and nothing around it: the nearest float.
+  (sig parse (Fn [(Ref (Array Byte))] (Maybe Float64)))
+  (defn parse [s]
+    (let [n (Array.length s) i 0 negative false digits (the (Array Byte) []) behind 0 seen 0 point false going true exponent 0 ok true]
+      (do (when (and (< i n) (or (= @(Array.nth s i) \-) (= @(Array.nth s i) \+))) (do (set! negative (= @(Array.nth s i) \-)) (set! i 1)))
+          (while (and going (< i n))
+            (let [c @(Array.nth s i)]
+              (cond (Byte.is-digit c)
+                    (do (when (or (/= c \0) (> (Array.length &digits) 0)) (set! digits (Array.push-back digits c)))
+                        (when point (set! behind (+ behind 1)))
+                        (set! seen (+ seen 1))
+                        (set! i (+ i 1)))
+                    (and (= c \.) (not point)) (do (set! point true) (set! i (+ i 1)))
+                    (set! going false))))
+          (when (and (< i n) (or (= @(Array.nth s i) \e) (= @(Array.nth s i) \E)))
+            (let [from (if (and (< (+ i 1) n) (= @(Array.nth s (+ i 1)) \+)) (+ i 2) (+ i 1))]
+              (match (String.to-int &(String.slice s from n))
+                (Maybe.Just e) (do (set! exponent e) (set! i n))
+                (Maybe.Nothing) (set! ok false))))
+          (if (or (= seen 0) (or (not ok) (< i n))) (Maybe.Nothing)
+            (let [x (value-of (Decimal.init digits (- behind exponent)))] (Maybe.Just (if negative (* -1.0 x) x)))))))
+
+  (sig value-of (Fn [Decimal] Float64))
+  (defn value-of [d]
+    (let [digits (Decimal.digits &d) n (Array.length digits) used (Int.min n 18)
+          e (- (- n used) @(Decimal.behind &d))
+          first (cast Float64 (Maybe.or (String.to-int &(String.slice digits 0 used)) 0))
+          size (- n @(Decimal.behind &d))]
+      (cond (= n 0) 0.0
+            (> size 310) (/ 1.0 0.0)
+            (< size -330) 0.0
+            ; Both are exact, and so there is one rounding.
+            (and (<= n 15) (<= (Int.abs e) 22)) (if (< e 0) (/ first (power-of-10 (- 0 e))) (* first (power-of-10 e)))
+            (nearest &d (cond (< e -300) (/ (/ first (power-of-10 300)) (power-of-10 (- -300 e)))
+                              (< e 0) (/ first (power-of-10 (- 0 e)))
+                              (* first (power-of-10 e))))))))
+
+(sig String.to-float (Fn [(Ref (Array Byte))] (Maybe Float64)))
+(defn String.to-float [s] (Float64.parse s))
