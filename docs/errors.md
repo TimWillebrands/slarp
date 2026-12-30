@@ -312,6 +312,7 @@ A message from [`macro-error`](macros.md#deciding) has the text that the macro g
 | Message | Cause |
 | --- | --- |
 | `input too large, a compiler table is full` | See [limits](front-end.md#limits) |
+| `too many nodes in this program` with the limit | [A node](front-end.md#limits) is a name, a number, a string or a list. If macros made most of them, look at the macro in the message: one that calls itself with the rest of its arguments copies them each time |
 | `cannot read input` | The compiler could not read stdin, or it was given a directory |
 | `cannot read` with a file | The file does not exist, or you may not read it |
 | `cannot write to` with a directory | Slarp needs to write a temporary file in `TMPDIR` or `/tmp` |

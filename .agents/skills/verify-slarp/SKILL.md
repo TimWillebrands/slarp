@@ -138,7 +138,7 @@ Nothing covers these:
 
 - the message of a place that is never reached (`trap-never`)
 - a full disk, or a system without room for a process, for `Files.write` and `Programs.output`
-- the compiler's table limits in `check-room`
+- the compiler's table limits in `check-room`. The one for nodes has cases in `tests/cases.slarp`
 - the example of a kernel in `docs/freestanding.md` is only compiled. Boot it by hand after a change to it
 - the smallest integer divided by -1 in trusted code. In safe code it stops the program, and `tests/safe.slarp` covers that
 - a real Raspberry Pi 4. The tests run in the emulator, which shows no mistakes with caches and no late errors of devices. The kernel from Slarp's own
