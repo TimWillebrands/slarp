@@ -8988,8 +8988,8 @@ ___
 | `(defn main [] (do (each-row [a] [[1 2]] ()) 0))` | `each-row needs a value for each name in every row` |
 | `(defn main [] (do (each-row a [[1 2]] ()) 0))` | `each-row needs [name ...] [[value ...] ...]` |
 | `(defn main [] (do (each-row [a b] [[1 "x"] [2.5 3]] ()) 0))` | accepted |
-| `(defmacro f [:rest more] (option 'a more 0)) (defn main [] (f a))` | `a name needs a value behind it` |
-| `(defmacro f [:rest more] (length (other-options more '(a)))) (defn main [] (f b))` | `a name needs a value behind it` |
+| `(defmacro f [:rest more] (value-named 'a more 0)) (defn main [] (f a))` | `a name needs a value behind it` |
+| `(defmacro f [:rest more] (length (values-not-named more '(a)))) (defn main [] (f b))` | `a name needs a value behind it` |
 | `(defn unless [] 1)` | `already defined: unless` |
 | `(defn main [] (-> 1 ()))` | `-> needs a function in every step` |
 | `(defn main [] (Result.or (try [x] (Result.Ok 1)) 0))` | `try needs [name result ...]` |

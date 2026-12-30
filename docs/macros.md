@@ -128,7 +128,7 @@ A number, a character or a string stands for itself. A name is a parameter, or a
 ## Names with a value
 
 A macro with `:rest more` can have names with a value behind them. The library has two functions to take those apart:
-`(option 'turned more 0)` is what stands behind `turned`, or `0` if it is not there, and `(other-options more '(turned colour))`
+`(value-named 'turned more 0)` is what stands behind `turned`, or `0` if it is not there, and `(values-not-named more '(turned colour))`
 has the pairs with another name.
 
 ```clojure
@@ -136,8 +136,8 @@ has the pairs with another name.
 
 (defn plank [long turned colour] (str long " m, " turned " degrees, " colour "\n"))
 (defmacro board [long :rest more]
-  (if (empty? (other-options more '(turned colour)))
-    `(plank %long %(option 'turned more 0) %(option 'colour more "brown"))
+  (if (empty? (values-not-named more '(turned colour)))
+    `(plank %long %(value-named 'turned more 0) %(value-named 'colour more "brown"))
     (macro-error "a board has: turned, colour")))
 
 (defn main []
