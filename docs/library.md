@@ -172,6 +172,8 @@ The functions below work on `Int`. See [Output](#output) for printing other widt
 | `Int.from-c-int` | `(Fn [Int] Int)` | For [results of C functions](c.md#c-int) |
 | `Float64.to-string` | `(Fn [Float64 Int] (Array Byte))` | With so many decimals, rounded as C does. `str` gives as many as it takes to read the same value back |
 | `String.to-float` | `(Fn [(Ref (Array Byte))] (Maybe Float64))` | The nearest `Float64`. Digits, with a sign, a `.` and an exponent if you like |
+| `Float64.bits-of` `Float32.bits-of` | `(Fn [Float64] Int)` `(Fn [Float32] Int)` | The bits that it is made of, for a file or a message |
+| `Float64.of-bits` `Float32.of-bits` | `(Fn [Int] Float64)` `(Fn [Int] Float32)` | The number that these bits make |
 | `Float64.is-finite` | `(Fn [Float64] Bool)` | False for infinity and NaN |
 | `Int.format` | `(Fn [Int] Int)` | Used by `print-int`: writes digits at the end of `Int.buffer`, returns where they start |
 

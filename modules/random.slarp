@@ -1,0 +1,201 @@
+; Random numbers that come back: the same seed gives the same ones, on every computer. Not for secrets.
+;
+;   (let [dice (Random.of 7)]
+;     (do (Random.below! &dice 6)                 ; 0 to 5
+;         (Random.between! &dice 1.0 2.0)
+;         (Random.pick! &dice &["perch" "eel"]))) ; a copy of one of them
+;
+; Random gives what random.Random of Python gives for that seed, and Noise what numpy.random.default_rng gives. So a program that
+; came from there makes the same things here. Take Random to choose, and Noise for many numbers or for a bell curve.
+(include "maths.slarp")
+
+; The Mersenne Twister, MT19937.
+(defmodule Random
+  (private twist! word!)
+  (deftype State [words (Array Int) at Int])           ; 624 words of 32 bits, and how many of them are used
+  (def low 0xffffffff)
+
+  (sig of (Fn [Int] State))
+  (defn of [seed]
+    (let [n (Int.abs seed) key (if (> n low) [(bit-and n low) (bit-shift-right n 32)] [n]) size (Array.length &key)
+          w (Array.map &(Array.range 0 624) (fn [_] 0)) at 1 k 0]
+      (do (Array.aset! &w 0 19650218)
+          (for [i 1 624]
+            (let [last @(Array.nth &w (- i 1))]
+              (Array.aset! &w i (bit-and (+ (* 1812433253 (bit-xor last (bit-shift-right last 30))) i) low))))
+          (for [_ 0 624]
+            (let [last @(Array.nth &w (- at 1)) mixed (bit-xor @(Array.nth &w at) (bit-and (* (bit-xor last (bit-shift-right last 30)) 1664525) low))]
+              (do (Array.aset! &w at (bit-and (+ mixed (+ @(Array.nth &key k) k)) low))
+                  (set! at (+ at 1)) (set! k (mod (+ k 1) size))
+                  (when (= at 624) (do (Array.aset! &w 0 @(Array.nth &w 623)) (set! at 1))))))
+          (for [_ 0 623]
+            (let [last @(Array.nth &w (- at 1)) mixed (bit-xor @(Array.nth &w at) (bit-and (* (bit-xor last (bit-shift-right last 30)) 1566083941) low))]
+              (do (Array.aset! &w at (bit-and (- mixed at) low))
+                  (set! at (+ at 1))
+                  (when (= at 624) (do (Array.aset! &w 0 @(Array.nth &w 623)) (set! at 1))))))
+          (Array.aset! &w 0 0x80000000)
+          (State.init w 624))))
+
+  (sig twist! (Fn [(Ref State)] Unit))
+  (defn twist! [r]
+    (let [w (State.words r)]
+      (do (for [i 0 624]
+            (let [y (bit-or (bit-and @(Array.nth w i) 0x80000000) (bit-and @(Array.nth w (mod (+ i 1) 624)) 0x7fffffff))]
+              (Array.aset! w i (bit-xor (bit-xor @(Array.nth w (mod (+ i 397) 624)) (bit-shift-right y 1)) (if (= (bit-and y 1) 1) 0x9908b0df 0)))))
+          (State.set-at! r 0))))
+
+  ; The next 32 bits.
+  (sig word! (Fn [(Ref State)] Int))
+  (defn word! [r]
+    (do (when (>= @(State.at r) 624) (twist! r))
+        (let [i @(State.at r) a @(Array.nth (State.words r) i)
+              b (bit-xor a (bit-shift-right a 11))
+              c (bit-xor b (bit-and (bit-shift-left b 7) 0x9d2c5680))
+              d (bit-xor c (bit-and (bit-shift-left c 15) 0xefc60000))]
+          (do (State.set-at! r (+ i 1)) (bit-xor d (bit-shift-right d 18))))))
+
+  ; A whole number of so many bits, at most 62.
+  (sig bits! (Fn [(Ref State) Int] Int))
+  (defn bits! [r n]
+    (if (<= n 32) (bit-shift-right (word! r) (- 32 n))
+      (let [first (word! r)] (bit-or first (bit-shift-left (bit-shift-right (word! r) (- 64 n)) 32)))))
+  ; From 0 up to 1, and never 1 itself.
+  (sig next! (Fn [(Ref State)] Float64))
+  (defn next! [r]
+    (let [a (bit-shift-right (word! r) 5) b (bit-shift-right (word! r) 6)]
+      (/ (+ (* (cast Float64 a) 67108864.0) (cast Float64 b)) 9007199254740992.0)))
+  (sig between! (Fn [(Ref State) Float64 Float64] Float64))
+  (defn between! [r a b] (+ a (* (- b a) (next! r))))
+  ; A whole number from 0 up to n, and not n itself.
+  (sig below! (Fn [(Ref State) Int] Int))
+  (defn below! [r n]
+    (let [size 0]
+      (do (assert (> n 0) "Random.below!: nothing is below 0")
+          (while (/= (bit-shift-right n size) 0) (set! size (+ size 1)))
+          (let [x (bits! r size)] (do (while (>= x n) (set! x (bits! r size))) x)))))
+  ; A copy of one of these.
+  (sig pick! (Fn [(Ref State) (Ref (Array a))] a))
+  (defn pick! [r xs] @(Array.nth xs (below! r (Array.length xs))))
+  ; Puts them in another order.
+  (sig shuffle! (Fn [(Ref State) (Ref (Array a))] Unit))
+  (defn shuffle! [r xs]
+    (let [i (- (Array.length xs) 1)]
+      (while (> i 0)
+        (let [j (below! r (+ i 1)) x @(Array.nth xs i)]
+          (do (Array.aset! xs i @(Array.nth xs j)) (Array.aset! xs j x) (set! i (- i 1))))))))
+
+; PCG64: a step of a number of 128 bits, and of that 64 bits, turned.
+(defmodule Noise
+  (private high-of less spread mixed step! add! full! half! curve edges)
+  ; The number, what a step adds, and the half that is left of the last 64 bits, or -1.
+  (deftype State [high Int low Int more-high Int more-low Int kept Int])
+  (def low 0xffffffff)
+
+  ; The high 64 bits of a times b, both without a sign.
+  (sig high-of (Fn [Int Int] Int))
+  (defn high-of [a b]
+    (let [al (bit-and a low) ah (bit-and (bit-shift-right a 32) low) bl (bit-and b low) bh (bit-and (bit-shift-right b 32) low)
+          first (+ (* ah bl) (bit-and (bit-shift-right (* al bl) 32) low))
+          second (+ (* al bh) (bit-and first low))]
+      (+ (* ah bh) (+ (bit-and (bit-shift-right first 32) low) (bit-and (bit-shift-right second 32) low)))))
+  (sig less (Fn [Int Int] Bool))
+  (defn less [a b] (< (cast UInt64 a) (cast UInt64 b)))
+
+  (sig add! (Fn [(Ref State) Int Int] Unit))
+  (defn add! [g high low]
+    (let [sum (+ @(State.low g) low)]
+      (do (State.set-high! g (+ (+ @(State.high g) high) (if (less sum low) 1 0))) (State.set-low! g sum))))
+  (sig step! (Fn [(Ref State)] Unit))
+  (defn step! [g]
+    (let [by-high 0x2360ed051fc65da4 by-low 0x4385df649fccf645 h @(State.high g) l @(State.low g)]
+      (do (State.set-high! g (+ (high-of l by-low) (+ (* h by-low) (* l by-high))))
+          (State.set-low! g (* l by-low))
+          (add! g @(State.more-high g) @(State.more-low g)))))
+
+  ; Two steps of the mixer that makes a whole state of a short seed.
+  (sig spread (Fn [Int Int Int] Int))
+  (defn spread [x with next] (let [y (bit-and (* (bit-xor x with) next) low)] (bit-xor y (bit-shift-right y 16))))
+  (sig mixed (Fn [Int Int] Int))
+  (defn mixed [x y] (let [z (bit-and (- (* 0xca01f9dd x) (* 0x4973f715 y)) low)] (bit-xor z (bit-shift-right z 16))))
+
+  (sig of (Fn [Int] State))
+  (defn of [seed]
+    (let [key [(bit-and seed low) (bit-and (bit-shift-right seed 32) low) 0 0] pool [0 0 0 0] with 0x43b0d7e5 out (the (Array Int) [])]
+      (do (for [i 0 4]
+            (let [next (bit-and (* with 0x931e8875) low)] (do (Array.aset! &pool i (spread @(Array.nth &key i) with next)) (set! with next))))
+          (for [from 0 4]
+            (for [to 0 4]
+              (unless (= from to)
+                (let [next (bit-and (* with 0x931e8875) low)]
+                  (do (Array.aset! &pool to (mixed @(Array.nth &pool to) (spread @(Array.nth &pool from) with next))) (set! with next))))))
+          (set! with 0x8b51f9dd)
+          (for [i 0 4]
+            (let [a (* 2 i) b (+ a 1) next (bit-and (* with 0x58f38ded) low) after (bit-and (* next 0x58f38ded) low)
+                  first (spread @(Array.nth &pool (mod a 4)) with next) second (spread @(Array.nth &pool (mod b 4)) next after)]
+              (do (set! out (Array.push-back out (bit-or first (bit-shift-left second 32)))) (set! with after))))
+          (let [o (fn [i] @(Array.nth &out i)) more-low (o 3)
+                g (State.init 0 0 (bit-or (bit-shift-left (o 2) 1) (bit-and (bit-shift-right more-low 63) 1)) (bit-or (bit-shift-left more-low 1) 1) -1)]
+            (do (step! &g) (add! &g (o 0) (o 1)) (step! &g) g)))))
+
+  ; The next 64 bits, and the next 32.
+  (sig full! (Fn [(Ref State)] Int))
+  (defn full! [g]
+    (do (step! g)
+        (let [x (bit-xor @(State.high g) @(State.low g)) turn (bit-and (bit-shift-right @(State.high g) 58) 63)]
+          (if (= turn 0) x
+            (bit-or (cast Int (bit-shift-right (cast UInt64 x) (cast UInt64 turn))) (bit-shift-left x (- 64 turn)))))))
+  (sig half! (Fn [(Ref State)] Int))
+  (defn half! [g]
+    (let [kept @(State.kept g)]
+      (if (>= kept 0) (do (State.set-kept! g -1) kept)
+        (let [x (full! g)] (do (State.set-kept! g (bit-and (bit-shift-right x 32) low)) (bit-and x low))))))
+
+  ; From 0 up to 1, and never 1 itself.
+  (sig next! (Fn [(Ref State)] Float64))
+  (defn next! [g] (* (cast Float64 (bit-and (bit-shift-right (full! g) 11) 0x1fffffffffffff)) 1.1102230246251565e-16))
+  (sig between! (Fn [(Ref State) Float64 Float64] Float64))
+  (defn between! [g a b] (+ a (* (- b a) (next! g))))
+  ; A whole number from 0 up to n, and not n itself. n is at most 4294967295.
+  (sig below! (Fn [(Ref State) Int] Int))
+  (defn below! [g n]
+    (if (= n 1) 0
+      (let [x (* (half! g) n) edge (mod (- 0x100000000 n) n)]
+        (do (assert (> n 0) "Noise.below!: nothing is below 0")
+            (while (< (bit-and x low) edge) (set! x (* (half! g) n)))
+            (bit-and (bit-shift-right x 32) low)))))
+  (sig pick! (Fn [(Ref State) (Ref (Array a))] a))
+  (defn pick! [g xs] @(Array.nth xs (below! g (Array.length xs))))
+
+  ; The bell curve, cut in 256 layers of the same size: a ziggurat. `edges` has how wide each layer is.
+  (sig curve (Fn [Float64] Float64))
+  (defn curve [x] (Maths.exp (/ (* (- 0.0 x) x) 2.0)))
+  (def edge 3.6541528853610088)
+  (def size 0.004928673233974652)
+  (def edges (static Float64 256))
+  (sig load! (Fn [] Unit))
+  (defn load! []
+    (when (= (Pointer.get edges 255) 0.0)
+      (let [i 254 above edge]
+        (do (while (> i 0)
+              (do (set! above (Maths.sqrt (* -2.0 (Maths.log (+ (/ size above) (curve above)))))) (Pointer.set! edges i above) (set! i (- i 1))))
+            (Pointer.set! edges 0 (/ size (curve edge)))
+            (Pointer.set! edges 255 edge)))))
+  ; Around 0, two out of three of them less than 1 away from it.
+  (sig normal! (Fn [(Ref State)] Float64))
+  (defn normal! [g]
+    (let [done false out 0.0]
+      (do (load!)
+          (while (not done)
+            (let [r (full! g) layer (bit-and r 255) far (bit-and (bit-shift-right r 9) 0xfffffffffffff)
+                  wide (Pointer.get edges layer) below (cond (= layer 0) edge (= layer 1) 0.0 (Pointer.get edges (- layer 1)))
+                  x (* (cast Float64 far) (/ wide 4503599627370496.0)) y (if (= (bit-and (bit-shift-right r 8) 1) 1) (- 0.0 x) x)]
+              (cond (< far (cast Int (* (/ below wide) 4503599627370496.0))) (do (set! out y) (set! done true))
+                    (= layer 0)                        ; the tail, that goes on for ever
+                      (while (not done)
+                        (let [a (* (/ -1.0 edge) (Maths.log (- 1.0 (next! g)))) b (- 0.0 (Maths.log (- 1.0 (next! g))))]
+                          (when (> (+ b b) (* a a))
+                            (do (set! out (if (= (bit-and (bit-shift-right far 8) 1) 1) (- 0.0 (+ edge a)) (+ edge a))) (set! done true)))))
+                    (let [high (if (= layer 1) 1.0 (curve (Pointer.get edges (- layer 1)))) low (curve wide)]
+                      (when (< (+ (* (- high low) (next! g)) low) (curve x))
+                        (do (set! out y) (set! done true)))))))
+          out))))
