@@ -1,0 +1,162 @@
+; Reads XML and makes a value of it. Safe code.
+;
+;   (match (Xml.read &text)
+;     (Maybe.Just root) (foreach [item &(Xml.all &root "item")] (say (Xml.get item "id") ": " (Xml.text item)))
+;     (Maybe.Nothing) (die "that is no XML"))
+;
+; It knows elements, attributes, text, CDATA, and the five names with an & that XML has. It skips comments, and what stands around
+; the root. It does not check a DTD, and it leaves names such as `svg:path` as they are.
+(defmodule Xml
+  (private Got at is-space ends-name past plain element)
+  (deftype Node
+    (Text [(Array Byte)])
+    (Element [(Array Byte) (Array (Array Byte)) (Array (Array Byte)) (Array Node)]))   ; a name, names and values of attributes, and what is in it
+  (deftype Got (One [Node Int]))                       ; and behind it, or -1 for what is wrong
+
+  ; What an element has. Of a text these are empty.
+  (sig name (Fn [(Ref Node)] (Array Byte)))
+  (defn name [n] (match-ref n (Node.Element name _ _ _) @name (Node.Text _) (str)))
+  (sig is (Fn [(Ref Node) (Ptr Byte)] Bool))
+  (defn is [n name] (match-ref n (Node.Element own _ _ _) (String.= own &(str name)) (Node.Text _) false))
+  (sig inside (Fn [(Ref Node)] (Array (Ref Node))))
+  (defn inside [n]
+    (match-ref n (Node.Element _ _ _ all) (Array.map all (fn [one] one)) (Node.Text _) []))
+  ; An attribute, or "" if it has none with this name.
+  (sig get (Fn [(Ref Node) (Ptr Byte)] (Array Byte)))
+  (defn get [n name]
+    (match-ref n
+      (Node.Element _ names values _)
+        (let [want (str name) at -1]
+          (do (for [i 0 (Array.length names)] (when (String.= (Array.nth names i) &want) (set! at i)))
+              (if (< at 0) (str) @(Array.nth values at))))
+      (Node.Text _) (str)))
+  (sig has (Fn [(Ref Node) (Ptr Byte)] Bool))
+  (defn has [n name]
+    (match-ref n (Node.Element _ names _ _) (String.is-in &(str name) names) (Node.Text _) false))
+  ; All text in it, also that in the elements inside.
+  (sig text (Fn [(Ref Node)] (Array Byte)))
+  (defn text [n]
+    (match-ref n
+      (Node.Text s) @s
+      (Node.Element _ _ _ all) (let [out (str)] (do (foreach [one all] (set! out (String.append out &(text one)))) out))))
+  ; The elements with this name that are right inside, and a copy of the first of them.
+  (sig all (Fn [(Ref Node) (Ptr Byte)] (Array (Ref Node))))
+  (defn all [n name] (Array.filter &(inside n) (fn [one] (is @one name))))
+  (sig first (Fn [(Ref Node) (Ptr Byte)] (Maybe Node)))
+  (defn first [n name] (let [some (all n name)] (if (= (Array.length &some) 0) (Maybe.Nothing) (Maybe.Just @@(Array.nth &some 0)))))
+  ; The text of that first one, or "".
+  (sig text-of (Fn [(Ref Node) (Ptr Byte)] (Array Byte)))
+  (defn text-of [n name] (let [some (all n name)] (if (= (Array.length &some) 0) (str) (text @(Array.nth &some 0)))))
+  ; Those however deep inside, in the order of the text.
+  (sig every (Fn [(Ref Node) (Ptr Byte)] (Array (Ref Node))))
+  (defn every [n name]
+    (let [out (the (Array (Ref Node)) [])]
+      (do (foreach [one &(inside n)]
+            (do (when (is @one name) (set! out (Array.push-back out @one)))
+                (foreach [deep &(every @one name)] (set! out (Array.push-back out @deep)))))
+          out)))
+
+  (sig at (Fn [(Ref (Array Byte)) Int] Byte))
+  (defn at [s i] (if (< i (Array.length s)) @(Array.nth s i) 0u8))
+  (sig is-space (Fn [Byte] Bool))
+  (defn is-space [c] (or (or (= c 32u8) (= c 10u8)) (or (= c 13u8) (= c 9u8))))
+  (sig ends-name (Fn [Byte] Bool))
+  (defn ends-name [c] (or (or (is-space c) (= c 0u8)) (or (or (= c \=) (= c \/)) (or (= c \>) (= c \<)))))
+  ; Behind the first `mark` from i on, or the end of the text.
+  (sig past (Fn [(Ref (Array Byte)) Int (Ptr Byte)] Int))
+  (defn past [s i mark] (let [m (str mark) k (String.find s &m i)] (if (< k 0) (Array.length s) (+ k (Array.length &m)))))
+
+  ; Text without its names with an &.
+  (sig plain (Fn [(Array Byte)] (Array Byte)))
+  (defn plain [s]
+    (if (not (String.has &s "&")) s
+      (let [out (the (Array Byte) []) i 0]
+        (do (while (< i (Array.length &s))
+              (let [end (if (= (at &s i) \&) (String.find &s &(str ";") i) -1)]
+                (if (< end 0) (do (set! out (Array.push-back out (at &s i))) (set! i (+ i 1)))
+                  (let [name (String.slice &s (+ i 1) end)]
+                    (do (cond (String.is &name "amp") (set! out (Array.push-back out \&))
+                              (String.is &name "lt") (set! out (Array.push-back out \<))
+                              (String.is &name "gt") (set! out (Array.push-back out \>))
+                              (String.is &name "quot") (set! out (Array.push-back out \"))
+                              (String.is &name "apos") (set! out (Array.push-back out 39u8))
+                              (String.starts &name "#") (set! out (letter out (number &name)))
+                              (set! out (String.append out &(String.slice &s i (+ end 1)))))
+                        (set! i (+ end 1)))))))
+            out))))
+  ; The number in #65 or #x41.
+  (sig number (Fn [(Ref (Array Byte))] Int))
+  (defn number [name]
+    (let [hex (or (= (at name 1) \x) (= (at name 1) \X)) base (if hex 16 10) n 0]
+      (do (for [i (if hex 2 1) (Array.length name)]
+            (let [c (cast Int (Byte.lower (at name i)))] (set! n (+ (* (mod n 0x1000000) base) (if (>= c 97) (- c 87) (- c 48))))))
+          n)))
+  ; With this letter of Unicode behind it, in UTF-8.
+  (sig letter (Fn [(Array Byte) Int] (Array Byte)))
+  (defn letter [out n]
+    (let [part (fn [from high] (cast Byte (bit-or high (bit-and (bit-shift-right n from) 63))))
+          more (cond (< n 0x80) [(cast Byte n)]
+                     (< n 0x800) [(cast Byte (bit-or 0xc0 (bit-shift-right n 6))) (part 0 0x80)]
+                     (< n 0x10000) [(cast Byte (bit-or 0xe0 (bit-shift-right n 12))) (part 6 0x80) (part 0 0x80)]
+                     [(cast Byte (bit-or 0xf0 (bit-and (bit-shift-right n 18) 7))) (part 12 0x80) (part 6 0x80) (part 0 0x80)])]
+      (String.append out &more)))
+
+  ; The element that begins at i.
+  (sig element (Fn [(Ref (Array Byte)) Int] Got))
+  (defn element [s i]
+    (let [k (+ i 1) names (the (Array (Array Byte)) []) values (the (Array (Array Byte)) []) all (the (Array Node) []) good true open true]
+      (do (while (not (ends-name (at s k))) (set! k (+ k 1)))
+          (let [name (String.slice s (+ i 1) k)]
+            (do (when (= (Array.length &name) 0) (set! good false))
+                (while (and good open)                 ; attributes
+                  (do (while (is-space (at s k)) (set! k (+ k 1)))
+                      (cond (= (at s k) \>) (do (set! k (+ k 1)) (set! open false))
+                            (and (= (at s k) \/) (= (at s (+ k 1)) \>)) (do (set! k (+ k 2)) (set! open false) (set! good (= (Array.length &all) 0)))
+                            (let [from k]
+                              (do (while (not (ends-name (at s k))) (set! k (+ k 1)))
+                                  (let [key (String.slice s from k)]
+                                    (do (while (is-space (at s k)) (set! k (+ k 1)))
+                                        (if (or (= (Array.length &key) 0) (/= (at s k) \=)) (set! good false)
+                                          (do (set! k (+ k 1))
+                                              (while (is-space (at s k)) (set! k (+ k 1)))
+                                              (let [quote (at s k) end (+ k 1)]
+                                                (do (while (and (< end (Array.length s)) (/= (at s end) quote)) (set! end (+ end 1)))
+                                                    (if (or (not (or (= quote \") (= quote 39u8))) (>= end (Array.length s))) (set! good false)
+                                                      (do (set! names (Array.push-back names key))
+                                                          (set! values (Array.push-back values (plain (String.slice s (+ k 1) end))))
+                                                          (set! k (+ end 1)))))))))))))))
+                (when (and good (/= (at s (- k 2)) \/))
+                  (do (set! open true)
+                      (while (and good open)           ; what is in it
+                        (cond (>= k (Array.length s)) (set! good false)
+                              (/= (at s k) \<)
+                                (let [end (String.find s &(str "<") k) to (if (< end 0) (Array.length s) end)]
+                                  (do (set! all (Array.push-back all (Node.Text (plain (String.slice s k to))))) (set! k to)))
+                              (String.at s k &(str "<!--")) (set! k (past s k "-->"))
+                              (String.at s k &(str "<![CDATA["))
+                                (let [end (past s k "]]>")]
+                                  (do (set! all (Array.push-back all (Node.Text (String.slice s (+ k 9) (- end 3))))) (set! k end)))
+                              (String.at s k &(str "<?")) (set! k (past s k "?>"))
+                              (String.at s k &(str "</"))
+                                (let [end (past s k ">")]
+                                  (do (set! good (and (String.at s (+ k 2) &name) (= (at s (- end 1)) \>)))
+                                      (when good (set! good (String.= &(String.trim &(String.slice s (+ k 2) (- end 1))) &name)))
+                                      (set! k end) (set! open false)))
+                              (match (element s k)
+                                (Got.One one end) (if (< end 0) (set! good false) (do (set! all (Array.push-back all one)) (set! k end))))))))
+                (Got.One (Node.Element name names values all) (if good k -1)))))))
+
+  ; The root of this text, or Nothing if it is no XML.
+  (sig read (Fn [(Ref (Array Byte))] (Maybe Node)))
+  (defn read [s]
+    (let [k 0 going true]
+      (do (while going
+            (do (while (or (is-space (at s k)) (>= (at s k) 128u8)) (set! k (+ k 1)))      ; also the mark in front of UTF-8
+                (cond (String.at s k &(str "<?")) (set! k (past s k "?>"))
+                      (String.at s k &(str "<!--")) (set! k (past s k "-->"))
+                      (String.at s k &(str "<!"))      ; a DOCTYPE, that can have others in [ ]
+                        (let [plain-end (past s k ">") list (String.find s &(str "[") k)]
+                          (set! k (if (and (>= list 0) (< list plain-end)) (past s (past s k "]") ">") plain-end)))
+                      (set! going false))))
+          (if (/= (at s k) \<) (Maybe.Nothing)
+            (match (element s k) (Got.One root end) (if (< end 0) (Maybe.Nothing) (Maybe.Just root))))))))

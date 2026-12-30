@@ -296,6 +296,7 @@ can `set!` the locals around it, which a `fn` cannot.
 | --- | --- |
 | `(for [i 0 n] body)` | `body` with `i` from 0 up to, not including, `n`. Both limits are evaluated once, before `i` exists |
 | `(foreach [x &xs] body)` | `body` for every element of an array, with `x` a reference to it |
+| `(each-row [name n] [["eel" 3] ["bream" 4.5]] body)` | `body` for every row, with `name` and `n` for what is in it. What is under each other can have different types. `body` is written out once for each row |
 | `(unless test body)` | `body` if `test` is false |
 | `(-> x (f a) g)` | `(g (f x a))`: every step gets the result of the step before it as its first argument |
 | `(try [x (f)] body)` | `body` with the value in the `Ok` of `(f)`, or its `Err`: see [Result](#result) |

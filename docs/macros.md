@@ -29,7 +29,7 @@ Before the compiler looks at types or ownership, it turns `(swap! low high)` int
 `tmp` belongs to the macro. So `(swap! tmp other)` works too, with a `tmp` of the caller:
 see [where a name comes from](#where-a-name-comes-from).
 
-The [library](library.md#macros) has `for`, `foreach`, `unless` and `->`.
+The [library](library.md#macros) has `for`, `foreach`, `each-row`, `unless` and `->`.
 
 ## Templates
 
@@ -124,6 +124,32 @@ any function.
 | `&x` `@x` | The form `&x` or `@x`, around the value of `x` |
 
 A number, a character or a string stands for itself. A name is a parameter, or a local of `let`.
+
+## Names with a value
+
+A macro with `:rest more` can have names with a value behind them. The library has two functions to take those apart:
+`(option 'turned more 0)` is what stands behind `turned`, or `0` if it is not there, and `(other-options more '(turned colour))`
+has the pairs with another name.
+
+```clojure
+(include "std.slarp")
+
+(defn plank [long turned colour] (str long " m, " turned " degrees, " colour "\n"))
+(defmacro board [long :rest more]
+  (if (empty? (other-options more '(turned colour)))
+    `(plank %long %(option 'turned more 0) %(option 'colour more "brown"))
+    (macro-error "a board has: turned, colour")))
+
+(defn main []
+  (do (String.print &(board 2 colour "red"))
+      (String.print &(board 3 turned 15))
+      0))
+```
+
+```text
+2 m, 0 degrees, red
+3 m, 15 degrees, brown
+```
 
 ## At the top level
 
