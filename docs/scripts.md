@@ -49,6 +49,7 @@ Where a form below takes a path, write a `"literal"`, `&text` for a String that 
 | `(size-of path)` `(time-of path)` | Bytes, and when it was last written, in microseconds since 1970. -1 if it is not there |
 | `(whole-path path)` | From `/`, without links and `..`. `""` if it is not there |
 | `(Path.name p)` `(Path.stem p)` `(Path.ending p)` `(Path.folder p)` | Of `a/b.tar.gz`: `b.tar.gz`, `b.tar`, `.gz` and `a`. These take a reference to a String, and only look at the text |
+| `(Path.joined folder p)` | Where `p` leads from that folder: `a/c` for `../c` from `a/b` |
 | `(Path.matches name pattern)` | Does it fit a pattern with `*`, `?`, `[a-z]` and `[!a-z]`? |
 
 ## Files and folders
@@ -67,6 +68,7 @@ Each of these stops the script if it fails.
 | `(touch path)` | Makes it if it is not there, and gives it the time of now |
 | `(list-folder path)` | The names in it, sorted |
 | `(files-in path)` | The paths of all files in it and in its folders, sorted |
+| `(folders-in path)` | The paths of all folders in it and in those, each in front of what is in it |
 | `(files-like "src/*.c")` | The paths that fit, sorted. None is no error: you get an empty array |
 | `(temp-folder)` | Makes an empty folder, that is gone when the script ends. `(temp-folder "build")` makes it in there |
 | `(go-to path)` | Works in that folder from now on |
@@ -106,7 +108,7 @@ These change something for their body alone. It is as before after that, whateve
 | `(with-input &text body)` | Its programs read that text on stdin |
 | `(with-timeout 30 body)` | A program that takes longer than so many seconds is stopped, with exit code 142 |
 
-`(env "HOME")` reads a variable of the environment, and `(env "CC" "cc")` has a value for when it is empty or not there. `(set-env "CC" "clang")` changes one
+`(env "HOME")` reads a variable of the environment, and `(env "CC" "cc")` has a value for when it is empty or not there, which can have `[parts]`. `(set-env "CC" "clang")` changes one
 for the rest of the script.
 
 `(Script.lock &path false)` holds a file until the script ends or `Script.unlock`, so that only one script at a time does something. It gives -1 if

@@ -135,7 +135,8 @@ The built-in [`(str "a" n &x)`](data-types.md#str) makes a String of any number 
 | `String.is-in` | `(Fn [(Ref (Array Byte)) (Ref (Array (Array Byte)))] Bool)` | Is it one of these? |
 | `String.lower` `String.upper` | `(Fn [(Ref (Array Byte))] (Array Byte))` | Only the letters a to z |
 | `String.pad` `String.pad-left` | `(Fn [(Array Byte) Int] (Array Byte))` | With spaces behind or in front of it, up to this many bytes |
-| `String.has` `String.starts` `String.ends` `String.is` | Macros | `(String.has &s "eel")`: is that in it, at its start, at its end, or all of it? What to look for can be all that `str` takes |
+| `Int.with-zeros` | `(Fn [Int Int] (Array Byte))` | A number with zeroes in front, up to this many digits: `007` |
+| `String.has` `String.starts` `String.ends` `String.is` | Macros | `(String.has &s "eel")`: is that in it, at its start, at its end, or all of it? What to look for is a `"literal"`, `&text`, `\c`, or the parts of it: `[&folder "/"]` |
 | `cstr-length` | `(Fn [(Ptr Byte)] Int)` | Without the 0 |
 | `Byte.is-digit` `Byte.is-space` `Byte.is-letter` | `(Fn [Byte] Bool)` | |
 | `Byte.lower` `Byte.upper` | `(Fn [Byte] Byte)` | |
@@ -354,6 +355,7 @@ carp
 | --- | --- | --- |
 | `(sh ls -l src)` | `Command` | Nothing runs yet. You can keep this value, pass it, or copy it with `@&` |
 | `(run ls -l src)` | `Int` | Runs it and waits. `(Command.run (sh ls -l src))` |
+| `(arguments -O2 -o &out)` | `(Array (Array Byte))` | Only those words, for `%@` in one command or more |
 | `(pipe a b c)` | `Command` | Joins `Command`s: each reads the output of the one before it |
 
 | Function | Type | |

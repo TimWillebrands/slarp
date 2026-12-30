@@ -1091,7 +1091,7 @@ x.slarp:6: error: moved in a loop: xs
 x.slarp:5: error: used after move: xs
   in: (Array.length &xs)
   moved into the fn at x.slarp:4: (fn [] (Array.length &xs))
-  fix: give the fn a copy: (let [c @&xs] (fn ...)), with c in it for xs
+  fix: lend it to the fn: (let [c &xs] (fn ...)), with c in it for &xs. If the fn stays longer, give it a copy: @&xs
 ```
 
 ```clojure
@@ -1451,7 +1451,7 @@ x.slarp:4: error: reference outlives the value it borrows
 x.slarp:7: error: still borrowed: xs
   in: (fn [] (Array.length &xs))
   borrowed by r, at x.slarp:6: &xs
-  fix: give the fn a copy: (let [c @&xs] (fn ...)), with c in it for xs
+  fix: lend it to the fn: (let [c &xs] (fn ...)), with c in it for &xs. If the fn stays longer, give it a copy: @&xs
 ```
 
 A closure that is returned cannot have a reference, but it can have a copy.
@@ -1470,7 +1470,7 @@ A closure that is returned cannot have a reference, but it can have a copy.
 x.slarp:6: error: used after move: xs
   in: (eat xs)
   moved into the fn at x.slarp:5: (fn [] (Array.length &xs))
-  fix: give the fn a copy: (let [c @&xs] (fn ...)), with c in it for xs
+  fix: lend it to the fn: (let [c &xs] (fn ...)), with c in it for &xs. If the fn stays longer, give it a copy: @&xs
 slarp: there may be errors in more functions than these
 ```
 
@@ -6269,7 +6269,7 @@ What is wrong for every type is tried with numbers. A warning does not stop the 
 x.slarp:3: warning: used after move: f, in twice (Fn [(Fn [Int] Int) Int] (Array Int)), which its sig allows
   in: (f y)
   moved into the fn at x.slarp:3: (fn [y] (f y))
-  fix: give the fn a copy: (let [c @&f] (fn ...)), with c in it for f
+  fix: lend it to the fn: (let [c &f] (fn ...)), with c in it for &f. If the fn stays longer, give it a copy: @&f
 x.slarp:7: warning: used after move: x, in both (Fn [(Fn [Int] Int)] (Array (Fn [Int] Int))), which its sig allows
   in: (defn both [x] [x x])
   moved at x.slarp:7: (defn both [x] [x x])

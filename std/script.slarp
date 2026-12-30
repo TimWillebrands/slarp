@@ -55,6 +55,20 @@
     (let [p (without-end path) i (String.last &p \/)]
       (cond (< i 0) (String.of ".") (= i 0) (String.of "/") (without-end &(String.slice &p 0 i)))))
 
+  ; Where this path leads from that folder, without . and .. in it: "a/c" for "../c" from "a/b".
+  (sig joined (Fn [(Ref (Array Byte)) (Ref (Array Byte))] (Array Byte)))
+  (defn joined [folder path]
+    (let [root (or (String.is folder "/") (or (String.starts folder "/") (String.starts path "/"))) out (the (Array (Array Byte)) [])
+          parts (String.split &(if (String.starts path "/") @path (String.of folder "/" path)) \/)]
+      (do (foreach [part &parts]
+            (let [n (Array.length &out)]
+              (cond (or (String.is part "") (String.is part ".")) ()
+                    (not (String.is part "..")) (set! out (Array.push-back out @part))
+                    (and (> n 0) (not (String.is (Array.nth &out (- n 1)) ".."))) (set! out (Array.slice &out 0 (- n 1)))
+                    root ()
+                    (set! out (Array.push-back out @part)))))
+          (let [text (String.join &out "/")] (cond root (String.of "/" &text) (= (Array.length &out) 0) (String.of ".") text)))))
+
   ; Without the / that a path can end in.
   (sig without-end (Fn [(Ref (Array Byte))] (Array Byte)))
   (defn without-end [path]
@@ -241,6 +255,15 @@
                     (foreach [file &(files &one skip)] (set! all (Array.push-back all @file))))))
           all)))
 
+  ; The path of every folder in it, and in those, each in front of what is in it. It does not go into a folder behind a link.
+  (sig folders (Fn [(Ref (Array Byte))] (Array (Array Byte))))
+  (defn folders [path]
+    (let [all (the (Array (Array Byte)) [])]
+      (do (foreach [name &(Maybe.or (list path) [])]
+            (let [one (if (String.is path ".") @name (String.of path "/" name))]
+              (when (= (File.kind &one false) File.folder) (set! all (Array.append (Array.push-back all @&one) &(folders &one))))))
+          all)))
+
   ; The paths that fit a pattern, as Path.matches has it, in order. A name that begins with a dot only fits a pattern that does so too.
   (sig like (Fn [(Ref (Array Byte))] (Array (Array Byte))))
   (defn like [pattern]
@@ -410,14 +433,14 @@
   (defn to-folder [path] (let [before (Folder.here)] (do (check (Folder.enter path) "go to" path) (Undo.Folder before))))
   (sig to-variable (Fn [(Ptr Byte) (Ref (Array Byte))] Undo))
   (defn to-variable [name value]
-    (let [before (variable name "")] (do (set-variable name value) (Undo.Variable (File.text &(String.from-cstr name)) before))))
+    (let [before (variable name &[])] (do (set-variable name value) (Undo.Variable (File.text &(String.from-cstr name)) before))))
   (sig to-timeout (Fn [Int] Undo))
   (defn to-timeout [seconds] (let [before cmd-timeout] (do (set! cmd-timeout seconds) (Undo.Timeout before))))
 
   ; ---------------------------------------------------------- the environment
 
-  (sig variable (Fn [(Ptr Byte) (Ptr Byte)] (Array Byte)))
-  (defn variable [name other] (let [value (env-get name)] (String.from-cstr (if (cstr= value "") other value))))
+  (sig variable (Fn [(Ptr Byte) (Ref (Array Byte))] (Array Byte)))
+  (defn variable [name other] (let [value (env-get name)] (if (cstr= value "") @other (String.from-cstr value))))
   (sig set-variable (Fn [(Ptr Byte) (Ref (Array Byte))] Unit))
   (defn set-variable [name value]
     (do (if (= (Array.length value) 0) (os-unsetenv name) (os-setenv name (Array.unsafe-raw &(File.text value)) 1)) ()))
@@ -532,7 +555,7 @@
 
 ; ------------------------------------------------------------ as you would say it
 
-(defndynamic a-path [path] (if (array? path) `&(String.of %@path) `&(String.of %path)))
+(defndynamic a-path [path] (str-ref path))
 
 ; (say "made " n " files") writes a line to stdout, (warn ...) one to stderr with the name of the script in front, and
 ; (die ...) does that and stops the script with exit code 1.
@@ -563,14 +586,15 @@
 (defmacro list-folder [path] `(Script.list %(a-path path)))
 (defmacro files-like [pattern] `(Folder.like %(a-path pattern)))
 (defmacro files-in [path] `(Folder.files %(a-path path) &(fn [_] false)))
+(defmacro folders-in [path] `(Folder.folders %(a-path path)))
 (defmacro temp-folder [:rest in] `(Script.temp-folder %(if (empty? in) '&(String.of "") (a-path (car in)))))
 
 (defmacro go-to [path] `(let [path %(a-path path)] (Script.check (Folder.enter path) "go to" path)))
 ; (in-folder "build" body): body with that as the folder that the script works in.
 (defmacro in-folder [path body] `(let [change (Script.to-folder %(a-path path))] %body))
 
-; (env "HOME"): a variable of the environment, or "". With a second literal, that if it is empty or not there.
-(defmacro env [name :rest other] `(Script.variable %name %(if (empty? other) "" (car other))))
+; (env "HOME"): a variable of the environment, or "". With something behind it, that if it is empty or not there.
+(defmacro env [name :rest other] `(Script.variable %name %(str-ref (if (empty? other) "" (car other)))))
 ; (set-env "CC" "clang"), for this script and what it starts from now on. "" takes it away.
 (defmacro set-env [name value] `(Script.set-variable %name %(a-path value)))
 ; (with-env ["CC" "clang" "V" 1] body): only for body.
