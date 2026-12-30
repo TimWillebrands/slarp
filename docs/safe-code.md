@@ -130,7 +130,7 @@ call an offered function with any argument, so check the arguments. A C function
 function that checks what it gets, and offer that one.
 
 Printing is the exception. Safe code can always call `print`, `eprint`,
-`print-int`, `print-uint`, `print-float` and `String.print`, and functions that only call those, such as `println`. It can also stop the program, with `panic` or
+`print-int`, `print-uint`, `print-float`, `String.print` and `String.eprint`, and functions that only call those, such as `println`. It can also stop the program, with `panic` or
 `assert`. If your program defines its own function with one of these names, safe code can call that too.
 
 ## What stays up to you

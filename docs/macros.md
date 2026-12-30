@@ -114,10 +114,10 @@ any function.
 | `(car xs)` `(cdr xs)` | The first element, and the list or array without it |
 | `(cons x xs)` `(append xs ys)` | With `x` in front, and one after the other |
 | `(nth xs 2)` `(length xs)` `(empty? xs)` | |
-| `(list? x)` `(array? x)` `(symbol? x)` `(int? x)` `(string? x)` | What kind of form `x` is |
+| `(list? x)` `(array? x)` `(symbol? x)` `(int? x)` `(number? x)` `(string? x)` | What kind of form `x` is |
 | `(= a b)` `(/= a b)` | Whether two forms are written the same |
 | `(+ a b)` `-` `*` `/` `mod` `<` `<=` `>` `>=` | On numbers, in the compiler. A result has at most 18 digits, as a number you write |
-| `(str x)` | A string with `x` as you would write it, on one line and without comments. `'y` comes out as `(quote y)`, `1.5f64` as `1.5` |
+| `(str x)` | A string with `x` as it is written, on one line and without comments: `007` stays `007`. `'y` comes out as `(quote y)`, `1.5f64` as `1.5` |
 | `(Symbol.concat a b ...)` | One name out of names, numbers and strings |
 | `(gensym)` | A name that the program does not have |
 | `(macro-error "text")` | Rejects the program, with this text and the line of the call |
@@ -267,7 +267,7 @@ In a message, a name like `total~7` is the local `total` of a macro.
 
 A number with a decimal point or a suffix, such as `1.5` or `2u8`, is a form that a macro
 can pass on, compare with `=` and write with `str`. A macro cannot calculate with it, and
-`int?` is false for it.
+`int?` is false for it. `number?` is true for both kinds.
 
 Limits:
 

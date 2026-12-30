@@ -2224,6 +2224,34 @@ Also without inference.
 +    (do (error-begin mx-line)
 ```
 
+## macro: a hexadecimal number as it is written
+
+```diff
+-          (written (new-node k-int x line) start))))
++          (new-node k-int x line))))
+```
+
+## macro: the minus of a number as it is written
+
+```diff
+-(if neg (- start 1) start)
++start
+```
+
+## macro: a number that was calculated has no place in the source
+
+```diff
+-              (if (= start 0) (text-int (value v)) ; a macro calculated it
++              (if (= start -1) (text-int (value v)) ; a macro calculated it
+```
+
+## macro: a decimal is a number too
+
+```diff
+-(or (= (kind x) k-int) (= (kind x) k-number))
++(= (kind x) k-int)
+```
+
 ## macro: no such name
 
 ```diff
@@ -3919,22 +3947,29 @@ Also without inference.
 ## outside: may print-float
 
 ```diff
--(or (sym-is s "print-float") (sym-is s "String.print"))
-+(sym-is s "String.print")
+-(or (sym-is s "print-float") (sym-is s "panic"))
++(sym-is s "panic")
 ```
 
 ## outside: may String.print
 
 ```diff
--(or (sym-is s "print-float") (sym-is s "String.print"))
-+(sym-is s "print-float")
+-(or (sym-is s "String.print") (sym-is s "String.eprint"))
++(sym-is s "String.eprint")
+```
+
+## outside: may String.eprint
+
+```diff
+-(or (sym-is s "String.print") (sym-is s "String.eprint"))
++(sym-is s "String.print")
 ```
 
 ## outside: may panic
 
 ```diff
--(or (or (sym-is s "print-float") (sym-is s "String.print")) (sym-is s "panic"))
-+(or (sym-is s "print-float") (sym-is s "String.print"))
+-(or (sym-is s "print-float") (sym-is s "panic"))
++(sym-is s "print-float")
 ```
 
 ## outside: call cmd-reset

@@ -71,6 +71,7 @@ Each of these stops the script if it fails.
 | `(folders-in path)` | The paths of all folders in it and in those, each in front of what is in it |
 | `(files-like "src/*.c")` | The paths that fit, sorted. None is no error: you get an empty array |
 | `(temp-folder)` | Makes an empty folder, that is gone when the script ends. `(temp-folder "build")` makes it in there |
+| `(new-folder)` | The same, but it stays. For logs that you want to look at later |
 | `(go-to path)` | Works in that folder from now on |
 
 The module `File` has the functions behind them, that give a `Bool` or a `Maybe` instead: `(File.read &path)`. `File.set-mode` changes the
@@ -112,7 +113,8 @@ These change something for their body alone. It is as before after that, whateve
 for the rest of the script.
 
 `(Script.lock &path false)` holds a file until the script ends or `Script.unlock`, so that only one script at a time does something. It gives -1 if
-another has it. With `true` it waits for that one.
+another has it. With `true` it waits for that one. `(Script.share &path)`
+holds it together with all others who share it, and waits only for one that has it alone.
 
 `(now)` is the time in microseconds since 1970, and `(sleep 20)` does nothing for 20 milliseconds.
 

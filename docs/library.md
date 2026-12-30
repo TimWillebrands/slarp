@@ -184,7 +184,7 @@ The functions below work on `Int`. See [Output](#output) for printing other widt
 | `print-uint` | `(Fn [UInt64] Unit)` | Unsigned decimal |
 | `print-float` | `(Fn [Float64] Unit)` | Up to 15 significant digits using C `gcvt` |
 | `println-show` | [Macro](macros.md) | `(println-show &x)` prints [what `x` is](data-types.md#show), of any type, and a newline |
-| `String.print` | `(Fn [(Ref (Array Byte))] Unit)` | |
+| `String.print` `String.eprint` | `(Fn [(Ref (Array Byte))] Unit)` | To stdout, and to stderr |
 | `eprint` | `(Fn [(Ptr Byte)] Unit)` | C string to stderr |
 | `write-bytes` | `(Fn [Int (Ptr Byte) Int] Bool)` | File descriptor, bytes, how many. False if it fails |
 
@@ -345,7 +345,7 @@ carp
 | In `(sh ...)` and `(run ...)` | Is |
 | --- | --- |
 | A name: `ls`, `-O2`, `src/x.c` | That text. It is an error if a variable has that name: write `&file` or `[file]` for its value, and `"file"` for the text |
-| A whole number: `7`, `-3` | Its value in decimal. `007` and `0x7` are both `7`: write `"007"` to keep the zeroes |
+| A number: `7`, `-0`, `007`, `1.50` | As you write it. `(+ 0 007)` is an expression, and gives `7` |
 | `"a string"` | That text. For what cannot be a name: text with a space, `;`, quotes or brackets, with a `.` in a number, or with `&`, `@`, `%`, `'` or a backtick in front |
 | `[&folder "/" n]` | These parts as one word, as [`str`](data-types.md#str) puts them together |
 | `%@words` | All words that are in an array. `words` is a reference to it, such as `&options` |

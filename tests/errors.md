@@ -7754,7 +7754,7 @@ ___
 | `(defn f [] (sh ls))` | accepted |
 | `(defn f [] (Result.Err (System.Problem.Failed 1)))` | accepted |
 | `(defn f [] (do (print "a") (println "b") (eprint "c") (print-int 1) (print-uint 1u64) (print-float 1.5) (println-show 1)))` | accepted |
-| `(defn f [] (do (String.print &[\a]) (assert true "no") (panic "no")))` | accepted |
+| `(defn f [] (do (String.print &[\a]) (String.eprint &[\a]) (assert true "no") (panic "no")))` | accepted |
 | `(defn f [] (let [g read-file] (g "x")))` | `not allowed in safe code: read-file` |
 | `(defn f [] (Array.map &["x"] (fn [p] (read-file @p))))` | `not allowed in safe code: read-file` |
 | `(defmodule Mine (deftype T [n Int]) (implement drop T erase))` | `not allowed in safe code: erase` |

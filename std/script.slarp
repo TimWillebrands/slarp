@@ -172,8 +172,12 @@
   ; A link at `path`, that leads to `target`: a path as seen from the folder of the link. A link that is there already goes.
   (sig link-to (Fn [(Ref (Array Byte)) (Ref (Array Byte))] Bool))
   (defn link-to [target path]
-    (do (when (= (kind path false) link) (do (os-unlink (Array.unsafe-raw &(text path))) ()))
-        (= (os-symlink (Array.unsafe-raw &(text target)) (Array.unsafe-raw &(text path))) 0i32)))
+    (let [to (text target) new (text &(String.of path "." (cast Int (os-getpid)))) place (text path) made (fn [at] (= (os-symlink (Array.unsafe-raw &to) at) 0i32))]
+      (cond (made (Array.unsafe-raw &place)) true
+            (or (/= (kind path false) link) (not (made (Array.unsafe-raw &new)))) false
+            ; In one step, as another script may do or need the same.
+            (= (os-rename (Array.unsafe-raw &new) (Array.unsafe-raw &place)) 0i32) true
+            (do (os-unlink (Array.unsafe-raw &new)) (os-unlink (Array.unsafe-raw &place)) (made (Array.unsafe-raw &place))))))
   ; Where a link leads.
   (sig link-of (Fn [(Ref (Array Byte))] (Maybe (Array Byte))))
   (defn link-of [path]
@@ -296,7 +300,7 @@
 ; ------------------------------------------------------------ the script itself
 
 (defmodule Script
-  (private own-path own-whole temp temp-size remember-temp clean stopped words end-one)
+  (private own-path own-whole temp temp-size remember-temp clean stopped words end-one hold)
   (def own-path (static (Ptr Byte) 1))
   (def own-whole (static Byte 4096)) ; from /, as it was when the script began
 
@@ -345,9 +349,9 @@
     (do (assert (< (+ temp-size (Array.length path)) 65000) "too many temporary folders")
         (foreach [c &(File.text path)] (do (Pointer.set! temp temp-size @c) (set! temp-size (+ temp-size 1))))))
 
-  ; A new empty folder in this one, that goes when the script ends. With "" it is where the system wants such folders.
-  (sig temp-folder (Fn [(Ref (Array Byte))] (Array Byte)))
-  (defn temp-folder [in]
+  ; A new empty folder in this one, that stays. With "" it is where the system wants temporary folders.
+  (sig new-folder (Fn [(Ref (Array Byte))] (Array Byte)))
+  (defn new-folder [in]
     (let [parent (env-get "TMPDIR") other (env-get "TEMP")
           base (cond (not (String.is in "")) (Maybe.or (File.whole-path in) @in)
                      (Path.without-end &(cond (not (cstr= parent "")) (String.from-cstr parent) (not (cstr= other "")) (String.from-cstr other) (String.of "/tmp"))))
@@ -357,8 +361,10 @@
               (do (set! n (+ n 1))
                   (when (> n 100) (fail &(String.of "cannot make a folder in " &base)))
                   (when (= (os-mkdir (Array.unsafe-raw &(File.text &try)) 448i32) 0i32) (set! path try)))))
-          (remember-temp &path)
           path)))
+  ; The same, that goes when the script ends.
+  (sig temp-folder (Fn [(Ref (Array Byte))] (Array Byte)))
+  (defn temp-folder [in] (let [path (new-folder in)] (do (remember-temp &path) path)))
 
   (sig clean (Fn [] Unit))
   (defn clean []
@@ -494,10 +500,15 @@
   ; Hold this file for as long as the script runs, or until `unlock`: nobody else can hold it then. Returns its file descriptor, or
   ; -1 if somebody has it already. With `wait` it waits until that is over.
   (sig lock (Fn [(Ref (Array Byte)) Bool] Int))
-  (defn lock [path wait]
+  (defn lock [path wait] (hold path (if wait 2i32 6i32)))
+  ; Wait until nobody has it alone, and hold it with all others who share it.
+  (sig share (Fn [(Ref (Array Byte))] Int))
+  (defn share [path] (hold path 1i32))
+  (sig hold (Fn [(Ref (Array Byte)) Int32] Int))
+  (defn hold [path how]
     (let [text (File.text path) fd (do (unless (/= (File.kind path true) 0) (do (File.write path &[]) ())) (file-open (Array.unsafe-raw &text)))]
       (cond (< fd 0) (do (fail &(String.of "cannot open " path)) -1)
-            (/= (os-flock (cast Int32 fd) (if wait 2i32 6i32)) 0i32) (do (os-close fd) -1)
+            (/= (os-flock (cast Int32 fd) how) 0i32) (do (os-close fd) -1)
             fd)))
   (sig unlock (Fn [Int] Unit))
   (defn unlock [fd] (do (os-flock (cast Int32 fd) 8i32) (os-close fd) ()))
@@ -587,6 +598,7 @@
 (defmacro files-like [pattern] `(Folder.like %(a-path pattern)))
 (defmacro files-in [path] `(Folder.files %(a-path path) &(fn [_] false)))
 (defmacro folders-in [path] `(Folder.folders %(a-path path)))
+(defmacro new-folder [:rest in] `(Script.new-folder %(if (empty? in) '&(String.of "") (a-path (car in)))))
 (defmacro temp-folder [:rest in] `(Script.temp-folder %(if (empty? in) '&(String.of "") (a-path (car in)))))
 
 (defmacro go-to [path] `(let [path %(a-path path)] (Script.check (Folder.enter path) "go to" path)))
