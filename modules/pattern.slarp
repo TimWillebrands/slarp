@@ -1,0 +1,334 @@
+; Patterns in text, as grep and Python have them: what they call regular expressions.
+;
+;   (Pattern.fits "^(ERROR|FAIL)" &line)              ; is it in there somewhere?
+;   (Pattern.first "id=([0-9]+)" &line 1)             ; what is between those brackets, or "" if it is not there
+;   (Pattern.each "\\w+\\.gd" &text 0)                ; every one of them, whole
+;   (Pattern.swap "(\\w+)-(\\w+)" &text "$2-$1")      ; with something else in its place
+;
+; Each of those reads the pattern again. For many texts, make it once with `of`, and use `find` and `all`.
+;
+;   abc  .  [a-z_]  [^"]     this text, any byte but a newline, one of these, none of these
+;   \d \w \s  \D \W \S       a digit, a letter or digit or _, a space or newline, and none of those
+;   a* a+ a? a{2} a{2,} a{2,5}   as many as fit. With a ? behind it, as in a*?, as few as fit
+;   a|b  (a)  (?:a)          one or the other, a part to look at later, and one only for the brackets
+;   ^ $  \b \B               the begin and end of a line, the begin or end of a word, and not there
+;   \n \t \r  \. \\ \(       those bytes. A \ in front of what is no letter or digit makes it that byte
+;   (?i)                     in front of it all: small letters and capitals are the same
+;
+; Of two ways to fit, the first counts, so a|ab never finds ab. It works on bytes, so é is two of those. In a loop, a round that
+; takes nothing does not count.
+(defmodule Pattern
+  (private o-byte o-set o-fork o-jump o-mark o-line o-end o-word o-no-word o-moved o-done folds groups slots wrong why
+           op one is-word add-set letter escape plain class number repeat can-be-empty item branch choice
+           firsts between run)
+
+  ; A program of small steps. The numbers of a step are places as far from it as they say, a byte, or a mark.
+  (deftype Step [kind Int a Int b Int])
+  (def o-byte 0)      ; the byte a
+  (def o-set 1)       ; a byte of set a
+  (def o-fork 2)      ; first try from a, and then from b
+  (def o-jump 3)      ; go on from a
+  (def o-mark 4)      ; remember in mark a that we are here
+  (def o-line 5)
+  (def o-end 6)
+  (def o-word 7)
+  (def o-no-word 8)
+  (def o-moved 9)     ; only go on if we are further than mark a
+  (def o-done 10)
+
+  ; `sets` has 256 for each set. `parts` is how many there are in brackets, and `marks` counts those of loops too. `begins` says with which bytes it can begin, or is empty if it can fit nothing at all.
+  (deftype Pattern [steps (Array Step) sets (Array Bool) parts Int marks Int begins (Array Bool)])
+  ; Where it is: from and to for the whole, and then for each part in brackets. Those are -1 for a part that was not used.
+  (deftype Found [places (Array Int)])
+
+  ; ---------------------------------------------------------- reading a pattern
+
+  (def folds false)
+  (def groups 0)
+  (def slots 0)
+  (def wrong 0)       ; what is wrong with it, for `why`
+  (sig why (Fn [Int] (Ptr Byte)))
+  (defn why [n]
+    (cond (= n 1) "a [ without its ]"
+          (= n 2) "a \\ in front of something that it does not know"
+          (= n 3) "a (? that it does not know"
+          (= n 4) "a ( without its )"
+          (= n 5) "a *, + or ? behind nothing"
+          "a ) without its ("))
+  (deftype Read [steps (Array Step) sets (Array Bool) at Int])
+
+  (sig op (Fn [Int Int Int] (Array Step)))
+  (defn op [kind a b] [(Step.init kind a b)])
+  (sig one (Fn [(Ref (Array Byte)) Int] Byte))
+  (defn one [s i] (if (and (>= i 0) (< i (Array.length s))) @(Array.nth s i) 0u8))
+  (sig is-word (Fn [Byte] Bool))
+  (defn is-word [c] (or (Byte.is-letter c) (or (Byte.is-digit c) (= c \_))))
+
+  ; A set as a step of its own.
+  (sig add-set (Fn [(Array Bool) (Ref (Array Bool)) Int] Read))
+  (defn add-set [sets set at]
+    (let [n (/ (Array.length &sets) 256)] (Read.init (op o-set n 0) (Array.append sets set) at)))
+  (sig letter (Fn [(Array Bool) Byte Int] Read))
+  (defn letter [sets c at]
+    (if (and folds (Byte.is-letter c))
+      (add-set sets &(Array.map &(Array.range 0 256) (fn [i] (= (Byte.lower (cast Byte @i)) (Byte.lower c)))) at)
+      (Read.init (op o-byte (cast Int c) 0) sets at)))
+
+  ; What \d and so on stand for, or [] if c is none of those.
+  (sig escape (Fn [Byte] (Array Bool)))
+  (defn escape [c]
+    (let [low (Byte.lower c) not-so (/= c (Byte.lower c))]
+      (if (not (or (= low \d) (or (= low \w) (= low \s)))) (the (Array Bool) [])
+        (Array.map &(Array.range 0 256)
+          (fn [i]
+            (let [b (cast Byte @i) in (cond (= low \d) (Byte.is-digit b) (= low \w) (is-word b) (or (Byte.is-space b) (or (= b 11u8) (= b 12u8))))]
+              (/= in not-so)))))))
+  ; The byte that \n and so on are.
+  (sig plain (Fn [Byte] Byte))
+  (defn plain [c] (cond (= c \n) \newline (= c \t) \tab (= c \r) \return c))
+
+  ; [a-z], from behind the [.
+  (sig class (Fn [(Ref (Array Byte)) Int (Array Bool)] Read))
+  (defn class [s from sets]
+    (let [i from set (Array.map &(Array.range 0 256) (fn [_] false)) none (= (one s from) \^) first true]
+      (do (when none (set! i (+ i 1)))
+          (while (and (< i (Array.length s)) (or first (/= (one s i) \])))
+            (let [c (one s i) more (if (= c \\) (escape (one s (+ i 1))) (the (Array Bool) []))]
+              (do (set! first false)
+                  (if (> (Array.length &more) 0)
+                    (do (for [k 0 256] (when @(Array.nth &more k) (Array.aset! &set k true))) (set! i (+ i 2)))
+                    (let [low (if (= c \\) (plain (one s (+ i 1))) c) next (+ i (if (= c \\) 2 1))
+                          to (and (= (one s next) \-) (and (/= (one s (+ next 1)) \]) (< (+ next 1) (Array.length s))))
+                          e (one s (+ next 1)) high (cond (not to) low (= e \\) (plain (one s (+ next 2))) e)]
+                      (do (for [k (cast Int low) (+ (cast Int high) 1)] (Array.aset! &set k true))
+                          (set! i (cond (not to) next (= e \\) (+ next 3) (+ next 2)))))))))
+          (when (/= (one s i) \]) (set! wrong 1))
+          (when folds
+            (for [k 0 256] (let [c (cast Byte k)] (when (and (Byte.is-letter c) @(Array.nth &set k))
+              (do (Array.aset! &set (cast Int (Byte.lower c)) true) (Array.aset! &set (cast Int (Byte.upper c)) true))))))
+          (add-set sets &(Array.map &set (fn [in] (/= @in none))) (+ i 1)))))
+
+  ; One thing: a byte, a set, or something in brackets.
+  (sig item (Fn [(Ref (Array Byte)) Int (Array Bool)] Read))
+  (defn item [s i sets]
+    (let [c (one s i) d (one s (+ i 1)) set (if (= c \\) (escape d) (the (Array Bool) []))]
+      (cond (> (Array.length &set) 0) (add-set sets &set (+ i 2))
+            (and (= c \\) (= d \b)) (Read.init (op o-word 0 0) sets (+ i 2))
+            (and (= c \\) (= d \B)) (Read.init (op o-no-word 0 0) sets (+ i 2))
+            (= c \\)
+            (do (when (or (>= (+ i 1) (Array.length s)) (and (or (Byte.is-letter d) (Byte.is-digit d)) (= (plain d) d)))
+                  (set! wrong 2))
+                (letter sets (plain d) (+ i 2)))
+            (= c \.) (add-set sets &(Array.map &(Array.range 0 256) (fn [k] (/= @k 10))) (+ i 1))
+            (= c \[) (class s (+ i 1) sets)
+            (= c \^) (Read.init (op o-line 0 0) sets (+ i 1))
+            (= c \$) (Read.init (op o-end 0 0) sets (+ i 1))
+            (= c \()
+            (let [bare (and (= d \?) (= (one s (+ i 2)) \:)) group (if bare 0 (+ groups 1))]
+              (do (when (and (= d \?) (not bare)) (set! wrong 3))
+                  (unless bare (set! groups group))
+                  (let [r (choice s (+ i (if bare 3 1)) sets) at @(Read.at &r)]
+                    (do (when (/= (one s at) \)) (set! wrong 4))
+                        (if bare (Read.init @(Read.steps &r) @(Read.sets &r) (+ at 1))
+                          (Read.init (Array.append (Array.append (op o-mark (* 2 group) 0) (Read.steps &r)) &(op o-mark (+ (* 2 group) 1) 0))
+                                     @(Read.sets &r) (+ at 1)))))))
+            (do (when (or (= c \*) (or (= c \+) (= c \?))) (set! wrong 5)) (letter sets c (+ i 1))))))
+
+  ; The number at i, or -1.
+  (sig number (Fn [(Ref (Array Byte)) Int] Int))
+  (defn number [s i]
+    (let [k i] (do (while (Byte.is-digit (one s k)) (set! k (+ k 1))) (Maybe.or (String.to-int &(String.slice s i k)) -1))))
+
+  ; These steps at least `low` times and at most `high`, or without an end if that is -1. `all` says to take as many as fit.
+  (sig repeat (Fn [(Ref (Array Step)) Int Int Bool] (Array Step)))
+  (defn repeat [steps low high all]
+    (let [out (the (Array Step) []) fork (fn [on off] (if all (op o-fork on off) (op o-fork off on)))]
+      (do (for [_ 0 low] (set! out (Array.append out steps)))
+          (if (< high 0)
+            (let [guard (can-be-empty steps) slot slots inner (if guard (Array.append (Array.append (op o-mark slot 0) steps) &(op o-moved slot 0)) @steps)
+                  n (Array.length &inner)]
+              (do (when guard (set! slots (+ slots 1)))
+                  (Array.append (Array.append (Array.append out &(fork 1 (+ n 2))) &inner) &(op o-jump (- -1 n) 0))))
+            (let [n (Array.length steps)]
+              (do (for [k low high]
+                    (set! out (Array.append (Array.append out &(fork 1 (* (- high k) (+ n 1)))) steps)))
+                  out))))))
+  ; Can they fit without a byte?
+  (sig can-be-empty (Fn [(Ref (Array Step))] Bool))
+  (defn can-be-empty [steps] (= (Array.length &(firsts &(Array.append @steps &(op o-done 0 0)) &(the (Array Bool) []))) 0))
+
+  ; Things one after the other, each with what says how often.
+  (sig branch (Fn [(Ref (Array Byte)) Int (Array Bool)] Read))
+  (defn branch [s from sets]
+    (let [i from steps (the (Array Step) []) known sets]
+      (do (while (and (< i (Array.length s)) (and (/= (one s i) \|) (/= (one s i) \))))
+            (let [r (item s i known) at @(Read.at &r) c (one s at)
+                  comma (let [k at] (do (while (and (< k (Array.length s)) (and (/= (one s k) \,) (/= (one s k) \}))) (set! k (+ k 1))) k))
+                  counted (and (= c \{) (>= (number s (+ at 1)) 0))
+                  close (if counted (String.find s &[\}] at) at)
+                  low (cond (= c \+) 1 counted (number s (+ at 1)) 0)
+                  high (cond (= c \?) 1 (not counted) -1 (= (one s comma) \}) low (number s (+ comma 1)))
+                  many (or counted (or (= c \*) (or (= c \+) (= c \?))))
+                  after (if many (+ close 1) at) few (and many (= (one s after) \?))]
+              (do (set! known @(Read.sets &r))
+                  (set! steps (Array.append steps &(if many (repeat (Read.steps &r) low high (not few)) @(Read.steps &r))))
+                  (set! i (if few (+ after 1) after)))))
+          (Read.init steps known i))))
+
+  ; Branches with | between them.
+  (sig choice (Fn [(Ref (Array Byte)) Int (Array Bool)] Read))
+  (defn choice [s from sets]
+    (let [r (branch s from sets) at @(Read.at &r)]
+      (if (/= (one s at) \|) r
+        (let [more (choice s (+ at 1) @(Read.sets &r)) n (Array.length (Read.steps &r)) m (Array.length (Read.steps &more))]
+          (Read.init (Array.append (Array.append (Array.append (op o-fork 1 (+ n 2)) (Read.steps &r)) &(op o-jump (+ m 1) 0)) (Read.steps &more))
+                     @(Read.sets &more) @(Read.at &more))))))
+
+  ; With which bytes these steps can begin. [] if they can fit without one, or only somewhere in particular.
+  (sig firsts (Fn [(Ref (Array Step)) (Ref (Array Bool))] (Array Bool)))
+  (defn firsts [steps sets]
+    (let [seen (Array.map steps (fn [_] false)) todo [0] top 1 out (Array.map &(Array.range 0 256) (fn [_] false)) all false]
+      (do (while (> top 0)
+            (let [at @(Array.nth &todo (- top 1))]
+              (do (set! top (- top 1))
+                  (when (not @(Array.nth &seen at))
+                    (let [step @(Array.nth steps at) kind @(Step.kind &step)]
+                      (do (Array.aset! &seen at true)
+                          (cond (= kind o-byte) (Array.aset! &out @(Step.a &step) true)
+                                (= kind o-set)
+                                (when (> (Array.length sets) 0)
+                                  (for [k 0 256] (when @(Array.nth sets (+ (* 256 @(Step.a &step)) k)) (Array.aset! &out k true))))
+                                (= kind o-done) (set! all true)
+                                (let [one (if (or (= kind o-fork) (= kind o-jump)) @(Step.a &step) 1)]
+                                  (do (set! todo (Array.push-back (Array.slice &todo 0 top) (+ at one))) (set! top (+ top 1))
+                                      (when (= kind o-fork) (do (set! todo (Array.push-back todo (+ at @(Step.b &step)))) (set! top (+ top 1)))))))))))))
+          (if all (the (Array Bool) []) out))))
+
+  ; Read a pattern. The program stops if it is not one, as the pattern is part of it.
+  (sig of (Fn [(Ptr Byte)] Pattern))
+  (defn of [text]
+    (let [given (String.from-cstr text) fold (String.at &given 0 &(String.from-cstr "(?i)")) s (if fold (String.slice &given 4 (Array.length &given)) given)]
+      (do (set! folds fold) (set! groups 0) (set! slots 1000) (set! wrong 0)
+          (let [r (choice &s 0 (the (Array Bool) [])) marks (* 2 (+ groups 1))
+                steps (Array.map &(Array.append @(Read.steps &r) &(op o-done 0 0))   ; the marks for loops come behind those of the parts
+                        (fn [step] (let [kind @(Step.kind step) a @(Step.a step)]
+                          (if (and (or (= kind o-mark) (= kind o-moved)) (>= a 1000)) (Step.init kind (+ marks (- a 1000)) 0) @step))))]
+            (do (when (< @(Read.at &r) (Array.length &s)) (set! wrong 6))
+                (when (/= wrong 0)
+                  (do (eprint "in the pattern ") (eprint text) (eprint ": ") (panic (why wrong))))
+                (let [begins (firsts &steps (Read.sets &r))]
+                  (Pattern.init steps @(Read.sets &r) groups (+ marks (- slots 1000)) begins)))))))
+
+  ; ---------------------------------------------------------- looking for it
+
+  (sig between (Fn [(Ref (Array Byte)) Int] Bool))
+  (defn between [s i] (/= (is-word (one s (- i 1))) (is-word (one s i))))
+
+  ; Does it fit from here? The marks if it does, or else []. What it can still try stands in `stack`, three numbers each: a step
+  ; and a place, or -1 and a mark with what that was before.
+  (sig run (Fn [(Ref Pattern) (Ref (Array Byte)) Int] (Array Int)))
+  (defn run [p s from]
+    (let [steps (Pattern.steps p) sets (Pattern.sets p) n (Array.length s) marks (Array.map &(Array.range 0 @(Pattern.marks p)) (fn [_] -1))
+          stack (the (Array Int) []) top 0 pc 0 i from going true found false]
+      (do (while going
+            (let [step (Array.nth steps pc) kind @(Step.kind step) a @(Step.a step) ok true]
+              (do (cond (= kind o-byte) (if (and (< i n) (= (cast Int @(Array.nth s i)) a)) (do (set! i (+ i 1)) (set! pc (+ pc 1))) (set! ok false))
+                        (= kind o-set)
+                        (if (and (< i n) @(Array.nth sets (+ (* 256 a) (cast Int @(Array.nth s i))))) (do (set! i (+ i 1)) (set! pc (+ pc 1))) (set! ok false))
+                        (= kind o-fork)
+                        (do (if (< top (Array.length &stack))
+                              (do (Array.aset! &stack top (+ pc @(Step.b step))) (Array.aset! &stack (+ top 1) i) (Array.aset! &stack (+ top 2) 0))
+                              (set! stack (Array.push-back (Array.push-back (Array.push-back stack (+ pc @(Step.b step))) i) 0)))
+                            (set! top (+ top 3))
+                            (set! pc (+ pc a)))
+                        (= kind o-jump) (set! pc (+ pc a))
+                        (= kind o-mark)
+                        (do (if (< top (Array.length &stack))
+                              (do (Array.aset! &stack top -1) (Array.aset! &stack (+ top 1) a) (Array.aset! &stack (+ top 2) @(Array.nth &marks a)))
+                              (set! stack (Array.push-back (Array.push-back (Array.push-back stack -1) a) @(Array.nth &marks a))))
+                            (set! top (+ top 3))
+                            (Array.aset! &marks a i)
+                            (set! pc (+ pc 1)))
+                        (= kind o-done) (do (set! found true) (set! going false))
+                        (if (cond (= kind o-line) (or (= i 0) (= @(Array.nth s (- i 1)) \newline))
+                                  (= kind o-end) (or (= i n) (= @(Array.nth s i) \newline))
+                                  (= kind o-word) (between s i)
+                                  (= kind o-no-word) (not (between s i))
+                                  (> i @(Array.nth &marks a)))
+                          (set! pc (+ pc 1)) (set! ok false)))
+                  (when (not ok) ; back to the last choice
+                    (let [back true]
+                      (while back
+                        (if (= top 0) (do (set! back false) (set! going false))
+                          (let [what @(Array.nth &stack (- top 3))]
+                            (do (set! top (- top 3))
+                                (if (< what 0) (Array.aset! &marks @(Array.nth &stack (+ top 1)) @(Array.nth &stack (+ top 2)))
+                                  (do (set! pc what) (set! i @(Array.nth &stack (+ top 1))) (set! back false))))))))))))
+          (if found (do (Array.aset! &marks 0 from) (Array.aset! &marks 1 i) marks) (the (Array Int) [])))))
+
+  ; The first place from `from` on where it fits.
+  (sig find (Fn [(Ref Pattern) (Ref (Array Byte)) Int] (Maybe Found)))
+  (defn find [p s from]
+    (let [i from n (Array.length s) begins (Pattern.begins p) any (= (Array.length begins) 0) places (the (Array Int) [])]
+      (do (while (and (= (Array.length &places) 0) (<= i n))
+            (do (unless any (while (and (< i n) (not @(Array.nth begins (cast Int @(Array.nth s i))))) (set! i (+ i 1))))
+                (when (or any (< i n)) (set! places (run p s i)))
+                (set! i (+ i 1))))
+          (if (= (Array.length &places) 0) (Maybe.Nothing) (Maybe.Just (Found.init (Array.slice &places 0 (* 2 (+ @(Pattern.parts p) 1)))))))))
+
+  ; All places where it fits, that do not lie over each other.
+  (sig all (Fn [(Ref Pattern) (Ref (Array Byte))] (Array Found)))
+  (defn all [p s]
+    (let [out (the (Array Found) []) i 0]
+      (do (while (>= i 0)
+            (match (find p s i)
+              (Maybe.Nothing) (set! i -1)
+              (Maybe.Just f) (let [a (start &f 0) b (end &f 0)]
+                               (do (set! i (if (= a b) (+ b 1) b)) (set! out (Array.push-back out f))))))
+          out)))
+
+  ; Where part k is, with 0 for the whole: -1 if that part was not used.
+  (sig start (Fn [(Ref Found) Int] Int))
+  (defn start [f k] @(Array.nth (Found.places f) (* 2 k)))
+  (sig end (Fn [(Ref Found) Int] Int))
+  (defn end [f k] @(Array.nth (Found.places f) (+ (* 2 k) 1)))
+  ; What is there, in the text that it was found in. "" if the part was not used.
+  (sig text (Fn [(Ref Found) (Ref (Array Byte)) Int] (Array Byte)))
+  (defn text [f s k] (if (or (< (start f k) 0) (< (end f k) 0)) (the (Array Byte) []) (String.slice s (start f k) (end f k))))
+
+  ; The text with something else in every place where it fits: what f makes of it.
+  (sig replace (Fn [(Ref Pattern) (Ref (Array Byte)) (Fn [(Ref Found)] (Array Byte))] (Array Byte)))
+  (defn replace [p s f]
+    (let [out (the (Array Byte) []) at 0]
+      (do (foreach [found &(all p s)]
+            (do (set! out (String.append (String.append out &(String.slice s at (start found 0))) &(f found))) (set! at (end found 0))))
+          (String.append out &(String.slice s at (Array.length s))))))
+
+  ; What is between them.
+  (sig split (Fn [(Ref Pattern) (Ref (Array Byte))] (Array (Array Byte))))
+  (defn split [p s]
+    (let [out (the (Array (Array Byte)) []) at 0]
+      (do (foreach [found &(all p s)] (do (set! out (Array.push-back out (String.slice s at (start found 0)))) (set! at (end found 0))))
+          (Array.push-back out (String.slice s at (Array.length s))))))
+
+  ; ---------------------------------------------------------- for a pattern that is used once
+
+  (sig fits (Fn [(Ptr Byte) (Ref (Array Byte))] Bool))
+  (defn fits [pattern s] (match (find &(of pattern) s 0) (Maybe.Just _) true (Maybe.Nothing) false))
+  (sig first (Fn [(Ptr Byte) (Ref (Array Byte)) Int] (Array Byte)))
+  (defn first [pattern s k] (match (find &(of pattern) s 0) (Maybe.Just f) (text &f s k) (Maybe.Nothing) (the (Array Byte) [])))
+  (sig each (Fn [(Ptr Byte) (Ref (Array Byte)) Int] (Array (Array Byte))))
+  (defn each [pattern s k] (Array.map &(all &(of pattern) s) (fn [f] (text f s k))))
+  ; In `by`, $1 is what part 1 found, $0 the whole, and $$ a $.
+  (sig swap (Fn [(Ptr Byte) (Ref (Array Byte)) (Ptr Byte)] (Array Byte)))
+  (defn swap [pattern s by]
+    (let [b (String.from-cstr by)]
+      (replace &(of pattern) s
+        (fn [f]
+          (let [out (the (Array Byte) []) i 0]
+            (do (while (< i (Array.length &b))
+                  (let [c (one &b i) d (one &b (+ i 1))]
+                    (cond (and (= c \$) (Byte.is-digit d)) (do (set! out (String.append out &(text f s (- (cast Int d) 48)))) (set! i (+ i 2)))
+                          (and (= c \$) (= d \$)) (do (set! out (Array.push-back out c)) (set! i (+ i 2)))
+                          (do (set! out (Array.push-back out c)) (set! i (+ i 1))))))
+                out)))))))

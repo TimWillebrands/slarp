@@ -1,11 +1,11 @@
 # Modules
 
 Slarp code for more than one program, such as ciphers, a network and JSON. The programs in [`apps/`](../apps) and [SlarpOS](../slarpos/README.md)
-share it. Include a file by its path:
+share it. Include a file by its path in this folder:
 
 ```clojure
 (include "std.slarp")
-(include-safe "modules/crypto/sha.slarp")
+(include-safe "crypto/sha.slarp")
 
 (defn main []
   (do (String.print &(Bits.hex &(Sha.of &(String.from-cstr "abc")))) (println "") 0))
@@ -19,7 +19,9 @@ Comments in the file explain its functions. `./slarp look modules/json.slarp 'Js
 | `bits.slarp` | `Bits` | Bytes: numbers with the lowest byte first, copy, compare in a fixed time, hex, base64 |
 | `pile.slarp` | `Pile` | A buffer of a fixed size for a stream: add at the end, take from the start |
 | `queue.slarp` | `Queue` | Messages that wait, in memory of a fixed size. A message that does not fit is lost |
-| `json.slarp` | `Json` | Reads JSON in place, without building values from it. It also writes a text as a JSON string |
+| `json.slarp` | `Json` | Reads JSON in place, or makes a value of it that you can change and write again |
+| `pattern.slarp` | `Pattern` | Finds and replaces patterns in text, as grep does: regular expressions |
+| `table.slarp` | `Table` | Values that you look up by a text |
 | `png.slarp` | `Png` | Writes a picture of a screen as a PNG |
 | `curves.slarp` | `Curves` | Sine, cosine, powers of 2 and which power of 2 something is, for a system without a library for them |
 | `adpcm.slarp` | `Adpcm` | Sound in 4 bits a sample, as IMA ADPCM |

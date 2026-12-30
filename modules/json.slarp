@@ -1,10 +1,13 @@
 ; JSON, read where it stands: a value is the place in the text where it begins, and -1 is one that is not there. So a long
 ; list takes no memory but its own text. What is no good JSON gives -1 somewhere, and never a place outside the text.
-; To write it there is only `quote`: the rest of JSON is easier to write out.
+; To write it there is `quote`: the rest of JSON is easier to write out.
+;
+; To change JSON, or to go through all of it, `read` makes a Value of it and `write` a text again. A number stays the text that it
+; was, so nothing of it is lost.
 (include-safe "bits.slarp")
 
 (defmodule Json
-  (private is-space string-end whole)
+  (private is-space string-end whole put value-at Got is-number)
   (sig at (Fn [(Ref (Array Byte)) Int] Byte))
   (defn at [s i] (if (and (>= i 0) (< i (Array.length s))) @(Array.nth s i) 0u8))
   (sig is-space (Fn [Byte] Bool))
@@ -121,4 +124,106 @@
   (sig key (Fn [(Ref (Array Byte)) Int] (Array Byte)))
   (defn key [s i]
     (let [t (text s i) at (String.find &t &[\:] 0)]
-      (if (/= (Array.length &t) (+ at 65)) (the (Array Byte) []) (Bits.of-hex &t (+ at 1) 32)))))
+      (if (/= (Array.length &t) (+ at 65)) (the (Array Byte) []) (Bits.of-hex &t (+ at 1) 32))))
+
+  ; ---------------------------------------------------------- as values
+
+  ; An Object has its names in the order of the text, and then what belongs to each.
+  (deftype Value Null (Bool [Bool]) (Number [(Array Byte)]) (Text [(Array Byte)]) (List [(Array Value)]) (Object [(Array (Array Byte)) (Array Value)]))
+  (deftype Got [value Value end Int])
+
+  ; Digits, with a sign, a . and an exponent if there is one.
+  (sig is-number (Fn [(Ref (Array Byte))] Bool))
+  (defn is-number [s]
+    (let [i 0 n (Array.length s) digits (fn [from] (let [k from] (do (while (Byte.is-digit (at s k)) (set! k (+ k 1))) k)))]
+      (do (when (= (at s 0) \-) (set! i 1))
+          (let [a (digits i) ok (and (> a i) (or (/= (at s i) \0) (= a (+ i 1))))]
+            (do (set! i a)
+                (when (= (at s i) \.) (let [b (digits (+ i 1))] (do (when (= b (+ i 1)) (set! ok false)) (set! i b))))
+                (when (or (= (at s i) \e) (= (at s i) \E))
+                  (let [from (+ i (if (or (= (at s (+ i 1)) \+) (= (at s (+ i 1)) \-)) 2 1)) b (digits from)] (do (when (= b from) (set! ok false)) (set! i b))))
+                (and ok (= i n)))))))
+
+  ; The value at i, and where it ends: -1 if there is none.
+  (sig value-at (Fn [(Ref (Array Byte)) Int] Got))
+  (defn value-at [s start]
+    (let [i (begin s start) c (at s i) none (fn [] (Got.init (Value.Null) -1))]
+      (cond (= c 34u8) (let [end (string-end s i)] (Got.init (Value.Text (text s i)) end))
+            (= c \[)
+            (let [all (the (Array Value) []) k (begin s (+ i 1)) going (/= (at s k) \])]
+              (do (while going
+                    (let [got (value-at s k) after (if (< @(Got.end &got) 0) -1 (begin s @(Got.end &got)))]
+                      (do (set! all (Array.push-back all @(Got.value &got)))
+                          (cond (= (at s after) \,) (set! k (+ after 1)) (do (set! going false) (set! k (if (= (at s after) \]) after -1)))))))
+                  (if (< k 0) (none) (Got.init (Value.List all) (+ k 1)))))
+            (= c \{)
+            (let [names (the (Array (Array Byte)) []) all (the (Array Value) []) k (begin s (+ i 1)) going (/= (at s k) \})]
+              (do (while going
+                    (let [name (begin s k) from (of-name s name)
+                          got (if (< from 0) (none) (value-at s from)) after (if (< @(Got.end &got) 0) -1 (begin s @(Got.end &got)))]
+                      (do (set! names (Array.push-back names (text s name)))
+                          (set! all (Array.push-back all @(Got.value &got)))
+                          (cond (= (at s after) \,) (set! k (+ after 1)) (do (set! going false) (set! k (if (= (at s after) \}) after -1)))))))
+                  (if (< k 0) (none) (Got.init (Value.Object names all) (+ k 1)))))
+            (let [end (if (< i 0) -1 (skip s i)) word (if (< end 0) (the (Array Byte) []) (String.slice s i end))]
+              (cond (String.= &word &(Bits.str "true")) (Got.init (Value.Bool true) end)
+                    (String.= &word &(Bits.str "false")) (Got.init (Value.Bool false) end)
+                    (String.= &word &(Bits.str "null")) (Got.init (Value.Null) end)
+                    (is-number &word) (Got.init (Value.Number word) end)
+                    (none))))))
+
+  ; The whole text, or Nothing if it is no JSON.
+  (sig read (Fn [(Ref (Array Byte))] (Maybe Value)))
+  (defn read [s]
+    (let [got (value-at s 0) end @(Got.end &got)] (if (or (< end 0) (>= (begin s end) 0)) (Maybe.Nothing) (Maybe.Just @(Got.value &got)))))
+
+  ; As a text without spaces.
+  (sig write (Fn [(Ref Value)] (Array Byte)))
+  (defn write [v] (put v (the (Array Byte) [])))
+  (sig put (Fn [(Ref Value) (Array Byte)] (Array Byte)))
+  (defn put [v before]
+    (match-ref v
+      (Value.Null) (String.of &before "null")
+      (Value.Bool b) (String.append-cstr before (if @b "true" "false"))
+      (Value.Number n) (String.append before n)
+      (Value.Text t) (String.append before &(quote t))
+      (Value.List all)
+      (let [out (Array.push-back before \[)]
+        (do (for [i 0 (Array.length all)] (do (when (> i 0) (set! out (Array.push-back out \,))) (set! out (put (Array.nth all i) out)))) (Array.push-back out \])))
+      (Value.Object names all)
+      (let [out (Array.push-back before \{)]
+        (do (for [i 0 (Array.length all)]
+              (do (when (> i 0) (set! out (Array.push-back out \,)))
+                  (set! out (put (Array.nth all i) (Array.push-back (String.append out &(quote (Array.nth names i))) \:)))))
+            (Array.push-back out \})))))
+
+  ; What belongs to this name in an Object. Null if there is no such name, or if it is no Object.
+  (sig of (Fn [(Ref Value) (Ptr Byte)] Value))
+  (defn of [v name]
+    (match-ref v
+      (Value.Object names all)
+      (let [i 0 want (Bits.str name)]
+        (do (while (and (< i (Array.length names)) (not (String.= (Array.nth names i) &want))) (set! i (+ i 1)))
+            (if (< i (Array.length names)) @(Array.nth all i) (Value.Null))))
+      _ (Value.Null)))
+  ; The Object with this for that name, instead of what it had or behind all that it has. Null if it is
+  ; no Object.
+  (sig with (Fn [Value (Ptr Byte) Value] Value))
+  (defn with [v name value]
+    (match v
+      (Value.Object names all)
+      (let [i 0 want (Bits.str name) n (Array.length &names)]
+        (do (while (and (< i n) (not (String.= (Array.nth &names i) &want))) (set! i (+ i 1)))
+            (if (< i n) (Value.Object names (Array.aset all i value)) (Value.Object (Array.push-back names want) (Array.push-back all value)))))
+      _ (Value.Null)))
+  ; The values in a List: [] for all else.
+  (sig items (Fn [(Ref Value)] (Array Value)))
+  (defn items [v] (match-ref v (Value.List all) @all _ (the (Array Value) [])))
+  ; A whole number, or `else`.
+  (sig whole-number (Fn [(Ref Value) Int] Int))
+  (defn whole-number [v else] (match-ref v (Value.Number n) (Maybe.or (String.to-int n) else) _ else))
+  ; What a Text says: [] for all else.
+  (sig said (Fn [(Ref Value)] (Array Byte)))
+  (defn said [v] (match-ref v (Value.Text t) @t _ (the (Array Byte) [])))
+  (sig is-null (Fn [(Ref Value)] Bool))
+  (defn is-null [v] (match-ref v (Value.Null) true _ false)))
