@@ -4234,7 +4234,7 @@ type, so each that does has its own.
 ```text
 std/core.slarp:198: error: cannot copy File, as File has a drop function, in Array.filter (Fn [(Ref (Array File)) (Fn [(Ref File)] Bool)] (Array File)) from x.slarp:6
 std/core.slarp:198: error: cannot copy File, as File has a drop function, in Array.filter (Fn [(Ref (Array File)) (Fn [(Ref File)] Bool)] (Array File)) from x.slarp:8
-std/core.slarp:216: error: cannot copy Sock, as Sock has a drop function, in Array.sort (Fn [(Ref (Array Sock)) (Fn [(Ref Sock) (Ref Sock)] Bool)] (Array Sock)) from x.slarp:14
+std/core.slarp:235: error: cannot copy Sock, as Sock has a drop function, in Array.sort (Fn [(Ref (Array Sock)) (Fn [(Ref Sock) (Ref Sock)] Bool)] (Array Sock)) from x.slarp:14
 x.slarp:15: error: unknown function: nope
   in: (nope)
 ```
@@ -6506,6 +6506,28 @@ ___
 | `(defn main [] (Array.length &(show 1 2)))` | `wrong number of arguments: show` |
 | `(defn main [] (Array.length &(show [])))` | `cannot infer type, use the` |
 | `(defn main [] (Array.length &(Array.map &[1] show)))` | `unbound symbol: show` |
+
+`str` takes any number of those, and lets go of what a call made for it.
+
+```clojure
+(include "std/std.slarp") (deftype S [xs (Array Int)])
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn main [] (Array.length &(str)))` | accepted |
+| `(defn main [] (Array.length &(str 1 "a" [1] (S.init [1]))))` | accepted |
+| `(defn main [] (let [xs [1]] (Array.length &(str 1 &xs &xs))))` | accepted |
+| `(defn main [] (let [xs [1]] (Array.length &(str 1 xs))))` | `str needs a reference, got (Array Int)` |
+| `(defn main [] (let [s (S.init [1])] (Array.length &(str s))))` | `str needs a reference, got S` |
+| `(defn main [] (let [xs [1] s (str &xs)] (+ (Array.length &xs) (Array.length &s))))` | accepted |
+| `(defn main [] (Array.length (str 1)))` | `expected a reference, got (Array Byte)` |
+| `(defn str [n] (+ n 1)) (defn main [] (str 1))` | accepted |
+| `(defn str [n] (+ n 1)) (defn main [] (Array.length &(String.of 1 2)))` | accepted |
+| `(defn main [] (let [str (fn [n] (+ n 1))] (str 1)))` | accepted |
+| `(defn main [] (let [text str] 0))` | `unbound symbol: str` |
+| `(defn main [] (let [String.of 1] (Array.length &(String.of 1))))` | accepted |
 
 The text that `show` gives is an array.
 

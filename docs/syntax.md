@@ -1,7 +1,8 @@
 # Syntax
 
 A program is a list of forms in parentheses. `;` starts a comment. The compiler skips a first line
-that starts with `#!`, so a program can be a script. A function may use one that is defined
+that starts with `#!`, so a program can be a script, and
+[one more line](scripts.md#without-slarp-in-your-path) that is for `sh`. A function may use one that is defined
 further down. Only data types must
 come before the types that contain them.
 
@@ -35,7 +36,7 @@ come before the types that contain them.
 `main` takes nothing and returns the exit code, an `Int`. It can also
 [take arguments](c.md#command-line-arguments).
 
-Slarp looks for an included file next to the file that includes it, then in `std/`. It reads each
+Slarp looks for an included file next to the file that includes it, then in `std/`, and then in `modules/`. It reads each
 file once, however often it is included. In a name such as `String.append`, the part before the dot
 is the [module](modules.md).
 
@@ -53,7 +54,7 @@ is the [module](modules.md).
 | `(Fn [A B] R)` | `(fn [a b] ...)`, or the name of a function |
 | `(Ptr T)` | [Raw memory](memory.md#raw-memory). `"text\n"` is a `(Ptr Byte)` that ends in a 0 byte |
 
-In a string, `\n`, `\t`, `\"` and `\\` are escapes. So is `\e`, the byte 27 that starts the codes of a terminal, as in `"\e[31mred\e[0m"`.
+In a string, `\n`, `\r`, `\t`, `\"` and `\\` are escapes. So is `\e`, the byte 27 that starts the codes of a terminal, as in `"\e[31mred\e[0m"`.
 
 ## Numbers
 
@@ -81,6 +82,7 @@ Everything is an expression, and every body is one expression.
 | `(match x ...)` `(match-ref r ...)` | [The case that fits](data-types.md#match) |
 | `(the T x)` | `x`, which must be a `T` |
 | `(show &x)` | [The value of `x` as text](data-types.md#show), an `(Array Byte)` |
+| `(str "a" n &x)` | [All of these as one text](data-types.md#str) |
 | `(cast T x)` | The number `x` [converted to numeric type `T`](numbers.md#limits-and-conversions), or each lane of a [vector](vectors.md#other-lanes) |
 
 ```clojure
@@ -155,8 +157,8 @@ only `/=` is true when either operand is NaN.
 
 A name is anything without whitespace, brackets, quotes or `;`. You cannot redefine built-in
 forms and operators: if you define `mod`, `(mod a b)` still means the built-in.
-The exception is [`show`](data-types.md#show): if you
-define it, or a local has that name, `show` means yours. A local can shadow any other name.
+The exceptions are [`show`](data-types.md#show) and [`str`](data-types.md#str): if you
+define one, or a local has that name, it means yours. A local can shadow any other name.
 
 A name cannot start with `'`, `` ` `` or `%`, because these have a meaning
 [in macros](macros.md#templates). A name cannot start with a dot either, because `slarp eval` and `slarp test` use such names for the functions

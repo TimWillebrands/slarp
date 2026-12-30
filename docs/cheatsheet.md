@@ -192,7 +192,7 @@ For the rules, see [C](c.md) and [Raw memory and instructions](memory.md). For a
 | `(println s)` with a `String` | `(String.print &s)` | A literal is a C string, a `String` is an `(Array Byte)` |
 | `(set! ys (Point.ys p))`, to take it out of a local | `(set! ys (replace! (Point.ys &p) []))` | You cannot move a field out of a local. [`replace!`](ownership.md#take-something-out) puts `[]` in its place and gives you the old value, without a copy |
 | `(set! a 1)` with `a` a parameter | `(let [b a] ...)`, then `set!` `b` | Parameters do not change |
-| `"%d"` or `(str n)` | `(show n)`, `(println-show &x)` | There is no formatting. [`show`](data-types.md#show) gives a value of any type as a `String` |
+| `"%d"`, `(format ...)` | `(str "n is " n)` | [`str`](data-types.md#str) makes one `String` of any number of values. `(Float64.to-string x 2)` writes a float with 2 decimals |
 | `(show xs)` | `(show &xs)` | Without the `&`, `show` would use up the array. Only a value that owns nothing can go without it, as in `(show 5)` |
 | `(system "ls -l")` | `(run ls -l)`, with `process.slarp` | [A command is a value](library.md#running-programs), and no shell reads it |
 | `(run ls dir)` for the String `dir` | `(run ls @&dir)` | A name in a command is a literal word. Only `@`, `&` and `(` start a Slarp expression |

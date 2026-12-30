@@ -190,6 +190,7 @@ else uses it, and otherwise as a copy: `@&xs`.
 | `bit operations need integers` | A [`bit-` operator](syntax.md#operators) on a float | `cast` to an integer type first |
 | `expected a reference, got` | `@`, or a function that wants `&` | |
 | `show needs a reference, got` | `show` with a value that owns memory, which it would use up | `(show &x)` |
+| `str needs a reference, got` | `str` with a variable that owns memory, which it would use up | `(str &x)` |
 | `expected an array, got` | | |
 | `expected a pointer, got` | `Pointer.` functions work on a `(Ptr T)`. A reference is not one | |
 | `expected a function, got`, `cannot call this` | The head of a list is not a function | |
@@ -288,7 +289,7 @@ A message from [`macro-error`](macros.md#deciding) has the text that the macro g
 | `linker name is reserved` | `main`, or a name that starts with `.` or `slarp.`. Or an `export` of `main`, which C can call without one | |
 | `bad include` | `include` and `include-safe` need one file name in quotes | |
 | `already included as trusted code` | Trusted code has the same file in an `include` and in an `include-safe`. One of the two is a mistake | Choose one |
-| `include not found`, `cannot read` | The file is not next to the file that includes it, and not in `std/` | |
+| `include not found`, `cannot read` | The file is not next to the file that includes it, and not in `std/` or `modules/` | |
 | `no tests` | [`slarp test`](commands.md#test) found nothing to run. A test is in the file itself, has a name that starts with `test-`, no parameters, and gives a `Bool` | |
 
 ## Text
@@ -302,7 +303,7 @@ A message from [`macro-error`](macros.md#deciding) has the text that the macro g
 | `integer literal too large` | More than 18 digits without a suffix. Use `i64` or `u64` |
 | `integer literal out of range for` | The integer does not fit its suffix, or an unsigned literal has a minus sign |
 | `unknown character name` | Only `\space`, `\newline`, `\tab`, `\return` and single characters |
-| `unknown string escape` | Only `\n`, `\t`, `\e`, `\"` and `\\` |
+| `unknown string escape` | Only `\n`, `\r`, `\t`, `\e`, `\"` and `\\` |
 | `nested too deeply` | More than 1000 brackets inside each other, also in code that a macro builds. Or a macro that evaluates more than 2000 forms inside each other. A `defndynamic` that calls itself in an `if` gets about 1000 deep, and about 660 if the call is also in another form, as in `(+ 1 (f x))` |
 
 ## Without a line

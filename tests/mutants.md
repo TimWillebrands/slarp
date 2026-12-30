@@ -1238,14 +1238,14 @@ Also without inference.
 ## show: so does one in a module
 
 ```diff
--(if (sym-is s "show") f-call (classify s))
+-(if (or (sym-is s "show") (sym-is s "str")) f-call (classify s))
 +(classify s)
 ```
 
 ## show: so does a local
 
 ```diff
--(if (and (= (form-of s) f-show) (>= (ienv-lookup s) 0)) f-call (form-of s))
+-(if (and (gives-way s) (>= (ienv-lookup s) 0)) f-call (form-of s))
 +(form-of s)
 ```
 
@@ -1261,7 +1261,7 @@ Also without inference.
 ## show: a closure captures that local
 
 ```diff
--(and (/= (form-of s) f-member) (/= (form-of s) f-show))
+-(and (/= (form-of s) f-member) (not (gives-way s)))
 +(/= (form-of s) f-member)
 ```
 
@@ -3832,7 +3832,7 @@ Also without inference.
 ## safe: define show
 
 ```diff
--                                (when (sym-is q "show") (not-safe (line-of f) q))
+-                                (when (or (sym-is q "show") (sym-is q "str")) (not-safe (line-of f) q))
 ```
 
 ## show: what is private in a sealed module stays in
@@ -3840,6 +3840,27 @@ Also without inference.
 ```diff
 -              (and (is-data t) (is-closed t))
 +              false
+```
+
+## str: a variable has to be lent
+
+```diff
+-          (do (when (= (kind a) k-sym) (die-part n "str needs a reference, got " t a ty-ref))
++          (do
+```
+
+## str: a program can have its own
+
+```diff
+-(and (sym-is s "str") (= (Pointer.get sym-kind s) g-none))
++(sym-is s "str")
+```
+
+## str: but not String.of
+
+```diff
+-(and (= (form-of s) f-text) (sym-is s "str"))
++(= (form-of s) f-text)
 ```
 
 ## show: only if the module is sealed

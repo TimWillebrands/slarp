@@ -139,6 +139,8 @@ until there are no new ones. A program without `show` has none of this in its IR
   another one. If types could ever define their own `show`, that would go here.
 - `show` is not a reserved name, unlike the other built-in forms. `classify` only sees it in a program that
   defines no `show`, `ns-classify` treats it as any other name, and a local comes first.
+- `(str a b ...)` is a form of its own, `f-text`, in the same file. It adds text as it is, and calls `.show<t>` for the rest. `String.of` is the same
+  form under a name that is reserved, for the library.
 - `show` works out the digits of a float exactly, in integers of 1152 bits, without a table of
   powers or a C function. The code for this is only in programs that show a float.
 
