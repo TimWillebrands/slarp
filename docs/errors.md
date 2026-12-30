@@ -228,6 +228,7 @@ wrong type gives `expected (Fn [(Ref T)] Unit), got`.
 | `cannot set!` | A parameter, reference, captured value, function or `static` | Bind a new local with `let` |
 | `wrong number of arguments` | Often a body with two expressions, or `(+ 1 2 3)`. Also for a macro | `do`, or nest |
 | `replace! needs a field or an element of a local` | A whole local, a parameter that is a reference, a temporary, or a function of your own in between | `set!` for a whole local. Else [write out the way to the place](ownership.md#take-something-out): `(Array.nth (Point.ys &p) 0)` |
+| `an atomic is an Int, UInt64, Int32 or UInt32` | A [`Pointer.add-seq!`](memory.md#atomics) or another atomic on a `Bool`, a smaller number, a float or a struct | One of these four, with `1` for `true` |
 | `asm needs its text in quotes` | Not a string after `asm` | A macro can make the string |
 | `bad asm constraints` | The second string is empty, or not [one output, then inputs, then clobbers](memory.md#instructions), with commas and no spaces. `*` and `!` cannot be in it | |
 | `cond needs a default` | An even number of parts | Add a last expression |

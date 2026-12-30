@@ -19,6 +19,7 @@ with a comment about what it does:
 | Choose instructions and registers | `chain`, `select`, `registers` |
 | Write them as numbers | `emit`, `code`. For an x86-64 `emit-x64`, with `x64` for how each instruction is written |
 | Take the text of `asm`, also as numbers | `assembler`, with `assembler-x64` for the instructions of an x86-64 |
+| Write the text for an [atomic](memory.md#atomics), that comes in as an `asm` with a name such as `atomic.add.seq.8` | `atomic` |
 | Give everything an address, and make the file | `parts`, `image`, `elf` for Linux, SlarpOS and the Pi, `macho` and `sha` for macOS, `pe` for Windows, `file` |
 | Or write it as text | `listing` |
 | Or write it as [WebAssembly](webassembly.md), right after `chain`: there are no registers to choose | `wasm` for a function, `module` for what is around them |

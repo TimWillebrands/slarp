@@ -12,6 +12,7 @@ for example for a driver, or for a function that a C library calls.
 | You need to | Write | More |
 | --- | --- | --- |
 | Read and write a register of a device | `(Pointer.get-volatile p i)` `(Pointer.set-volatile! p i value)` | [Volatile](memory.md#volatile) |
+| Share a number with another core or with an interrupt | `(Pointer.add-acq-rel! p 1)` and [the others](memory.md#atomics). On ARM only once the memory is mapped as ordinary memory with caches | [Atomics](memory.md#atomics) |
 | Let C or assembler call a function | `(export tick "timer_tick")` | [Export](c.md#export-a-function) |
 | Execute an instruction that Slarp has no word for | `(asm "wfi")` | [Instructions](memory.md#instructions) |
 
@@ -209,7 +210,8 @@ a `def`, or through memory that both know.
   in a register in a loop that waits for it, so use a `static`, and read that as volatile.
 - Volatile only holds for the compiler. The processor may still change the
   order. Where that matters, put a barrier in between: `(asm "dsb sy")`.
-- Reading, adding and writing are three steps, and an interrupt can come in between. Turn interrupts off around them with
+- Reading, adding and writing are three steps, and an interrupt can come in between. For one number, use an
+  [atomic](memory.md#atomics) such as `Pointer.add-relaxed!`: that also holds with more than one core. For more than that, turn interrupts off around them with
   `(asm "msr daifset, #2")` and on again with `(asm "msr daifclr, #2")`.
 
 ## Not there yet
@@ -219,8 +221,6 @@ a `def`, or through memory that both know.
 - **An interrupt calling convention.** Until there is one, a handler needs the assembler above.
 - **The address of a symbol such as `__bss_start`.** `register` is only for functions. For the address of `__bss_start`, use
   `(asm "adrp $0, __bss_start\n\tadd $0, $0, :lo12:__bss_start" "=r")`.
-- **Atomic instructions.** With one core, turn interrupts off instead. With more, write the whole loop of
-  `ldaxr` and `stlxr` in one `asm`.
 - **A library without a system.** `core.slarp` registers `open` and `creat`, which a kernel does not have. If you do not use them, they do not end up in the
   image.
 

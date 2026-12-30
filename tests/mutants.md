@@ -3843,6 +3843,20 @@ Also without inference.
 +(sym-is s "asm")
 ```
 
+## safe: atomics
+
+```diff
+-(or (or (sym-is s "asm") (sym-is s "Pointer.call")) (/= (atomic-of s) 0))
++(or (sym-is s "asm") (sym-is s "Pointer.call"))
+```
+
+## An atomic of any number, also what is not written in one piece
+
+```diff
+-(and (numeric t) (and (not (floating t)) (>= (Pointer.get num-bits t) 32)))
++(numeric t)
+```
+
 ## safe: Pointer.of
 
 ```diff

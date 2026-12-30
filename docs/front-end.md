@@ -75,6 +75,7 @@ Each part is a [module](modules.md) with its own file in `src/compiler/`.
 | `Gen.Arrays` | [`gen/arrays.slarp`](../src/compiler/gen/arrays.slarp) | Code for arrays |
 | `Gen.Layout` | [`gen/layout.slarp`](../src/compiler/gen/layout.slarp) | How a sum type lies in memory |
 | `Gen.Data` | [`gen/data.slarp`](../src/compiler/gen/data.slarp) | Code for structs, sums and match |
+| `Atomics` | [`atomics.slarp`](../src/compiler/atomics.slarp) | The [atomics](memory.md#atomics): their names, types and code. They go to the back end as an `asm` |
 | `Gen.Asm` | [`gen/asm.slarp`](../src/compiler/gen/asm.slarp) | Code for `asm`: instructions that the language has no word for |
 | `Gen.Forms` | [`gen/forms.slarp`](../src/compiler/gen/forms.slarp) | Code for a call, and for every list: which built-in form it is |
 | `Gen.Closures` | [`gen/closures.slarp`](../src/compiler/gen/closures.slarp) | Code for lambdas and function values |

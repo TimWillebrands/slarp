@@ -1,0 +1,121 @@
+; Atomics: what several threads can do at once with one number in memory.
+(defmodule Atomics
+  (use Tables Output Diagnostics Nodes Source Numbers Types Facts Infer.Terms Infer.Errors Infer.Expressions Gen.Instructions Gen.Ownership Gen.Expressions)
+  (private operation order operation-name order-name takes gives is-whole wrong-type emit-atomic)
+
+  ; The name says what happens and in which order others see it: (Pointer.add-acq-rel! p 1). An operation is Pointer, the
+  ; operation, a dash and the order, and a ! if it writes. Every one is on an Int, UInt64, Int32 or UInt32, and gives what
+  ; was there before, unless it is a store. For the back end it is an asm with the text atomic.add.acq-rel.8, where 8 is how many
+  ; bytes: Native.Atomic makes the instructions of each processor of that.
+  (def a-load 0) (def a-store 1) (def a-compare 7) (def a-fence 8) (def operations 9)
+  (sig operation-name (Fn [Int] (Ptr Byte)))
+  (defn operation-name [o]
+    (cond (= o 0) "load" (= o 1) "store" (= o 2) "swap" (= o 3) "add" (= o 4) "and" (= o 5) "or" (= o 6) "xor" (= o 7) "compare-swap" "fence"))
+  (def orders 5)
+  (sig order-name (Fn [Int] (Ptr Byte)))
+  (defn order-name [r] (cond (= r 0) "relaxed" (= r 1) "acquire" (= r 2) "release" (= r 3) "acq-rel" "seq"))
+
+  ; Is there an operation o in order r? A load releases nothing, a store acquires nothing, and a relaxed fence is no fence.
+  (sig exists (Fn [Int Int] Bool))
+  (defn exists [o r]
+    (cond (= o a-load) (not (or (= r 2) (= r 3)))
+          (= o a-store) (not (or (= r 1) (= r 3)))
+          (= o a-fence) (/= r 0)
+          true))
+  (sig writes (Fn [Int] Bool))
+  (defn writes [o] (not (or (= o a-load) (= o a-fence))))
+
+  ; Put the name of one behind the source, for whoever has to intern or drop it.
+  (sig text-name (Fn [Int Int] Unit))
+  (defn text-name [o r]
+    (do (text-cstr "Pointer.") (text-cstr (operation-name o)) (text-put \-) (text-cstr (order-name r)) (when (writes o) (text-put \!))))
+
+  ; What symbol s means: 1 + 8 * operation + order, or 0 if it is none of these.
+  (sig atomic-of (Fn [Int] Int))
+  (defn atomic-of [s]
+    (let [off (Pointer.get sym-off s) len (Pointer.get sym-len s) o 0 r 0 found 0]
+      (do (when (and (> len 14) (source-is off 8 "Pointer."))
+            (while (and (< o operations) (= found 0))
+              (do (when (exists o r)
+                    (let [at (text-begin)]
+                      (do (text-name o r)
+                          (when (and (= (- src-len at) len) (same-bytes (Pointer.add src at) (Pointer.add src off) len))
+                            (set! found (+ 1 (+ (* 8 o) r))))
+                          (text-drop at))))
+                  (set! r (+ r 1))
+                  (when (= r orders) (do (set! r 0) (set! o (+ o 1)))))))
+          found)))
+  (sig operation (Fn [Int] Int))
+  (defn operation [m] (/ (- m 1) 8))
+  (sig order (Fn [Int] Int))
+  (defn order [m] (mod (- m 1) 8))
+
+  ; How many arguments m has, and its type for who asks.
+  (sig takes (Fn [Int] Int))
+  (defn takes [m] (let [o (operation m)] (cond (= o a-fence) 0 (= o a-load) 1 (= o a-compare) 3 2)))
+  (sig atomic-type (Fn [Int] (Ptr Byte)))
+  (defn atomic-type [m]
+    (let [o (operation m)]
+      (cond (= o a-fence) "(Fn [] Unit)" (= o a-load) "(Fn [(Ptr a)] a)" (= o a-store) "(Fn [(Ptr a) a] Unit)"
+            (= o a-compare) "(Fn [(Ptr a) a a] a)" "(Fn [(Ptr a) a] a)")))
+  (sig gives (Fn [Int Int] Int))
+  (defn gives [m t] (if (or (= (operation m) a-store) (= (operation m) a-fence)) t-unit t))
+
+  ; Call f with the name of every one, as text that f has to intern or drop.
+  (sig each-atomic (Fn [(Fn [Int Int] Unit)] Unit))
+  (defn each-atomic [f]
+    (let [o 0 r 0]
+      (while (< o operations)
+        (do (when (exists o r) (let [off (text-begin)] (do (text-name o r) (f off (- src-len off)))))
+            (set! r (+ r 1))
+            (when (= r orders) (do (set! r 0) (set! o (+ o 1))))))))
+
+  ; Only what every processor reads and writes in one piece.
+  (sig is-whole (Fn [Int] Bool))
+  (defn is-whole [t] (and (numeric t) (and (not (floating t)) (>= (Pointer.get num-bits t) 32))))
+  (sig wrong-type (Fn [] (Ptr Byte)))
+  (defn wrong-type [] "an atomic is an Int, UInt64, Int32 or UInt32, not ")
+
+  (sig infer-atomic (Fn [Int Int Int] Int))
+  (defn infer-atomic [n m a]
+    (if (not (iarity n (takes m) 0))
+      (new-var)
+      (if (= a 0)
+        t-unit
+        (let [p (infer a) e (tm-open p ty-ptr) x (next a)]
+          (if (< e 0)
+            (do (ifail-part n "expected a pointer, got " p a ty-ptr) (new-var))
+            (do (while (/= x 0) (do (expect-term (infer x) e n x) (set! x (next x))))
+                (let [t (tm-find e)]
+                  (do (when (and (known-term t) (not (is-whole t))) (ifail-term n (wrong-type) t))
+                      (gives m e)))))))))
+
+  (sig gen-atomic (Fn [Int Int Int] Int))
+  (defn gen-atomic [n m a]
+    (let [base arg-count x a t t-int]
+      (do (arity n (takes m))
+          (when (/= a 0)
+            (let [p (push-arg (gen a) a)]
+              (do (when (/= (ty-kind (type-of p)) ty-ptr) (die-part n "expected a pointer, got " (type-of p) a ty-ptr))
+                  (set! t (ty-arg (type-of p)))
+                  (when (not (is-whole t)) (die-type-in n (wrong-type) t))
+                  (set! x (next a))
+                  (while (/= x 0) (do (push-arg (gen-as x t n) x) (set! x (next x)))))))
+          (let [r (emit-atomic m t base)] (do (set! arg-count base) r)))))
+
+  (sig emit-atomic (Fn [Int Int Int] Int))
+  (defn emit-atomic [m t base]
+    (let [ret (gives m t) r 0 i base]
+      (do (if (= ret t-unit) (emit "  ") (set! r (fresh ret)))
+          (emit "inline_asm has_side_effects \"atomic.") (emit (operation-name (operation m))) (put \.) (emit (order-name (order m)))
+          (put \.) (emit-int (/ (Pointer.get num-bits t) 8)) (emit "\", \"")
+          (when (/= ret t-unit) (emit "=&r,"))
+          (while (< i arg-count) (do (emit "r,") (set! i (+ i 1))))
+          (emit "~{memory},~{cc}\"")
+          (set! i base)
+          (while (< i arg-count) (do (emit (if (> i base) ", " " ")) (emit-val (Pointer.get arg-val i)) (set! i (+ i 1))))
+          (emit " : (")
+          (set! i base)
+          (while (< i arg-count) (do (when (> i base) (emit ", ")) (emit-type (type-of (Pointer.get arg-val i))) (set! i (+ i 1))))
+          (emit ") -> ") (emit-type ret) (put \newline)
+          r))))

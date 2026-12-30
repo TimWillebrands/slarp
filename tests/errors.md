@@ -4964,6 +4964,16 @@ Literals, operations and casts, in declared and in inferred functions.
 | `(do (Pointer.get (Pointer.to &[g]) 0) 0)` | `needs an owner, cannot be used here: (Array Int)` |
 | `(do (the (Ptr Byte) (Pointer.to &g)) 0)` | `expected (Ptr Byte), got (Ptr Int)` |
 | `(+ (Pointer.get (Pointer.to &g) 0) 1)` | accepted |
+| `(do (Pointer.load-seq g) 0)` | `expected a pointer, got Int` |
+| `(do (Pointer.load-seq (Pointer.at Byte 0)) 0)` | `an atomic is an Int, UInt64, Int32 or UInt32, not Byte` |
+| `(do (Pointer.load-seq (Pointer.at Float64 0)) 0)` | `an atomic is an Int, UInt64, Int32 or UInt32, not Float64` |
+| `(do (Pointer.add-seq! (Pointer.to &g)) 0)` | `wrong number of arguments: Pointer.add-seq!` |
+| `(do (Pointer.add-seq! (Pointer.to &g) 1u8) 0)` | `expected Int, got Byte` |
+| `(do (Pointer.fence-seq 1) 0)` | `wrong number of arguments: Pointer.fence-seq` |
+| `(Pointer.load-release (Pointer.to &g))` | `unknown function: Pointer.load-release` |
+| `(do (Pointer.fence-relaxed) 0)` | `unknown function: Pointer.fence-relaxed` |
+| `(do (Pointer.store-acquire! (Pointer.to &g) 1) 0)` | `unknown function: Pointer.store-acquire!` |
+| `(+ (Pointer.add-acq-rel! (Pointer.to &g) 2) (Pointer.compare-swap-seq! (Pointer.to &g) 1 2))` | accepted |
 | `(- (Pointer.address (Pointer.add s 1)) (Pointer.address s))` | accepted |
 | `(do (Pointer.at Int true) 0)` | `expected Int, got Bool` |
 | `(do (Pointer.at Int 1u64) 0)` | `expected Int, got UInt64` |
@@ -5007,6 +5017,9 @@ ___
 | `(defn bad [p] (Pointer.address (+ p 1)))` | `expected a pointer, got Int` |
 | `(defn bad [x] (do (Pointer.to 1.5) x))` | `expected a reference, got Float64` |
 | `(sig first (Fn [(Ref a)] (Ptr a))) (defn first [r] (Pointer.to r))` | accepted |
+| `(defn bad [x] (do (Pointer.load-seq 1) x))` | `expected a pointer, got Int` |
+| `(defn read [p] (Pointer.load-seq p)) (defn bad [] (read (Pointer.at Byte 0)))` | `an atomic is an Int, UInt64, Int32 or UInt32, not Byte, in read (Fn [(Ptr Byte)] Byte) from x.slarp:1` |
+| `(defn read [p] (Pointer.load-seq p)) (defn good [] (+ 1u32 (read (Pointer.at UInt32 0))))` | accepted |
 | `(defn good [p] (Pointer.address (Pointer.add p 1)))` | accepted |
 | `(defn bad [] (Pointer.at Int 1.5))` | `expected Int, got Float64` |
 | `(defn bad [n] (Pointer.at Unit n))` | `bad type` |
@@ -7442,6 +7455,8 @@ ___
 | `(defn f [] (Array.append-raw [\a] "abc" 64))` | `not allowed in safe code: Array.append-raw` |
 | `(defn f [n] (Pointer.eq "abc" (Pointer.to n)))` | `not allowed in safe code: Pointer.to` |
 | `(use Pointer) (defn f [] (get "abc" 64))` | `not allowed in safe code: Pointer.get` |
+| `(defn f [] (Pointer.load-seq "abc"))` | `not allowed in safe code: Pointer.load-seq` |
+| `(use Pointer) (defn f [] (add-relaxed! "abc" 64))` | `not allowed in safe code: Pointer.add-relaxed!` |
 | `(defn f [] (do (alloc 8) ()))` | `not allowed in safe code: alloc` |
 | `(defn f [] (dealloc "abc"))` | `not allowed in safe code: dealloc` |
 | `(defn f [] (write-bytes "abc"))` | `not allowed in safe code: write-bytes` |

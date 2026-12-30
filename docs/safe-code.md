@@ -162,6 +162,7 @@ Safe code cannot use the forms in this table. It can use all others.
 | `Array.unsafe-raw` | That pointer stays when the array is gone |
 | `Array.append-raw` | It reads as many elements from a pointer as it is told |
 | `Pointer.get-volatile`, `Pointer.set-volatile!`, `asm`, also outside a function | They reach a device or the processor itself: any instruction, any register |
+| The [atomics](memory.md#atomics), such as `Pointer.add-seq!` | They follow a pointer too |
 | `Pointer.call` | It runs whatever is at an address |
 | `Pointer.of` | It gives a raw pointer |
 | `Pointer.to` | That pointer stays when the value it points to is gone |
