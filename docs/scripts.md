@@ -92,6 +92,7 @@ mode, and `File.link-of` says where a link goes. `Folder.files` takes a function
 | `(Script.is-running pid)` | A `Bool` |
 | `(Script.processors)` | How many programs this computer runs at once |
 | `(Script.each-apart n most f)` | Calls `(f 0)` up to `(f (- n 1))`, each in a process of its own, and `most` at once. Their exit codes. What `f` changes in memory is lost. Not on Windows |
+| `(Script.texts-apart n most f)` | The same for an `f` that gives a text: an array of all the texts. If one stops the script, all stop |
 
 Programs that you `start` stop with the script.
 

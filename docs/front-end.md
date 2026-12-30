@@ -214,7 +214,8 @@ the C functions that it calls.
 The compiler allocates no memory while it runs. All its tables have a fixed size, and
 `check-room` stops the compiler when one is full. A limit is a `def` whose name starts with `max-`, right above its tables.
 To raise it, change both that number and the size of each table below it. The back end has its own tables, in `src/native/`. If one of those is full, the message is
-`too much of something in this program`.
+`too much of something in this program`. A table that is empty again at every
+function has `check-function` instead: `this function is too large, split it in two:` with the name of the function.
 
 These are the main ones. The source has the others.
 

@@ -337,6 +337,7 @@ A message from [`macro-error`](macros.md#deciding) has the text that the macro g
 | `asm outside a function cannot go in assembler text` | It is assembler already. For `slarp asm`, put it in a separate file |
 | `an address that is not aligned` | An `asm` takes `:lo12:` of a name for a load or store that is wider than the name is aligned. Put `.balign` in front of it |
 | `too much of something in this program` | See [limits](front-end.md#limits) |
+| `this function is too large, split it in two:` with a function | See [limits](front-end.md#limits). It is often one whose macros write a lot |
 | `this is IR, only Slarp can be asked about` with a file | `slarp check`, `sigs`, `look`, `eval` and `test` read the source |
 | `nothing here is called` with a pattern | [`slarp look`](commands.md#look) needs the full name, or `*` for a part of it. It searches the file and the files that it includes |
 | `because of this error, some types or what a function reaches can be missing here` | `slarp look` found the definition, but the program has the error above it |

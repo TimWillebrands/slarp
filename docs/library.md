@@ -30,6 +30,7 @@ stops the program.
 | Function | Type | |
 | --- | --- | --- |
 | `Array.range` | `(Fn [Int Int] (Array Int))` | From the first up to, not including, the second |
+| `Array.repeat` | `(Fn [Int a] (Array a))` | So many copies of a value: `(Array.repeat 8 0)` |
 | `Array.each` | `(Fn [(Ref (Array a)) (Fn [(Ref a)] Unit)] Unit)` | |
 | `Array.map` | `(Fn [(Ref (Array a)) (Fn [(Ref a)] b)] (Array b))` | |
 | `Array.filter` | `(Fn [(Ref (Array a)) (Fn [(Ref a)] Bool)] (Array a))` | Copies what it keeps |
@@ -120,7 +121,7 @@ The built-in [`(str "a" n &x)`](data-types.md#str) makes a String of any number 
 | `String.append` | `(Fn [(Array Byte) (Ref (Array Byte))] (Array Byte))` | |
 | `String.append-cstr` | `(Fn [(Array Byte) (Ptr Byte)] (Array Byte))` | |
 | `String.=` | `(Fn [(Ref (Array Byte)) (Ref (Array Byte))] Bool)` | |
-| `String.to-int` | `(Fn [(Ref (Array Byte))] (Maybe Int))` | Optional `-`, then 1 to 18 digits. Otherwise `Nothing` |
+| `String.to-int` | `(Fn [(Ref (Array Byte))] (Maybe Int))` | Optional `-`, then digits. `Nothing` if there is anything else, or if it does not fit in an `Int` |
 | `String.slice` | `(Fn [(Ref (Array Byte)) Int Int] (Array Byte))` | Copy of a part. From the first index up to, not including, the second |
 | `String.find` | `(Fn [(Ref (Array Byte)) (Ref (Array Byte)) Int] Int)` | First index of the second in the first, from this index on. Otherwise -1 |
 | `String.at` | `(Fn [(Ref (Array Byte)) Int (Ref (Array Byte))] Bool)` | Is it at this index? |
@@ -168,6 +169,7 @@ The functions below work on `Int`. See [Output](#output) for printing other widt
 | --- | --- | --- |
 | `Int.min` `Int.max` | `(Fn [Int Int] Int)` | |
 | `Int.abs` | `(Fn [Int] Int)` | |
+| `Int.wrap` | `(Fn [Int Int] Int)` | What is left when a number goes around at a size: `(Int.wrap -3 8)` is 5, where `(mod -3 8)` is -3 |
 | `Int.to-string` | `(Fn [Int] (Array Byte))` | |
 | `Int.from-c-int` | `(Fn [Int] Int)` | For [results of C functions](c.md#c-int) |
 | `Float64.to-string` | `(Fn [Float64 Int] (Array Byte))` | With so many decimals, rounded as C does. `str` gives as many as it takes to read the same value back |
