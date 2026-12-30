@@ -32,6 +32,8 @@ makes sure that a script that is stopped takes its programs and its temporary fo
 | --- | --- |
 | `(Script.name)` | The name of the script, without `.slarp` |
 | `(Script.folder)` | The folder that it is in, wherever you start it from. `(go-to (Script.folder))` goes there |
+| `(Script.system)` | `macos`, `linux` for an ARM processor, `linux-x64` or `windows-x64` |
+| `(Script.argument &args 0 "all")` | An argument, or this if there are not so many |
 | `(say "made " n " files")` | Writes a line to stdout. It takes any number of values, as [`str`](data-types.md#str) does |
 | `(warn "no " &path)` | The same to stderr, with the name of the script in front |
 | `(die "no " &path)` | The same, and stops the script with exit code 1 |
@@ -61,12 +63,12 @@ Each of these stops the script if it fails.
 | `(move from to)` | Also to another disk |
 | `(remove path)` | A file, or a folder with all that is in it. It does not follow links. No error if it is not there |
 | `(make-folder path)` | With the folders around it. No error if it is there |
-| `(link-to target path)` | Makes `path` a link to `target` |
+| `(link-to target path)` | Makes `path` a link to `target`, instead of a link that was there |
 | `(touch path)` | Makes it if it is not there, and gives it the time of now |
 | `(list-folder path)` | The names in it, sorted |
 | `(files-in path)` | The paths of all files in it and in its folders, sorted |
 | `(files-like "src/*.c")` | The paths that fit, sorted. None is no error: you get an empty array |
-| `(temp-folder)` | Makes an empty folder, that is gone when the script ends |
+| `(temp-folder)` | Makes an empty folder, that is gone when the script ends. `(temp-folder "build")` makes it in there |
 | `(go-to path)` | Works in that folder from now on |
 
 The module `File` has the functions behind them, that give a `Bool` or a `Maybe` instead: `(File.read &path)`. `File.set-mode` changes the
@@ -85,6 +87,7 @@ mode, and `File.link-of` says where a link goes. `Folder.files` takes a function
 | `(Script.wait pid ms)` | Waits at most so many milliseconds. `(Maybe.Just code)`, or `Nothing` if it still runs |
 | `(Script.stop pid)` | Asks it to stop, and stops it if it does not in five seconds |
 | `(Script.is-running pid)` | A `Bool` |
+| `(Script.processors)` | How many programs this computer runs at once |
 | `(Script.each-apart n most f)` | Calls `(f 0)` up to `(f (- n 1))`, each in a process of its own, and `most` at once. Their exit codes. What `f` changes in memory is lost. Not on Windows |
 
 Programs that you `start` stop with the script.
@@ -98,7 +101,8 @@ These change something for their body alone. It is as before after that, whateve
 | `(in-folder path body)` | The script works in that folder |
 | `(with-env ["CC" "clang" "V" 1] body)` | These variables of the environment have these values |
 | `(with-output path body)` | What it and its programs write to stdout and stderr goes to that file |
-| `(quietly body)` | The same, to nowhere |
+| `(all-to-stderr body)` | What goes to stdout goes to stderr. For a script whose output is an answer to another program |
+| `(quietly body)` | All that goes to stdout and stderr is lost |
 | `(with-input &text body)` | Its programs read that text on stdin |
 | `(with-timeout 30 body)` | A program that takes longer than so many seconds is stopped, with exit code 142 |
 

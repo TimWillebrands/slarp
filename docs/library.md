@@ -37,6 +37,7 @@ stops the program.
 | `Array.sort` | `(Fn [(Ref (Array a)) (Fn [(Ref a) (Ref a)] Bool)] (Array a))` | Sorted copy. The function says whether the first comes first. Equal elements keep their order |
 | `Array.append` | `(Fn [(Array a) (Ref (Array a))] (Array a))` | The first, with copies of the elements of the second behind it |
 | `Array.slice` | `(Fn [(Ref (Array a)) Int Int] (Array a))` | Copies of the elements from the first index up to, not including, the second |
+| `Array.first` `Array.last` | `(Fn [(Ref (Array a))] (Maybe a))` | A copy of it, or `Nothing` if the array is empty |
 | `Array.any` `Array.all` | `(Fn [(Ref (Array a)) (Fn [(Ref a)] Bool)] Bool)` | Does the function say true to one of them, or to all? |
 
 `Array.sort-part` is the function behind `Array.sort`. It returns the positions in order.
@@ -342,7 +343,7 @@ carp
 
 | In `(sh ...)` and `(run ...)` | Is |
 | --- | --- |
-| A name: `ls`, `-O2`, `src/x.c` | That text |
+| A name: `ls`, `-O2`, `src/x.c` | That text. It is an error if a variable has that name: write `&file` or `[file]` for its value, and `"file"` for the text |
 | A whole number: `7`, `-3` | Its value in decimal. `007` and `0x7` are both `7`: write `"007"` to keep the zeroes |
 | `"a string"` | That text. For what cannot be a name: text with a space, `;`, quotes or brackets, with a `.` in a number, or with `&`, `@`, `%`, `'` or a backtick in front |
 | `[&folder "/" n]` | These parts as one word, as [`str`](data-types.md#str) puts them together |
@@ -508,8 +509,8 @@ A `Programs` holds the words that every command has to begin with.
 
 (defn main []
   (let [any (Programs.any)]
-    (do (println-show &(try [echo (Programs.only &any (sh echo))] (Programs.output &echo (sh echo hello "to you"))))
-        (println-show &(try [echo (Programs.only &any (sh echo))] (Programs.output &echo (pipe (sh echo hello) (sh sh)))))
+    (do (println-show &(try [some (Programs.only &any (sh echo))] (Programs.output &some (sh echo hello "to you"))))
+        (println-show &(try [some (Programs.only &any (sh echo))] (Programs.output &some (pipe (sh echo hello) (sh sh)))))
         (println-show &(Programs.output &any (sh sh -c "exit 3")))
         0)))
 ```

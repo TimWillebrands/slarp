@@ -190,6 +190,7 @@ else uses it, and otherwise as a copy: `@&xs`.
 | `bit operations need integers` | A [`bit-` operator](syntax.md#operators) on a float | `cast` to an integer type first |
 | `expected a reference, got` | `@`, or a function that wants `&` | |
 | `show needs a reference, got` | `show` with a value that owns memory, which it would use up | `(show &x)` |
+| `a word, and also a variable` | In `(run ls path)` a name is its own text, but there is a variable with this name too | For the value: `&path`, or `[path]` if it is a reference already. For the text: `"path"` |
 | `str needs a reference, got` | `str` with a variable that owns memory, which it would use up | `(str &x)` |
 | `expected an array, got` | | |
 | `expected a pointer, got` | `Pointer.` functions work on a `(Ptr T)`. A reference is not one | |

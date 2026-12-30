@@ -4234,7 +4234,7 @@ type, so each that does has its own.
 ```text
 std/core.slarp:198: error: cannot copy File, as File has a drop function, in Array.filter (Fn [(Ref (Array File)) (Fn [(Ref File)] Bool)] (Array File)) from x.slarp:6
 std/core.slarp:198: error: cannot copy File, as File has a drop function, in Array.filter (Fn [(Ref (Array File)) (Fn [(Ref File)] Bool)] (Array File)) from x.slarp:8
-std/core.slarp:235: error: cannot copy Sock, as Sock has a drop function, in Array.sort (Fn [(Ref (Array Sock)) (Fn [(Ref Sock) (Ref Sock)] Bool)] (Array Sock)) from x.slarp:14
+std/core.slarp:241: error: cannot copy Sock, as Sock has a drop function, in Array.sort (Fn [(Ref (Array Sock)) (Fn [(Ref Sock) (Ref Sock)] Bool)] (Array Sock)) from x.slarp:14
 x.slarp:15: error: unknown function: nope
   in: (nope)
 ```
@@ -6506,6 +6506,24 @@ ___
 | `(defn main [] (Array.length &(show 1 2)))` | `wrong number of arguments: show` |
 | `(defn main [] (Array.length &(show [])))` | `cannot infer type, use the` |
 | `(defn main [] (Array.length &(Array.map &[1] show)))` | `unbound symbol: show` |
+
+In a command a name is a text, so it cannot be a variable too.
+
+```clojure
+(include "std/std.slarp") (include "std/process.slarp")
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn main [] (run echo file))` | accepted |
+| `(defn main [] (let [file "x"] (run echo file)))` | `a word, and also a variable: file` |
+| `(defn f [file] (run echo -n file)) (defn main [] (f 1))` | `a word, and also a variable: file` |
+| `(defn main [] (let [file "x" f (fn [] (run echo file))] (f)))` | `a word, and also a variable: file` |
+| `(defn main [] (let [file "x"] (run echo "file" [file] file.txt)))` | accepted |
+| `(defn file [] 1) (defn main [] (run echo file))` | accepted |
+| `(defn main [] (run ./file ../a .b file.))` | accepted |
+| `(defn main [] (do (let [file 1] file) (run echo file)))` | accepted |
 
 `str` takes any number of those, and lets go of what a call made for it.
 

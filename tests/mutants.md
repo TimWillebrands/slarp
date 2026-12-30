@@ -3863,6 +3863,13 @@ Also without inference.
 +(= (form-of s) f-text)
 ```
 
+## sh: a word that is a variable
+
+```diff
+-(and (= (kind name) k-sym) (>= (ns-bound-at name) 0))
++false
+```
+
 ## show: only if the module is sealed
 
 ```diff
