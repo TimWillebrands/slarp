@@ -1,0 +1,109 @@
+; A ring in memory that two apps share. One of them only puts items in, and the other one only takes them out, so neither has to wait for the kernel
+; while there is room. An item is bytes, up to a number that both agreed on.
+;
+; Nothing here believes what the other side wrote. It can be another program, with a mistake or worse, and it can change the memory at any moment,
+; also while this reads it. So each side:
+;
+;   - keeps its own count for itself, and only writes it in the memory. It never reads it back,
+;   - reads each number of the other side once, and then looks whether what it has can be right,
+;   - copies an item out before anybody looks at it.
+;
+; If a number cannot be right, that is `broken`, and it stays that. This part only knows an address. It is the unsafe part, and OS.Ring in os.slarp is
+; what an app uses.
+(defmodule RawRing
+  (sealed)
+  (opaque Side)
+  (private number flag slot stride used copy)
+  (register copy (Fn [(Ptr Byte) (Ptr Byte) Int] (Ptr Byte)) "memcpy")
+
+  ; Where things are. The numbers that each side writes have a line of the cache for themselves.
+  ;   0     how many items the sender ever put in      128   1 if the sender sleeps
+  ;   64    how many the receiver ever took out        192   1 if the receiver sleeps
+  ;   256   the items, each with its length in 8 bytes before it
+  (def items 256)
+  (deftype Side [at Int                ; the address of all of it
+                 most Int              ; bytes in an item
+                 many Int              ; items in the ring
+                 role Int              ; 0 for the sender, 1 for the receiver
+                 mine Int])            ; how many items it put in or took out
+
+  (def sender 0)
+  (def receiver 1)
+  (def broken -1)
+
+  (sig stride (Fn [Int] Int))
+  (defn stride [most] (+ 8 (* 8 (/ (+ most 7) 8))))
+
+  ; One side of a ring in `size` bytes from this address on, that are all 0 before the first of both begins. Nothing if it does not fit.
+  (sig over (Fn [Int Int Int Int Int] (Maybe Side)))
+  (defn over [at size most many role]
+    (if (and (and (> most 0) (<= most size)) (and (> many 0) (<= many (/ (- size items) (stride most)))))
+      (Maybe.Just (Side.init at most many role 0))
+      (Maybe.Nothing)))
+
+  (sig number (Fn [(Ref Side) Int] (Ptr Int)))
+  (defn number [s role] (Pointer.at Int (+ @(Side.at s) (* 64 role))))
+  (sig flag (Fn [(Ref Side) Int] (Ptr Int)))
+  (defn flag [s role] (Pointer.at Int (+ @(Side.at s) (+ 128 (* 64 role)))))
+  (sig slot (Fn [(Ref Side)] Int))
+  (defn slot [s] (+ (+ @(Side.at s) items) (* (mod @(Side.mine s) @(Side.many s)) (stride @(Side.most s)))))
+
+  ; How many items are in the ring, or broken.
+  (sig used (Fn [(Ref Side)] Int))
+  (defn used [s]
+    (let [other (Pointer.load-acquire (number s (- 1 @(Side.role s))))
+          n (if (= @(Side.role s) sender) (- @(Side.mine s) other) (- other @(Side.mine s)))]
+      (if (and (>= n 0) (<= n @(Side.many s))) n broken)))
+
+  (sig fits (Fn [(Ref Side) (Ref (Array Byte))] Bool))
+  (defn fits [s item] (<= (Array.length item) @(Side.most s)))
+
+  ; Put a copy of this in: 1, or 0 if the ring is full, or broken. It has to be the sender, and the item has to fit.
+  (sig put! (Fn [(Ref Side) (Ref (Array Byte))] Int))
+  (defn put! [s item]
+    (let [n (used s) len (Array.length item) at (slot s)]
+      (do (assert (and (= @(Side.role s) sender) (fits s item)) "this does not go in the ring")
+          (cond (= n broken) broken
+                (= n @(Side.many s)) 0
+                (do (Pointer.store-relaxed! (Pointer.at Int at) len)
+                    (copy (Pointer.at Byte (+ at 8)) (Array.unsafe-raw item) len)
+                    (Side.set-mine! s (+ @(Side.mine s) 1))
+                    (Pointer.store-seq! (number s sender) @(Side.mine s))
+                    1)))))
+
+  ; The oldest item. It has to be the receiver.
+  (deftype Taken Empty Broken (Got [(Array Byte)]))
+  (sig take! (Fn [(Ref Side)] Taken))
+  (defn take! [s]
+    (let [n (used s) at (slot s)]
+      (do (assert (= @(Side.role s) receiver) "only the receiver takes from the ring")
+          (cond (= n broken) (Taken.Broken)
+                (= n 0) (Taken.Empty)
+                (let [len (Pointer.load-relaxed (Pointer.at Int at))]
+                  (if (or (< len 0) (> len @(Side.most s)))
+                    (Taken.Broken)
+                    (let [item (Array.append-raw (the (Array Byte) []) (Pointer.at Byte (+ at 8)) len)]
+                      (do (Side.set-mine! s (+ @(Side.mine s) 1))
+                          (Pointer.store-seq! (number s receiver) @(Side.mine s))
+                          (Taken.Got item)))))))))
+
+  ; After one that worked: does the other side sleep? Then it has to be woken. This says so once for each time that it goes to sleep. A sender
+  ; is only woken when half of the ring is free. Otherwise it would sleep again after each item.
+  (sig wakes! (Fn [(Ref Side)] Bool))
+  (defn wakes! [s]
+    (let [there (flag s (- 1 @(Side.role s)))]
+      (and (/= (Pointer.load-seq there) 0)
+           (and (or (= @(Side.role s) sender) (<= (used s) (/ @(Side.many s) 2)))
+                (/= (Pointer.swap-seq! there 0) 0)))))
+
+  ; Before this side sleeps. It can sleep as long as the number at `place` is `seen`: then the ring is still full for the sender, or
+  ; empty for the receiver. Who sees another number there just after this, does not have to sleep, and else the other side sees the flag.
+  (deftype Sleep [place Int seen Int])
+  (sig sleeps! (Fn [(Ref Side)] Sleep))
+  (defn sleeps! [s]
+    (do (Pointer.store-seq! (flag s @(Side.role s)) 1)
+        (if (= @(Side.role s) sender)
+          (Sleep.init 64 (- @(Side.mine s) @(Side.many s)))
+          (Sleep.init 0 @(Side.mine s)))))
+  (sig woke! (Fn [(Ref Side)] Unit))
+  (defn woke! [s] (Pointer.store-seq! (flag s @(Side.role s)) 0)))

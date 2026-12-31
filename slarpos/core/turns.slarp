@@ -1,0 +1,96 @@
+; What each core does, round and round: with the kernel it decides what comes next, and without it it runs an app or sleeps.
+;
+; All that the kernel knows is one value, a Kernel, and that has one owner. While no core has it, it is in `State`. `State.take` waits
+; until nobody else has it and gives it, and `State.give` takes it back. So who gave it back cannot use it any more, as with every value
+; that was moved. What the modules of the kernel keep for themselves, such as the last text of the serial port, goes with it. That
+; does not follow from the type, so there the check for data races helps: `Turns.go` can be called on several cores
+; at once, and all that it does outside of `turn` has to be right then.
+(defmodule State
+  (sealed)
+  (private next serving owner inside)
+  (def next (static UInt32 1 64))      ; as at a counter in a shop: the last number that somebody took,
+  (def serving (static UInt32 1 64))   ; and whose turn it is. 0 is nobody's, so they all wait until `open` gives the first one
+  (def owner (static Int 1 64))        ; 1 + the core that has it, or 0
+  (def inside 0)
+
+  ; The first core made it, and is the first to have it.
+  (sig open (Fn [Kernel] Unit))
+  (defn open [k]
+    (let [p (Pointer.at Kernel 0) size (- (Pointer.address (Pointer.add p 1)) (Pointer.address p))]
+      (do (set! inside (Pointer.address (alloc size)))
+          (Pointer.store-release! owner (+ (Cores.me) 1))
+          (give k))))
+
+  (sig is-open (Fn [] Bool))
+  (defn is-open [] (/= inside 0))
+
+  (sig take (Fn [] Kernel))
+  (defn take []
+    (let [mine (+ (Pointer.add-relaxed! next 1u32) 1u32)]
+      (do (while (/= (Pointer.load-acquire serving) mine) (if (Cores.leaves) (Cores.go-back) (asm "yield")))
+          (Pointer.store-relaxed! owner (+ (Cores.me) 1))
+          (Pointer.take (Pointer.at Kernel inside) 0))))
+
+  (sig give (Fn [Kernel] Unit))
+  (defn give [k]
+    (do (Pointer.put! (Pointer.at Kernel inside) 0 k)
+        (Pointer.store-relaxed! owner 0)
+        (Pointer.add-release! serving 1u32)
+        ()))
+
+  ; For who has to stop the machine because of a mistake: nobody else goes on in the kernel. A core that does not give it back within a
+  ; second is not waited for, as this may be the only one that still works.
+  (sig seize (Fn [] Unit))
+  (defn seize []
+    (let [me (+ (Cores.me) 1) limit (+ (Clock.now) 1000000)]
+      (when (and (is-open) (/= (Pointer.load-acquire owner) me))
+        (let [mine (+ (Pointer.add-relaxed! next 1u32) 1u32)]
+          (while (and (/= (Pointer.load-acquire serving) mine) (< (Clock.now) limit)) (asm "yield")))))))
+
+(defmodule Turns
+  (sealed)
+  (private go turn outside come jobs job-of)
+  (concurrent jobs job-of (entry go come) (interrupt outside) (anywhere turn))
+
+  ; What each core has while it does not have the kernel, at a place of its own: a Loop.Job, so the memory of the app that it runs. A core
+  ; only looks at it there. `turn` takes it out and puts the next one in, as what is left of an app can only be dropped by who has the kernel.
+  (def jobs (static Int 4 64))         ; where those are
+  (sig job-of (Fn [Int] (Ptr Loop.Job)))
+  (defn job-of [me] (Pointer.at Loop.Job (Pointer.load-acquire (Pointer.add jobs me))))
+
+  ; Until the end of the machine.
+  (sig go (Fn [(Ptr Loop.Job)] Unit))
+  (defn go [job]
+    (let [why 0] (while true (do (turn job why) (set! why (outside (Pointer.ref job)))))))
+
+  ; With the kernel. This core gives what it had back, and gets what it has to do now. When there is nothing left to do for any core,
+  ; it does not return.
+  (sig turn (Fn [(Ptr Loop.Job) Int] Unit))
+  (defn turn [job why]
+    (match (Loop.turn (State.take) (Cores.me) (Pointer.take job 0) why)
+      (Loop.Turned.Now k next) (do (Pointer.put! job 0 next) (State.give k))
+      (Loop.Turned.Over) (System.end)))
+
+  ; Without the kernel: run the app that this core has, or sleep if it has none. Gives why that ended, as Space.enter does.
+  (sig outside (Fn [(Ref Loop.Job)] Int))
+  (defn outside [job]
+    (let [why (match-ref (Loop.Job.room job) (Room.Here space) (Space.enter space) (Room.Away) (do (Interrupts.sleep) 0))]
+      (do (when (= why 0) (Interrupts.arrive)) why)))
+
+  ; The first core, with a new kernel. It has that until all cores are there, so none of them can be too early.
+  (sig start (Fn [Kernel Int] Unit))
+  (defn start [k cores]
+    (let [p (Pointer.at Loop.Job 0) size (- (Pointer.address (Pointer.add p 1)) (Pointer.address p)) i 0]
+      (do (while (< i Cores.most)
+            (let [at (Pointer.address (alloc size))]
+              (do (Pointer.put! (Pointer.at Loop.Job at) 0 (Loop.no-job))
+                  (Pointer.store-release! (Pointer.add jobs i) at)
+                  (set! i (+ i 1)))))
+          (Cores.start cores)
+          (State.open k)
+          (go (job-of 0)))))
+
+  ; Where the others come in, from start_core in Boot.
+  (sig come (Fn [Int] Unit))
+  (defn come [me] (do (Cores.answer me) (Interrupts.open-here) (go (job-of me))))
+  (export come "core_main"))

@@ -4,7 +4,7 @@
 (defmodule Answers
   (private area part later text-at from-text from-file read-keys newest-reader sender take! read receive write-text write-file write send
            open valid make start wait stop picture remove simple seek size close channel path less gift numbers-at
-           other-side reader ready any read-wire write-wire write-sound write-machine power)
+           other-side reader ready memory map changed others-have any read-wire write-wire write-sound write-machine power)
 
   (deftype Answer (Give [Kernel Int]))
   (def later -1000)                    ; not yet
@@ -147,6 +147,7 @@
                        (if (>= h 256) (reader k &t) (>= (sender k &t) 0)))
         (Kind.Keys) (> (Queue.waiting (Kernel.keys k)) 0)
         (Kind.App) false
+        (Kind.Shared) false                  ; see `changed`
         (Kind.Wire) (or (>= h 256) (or (Ethernet.waiting) (not (Ethernet.present))))
         (Kind.Sound) (or (< (Sound.waiting) 0) (> (Sound.room) 0))
         _ true)))
@@ -492,6 +493,56 @@
           0)
       Call.not-yours))
 
+  ; ------------------------------------------------------------ shared memory
+
+  ; A new piece, for the table of this app.
+  (sig memory (Fn [Kernel Int] Answer))
+  (defn memory [k0 who]
+    (let [k k0 i 0 n (Array.length (Kernel.cells &k))]
+      (do (while (and (< i n) (match-ref (Array.nth (Kernel.cells &k) i) (Cell.Has _) true (Cell.Empty) false)) (set! i (+ i 1)))
+          (if (= i n)
+            (Answer.Give k Call.no-room)
+            (match (Space.new-piece)
+              (Maybe.Nothing) (Answer.Give k Call.no-room)
+              (Maybe.Just piece)
+              (let [h (Kernel.give! &k who (Thing.init (Kind.Shared) i 0 0 true))]
+                (do (when (>= h 0) (replace! (Array.nth (Kernel.cells &k) i) (Cell.Has piece)))
+                    (Answer.Give k h))))))))
+
+  (sig map (Fn [(Ref Kernel) Int (Ref Thing)] Int))
+  (defn map [k who t]
+    (if (not (Kernel.is-kind t Call.shared false))
+      Call.not-yours
+      (match-ref (Array.nth (Kernel.cells k) @(Thing.what t))
+        (Cell.Empty) Call.missing
+        (Cell.Has piece)
+        (let [space (Kernel.space k who) at (if (< (Space.pieces space) most-pieces) (Space.share! space piece) 0)]
+          (if (= at 0) Call.no-room at)))))
+
+  ; Wait until what is at that place is not `seen` any more. Then it does not matter what it is: the app looks for itself, and does not
+  ; have to believe that. If no other app has this memory it stays what it is.
+  (sig changed (Fn [(Ref Kernel) Int (Ref Thing) Int Int] Int))
+  (defn changed [k who t place seen]
+    (cond (not (Kernel.is-kind t Call.shared false)) Call.not-yours
+          (or (or (< place 0) (>= place (Space.piece-size))) (/= (mod place 8) 0)) Call.wrong
+          (match-ref (Array.nth (Kernel.cells k) @(Thing.what t))
+            (Cell.Empty) Call.missing
+            (Cell.Has piece)
+            (cond (/= (Space.number-in piece place) seen) 0
+                  (or (Space.is-used-by-more piece (Kernel.space k who)) (others-have k who @(Thing.what t))) later
+                  Call.closed))))
+
+  ; Does another app have a thing for this memory? It may not have it in its tables yet.
+  (sig others-have (Fn [(Ref Kernel) Int Int] Bool))
+  (defn others-have [k who cell]
+    (let [other 0 found false]
+      (do (while (and (not found) (< other (Array.length (Kernel.slots k))))
+            (do (when (and (/= other who) (Kernel.busy k other))
+                  (set! found (Array.reduce (Kernel.things k other) false
+                                (fn [yes t] (or yes (and (Kernel.is-kind t Call.shared false) (= @(Thing.what t) cell)))))))
+                (set! other (+ other 1))))
+          found)))
+
   (sig seek (Fn [(Ref Kernel) Int Int Int] Int))
   (defn seek [k who h place]
     (let [t (Kernel.thing k who h)]
@@ -509,6 +560,8 @@
   (sig power (Fn [(Ref Kernel) Int Int] Int))
   (defn power [k how n]
     (cond (or (= how 0) (= how 1)) (do (Loop.finish k) (Firmware.restart (= how 0)) 0)
+          ; The new one starts on the first core. So that one has to answer this, and the app waits until it does.
+          (and (= how 2) (/= (Cores.me) 0)) (do (Kernel.set-ask! k true) (Cores.kick 0) later)
           (= how 2) (do (Loop.finish k) (Next.start n) Call.wrong)
           (= how 3) (do (Kernel.set-leave! k (Int.max n 0)) (Kernel.set-changed! k true) 0)
           Call.wrong))
@@ -518,7 +571,6 @@
   (defn simple [k who call]
     (let [a (Kernel.argument k who 0) t (Kernel.thing k who a)]
       (cond (= call Call.read) (read k who)
-            (= call Call.close) (close k who a)
             (= call Call.wait) (wait k who)
             (= call Call.channel) (channel k who)
             (= call Call.send) (send k who &t)
@@ -533,6 +585,10 @@
             (= call Call.picture) (picture k who)
             (= call Call.part) (part k who)
             (= call Call.any) (any k who)
+            (= call Call.map) (map k who &t)
+            (= call Call.unmap) (if (Space.unshare! (Kernel.space k who) a) 0 Call.wrong)
+            (= call Call.changed) (changed k who &t (Kernel.argument k who 1) (Kernel.argument k who 2))
+            (= call Call.tell) (if (Kernel.is-kind &t Call.shared false) (do (Kernel.set-changed! k true) 0) Call.not-yours)
             (= call Call.random) (bit-and (Random.next) 0x7FFFFFFFFFFFFFFF)
             (= call Call.power) (if (Kernel.is-kind &t Call.machine true)
                                   (power k (Kernel.argument k who 1) (Kernel.argument k who 2))
@@ -543,7 +599,7 @@
   (sig until-of (Fn [(Ref Kernel) Int] Int))
   (defn until-of [k who]
     (let [call @(App.waits (Kernel.app k who))
-          until (cond (or (= call Call.read) (or (= call Call.receive) (= call Call.write))) (Kernel.argument k who 3)
+          until (cond (or (= call Call.read) (or (= call Call.receive) (or (= call Call.write) (= call Call.changed)))) (Kernel.argument k who 3)
                       (= call Call.send) (Kernel.argument k who 4)
                       (= call Call.any) (Kernel.argument k who 2)
                       (= call Call.wait) (Kernel.argument k who 1)
@@ -558,6 +614,8 @@
                                       (Answer.Give (Apps.end k0 who code) 0))
                  (= call Call.write) (write k0 who)
                  (= call Call.open) (open k0 who)
+                 (= call Call.memory) (memory k0 who)
+                 (= call Call.close) (let [value (close &k0 who (Kernel.argument &k0 who 0))] (Answer.Give (Kernel.sweep k0) value))
                  (= call Call.start) (start k0 who)
                  (= call Call.stop) (stop k0 who)
                  (= call Call.remove) (remove k0 who)
@@ -570,6 +628,6 @@
                   (if (and (= value later) (< (Clock.now) (until-of &k who)))
                     (when (not waited) (Kernel.set-changed! &k true)) ; it may be what another one waits for
                     (do (App.set-waits! app -1)
-                        (Space.set-register! (App.space app) 0
+                        (Space.set-register! (Kernel.space &k who) 0
                                              (cond (/= value later) value (= call Call.sleep) 0 Call.late)))))))
           k))))

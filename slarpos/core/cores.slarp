@@ -1,0 +1,89 @@
+; The other cores. The firmware of a Raspberry Pi 4 lets them wait in the first 4 KB of memory, each until there is an address in a word of its
+; own. The emulator does the same. So the first core puts the address of start_core there, see Boot, and waits for an answer. A core that
+; does not answer in time is left out, and the machine goes on with the others. With only the first one it works too.
+(defmodule Cores
+  (sealed)
+  (private copy-place leave state leaving set-place call)
+  (offer me kick)
+  (concurrent state leaving leave (anywhere me pause))
+  (register copy-place (Fn [] Unit) "copy_waiting_place")
+  (register leave (Fn [(Ptr UInt32)] Unit) "leave_kernel")
+
+  (def most 4)
+  ; For each: 0 nobody called it, 1 it was called, 2 it runs, 3 it did not answer in time, 4 it waits as before it was called,
+  ; 5 it did answer, but too late: it does nothing.
+  (def state (static UInt32 4 64))
+  (def leaving (static UInt32 1 64))   ; 1 when another kernel is about to start
+
+  ; Which one this is.
+  (sig me (Fn [] Int))
+  (defn me [] (bit-and (asm "mrs $0, mpidr_el1" "=r") 3))
+
+  ; For in a loop that waits for another core.
+  (sig pause (Fn [] Unit))
+  (defn pause [] (asm "yield"))
+
+  ; Make that one leave its app, or wake up.
+  (sig kick (Fn [Int] Unit))
+  (defn kick [core] (when (and (> core -1) (< core most)) (Interrupts.kick core)))
+
+  ; The word that core n looks at. It has no caches then.
+  (sig set-place (Fn [Int Int] Unit))
+  (defn set-place [n address]
+    (do (Pointer.set-volatile! (Pointer.at Int 0xD8) n address)
+        (Register.forget 0xC0 64)))
+
+  (sig call (Fn [Int] Bool))
+  (defn call [n]
+    (let [limit (+ (Clock.now) 100000) here (Pointer.add state n)]
+      (do (Pointer.store-release! here 1u32)
+          (set-place n (asm "adrp $0, start_core\n\tadd $0, $0, :lo12:start_core" "=r"))
+          (asm "sev")
+          (while (and (= (Pointer.load-acquire here) 1u32) (< (Clock.now) limit)) (asm "yield"))
+          (set-place n 0)
+          (= (Pointer.compare-swap-acq-rel! here 1u32 3u32) 2u32))))
+
+  ; Call the others, until there are this many cores with the first one.
+  (sig start (Fn [Int] Unit))
+  (defn start [wanted]
+    (let [n 1 there 1]
+      (do (Pointer.store-release! leaving 0u32)
+          (while (and (< n most) (< there wanted))
+            (do (if (call n)
+                  (set! there (+ there 1))
+                  (do (print "core ") (print-int n) (println " does not start, so it goes on without that one")))
+                (set! n (+ n 1))))
+          (print "cores ") (print-int there) (println ""))))
+
+  ; What another core does first. It does not return if the first one no longer waits for it.
+  (sig answer (Fn [Int] Unit))
+  (defn answer [n]
+    (when (/= (Pointer.compare-swap-acq-rel! (Pointer.add state n) 1u32 2u32) 1u32)
+      (do (Pointer.store-release! (Pointer.add state n) 5u32)
+          (while (not (leaves)) (pause))
+          (go-back))))
+
+  ; A core that waits for the kernel looks at this: is there one that will never be given back?
+  (sig leaves (Fn [] Bool))
+  (defn leaves [] (= (Pointer.load-acquire leaving) 1u32))
+  ; Then it goes back to where it came from. It does not return.
+  (sig go-back (Fn [] Unit))
+  (defn go-back []
+    (do (Interrupts.close-here) (leave (Pointer.add state (me)))))
+
+  ; Before another kernel starts: only the first core is left. All others have to be out of the memory that it writes. The first one has the
+  ; kernel now, so each of them ends up waiting for that.
+  (sig send-back (Fn [] Unit))
+  (defn send-back []
+    (let [n 1]
+      (do (copy-place)
+          (Pointer.store-release! leaving 1u32)
+          (while (< n most)
+            (let [here (Pointer.add state n) limit (+ (Clock.now) 1000000) busy (fn [] (let [s (Pointer.load-acquire here)] (or (= s 2u32) (= s 5u32))))]
+              (do (when (busy)
+                    (do (Interrupts.kick n)
+                        (while (busy)
+                          (if (> (Clock.now) limit) (panic "a core does not stop") (asm "yield")))))
+                  (set! n (+ n 1)))))
+          ; They say so just before they turn their caches off.
+          (let [end (+ (Clock.now) 1000)] (while (< (Clock.now) end) (asm "yield")))))))
