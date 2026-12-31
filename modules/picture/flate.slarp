@@ -7,7 +7,7 @@
 (include-safe "../png.slarp")
 
 (defmodule Flate
-  (private log2 order-of codes turned fill! take! read! inflated first-codes put done lengths ways pieces of-length of-far same longest block)
+  (private log2 order-of codes turned fill! take! read! inflated first-codes put done lengths ways pieces of-length of-far same longest part found-in block)
 
   ; What every code for a length or a distance starts at, and how many bits come behind it.
   (sig log2 (Fn [Int] Int))
@@ -254,19 +254,22 @@
 
   ; The longest piece from before that is also at i, if it is longer than `least`: 65536 times its length with the distance, or 0.
   ; `before` has the last place that began with the same three bytes as a place.
-  (sig longest (Fn [(Ref (Array Byte)) Int Int (Ref (Array Int)) Int] Int))
-  (defn longest [s i first before least]
-    (let [at first best least out 0 most (Int.min 258 (- (Array.length s) i)) tries (if (>= least 32) 256 1024)]
+  (sig longest (Fn [(Ref (Array Byte)) Int Int Int (Ref (Array Int)) Int] Int))
+  (defn longest [s i n first before least]
+    (let [at first best least out 0 most (Int.min 258 (- n i)) tries (if (>= least 32) 256 1024)]
       (do (while (and (>= at 0) (and (<= (- i at) 32768) (and (> tries 0) (< best most))))
             (do (when (= @(Array.nth s (+ at best)) @(Array.nth s (+ i best)))
                   (let [n (same s i at most)] (when (> n best) (do (set! best n) (set! out (+ (* 65536 n) (- i at)))))))
                 (set! at @(Array.nth before (bit-and at 32767))) (set! tries (- tries 1))))
           out)))
 
+  ; What is to be written of the bytes from `from` up to n. They go in parts, each on a processor, that can point back to what is before
+  ; them, and only to the 32768 bytes before a place. A piece ends where its part ends: with parts of this size that costs hardly any room.
   ; `least` is the shortest piece that is worth it: 3 for text, 6 for what a filter left of a painting.
-  (sig deflate-with (Fn [(Ref (Array Byte)) Int] (Array Byte)))
-  (defn deflate-with [s least]
-    (let [w (Writer.init (the (Array Byte) []) 0 0) n (Array.length s) i 0 found (the (Array Int) []) held 0 waits false
+  (def part 131072)
+  (sig found-in (Fn [(Ref (Array Byte)) Int Int Int] (Array Int)))
+  (defn found-in [s from n least]
+    (let [i from found (the (Array Int) []) held 0 waits false
           last (Array.repeat 32768 -1) before (Array.repeat 32768 -1)
           note! (fn [s i n last before]
                   (if (> (+ i 3) n) -1
@@ -274,9 +277,10 @@
                                                             (+ (* 256 (cast Int @(Array.nth s (+ i 1)))) (* 65536 (cast Int @(Array.nth s (+ i 2)))))) 40503) 7) 32767)
                           was @(Array.nth last h)]
                       (do (Array.aset! last h i) (Array.aset! before (bit-and i 32767) was) was))))]
-      (do (while (< i n)
+      (do (for [k (Int.max 0 (- from 32768)) from] (do (note! s k n &last &before) ()))
+          (while (< i n)
             (let [was (note! s i n &last &before) long (/ held 65536)
-                  here (if (or (< was 0) (>= long 258)) 0 (longest s i was &before (Int.max 2 long)))
+                  here (if (or (< was 0) (>= long 258)) 0 (longest s i n was &before (Int.max 2 long)))
                   got (if (or (< here (* 65536 least)) (and (< here (* 65536 4)) (> (mod here 65536) 4096))) 0 here)]
               ; A piece that begins one byte later may be longer: `held` waits for that.
               (if (and (> long 0) (>= long (/ got 65536)))
@@ -286,9 +290,14 @@
                 (do (when waits (set! found (Array.push-back found (cast Int @(Array.nth s (- i 1))))))
                     (set! waits true) (set! held got) (set! i (+ i 1))
                     (when (and (= i n) (> got 0)) (do (set! found (Array.push-back found (cast Int @(Array.nth s (- n 1))))) (set! waits false)))))))
-          ()
           (when waits (set! found (Array.push-back found (cast Int @(Array.nth s (- n 1))))))
-          (let [at 0 all (Array.length &found) more true]
+          found)))
+  (sig deflate-with (Fn [(Ref (Array Byte)) Int] (Array Byte)))
+  (defn deflate-with [s least]
+    (let [w (Writer.init (the (Array Byte) []) 0 0) n (Array.length s) parts (Int.max 1 (/ (+ n (- part 1)) part))
+          all (Lanes.make-on (if (= parts 1) 1 (Lanes.all)) parts (fn [k] (found-in s (* k part) (Int.min n (* (+ k 1) part)) least)))
+          found (Array.reduce &all [] (fn [a b] (Array.append a b)))]
+      (do (let [at 0 all (Array.length &found) more true]
             (while more
               (let [end (Int.min all (+ at 32768))] (do (set! w (block w &(Array.slice &found at end) (= end all))) (set! at end) (set! more (< at all))))))
           (done w))))

@@ -3,7 +3,7 @@
 (include "value.slarp")
 
 (defmodule Picture
-  (private weight weights Weights stretched turned-over premultiplied divided box-blurred clip)
+  (private weight weights Weights stretched-rows stretched turned-rows turned-over premultiplied divided box-blurred clip)
 
   ; How to weigh the pixels around the place that a new one comes from.
   (def box 0)          ; all in it count as much: to make something exactly some times smaller
@@ -33,11 +33,11 @@
 
   (sig clip (Fn [Int] Byte))
   (defn clip [sum] (let [x (bit-shift-right sum 22)] (cast Byte (cond (< x 0) 0 (> x 255) 255 x))))
-  ; With another width.
-  (sig stretched (Fn [(Ref Picture) Int Int] Picture))
-  (defn stretched [p width how]
-    (let [w (weights @(Picture.width p) width how) room @(Weights.room &w) bands @(Picture.bands p) old (Picture.bytes p) out (the (Array Byte) []) k (Weights.all &w)]
-      (do (for [y 0 @(Picture.height p)]
+  ; With another width: the rows from `from` to `to` of that. The weights are its own, as what a function owns is read quicker.
+  (sig stretched-rows (Fn [(Ref Picture) Weights Int Int Int] (Array Byte)))
+  (defn stretched-rows [p w width from to]
+    (let [room @(Weights.room &w) bands @(Picture.bands p) old (Picture.bytes p) out (the (Array Byte) []) k (Weights.all &w)]
+      (do (for [y from to]
             (let [row (* y (* @(Picture.width p) bands))]
               (for [x 0 width]
                 (let [first (+ row (* bands @(Array.nth (Weights.from &w) x))) n @(Array.nth (Weights.count &w) x) at (* x room)]
@@ -45,23 +45,30 @@
                     (let [sum 2097152 i 0 from (+ first b)]
                       (do (while (< i n) (do (set! sum (+ sum (* (cast Int @(Array.nth old (+ from (* i bands)))) @(Array.nth k (+ at i))))) (set! i (+ i 1))))
                           (set! out (Array.push-back out (clip sum))))))))))
-          (of-bytes width @(Picture.height p) bands out))))
-  ; With rows for columns.
+          out)))
+  (sig stretched (Fn [(Ref Picture) Int Int] Picture))
+  (defn stretched [p width how]
+    (let [w (weights @(Picture.width p) width how) rows @(Picture.height p) w &w]
+      (of-bytes width rows @(Picture.bands p) (strips rows (Array.length (Picture.bytes p)) (fn [from to] (stretched-rows p @w width from to))))))
+  ; With rows for columns: the columns from `from` to `to`.
+  (sig turned-rows (Fn [(Ref Picture) Int Int] (Array Byte)))
+  (defn turned-rows [p from to]
+    (let [w @(Picture.width p) h @(Picture.height p) n @(Picture.bands p) old (Picture.bytes p) out (the (Array Byte) [])]
+      (do (for [x from to] (for [y 0 h] (for [b 0 n] (set! out (Array.push-back out @(Array.nth old (+ (* (+ (* y w) x) n) b)))))))
+          out)))
   (sig turned-over (Fn [(Ref Picture)] Picture))
   (defn turned-over [p]
-    (let [w @(Picture.width p) h @(Picture.height p) n @(Picture.bands p) old (Picture.bytes p) out (the (Array Byte) [])]
-      (do (for [x 0 w] (for [y 0 h] (for [b 0 n] (set! out (Array.push-back out @(Array.nth old (+ (* (+ (* y w) x) n) b)))))))
-          (of-bytes h w n out))))
+    (let [w @(Picture.width p)] (of-bytes @(Picture.height p) w @(Picture.bands p) (strips w (Array.length (Picture.bytes p)) (fn [from to] (turned-rows p from to))))))
 
   ; Colours that count as much as they are solid, so that what nobody sees does not bleed into the edge, and back.
   (sig premultiplied (Fn [(Ref Picture)] Picture))
   (defn premultiplied [p]
-    (made @(Picture.width p) @(Picture.height p) 4
+    (spread @(Picture.width p) @(Picture.height p) 4
       (fn [i] (let [b (mod i 4) v (cast Int @(Array.nth (Picture.bytes p) i))]
                 (if (= b 3) v (let [x (+ (* v (cast Int @(Array.nth (Picture.bytes p) (+ (- i b) 3)))) 128)] (bit-shift-right (+ (bit-shift-right x 8) x) 8)))))))
   (sig divided (Fn [(Ref Picture)] Picture))
   (defn divided [p]
-    (made @(Picture.width p) @(Picture.height p) 4
+    (spread @(Picture.width p) @(Picture.height p) 4
       (fn [i] (let [b (mod i 4) v (cast Int @(Array.nth (Picture.bytes p) i)) solid (cast Int @(Array.nth (Picture.bytes p) (+ (- i b) 3)))]
                 (if (or (= b 3) (= solid 0)) v (Int.min 255 (/ (* 255 v) solid)))))))
 
@@ -88,16 +95,18 @@
   (sig box-blurred (Fn [(Ref Picture) Float32] Picture))
   (defn box-blurred [p radius]
     (let [r (cast Int radius) all (cast Int (/ 16777216f32 (+ (* radius 2f32) 1f32))) part (/ (- 16777216 (* (+ (* r 2) 1) all)) 2)
-          n @(Picture.bands p) w @(Picture.width p) old (Picture.bytes p) new @p]
-      (do (for [y 0 @(Picture.height p)]
-            (for [b 0 n]
-              (let [row (+ (* y (* w n)) b) value (fn [x] (cast Int @(Array.nth old (+ row (* n (Int.max 0 (Int.min (- w 1) x))))))) sum 0]
-                (do (for [x (- -1 r) r] (set! sum (+ sum (value x))))
-                    (for [x 0 w]
-                      (do (set! sum (+ sum (- (value (+ x r)) (value (- (- x r) 1)))))
-                          (Array.aset! (Picture.bytes &new) (+ row (* n x)) (cast Byte (bit-shift-right (+ (+ (* sum all) (* (+ (value (- (- x r) 1)) (value (+ (+ x r) 1)))
-                                                                                                        part)) 8388608) 24)))))))))
-          new)))
+          n @(Picture.bands p) w @(Picture.width p) h @(Picture.height p) old (Picture.bytes p) new @old]
+      (do (Lanes.split-on! (lanes-for (Array.length old)) &new (* w n)
+            (fn [line y]
+              (let [n n w w r r all all part part]
+                (for [b 0 n]
+                  (let [row (+ (* y (* w n)) b) value (fn [x] (cast Int @(Array.nth old (+ row (* n (Int.max 0 (Int.min (- w 1) x))))))) sum 0]
+                    (do (for [x (- -1 r) r] (set! sum (+ sum (value x))))
+                        (for [x 0 w]
+                          (do (set! sum (+ sum (- (value (+ x r)) (value (- (- x r) 1)))))
+                              (Array.aset! line (+ b (* n x)) (cast Byte (bit-shift-right (+ (+ (* sum all) (* (+ (value (- (- x r) 1)) (value (+ (+ x r) 1)))
+                                                                                                part)) 8388608) 24)))))))))))
+          (of-bytes w h n new))))
   ; Out of focus, with a bell curve that is `radius` wide: three times the mean of a box comes so close to it that nobody sees it.
   (sig blurred (Fn [(Ref Picture) Float64] Picture))
   (defn blurred [p radius]

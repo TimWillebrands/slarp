@@ -1,4 +1,6 @@
-; A picture, and what you do with all of its pixels at once: part of picture.slarp.
+; A picture, and what you do with all of its pixels at once: part of picture.slarp. A large one goes over all processors, and gives the
+; same bytes as on one.
+(include "../../std/threads.slarp")
 (deftype Picture [width Int height Int bands Int bytes (Array Byte)])
 
 (defmodule Picture
@@ -21,11 +23,29 @@
     (let [bands (Array.length colour) one (ink colour bands) all (the (Array Byte) [])]
       (do (for [_ 0 (* width height)] (for [b 0 bands] (set! all (Array.push-back all @(Array.nth &one b)))))
           (of-bytes width height bands all))))
-  ; Another one of the same size, where each byte comes from its place.
+  ; Starting lanes takes as long as some ten thousand pixels: less work than that is quicker on one.
+  (sig lanes-for (Fn [Int] Int))
+  (defn lanes-for [work] (if (< work 100000) 1 (Lanes.all)))
+
+  ; Another one of the same size, where each byte comes from its place. f gets the places in order, one after the other.
   (sig made (Fn [Int Int Int (Fn [Int] Int)] Picture))
   (defn made [width height bands f]
     (let [all (the (Array Byte) [])]
       (do (for [i 0 (* width (* height bands))] (set! all (Array.push-back all (cast Byte (f i))))) (of-bytes width height bands all))))
+
+  ; What (f from to) gives for each part of the numbers below n, one after the other. `work` is how much there is to do in all. On one lane
+  ; that is a single part.
+  (sig strips (Fn [Int Int (Fn [Int Int] (Array Byte))] (Array Byte)))
+  (defn strips [n work f]
+    (let [lanes (lanes-for work) parts (Int.min n (* 4 lanes)) f &f]
+      (if (= lanes 1) (f 0 n)
+        (Array.reduce &(Lanes.make-on lanes parts (fn [k] (f (/ (* k n) parts) (/ (* (+ k 1) n) parts)))) (the (Array Byte) []) (fn [all strip] (String.append all strip))))))
+  ; As `made`, but f gets the places in any order, and many at the same time: it can only read what it knows.
+  (sig spread (Fn [Int Int Int (Fn [Int] Int)] Picture))
+  (defn spread [width height bands f]
+    (let [n (* width (* height bands))]
+      (if (= (lanes-for n) 1) (made width height bands f)
+        (let [f &f] (of-bytes width height bands (strips n n (fn [from to] (let [all (the (Array Byte) [])] (do (for [i from to] (set! all (Array.push-back all (cast Byte (f i))))) all)))))))))
 
   ; One number of a pixel.
   (sig at (Fn [(Ref Picture) Int Int Int] Int))
@@ -35,46 +55,46 @@
 
   ; One band, as a grey picture.
   (sig band (Fn [(Ref Picture) Int] Picture))
-  (defn band [p b] (let [n @(Picture.bands p)] (made @(Picture.width p) @(Picture.height p) 1 (fn [i] (part p (+ (* i n) b))))))
+  (defn band [p b] (let [n @(Picture.bands p)] (spread @(Picture.width p) @(Picture.height p) 1 (fn [i] (part p (+ (* i n) b))))))
   ; These grey pictures as the bands of one.
   (sig of-bands (Fn [(Ref (Array Picture))] Picture))
   (defn of-bands [all]
-    (let [n (Array.length all) first (Array.nth all 0)] (made @(Picture.width first) @(Picture.height first) n (fn [i] (part (Array.nth all (mod i n)) (/ i n))))))
+    (let [n (Array.length all) first (Array.nth all 0)] (spread @(Picture.width first) @(Picture.height first) n (fn [i] (part (Array.nth all (mod i n)) (/ i n))))))
   ; With the same colours, and as solid as this grey picture says.
   (sig with-solid (Fn [(Ref Picture) (Ref Picture)] Picture))
   (defn with-solid [p solid]
     (let [n @(Picture.bands p)]
-      (made @(Picture.width p) @(Picture.height p) 4 (fn [i] (let [k (/ i 4) b (mod i 4)] (cond (= b 3) (part solid k) (= n 1) (part p k) (part p (+ (* k n) b))))))))
+      (spread @(Picture.width p) @(Picture.height p) 4 (fn [i] (let [k (/ i 4) b (mod i 4)] (cond (= b 3) (part solid k) (= n 1) (part p k) (part p (+ (* k n) b))))))))
   ; With so many bands: grey becomes three times the same, and what had no fourth band is solid.
   (sig in-bands (Fn [(Ref Picture) Int] Picture))
   (defn in-bands [p bands]
     (let [n @(Picture.bands p)]
       (if (= bands 1) (if (= n 1) @p (grey p))
-        (made @(Picture.width p) @(Picture.height p) bands
+        (spread @(Picture.width p) @(Picture.height p) bands
           (fn [i] (let [k (/ i bands) b (mod i bands)] (cond (and (= b 3) (< n 4)) 255 (= n 1) (part p k) (part p (+ (* k n) b)))))))))
   ; How light it is.
   (sig grey (Fn [(Ref Picture)] Picture))
   (defn grey [p]
     (let [n @(Picture.bands p)]
       (if (= n 1) @p
-        (made @(Picture.width p) @(Picture.height p) 1
+        (spread @(Picture.width p) @(Picture.height p) 1
           (fn [i] (let [k (* i n)] (bit-shift-right (+ (* (part p k) 19595) (+ (* (part p (+ k 1)) 38470) (+ (* (part p (+ k 2)) 7471) 0x8000))) 16)))))))
 
   ; Each number times that of the other picture, with 255 as 1: what is white in one of them stays what it was.
   ; Rounded down, as Pillow does here.
   (sig times (Fn [(Ref Picture) (Ref Picture)] Picture))
-  (defn times [p q] (made @(Picture.width p) @(Picture.height p) @(Picture.bands p) (fn [i] (/ (* (part p i) (part q i)) 255))))
+  (defn times [p q] (spread @(Picture.width p) @(Picture.height p) @(Picture.bands p) (fn [i] (/ (* (part p i) (part q i)) 255))))
   ; What the function makes of each number.
   (sig changed (Fn [(Ref Picture) (Fn [Int] Int)] Picture))
   (defn changed [p f]
     (let [all (Array.map &(Array.range 0 256) (fn [i] (Int.max 0 (Int.min 255 (f @i)))))]
-      (made @(Picture.width p) @(Picture.height p) @(Picture.bands p) (fn [i] @(Array.nth &all (part p i))))))
+      (spread @(Picture.width p) @(Picture.height p) @(Picture.bands p) (fn [i] @(Array.nth &all (part p i))))))
   ; From p to q. Below 0 and above 1 it goes on past them.
   (sig mixed (Fn [(Ref Picture) (Ref Picture) Float64] Picture))
   (defn mixed [p q amount]
     ; Rounded to a Float32 once, at the end: so does Pillow on a processor of ARM. On others it rounds twice, which can give 1 less or more.
     (let [t (cast Float64 (cast Float32 amount))]
-      (made @(Picture.width p) @(Picture.height p) @(Picture.bands p)
+      (spread @(Picture.width p) @(Picture.height p) @(Picture.bands p)
         (fn [i] (let [a (part p i)] (Int.max 0 (Int.min 255 (cast Int (cast Float32 (+ (cast Float64 a) (* t (cast Float64 (- (part q i) a)))))))))))))
   ; Its colours stronger, or weaker below 1: 0 is grey.
   (sig coloured (Fn [(Ref Picture) Float64] Picture))
@@ -84,7 +104,7 @@
   (defn contrasted [p amount]
     (let [g (grey p) n (Array.length (Picture.bytes &g)) sum (Array.reduce (Picture.bytes &g) 0 (fn [a b] (+ a (cast Int @b))))
           mean (cast Int (+ (/ (cast Float64 sum) (cast Float64 n)) 0.5))]
-      (mixed &(made @(Picture.width p) @(Picture.height p) @(Picture.bands p) (fn [_] mean)) p amount)))
+      (mixed &(spread @(Picture.width p) @(Picture.height p) @(Picture.bands p) (fn [_] mean)) p amount)))
 
   ; Puts a picture of the same size on this one, where it is solid. Both have 4 bands.
   (sig lay! (Fn [(Ref Picture) (Ref Picture)] Unit))
