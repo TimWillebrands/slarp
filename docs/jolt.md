@@ -115,4 +115,5 @@ Jolt has one such table for each type of listener or filter, and not one for eac
 listeners that you have, so call it between steps. To tell listeners apart, give each `Create` a different pointer: every callback gets it as its first argument.
 
 A contact listener runs on the threads of the job system, more than one at a time. Say `(concurrent (entry touched))`
-of such a function: then the compiler refuses [a data race](concurrency.md#what-the-compiler-believes) in it. Avoid allocation there. `jolt/test.slarp` has a contact listener, a collector and a debug renderer.
+of such a function: then the compiler refuses [a data race](concurrency.md#what-the-compiler-believes) in it. What such a function writes to for one call, such as
+the `ContactSettings`, it takes as a `(Ptr ...)` and not as a `(Ref ...)`. Avoid allocation there. `jolt/test.slarp` has a contact listener, a collector and a debug renderer.
