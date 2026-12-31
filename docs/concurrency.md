@@ -332,7 +332,7 @@ x.slarp:4: error: an interrupt cannot wait: c-write
 | `(shows f)` | It gives its `fn` a reference that several threads can have: only to read, and it cannot leave |
 | `(lends f)` | It gives its `fn` a reference for now, as `Lock.with!` does. That cannot leave, also in a program without threads |
 | `(anywhere f)` | As `f`, and also in an interrupt: it never waits and never allocates |
-| `(entry f)` | **Checked.** Something outside the program calls `f`, on any thread: a callback of C, or an exported function |
+| `(entry f)` | **Checked.** Something outside the program calls `f`, on any thread: a callback of C, or an exported function. What it gets a reference to can only be read, as whoever calls it can give the same to another thread. A raw pointer counts as its own: that is up to who calls it |
 | `(interrupt f)` | **Checked.** The same for an interrupt |
 
 Say `entry` for each function that a library gives to C or [exports](c.md), if the other side calls it from a thread of its own. Without that word,
@@ -380,4 +380,20 @@ work there: it stops with `this waits for another thread, and this system has on
   switches, and with the old values that a processor can show. It also breaks the library in 36 ways, and has to notice each. Its model of a processor
   misses two things that a real one can do: a load that sees a store that comes later in the plan of another thread, and a compare-and-swap that fails on an old value.
 
+- **What it believes.** All of this counts on what trusted code says with `concurrent`, on the C functions, and on `Pointer.of`: a function that C calls from a thread of its own is only checked if
+  it is an [`entry`](#what-the-compiler-believes).
+
 Not promised: that a program does not wait forever, that waiting threads get their turn in order, and that two threads print in some order.
+
+## Refused, but not wrong
+
+The check does not know everything, and then it refuses. These programs have no data race, and still get an error:
+
+| Program | Instead |
+| --- | --- |
+| Two parts of one array in `Lanes.split2!`, such as the left and the right half | `Lanes.split!` with parts that hold a piece of both, or two arrays |
+| A picture that is split in tiles. A part is a row of elements that are next to each other | Split it in strips of whole rows |
+| A function with more than 20 parameters and captures that starts lanes. The check sees those after number 20 as one | A struct |
+| An `fn` out of an array or a field that lanes call, if any `fn` of that type in the program does something that lanes cannot | A type of its own for those: one more parameter is enough |
+
+There is also no task that names all the values that it needs and starts when it has them. `Lock.with2!` does that for two locks.

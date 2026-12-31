@@ -6723,3 +6723,24 @@ Also without inference.
 -(/= (Pointer.get val-reach p) (for-atomics))
 +(= (bit-and (Pointer.get val-reach p) (for-atomics)) 0)
 ```
+
+## race: an entry gets a reference that others can have
+
+```diff
+-(push (if (= flags 0) 0 (from-outside b)))
++(push (if (= flags 0) 0 of-program))
+```
+
+## race: an entry gets a raw pointer for itself
+
+```diff
+-(when (borrows (Pointer.get input-type (+ (Pointer.get body-input b) i)))
++(when true
+```
+
+## race: what is not an entry gets its own
+
+```diff
+-(push (if (= flags 0) 0 (from-outside b)))
++(push (from-outside b))
+```

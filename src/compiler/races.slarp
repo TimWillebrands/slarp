@@ -17,8 +17,8 @@
            resolve resolve-lambda captures-of all-shared shared-of touch apart-by-field inputs-of meets tangle-of
            enter enter-lambda enter-any call-list call-function drop-seen drop-walk drop-in
            use-declared run-given check-held die-hides is-given check-parts check-alloc cross-walk cross-seen cross-name find-uncrossed captures-uncrossed uncrossed
-           walk-event walk-body walk-root body-walked
-           place-body race-begin note-start culprit culprit-body find-culprit
+           walk-event walk-body from-outside walk-root body-walked
+           place-body race-begin note-start culprit culprit-body culprit-outside find-culprit
            die-write global-race die-call)
 
   ; ---------------------------------------------------------- lists of numbers, each only once
@@ -588,12 +588,22 @@
           (set! now-tangled tangled)
           (set! now-flags flags))))
 
+  ; What an entry gets a reference to, whoever calls it can have given to another thread too. A raw pointer is what C says it is.
+  (sig from-outside (Fn [Int] Int))
+  (defn from-outside [b]
+    (let [i 0 set of-program]
+      (do (while (< i (Pointer.get body-inputs b))
+            (do (when (borrows (Pointer.get input-type (+ (Pointer.get body-input b) i)))
+                  (set! set (bit-or set (bit-or (input-bit i at-target) (input-bit i at-inside)))))
+                (set! i (+ i 1))))
+          set)))
+
   ; Nobody in the program calls body b, as far as is known.
   (sig walk-root (Fn [Int Int] Unit))
   (defn walk-root [b flags]
     (let [i 0 base pile-count]
       (do (push (- 0 b))
-          (push (if (= flags 0) 0 of-program))
+          (push (if (= flags 0) 0 (from-outside b)))
           (push 0)
           (push flags)
           (while (< i (Pointer.get body-inputs b)) (do (push later) (set! i (+ i 1))))
@@ -688,11 +698,13 @@
   (def culprit -1)          ; its symbol, or -1 for memory of the program
   (def culprit-body 0)      ; the fn that captured it, or that got it from trusted code
   (def culprit-given false) ; that last one
+  (def culprit-outside false) ; or from outside of the program
   (sig find-culprit (Fn [Int] Unit))
   (defn find-culprit [bits]
     (let [set bits i (- depth 1) v now-visit going true]
       (do (set! culprit -1)
           (set! culprit-given false)
+          (set! culprit-outside false)
           (while (and going (= (bit-and set of-program) 0))
             (let [bit 0 b (- 0 (item v 0))]
               (do (while (= (bit-and (bit-shift-right set bit) 1) 0) (set! bit (+ bit 1)))
@@ -701,6 +713,7 @@
                       (do (set! culprit (Pointer.get input-sym (+ (Pointer.get body-input b) input)))
                           (set! culprit-body b)
                           (set! culprit-given (>= input (Pointer.get body-caps b)))
+                          (set! culprit-outside (= (Pointer.get frame-event i) later))
                           (set! going false))
                       (let [g (+ goes input)]
                         (do (set! v (Pointer.get frame-visit i))
@@ -719,13 +732,15 @@
           (note-form place-node)
           (when (/= n place-node) (do (fact "written at ") (emit-spot n now-body)))
           (when (>= s 0) (do (fact "") (emit-sym s) (emit " writes to it")))
-          (when (/= culprit -1)
-            (do (fact "")
-                (emit-sym culprit)
-                (emit (if culprit-given " is only given to be read, to the fn at " " was captured by the fn at "))
-                (emit-place (line-of (Pointer.get body-node culprit-body)))))
+          (cond (= culprit -1) ()
+                culprit-outside (do (fact "whoever calls this can have given ") (emit-sym culprit) (emit " to another thread too"))
+                (do (fact "")
+                    (emit-sym culprit)
+                    (emit (if culprit-given " is only given to be read, to the fn at " " was captured by the fn at "))
+                    (emit-place (line-of (Pointer.get body-node culprit-body)))))
           (note-start)
-          (cond (= culprit -1) (fact "fix: give each thread memory of its own, or say (concurrent NAME) of the function if it takes care of this")
+          (cond culprit-outside (fact "fix: let it take a raw pointer, if each call gets another one. Or keep what they share in a Lock or an AtomicInt")
+                (= culprit -1) (fact "fix: give each thread memory of its own, or say (concurrent NAME) of the function if it takes care of this")
                 (= (bit-and now-flags in-lane) 0) (do (fact "fix: change a copy: @") (emit-sym culprit))
                 (fact "fix: Lanes.split! gives each lane a part of its own, and Lanes.sum a total. What all of them change goes in a Lock or an AtomicInt"))
           (error-end))))

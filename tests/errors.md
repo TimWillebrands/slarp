@@ -8146,7 +8146,14 @@ The compiler believes what trusted code says of its own functions with `concurre
 | `(defn make [] (do [1] ())) (concurrent (interrupt make))` | `an interrupt cannot wait` |
 | `(defn see [] (do (Pointer.load-relaxed words) ())) (concurrent (interrupt see))` | accepted |
 | `(defn see [p] (Pointer.set! p 0 1)) (concurrent (entry see))` | accepted |
-| `(sig see (Fn [(Ref (Array Int))] Unit)) (defn see [xs] (Array.aset! xs 0 1)) (concurrent (entry see))` | accepted |
+| `(sig see (Fn [(Ref (Array Int))] Unit)) (defn see [xs] (Array.aset! xs 0 1)) (concurrent (entry see))` | `data race: xs is shared, and written here` |
+| `(sig see (Fn [(Ref (Array Int))] Unit)) (defn see [xs] (Array.aset! xs 0 1)) (concurrent (interrupt see))` | `data race: xs is shared, and written here` |
+| `(sig put (Fn [(Ref (Array Int))] Unit)) (defn put [xs] (Array.aset! xs 0 1)) (sig see (Fn [Int (Ref (Array Int))] Unit)) (defn see [n xs] (put xs)) (concurrent (entry see))` | `data race: xs is shared, and written here` |
+| `(sig see (Fn [(Ref (Array Int))] Unit)) (defn see [xs] (let [own [1]] (Array.aset! &own 0 @(Array.nth xs 0)))) (concurrent (entry see))` | accepted |
+| `(sig see (Fn [(Ptr (Array Int))] Unit)) (defn see [p] (Array.aset! (Pointer.ref p) 0 1)) (concurrent (entry see))` | accepted |
+| `(sig see (Fn [(Array Int)] Unit)) (defn see [xs] (Array.aset! &xs 0 1)) (concurrent (entry see))` | accepted |
+| `(sig see (Fn [(Ref (Array Int))] Unit)) (defn see [xs] (Array.aset! xs 0 1)) (export see "see")` | accepted |
+| `(deftype View [xs (Ref (Array Int))]) (sig see (Fn [View] Unit)) (defn see [v] (Array.aset! @(View.xs &v) 0 1)) (concurrent (entry see))` | `data race: v is shared, and written here` |
 | `(sig see (Fn [(Ref (Array Int))] Unit)) (defn see [xs] (print-int (Array.length xs))) (concurrent (entry see))` | accepted |
 | `(defn see [] (run (fn [] (quiet)))) (concurrent (interrupt see) (lanes run))` | `an interrupt cannot wait: run` |
 | `(defn see [] (do (c-abs 1) ())) (concurrent (interrupt see) c-abs)` | `an interrupt cannot wait: c-abs` |
@@ -8515,6 +8522,26 @@ plugin.slarp:1: error: data race: xs is shared, and written here
 (defn main [] 0)
 ; plugin.slarp
 (defn f [xs] (Lanes.split! xs 1 (fn [part i] (Array.aset! part 0 i))))
+```
+
+C can call an entry on two threads at once, and give both the same.
+
+```clojure
+(include "std.slarp")
+(sig work (Fn [(Ref (Array Int))] Int))
+(defn work [cell]
+  (do (Array.aset! cell 0 (+ @(Array.nth cell 0) 1)) 0))
+(export work "race_work")
+(concurrent (entry work))
+(defn main [] 0)
+```
+
+```text
+x.slarp:4: error: data race: cell is shared, and written here
+  in: (Array.aset! cell 0 (+ @(Array.nth cell 0) 1))
+  whoever calls this can have given cell to another thread too
+  any thread can call work, as it says itself
+  fix: let it take a raw pointer, if each call gets another one. Or keep what they share in a Lock or an AtomicInt
 ```
 
 ## Macros
