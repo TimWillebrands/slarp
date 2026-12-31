@@ -182,6 +182,40 @@ int main(int argc, char **argv) {
         (must (run cc -o @&caller (join &caller ".c") -ldl))
         (must (run @&caller (join base ".so"))))))
 
+; ------------------------------------------------------------ Slarp loads it
+
+; modules/exec.slarp: a program and a library that share a list of functions. The library loads at the first call. One that was made from
+; another list, or that is not there, does not.
+(defn shared-list [more] (Array.reduce &[(str "(deftype Point [x Int y Float64])
+(defmacro counter-list [how] `(%how Counter \"counter\" (add [Int] Int) (far [(Ref Point) Float64] Float64) (cell [] (Ptr Int)) (clear! [] Unit) (flip [Bool Int32] Bool)") (str more) (str "))")]
+  (str "") (fn [all s] (String.append all s))))
+(defn lazily [base]
+  (let [folder (str base "-exec") file (fn [name] (join &(str base "-exec/") name))
+        compile (fn [] (do (must (run ./slarp com (str base "-exec/counter.slarp") --library -o (str base "-exec/counter" (if (= (Pointer.get (this-system) 0) \m) ".dylib" ".so"))))
+                           (must (run ./slarp com (str base "-exec/use.slarp") -o (str base "-exec/use")))))]
+    (do (must (run mkdir -p @&folder))
+        (write-text &(file "list.slarp") &(shared-list ""))
+        (write-text &(file "counter.slarp") &(str "(include \"std.slarp\") (include \"../../modules/exec.slarp\") (include \"list.slarp\")
+(defmodule Counter (def n 0) (def cells (static Int 1))
+  (defn add [k] (do (set! n (+ n k)) (Pointer.set! cells 0 n) n)) (defn far [p by] (+ (* by @(Point.y p)) (cast Float64 @(Point.x p))))
+  (defn cell [] cells) (defn clear! [] (Pointer.set! cells 0 0)) (defn flip [b k] (if (= k 0i32) b (not b))) (defn more [] 1))
+(counter-list Exec.provide)"))
+        (write-text &(file "use.slarp") &(str "(include \"std.slarp\") (include \"../../modules/exec.slarp\") (include \"list.slarp\")
+(counter-list Exec.lazy) (Exec.lazy Lost \"lost\" (gone [] Int))
+(defn main [] (do (Exec.from! \"" base "-exec/\")
+  (if (Counter.can-load)
+    (do (Counter.add 5) (print-int (Counter.add 6)) (print \" \") (print-float (Counter.far &(Point.init 2 1.5) 3.0)) (print \" \") (print-int (Pointer.get (Counter.cell) 0))
+        (Counter.clear!) (print \" \") (print-int (Pointer.get (Counter.cell) 0)) (println (if (Counter.flip true 1i32) \" true\" \" false\")))
+    (println \"another list\"))
+  (if (Lost.can-load) 1 0)))"))
+        (compile)
+        (String.print &(output-of (sh sh -c "$0 2>/dev/null" (file "use"))))
+        (write-text &(file "list.slarp") &(shared-list " (more [] Int)"))
+        (must (run ./slarp com (file "use.slarp") -o (file "use")))
+        (String.print &(output-of (sh sh -c "$0 2>/dev/null" (file "use"))))
+        (run rm -r @&folder)
+        ())))
+
 ; ------------------------------------------------------------ what it needs
 
 ; What a program for a machine without a system still wants from outside, as
@@ -316,13 +350,14 @@ int main(int argc, char **argv) {
           (= i (+ 4 (Array.length &names))) (checks base)
           (= i (+ 5 (Array.length &names))) (own-write base)
           (= i (+ 6 (Array.length &names))) (named base)
+          (= i (+ 7 (Array.length &names))) (lazily base)
           (wants base @(Array.nth &names (- i 3)) @(Array.nth &codes (- i 3))))))
 
 (defn part-base [base i] (String.append (join base "-") &(Int.to-string i)))
 
 (defn main []
   (let [base (String.append (str "build/outside-") &(Int.to-string (cast Int (c-getpid))))
-        count (+ 7 (Array.length &(want-names))) pids [] i 0]
+        count (+ 8 (Array.length &(want-names))) pids [] i 0]
     (do (while (< i count)
           (let [mine (part-base &base i) pid (cmd-int (os-fork))]
             (do (assert (>= pid 0) "cannot fork")

@@ -258,8 +258,9 @@ These are the main ones. The source has the others.
 | What | At most |
 | --- | --- |
 | Source, all files together | 4 MB |
-| Output | 16 MB |
-| Different names | 20,000 |
+| Output | 64 MB |
+| Different names | 60,000 |
+| Different types: each struct and sum, each instance of a generic one, each reference, pointer, array and function | 40,000 |
 | Included files | 1,000 |
 | Nodes: names, numbers, strings and lists, in the source and made by macros | 1,500,000 |
 | Brackets inside each other | 1,000 |
