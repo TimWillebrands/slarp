@@ -262,7 +262,8 @@ right, and hears how many fitted:
   Ctrl-C or an error stopped the player.
 - **The driver does not use the firmware for sound.** It sets the registers itself, as Linux does. The firmware has already set up the picture, and
   the driver works out from the registers how fast the pixels go: a screen needs that to find the speed of the sound.
-- **The channel reads memory by itself**, so the trusted core decides where the ring is, as with [Ethernet](#over-the-network).
+- **The channel reads memory by itself**, so the trusted core decides where the ring is, as with [Ethernet](#over-the-network). But it never gives a part of the ring back: it
+  goes on reading all of it. So there is no value for that, and only the clock keeps the kernel ahead of the channel.
 
 [No real Pi has played this yet](#on-a-real-raspberry-pi-4).
 
@@ -280,6 +281,8 @@ connects to it, puts files there, compiles and runs them, and replaces the kerne
 
 - **The driver is in the trusted core, and only passes frames on.** An Ethernet port reads and writes memory by itself, and no page table stops that.
   So only the core knows where that memory is. Everything above the driver, from ARP to TCP, is safe code in an app.
+- **Who has the place of a frame, has a value.** `Outgoing.go` takes the value, and from then on the chip reads that place. The driver cannot write there any more, as that is
+  `used after move`. For a frame that came in, dropping the value gives the place back to the chip.
 - **The app that reads the network has almost no permissions.** `net` parses data from strangers. If somebody takes it over through a mistake, they
   only have a wire and a channel.
 - **A session is a program with a stream in and a stream out**, like every other. The programs that it starts are a job: when the connection is gone, they all end.
