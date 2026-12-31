@@ -250,16 +250,17 @@ made the most. The back end has its own tables, in `src/native/`. If one of thos
 `too much of something in this program`. A table that is empty again at every
 function has `check-function` instead: `this function is too large, split it in two:` with the name of the function.
 
-All tables of the back end together have to stay below 512 MB, with room for a heap. On SlarpOS the back end is an app of its own, and
-[an app](os.md) has no more addresses for them. `./nob.slarp os-test itself` stops with `an address that is not its own` if it is too much.
+All tables of the front end together have to stay below 1 GB, with room for a heap, and so do those of the back end. On SlarpOS each of the two is an
+app of its own, and [an app](os.md) has no more addresses for them. `./nob.slarp os-test itself` stops with `an address that is not its own` if it is too much.
 
 These are the main ones. The source has the others.
 
 | What | At most |
 | --- | --- |
 | Source, all files together | 4 MB |
-| Output | 16 MB |
-| Different names | 20,000 |
+| Output | 64 MB |
+| Different names | 60,000 |
+| Different types: each struct and sum, each instance of a generic one, each reference, pointer, array and function | 40,000 |
 | Included files | 1,000 |
 | Nodes: names, numbers, strings and lists, in the source and made by macros | 1,500,000 |
 | Brackets inside each other | 1,000 |

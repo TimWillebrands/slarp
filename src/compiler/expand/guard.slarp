@@ -2,7 +2,7 @@
 (defmodule Expand.Guard
   (use Tables Output Diagnostics Broken Nodes Source State Names Values Survey
        Macros Walk Infer.Expressions Gen.Closures Atomics Ask Shaders)
-  (private unsafe-form unsafe-top unsafe-function speaks ctx-within in-sealed sealed-from keep-sealed keep-made older
+  (private unsafe-form unsafe-top unsafe-function speaks ctx-within in-sealed hidden-from sealed-from keep-sealed keep-made older
            gets-sealed sealed-in writes-sealed lend is-literal has-trusted check-value definer is-trusted-module
            check-owner note-raw check-nodes is-maker)
 
@@ -70,6 +70,14 @@
     (let [i 0 found false]
       (do (while (and (not found) (< i sealed-count))
             (do (set! found (ctx-within c (Pointer.get sealed-ctx i))) (set! i (+ i 1))))
+          found)))
+
+  ; Is context c in a sealed module that context `from` is outside of?
+  (sig hidden-from (Fn [Int Int] Bool))
+  (defn hidden-from [c from]
+    (let [i 0 found false]
+      (do (while (and (not found) (< i sealed-count))
+            (let [m (Pointer.get sealed-ctx i)] (do (set! found (and (ctx-within c m) (not (ctx-within from m)))) (set! i (+ i 1)))))
           found)))
 
   ; Is the name from off, of len characters, in the module of context m? `own`
@@ -144,20 +152,21 @@
     (let [hm (Pointer.get node-mark h) xm (Pointer.get node-mark x)]
       (not (or (= hm 1) (and (> hm 1) (and (> xm 1) (> hm xm)))))))
 
-  ; Is there a name in n that a macro of sealed module m wrote, while h was given to it?
-  (sig gets-sealed (Fn [Int Int Int] Bool))
-  (defn gets-sealed [n m h]
+  ; Is there a name in n that a macro of a sealed module wrote, while h was given to it from outside? One walk for all
+  ; those modules: a program can have many of them, and gives much to macros.
+  (sig gets-sealed (Fn [Int Int] Bool))
+  (defn gets-sealed [n h]
     (let [k (kind n) found false]
       (do (mx-down n)
           (dy-step)
           (cond (= k k-sym)
                 (set! found (and (/= (Pointer.get node-mark n) 0)
-                                 (and (ctx-within (Pointer.get node-ctx n) m) (older h n))))
-                (or (= k k-ref) (= k k-copy)) (set! found (gets-sealed (value n) m h))
+                                 (and (older h n) (hidden-from (Pointer.get node-ctx n) (ctx-at h)))))
+                (or (= k k-ref) (= k k-copy)) (set! found (gets-sealed (value n) h))
                 (or (= k k-list) (= k k-arr))
                 (let [child (value n)]
                   (while (and (/= child 0) (not found))
-                    (do (set! found (gets-sealed child m h)) (set! child (next child)))))
+                    (do (set! found (gets-sealed child h)) (set! child (next child)))))
                 ())
           (set! mx-depth (- mx-depth 1))
           found)))
@@ -172,14 +181,10 @@
   ; such a macro get anything that trusted code wrote, which it could take apart.
   (sig check-value (Fn [Int Int Int Int] Unit))
   (defn check-value [n h q line]
-    (let [i 0]
-      (do (when (and (Pointer.get node-safe (Pointer.get ns-macro q)) (has-trusted n))
-            (die-sym line "trusted code cannot call a macro of safe code" q))
-          (while (< i sealed-count)
-            (let [m (Pointer.get sealed-ctx i)]
-              (do (when (and (not (ctx-within (ctx-at h) m)) (gets-sealed n m h))
-                    (die-sym line "macro would get names of a sealed module" q))
-                  (set! i (+ i 1))))))))
+    (do (when (and (Pointer.get node-safe (Pointer.get ns-macro q)) (has-trusted n))
+          (die-sym line "trusted code cannot call a macro of safe code" q))
+        (when (and (> sealed-count 0) (gets-sealed n h))
+          (die-sym line "macro would get names of a sealed module" q))))
 
   ; Call h of macro q, with the forms from `first` on.
   (sig check-given (Fn [Int Int Int Int] Unit))
@@ -193,12 +198,8 @@
   ; would hand that name to whoever wrote h.
   (sig check-named (Fn [Int Int Int] Unit))
   (defn check-named [h a line]
-    (let [i 0]
-      (while (and (/= a 0) (< i sealed-count))
-        (let [m (Pointer.get sealed-ctx i)]
-          (do (when (and (not (ctx-within (ctx-at h) m)) (gets-sealed a m h))
-                (die-sym line "form would get names of a sealed module" (value h)))
-              (set! i (+ i 1)))))))
+    (when (and (/= a 0) (and (> sealed-count 0) (gets-sealed a h)))
+      (die-sym line "form would get names of a sealed module" (value h))))
 
   ; Is a name in the form of defndynamic q written in a sealed module? Looked at once.
   (sig sealed-in (Fn [Int] Bool))
@@ -219,18 +220,18 @@
           (Pointer.set! ns-sealed-body q (if (sealed-in (Pointer.get ns-macro q)) 2 1)))
         (= (Pointer.get ns-sealed-body q) 2)))
 
-  ; The names in n that were written in sealed module m are lent to context c.
-  (sig lend (Fn [Int Int Int] Unit))
-  (defn lend [n m c]
+  ; The names in n that were written in a sealed module are lent to context c, if that is outside of it.
+  (sig lend (Fn [Int Int] Unit))
+  (defn lend [n c]
     (let [k (kind n)]
       (do (mx-down n)
           (dy-step)
           (cond (= k k-sym)
-                (when (ctx-within (Pointer.get node-ctx n) m) (Pointer.set! node-lent n (+ c 1)))
-                (or (= k k-ref) (= k k-copy)) (lend (value n) m c)
+                (when (hidden-from (Pointer.get node-ctx n) c) (Pointer.set! node-lent n (+ c 1)))
+                (or (= k k-ref) (= k k-copy)) (lend (value n) c)
                 (or (= k k-list) (= k k-arr))
                 (let [child (value n)]
-                  (while (/= child 0) (do (lend child m c) (set! child (next child)))))
+                  (while (/= child 0) (do (lend child c) (set! child (next child)))))
                 ())
           (set! mx-depth (- mx-depth 1)))))
 
@@ -242,12 +243,7 @@
   ; is not lent yet.
   (sig check-returned (Fn [Int Int Int] Unit))
   (defn check-returned [v h q]
-    (when (and (> sealed-count 0) (writes-sealed q))
-      (let [i 0 c (ctx-at h)]
-        (while (< i sealed-count)
-          (let [m (Pointer.get sealed-ctx i)]
-            (do (when (not (ctx-within c m)) (lend v m c))
-                (set! i (+ i 1))))))))
+    (when (and (> sealed-count 0) (writes-sealed q)) (lend v (ctx-at h))))
 
   ; Call h of a function of the compiler, with the values on the stack from base on.
   (sig check-given-values (Fn [Int Int Int Int] Unit))

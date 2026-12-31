@@ -3127,8 +3127,8 @@ Also without inference.
 ## sealed: a form it wrote itself takes its names
 
 ```diff
--          (do (when (and (not (ctx-within (ctx-at h) m)) (gets-sealed a m h))
-+          (do (when (gets-sealed a m h)
+-(set! found (and (ctx-within c m) (not (ctx-within from m))))
++(set! found (ctx-within c m))
 ```
 
 ## sealed: its names from a function of the compiler
@@ -6334,11 +6334,22 @@ Also without inference.
 ## on-gpu: a function that is there
 
 ```diff
--(when (/= (Pointer.get sym-kind s) g-fn) (die-sym (line-of f) "unknown function" s))
--              (when (or (not (Pointer.get fn-sigged (Pointer.get sym-fn s))) (Pointer.get fn-generic (Pointer.get sym-fn s)))
--                (die-sym (line-of f) "on-gpu needs a function with a sig and no type variables" s))
-+(when (or (not (Pointer.get fn-sigged (Pointer.get sym-fn s))) (Pointer.get fn-generic (Pointer.get sym-fn s)))
-+                (die-sym (line-of f) "on-gpu needs a function with a sig and no type variables" s))
+-(when (and (/= (Pointer.get sym-kind s) g-fn) (not (is-own f))) (die-sym (line-of f) "unknown function" s))
++()
+```
+
+## on-gpu: what is its own is a static
+
+```diff
+-(when (and (is-own f) (/= (Pointer.get sym-kind s) g-static)) (die-sym (line-of f) "each call of a shader can only have its own static" s))
++()
+```
+
+## on-gpu: memory of its own is not of the group
+
+```diff
+-(and (= what a-room) (is-native of)) ()
++false ()
 ```
 
 ## on-gpu: a function with one type
@@ -6803,6 +6814,54 @@ Also without inference.
 ```diff
 -(= (ty-kind t) ty-array) (do (Pointer.set! cross-seen t cross-walk) (find-uncrossed (ty-arg t) away))
 +(= (ty-kind t) ty-array) -1
+```
+
+## race: a fn that is known has what it captured itself
+
+```diff
+-(list-uncrossed l away)))))
++(find-uncrossed t away)))))
+```
+
+## race: a fn that a fn captured is known too
+
+```diff
+-(list-uncrossed c away)))
++(find-uncrossed t away)))
+```
+
+## race: what a fn that is known captured is looked at
+
+```diff
+-(cond (or (not (is-given t)) (and (is-ref t) (/= away for-lanes))) (find-uncrossed t away)
++(cond (or (not (is-given t)) (and (is-ref t) (/= away for-lanes))) -1
+```
+
+## race: an address that is an argument is a number
+
+```diff
+-(when (and noting (and (not coming-out) (leads-away (type-of x))))
+-      (widen-reach
++(when (and noting (not coming-out))
++      (widen-reach
+```
+
+## race: what is at an address that is an argument is not in it
+
+```diff
+-(when (and noting (and (not coming-out) (leads-away (type-of x))))
+-      (let [t
++(when (and noting (not coming-out))
++      (let [t
+```
+
+## race: a function that gives an address hides nothing
+
+```diff
+-(when (and (leads-away t) (not (has-pointer t)))
+-            (while (< i
++(when (not (has-pointer t))
++            (while (< i
 ```
 
 ## race: an entry is a thread

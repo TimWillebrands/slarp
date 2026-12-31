@@ -265,6 +265,7 @@ A [shader](gpu.md) can do less than another function. If the mistake is in a fun
 | `between the stages of a shader go at most 64 numbers of 32 bits, got`, `a fragment shader gives at most 32 numbers of 32 bits, got` | The type is too large, or has something else in it than `Float32`, `Int32` and `UInt32` | |
 | `on-gpu needs a function with a sig and no type variables` | The same as for a shader | Write its `sig` |
 | `on-gpu needs the name of an instruction in quotes` | `(on-gpu f "sqrt")` | |
+| `each call of a shader can only have its own static` | `(on-gpu x "own")`, where `x` is not a [`static`](gpu.md#memory-of-one-call) | Make it one: `(def x (static Int32 64))` |
 
 Some mistakes only show when the code for the graphics processor is made. Those [have no line](#without-a-line).
 
@@ -385,7 +386,7 @@ A message from [`macro-error`](macros.md#deciding) has the text that the macro g
 
 | Message | Cause |
 | --- | --- |
-| `input too large, a compiler table is full` | See [limits](front-end.md#limits) |
+| `input too large, a compiler table is full` with a number | The number is how much the table has room for. See [limits](front-end.md#limits) |
 | `too many nodes in this program` with the limit | [A node](front-end.md#limits) is a name, a number, a string or a list. If macros made most of them, look at the macro in the message: one that calls itself with the rest of its arguments copies them each time |
 | `cannot read input` | The compiler could not read stdin, or it was given a directory |
 | `cannot read` with a file | The file does not exist, or you may not read it |

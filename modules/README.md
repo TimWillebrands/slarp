@@ -38,6 +38,7 @@ Comments in the file explain its functions. `./slarp look modules/json.slarp 'Js
 | [`music.slarp`](music.md) | `Music` | Choose phrases and tempo at bar lines and turn a score into timed notes |
 | `unix.slarp` | `Unix` | **Trusted.** Time, random numbers and sockets of macOS and Linux. Not for SlarpOS |
 | `native.slarp` | `Native` | **Trusted.** Loads a shared library and finds its functions, on macOS, Linux and Windows, for the bindings in `raylib/`, `filament/` and `jolt/` |
+| `exec.slarp` | `Exec` | **Trusted.** [Loads a part of your program](../docs/c.md#load-a-part-when-you-need-it) when you first call it, on macOS, Linux and Windows |
 | `clang.slarp` | `Clang` | **Trusted.** Reads a C header with Clang, for the programs that generate those bindings |
 | `parts.slarp` | `defparts` | [Operators](../docs/data-types.md#operators) for a type that is a few numbers of one kind, such as a point or a colour. Include it with `include`, as safe code can use it too |
 | `vec.slarp` | `Vec2` `Vec3` `Vec4` `Mat3` `Mat4` | **Trusted.** Vectors and matrices of `Float32` for graphics, with operators. They work the same in a [shader](../docs/gpu.md) |

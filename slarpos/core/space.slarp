@@ -7,7 +7,7 @@
 (defmodule Space
   (sealed)
   (opaque Space Piece)
-  (private piece kernel-top kernel-low tops lows saved used frames frame-count current floats-of last-core normal
+  (private piece places kernel-top kernel-low tops lows saved used frames frame-count current floats-of last-core normal
            device uncached kernel-only for-app entry-of place-of use-table release zero sync-code row
            enter-user save-floats load-floats chunk users one-less drop-piece shared forget)
   (concurrent (anywhere enter))
@@ -17,17 +17,18 @@
   ; One for each app that the kernel can have, and one for each core that still has that of an app that ended.
   (def slots 67)
   (def first 0x1000000000)             ; where the memory of every app starts: 64 GB
-  (def size 0x40000000)                ; and there is at most 1 GB of it
+  (def size 0x80000000)                ; and there is at most 2 GB of it
   (def piece 0x200000)                 ; which the kernel gives out 2 MB at a time
   (defn piece-size [] piece)
+  (def places 1024)                    ; so there are this many of those
 
   ; Two levels of tables: an entry of the top is 1 GB, one of the low tables 2 MB. In every space the
   ; first and fourth GB are those of the kernel, which an app cannot reach. So nothing has to change
-  ; when the processor comes back to the kernel.
+  ; when the processor comes back to the kernel. An app has two low tables, one behind the other.
   (def kernel-top (static Int 512 4096))
   (def kernel-low (static Int 512 4096))
   (def tops (static Int 34304 4096))   ; 512 for each slot. These never change, so a core can keep one that nobody uses any more
-  (def lows (static Int 34304 4096))
+  (def lows (static Int 68608 4096))   ; `places` for each slot
   (def saved (static Int 6968 16))     ; Boot.saved-size for each slot
   (def used (static Bool 67))
 
@@ -77,7 +78,8 @@
             (let [top (Pointer.add tops (* i 512))]
               (do (Pointer.set! top 0 (Pointer.get kernel-top 0))
                   (Pointer.set! top 3 (Pointer.get kernel-top 3))
-                  (Pointer.set! top 64 (bit-or (Pointer.address (Pointer.add lows (* i 512))) 3))
+                  (Pointer.set! top 64 (bit-or (Pointer.address (Pointer.add lows (* i places))) 3))
+                  (Pointer.set! top 65 (bit-or (Pointer.address (Pointer.add lows (+ (* i places) 512))) 3))
                   (set! i (+ i 1)))))
           ; The other cores read these before they have caches, and this one has none yet either.
           (Pointer.set-volatile! for-others 0 kinds)
@@ -157,8 +159,8 @@
   (sig is-used-by-more (Fn [(Ref Piece) (Ref Space)] Bool))
   (defn is-used-by-more [p s]
     (let [i 0 n (- (Pointer.get users (/ @(Piece.frame p) piece)) 1)]
-      (do (while (< i 512)
-            (let [entry (Pointer.get lows (+ (* @(Space.slot s) 512) i))]
+      (do (while (< i places)
+            (let [entry (Pointer.get lows (+ (* @(Space.slot s) places) i))]
               (do (when (and (/= (bit-and entry shared) 0) (= (bit-and entry 0xFFFFFE00000) @(Piece.frame p))) (set! n (- n 1)))
                   (set! i (+ i 1)))))
           (> n 0))))
@@ -167,9 +169,9 @@
   ; if there is none.
   (sig share! (Fn [(Ref Space) (Ref Piece)] Int))
   (defn share! [s p]
-    (let [low (Pointer.add lows (* @(Space.slot s) 512)) i 256 frame @(Piece.frame p)]
-      (do (while (and (< i 320) (/= (Pointer.get low i) 0)) (set! i (+ i 1)))
-          (if (= i 320)
+    (let [low (Pointer.add lows (* @(Space.slot s) places)) i 512 frame @(Piece.frame p)]
+      (do (while (and (< i 576) (/= (Pointer.get low i) 0)) (set! i (+ i 1)))
+          (if (= i 576)
             0
             (do (Pointer.set! low i (bit-or shared (bit-or frame (for-app false))))
                 (Pointer.set! users (/ frame piece) (+ (Pointer.get users (/ frame piece)) 1))
@@ -201,8 +203,8 @@
   ; them have to forget what was in there.
   (sig release (Fn [(Ref Space)] Unit))
   (defn release [s]
-    (let [slot @(Space.slot s) low (Pointer.add lows (* slot 512)) i 0]
-      (do (while (< i 512)
+    (let [slot @(Space.slot s) low (Pointer.add lows (* slot places)) i 0]
+      (do (while (< i places)
             (let [entry (Pointer.get low i) frame (bit-and entry 0xFFFFFE00000)]
               (do (when (/= entry 0)
                     (do (if (= (bit-and entry shared) 0)
@@ -249,7 +251,7 @@
   (sig entry-of (Fn [(Ref Space) Int] Int))
   (defn entry-of [s address]
     (if (and (>= address first) (< address (+ first size)))
-      (+ (* @(Space.slot s) 512) (/ (- address first) piece))
+      (+ (* @(Space.slot s) places) (/ (- address first) piece))
       -1))
 
   ; The real address of this one of the app, or 0 if there is nothing.
@@ -265,8 +267,8 @@
   (sig pieces (Fn [(Ref Space)] Int))
   (defn pieces [s]
     (let [i 0 n 0]
-      (do (while (< i 512)
-            (do (when (/= (Pointer.get lows (+ (* @(Space.slot s) 512) i)) 0) (set! n (+ n 1)))
+      (do (while (< i places)
+            (do (when (/= (Pointer.get lows (+ (* @(Space.slot s) places) i)) 0) (set! n (+ n 1)))
                 (set! i (+ i 1))))
           n)))
 

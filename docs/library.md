@@ -298,7 +298,7 @@ can `set!` the locals around it, which a `fn` cannot.
 
 | Macro | Does |
 | --- | --- |
-| `(for [i 0 n] body)` | `body` with `i` from 0 up to, not including, `n`. Both limits are evaluated once, before `i` exists |
+| `(for [i 0 n] body)` | `body` with `i` from 0 up to, not including, `n`. Both limits are evaluated once, before `i` exists. `(for [i 0u32 n] body)` has an `i` of that type |
 | `(foreach [x &xs] body)` | `body` for every element of an array, with `x` a reference to it |
 | `(each-row [name n] [["eel" 3] ["bream" 4.5]] body)` | `body` for every row, with `name` and `n` for what is in it. What is under each other can have different types. `body` is written out once for each row |
 | `(unless test body)` | `body` if `test` is false |

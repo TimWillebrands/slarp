@@ -62,15 +62,16 @@
   (def vectors 20)                     ; + the number of floats
   (def cells 25)                       ; + the number of whole numbers
   (def pointer-to 30)                  ; + a kind: at an address
+  (def pointer-to-four 39)             ; to four whole numbers together
   (def variable-of 40)                 ; + a kind: in this call
   (def row-types 50) (def row-pointers 55) (def rows 60) (def all-pointers 65) ; + frame, shared or arguments of Spaces
   (def struct 75) (def struct-pointer 76)
-  (def picture-types 80)               ; + a binding: the type of what is in that table
-  (def table-types 85) (def table-pointers 90) (def one-pointers 95) (def tables 100)
-  (def joined 105)                     ; a texture and a sampler
-  (def joined-volume 106)
-  (def scene-type 110) (def query-type 111) (def query-pointer 112) (def query 113)
-  (def way 114)
+  (def picture-types 80)               ; + a table of `from-table`: the type of what is in it
+  (def table-types 86) (def table-pointers 92) (def one-pointers 98) (def tables 104)
+  (def joined 110)                     ; a texture and a sampler
+  (def joined-volume 111)
+  (def scene-type 112) (def query-type 113) (def query-pointer 114) (def query 115)
+  (def way 116)
   (def input-pointers 120)             ; + 0 a u32, 1 a bool, 2 three u32, 3 four floats, 4 a float, 5 four u32
   (def output-pointers 130)
   (def givens 140)                     ; + a number of Vulkan for what each call is told
@@ -159,6 +160,9 @@
   (defn address-type [k] (let [t (kind-type k) p (+ pointer-to k)] (do (when (first p) (put globals 32 p 5349 t)) p)))
   (sig at-address (Fn [Int Int] Int))
   (defn at-address [p k] (let [t (address-type k) x (as p i64)] (make-1 120 t x)))
+  (sig at-four (Fn [Int] Int))         ; four whole numbers of 32 bits there
+  (defn at-four [p]
+    (let [t (whole-ones 4) x (as p i64)] (do (when (first pointer-to-four) (put globals 32 pointer-to-four 5349 t)) (make-1 120 pointer-to-four x))))
   (sig bytes-of (Fn [Int] Int))
   (defn bytes-of [k] (cond (= k i64) 8 (= k i8) 1 (= k i16) 2 4))
   ; 1 is volatile, and 2 says what the address is a multiple of.
@@ -282,13 +286,14 @@
             (if (= i Gpu.is-front) (changed (make-1 61 (kind-type bool) (given 17 1)) bool (kind v))
               (changed (cond (<= i Gpu.id-z) (part 28 (- i Gpu.id-x)) (<= i Gpu.in-group-z) (part 27 (- i Gpu.in-group-x)) (<= i Gpu.group-z) (part 26 (- i Gpu.group-x))
                              (= i Gpu.index-in-group) (plain 29) (<= i Gpu.groups-z) (part 24 (- i Gpu.groups-x))
-                             (= i Gpu.vertex-index) (plain 42) (plain 43))
+                             (= i Gpu.vertex-index) (plain 42) (= i Gpu.primitive-index) (do (capability 2) (plain 7)) (plain 43))
                        i32 (kind v)))
             (= i Gpu.count-bits) (changed (make-1 205 u (as (one v) i32)) i32 (kind v))
             (= i Gpu.reverse-bits) (changed (make-1 204 u (as (one v) i32)) i32 (kind v))
             (let [a (as (one v) f32) b (if (>= (two v) 0) (as (two v) f32) 0) c (if (>= (three v) 0) (as (three v) f32) 0) id (new)]
               (cond (= i Gpu.least) (make-3 169 f (make-2 184 (kind-type bool) b a) b a)
                     (= i Gpu.most) (make-3 169 f (make-2 184 (kind-type bool) a b) b a)
+                    (= i Gpu.precise) a
                     (= i Gpu.fma) (do (put code 12 f id library 50 a b c) id)
                     (= i Gpu.pow) (do (put code 12 f id library 26 a b) id)
                     (= i Gpu.atan2) (do (put code 12 f id library 25 a b) id)
@@ -304,6 +309,10 @@
     (let [a (as (one v) k) most (if (= k i64) 63 31) u (kind-type i32)
           b (if (is-number (two v)) (u32 (bit-and (num (two v)) most)) (make-2 199 u (as (two v) i32) (u32 most)))]
       (make-2 o (kind-type k) a b)))
+  ; Vulkan says nothing about OpSRem of a number below 0, and a card of NVIDIA then gives something else.
+  (sig remainder (Fn [Int Int] Int))
+  (defn remainder [v k]
+    (let [t (kind-type k) a (as (one v) k) b (as (two v) k)] (make-2 130 t a (make-2 132 t (make-2 135 t a b) b))))
   (sig larger (Fn [Int Int Int] Int)) ; the first one if instruction o says so
   (defn larger [v o k] (let [a (as (one v) k) b (as (two v) k)] (make-3 169 (kind-type k) (make-2 o (kind-type bool) a b) a b)))
   (sig compare (Fn [Int] Int))
@@ -331,17 +340,38 @@
                     (make-2 195 t (make-2 196 t (as x k) (u32 n)) (u32 n))))
             (do (Spaces.refuse "it has a Float64") 0))))
 
+  ; ---- (precise x). A driver may do a product and what is added to it in one step, that is rounded once. It does not say so, and in one shader
+  ; it can do so in one place and not in another with the same formula. It may not for a step with this mark.
+
+  (column by-itself Byte 200000)
+  (sig keep-apart (Fn [Int] Unit))
+  (defn keep-apart [v]
+    (when (all-of (>= v 0) (is-float v) (= (by-itself v) 0))
+      (let [o (op v)]
+        (do (set-by-itself! v 1)
+            (cond (is v Op.phi) (let [i 0] (while (< i (size v)) (do (keep-apart (nth v i)) (set! i (+ i 2)))))
+                  (any-of (and (>= o Op.fadd) (<= o Op.fdiv)) (= o Op.choose) (= o Op.gpu)) (do (keep-apart (one v)) (keep-apart (two v)) (keep-apart (three v)))
+                  ())))))
+  (sig find-precise (Fn [] Unit))
+  (defn find-precise []
+    (let [v 0]
+      (do (while (< v values) (do (set-by-itself! v 0) (set! v (+ v 1))))
+          (set! v 0)
+          (while (< v values) (do (when (and (is v Op.gpu) (= (num v) Gpu.precise)) (keep-apart (one v))) (set! v (+ v 1)))))))
+  (sig float-step (Fn [Int Int] Int))
+  (defn float-step [v o] (let [id (two-of v o f32)] (do (when (= (by-itself v) 1) (put marks 71 id 42)) id)))
+
   ; Gives the number of what value v is.
   (sig make (Fn [Int] Int))
   (defn make [v]
     (let [o (op v) k (kind v)]
       (cond (= o Op.add) (two-of v 128 k) (= o Op.sub) (two-of v 130 k) (= o Op.mul) (two-of v 132 k)
-            (= o Op.sdiv) (two-of v 135 k) (= o Op.udiv) (two-of v 134 k) (= o Op.srem) (two-of v 138 k) (= o Op.urem) (two-of v 137 k)
-            (= o Op.and-op) (two-of v 199 k) (= o Op.or-op) (two-of v 197 k) (= o Op.xor) (two-of v 198 k)
+            (= o Op.sdiv) (two-of v 135 k) (= o Op.udiv) (two-of v 134 k) (= o Op.srem) (remainder v k) (= o Op.urem) (two-of v 137 k)
+            (= o Op.and-op) (two-of v (if (= k bool) 167 199) k) (= o Op.or-op) (two-of v (if (= k bool) 166 197) k) (= o Op.xor) (two-of v (if (= k bool) 165 198) k)
             (= o Op.shl) (shift v 196 k) (= o Op.shr) (shift v 194 k) (= o Op.sar) (shift v 195 k)
             (= o Op.smax) (larger v 173 k) (= o Op.smin) (larger v 177 k) (= o Op.umax) (larger v 172 k) (= o Op.umin) (larger v 176 k)
             (= o Op.compare) (compare v)
-            (= o Op.fadd) (two-of v 129 f32) (= o Op.fsub) (two-of v 131 f32) (= o Op.fmul) (two-of v 133 f32) (= o Op.fdiv) (two-of v 136 f32)
+            (= o Op.fadd) (float-step v 129) (= o Op.fsub) (float-step v 131) (= o Op.fmul) (float-step v 133) (= o Op.fdiv) (float-step v 136)
             (= o Op.fcompare) (float-compare v)
             (= o Op.choose) (let [c (as (one v) bool) a (as (two v) k) b (as (three v) k)] (make-3 169 (kind-type k) c a b))
             (= o Op.gpu) (native v)
@@ -350,26 +380,27 @@
 
   ; ---- textures
 
-  ; Can two calls of the shader have another number for v? What the program gave is the same for all.
+  ; Can two calls of the shader have another number for v? What the program gave is the same for all, and so is what memory has at a place
+  ; that is the same for all. Some devices take a texture much sooner if they know that.
   (sig differs (Fn [Int] Bool))
   (defn differs [v]
     (cond (is-number v) false
-          (or (is v Op.load) (is v Op.load-volatile)) (/= (Spaces.of (one v)) Spaces.arguments)
+          (is v Op.load) (let [s (Spaces.target v)] (and (/= s Spaces.arguments) (or (/= s Spaces.everywhere) (differs (one v)))))
           (all-of (>= (op v) Op.add) (<= (op v) Op.sar)) (or (differs (one v)) (differs (two v)))
           (or (is v Op.sign) (is v Op.bits)) (differs (one v))
           true))
-  ; What is in table b at x: 0 textures, 1 samplers, 2 images, 3 volumes, 4 images of volumes.
+  ; What is in table b at x: 0 textures, 1 samplers, 2 images, 3 volumes, 4 images of volumes, and 5 again the textures, with whole numbers.
   (sig from-table (Fn [Int Int] Int))
   (defn from-table [b x]
-    (let [f (kind-type f32) t (+ picture-types b) v (+ tables b) image (or (= b 2) (= b 4))]
+    (let [f (kind-type (if (= b 5) i32 f32)) t (+ picture-types b) v (+ tables b) image (or (= b 2) (= b 4))]
       (do (when (first v)
             (do (capability 5302)
-                (if (= b 1) (put globals 26 t) (put globals 25 t f (if (>= b 3) 2 1) 0 0 0 (if image 2 1) 0))
+                (if (= b 1) (put globals 26 t) (put globals 25 t f (if (or (= b 3) (= b 4)) 2 1) 0 0 0 (if image 2 1) 0))
                 (put globals 29 (+ table-types b) t)
                 (put globals 32 (+ table-pointers b) 0 (+ table-types b))
                 (put globals 32 (+ one-pointers b) 0 t)
                 (put globals 59 (+ table-pointers b) v 0)
-                (put marks 71 v 34 0) (put marks 71 v 33 b)
+                (put marks 71 v 34 0) (put marks 71 v 33 (if (= b 5) 0 b))
                 (interface v)))
           (let [i (as x i32) p (make-2 65 (+ one-pointers b) v i) y (make-1 61 t p)]
             (do (capability (if image 31 29))
@@ -430,6 +461,9 @@
                 (= i Gpu.sample-slopes) (let [t (both v 0) at (vector v 2 2) a (vector v 4 2) b (vector v 6 2)] (do (put code 88 four id t at 4 a b) id))
                 (= i Gpu.sample-volume) (let [t (both v 3) at (vector v 2 3) level (as (nth v 5) f32)] (do (put code 88 four id t at 2 level) id))
                 (= i Gpu.texel) (let [t (from-table 0 (nth v 0)) at (cell v 1 2) level (as (nth v 3) i32)] (do (put code 95 four id t at 2 level) id))
+                (= i Gpu.texel-whole)
+                (let [t (from-table 5 (nth v 0)) whole (whole-ones 4) at (cell v 1 2) level (as (nth v 3) i32)]
+                  (do (set! result-kind i32) (put code 95 whole id t at 2 level) id))
                 (= i Gpu.volume-texel) (let [t (from-table 3 (nth v 0)) at (cell v 1 3) level (as (nth v 4) i32)] (do (put code 95 four id t at 2 level) id))
                 (= i Gpu.texture-width) (do (set! result-kind i32) (texture-size v 0 0))
                 (= i Gpu.texture-height) (do (set! result-kind i32) (texture-size v 0 1))
@@ -438,6 +472,9 @@
                 (= i Gpu.image-load) (let [t (from-table 2 (nth v 0)) at (cell v 1 2)] (do (capability 55) (put code 98 four id t at) id))
                 (= i Gpu.volume-load) (let [t (from-table 4 (nth v 0)) at (cell v 1 3)] (do (capability 55) (put code 98 four id t at) id))
                 (= i Gpu.image-store) (let [t (from-table 2 (nth v 0)) at (cell v 1 2) c (vector v 3 4)] (do (capability 56) (put code 99 t at c) 0))
+                (= i Gpu.load-four)
+                (do (Spaces.check-four (nth v 0))
+                    (let [t (whole-ones 4) p (at-four (nth v 0))] (do (set! result-kind i32) (put code 61 t id p 2 16) id)))
                 (= i Gpu.volume-store) (let [t (from-table 4 (nth v 0)) at (cell v 1 3) c (vector v 4 4)] (do (capability 56) (put code 99 t at c) 0))
                 (ray v i)))))
 
@@ -477,7 +514,7 @@
         (let [i (Gpu.instruction (num v)) used (is-used v) x (if (or used (Gpu.does-something i)) (effect v i) 0) from result-kind r (next v)]
           (while (and (>= r 0) (is r Op.result))
             (do (when (> (wanted r) 0)
-                  (keep r (changed (if (Metal.gives-four i) (let [id (new)] (do (put code 81 (kind-type f32) id x (num r)) id)) x) from (kind r))))
+                  (keep r (changed (if (Metal.gives-four i) (let [id (new)] (do (put code 81 (kind-type from) id x (num r)) id)) x) from (kind r))))
                 (set! r (next r)))))))
 
   ; ---- steps
@@ -605,6 +642,7 @@
           (while (< i 8192) (do (set-has-capability! i 0) (set! i (+ i 1))))
           (set! face-count 0) (set! nest 0)
           (set! free (+ first-value (* 2 values)))
+          (find-precise)
           (capability 1) (capability 5347)
           (put globals 19 void)
           (put globals 33 function-type void)
