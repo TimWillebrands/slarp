@@ -129,15 +129,18 @@ shows without that. So the entries that say "Also without inference." get this c
 ## copy borrows
 
 ```diff
--(do (absorb-inner v r) v)
-+v
+-                (absorb-inner v r)
+-                (is-code v (Pointer.get val-code r))
++                (is-code v (Pointer.get val-code r))
 ```
 
 ## copy does not borrow the original
 
 ```diff
--(do (absorb-inner v r) v)
-+(do (absorb-value v r) v)
+-                (absorb-inner v r)
+-                (is-code v (Pointer.get val-code r))
++                (absorb-value v r)
++                (is-code v (Pointer.get val-code r))
 ```
 
 ## ref: unmoved
@@ -227,22 +230,24 @@ Also without inference.
 ## if: result borrows then
 
 ```diff
--(do (borrow-from v x) (borrow-from v y) v)
-+(do (borrow-from v y) v)
+-(do (borrow-from v x) (borrow-from v y) (is-either v x y) v)
++(do (borrow-from v y) (is-either v x y) v)
 ```
 
 ## if: result borrows else
 
 ```diff
--(do (borrow-from v x) (borrow-from v y) v)
-+(do (borrow-from v x) v)
+-(do (borrow-from v x) (borrow-from v y) (is-either v x y) v)
++(do (borrow-from v x) (is-either v x y) v)
 ```
 
 ## call: result borrows args
 
 ```diff
--                  (when (borrows ret) (absorb-argument r (Pointer.get arg-val i)))
-+                  (when (borrows ret) ())
+-                  (when (or (borrows ret) (and noting (leads-away ret)))
+-                    (do (set! coming-out
++                  (when (and (not (borrows ret)) (and noting (leads-away ret)))
++                    (do (set! coming-out
 ```
 
 ## C call: small integers are extended
@@ -278,7 +283,7 @@ Also without inference.
 ## call: only what fits
 
 ```diff
--(if (and (is-ref (type-of x)) (not (points-into (type-of v) (ty-arg (type-of x)))))
+-(if (and (and (is-ref (type-of x)) (not (points-into (type-of v) (ty-arg (type-of x))))) (not (has-pointer (type-of v))))
 +(if false
 ```
 
@@ -363,8 +368,8 @@ Also without inference.
 ## field: result borrows
 
 ```diff
--(do (borrow-from v r) v))))
-+v)))
+-(do (borrow-from v r) (reach-field v t f) v)
++(do (reach-field v t f) v)
 ```
 
 ## match-ref: binding borrows
@@ -393,15 +398,15 @@ Also without inference.
 ## aset!: pending array
 
 ```diff
--r (push-arg (gen-array-ref n a) a) t (ty-arg
-+r (gen-array-ref n a) t (ty-arg
+-r (push-arg (gen-array-ref n a) a) t (ty-arg (ty-arg (type-of r)))]
++r (gen-array-ref n a) t (ty-arg (ty-arg (type-of r)))]
 ```
 
 ## aset: drop old
 
 ```diff
--(do (emit-drop p (ty-arg t)) (emit-store x p) (absorb
-+(do (emit-store x p) (absorb
+-              (emit-drop p (ty-arg t)) (emit-store x p) (absorb
++              (emit-store x p) (absorb
 ```
 
 ## set-field!: managed
@@ -420,15 +425,16 @@ Also without inference.
 ## set-field: drop old
 
 ```diff
--(do (emit-drop p ft) (emit-store x p) (absorb
-+(do (emit-store x p) (absorb
+-              (emit-drop p ft) (emit-store x p) (absorb
++              (emit-store x p) (absorb
 ```
 
 ## Pointer.get managed
 
 ```diff
--      (do (check-raw n t) (if volatile
-+      (do (if volatile
+-      (do (check-raw n t)
+-          (let [v (if volatile
++      (do (let [v (if volatile
 ```
 
 ## Pointer.set! managed
@@ -530,18 +536,18 @@ Also without inference.
 -                  (set! v (+ v 1))))))
 -        (watch-test f ret)
 -        (let [v (gen (next params))]
--          (if (= ret t-unit)
--            (do (drop-value v)
--                (scope-end 0 0
+-          (do (if (= ret t-unit)
+-                (do (drop-value v)
+-                    (scope-end 0 0
 +                        ())
 +                    (push-env (value p) v t false false))
 +                  (set! p (next p))
 +                  (set! v (+ v 1))))))
 +        (watch-test f ret)
 +        (let [v (gen (next params))]
-+          (if (= ret t-unit)
-+            (do (drop-value v)
-+                (scope-end 0 0
++          (do (if (= ret t-unit)
++                (do (drop-value v)
++                    (scope-end 0 0
 ```
 
 ## sum: drop by tag
@@ -588,8 +594,10 @@ Also without inference.
 ## closure: borrows captures
 
 ```diff
--(absorb-args (emit-insert f (gen-captures n q) 1) base)
-+(do (set! f (emit-insert f (gen-captures n q) 1)) (set! arg-count base) f)
+-(absorb-args v base)
+-                (is-code v (+ (* 4 (Pointer.get lambda-name q)) is-lambda))
++(set! arg-count base)
++                (is-code v (+ (* 4 (Pointer.get lambda-name q)) is-lambda))
 ```
 
 ## closure: result borrows from where it does
@@ -1146,8 +1154,10 @@ Also without inference.
 Also without inference.
 
 ```diff
--(do (when (/= (ty-kind (type-of p)) ty-ptr)
-+(do (when false
+-      (do (when (/= (ty-kind (type-of p)) ty-ptr)
+-            (die-part n "expected a pointer, got " (type-of p) a ty-ptr))
+-          (set! v (fresh t-int))
++      (do (set! v (fresh t-int))
 ```
 
 ## pointer: call what is at a pointer
@@ -1162,9 +1172,8 @@ Also without inference.
 ## pointer: inferred address of a pointer
 
 ```diff
--(when (< (tm-open p ty-ptr) 0) (ifail-part n "expected a pointer, got " p a ty-ptr))
--          t-int)))
-+t-int)))
+-(do (pointed n a) t-int)
++(do (infer a) t-int)
 ```
 
 ## pointer: an address is an Int
@@ -1224,7 +1233,7 @@ Also without inference.
 ## show: an error about its text is on its own line
 
 ```diff
--        (do (infer a) (set! inf-line line) (tm-make ty-array t-byte))
+-        (do (infer a) (set! inf-line (line-of n)) (tm-make ty-array t-byte))
 +        (do (infer a) (tm-make ty-array t-byte))
 ```
 
@@ -2487,14 +2496,18 @@ Also without inference.
 ## asm: memory is not what it was
 
 ```diff
+-          (when (/= (next a) 0) (do (emit-text (next a)) (put \,)))
 -          (emit "~{memory},~{cc}\"")
++          (when (/= (next a) 0) (do (emit-text (next a)) (put \,)))
 +          (emit "~{cc}\"")
 ```
 
 ## asm: nor are the flags
 
 ```diff
+-          (when (/= (next a) 0) (do (emit-text (next a)) (put \,)))
 -          (emit "~{memory},~{cc}\"")
++          (when (/= (next a) 0) (do (emit-text (next a)) (put \,)))
 +          (emit "~{memory}\"")
 ```
 
@@ -3243,15 +3256,19 @@ Also without inference.
 ## safe: Pointer.get
 
 ```diff
--(or (sym-is s "Pointer.get") (sym-is s "Pointer.set!")))
-+(sym-is s "Pointer.set!"))
+-(or (or (sym-is s "Pointer.get") (sym-is s "Pointer.set!"))
+-                (or (sym-is
++(or (sym-is s "Pointer.set!")
++                (or (sym-is
 ```
 
 ## safe: Pointer.set!
 
 ```diff
--(or (sym-is s "Pointer.get") (sym-is s "Pointer.set!")))
-+(sym-is s "Pointer.get"))
+-(or (or (sym-is s "Pointer.get") (sym-is s "Pointer.set!"))
+-                (or (sym-is
++(or (sym-is s "Pointer.get")
++                (or (sym-is
 ```
 
 ## safe: Array.unsafe-raw
@@ -3340,6 +3357,20 @@ Also without inference.
 ```diff
 -(or (sym-is s "pipe-fd") (sym-is s "cmd-reset"))
 +(sym-is s "cmd-reset")
+```
+
+## safe: call Raw.new
+
+```diff
+-(or (sym-is s "Raw.new") (sym-is s "Raw.free"))
++(sym-is s "Raw.free")
+```
+
+## safe: call Raw.free
+
+```diff
+-(or (sym-is s "Raw.new") (sym-is s "Raw.free"))
++(sym-is s "Raw.new")
 ```
 
 ## safe: C functions and raw memory
@@ -3843,6 +3874,20 @@ Also without inference.
 +(sym-is s "asm")
 ```
 
+## safe: atomics
+
+```diff
+-(or (or (sym-is s "asm") (sym-is s "Pointer.call")) (/= (atomic-of s) 0))
++(or (sym-is s "asm") (sym-is s "Pointer.call"))
+```
+
+## An atomic of any number, also what is not written in one piece
+
+```diff
+-(and (numeric t) (and (not (floating t)) (>= (Pointer.get num-bits t) 32)))
++(numeric t)
+```
+
 ## safe: Pointer.of
 
 ```diff
@@ -4110,7 +4155,17 @@ Also without inference.
 ## outside: safe code offers nothing
 
 ```diff
+-    (let [name (next (value f))]
+-      (do (when (= name 0) (die (line-of f) "bad top-level form"))
 -          (when (Pointer.get ctx-safe c) (not-safe (line-of f) (value (value f))))
+-          (while (/= name 0)
+-            (do (expect-name name (line-of f))
+-                (let [q
++    (let [name (next (value f))]
++      (do (when (= name 0) (die (line-of f) "bad top-level form"))
++          (while (/= name 0)
++            (do (expect-name name (line-of f))
++                (let [q
 ```
 
 ## outside: an offer of nothing
@@ -4760,8 +4815,8 @@ Also without inference.
 ## blame: a reference that is borrowed
 
 ```diff
--(ifail-use n "cannot borrow a reference")
-+(ifail n "cannot borrow a reference")
+-(when (= (tm-kind-of t) ty-ref) (ifail-use n
++(when (= (tm-kind-of t) ty-ref) (ifail n
 ```
 
 ## blame: an operator that is not for these
@@ -5896,4 +5951,798 @@ Also without inference.
 ```diff
 -(and (is-written (Pointer.get env-sym e)) (can-copy t))
 +(can-copy t)
+```
+
+## race: writing what others can be in
+
+```diff
+-(= k ev-write) (when (/= (bit-and a now-shared) 0)
++(= k ev-write) (when false
+```
+
+## race: setting a global
+
+```diff
+-(= k ev-set) (when lane
++(= k ev-set) (when false
+```
+
+## race: a thread reads a global
+
+```diff
+-(= k ev-read) (when (and apart (/= (Pointer.get global-set a) 0))
++(= k ev-read) (when false
+```
+
+## race: a thread can read what nobody sets
+
+```diff
+-(= k ev-read) (when (and apart (/= (Pointer.get global-set a) 0))
++(= k ev-read) (when apart
+```
+
+## race: lanes can read a global that is set before or after
+
+```diff
+-(= k ev-read) (when (and apart (/= (Pointer.get global-set a) 0))
++(= k ev-read) (when (/= (Pointer.get global-set a) 0)
+```
+
+## race: a thread uses a static
+
+```diff
+-(= k ev-static) (when (and apart (= (Pointer.get ns-concurrent a) 0))
++(= k ev-static) (when false
+```
+
+## race: a static can be concurrent
+
+```diff
+-(= k ev-static) (when (and apart (= (Pointer.get ns-concurrent a) 0))
++(= k ev-static) (when apart
+```
+
+## race: asm and Pointer.call
+
+```diff
+-(= k ev-raw) (when (if (= a 1) apart lane)
++(= k ev-raw) (when (if (= a 1) apart false)
+```
+
+## race: a thread makes a pointer of a number
+
+```diff
+-(= k ev-raw) (when (if (= a 1) apart lane)
++(= k ev-raw) (when (if (= a 1) false lane)
+```
+
+## race: lanes can make a pointer of a number
+
+```diff
+-(= k ev-raw) (when (if (= a 1) apart lane)
++(= k ev-raw) (when lane
+```
+
+## race: a null pointer is no number
+
+```diff
+-(do (when (not (and (= (kind (next a)) k-int) (= (value (next a)) 0))) (note-raw n 1))
++(do (note-raw n 1)
+```
+
+## race: a pointer to memory of the program is given
+
+```diff
+-(= k ev-gives) (when lane
++(= k ev-gives) (when false
+```
+
+## race: an interrupt allocates
+
+```diff
+-(= k ev-alloc) (when (/= (bit-and now-flags in-interrupt) 0)
++(= k ev-alloc) (when false
+```
+
+## race: an interrupt frees memory
+
+```diff
+-(when (and (/= (bit-and now-flags in-interrupt) 0) (frees a)) (die-waits e -1))
++()
+```
+
+## race: an interrupt gives memory away
+
+```diff
+-(when (and (/= (bit-and flags in-interrupt) 0) (frees t)) (die-waits e -1))
++()
+```
+
+## race: nobody knows what a drop function that is believed does
+
+```diff
+-yes (and (has-drop t) (/= (Pointer.get ns-concurrent (ty-arg t)) 0))]
+-        (do (while (and (not yes) (< i end)) (do (set! yes (frees
++yes false]
++        (do (while (and (not yes) (< i end)) (do (set! yes (frees
+```
+
+## race: a drop function runs in a lane
+
+```diff
+-(when (or lane held) (do (set! drop-walk
++(when held (do (set! drop-walk
+```
+
+## race: a drop function runs where others look
+
+```diff
+-(when (or lane held) (do (set! drop-walk
++(when lane (do (set! drop-walk
+```
+
+## race: what a drop function refers to is shared
+
+```diff
+-(drop-in a e (if held not-inside its-own))
++(drop-in a e its-own)
+```
+
+## race: what a drop function refers to can be its own
+
+```diff
+-(drop-in a e (if held not-inside its-own))
++(drop-in a e not-inside)
+```
+
+## race: a local that is dropped
+
+```diff
+-(set! drop-reach (bit-or (Pointer.get env-reach env-count) (Pointer.get env-inside env-count)))
++(set! drop-reach 0)
+```
+
+## race: a local that gets another value
+
+```diff
+-(set! drop-reach (bit-or (Pointer.get env-reach e) (Pointer.get env-inside e)))
++()
+```
+
+## race: each drop of one type counts
+
+```diff
+-(if (< e 0) (note ev-drop 0 t drop-reach) (Pointer.set! event-b e (bit-or (Pointer.get event-b e) drop-reach)))
++(when (< e 0) (note ev-drop 0 t drop-reach))
+```
+
+## race: a drop function of what is in an array
+
+```diff
+-(= (ty-kind t) ty-array) (do (Pointer.set! drop-seen t drop-walk) (drop-in (ty-arg t) e lent))
++(= (ty-kind t) ty-array) ()
+```
+
+## race: a C function
+
+```diff
+-(when (and (/= (Pointer.get sym-link s) 0) (and (= (Pointer.get sym-fn s) 0) (/= (bit-and flags in-lane) 0)))
++(when false
+```
+
+## race: an interrupt waits
+
+```diff
+-(when (and (/= (bit-and flags in-interrupt) 0) (= (bit-and how as-anywhere) 0))
++(when false
+```
+
+## race: anywhere is also in an interrupt
+
+```diff
+-(when (and (/= (bit-and flags in-interrupt) 0) (= (bit-and how as-anywhere) 0))
++(when (/= (bit-and flags in-interrupt) 0)
+```
+
+## race: the allocator
+
+```diff
+-(when (or on-lanes starts) (check-alloc e))
++()
+```
+
+## race: splitting what others can be in
+
+```diff
+-(when (and (/= (bit-and how as-lanes) 0) (and (is-ref t) (not (is-given t))))
++(when false
+```
+
+## race: what crosses to lanes
+
+```diff
+-(when (or on-lanes (and (/= (bit-and how as-keeps) 0) (not (is-ref t)))) (check-crossing
++(when (and (/= (bit-and how as-keeps) 0) (not (is-ref t))) (check-crossing
+```
+
+## race: what crosses to a thread
+
+```diff
+-(when (or on-lanes (and (/= (bit-and how as-keeps) 0) (not (is-ref t)))) (check-crossing
++(when on-lanes (check-crossing
+```
+
+## race: a function that writes for its caller
+
+```diff
+-(when (and (/= (bit-and how as-writes) 0) (/= written -1))
++(when false
+```
+
+## race: what is split is used in another way too
+
+```diff
+-(when (/= (bit-and how as-lanes) 0) (check-parts e first n))
++()
+```
+
+## race: the fn is not walked
+
+```diff
+-(do (when (is-given (Pointer.get goes-type (+ first i))) (run-given
++(do (when false (run-given
+```
+
+## race: what a lock lends stays there
+
+```diff
+-(do (when (borrows (ty-arg t)) (die-result
++(do (when false (die-result
+```
+
+## race: what a thread gives back
+
+```diff
+-(when (or starts on-lanes) (check-given-back
++(when on-lanes (check-given-back
+```
+
+## race: what lanes give back
+
+```diff
+-(when (or starts on-lanes) (check-given-back
++(when starts (check-given-back
+```
+
+## race: lanes share what the fn captured
+
+```diff
+-on-lanes (all-shared l) l) t e later
++l) t e later
+```
+
+## race: lanes share what any fn captured
+
+```diff
+-(if (or on-lanes (is-held g)) others nobody)
++(if (is-held g) others nobody)
+```
+
+## race: any fn out of shared memory
+
+```diff
+-(if (or on-lanes (is-held g)) others nobody)
++(if on-lanes others nobody)
+```
+
+## race: the fn is lent what it can reach already
+
+```diff
+-(set! lent-tangle (tangle-lent e g))
++()
+```
+
+## race: the fn is lent what it captured itself
+
+```diff
+-(when (or (meets a (+ c i)) (meets (+ c i) a)) (set! set
++(when false (set! set
+```
+
+## race: a fn from elsewhere is lent what it can reach
+
+```diff
+-(when (or (meets a g) (meets g a)) (set! set -1))
++()
+```
+
+## race: only what leads there is lent
+
+```diff
+-(when (or (meets a (+ c i)) (meets (+ c i) a)) (set! set
++(when true (set! set
+```
+
+## race: a thread is apart from who started it
+
+```diff
+-(cond starts (+ in-lane is-apart) on-lanes
++(cond starts in-lane on-lanes
+```
+
+## race: lanes are a thread too
+
+```diff
+-on-lanes (bit-or flags in-lane) flags)
++on-lanes flags flags)
+```
+
+## race: what is shown is only read
+
+```diff
+-(/= (bit-and how (+ as-looks as-shows)) 0) to-read
++(/= (bit-and how as-looks) 0) to-read
+```
+
+## race: a part has only its own elements
+
+```diff
+-to-read on-lanes not-inside its-own)
++to-read on-lanes its-own its-own)
+```
+
+## race: a capture that is split
+
+```diff
+-(when (meets a c) (die-parts e a c true))
++()
+```
+
+## race: an argument that is split
+
+```diff
+-(meets a b) (die-parts e a b false)
++(meets a b) ()
+```
+
+## race: two fields are two places
+
+```diff
+-(not (apart-by-field a b))
++true
+```
+
+## race: not of a struct in itself
+
+```diff
+-(not (or (is-within t (Pointer.get field-type (- (mod x part-of) 1)))
++(not (or false
+```
+
+## race: not of a struct in itself, the other way around
+
+```diff
+-(is-within t (Pointer.get field-type (- (mod y part-of) 1)))
++false
+```
+
+## race: two parameters can be the same
+
+```diff
+-(/= (bit-and (inputs-of to) now-tangled) 0)
++false
+```
+
+## race: the function and what goes in
+
+```diff
+-(do (when (or (meets (+ first i) (- first 1)) (meets (- first 1) (+ first i)))
++(do (when false
+```
+
+## race: a pointer has no owner
+
+```diff
+-(= (ty-kind t) ty-ptr) (if (= away to-stay) -1 t)
++(= (ty-kind t) ty-ptr) -1
+```
+
+## race: a pointer can stay on its thread
+
+```diff
+-(= (ty-kind t) ty-ptr) (if (= away to-stay) -1 t)
++(= (ty-kind t) ty-ptr) t
+```
+
+## race: a reference does not outlive its value
+
+```diff
+-(is-ref t) (if (/= away for-lanes) t
++(is-ref t) (if false t
+```
+
+## race: a drop function cannot cross
+
+```diff
+-(if (and (and (not shared) (has-drop t)) (/= away to-stay))
++(if false
+```
+
+## race: what crosses is looked at in arrays
+
+```diff
+-(= (ty-kind t) ty-array) (do (Pointer.set! cross-seen t cross-walk) (find-uncrossed (ty-arg t) away))
++(= (ty-kind t) ty-array) -1
+```
+
+## race: an entry is a thread
+
+```diff
+-(walk-root b (+ (+ in-lane is-apart)
++(walk-root b (+ (+ 0 0)
+```
+
+## race: a function that nobody calls
+
+```diff
+-(not (or (Pointer.get body-walked b) (is-believed b)))
++false
+```
+
+## race: trusted functions are believed
+
+```diff
+-(not (or (Pointer.get body-walked b) (is-believed b)))
++(not (Pointer.get body-walked b))
+```
+
+## race: a function that comes out of an array
+
+```diff
+-(= l nobody) (enter-any t e first n lent flags false)
++(= l nobody) ()
+```
+
+## race: one that came from elsewhere shares what it has
+
+```diff
+-(call-list (if (and (= l nobody) (is-held first)) others l)
++(call-list l
+```
+
+## race: where a reference points
+
+```diff
+-(do (add-reach v (if (< e capture-count) (input-bit e at-place) 0) (Pointer.get env-reach e))
++(do (add-reach v 0 (Pointer.get env-reach e))
+```
+
+## race: where a parameter points
+
+```diff
+-(widen-reach v (input-bit i at-target) (inside-of i (type-of v)))
++(widen-reach v 0 (inside-of i (type-of v)))
+```
+
+## race: what a function gives is of what goes in
+
+```diff
+-(do (reach-value v x)
++(do ()
+```
+
+## race: a pointer out of memory can be any
+
+```diff
+-(if raw of-program 0)
++0
+```
+
+## race: not out of memory without pointers
+
+```diff
+-(and (has-pointer (type-of v)) (can-have-pointer (if (is-pointing t) (ty-arg t) t)))
++(has-pointer (type-of v))
+```
+
+## race: the address of a pointer is the same memory
+
+```diff
+-(reach-as v i)
+-            (do (when
++(do (reach-anything v))
++            (do (when
+```
+
+## race: an address can be any memory
+
+```diff
+-(note-raw n 1)) (reach-anything v))
++(note-raw n 1)))
+```
+
+## race: which function an if gives
+
+```diff
+-(if (= (Pointer.get val-code x) (Pointer.get val-code y)) (Pointer.get val-code x) 0)
++(Pointer.get val-code y)
+```
+
+## race: a declaration needs a name that exists
+
+```diff
+-(do (Pointer.set! ns-concurrent q (bit-or (Pointer.get ns-concurrent q) how)) (ns-name-exists f q c))
++(Pointer.set! ns-concurrent q (bit-or (Pointer.get ns-concurrent q) how))
+```
+
+## race: safe code declares nothing
+
+```diff
+-(when (Pointer.get ctx-safe c) (not-safe (line-of f) (value (value f))))
+-          (while (/= x 0)
++(while (/= x 0)
+```
+
+## race: a loop can change where a pointer points
+
+```diff
+-(let [i 0 sum (reach-sum)]
++(let [i 0 sum 0]
+```
+
+## race: Pointer.ref in safe code
+
+```diff
+-(or (sym-is s "Pointer.ref") (or (sym-is s "Pointer.take") (sym-is s "Pointer.put!")))
++(or (sym-is s "Pointer.take") (sym-is s "Pointer.put!"))
+```
+
+## race: Pointer.take in safe code
+
+```diff
+-(or (sym-is s "Pointer.take") (sym-is s "Pointer.put!"))
++(sym-is s "Pointer.put!")
+```
+
+## race: Pointer.put! in safe code
+
+```diff
+-(or (sym-is s "Pointer.take") (sym-is s "Pointer.put!"))
++(sym-is s "Pointer.take")
+```
+
+## race: what holds a reference has no place in raw memory
+
+```diff
+-(when (holds-reference t) (die-type-in n
++(when false (die-type-in n
+```
+
+## race: a part ends with the function that made it
+
+```diff
+-(widen-borrow v (- env-count 1) (- env-count 1))
+-                      (set! arg-count base)
++(set! arg-count base)
+```
+
+## race: a part borrows the array
+
+```diff
+-(do (borrow-from v r)
+-                      (widen-borrow v
++(do ()
++                      (widen-borrow v
+```
+
+## race: what is lent stays there, also without threads
+
+```diff
+-(+ (+ as-lends as-holds) (+ as-entry as-interrupt))
++(+ as-holds (+ as-entry as-interrupt))
+```
+
+## race: who lends can write
+
+```diff
+-(+ as-lends as-writes)
++as-lends
+```
+
+## race: nothing is inside what leads nowhere
+
+```diff
+-(if (and (is-ref t) (not (leads-away (ty-arg t)))) 0 (input-bit i at-inside))
++(input-bit i at-inside)
+```
+
+## race: what holds a reference has something inside
+
+```diff
+-(if (and (is-ref t) (not (leads-away (ty-arg t)))) 0 (input-bit i at-inside))
++(if (is-ref t) 0 (input-bit i at-inside))
+```
+
+## race: the first pointer is what it writes to
+
+```diff
+-(when (and (= written -1) (and (is-pointing t) (not (is-given t))))
++(when (and true (and (is-pointing t) (not (is-given t))))
+```
+
+## race: trusted code can give any fn
+
+```diff
+-(if (= lent not-given) later nobody)
++later
+```
+
+## race: a fn is looked at where it is made, too
+
+```diff
+-(enter-lambda (resolve (+ (* 4 a) is-lambda)) e later 0 not-given now-flags)
++(enter-lambda (resolve (+ (* 4 a) is-lambda)) e later 0 its-own now-flags)
+```
+
+## race: a pointer to a def can set it
+
+```diff
+-(do (note-out n r) (reach-as v r)
++(do (reach-as v r)
+```
+
+## race: C can set a def
+
+```diff
+-(while (< k arg-count) (do (note-out n (Pointer.get arg-val k)) (set! k (+ k 1))))
++()
+```
+
+## race: a pointer to a local sets no def
+
+```diff
+-(when (and noting (and (is-ref (type-of r)) (/= (Pointer.get val-reach r) 0)))
++(when (and noting (is-ref (type-of r)))
+```
+
+## race: a def that nobody points to is not set
+
+```diff
+-(when (and (Pointer.get type-out (Pointer.get sym-type a)) (= (Pointer.get global-set a) 0))
++(when (= (Pointer.get global-set a) 0)
+```
+
+## race: an atomic writes too
+
+```diff
+-(when (writes (operation m)) (note-atomic n p))
++()
+```
+
+## race: an atomic load writes nothing
+
+```diff
+-(when (writes (operation m)) (note-atomic n p))
++(note-atomic n p)
+```
+
+## race: a fn in an array captured the same memory twice
+
+```diff
+-(push code) (push 0) (push (Pointer.get maker-tangled k))
++(push code) (push 0) (push 0)
+```
+
+## race: a fn that is made after it is used
+
+```diff
+-(while (and grew (= broken-count 0)) (do (begin-again) (walk-all)))
++()
+```
+
+## race: what stays holds no reference
+
+```diff
+-(when (and (/= (bit-and how as-holds) 0) (not (is-ref t))) (check-held e g s))
++()
+```
+
+## race: what borrows nothing can stay
+
+```diff
+-t (if free -1 (uncrossed g to-stay))]
++t (uncrossed g to-stay)]
+```
+
+## race: a function hides where its result points
+
+```diff
+-(= k ev-hides) (die-hides e a)
++(= k ev-hides) ()
+```
+
+## race: a closure hides that its result is its own
+
+```diff
+-(cond (< i (Pointer.get body-caps b)) (input-bit i at-place)
++(cond (< i (Pointer.get body-caps b)) 0
+```
+
+## race: a type that fits hides nothing
+
+```diff
+-(and (is-ref x) (not (points-into t (ty-arg x)))) (input-bit i at-target)
++(is-ref x) (input-bit i at-target)
+```
+
+## race: a function can give a channel
+
+```diff
+-(is-naked (type-of v)))
+-              (note ev-gives
++true)
++              (note ev-gives
+```
+
+## race: what comes out of a channel is not the channel
+
+```diff
+-(set! coming-out (comes-out s ret (type-of (Pointer.get arg-val i))))
++()
+```
+
+## race: an atomic can write to a static for threads
+
+```diff
+-(if (= (Pointer.get ns-concurrent s) 0) (reach-anything v) (widen-reach v (for-atomics) of-program))
++(reach-anything v)
+```
+
+## race: an atomic cannot write to another static
+
+```diff
+-(if (= (Pointer.get ns-concurrent s) 0) (reach-anything v) (widen-reach v (for-atomics) of-program))
++(widen-reach v (for-atomics) of-program)
+```
+
+## race: only an atomic writes to a static for threads
+
+```diff
+-(note ev-write n (settled (Pointer.get val-reach p)) 0)
++(note ev-write n (Pointer.get val-reach p) 0)
+```
+
+## race: a static for threads that goes to a function
+
+```diff
+-(Pointer.set! goes-reach g (settled (Pointer.get val-reach v)))
++(Pointer.set! goes-reach g (Pointer.get val-reach v))
+```
+
+## race: an atomic that can also be somewhere else
+
+```diff
+-(/= (Pointer.get val-reach p) (for-atomics))
++(= (bit-and (Pointer.get val-reach p) (for-atomics)) 0)
+```
+
+## race: an entry gets a reference that others can have
+
+```diff
+-(push (if (= flags 0) 0 (from-outside b)))
++(push (if (= flags 0) 0 of-program))
+```
+
+## race: an entry gets a raw pointer for itself
+
+```diff
+-(when (borrows (Pointer.get input-type (+ (Pointer.get body-input b) i)))
++(when true
+```
+
+## race: what is not an entry gets its own
+
+```diff
+-(push (if (= flags 0) 0 (from-outside b)))
++(push (from-outside b))
 ```

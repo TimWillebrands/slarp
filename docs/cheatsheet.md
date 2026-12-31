@@ -210,6 +210,20 @@ For the rules, see [C](c.md) and [Raw memory and instructions](memory.md). For a
 | `` `(set! i (+ i 1)) `` in a macro, for the caller's `i` | `` `(set! %v (+ %v 1)) `` | A macro has its own names. Pass in what it should share |
 | `(use M)` for a file you include | `(use M)` in that file | `use` is for one file, or one `defmodule` |
 
+## All processors
+
+[Threads and lanes](concurrency.md), with `(include "threads.slarp")`. A program with a data race does not compile.
+
+| Write | For |
+| --- | --- |
+| `(Lanes.each n (fn [i] ...))` | `f` for each number, on all processors. The `fn` can only read what it captured |
+| `(Lanes.map &xs f)` | `Array.map` on all processors |
+| `(Lanes.split! &xs 64 (fn [part i] ...))` | Change an array in parts of 64 elements, each for one lane |
+| `(Lanes.sum n 64 (fn [from to] ...) (fn [a b] (+ a b)))` | A total for each part, and one of those. The same answer on any number of processors |
+| `(Thread.spawn (fn [] ...))`, `(Thread.join t)` | Work that goes on by itself. What the `fn` captured moves there |
+| `(let [mine (Channel.share &c)] (Thread.spawn (fn [] (Channel.send! &mine x))))` | A queue between threads. Each thread has its own `share` |
+| `(Lock.with! &l (fn [x] ...))` | A value that one thread at a time can use |
+
 ## Not there yet
 
 - Targets with 32-bit addresses. Slarp is tested on arm64 macOS, arm64 Linux, x86-64 Linux and x86-64 Windows, and as [WebAssembly](webassembly.md),

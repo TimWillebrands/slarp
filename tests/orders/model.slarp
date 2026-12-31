@@ -1,0 +1,395 @@
+; Runs a piece of code with threads again and again, each time with the steps of the threads in another order, until it had all
+; orders that differ from the plain one in a few places. tests/orders.slarp says what for.
+;
+; It takes the place of the atomics, of raw memory and of the system. One thread runs at a time. Before each atomic step it can
+; have to stop for another one, and a load does not have to give the newest value: any that the memory order in its name allows.
+; So a missing release or fence shows here on every processor. Two things that a real one can do are not in here: a load never sees
+; a store that did not have its turn yet, and a compare-swap that fails always saw the newest value.
+;
+; Every thread has a clock, a row of numbers: up to which step of each other thread everything has happened for it. If two threads
+; use the same plain memory, one of them writes, and neither has happened for the other, that is a data race.
+(defmodule Model
+  (concurrent check look touch!)
+  (register os-wait (Fn [(Ptr UInt32) UInt32] Int) "os_wait")
+  (register os-wake (Fn [(Ptr UInt32) Int] Unit) "os_wake")
+  (register os-thread (Fn [(Ptr Int)] Int) "os_thread")
+
+  (def most 5) ; threads
+  (def now 0)  ; the one that runs
+  (def threads 0)
+  (def ready 1) (def asleep 2) (def joining 3) (def done 4)
+  (def state (static Int 5))
+  (def reason (static Int 5)) ; the address where it sleeps, or the thread that it waits for
+  (def record-of (static Int 5))
+  (def clocks (static Int 25))
+  (def pending (static Int 25)) ; what relaxed loads could have learned: a fence makes that count
+  (def fenced (static Int 25))  ; the clock at the last fence that releases: a relaxed store passes that on
+  (def agreed (static Int 5))   ; the clock that all seq fences share
+
+  ; ---------------------------------------------------------- what to do next: the path through all runs
+
+  (def budget 0)  ; how often a run can choose something else than the plain thing
+  (def spent 0)
+  (def chosen (static Int 20000))
+  (def options (static Int 20000))
+  (def length 0)
+  (def step 0)
+  (def runs 0)
+
+  ; What this has done, for whoever has to find out what went wrong.
+  (def log-size 0)
+  (def log-what (static (Ptr Byte) 20000))
+  (def log-numbers (static Int 60000))
+  (defn log [what a b]
+    (do (when (= log-size 20000) (fail "this goes on forever"))
+        (Pointer.set! log-what log-size what)
+        (Pointer.set! log-numbers (* 3 log-size) now)
+        (Pointer.set! log-numbers (+ (* 3 log-size) 1) a)
+        (Pointer.set! log-numbers (+ (* 3 log-size) 2) b)
+        (set! log-size (+ log-size 1))))
+  (def loud false)
+  (defn fail [why]
+    (do (println why)
+        (when loud
+          (let [i (Int.max 0 (- log-size 120))]
+            (while (< i log-size)
+              (do (println-show &(str (Pointer.get log-numbers (* 3 i)) ": " (Pointer.get log-what i) " " (mod (Pointer.get log-numbers (+ (* 3 i) 1)) 1000000)
+                                      " " (Pointer.get log-numbers (+ (* 3 i) 2))))
+                  (set! i (+ i 1))))))
+        (exit 1)))
+  (sig check (Fn [Bool (Ptr Byte)] Unit))
+  (defn check [ok why] (when (not ok) (fail why)))
+
+  ; One of 0 up to n. 0 is the plain thing, and only that is free if cost is 1.
+  (sig choose (Fn [Int Int] Int))
+  (defn choose [n cost]
+    (if (or (<= n 1) (and (= cost 1) (= spent budget)))
+      0
+      (do (when (= step length)
+            (do (Pointer.set! chosen step 0) (Pointer.set! options step n) (set! length (+ length 1))))
+          (check (= (Pointer.get options step) n) "the same choices gave something else")
+          (let [c (Pointer.get chosen step)]
+            (do (set! step (+ step 1))
+                (when (> c 0) (set! spent (+ spent cost)))
+                c)))))
+
+  ; The path after this one, or false if this was the last.
+  (defn next-path []
+    (do (while (and (> length 0) (= (+ (Pointer.get chosen (- length 1)) 1) (Pointer.get options (- length 1)))) (set! length (- length 1)))
+        (when (> length 0) (Pointer.set! chosen (- length 1) (+ (Pointer.get chosen (- length 1)) 1)))
+        (> length 0)))
+
+  ; ---------------------------------------------------------- clocks
+
+  (defn row [table t] (Pointer.add table (* t most)))
+  (defn clear [to] (let [i 0] (while (< i most) (do (Pointer.set! to i 0) (set! i (+ i 1))))))
+  (defn copy [to from] (let [i 0] (while (< i most) (do (Pointer.set! to i (Pointer.get from i)) (set! i (+ i 1))))))
+  (defn learn [to from] (let [i 0] (while (< i most) (do (Pointer.set! to i (Int.max (Pointer.get to i) (Pointer.get from i))) (set! i (+ i 1))))))
+  (defn mine [] (row clocks now))
+  (defn time [] (Pointer.get (mine) now))
+  (defn tick [] (Pointer.set! (mine) now (+ (time) 1)))
+  (sig happened (Fn [Int Int] Bool))
+  (defn happened [thread at] (<= at (Pointer.get (mine) thread)))
+
+  ; ---------------------------------------------------------- taking turns
+
+  (def batons (static UInt32 160)) ; 1 for whose turn it is, far from each other
+  (defn baton [t] (Pointer.add batons (* t 32)))
+  (defn my-turn [me]
+    (let [b (baton me) tries 0]
+      (do (while (= (Pointer.load-acquire b) 0u32) (if (< tries 3000) (set! tries (+ tries 1)) (do (os-wait b 0u32) ())))
+          (Pointer.store-relaxed! b 0u32))))
+  (defn give-turn [t] (do (set! now t) (Pointer.store-release! (baton t) 1u32) (os-wake (baton t) 0)))
+  (defn go [t] (let [me now] (when (/= t me) (do (give-turn t) (my-turn me)))))
+
+  (defn others [] (let [t 0 n 0] (do (while (< t threads) (do (when (and (/= t now) (= (Pointer.get state t) ready)) (set! n (+ n 1))) (set! t (+ t 1)))) n)))
+  (defn other [i] (let [t 0 n i found -1] (do (while (< found 0) (do (when (and (/= t now) (= (Pointer.get state t) ready)) (do (when (= n 0) (set! found t)) (set! n (- n 1)))) (set! t (+ t 1)))) found)))
+  ; Another one can go first here.
+  (defn gate [] (let [c (choose (+ (others) 1) 1)] (do (when (> c 0) (go (other (- c 1)))) (tick))))
+  ; This one cannot go on.
+  (defn next-one [] (let [n (others)] (do (when (= n 0) (fail "every thread waits, and nobody will wake them")) (other (choose n 0)))))
+  (defn stop [how why] (do (Pointer.set! state now how) (Pointer.set! reason now why) (go (next-one))))
+
+  ; ---------------------------------------------------------- memory
+
+  ; What was asked for with alloc. It only goes at the end of a run, so using it too late shows.
+  (def blocks 0)
+  (def block-at (static Int 1000))
+  (def block-size (static Int 1000))
+  (def block-gone (static Bool 1000))
+  (defn block-of [at]
+    (let [i 0 found -1]
+      (do (while (and (< i blocks) (< found 0))
+            (do (when (and (>= at (Pointer.get block-at i)) (< at (+ (Pointer.get block-at i) (Pointer.get block-size i)))) (set! found i)) (set! i (+ i 1))))
+          found)))
+
+  ; Each address that somebody used. Its last write in the plain way, the last such read of each thread, and what atomic stores there were
+  ; since, the newest first.
+  (def places 0)
+  (def place-at (static Int 4000))
+  (def writer (static Int 4000))
+  (def written (static Int 4000))
+  (def newest (static Int 4000))
+  (def reads (static Int 20000))
+  (def stores 1)
+  (def before (static Int 20000))
+  (def value (static Int 20000))
+  (def by (static Int 20000))
+  (def since (static Int 20000))
+  (def is-seq (static Bool 20000))
+  (def passes-on (static Int 100000)) ; the clock that whoever loads this with acquire learns
+  (def seen (static Int 100000))      ; when each thread saw it first
+
+  (defn place-of [at]
+    (let [i (- places 1) block (block-of at)]
+      (do (when (and (>= block 0) (Pointer.get block-gone block)) (fail "this memory was given back already"))
+          (while (and (>= i 0) (/= (Pointer.get place-at i) at)) (set! i (- i 1)))
+          (when (< i 0)
+            (do (check (and (< places 4000) (< stores 19990)) "this goes on forever")
+                (set! i places)
+                (set! places (+ places 1))
+                (Pointer.set! place-at i at)
+                (Pointer.set! writer i 0)
+                (Pointer.set! written i 0)
+                (Pointer.set! newest i 0)
+                (clear (row reads i))))
+          i)))
+
+  (defn all-happened [table] (let [t 0 ok true] (do (while (< t most) (do (when (not (happened t (Pointer.get table t))) (set! ok false)) (set! t (+ t 1)))) ok)))
+  (defn race [] (fail "a data race"))
+
+  (defn touch [at writes]
+    (let [i (place-of at) s (Pointer.get newest i)]
+      (do (when (not (happened (Pointer.get writer i) (Pointer.get written i))) (race))
+          (when (and writes (not (all-happened (row reads i)))) (race))
+          (while (/= s 0)
+            (do (when (not (happened (Pointer.get by s) (Pointer.get since s))) (race))
+                (when (and writes (not (all-happened (row seen s)))) (race))
+                (set! s (Pointer.get before s))))
+          (if writes
+            (do (Pointer.set! writer i now) (Pointer.set! written i (time)) (Pointer.set! newest i 0) (clear (row reads i)))
+            (Pointer.set! (row reads i) now (time))))))
+  (defn touch-at [p writes] (do (tick) (touch (Pointer.address p) writes)))
+
+  (defn read [p i] (do (touch-at (Pointer.add p i) false) (Pointer.get p i)))
+  (defn write! [p i x] (do (touch-at (Pointer.add p i) true) (Pointer.set! p i x)))
+  (defn take-out! [p i] (do (touch-at (Pointer.add p i) true) (Pointer.take p i)))
+  (defn put-in! [p i x] (do (touch-at (Pointer.add p i) true) (Pointer.put! p i x)))
+  (defn borrow [p] (do (touch-at p false) (Pointer.ref p)))
+  ; What the fn that gets a reference does with it.
+  (defn look [r] (touch-at (Pointer.to r) false))
+  (defn touch! [r] (touch-at (Pointer.to r) true))
+
+  (defn new [size]
+    (let [p (alloc size)]
+      (do (check (< blocks 1000) "this goes on forever")
+          (Pointer.set! block-at blocks (Pointer.address p))
+          (Pointer.set! block-size blocks size)
+          (Pointer.set! block-gone blocks false)
+          (set! blocks (+ blocks 1))
+          p)))
+  (defn free [p]
+    (let [at (Pointer.address p) block (block-of at) i 0]
+      (do (tick)
+          (log "free" at 0)
+          (check (and (>= block 0) (= (Pointer.get block-at block) at)) "nobody gave out this memory")
+          (while (< i places)
+            (do (when (= (block-of (Pointer.get place-at i)) block) (touch (Pointer.get place-at i) true)) (set! i (+ i 1))))
+          (Pointer.set! block-gone block true))))
+
+  ; ---------------------------------------------------------- atomics
+
+  (def acquire 1) (def release 2) (def seq 4)
+  (defn has [order what] (/= (bit-and order what) 0))
+  (def scratch (static Int 1))
+  (defn number [p] (if (= (- (Pointer.address (Pointer.add p 1)) (Pointer.address p)) 8)
+                     (Pointer.get (Pointer.at Int (Pointer.address p)) 0)
+                     (cast Int (Pointer.get (Pointer.at UInt32 (Pointer.address p)) 0))))
+  (sig number-of (Fn [a] Int))
+  (defn number-of [x] (let [box x] (number (Pointer.to &box))))
+  (sig as (Fn [(Ptr a) Int] a))
+  (defn as [p n] (do (Pointer.set! scratch 0 n) (Pointer.get (Pointer.at a (Pointer.address scratch)) 0)))
+
+  (defn add-store [i x order]
+    (let [s stores]
+      (do (set! stores (+ stores 1))
+          (Pointer.set! before s (Pointer.get newest i))
+          (Pointer.set! newest i s)
+          (Pointer.set! value s x)
+          (Pointer.set! by s now)
+          (Pointer.set! since s (time))
+          (Pointer.set! is-seq s (has order seq))
+          (copy (row passes-on s) (row (if (has order release) clocks fenced) now))
+          (clear (row seen s))
+          s)))
+
+  ; The place of an atomic step. What was there before the first one is a store too, and so is what somebody put there unseen: that is
+  ; a local whose place on the stack was something else before.
+  (defn atomic-place [p writes]
+    (let [i (place-of (Pointer.address p)) x (number p)]
+      (do (when (not (happened (Pointer.get writer i) (Pointer.get written i))) (race))
+          (when (and writes (not (all-happened (row reads i)))) (race))
+          (when (or (= (Pointer.get newest i) 0) (/= (Pointer.get value (Pointer.get newest i)) x))
+            (do (Pointer.set! newest i 0)
+                (let [s (add-store i x 0)]
+                  (do (Pointer.set! by s (Pointer.get writer i)) (Pointer.set! since s (Pointer.get written i)) (clear (row passes-on s))))))
+          i)))
+  (defn see [s order]
+    (do (when (= (Pointer.get (row seen s) now) 0) (Pointer.set! (row seen s) now (time)))
+        (learn (if (has order acquire) (mine) (row pending now)) (row passes-on s))
+        (learn (row pending now) (row passes-on s))
+        (Pointer.get value s)))
+
+  ; Is a load too late for what came before s? It is if s, or that somebody saw s, has happened.
+  (defn is-known [s order]
+    (let [t 0 known (or (happened (Pointer.get by s) (Pointer.get since s)) (and (has order seq) (Pointer.get is-seq s)))]
+      (do (while (< t most)
+            (do (when (and (> (Pointer.get (row seen s) t) 0) (happened t (Pointer.get (row seen s) t))) (set! known true)) (set! t (+ t 1))))
+          known)))
+  (defn load [p order]
+    (do (gate)
+        (let [i (atomic-place p false) s (Pointer.get newest i) n 1 back 0]
+          (do (while (and (not (is-known s order)) (/= (Pointer.get before s) 0)) (do (set! s (Pointer.get before s)) (set! n (+ n 1))))
+              (set! s (Pointer.get newest i))
+              (set! back (choose n 1))
+              (while (> back 0) (do (set! s (Pointer.get before s)) (set! back (- back 1))))
+              (log "load" (Pointer.address p) (Pointer.get value s))
+              (as p (see s order))))))
+  (defn store [p x order]
+    (do (gate)
+        (let [i (atomic-place p true)]
+          (do (log "store" (Pointer.address p) (number-of x)) (add-store i (number-of x) order) (Pointer.set! p 0 x)))))
+
+  ; What reads and writes in one step always gets the newest value.
+  (defn change [p x order]
+    (let [i (atomic-place p true) old (Pointer.get newest i) was (see old order) s (add-store i (number-of x) order)]
+      (do (learn (row passes-on s) (row passes-on old)) (log "change" (Pointer.address p) (number-of x)) (Pointer.set! p 0 x) (as p was))))
+  (defn add [p x order] (do (gate) (change p (+ (Pointer.get p 0) x) order)))
+  (defn put-bits [p x order] (do (gate) (change p (bit-or (Pointer.get p 0) x) order)))
+  (defn swap [p x order] (do (gate) (change p x order)))
+  (defn compare-swap [p old x order]
+    (do (gate) (if (= (Pointer.get p 0) old) (change p x order) (as p (see (Pointer.get newest (atomic-place p false)) order)))))
+  (defn fence [order]
+    (do (gate)
+        (when (has order acquire) (learn (mine) (row pending now)))
+        (when (has order seq) (do (learn (mine) agreed) (copy agreed (mine))))
+        (when (has order release) (copy (row fenced now) (mine)))
+        (log "fence" 0 0)))
+
+  (defn load-relaxed [p] (load p 0))
+  (defn load-acquire [p] (load p 1))
+  (defn load-seq [p] (load p 5))
+  (defn store-relaxed! [p x] (store p x 0))
+  (defn store-release! [p x] (store p x 2))
+  (defn store-seq! [p x] (store p x 6))
+  (defn add-relaxed! [p x] (add p x 0))
+  (defn add-acquire! [p x] (add p x 1))
+  (defn add-release! [p x] (add p x 2))
+  (defn add-acq-rel! [p x] (add p x 3))
+  (defn add-seq! [p x] (add p x 7))
+  (defn or-relaxed! [p x] (put-bits p x 0))
+  (defn or-release! [p x] (put-bits p x 2))
+  (defn swap-relaxed! [p x] (swap p x 0))
+  (defn swap-acquire! [p x] (swap p x 1))
+  (defn swap-release! [p x] (swap p x 2))
+  (defn swap-acq-rel! [p x] (swap p x 3))
+  (defn swap-seq! [p x] (swap p x 7))
+  (defn compare-swap-relaxed! [p old x] (compare-swap p old x 0))
+  (defn compare-swap-acquire! [p old x] (compare-swap p old x 1))
+  (defn compare-swap-acq-rel! [p old x] (compare-swap p old x 3))
+  (defn compare-swap-seq! [p old x] (compare-swap p old x 7))
+  (defn fence-acquire [] (fence 1))
+  (defn fence-seq [] (fence 7))
+
+  ; ---------------------------------------------------------- the system
+
+  (sig wait (Fn [(Ptr UInt32) UInt32] Int))
+  (defn wait [p seen-there]
+    (do (gate)
+        (place-of (Pointer.address p))
+        (log "wait" (Pointer.address p) (cast Int seen-there))
+        ; it can also come back for no reason
+        (when (and (= (Pointer.get p 0) seen-there) (= (choose 2 1) 0)) (stop asleep (Pointer.address p)))
+        0))
+  (sig wake (Fn [(Ptr UInt32) Int] Unit))
+  (defn wake [p all]
+    (do (gate)
+        (place-of (Pointer.address p))
+        (log "wake" (Pointer.address p) all)
+        (let [t 0 n 0 at (Pointer.address p) one 0]
+          (do (while (< t threads) (do (when (and (= (Pointer.get state t) asleep) (= (Pointer.get reason t) at)) (set! n (+ n 1))) (set! t (+ t 1))))
+              (set! one (if (/= all 0) -1 (choose n 0)))
+              (set! t 0)
+              (set! n 0)
+              (while (< t threads)
+                (do (when (and (= (Pointer.get state t) asleep) (= (Pointer.get reason t) at))
+                      (do (when (or (= one -1) (= one n)) (Pointer.set! state t ready)) (set! n (+ n 1))))
+                    (set! t (+ t 1))))))))
+
+  (def workers 1) ; threads of the system. They stay for the next run
+  (def worker-records (static Int 50))
+  (sig worker (Fn [Int] Unit))
+  (defn worker [t]
+    (while true
+      (do (my-turn t)
+          (let [record (Pointer.at Int (Pointer.get record-of t))]
+            (Pointer.call (Fn [Int] Unit) (Pointer.at Byte (Pointer.get record 0)) (Pointer.get record 1)))
+          (tick)
+          (let [u 0]
+            (while (< u threads)
+              (do (when (and (= (Pointer.get state u) joining) (= (Pointer.get reason u) t)) (Pointer.set! state u ready)) (set! u (+ u 1)))))
+          (Pointer.set! state t done)
+          (give-turn (next-one)))))
+  (export worker "model_worker")
+
+  (sig thread (Fn [(Ptr Int)] Int))
+  (defn thread [record]
+    (let [t threads]
+      (do (check (< t most) "too many threads for this")
+          (tick)
+          (log "thread" t 0)
+          (set! threads (+ threads 1))
+          (copy (row clocks t) (mine))
+          (Pointer.set! (row clocks t) t 1)
+          (clear (row pending t))
+          (clear (row fenced t))
+          (Pointer.set! record-of t (Pointer.address record))
+          (Pointer.set! state t ready)
+          (when (= t workers)
+            (let [r (Pointer.add worker-records (* t 10))]
+              (do (Pointer.set! r 0 (Pointer.address (Pointer.of worker)))
+                  (Pointer.set! r 1 t)
+                  (check (= (os-thread r) 0) "no thread")
+                  (set! workers (+ workers 1)))))
+          0)))
+  (sig join (Fn [(Ptr Int)] Unit))
+  (defn join [record]
+    (let [t (- threads 1)]
+      (do (gate)
+          (while (/= (Pointer.get record-of t) (Pointer.address record)) (set! t (- t 1)))
+          (log "join" t 0)
+          (when (/= (Pointer.get state t) done) (stop joining t))
+          (learn (mine) (row clocks t)))))
+
+  ; ---------------------------------------------------------- all runs
+
+  (defn begin []
+    (let [t 0]
+      (do (while (< t most) (do (clear (row clocks t)) (clear (row pending t)) (clear (row fenced t)) (Pointer.set! state t 0) (set! t (+ t 1))))
+          (clear agreed)
+          (Pointer.set! state 0 ready)
+          (set! now 0) (set! threads 1) (set! places 0) (set! stores 1) (set! blocks 0)
+          (set! step 0) (set! spent 0) (set! log-size 0))))
+  (defn end []
+    (let [i 0]
+      (do (while (< i blocks)
+            (do (check (Pointer.get block-gone i) "memory that nobody gave back")
+                (dealloc (Pointer.at Byte (Pointer.get block-at i)))
+                (set! i (+ i 1)))))))
+
+  ; f in every order that differs from the plain one in at most n places.
+  (sig every (Fn [Int (Fn [] Unit)] Unit))
+  (defn every [n f]
+    (let [more true]
+      (do (set! budget n) (set! length 0) (set! runs 0)
+          (while more (do (begin) (f) (end) (set! runs (+ runs 1)) (set! more (next-path))))))))

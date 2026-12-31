@@ -1,8 +1,8 @@
 ; Code for expressions: checks types and ownership, and writes the IR.
 (defmodule Gen.Expressions
   (use Tables Output Diagnostics Broken Nodes Numbers Types Infer.Errors Infer.Expressions Instructions
-       Scope Ownership Drops Lifetimes Facts Near Arrays Data Forms Closures Instances Verdict Vectors)
-  (private gen-string gen-symbol gen-copy gen-discard gen-loop shift-count die-fixed gen-scalar-arith
+       Scope Ownership Drops Lifetimes Facts Near Arrays Data Forms Closures Instances Verdict Vectors Reach)
+  (private check-moved gen-string gen-symbol gen-copy gen-discard gen-loop shift-count die-fixed gen-scalar-arith
            check-older)
 
   ; gen returns a value id. Arguments `a` are the first argument node.
@@ -44,8 +44,8 @@
       (cond (sym-is s "true") (emit-const t-bool 1)
             (sym-is s "false") (emit-const t-bool 0)
             (>= e 0) (if (Pointer.get env-slot e) (gen-local n e) (Pointer.get env-val e))
-            (= k g-var) (emit-load (emit-address s t) t)
-            (= k g-static) (emit-address s t)
+            (= k g-var) (do (note-global ev-read n s) (emit-load (emit-address s t) t))
+            (= k g-static) (let [v (emit-address s t)] (do (note-global ev-static n s) (reach-static v s) v))
             (= k g-fn) (gen-fn-value n s)
             (do (die-unknown n "unbound symbol" s to-use) 0))))
 
@@ -64,6 +64,7 @@
                 (widen-borrow v (Pointer.get env-lo e) (Pointer.get env-hi e))
                 (when (is-ref t)
                   (widen-inner v (Pointer.get env-in-lo e) (Pointer.get env-in-hi e)))
+                (reach-local v e)
                 v)))))
 
   ; &x: borrow a variable, or a temporary that lives until the end of the scope.
@@ -72,7 +73,8 @@
     (let [e (if (= (kind x) k-sym) (lookup (value x)) -1)]
       (cond (and (= (kind x) k-sym)
                  (and (< e 0) (= (Pointer.get sym-kind (value x)) g-var)))
-            (emit-address (value x) (make-type ty-ref (Pointer.get sym-type (value x))))
+            (let [v (emit-address (value x) (make-type ty-ref (Pointer.get sym-type (value x))))]
+              (do (note-address n (value x)) (reach-anything v) v))
             (and (>= e 0) (Pointer.get env-slot e))
             (do (check-unmoved e n)
                 (emit-ref n (Pointer.get env-val e) (Pointer.get env-type e) e))
@@ -90,6 +92,7 @@
         (let [v (emit-retype p (make-type ty-ref t))]
           (do (widen-borrow v e e)
               (widen-inner v (Pointer.get env-lo e) (Pointer.get env-hi e))
+              (reach-place v e)
               v))))
 
   (sig gen-copy (Fn [Int Int] Int))
@@ -98,7 +101,11 @@
       (do (when (not (is-ref (type-of r)))
             (die-part n "expected a reference, got " (type-of r) x ty-ref))
           (note-copy (ty-arg (type-of r)) (line-of n))
-          (let [v (emit-copy r (ty-arg (type-of r)))] (do (absorb-inner v r) v)))))
+          (let [v (emit-copy r (ty-arg (type-of r)))]
+            (do (when (managed (type-of v)) (note-alloc n))
+                (absorb-inner v r)
+                (is-code v (Pointer.get val-code r))
+                v)))))
 
   (sig gen-the (Fn [Int Int] Int))
   (defn gen-the [n a]
@@ -157,7 +164,7 @@
         (if (= s 0)
           0
           (let [v (emit-load s (type-of x))]
-            (do (borrow-from v x) (borrow-from v y) v)))))
+            (do (borrow-from v x) (borrow-from v y) (is-either v x y) v)))))
 
   ; The value that a = test, value, ..., default gives if the first test holds.
   (sig first-value (Fn [Int] Int))
@@ -194,7 +201,7 @@
   (sig gen-while (Fn [Int Int] Int))
   (defn gen-while [n a]
     (let [borrowed (borrow-sum) body-mark body-len out-mark out-len vals val-count
-          strs str-count lambdas lambda-count names lambda-names caps cap-count]
+          strs str-count lambdas lambda-count names lambda-names caps cap-count events event-count goes goes-count]
       (do (gen-loop n a)
           (when (/= (borrow-sum) borrowed)
             (do (set! body-len body-mark)
@@ -204,6 +211,8 @@
                 (set! lambda-count lambdas)
                 (set! lambda-names names)
                 (set! cap-count caps)
+                (set! event-count events)
+                (set! goes-count goes)
                 (gen-while n a)
                 ()))
           0)))
@@ -267,12 +276,14 @@
                     (check-older e v n)
                     (widen-local e v)
                     (source-at e (next name) (Pointer.get val-lo v) (Pointer.get val-hi v))
+                    (set! drop-reach (bit-or (Pointer.get env-reach e) (Pointer.get env-inside e)))
                     (emit-drop (Pointer.get env-val e) (type-of v))
                     (emit-store v (Pointer.get env-val e))
                     (Pointer.set! env-kept e false)
                     (Pointer.set! env-moved e false))
                 (and (< e 0) (= (Pointer.get sym-kind s) g-var))
                 (do (expect v t n (next name))
+                    (note-global ev-set n s)
                     (emit-store v (emit-address s t)))
                 (die-fixed n s e))
           0))))
@@ -455,7 +466,7 @@
     (let [p (gen a) i (gen (next a)) t (type-of p)]
       (do (when (/= (ty-kind t) ty-ptr) (die-part n "expected a pointer, got " t a ty-ptr))
           (expect i t-int n (next a))
-          (emit-element p i (ty-arg t) t))))
+          (let [v (emit-element p i (ty-arg t) t)] (do (reach-as v p) v)))))
 
   ; The address in a pointer, as a number.
   (sig gen-address (Fn [Int Int] Int))
@@ -465,6 +476,7 @@
             (die-part n "expected a pointer, got " (type-of p) a ty-ptr))
           (set! v (fresh t-int))
           (emit "ptrtoint ") (emit-val p) (emit " : ptr to i64\n")
+          (reach-address v p)
           v)))
 
   ; A reference is a pointer that somebody looks after. This one nobody does.
@@ -472,7 +484,16 @@
   (defn gen-to-pointer [n a]
     (let [r (gen a) t (type-of r)]
       (do (when (not (is-ref t)) (die-part n "expected a reference, got " t a ty-ref))
-          (emit-retype r (make-type ty-ptr (ty-arg t))))))
+          (let [v (emit-retype r (make-type ty-ptr (ty-arg t)))] (do (note-out n r) (reach-as v r) (is-code v (Pointer.get val-code r)) v)))))
+
+  ; The other way round: from here on somebody looks after it, and that is who wrote this. It borrows from
+  ; nothing, as nobody knows from what.
+  (sig gen-to-reference (Fn [Int Int] Int))
+  (defn gen-to-reference [n a]
+    (let [p (gen a) t (type-of p)]
+      (do (when (/= (ty-kind t) ty-ptr) (die-part n "expected a pointer, got " t a ty-ptr))
+          (when (is-ref (ty-arg t)) (die-use n "cannot borrow a reference"))
+          (let [v (emit-retype p (make-type ty-ref (ty-arg t)))] (do (reach-as v p) (is-code v (Pointer.get val-code p)) v)))))
 
   ; a = what is there, address. A pointer to that address, whatever is there.
   (sig gen-pointer-at (Fn [Int Int] Int))
@@ -480,6 +501,10 @@
     (let [t (make-type ty-ptr (parse-pointee a)) i (gen-as (next a) t-int n)
           v (fresh t)]
       (do (emit "inttoptr ") (emit-val i) (emit " : i64 to ptr\n")
+          ; the address of another pointer, right there: the same memory, seen as something else
+          (if (and (= (kind (next a)) k-list) (node-is (value (next a)) "Pointer.address"))
+            (reach-as v i)
+            (do (when (not (and (= (kind (next a)) k-int) (= (value (next a)) 0))) (note-raw n 1)) (reach-anything v)))
           v)))
 
   ; Raw memory has no owner, so managed values cannot go through it. Nor can what
@@ -492,12 +517,32 @@
   (sig gen-pointer-get (Fn [Int Int Bool] Int))
   (defn gen-pointer-get [n a volatile]
     (let [p (gen-offset n a) t (ty-arg (type-of p))]
-      (do (check-raw n t) (if volatile (emit-load-volatile p t) (emit-load p t)))))
+      (do (check-raw n t)
+          (let [v (if volatile (emit-load-volatile p t) (emit-load p t))] (do (reach-inside v p) v)))))
+
+  ; Pointer.take and Pointer.put!: what is in raw memory gets an owner, and what has one goes there. Nothing is
+  ; dropped, and nothing else says that the place is empty after a take. A function can go there too, so whoever
+  ; does this has to see to it that it borrows from nothing that ends first: see Races.
+  (sig check-moved (Fn [Int Int] Unit))
+  (defn check-moved [n t]
+    (when (holds-reference t) (die-type-in n "holds a reference, cannot be used here: " t)))
+
+  (sig gen-take (Fn [Int Int] Int))
+  (defn gen-take [n a]
+    (let [p (gen-offset n a) t (ty-arg (type-of p))]
+      (do (check-moved n t) (let [v (emit-load p t)] (do (reach-inside v p) v)))))
+
+  (sig gen-put (Fn [Int Int] Int))
+  (defn gen-put [n a]
+    (let [p (gen-offset n a) t (ty-arg (type-of p))]
+      (do (check-moved n t)
+          (let [v (gen-as (next (next a)) t n)] (do (note-write n p) (emit-store v p)))
+          0)))
 
   (sig gen-pointer-set (Fn [Int Int Bool] Int))
   (defn gen-pointer-set [n a volatile]
     (let [p (gen-offset n a) t (ty-arg (type-of p))]
       (do (check-raw n t)
           (let [v (gen-as (next (next a)) t n)]
-            (if volatile (emit-store-volatile v p) (emit-store v p)))
+            (do (note-write n p) (if volatile (emit-store-volatile v p) (emit-store v p))))
           0))))

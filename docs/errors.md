@@ -217,6 +217,28 @@ wrong type gives `expected (Fn [(Ref T)] Unit), got`.
 | `already has a drop function` | A type can have only one | |
 | `drop function outside the module or file of its type` | Only the module or file that defines a type can give it a drop function | Put your own struct around it |
 
+## Threads and lanes
+
+[Threads and lanes](concurrency.md) explains the rules. An error in a function that a lane or a thread calls has the place where it is written in
+that function, and below it which calls lead there and where the lanes or the thread start.
+
+| Message | Cause | Fix |
+| --- | --- | --- |
+| `data race: X is shared, and written here` | An `fn` that runs on lanes changes something that it captured, or something that the function around it lends it only to read. All lanes have that | `Lanes.split!` gives each lane a part of its own, and `Lanes.sum` makes a total. What all lanes change goes in a `Lock` or an `AtomicInt` |
+| `data race: others can use this memory, and it is written here` | The same, through a raw pointer or a value that came out of a function | Give each thread memory of its own, or say `(concurrent f)` of the function if it takes care of this |
+| `data race: X is shared by the whole program, and written here` | A lane or a thread does `set!` of a global | An `AtomicInt` or a `Lock`, or let the `fn` give what it found |
+| `data race: X is shared by the whole program, and read here` | A thread reads a global that something in the program changes with `set!` or through its address | Read it before the thread starts, and let the `fn` capture what it was |
+| `data race: X is shared by the whole program, and used here` | A thread uses a `static` | `(concurrent X)` of the `static`, if all that uses it is atomic or behind a lock |
+| `data race: this gives a pointer to memory that others can use` | A function that a lane calls gives a raw pointer into something shared, and nobody knows what happens with that | Use it where it is, or say `(concurrent f)` of the function |
+| `data race: what is split here is used in another way too` | An array goes to `Lanes.split!`, and its `fn` captures the same array, or it is split twice in one call | Use only the part that the `fn` gets. Of a struct, take the other field out before: `(let [ys (Name.ys &x)] ...)` |
+| `cannot go to another thread` | A raw pointer, a reference that a thread would keep, or a type with a drop function of its own | Move the value itself or a copy. For your own type, `(concurrent T)` says that it can |
+| `not known to be safe on several threads` | A lane or a thread calls a C function, runs `asm` or `Pointer.call`, or uses an allocator of your own. Or a thread makes a pointer of a number with `Pointer.at` | `(concurrent f)` of the function that does it, if several threads can do that at once |
+| `an interrupt cannot wait` | Something that an `(interrupt f)` calls can wait for a lock, print, or make or free memory | Put what is to be done in a `Ring` or an `AtomicInt`, and do it elsewhere |
+| `a function that captured a reference cannot stay here` | An `fn` goes into a `Cell`, a `List` or something else that [`holds`](concurrency.md#what-the-compiler-believes) it, and nobody knows for how long | Let the `fn` capture the value itself, or a copy: `@x` |
+| `the type of this function hides that the result points into` | It gives a reference that it made with `Pointer.ref`, of something that its type does not name. So whoever calls it cannot see what must stay | Let it take an `fn`, and call that with the reference |
+| `what this fn gives can hold a reference` | The `fn` that `Lock.with!` or `Shared.with` calls gives a reference to what is inside, or a value that can hold one | Give a copy: `@x` |
+| `expected a name, or (word name ...) with lanes, looks, thread, shows, lends, keeps, holds, writes, entry, interrupt or anywhere` | Something else in `(concurrent ...)` | [What the compiler believes](concurrency.md#what-the-compiler-believes) lists the words |
+
 ## Names and forms
 
 | Message | Cause | Fix |
@@ -228,6 +250,7 @@ wrong type gives `expected (Fn [(Ref T)] Unit), got`.
 | `cannot set!` | A parameter, reference, captured value, function or `static` | Bind a new local with `let` |
 | `wrong number of arguments` | Often a body with two expressions, or `(+ 1 2 3)`. Also for a macro | `do`, or nest |
 | `replace! needs a field or an element of a local` | A whole local, a parameter that is a reference, a temporary, or a function of your own in between | `set!` for a whole local. Else [write out the way to the place](ownership.md#take-something-out): `(Array.nth (Point.ys &p) 0)` |
+| `an atomic is an Int, UInt64, Int32 or UInt32` | A [`Pointer.add-seq!`](memory.md#atomics) or another atomic on a `Bool`, a smaller number, a float or a struct | One of these four, with `1` for `true` |
 | `asm needs its text in quotes` | Not a string after `asm` | A macro can make the string |
 | `bad asm constraints` | The second string is empty, or not [one output, then inputs, then clobbers](memory.md#instructions), with commas and no spaces. `*` and `!` cannot be in it | |
 | `cond needs a default` | An even number of parts | Add a last expression |

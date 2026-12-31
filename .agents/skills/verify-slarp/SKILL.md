@@ -89,6 +89,9 @@ The tests are programs in `tests/`, and what they check is mostly data.
   in `tests/assembler-x64.txt`, with its bytes.
 - The contents of the file of a shared library: `tests/libraries.slarp`, which reads the one for each system. `tests/outside.slarp` loads the one for this system.
 - An example in `docs/` with `asm` in it: start it with `; on aarch64` or `; on x86-64`, and give one for each. Only the one for this processor runs.
+- Something in `std/threads.slarp`: a small program with two or three threads in `tests/orders/runs.slarp`, that `tests/orders.slarp` runs in every
+  order of its steps, and a way to break the library in `all-broken` of that file, that the program has to notice. `./slarp tests/orders.slarp loud WORD`
+  runs one, and says what each thread did if something is wrong. What it does with real threads goes in `tests/threads.slarp` or `tests/lanes.slarp`.
 - Something about SlarpOS: a session in `slarpos/tests/`, exactly as you would see it. The top of `slarpos/test.slarp` says how.
 
 A new checker rule also needs an entry in `tests/mutants.md` that removes the rule. If the model covers that part of the language, change `check` in
@@ -118,8 +121,10 @@ A new checker rule also needs an entry in `tests/mutants.md` that removes the ru
 ## Know what is covered
 
 `formal/Slarp/Sound.lean` proves `program_safe` about the model, not about the compiler. `tests/conformance.slarp` compares the two on random programs. That is testing.
+`formal/Slarp/Lanes.lean` proves `no_data_race` and `same_answer` about another model, with threads. No random programs compare that one with
+`src/compiler/races.slarp`. When you change a rule there, change `check` in that file too, and its examples. `docs/ownership.md#is-it-true` says what it leaves out.
 
-The model has `Int`, `Bool`, `(Array Int)`, `Intx2`, references to them, locals, temporaries, `let`, `do`, `if`, `while`, `set!`, `@`, `&`, `+`, `<`,
+The model of `Sound.lean` has `Int`, `Bool`, `(Array Int)`, `Intx2`, references to them, locals, temporaries, `let`, `do`, `if`, `while`, `set!`, `@`, `&`, `+`, `<`,
 `Array.length`, `Array.nth`, `Array.push-back`, `Intx2.splat`, `Intx2.load` and `Intx2.sum`.
 
 It does not have the rest, so `./nob.slarp lean` says nothing about numeric types other than `Int`, all other vectors and their operations, such as

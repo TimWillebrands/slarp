@@ -1,0 +1,67 @@
+; What the compiler does not accept in the kernel, now that several cores run it: ./slarp test slarpos/tests/rules-test.slarp
+;
+; Each of these is a small program around the whole kernel, for `slarp check`. Next to what is refused is what looks like it and is right, as a
+; rule that refuses everything would pass too.
+(include "std.slarp")
+(include "process.slarp")
+
+(sig write (Fn [(Ptr Byte) (Array Byte)] Unit))
+(defn write [path text] (when (not (write-file path &text)) (panic "cannot write in build/rules")))
+
+; What check says about the kernel with this code after it.
+(sig said (Fn [(Ptr Byte)] (Array Byte)))
+(defn said [code]
+  (do (run mkdir -p build/rules)
+      (write "build/rules/it.slarp" (String.of "(include \"../../slarpos/kernel.slarp\")\n" code "\n"))
+      @(Capture.text &(Command.capture-all (sh ./slarp check build/rules/it.slarp)))))
+; The same for safe code.
+(sig said-safe (Fn [(Ptr Byte)] (Array Byte)))
+(defn said-safe [code] (do (run mkdir -p build/rules) (write "build/rules/safe.slarp" (String.of code "\n")) (said "(include-safe \"safe.slarp\")")))
+
+(sig right (Fn [(Array Byte)] Bool))
+(defn right [text] (or (= (Array.length &text) 0) (do (println-show &text) false)))
+(sig refused (Fn [(Array Byte) (Ptr Byte)] Bool))
+(defn refused [text why] (or (>= (String.find &text &(String.from-cstr why) 0) 0) (do (println-show &text) false)))
+
+; Who gave the kernel back does not have it any more.
+(defn test-with-the-kernel [] (right (said "(defn f [] (let [k (State.take)] (do (Kernel.cores &k) (State.give k))))")))
+(defn test-gave-it-back [] (refused (said "(defn f [] (let [k (State.take)] (do (State.give k) (Kernel.cores &k))))") "error: used after move: k"))
+; What answers a call of an app only gets it lent.
+(defn test-lent [] (refused (said "(defn f [k] (State.give @(the (Ref Kernel) k)))") "error: cannot copy Kernel"))
+
+; What a core does while it does not have the kernel can happen on several of them at once.
+(defn test-which-core [] (right (said "(concurrent (entry f)) (defn f [] (do (Cores.me) ()))")))
+(defn test-data-of-a-driver [] (refused (said "(concurrent (entry f)) (defn f [] (do (Serial.log) ()))") "error: data race: Serial.said-len"))
+(defn test-registers-of-a-driver [] (refused (said "(concurrent (entry f)) (defn f [] (do (Serial.ready) ()))") "error: not known to be safe on several threads: Pointer.at"))
+; Nor can that take the kernel. Only `Turns.turn` does.
+(defn test-takes-it-alone [] (refused (said "(concurrent (entry f)) (defn f [] (State.give (State.take)))") "error: data race: State.next"))
+
+; An interrupt can come at any moment, also while this core has the kernel. So it cannot wait for that.
+(defn test-interrupt [] (right (said "(concurrent (interrupt f)) (defn f [] (do (Cores.me) ()))")))
+(defn test-interrupt-takes-the-kernel [] (refused (said "(concurrent (interrupt f)) (defn f [] (State.give (State.take)))") "error: data race: State.next"))
+(defn test-interrupt-and-a-driver [] (refused (said "(concurrent (interrupt f)) (defn f [] (do (Serial.log) ()))") "error: data race: Serial.said-len"))
+(defn test-interrupt-and-registers [] (refused (said "(concurrent (interrupt f)) (defn f [] (do (Serial.ready) ()))") "error: not known to be safe on several threads: Pointer.at"))
+
+; Only the trusted part of the kernel takes it.
+(defn test-safe-code [] (right (said-safe "(defn f [] (Cores.me))")))
+(defn test-safe-code-takes-the-kernel [] (refused (said-safe "(defn f [] (State.give (State.take)))") "error: not allowed in safe code: State."))
+
+; The memory that the Ethernet port reads and writes by itself. Who has a place in there cannot use it after the port got it.
+(defn test-frame-out [] (right (said "(defn f [] (match (Ethernet.Outgoing.next 64) (Maybe.Just f) (do (Ethernet.Outgoing.put! &f 0 1u8) (Ethernet.Outgoing.go f 60)) (Maybe.Nothing) ()))")))
+(defn test-frame-that-went [] (refused (said "(defn f [] (match (Ethernet.Outgoing.next 64) (Maybe.Just f) (do (Ethernet.Outgoing.go f 60) (Ethernet.Outgoing.put! &f 0 1u8)) (Maybe.Nothing) ()))") "error: used after move: f"))
+(defn test-frame-in [] (right (said "(defn f [] (match (Ethernet.Incoming.next) (Maybe.Just f) (Ethernet.Incoming.bytes &f) (Maybe.Nothing) []))")))
+(defn test-frame-given-back [] (refused (said "(sig give (Fn [Ethernet.Incoming.Incoming] Unit)) (defn give [f] ()) (defn f [] (match (Ethernet.Incoming.next) (Maybe.Just f) (do (give f) (Ethernet.Incoming.bytes &f)) (Maybe.Nothing) []))") "error: used after move: f"))
+(defn test-frame-kept [] (refused (said "(defn f [] (match (Ethernet.Outgoing.next 64) (Maybe.Just f) (do (Ethernet.Outgoing.go @&f 60) (Ethernet.Outgoing.put! &f 0 1u8)) (Maybe.Nothing) ()))") "error: cannot copy"))
+
+; An app that is safe code can have a ring. It cannot get at the memory below that, where the other app writes.
+(sig said-app (Fn [(Ptr Byte)] (Array Byte)))
+(defn said-app [code]
+  (do (run mkdir -p build/rules)
+      (write "build/rules/safe.slarp" (String.of "(use OS)\n" code "\n"))
+      (write "build/rules/it.slarp" (String.from-cstr "(include \"std.slarp\")\n(include \"../../slarpos/lib/os.slarp\")\n(include-safe \"safe.slarp\")\n"))
+      @(Capture.text &(Command.capture-all (sh ./slarp check build/rules/it.slarp)))))
+(defn test-ring [] (right (said-app "(defn f [] (try [m (Memory.make) r (Ring.receiver m 8 4)] (Ring.pop &r 1)))")))
+(defn test-memory-moved [] (refused (said-app "(defn f [] (try [m (Memory.make) r (Ring.receiver m 8 4) s (Ring.sender m 8 4)] (Ring.pop &r 1)))") "error: used after move: m"))
+(defn test-wrong-side [] (refused (said-app "(defn f [] (try [m (Memory.make) r (Ring.receiver m 8 4)] (Ring.push &r &[1u8] 1)))") "error:"))
+(defn test-address-of-memory [] (refused (said-app "(defn f [] (try [m (Memory.make)] (Result.Ok (Memory.address &m))))") "error: not allowed in safe code: OS.Memory.address"))
+(defn test-below-the-ring [] (refused (said-app "(defn f [] (RawRing.over 4096 4096 8 4 0))") "error: not allowed in safe code: RawRing.over"))

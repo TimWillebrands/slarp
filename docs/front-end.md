@@ -75,6 +75,7 @@ Each part is a [module](modules.md) with its own file in `src/compiler/`.
 | `Gen.Arrays` | [`gen/arrays.slarp`](../src/compiler/gen/arrays.slarp) | Code for arrays |
 | `Gen.Layout` | [`gen/layout.slarp`](../src/compiler/gen/layout.slarp) | How a sum type lies in memory |
 | `Gen.Data` | [`gen/data.slarp`](../src/compiler/gen/data.slarp) | Code for structs, sums and match |
+| `Atomics` | [`atomics.slarp`](../src/compiler/atomics.slarp) | The [atomics](memory.md#atomics): their names, types and code. They go to the back end as an `asm` |
 | `Gen.Asm` | [`gen/asm.slarp`](../src/compiler/gen/asm.slarp) | Code for `asm`: instructions that the language has no word for |
 | `Gen.Forms` | [`gen/forms.slarp`](../src/compiler/gen/forms.slarp) | Code for a call, and for every list: which built-in form it is |
 | `Gen.Closures` | [`gen/closures.slarp`](../src/compiler/gen/closures.slarp) | Code for lambdas and function values |
@@ -82,6 +83,8 @@ Each part is a [module](modules.md) with its own file in `src/compiler/`.
 | `Gen.Helpers` | [`gen/helpers.slarp`](../src/compiler/gen/helpers.slarp) | The functions that the compiler writes itself: drop, copy, and the strings |
 | `Gen.Show` | [`gen/show.slarp`](../src/compiler/gen/show.slarp) | The same for `show`: what a value of each type looks like |
 | `Gen.Verdict` | [`gen/verdict.slarp`](../src/compiler/gen/verdict.slarp) | What a test that fails says about its comparison |
+| `Gen.Reach` | [`gen/reach.slarp`](../src/compiler/gen/reach.slarp) | What each function reads, writes and calls, and where a pointer in it can lead. For `Races` |
+| `Races` | [`races.slarp`](../src/compiler/races.slarp) | Once all functions are there: [no data race](concurrency.md), from every place where threads begin |
 | `Declare` | [`declare.slarp`](../src/compiler/declare.slarp) | The top-level forms: types, globals and signatures |
 | `Settle` | [`settle.slarp`](../src/compiler/settle.slarp) | Give every type that is used its fields and layout, and generate each function |
 | `Linker` | [`linker.slarp`](../src/compiler/linker.slarp) | The names that the linker sees: what is registered, and what is exported |
@@ -208,6 +211,32 @@ counts as called. The check does not mistake a local for a function.
 `tests/authority.slarp` checks the same for `std/` without the compiler: it reads the library as text, works out which C functions each
 definition can end up in, and tries to use it from safe code. Every definition that safe code may use has to be in the list in that file, with the reason and
 the C functions that it calls.
+
+## Threads
+
+The check for [data races](concurrency.md) runs last, on the functions as they are in the program, each instance of a generic one apart. It is skipped if
+nothing in the program is `concurrent` in a way that begins a thread, lends something to an `fn` or holds one. It has two parts:
+
+- **What a function does.** While the code is made, `Gen.Reach` notes for every function and every `fn` what it writes, which globals it uses and what it calls. For
+  every value it knows what that can *reach*: the place of an input, what that input points to, what is inside that, or memory of the whole program. An input is a capture or a
+  parameter. What the function made itself is in none of these.
+- **Who else is there.** `Races` starts at `main`, and at each function that is an `entry` or an `interrupt`. It follows every call, and keeps for each input whether others
+  can be in what it points to. Behind a call that begins lanes or a thread, that is so for all that the `fn` captured. A write there is an error. So is a global, a `static` or a C
+  function that did not say that it is `concurrent`. A function is looked at once for each combination of what is shared and which functions it got.
+
+What goes to a thread is also checked by its type, in `find-uncrossed`: a raw pointer, a reference that would live on, and a type with a drop function cannot go, unless the type says
+that it is `concurrent`. The type of a function does not show what a closure captured, so `Races` looks at which closures the program makes, and what each of them captured.
+It finds more of those while it walks, so it walks again until nothing is added.
+
+Three things are easy to forget there, and have their own events in `Gen.Reach`:
+
+- **A drop runs code.** At the end of a scope, and at each `set!`, the drop function of the value can use what that value refers to. So what the dropped values can reach is noted as well.
+- **A raw pointer hides where it came from.** What is read through one counts as memory that others can have. `Pointer.at` of a number is noted apart, for threads and interrupts.
+- **A type can hide a reference.** The rules for [borrows](ownership.md) read types. If a function gives something that points into an input, and its type does not say so, that is an error, but only in a program that this
+  check runs for.
+
+`Expand.Survey` reads `(concurrent ...)`, and keeps it with the name: `as-lanes` and the others in `Expand.State`. `Races` believes it and does not look into such a function, except for `entry` and
+`interrupt`. [`tests/orders.slarp`](../tests/orders.slarp) tests the functions of the library that are believed.
 
 ## Limits
 

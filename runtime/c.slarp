@@ -8,9 +8,8 @@
   (sig puts (Fn [(Ptr Byte)] Int))
   (defn puts [text] (do (Runtime.write 1 text (Bytes.measure text)) (Runtime.write 1 "\n" 1)))
   (export puts "puts")
-  (def one (static Byte 1))
   (sig putchar (Fn [Int32] Int32))
-  (defn putchar [c] (do (Pointer.set! one 0 (cast Byte c)) (Runtime.write 1 one 1) c))
+  (defn putchar [c] (let [one (cast Byte c)] (do (Runtime.write 1 (Pointer.to &one) 1) c)))
   (export putchar "putchar")
 
   (sig labs (Fn [Int] Int))
@@ -82,105 +81,107 @@
   ; ------------------------------------------------------------ text of a float
 
   ; Every Float64 is a whole number times a power of 2, so it has an end in decimal too. This makes all of those
-  ; digits, and only then rounds: nothing is lost on the way. `digits` has nine of them in each number, the
-  ; lowest first.
-  (def digits (static Int 100))
-  (def digit-count 0)
+  ; digits, and only then rounds: nothing is lost on the way. Several threads can do this at once, so what it works in
+  ; is on its own stack, and every function here gets a pointer w to that: 100 numbers that have nine digits each, the lowest
+  ; first, and then the parts below.
+  (deftype Ten [a Int b Int c Int d Int e Int f Int g Int h Int i Int j Int])
+  (deftype Work [a Ten b Ten c Ten d Ten e Ten f Ten g Ten h Ten i Ten j Ten rest Ten])
+  (sig new-work (Fn [] Work))
+  (defn new-work [] (let [z (Ten.init 0 0 0 0 0 0 0 0 0 0)] (Work.init z z z z z z z z z z z)))
+  (def digit-count 100)                ; how many of those numbers there are
+  (def out-at 101)                     ; where the next byte of the answer goes
+  (sig text (Fn [(Ptr Int)] (Ptr Byte)))
+  (defn text [w] (Pointer.at Byte (Pointer.address (Pointer.add w 102)))) ; the digits that stay: 32 bytes
 
-  (sig times (Fn [Int] Unit))
-  (defn times [n]
+  (sig times (Fn [(Ptr Int) Int] Unit))
+  (defn times [w n]
     (let [i 0 carry 0]
-      (do (while (< i digit-count)
-            (let [x (+ (* (Pointer.get digits i) n) carry)]
-              (do (Pointer.set! digits i (mod x 1000000000))
+      (do (while (< i (Pointer.get w digit-count))
+            (let [x (+ (* (Pointer.get w i) n) carry)]
+              (do (Pointer.set! w i (mod x 1000000000))
                   (set! carry (/ x 1000000000))
                   (set! i (+ i 1)))))
           (while (> carry 0)
-            (do (Pointer.set! digits digit-count (mod carry 1000000000))
-                (set! digit-count (+ digit-count 1))
+            (do (Pointer.set! w (Pointer.get w digit-count) (mod carry 1000000000))
+                (Pointer.set! w digit-count (+ (Pointer.get w digit-count) 1))
                 (set! carry (/ carry 1000000000)))))))
 
   ; Digit i of the number, 0 the lowest.
-  (sig digit (Fn [Int] Int))
-  (defn digit [i]
-    (let [x (if (or (< i 0) (>= i (* 9 digit-count))) 0 (Pointer.get digits (/ i 9))) n (mod i 9)]
+  (sig digit (Fn [(Ptr Int) Int] Int))
+  (defn digit [w i]
+    (let [x (if (or (< i 0) (>= i (* 9 (Pointer.get w digit-count)))) 0 (Pointer.get w (/ i 9))) n (mod i 9)]
       (do (while (> n 0) (do (set! x (/ x 10)) (set! n (- n 1)))) (mod x 10))))
 
-  (def text (static Byte 32))          ; the digits that stay
-  (def bits (static Float64 1))
-  (def out-at 0)
-
-  (sig put (Fn [(Ptr Byte) Byte] Unit))
-  (defn put [to c] (do (Pointer.set! to out-at c) (Pointer.set! to (+ out-at 1) 0u8) (set! out-at (+ out-at 1))))
-  (sig put-all (Fn [(Ptr Byte) (Ptr Byte)] Unit))
-  (defn put-all [to s] (let [i 0] (while (/= (Pointer.get s i) 0u8) (do (put to (Pointer.get s i)) (set! i (+ i 1))))))
+  (sig put (Fn [(Ptr Int) (Ptr Byte) Byte] Unit))
+  (defn put [w to c]
+    (let [at (Pointer.get w out-at)] (do (Pointer.set! to at c) (Pointer.set! to (+ at 1) 0u8) (Pointer.set! w out-at (+ at 1)))))
+  (sig put-all (Fn [(Ptr Int) (Ptr Byte) (Ptr Byte)] Unit))
+  (defn put-all [w to s] (let [i 0] (while (/= (Pointer.get s i) 0u8) (do (put w to (Pointer.get s i)) (set! i (+ i 1))))))
 
   ; As %.*g in C: the shortest of 0.001 and 1e-03 that has at most so many digits.
   (sig gcvt (Fn [Float64 Int32 (Ptr Byte)] (Ptr Byte)))
   (defn gcvt [value count32 to]
-    (let [n (do (Pointer.set! bits 0 value) (Pointer.get (Pointer.at Int (Pointer.address bits)) 0))
+    (let [work (new-work) w (Pointer.at Int (Pointer.address (Pointer.to &work)))
+          n (Pointer.get (Pointer.at Int (Pointer.address (Pointer.to &value))) 0)
           power (bit-and (bit-shift-right n 52) 2047) part (bit-and n 0xFFFFFFFFFFFFF) want (cast Int count32)]
-      (do (set! out-at 0)
-          (when (< n 0) (put to \-))
-          (cond (= power 2047) (put-all to (if (= part 0) "inf" "nan"))
-                (and (= power 0) (= part 0)) (put to \0)
-                (write-digits to want (if (= power 0) part (bit-or part 0x10000000000000)) (- (Int-max power 1) 1075)))
+      (do (when (< n 0) (put w to \-))
+          (cond (= power 2047) (put-all w to (if (= part 0) "inf" "nan"))
+                (and (= power 0) (= part 0)) (put w to \0)
+                (write-digits w to want (if (= power 0) part (bit-or part 0x10000000000000)) (- (Int-max power 1) 1075)))
           to)))
   (export gcvt "gcvt")
 
   (sig Int-max (Fn [Int Int] Int))
   (defn Int-max [a b] (if (> a b) a b))
 
-  (sig write-digits (Fn [(Ptr Byte) Int Int Int] Unit))
-  (defn write-digits [to want part power]
+  (sig write-digits (Fn [(Ptr Int) (Ptr Byte) Int Int Int] Unit))
+  (defn write-digits [w to want part power]
     (let [i 0 top 0 exponent 0]
-      (do (set! digit-count 0)
-          (Pointer.set! digits 0 0)
-          (set! digit-count 1)
-          (Pointer.set! digits 0 (mod part 1000000000))
+      (do (Pointer.set! w digit-count 1)
+          (Pointer.set! w 0 (mod part 1000000000))
           (when (>= part 1000000000)
-            (do (Pointer.set! digits 1 (/ part 1000000000)) (set! digit-count 2) (times 1)))
+            (do (Pointer.set! w 1 (/ part 1000000000)) (Pointer.set! w digit-count 2) (times w 1)))
           (while (< i (if (< power 0) (- 0 power) power))              ; 1/2 is 5/10
-            (do (times (if (< power 0) 5 2)) (set! i (+ i 1))))
-          (set! top (- (* 9 digit-count) 1))
-          (while (= (digit top) 0) (set! top (- top 1)))
+            (do (times w (if (< power 0) 5 2)) (set! i (+ i 1))))
+          (set! top (- (* 9 (Pointer.get w digit-count)) 1))
+          (while (= (digit w top) 0) (set! top (- top 1)))
           (set! exponent (if (< power 0) (+ top power) top))
           (set! i 0)
-          (while (< i want) (do (Pointer.set! text i (cast Byte (digit (- top i)))) (set! i (+ i 1))))
-          (when (rounds-up (- top want))
+          (while (< i want) (do (Pointer.set! (text w) i (cast Byte (digit w (- top i)))) (set! i (+ i 1))))
+          (when (rounds-up w (- top want))
             (do (set! i (- want 1))
-                (while (and (>= i 0) (= (Pointer.get text i) 9u8)) (do (Pointer.set! text i 0u8) (set! i (- i 1))))
+                (while (and (>= i 0) (= (Pointer.get (text w) i) 9u8)) (do (Pointer.set! (text w) i 0u8) (set! i (- i 1))))
                 (if (< i 0)
-                  (do (Pointer.set! text 0 1u8) (set! exponent (+ exponent 1)))
-                  (Pointer.set! text i (+ (Pointer.get text i) 1u8)))))
+                  (do (Pointer.set! (text w) 0 1u8) (set! exponent (+ exponent 1)))
+                  (Pointer.set! (text w) i (+ (Pointer.get (text w) i) 1u8)))))
           (let [last (- want 1)]
-            (do (while (and (> last 0) (= (Pointer.get text last) 0u8)) (set! last (- last 1)))
+            (do (while (and (> last 0) (= (Pointer.get (text w) last) 0u8)) (set! last (- last 1)))
                 (if (or (< exponent -4) (>= exponent want))
-                  (do (put-digits to 0 0)
-                      (when (> last 0) (do (put to \.) (put-digits to 1 last)))
-                      (put to \e)
-                      (put to (if (< exponent 0) \- \+))
+                  (do (put-digits w to 0 0)
+                      (when (> last 0) (do (put w to \.) (put-digits w to 1 last)))
+                      (put w to \e)
+                      (put w to (if (< exponent 0) \- \+))
                       (let [e (if (< exponent 0) (- 0 exponent) exponent)]
-                        (do (when (>= e 100) (put to (cast Byte (+ 48 (/ e 100)))))
-                            (put to (cast Byte (+ 48 (mod (/ e 10) 10))))
-                            (put to (cast Byte (+ 48 (mod e 10)))))))
+                        (do (when (>= e 100) (put w to (cast Byte (+ 48 (/ e 100)))))
+                            (put w to (cast Byte (+ 48 (mod (/ e 10) 10))))
+                            (put w to (cast Byte (+ 48 (mod e 10)))))))
                   (do (when (< exponent 0)
-                        (do (put-all to "0.")
+                        (do (put-all w to "0.")
                             (set! i -1)
-                            (while (> i exponent) (do (put to \0) (set! i (- i 1))))))
-                      (put-digits to 0 (if (< exponent 0) last (if (< last exponent) last exponent)))
+                            (while (> i exponent) (do (put w to \0) (set! i (- i 1))))))
+                      (put-digits w to 0 (if (< exponent 0) last (if (< last exponent) last exponent)))
                       (set! i last)
-                      (while (< i exponent) (do (put to \0) (set! i (+ i 1))))
+                      (while (< i exponent) (do (put w to \0) (set! i (+ i 1))))
                       (when (and (>= exponent 0) (> last exponent))
-                        (do (put to \.) (put-digits to (+ exponent 1) last))))))))))
+                        (do (put w to \.) (put-digits w to (+ exponent 1) last))))))))))
 
-  (sig put-digits (Fn [(Ptr Byte) Int Int] Unit))
-  (defn put-digits [to from last]
-    (let [i from] (while (<= i last) (do (put to (+ (Pointer.get text i) 48u8)) (set! i (+ i 1))))))
+  (sig put-digits (Fn [(Ptr Int) (Ptr Byte) Int Int] Unit))
+  (defn put-digits [w to from last]
+    (let [i from] (while (<= i last) (do (put w to (+ (Pointer.get (text w) i) 48u8)) (set! i (+ i 1))))))
 
   ; Is what comes after the last digit that stays more than half? If it is exactly half, the last one gets even.
-  (sig rounds-up (Fn [Int] Bool))
-  (defn rounds-up [next]
-    (let [first (digit next) i (- next 1) rest false]
-      (do (while (and (not rest) (>= i 0)) (do (set! rest (/= (digit i) 0)) (set! i (- i 1))))
-          (or (> first 5) (and (= first 5) (or rest (= (mod (digit (+ next 1)) 2) 1))))))))
+  (sig rounds-up (Fn [(Ptr Int) Int] Bool))
+  (defn rounds-up [w next]
+    (let [first (digit w next) i (- next 1) rest false]
+      (do (while (and (not rest) (>= i 0)) (do (set! rest (/= (digit w i) 0)) (set! i (- i 1))))
+          (or (> first 5) (and (= first 5) (or rest (= (mod (digit w (+ next 1)) 2) 1))))))))

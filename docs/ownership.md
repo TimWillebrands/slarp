@@ -418,3 +418,24 @@ that model on thousands of random programs.
 The model does not have writing through a reference, as `Array.aset!` and `store!` do, data types, closures, references inside them, generic
 functions, raw pointers or drop functions. Only tests check those. So the proof does not say that a drop function runs exactly once, or that it never
 uses a value that was freed.
+
+There is a second proof, about threads: [`formal/Slarp/Lanes.lean`](../formal/Slarp/Lanes.lean). Its model is another small language, with the rules
+against data races. It has arrays of numbers, references to an array or a part of it, writing through them, functions, closures, globals,
+`Lanes.each`, `Lanes.split!`, `Thread.spawn` and `Thread.join`. Lanes can start lanes, also inside a split. The theorems say:
+
+- A program that passes the checks has no data race, in whatever order its threads take their steps. A data race is that two threads use the same element,
+  one of them writes, and nothing says which of the two is first.
+- If such a program finishes, its answer is the same in every order.
+
+The model runs programs that the checks refuse too, and the file shows that some of those have a data race.
+
+This proof does not cover:
+
+- closures and references that are stored in data, and a closure that only the running program knows. The model refuses to call those.
+- locks, atomics and channels.
+- functions that say `(concurrent ...)`. The compiler believes what they say, and nothing proves that they do it.
+- the memory order. In the model every thread sees each write at once.
+- `Lanes.split2!`, `Lanes.map`, fields of data types, raw pointers, C functions, and when memory is freed.
+
+Nothing compares the compiler to this second model on random programs. The file only has the same small examples as `tests/errors.md`. So a mistake in how the
+compiler follows these rules is for the tests to find.

@@ -10,6 +10,7 @@
 (register c-creat (Fn [(Ptr Byte) Int] Int) "creat")
 (register c-close (Fn [Int] Int) "close")
 (register exit (Fn [Int] Unit))
+(concurrent c-write c-open c-creat c-close exit (writes c-read)) ; several threads can call these at once: docs/concurrency.md
 
 ; ------------------------------------------------------------ Int & Byte
 
@@ -32,20 +33,6 @@
 (sig Byte.is-space (Fn [Byte] Bool))
 (defn Byte.is-space [c]
   (or (or (= c \space) (= c \newline)) (or (= c \tab) (= c \return))))
-
-(def Int.buffer (static Byte 20)) ; the longest Int has a sign and 19 digits
-
-; Write n in decimal at the end of Int.buffer. Returns where it starts.
-(sig Int.format (Fn [Int] Int))
-(defn Int.format [n]
-  (let [i 20 m (if (< n 0) n (- 0 n))] ; negative: that has room for every Int
-    (do (while (or (= i 20) (/= m 0))
-          (do (set! i (- i 1))
-              (Pointer.set! Int.buffer i (Int.to-byte (- 48 (mod m 10))))
-              (set! m (/ m 10))))
-        (when (< n 0)
-          (do (set! i (- i 1)) (Pointer.set! Int.buffer i \-)))
-        i)))
 
 ; ------------------------------------------------------------ Pointer
 
@@ -84,26 +71,34 @@
 (sig eprint (Fn [(Ptr Byte)] Unit))
 (defn eprint [s] (do (write-bytes 2 s (cstr-length s)) ()))
 
-(sig print-int (Fn [Int] Unit))
-(defn print-int [n]
-  (let [i (Int.format n)]
-    (do (write-bytes 1 (Pointer.add Int.buffer i) (- 20 i)) ())))
+; Room for the text of a number, in the function that writes it: a static would be the same one for all threads. It is 32
+; bytes from the first on.
+(deftype Int.Room [first Byte a Int b Int c Int])
 
-(sig print-uint (Fn [UInt64] Unit))
-(defn print-uint [n]
-  (let [i 20 m n]
-    (do (while (or (= i 20) (/= m 0u64))
+; Write size in decimal to a file descriptor, with a minus in front of it if it is of something negative.
+(sig Int.write (Fn [Int UInt64 Bool] Unit))
+(defn Int.write [fd size negative]
+  (let [room (Int.Room.init 0u8 0 0 0) p (Pointer.to (Int.Room.first &room)) i 32 m size]
+    (do (while (or (= i 32) (/= m 0u64))
           (do (set! i (- i 1))
-              (Pointer.set! Int.buffer i (cast Byte (+ 48u64 (mod m 10u64))))
+              (Pointer.set! p i (cast Byte (+ 48u64 (mod m 10u64))))
               (set! m (/ m 10u64))))
-        (write-bytes 1 (Pointer.add Int.buffer i) (- 20 i))
+        (when negative (do (set! i (- i 1)) (Pointer.set! p i \-)))
+        (write-bytes fd (Pointer.add p i) (- 32 i))
         ())))
 
-(register c-gcvt (Fn [Float64 Int32 (Ptr Byte)] (Ptr Byte)) "gcvt")
-(def Float64.buffer (static Byte 64))
+(sig print-int (Fn [Int] Unit))
+(defn print-int [n] (Int.write 1 (cast UInt64 (if (< n 0) (- 0 n) n)) (< n 0)))
 
+(sig print-uint (Fn [UInt64] Unit))
+(defn print-uint [n] (Int.write 1 n false))
+
+(register c-gcvt (Fn [Float64 Int32 (Ptr Byte)] (Ptr Byte)) "gcvt")
+(concurrent (writes c-gcvt))
+
+; 15 digits, a sign, a point and an exponent are 22 bytes, and there is a 0 after it.
 (sig print-float (Fn [Float64] Unit))
-(defn print-float [x] (print (c-gcvt x 15i32 Float64.buffer)))
+(defn print-float [x] (let [room (Int.Room.init 0u8 0 0 0)] (print (c-gcvt x 15i32 (Pointer.to (Int.Room.first &room))))))
 
 ; Say why on stderr and stop the program with exit code 1.
 (sig panic (Fn [(Ptr Byte)] Unit))
@@ -283,6 +278,7 @@
 ; from in front of the string or from behind it. Those are always in memory that is there, and do not count.
 (defmodule String.Words
   (private word zeros first-zero in-all)
+  (concurrent (anywhere word)) ; every thread can read the text that it has
 
   (sig word (Fn [Int] Int))
   (defn word [address] (Pointer.get (Pointer.at Int address) 0))
@@ -510,7 +506,6 @@
 
 (sig Int.to-string (Fn [Int] (Array Byte)))
 (defn Int.to-string [n]
-  ; Not by Int.format: alloc runs in between, and may print a number itself.
   (let [s (if (< n 0) [\-] []) m (if (< n 0) n (- 0 n)) unit 1]
     (do (while (<= (/ m unit) -10) (set! unit (* unit 10)))
         (while (> unit 0)
@@ -533,15 +528,15 @@
 
 ; ------------------------------------------------------------ input & files
 
-(def IO.buffer (static Byte 65536))
-
-; Everything there is to read from a file descriptor. A read error ends it early.
+; Everything there is to read from a file descriptor. A read error ends it early. In small steps, as the allocator of a
+; kernel may have no more than that.
 (sig read-fd (Fn [Int] (Array Byte)))
 (defn read-fd [fd]
-  (let [s (the (Array Byte) []) n 1]
+  (let [s (the (Array Byte) []) room (alloc 4000) n 1]
     (do (while (> n 0)
-          (do (set! n (c-read fd IO.buffer 65536))
-              (set! s (Array.append-raw s IO.buffer n)))) ; nothing at the end, or after an error
+          (do (set! n (c-read fd room 4000))
+              (set! s (Array.append-raw s room n)))) ; nothing at the end, or after an error
+        (dealloc room)
         s)))
 
 (sig read-stdin (Fn [] (Array Byte)))

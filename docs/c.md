@@ -110,8 +110,9 @@ slarp com timer.slarp --library --target macos-universal -o build/timer.dylib
 You can make each of them on any system, without another compiler, linker or SDK.
 
 - A library needs no `main`. If the program has one, nobody calls it. A library that exports nothing is an error.
-- Each process that loads the library has one copy of the globals. Nothing locks them, so let one thread at a time in, or keep the data of a
-  caller behind a pointer that it passes.
+- Each process that loads the library has one copy of the globals. Nothing locks them, so let one thread at a time in. Or say
+  [`(concurrent (entry f))`](concurrency.md#what-the-compiler-believes) of each function that any thread can call. Then the compiler refuses `f` if it uses a global that it changes, writes to
+  what it got a reference to, or does anything else that two threads cannot do at once.
 - `panic`, and an index outside an array, stop the whole program that loaded the library.
 - The library uses the C library of the system, which the program that loads it has loaded already. So both use the same `malloc`,
   and C can `free` what you made with it. On Windows this is only true if the program uses `ucrtbase.dll` too,

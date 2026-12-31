@@ -11,7 +11,7 @@
   (offer present up address waiting receive send quiet)
   (private get put change pause wait-for silence phy-get phy-put phy-status find-phy open-phy start-phy
            link-mode set-link check-link check-sending look open-ring stop-ring halt own-address reset begin settle
-           in-flight place put-frame arrived length-here drop-one next-good put-two sum-of put-header
+           in-flight place arrived length-here skip next-good put-two sum-of put-header
            least chip slots slot-size receiving sending on memory mac phy link next-look down-looks sent taken gone stuck)
   (def most 1514)                      ; bytes in a frame
   (def least 60)                       ; and what a shorter one is filled up to, with zeroes
@@ -357,9 +357,9 @@
           len (- (bit-and (bit-shift-right what 16) 0xFFF) 66)]
       (if (and (= (bit-and what 0x601F) 0x6000) (and (>= len 14) (<= len most))) len 0)))
 
-  ; The chip can use its place again.
-  (sig drop-one (Fn [] Unit))
-  (defn drop-one []
+  ; The chip can use the place of the frame at the front again.
+  (sig skip (Fn [] Unit))
+  (defn skip []
     (do (asm "dsb sy")
         (set! taken (bit-and (+ taken 1) 0xFFFF))
         (put (+ receiving 0xC) taken)))
@@ -371,40 +371,91 @@
       (do (asm "dsb sy")                               ; the count first, and only then what is in the memory
           (while (and (> n 0) (= len 0))
             (do (set! len (length-here))
-                (when (= len 0) (do (drop-one) (set! n (- n 1))))))
+                (when (= len 0) (do (skip) (set! n (- n 1))))))
           len)))
 
   ; Did a frame come in that nobody took?
   (sig waiting (Fn [] Bool))
   (defn waiting [] (do (look) (and on (> (next-good) 0))))
 
-  ; Take it. [] if there is none. It is read eight bytes at a time, because without a cache each read is slow.
+  ; The place of a good frame that came in. The chip is done with it, and does not write there as long as this value is there. Dropping it gives the
+  ; place back to the chip, so nobody can read it after that.
+  (defmodule Incoming
+    (sealed)
+    (opaque Incoming)
+    (private there back)
+    (deftype Incoming [at Int length Int])
+    (def there false)                  ; one at a time, as the chip gets them back in order
+
+    (sig next (Fn [] (Maybe Incoming)))
+    (defn next []
+      (let [len (if there 0 (next-good))]
+        (if (> len 0) (do (set! there true) (Maybe.Just (Incoming.init (place receiving taken) len))) (Maybe.Nothing))))
+    (sig back (Fn [(Ref Incoming)] Unit))
+    (defn back [_] (do (set! there false) (skip)))
+    (implement drop Incoming back)
+
+    ; A copy of all of it. It is read eight bytes at a time, because without a cache each read is slow.
+    (sig bytes (Fn [(Ref Incoming)] (Array Byte)))
+    (defn bytes [f]
+      (let [frame (the (Array Byte) []) from @(Incoming.at f) i 66 end (+ @(Incoming.length f) 66)
+            word (bit-shift-right (Pointer.get (Pointer.at Int (+ from 64)) 0) 16)]
+        (do (while (< i end)
+              (do (when (= (bit-and i 7) 0) (set! word (Pointer.get (Pointer.at Int (+ from i)) 0)))
+                  (set! frame (Array.push-back frame (cast Byte (bit-and word 0xFF))))
+                  (set! word (bit-shift-right word 8))
+                  (set! i (+ i 1))))
+            frame))))
+
+  ; Take it. [] if there is none.
   (sig receive (Fn [] (Array Byte)))
   (defn receive []
-    (let [frame (the (Array Byte) []) len (do (look) (if on (next-good) 0))]
-      (do (when (> len 0)
-            (let [from (place receiving taken) i 66 end (+ len 66)
-                  word (bit-shift-right (Pointer.get (Pointer.at Int (+ from 64)) 0) 16)]
-              (do (while (< i end)
-                    (do (when (= (bit-and i 7) 0) (set! word (Pointer.get (Pointer.at Int (+ from i)) 0)))
-                        (set! frame (Array.push-back frame (cast Byte (bit-and word 0xFF))))
-                        (set! word (bit-shift-right word 8))
-                        (set! i (+ i 1))))
-                  (drop-one))))
-          frame)))
+    (do (look)
+        (match (if on (Incoming.next) (Maybe.Nothing))
+          (Maybe.Just frame) (Incoming.bytes &frame)
+          (Maybe.Nothing) [])))
 
   ; ---- frames that go out
 
-  ; The frame of this length that is in the next place goes. The chip adds the checksum. A real one would also fill up a short
-  ; frame, but QEMU does not.
-  (sig put-frame (Fn [Int] Unit))
-  (defn put-frame [len]
-    (let [at (+ (place sending sent) 64) n len]
-      (do (while (< n least) (do (Pointer.set! (Pointer.at Byte at) n 0u8) (set! n (+ n 1))))
-          (put (+ (- sending 0x1000) (* 12 (mod sent slots))) (bit-or (bit-shift-left (+ n 64) 16) 0x7FC0))
-          (set! sent (bit-and (+ sent 1) 0xFFFF))
-          (asm "dsb sy")                               ; all of it is in memory before the chip hears of it
-          (put (+ sending 0xC) sent))))
+  ; The place for the next frame that goes out. The chip does not read it before `go`, and that takes this value. So nobody can write there while
+  ; the chip reads it.
+  (defmodule Outgoing
+    (sealed)
+    (opaque Outgoing)
+    (private there none)
+    (deftype Outgoing [at Int])
+    (def there false)                  ; one at a time: the next one has the same place as long as this one did not go
+
+    ; Nothing if so many are on their way that fewer than `spare` places are free.
+    (sig next (Fn [Int] (Maybe Outgoing)))
+    (defn next [spare]
+      (if (or there (>= (in-flight) (- slots spare)))
+        (Maybe.Nothing)
+        (do (set! there true) (Maybe.Just (Outgoing.init (+ (place sending sent) 64))))))
+    (sig none (Fn [(Ref Outgoing)] Unit))
+    (defn none [_] (set! there false))
+    (implement drop Outgoing none)
+    ; After a mistake that stops the kernel: who had one does not go on with it.
+    (sig forget (Fn [] Unit))
+    (defn forget [] (set! there false))
+
+    (sig put! (Fn [(Ref Outgoing) Int Byte] Unit))
+    (defn put! [f i b] (when (and (>= i 0) (< i most)) (Pointer.set! (Pointer.at Byte @(Outgoing.at f)) i b)))
+    (sig fill! (Fn [(Ref Outgoing) (Ref (Array Byte))] Unit))
+    (defn fill! [f frame] (do (Bytes.copy (Pointer.at Byte @(Outgoing.at f)) (Array.unsafe-raw frame) (Int.min most (Array.length frame))) ()))
+    ; The byte that was put there.
+    (sig there-is (Fn [(Ref Outgoing) Int] Int))
+    (defn there-is [f i] (if (and (>= i 0) (< i most)) (cast Int (Pointer.get (Pointer.at Byte @(Outgoing.at f)) i)) 0))
+
+    ; Its first `len` bytes go. The chip adds the checksum. A real one would also fill up a short frame, but QEMU does not.
+    (sig go (Fn [Outgoing Int] Unit))
+    (defn go [f len]
+      (let [n (Int.max 0 (Int.min len most))]
+        (do (while (< n least) (do (put! &f n 0u8) (set! n (+ n 1))))
+            (put (+ (- sending 0x1000) (* 12 (mod sent slots))) (bit-or (bit-shift-left (+ n 64) 16) 0x7FC0))
+            (set! sent (bit-and (+ sent 1) 0xFFFF))
+            (asm "dsb sy")                             ; all of it is in memory before the chip hears of it
+            (put (+ sending 0xC) sent)))))
 
   ; False if there is no room for it now, or if it is not a frame. Without a link it is gone, as on any wire where nobody
   ; listens: else old frames would wait there, and come out when somebody plugs in a cable.
@@ -419,11 +470,9 @@
                   ; Forget that frames went before, look again, and only then ask to hear of the next. So none is missed.
                   (do (put 0x208 0x10000)
                       (when (>= (in-flight) full) (put 0x214 0x10000))))
-                (if (>= (in-flight) full)
-                  false
-                  (do (Bytes.copy (Pointer.at Byte (+ (place sending sent) 64)) (Array.unsafe-raw frame) len)
-                      (put-frame len)
-                      true))))))
+                (match (Outgoing.next (- slots full))
+                  (Maybe.Nothing) false
+                  (Maybe.Just out) (do (Outgoing.fill! &out frame) (Outgoing.go out len) true))))))
 
   ; Its interrupt came: be quiet until there is something new. That there is room is only news after `send` said no.
   (sig quiet (Fn [] Unit))
@@ -438,44 +487,43 @@
 
   ; ---- last words
 
-  (sig put-two (Fn [Int Int] Unit))
-  (defn put-two [at value]
-    (let [p (Pointer.at Byte at)]
-      (do (Pointer.set! p 0 (cast Byte (bit-and (bit-shift-right value 8) 0xFF)))
-          (Pointer.set! p 1 (cast Byte (bit-and value 0xFF))))))
-
-  ; The checksum of IPv4 over the 20 bytes here, in which its own place is still 0.
-  (sig sum-of (Fn [Int] Int))
-  (defn sum-of [at]
-    (let [p (Pointer.at Byte at) i 0 sum 0]
-      (do (while (< i 20)
-            (do (set! sum (+ sum (+ (* 256 (cast Int (Pointer.get p i))) (cast Int (Pointer.get p (+ i 1))))))
+  ; The checksum of IPv4 over the 20 bytes behind the 14 of Ethernet, in which its own place is still 0.
+  (sig sum-of (Fn [(Ref Outgoing.Outgoing)] Int))
+  (defn sum-of [f]
+    (let [i 14 sum 0]
+      (do (while (< i 34)
+            (do (set! sum (+ sum (+ (* 256 (Outgoing.there-is f i)) (Outgoing.there-is f (+ i 1)))))
                 (set! i (+ i 2))))
           (set! sum (+ (bit-and sum 0xFFFF) (bit-shift-right sum 16)))
           (set! sum (+ (bit-and sum 0xFFFF) (bit-shift-right sum 16)))
           (bit-xor sum 0xFFFF))))
 
+  (sig put-two (Fn [(Ref Outgoing.Outgoing) Int Int] Unit))
+  (defn put-two [f at value]
+    (do (Outgoing.put! f at (cast Byte (bit-and (bit-shift-right value 8) 0xFF)))
+        (Outgoing.put! f (+ at 1) (cast Byte (bit-and value 0xFF)))))
+
   ; What comes in front of `len` bytes of text: 14 bytes of Ethernet, 20 of IPv4 and 8 of UDP. A checksum of 0 in UDP means
   ; that there is none. QEMU fills in both sums again when it sends, so what comes out there does not prove that these are right.
-  (sig put-header (Fn [Int Int] Unit))
-  (defn put-header [at len]
-    (do (put-two at 0xFFFF) (put-two (+ at 2) 0xFFFF) (put-two (+ at 4) 0xFFFF)
-        (put-two (+ at 6) (bit-shift-right mac 32))
-        (put-two (+ at 8) (bit-shift-right mac 16))
-        (put-two (+ at 10) mac)
-        (put-two (+ at 12) 0x0800)
-        (put-two (+ at 14) 0x4500)
-        (put-two (+ at 16) (+ len 28))
-        (put-two (+ at 18) 0)
-        (put-two (+ at 20) 0x4000)                     ; not to be cut in pieces
-        (put-two (+ at 22) 0x4011)                     ; 64 hops, UDP
-        (put-two (+ at 24) 0)
-        (put-two (+ at 26) 0) (put-two (+ at 28) 0)    ; from nobody
-        (put-two (+ at 30) 0xFFFF) (put-two (+ at 32) 0xFFFF)
-        (put-two (+ at 24) (sum-of (+ at 14)))
-        (put-two (+ at 34) 5514) (put-two (+ at 36) 5514)
-        (put-two (+ at 38) (+ len 8))
-        (put-two (+ at 40) 0)))
+  (sig put-header (Fn [(Ref Outgoing.Outgoing) Int] Unit))
+  (defn put-header [f len]
+    (do (put-two f 0 0xFFFF) (put-two f 2 0xFFFF) (put-two f 4 0xFFFF)
+        (put-two f 6 (bit-shift-right mac 32))
+        (put-two f 8 (bit-shift-right mac 16))
+        (put-two f 10 mac)
+        (put-two f 12 0x0800)
+        (put-two f 14 0x4500)
+        (put-two f 16 (+ len 28))
+        (put-two f 18 0)
+        (put-two f 20 0x4000)                          ; not to be cut in pieces
+        (put-two f 22 0x4011)                          ; 64 hops, UDP
+        (put-two f 24 0)
+        (put-two f 26 0) (put-two f 28 0)            ; from nobody
+        (put-two f 30 0xFFFF) (put-two f 32 0xFFFF)
+        (put-two f 24 (sum-of f))
+        (put-two f 34 5514) (put-two f 36 5514)
+        (put-two f 38 (+ len 8))
+        (put-two f 40 0)))
 
   ; Everybody on the wire can hear this: a UDP packet from 0.0.0.0 to port 5514 of 255.255.255.255. For a kernel that has
   ; no other way to say what is wrong, so it allocates nothing and waits until the frame is gone, but never long.
@@ -485,11 +533,14 @@
       (let [n (Int.min len (- most 42)) end (+ (Clock.now) 40000)]
         (do (check-link)                               ; the cable may be in since the last look
             (while (and (>= (in-flight) (- slots 1)) (< (Clock.now) end)) (asm "yield"))
-            (when (< (in-flight) (- slots 1))
-              (let [at (+ (place sending sent) 64) i 0]
-                (do (put-header at n)
-                    (while (< i n) (do (Pointer.set! (Pointer.at Byte (+ at 42)) i (Pointer.get text i)) (set! i (+ i 1))))
-                    (put-frame (+ n 42))
+            (Outgoing.forget)
+            (match (Outgoing.next 1)
+              (Maybe.Nothing) ()
+              (Maybe.Just out)
+              (let [i 0]
+                (do (put-header &out n)
+                    (while (< i n) (do (Outgoing.put! &out (+ i 42) (Pointer.get text i)) (set! i (+ i 1))))
+                    (Outgoing.go out (+ n 42))
                     (while (and (> (in-flight) 0) (< (Clock.now) end)) (asm "yield"))
                     (pause 1500))))))))                ; from the chip to the wire, at 10 Mbit
 

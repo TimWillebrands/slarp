@@ -66,6 +66,38 @@ With `Pointer.at` you can look at the same memory as another type, or at a fixed
 52 2 and no such variable
 ```
 
+### A value behind a pointer
+
+`Pointer.get` and `Pointer.set!` are for plain data. A value with an owner, such as an array, can be behind a pointer too. The memory does not own
+it: nothing drops it, and nothing stops you from taking it out twice. These forms move it in and out:
+
+| Form | Does |
+| --- | --- |
+| `(Pointer.put! p i x)` | Moves `x` to element `i`. What was there is not dropped |
+| `(Pointer.take p i)` | Moves element `i` out. Nothing is there from then on, although its bytes stay |
+| `(Pointer.ref p)` | A `(Ref T)` to what is there. It has to stay there as long as you use the reference: the compiler cannot check that. A function cannot give such a reference if its type [hides where it points](errors.md#threads-and-lanes) |
+| `(Array.part &xs from n)` | A `(Ref (Array T))` to `n` elements of an array, without a copy. The compiler checks this one: it is a borrow of `xs`, and a range outside the array stops the program |
+
+```clojure
+(include "std.slarp")
+
+(def place (static Int 3)) ; room for one array, which is a pointer and two numbers
+
+(defn main []
+  (let [p (the (Ptr (Array Int)) (Pointer.at (Array Int) (Pointer.address place)))]
+    (do (Pointer.put! p 0 [1 2 3 4])
+        (println-show &(Array.length (Pointer.ref p)))
+        (let [xs (Pointer.take p 0) middle (Array.part &xs 1 2)] ; xs owns it again, and is dropped here
+          (do (Array.aset! middle 0 20)
+              (println-show &xs)))
+        0)))
+```
+
+```text
+4
+[1 20 3 4]
+```
+
 ### Volatile
 
 The compiler may leave out a read whose value it knows, or a write that is overwritten, and it may change their
@@ -100,6 +132,58 @@ in no fixed order. The address has to be a multiple of the size.
 
 The compiler can still move other reads and writes past them, and the processor can change the order too. A barrier, such as
 `(asm "dsb sy")`, stops both.
+
+### Atomics
+
+What two threads or two cores do with the same number needs an atomic. No other core sees half of one, or gets
+in between its read and its write. The name says in which order others see it, together with the reads and writes around it.
+
+| Form | Does |
+| --- | --- |
+| `(Pointer.load-seq p)` | Reads the number |
+| `(Pointer.store-seq! p x)` | Writes it, and gives `()` |
+| `(Pointer.swap-seq! p x)` | Writes `x`, and gives what was there |
+| `(Pointer.add-seq! p x)` | Adds `x`, and gives what was there before |
+| `(Pointer.and-seq! p x)` `or-seq!` `xor-seq!` | The same with [bits](syntax.md) |
+| `(Pointer.compare-swap-seq! p old new)` | Writes `new` if `old` is there, and gives what was there: `old` if it worked |
+| `(Pointer.fence-seq)` | Reads and writes nothing, and only puts what is around it in order |
+
+Instead of `seq` each can have one of these orders, if it is about something that the form does:
+
+| Order | Promises |
+| --- | --- |
+| `relaxed` | Only that the number itself is right. For a counter that nobody waits for |
+| `acquire` | What comes after it, happens after it. For a read that says that something is ready |
+| `release` | What comes before it, happened before it. For the write that says so |
+| `acq-rel` | Both, for a form that reads and writes |
+| `seq` | Also that all threads see all of these in one and the same order |
+
+A load has no `release` or `acq-rel`, a store no `acquire` or `acq-rel`, and a fence no `relaxed`.
+The number is an `Int`, `UInt64`, `Int32` or `UInt32`, at an address that is a multiple of its size. A processor gives no such promise for others.
+
+```clojure
+(include "std.slarp")
+
+(def count (static Int 1))
+(def ready (static UInt32 1))
+
+(defn main []
+  (do (Pointer.add-relaxed! count 41)
+      (Pointer.store-release! ready 1u32)          ; who sees this 1 with an acquire, sees the 41 too
+      (when (= (Pointer.load-acquire ready) 1u32)
+        (println-show &(+ (Pointer.add-relaxed! count 1) 1)))
+      0))
+```
+
+```text
+42
+```
+
+They work on every processor that Slarp knows. On WebAssembly, that has one thread, they are ordinary reads and writes.
+
+These forms are for someone who makes a lock or a queue. A program can use [`AtomicInt`](concurrency.md#atomics), which owns its number, and which the compiler lets
+[lanes and threads](concurrency.md) share. It does not know what a program does with an address. So a lane can only use an atomic on memory that others have too in a function or
+a `static` that says that [this is fine](concurrency.md#what-the-compiler-believes): `(concurrent count)`.
 
 ## Instructions
 

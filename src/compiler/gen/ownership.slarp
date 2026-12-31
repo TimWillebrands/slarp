@@ -1,7 +1,7 @@
 ; Moves and borrows: who owns a value, and what a reference may outlive.
 (defmodule Gen.Ownership
-  (use Tables Output Diagnostics Nodes Types Instructions Drops Lifetimes)
-  (private walk seen-by part-walk part-seen-by find-borrow is-part absorb die-borrowed)
+  (use Tables Output Diagnostics Nodes Types Instructions Drops Lifetimes Reach)
+  (private find-reference walk seen-by part-walk part-seen-by find-borrow is-part absorb die-borrowed)
 
   ; Which types were seen in the walk at hand. Walks can be inside each other.
   (def walk 0)
@@ -17,6 +17,23 @@
           (do (set! walk (+ walk 1))
               (Pointer.set! type-borrows t (if (find-borrow t -1) 2 1))))
         (= (Pointer.get type-borrows t) 2)))
+
+  ; Is there a reference in type t? What a function captured does not count.
+  (sig holds-reference (Fn [Int] Bool))
+  (defn holds-reference [t] (do (set! walk (+ walk 1)) (find-reference t)))
+
+  (sig find-reference (Fn [Int] Bool))
+  (defn find-reference [t]
+    (cond (= (Pointer.get seen-by t) walk) false
+          (is-ref t) true
+          (= (ty-kind t) ty-array)
+          (do (Pointer.set! seen-by t walk) (find-reference (ty-arg t)))
+          (is-data t)
+          (let [f (Pointer.get type-field t) end (+ f (Pointer.get type-fields t))]
+            (do (Pointer.set! seen-by t walk)
+                (while (and (< f end) (not (find-reference (Pointer.get field-type f)))) (set! f (+ f 1)))
+                (< f end)))
+          false))
 
   ; Is there a reference in type t that may point into a value of type `into`? With
   ; -1 for that: is there any? Arrays can make a type contain itself.
@@ -54,6 +71,10 @@
                 (< f end)))
           false))
 
+  ; Can there be a value of type `part` in one of type t, or in what is in there?
+  (sig is-within (Fn [Int Int] Bool))
+  (defn is-within [part t] (do (set! part-walk (+ part-walk 1)) (is-part part t)))
+
   (sig points-into (Fn [Int Int] Bool))
   (defn points-into [t into]
     (do (set! walk (+ walk 1)) (find-borrow t into)))
@@ -73,7 +94,8 @@
   ; v borrows what `from` does: a reference into the same value, or one of the two.
   (sig borrow-from (Fn [Int Int] Unit))
   (defn borrow-from [v from]
-    (do (widen-borrow v (Pointer.get val-lo from) (Pointer.get val-hi from))
+    (do (reach-as v from)
+        (widen-borrow v (Pointer.get val-lo from) (Pointer.get val-hi from))
         (when (is-ref (type-of v))
           (widen-inner v (Pointer.get val-in-lo from) (Pointer.get val-in-hi from)))))
 
@@ -87,19 +109,21 @@
   ; v was made from the contents of x, not from x itself if that is a reference.
   (sig absorb-inner (Fn [Int Int] Unit))
   (defn absorb-inner [v x]
-    (absorb v (Pointer.get val-in-lo x) (Pointer.get val-in-hi x)))
+    (do (reach-inside v x)
+        (absorb v (Pointer.get val-in-lo x) (Pointer.get val-in-hi x))))
 
   ; v may hold x or a part of it.
   (sig absorb-value (Fn [Int Int] Unit))
   (defn absorb-value [v x]
-    (do (absorb v (Pointer.get val-lo x) (Pointer.get val-hi x))
+    (do (reach-value v x)
+        (absorb v (Pointer.get val-lo x) (Pointer.get val-hi x))
         (absorb-inner v x)))
 
   ; v is the result of a call with argument x. It can only point into what x refers
   ; to if there is something of the right type in there.
   (sig absorb-argument (Fn [Int Int] Unit))
   (defn absorb-argument [v x]
-    (if (and (is-ref (type-of x)) (not (points-into (type-of v) (ty-arg (type-of x)))))
+    (if (and (and (is-ref (type-of x)) (not (points-into (type-of v) (ty-arg (type-of x))))) (not (has-pointer (type-of v))))
       (absorb-inner v x)
       (absorb-value v x)))
 
@@ -115,7 +139,8 @@
   ; the previous round of a loop, may not have come here.
   (sig widen-local (Fn [Int Int] Unit))
   (defn widen-local [e v]
-    (do (when (< (Pointer.get val-lo v) (Pointer.get env-lo e))
+    (do (widen-local-reach e v)
+        (when (< (Pointer.get val-lo v) (Pointer.get env-lo e))
           (Pointer.set! env-lo e (Pointer.get val-lo v)))
         (when (> (Pointer.get val-hi v) (Pointer.get env-hi e))
           (Pointer.set! env-hi e (Pointer.get val-hi v)))
@@ -129,7 +154,7 @@
   ; there is something to drop.
   (sig borrow-sum (Fn [] Int))
   (defn borrow-sum []
-    (let [i 0 sum 0]
+    (let [i 0 sum (reach-sum)]
       (do (while (< i env-count)
             (do (when (Pointer.get env-kept i) (set! sum (+ sum 1)))
                 (set! sum (+ sum (+ (- (Pointer.get env-hi i) (Pointer.get env-lo i))
@@ -188,6 +213,7 @@
           (die-outlives (Pointer.get val-hi v) n v))
         (while (> env-count depth)
           (do (set! env-count (- env-count 1))
+              (set! drop-reach (bit-or (Pointer.get env-reach env-count) (Pointer.get env-inside env-count)))
               (emit-drop (Pointer.get env-val env-count) (Pointer.get env-type env-count))))))
 
   ; Branches start from the same moved state, and a local counts as moved after

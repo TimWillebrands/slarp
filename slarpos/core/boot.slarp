@@ -7,7 +7,8 @@
   ; The firmware jumps to the first byte of the image, with every core on some boards. One core goes on,
   ; and ends in kernel_main at exception level 1, with a stack, zeroes in .bss, interrupts off
   ; and no page tables. On a Pi 4 the other cores never get here: the firmware has them wait in the first 4 KB of
-  ; memory, and those stay as they are. Another kernel that starts this one does it at level 1.
+  ; memory, and those stay as they are, until Cores calls them. Then they come in at start_core below. Another kernel that starts
+  ; this one does it at level 1.
   ;
   ; The two words behind the first instruction are what Pack looks for. An image that was put somewhere else than at 0x80000
   ; first moves itself: the firmware does not promise to follow kernel_address, and without it, it takes 0x200000.
@@ -154,12 +155,17 @@ move_kernel:
 5:  mov   x0, #(3 << 20)              // the floating-point registers are not a trap: apps use them
     msr   cpacr_el1, x0
     msr   spsel, #1
-    adrp  x0, kernel_stack_end
-    add   sp, x0, :lo12:kernel_stack_end
     adrp  x0, vectors
     add   x0, x0, :lo12:vectors
     msr   vbar_el1, x0
     isb
+    mrs   x0, mpidr_el1
+    and   x0, x0, #3
+    cbnz  x0, other_core
+    adrp  x0, kernel_stacks
+    add   x0, x0, :lo12:kernel_stacks
+    add   x0, x0, #0x40, lsl #12
+    mov   sp, x0
     adrp  x0, __bss_start
     add   x0, x0, :lo12:__bss_start
     adrp  x1, __bss_end
@@ -173,18 +179,107 @@ move_kernel:
 8:  wfe
     b     8b
 
-    .bss
+    // One of the other cores, that Cores called. It goes down to level 1 as the first one did, and then takes over how that one
+    // sees the memory: the four words are what Space.open gave the processor. Until then it has no caches, so it writes nothing:
+    // that would go past what the others have in theirs. It ends in core_main with its number.
+    .globl start_core
+start_core:
+    msr   daifset, #15
+    b     10b
+other_core:
+    adrp  x1, core_words
+    add   x1, x1, :lo12:core_words
+    ldp   x2, x3, [x1]
+    ldp   x4, x5, [x1, #16]
+    msr   mair_el1, x2
+    msr   tcr_el1, x3
+    msr   ttbr0_el1, x4
+    isb
+    tlbi  vmalle1
+    ic    iallu
+    dsb   sy
+    isb
+    msr   sctlr_el1, x5
+    isb
+    adrp  x1, kernel_stacks
+    add   x1, x1, :lo12:kernel_stacks
+    add   x2, x0, #1
+    lsl   x2, x2, #18
+    add   x1, x1, x2
+    mov   sp, x1
+    mov   x29, xzr
+    bl    core_main
+9:  wfe
+    b     9b
+
+    // (copy_waiting_place): put the code below where another kernel does not overwrite it, just before the place of move_kernel.
+    // A core can still be in there, from before this kernel. So what is between 40 and 50 may not change from one version to the next.
+    .globl copy_waiting_place
+copy_waiting_place:
+    adr   x1, 40f
+    adr   x2, 50f
+    mov   x3, #0x7e000
+    mov   x4, x3
+41: ldp   x5, x6, [x1], #16
+    stp   x5, x6, [x4], #16
+    cmp   x1, x2
+    b.lo  41b
+    mov   x4, x3
+42: dc    cvac, x4
+    add   x4, x4, #64
+    cmp   x4, #0x7f, lsl #12
+    b.lo  42b
+    dsb   sy
+    ic    ialluis
+    dsb   sy
+    isb
+    ret
+
+    // (leave_kernel here): for another core, before the first one starts another kernel. It writes a 4 at `here`, turns its caches off
+    // and waits as it did for the firmware: until its word at 0xd8 is an address. Nobody comes back from this.
+    .globl leave_kernel
+leave_kernel:
+    mov   x1, #0x7e000
+    isb
+    br    x1
     .balign 16
-    .skip 0x40000
-kernel_stack_end:
-    .skip 0x4000
-fault_stack_end:
+40: mov   w1, #4
+    stlr  w1, [x0]
+    mov   x3, #0x0800
+    movk  x3, #0x30d0, lsl #16
+    dsb   sy
+    msr   sctlr_el1, x3
+    isb
+    mrs   x1, mpidr_el1
+    and   x1, x1, #3
+    lsl   x1, x1, #3
+    add   x1, x1, #0xd8
+43: wfe
+    ldr   x4, [x1]
+    cbz   x4, 43b
+    ic    iallu
+    tlbi  vmalle1
+    dsb   sy
+    isb
+    br    x4
+    .balign 16
+50:
+
+    .bss
+    .balign 64
+    .globl core_words
+core_words:
+    .skip 64
+kernel_stacks:                        // 256 KB for each core
+    .skip 0x100000
+fault_stacks:                         // and 16 KB
+    .skip 0x10000
     .text
 ")
 
   ; What enter_user saves of an app, in Ints: x0 to x30, sp, pc and pstate at 0 to 33. The
   ; floating-point registers start at 36, two for each, then fpcr, fpsr and tpidr_el0. The kernel never
-  ; touches those, so they only move when another app goes on.
+  ; touches those. They are saved each time, as another core can go on with the app, and only come back when they have to.
   (def saved-size 104)
 
   ; (enter_user saved) runs an app until something happens. It gives 0 for an interrupt, and else
@@ -372,8 +467,14 @@ probe_vectors:
     eret
 
 kernel_failed:                        // the stack may be what is wrong
-    adrp  x0, fault_stack_end
-    add   sp, x0, :lo12:fault_stack_end
+    adrp  x0, fault_stacks
+    add   x0, x0, :lo12:fault_stacks
+    mrs   x1, mpidr_el1
+    and   x1, x1, #3
+    add   x1, x1, #1
+    lsl   x1, x1, #14
+    add   x0, x0, x1
+    mov   sp, x0
     mrs   x0, esr_el1
     mrs   x1, elr_el1
     mrs   x2, far_el1

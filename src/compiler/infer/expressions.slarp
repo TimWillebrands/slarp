@@ -1,15 +1,15 @@
 ; Type inference: the type of every form.
 (defmodule Infer.Expressions
-  (use Tables Output Diagnostics Broken Nodes Numbers Types Terms Errors Syntax Functions Facts Near Holes Gen.Expressions Gen.Data Gen.Asm Vectors Ask)
+  (use Tables Output Diagnostics Broken Nodes Numbers Types Terms Errors Syntax Functions Facts Near Holes Gen.Expressions Gen.Data Gen.Asm Vectors Atomics Ask)
   (private f-do f-cond f-true f-false f-not f-to-int f-to-byte f-length f-raw f-bit-not f-address f-to-pointer
            f-get-volatile f-set-volatile f-asm f-test f-replace
            f-loop f-and-or
            f-compare f-offset f-pointer-get f-nth f-push-back f-if f-pointer-set f-aset f-aset-ref f-append-raw
-           f-pointer-of
+           f-pointer-of f-to-reference f-take f-put f-part
            max-infer-depth infer-depth infer-node infer-symbol infer-ref infer-copy infer-array
            infer-do infer-let infer-cond infer-set infer-replace check-number infer-cast infer-arith infer-bit-not
-           infer-address infer-to-pointer infer-pointer-at infer-pointer-of infer-pointer-call infer-asm check-comparable
-           infer-compare infer-offset pointee array-element infer-array-ref infer-aset infer-args
+           infer-address infer-to-pointer infer-to-reference infer-pointer-at infer-pointer-of infer-pointer-call infer-asm check-comparable
+           infer-compare infer-offset pointee array-element infer-array-ref infer-aset infer-part infer-args
            infer-construct infer-member case-variant bind-case infer-cases match-type infer-match
            infer-fn infer-apply callee infer-call infer-form form-here infer-list)
 
@@ -53,16 +53,21 @@
   (def f-pointer-at 34)
   (def f-get-volatile 35)
   (def f-replace 36)
+  (def f-take 37)
   (def f-if 40) ; 3
   (def f-pointer-set 41)
   (def f-aset 42)
   (def f-aset-ref 43)
   (def f-set-volatile 44)
   (def f-append-raw 45)
+  (def f-put 46)
+  (def f-part 47)
   (def f-pointer-call 50) ; any number again
   (def f-vector 51)
   (def f-text 52)
   (def f-word 53)
+  (def f-atomic 54)
+  (def f-to-reference 55) ; 1
 
   (sig classify (Fn [Int] Int))
   (defn classify [s]
@@ -82,6 +87,9 @@
           (sym-is s "Pointer.address") f-address
           (sym-is s "Pointer.at") f-pointer-at
           (sym-is s "Pointer.to") f-to-pointer
+          (sym-is s "Pointer.ref") f-to-reference
+          (sym-is s "Pointer.take") f-take
+          (sym-is s "Pointer.put!") f-put
           (sym-is s "Pointer.of") f-pointer-of
           (sym-is s "Pointer.call") f-pointer-call
           (or (or (sym-is s "=") (sym-is s "/="))
@@ -105,6 +113,7 @@
           (sym-is s "Array.aset!") f-aset-ref
           (sym-is s "Array.unsafe-raw") f-raw
           (sym-is s "Array.append-raw") f-append-raw
+          (sym-is s "Array.part") f-part
           (and (sym-is s "show") (= (Pointer.get sym-kind s) g-none)) f-show ; or it is its own
           (is-asked s ".show") f-show
           (or (sym-is s "String.of") (and (sym-is s "str") (= (Pointer.get sym-kind s) g-none))) f-text
@@ -115,6 +124,7 @@
           (sym-is s "false") f-false
           (and (= (Pointer.get sym-kind s) g-none) (/= (member-type s) 0))
           (do (Pointer.set! sym-owner s (member-type s)) f-member)
+          (/= (atomic-of s) 0) (do (Pointer.set! sym-owner s (atomic-of s)) f-atomic)
           (/= (vector-member s) 0) (do (Pointer.set! sym-owner s (vector-member s)) f-vector)
           f-call))
 
@@ -176,14 +186,14 @@
 
   (sig infer-array (Fn [Int Int] Int))
   (defn infer-array [n first]
-    (if (= first 0)
-      (let [t (new-term ty-array (new-var))] (do (record n t) t))
-      (let [e (infer first) a (next first)]
-        (do (while (/= a 0)
-              (do (expect-term (infer a) e n a) (set! a (next a))))
-            (when (= (tm-find e) t-unit)
-              (ifail-term n "cannot store in an array: " e))
-            (set! inf-line (line-of n))
+    (let [e (new-var) a first]
+      (do (while (/= a 0)
+            (do (expect-term (infer a) e n a) (set! a (next a))))
+          (when (= (tm-find e) t-unit)
+            (ifail-term n "cannot store in an array: " e))
+          (set! inf-line (line-of n))
+          (if (= (value n) 0)
+            (let [t (new-term ty-array e)] (do (record n t) t))
             (tm-make ty-array e)))))
 
   (sig infer-do (Fn [Int] Int))
@@ -271,12 +281,15 @@
           (when (floating (if (is-vector t) (lane-of t) t)) (ifail-use n "bit operations need integers"))
           t)))
 
+  ; What a points to, or -1 if it is no pointer.
+  (sig pointed (Fn [Int Int] Int))
+  (defn pointed [n a]
+    (let [p (infer a) t (tm-open p ty-ptr)]
+      (do (when (< t 0) (ifail-part n "expected a pointer, got " p a ty-ptr)) t)))
+
   ; The address that a pointer holds.
   (sig infer-address (Fn [Int Int] Int))
-  (defn infer-address [n a]
-    (let [p (infer a)]
-      (do (when (< (tm-open p ty-ptr) 0) (ifail-part n "expected a pointer, got " p a ty-ptr))
-          t-int)))
+  (defn infer-address [n a] (do (pointed n a) t-int))
 
   (sig infer-to-pointer (Fn [Int Int] Int))
   (defn infer-to-pointer [n a]
@@ -284,6 +297,14 @@
       (if (< t 0)
         (do (ifail-part n "expected a reference, got " r a ty-ref) (new-var))
         (tm-make ty-ptr t))))
+
+  (sig infer-to-reference (Fn [Int Int] Int))
+  (defn infer-to-reference [n a]
+    (let [t (pointed n a)]
+      (if (< t 0)
+        (new-var)
+        (do (when (= (tm-kind-of (tm-find t)) ty-ref) (ifail-use n "cannot borrow a reference"))
+            (tm-make ty-ref t)))))
 
   ; a = what is there, address. As parse-term-of has it for (Ptr T).
   (sig infer-pointer-at (Fn [Int Int] Int))
@@ -392,6 +413,19 @@
       (do (expect-term (infer (next a)) t-int n (next a))
           (expect-term (infer (next (next a))) e n (next (next a)))
           x)))
+
+  ; a = array, index
+  (sig infer-nth (Fn [Int Int] Int))
+  (defn infer-nth [n a]
+    (let [e (infer-array-ref n a)]
+      (do (expect-term (infer (next a)) t-int n (next a)) (tm-make ty-ref e))))
+
+  ; a = reference to an array, from, how many
+  (sig infer-part (Fn [Int Int] Int))
+  (defn infer-part [n a]
+    (let [e (tm-open (infer-nth n a) ty-ref)]
+      (do (expect-term (infer (next (next a))) t-int n (next (next a)))
+          (tm-make ty-ref (tm-make ty-array e)))))
 
   ; Arguments of type t1 and, unless that is -1, t2.
   (sig infer-args (Fn [Int Int Int Int Int] Int))
@@ -554,7 +588,7 @@
 
   (sig infer-form (Fn [Int Int Int Int] Int))
   (defn infer-form [n s a f]
-    (let [line (line-of n) need (cond (< f 10) -1 (<= f f-to-pointer) 1 (< f 40) 2 (< f 50) 3 -1)]
+    (let [need (cond (< f 10) -1 (or (<= f f-to-pointer) (= f f-to-reference)) 1 (< f 40) 2 (< f 50) 3 -1)]
       (cond
         (and (>= need 0) (/= (chain-len a) need))
         (do (iarity n need 0) (new-var))
@@ -575,26 +609,27 @@
         (do (check-lanes n (Pointer.get sym-owner s) a false) (infer-apply n (vector-fn (Pointer.get sym-owner s)) a))
         (= f f-compare) (infer-compare n a)
         (= f f-bit-not) (infer-bit-not n a)
+        (= f f-to-int) (do (expect-term (infer a) t-byte n a) t-int)
+        (= f f-to-byte) (do (expect-term (infer a) t-int n a) t-byte)
+        (= f f-the) (let [t (parse-term a)] (do (expect-term (infer (next a)) t n (next a)) t))
+        (= f f-match) (infer-match n a false)
+        (= f f-match-ref) (infer-match n a true)
         (= f f-address) (infer-address n a)
         (= f f-to-pointer) (infer-to-pointer n a)
+        (= f f-to-reference) (infer-to-reference n a)
         (= f f-pointer-at) (infer-pointer-at n a)
         (= f f-pointer-of) (infer-pointer-of n a)
         (= f f-pointer-call) (infer-pointer-call n a)
         (= f f-asm) (infer-asm n a)
-        (= f f-to-int) (do (expect-term (infer a) t-byte n a) t-int)
-        (= f f-to-byte) (do (expect-term (infer a) t-int n a) t-byte)
+        (= f f-atomic) (infer-atomic n (Pointer.get sym-owner (value (value n))) a)
         (= f f-offset) (infer-offset n a)
-        (or (= f f-pointer-get) (= f f-get-volatile)) (pointee (infer-offset n a))
-        (or (= f f-pointer-set) (= f f-set-volatile))
+        (or (= f f-take) (or (= f f-pointer-get) (= f f-get-volatile))) (pointee (infer-offset n a))
+        (or (= f f-put) (or (= f f-pointer-set) (= f f-set-volatile)))
         (let [p (infer-offset n a)]
           (do (expect-term (infer (next (next a))) (pointee p) n (next (next a))) t-unit))
-        (= f f-the) (let [t (parse-term a)] (do (expect-term (infer (next a)) t n (next a)) t))
-        (= f f-match) (infer-match n a false)
-        (= f f-match-ref) (infer-match n a true)
         (= f f-length) (do (infer-array-ref n a) t-int)
-        (= f f-nth)
-        (let [e (infer-array-ref n a)]
-          (do (expect-term (infer (next a)) t-int n (next a)) (tm-make ty-ref e)))
+        (= f f-nth) (infer-nth n a)
+        (= f f-part) (infer-part n a)
         (= f f-push-back)
         (let [x (infer a) e (array-element n x a)]
           (do (expect-term (infer (next a)) e n (next a)) x))
@@ -607,11 +642,11 @@
               (expect-term (infer (next (next a))) t-int n (next (next a)))
               x))
         (= f f-show) ; of any type, see gen-show
-        (do (infer a) (set! inf-line line) (tm-make ty-array t-byte))
+        (do (infer a) (set! inf-line (line-of n)) (tm-make ty-array t-byte))
         (= f f-text) ; the same for each of them, see gen-text
         (let [part a]
           (do (while (/= part 0) (do (infer part) (set! part (next part))))
-              (set! inf-line line)
+              (set! inf-line (line-of n))
               (tm-make ty-array t-byte)))
         (= f f-word) ; the name in a command such as (run ls): its text, and then itself if it is a variable, see ns-walk-list
         (do (when (/= (next a) 0) (ifail-unknown n "a word, and also a variable" (value (next a)) 0))

@@ -1,0 +1,681 @@
+; Code that runs on all cores: (include "threads.slarp"), after std.slarp. docs/concurrency.md explains it.
+;
+;   Lanes     the same work on several cores, and then wait for all of it. What the fn captured it can only read
+;   Thread    work that goes on by itself. What the fn captured goes along
+;   Channel   a queue of a fixed size between threads. Whoever has to wait sleeps
+;   Ring      the same without ever waiting, for sound and for interrupts
+;   Lock      a value that one thread at a time can use. Shared: one that many can read. Snapshot: that, and one can replace it
+;   AtomicInt and AtomicBool   one number that every thread can change, with the memory order in the name
+;
+; A program with a data race does not compile. For that the compiler believes what (concurrent ...) says of the functions in
+; here, and does not look into them. All else it checks.
+;
+; Safe code can use what is offered here: it only takes time and memory. So each of those has to hold for any argument.
+
+; ------------------------------------------------------------ memory
+
+; What all of this is made of. Trusted code of other modules can use it too.
+(defmodule Raw
+  (concurrent new)
+
+  (sig size-of (Fn [(Ptr a)] Int))
+  (defn size-of [p] (- (Pointer.address (Pointer.add p 1)) (Pointer.address p)))
+
+  ; More than there is, and still a size that fits in an Int.
+  (sig most-bytes (Fn [] Int))
+  (defn most-bytes [] (* 1073741824 65536))
+  ; Room for so many values, each at a multiple of 16 or more often. Nothing is in there yet.
+  (sig new (Fn [Int] (Ptr a)))
+  (defn new [n]
+    (let [p (Pointer.at a 0) size (Int.max 1 (size-of p)) fits (and (>= n 0) (<= n (/ (most-bytes) size)))
+          at (if fits (Pointer.address (alloc (Int.max 16 (* n size)))) 0)]
+      (do (when (= at 0) (panic "out of memory")) (Pointer.at a at))))
+  (sig free (Fn [(Ptr a)] Unit))
+  (defn free [p] (dealloc (Pointer.at Byte (Pointer.address p))))
+
+  ; How a type looks from here that has nothing in it but plain memory.
+  (sig as-int (Fn [(Ptr a)] (Ptr Int)))
+  (defn as-int [p] (Pointer.at Int (Pointer.address p)))
+  (sig as-word (Fn [(Ptr a)] (Ptr UInt32)))
+  (defn as-word [p] (Pointer.at UInt32 (Pointer.address p)))
+
+  (register os-wait (Fn [(Ptr UInt32) UInt32] Int) "os_wait")
+  (register os-wake (Fn [(Ptr UInt32) Int] Unit) "os_wake")
+  (register os-thread (Fn [(Ptr Int)] Int) "os_thread")
+  (register os-join (Fn [(Ptr Int)] Unit) "os_join")
+  (register os-called (Fn [Int] Int) "os_called")
+  (register os-processors (Fn [] Int) "os_processors")
+
+  ; Until this number is no longer in this place, or shorter: whoever calls this looks again.
+  (sig sleep (Fn [(Ptr UInt32) UInt32] Unit))
+  (defn sleep [place seen]
+    (when (= (os-wait place seen) -1) (panic "this waits for another thread, and this system has only one"))))
+
+; ------------------------------------------------------------ lanes
+
+(defmodule Lanes
+  (sealed)
+  (private main run most-lanes record parts whole)
+  (offer all each each-on make make-on ranges ranges-on split! split-on! split2! split2-on! map map-on sum sum-on)
+  (concurrent all (lanes each each-on make make-on ranges ranges-on split! split-on! split2! split2-on! sum sum-on) (looks map map-on))
+
+  ; How many processors there are for this program.
+  (sig all (Fn [] Int))
+  (defn all [] (Int.max 1 (Raw.os-processors)))
+
+  ; A thread runs the function whose address is in `job`, with the number behind it.
+  (sig main (Fn [Int] Unit))
+  (defn main [job]
+    (let [f (Pointer.ref (Pointer.at (Fn [Int] Unit) (Pointer.get (Pointer.at Int job) 0)))]
+      (f (Pointer.get (Pointer.at Int job) 1))))
+  (export main "slarp_lane")
+
+  (def most-lanes 256)
+  (def record 10) ; how many numbers each lane needs: 8 for the system, and a job
+
+  ; f on so many lanes, each with its own number. This thread is lane 0. If the system has no thread for another one, then that
+  ; does not run: f takes its work from a counter, so the others do it.
+  (sig run (Fn [Int (Fn [Int] Unit)] Unit))
+  (defn run [lanes f]
+    (let [n (Int.min lanes most-lanes)]
+      (if (<= n 1)
+        (f 0)
+        (let [records (the (Ptr Int) (Raw.new (* n record))) g &f started 1 more true lane 1]
+          (do (while (and more (< started n))
+                (let [r (Pointer.add records (* started record))]
+                  (do (Pointer.set! r 0 (Pointer.address (Pointer.of main)))
+                      (Pointer.set! r 1 (Pointer.address (Pointer.add r 8)))
+                      (Pointer.set! r 2 (+ (* 2 started) 2))
+                      (Pointer.set! r 8 (Pointer.address (Pointer.to g)))
+                      (Pointer.set! r 9 started)
+                      (if (= (Raw.os-thread r) 0) (set! started (+ started 1)) (set! more false)))))
+              (let [name (Raw.os-called 2)] (do (g 0) (Raw.os-called name)))
+              (while (< lane started) (do (Raw.os-join (Pointer.add records (* lane record))) (set! lane (+ lane 1))))
+              (Raw.free records))))))
+
+  ; How many parts of this size n is, and where a part ends.
+  (sig parts (Fn [Int Int] Int))
+  (defn parts [n size]
+    (do (assert (> size 0) "Lanes: a part needs a size above 0") (if (<= n 0) 0 (+ (/ (- n 1) size) 1))))
+
+  ; (f from to) for each part of `size` numbers of those from 0 up to n. The last part can be smaller.
+  (sig ranges-on (Fn [Int Int Int (Fn [Int Int] Unit)] Unit))
+  (defn ranges-on [lanes n size f]
+    (let [count (parts n size) next 0 at (Pointer.to &next) g &f]
+      (run (Int.min lanes count)
+           (fn [lane]
+             (let [i (Pointer.add-relaxed! at 1)]
+               (while (< i count)
+                 (do (g (* i size) (if (= i (- count 1)) n (* (+ i 1) size)))
+                     (set! i (Pointer.add-relaxed! at 1)))))))))
+  (sig ranges (Fn [Int Int (Fn [Int Int] Unit)] Unit))
+  (defn ranges [n size f] (ranges-on (all) n size f))
+
+  ; (f i) for each i from 0 up to n. A lane that is done takes the next one, so they can differ in how long they take.
+  (sig each-on (Fn [Int Int (Fn [Int] Unit)] Unit))
+  (defn each-on [lanes n f] (let [g &f] (ranges-on lanes n 1 (fn [i end] (g i)))))
+  (sig each (Fn [Int (Fn [Int] Unit)] Unit))
+  (defn each [n f] (each-on (all) n f))
+
+  ; (f part i) for each part of `size` elements of xs. No other lane has that part, so f can change it.
+  (sig split-on! (Fn [Int (Ref (Array a)) Int (Fn [(Ref (Array a)) Int] Unit)] Unit))
+  (defn split-on! [lanes xs size f]
+    (let [g &f]
+      (ranges-on lanes (Array.length xs) size
+                 (fn [from to] (g (Array.part xs from (- to from)) (/ from size))))))
+  (sig split! (Fn [(Ref (Array a)) Int (Fn [(Ref (Array a)) Int] Unit)] Unit))
+  (defn split! [xs size f] (split-on! (all) xs size f))
+
+  ; The same for two arrays of the same length: (f part-of-xs part-of-ys i).
+  (sig split2-on! (Fn [Int (Ref (Array a)) (Ref (Array b)) Int (Fn [(Ref (Array a)) (Ref (Array b)) Int] Unit)] Unit))
+  (defn split2-on! [lanes xs ys size f]
+    (let [g &f]
+      (do (assert (= (Array.length xs) (Array.length ys)) "Lanes.split2!: the arrays differ in length")
+          (ranges-on lanes (Array.length xs) size
+                     (fn [from to] (g (Array.part xs from (- to from)) (Array.part ys from (- to from)) (/ from size)))))))
+  (sig split2! (Fn [(Ref (Array a)) (Ref (Array b)) Int (Fn [(Ref (Array a)) (Ref (Array b)) Int] Unit)] Unit))
+  (defn split2! [xs ys size f] (split2-on! (all) xs ys size f))
+
+  ; An array of n values: what f makes of each number from 0 up to n.
+  (sig make-on (Fn [Int Int (Fn [Int] b)] (Array b)))
+  (defn make-on [lanes n f]
+    (if (<= n 0) [] (let [ys (the (Ptr b) (Raw.new n)) g &f]
+                      (do (ranges-on lanes n (Int.max 1 (/ n 1024))
+                                     (fn [from to] (let [i from] (while (< i to) (do (Pointer.put! ys i (g i)) (set! i (+ i 1)))))))
+                          (whole ys n)))))
+  (sig make (Fn [Int (Fn [Int] b)] (Array b)))
+  (defn make [n f] (make-on (all) n f))
+
+  ; An array of what f makes of each element, in their order.
+  (sig map-on (Fn [Int (Ref (Array a)) (Fn [(Ref a)] b)] (Array b)))
+  (defn map-on [lanes xs f] (let [g &f] (make-on lanes (Array.length xs) (fn [i] (g (Array.nth xs i))))))
+  (sig map (Fn [(Ref (Array a)) (Fn [(Ref a)] b)] (Array b)))
+  (defn map [xs f] (map-on (all) xs f))
+
+  ; The array that these n values are, in memory from alloc. An array is a pointer, a length and how much there is room for.
+  (sig whole (Fn [(Ptr b) Int] (Array b)))
+  (defn whole [ys n]
+    (let [empty (the (Array b) []) at (Pointer.to &empty) words (Raw.as-int at)]
+      (do (Pointer.set! words 0 (Pointer.address ys))
+          (Pointer.set! words 1 n)
+          (Pointer.set! words 2 n)
+          empty)))
+
+  ; f gives a total of the numbers from `from` up to `to`, and add makes one out of two. Each part has `size` numbers, and the
+  ; totals are added in the order of the parts. So the answer is the same on any number of lanes, also of floats.
+  (sig sum-on (Fn [Int Int Int (Fn [Int Int] a) (Fn [a a] a)] a))
+  (defn sum-on [lanes n size f add]
+    (let [count (parts n size) g &f]
+      (if (<= count 1)
+        (g 0 n)
+        (let [totals (the (Ptr a) (Raw.new count))]
+          (do (ranges-on lanes n size (fn [from to] (Pointer.put! totals (/ from size) (g from to))))
+              (let [total (Pointer.take totals 0) i 1]
+                (do (while (< i count) (do (set! total (add total (Pointer.take totals i))) (set! i (+ i 1))))
+                    (Raw.free totals)
+                    total)))))))
+  (sig sum (Fn [Int Int (Fn [Int Int] a) (Fn [a a] a)] a))
+  (defn sum [n size f add] (sum-on (all) n size f add)))
+
+; ------------------------------------------------------------ threads
+
+; (Thread.spawn (fn [] ...)) starts a thread, and (Thread.join thread) waits for it and gives what the fn gave. What the fn
+; captured goes along, and is dropped on that thread. A Thread that is dropped is waited for too, so none is left behind. If the
+; system has no threads, spawn runs the fn itself, and then goes on.
+(defmodule Thread
+  (sealed)
+  (opaque Thread)
+  (private main numbers work-of do-work wait result-of end)
+  (offer spawn join join-all)
+  (concurrent Thread join join-all (thread spawn))
+  (deftype (Thread a) [record (Ptr Int) result (Ptr a)])
+
+  ; The record has 8 numbers for the system, and then: whether it still has to be waited for, whether there is a result that nobody
+  ; took, and the fn.
+  (sig work-of (Fn [(Ptr Int)] (Ptr (Fn [] Unit))))
+  (defn work-of [record] (Pointer.at (Fn [] Unit) (Pointer.address (Pointer.add record 10))))
+  (sig do-work (Fn [(Ptr Int)] Unit))
+  (defn do-work [record] (let [work (Pointer.take (work-of record) 0)] (work)))
+  (sig main (Fn [Int] Unit))
+  (defn main [record] (do-work (Pointer.at Int record)))
+  (export main "slarp_thread")
+
+  (def numbers (static Int 1)) ; how many there have been
+  (sig spawn (Fn [(Fn [] a)] (Thread a)))
+  (defn spawn [f]
+    (let [record (the (Ptr Int) (Raw.new 12)) result (the (Ptr a) (Raw.new 1)) name (+ (* 2 (+ (Pointer.add-relaxed! numbers 1) 1)) 1)]
+      (do (Pointer.put! (work-of record) 0 (fn [] (Pointer.put! result 0 (f))))
+          (Pointer.set! record 0 (Pointer.address (Pointer.of main)))
+          (Pointer.set! record 1 (Pointer.address record))
+          (Pointer.set! record 2 name)
+          (Pointer.set! record 8 1)
+          (Pointer.set! record 9 1)
+          (let [answer (Raw.os-thread record)]
+            (do (assert (/= answer -2) "Thread.spawn: the system has no thread left")
+                (when (= answer -1) ; there are no threads here at all, so this one does it
+                  (let [old (Raw.os-called name)]
+                    (do (Pointer.set! record 8 0) (do-work record) (Raw.os-called old) ())))))
+          (Thread.init record result))))
+
+  (sig wait (Fn [(Ptr Int)] Unit))
+  (defn wait [record] (when (= (Pointer.get record 8) 1) (do (Pointer.set! record 8 0) (Raw.os-join record))))
+
+  (sig result-of (Fn [(Ref (Thread a))] a))
+  (defn result-of [thread]
+    (let [record @(Thread.record thread)]
+      (do (wait record)
+          (Pointer.set! record 9 0)
+          (Pointer.take @(Thread.result thread) 0))))
+  (sig join (Fn [(Thread a)] a))
+  (defn join [thread] (result-of &thread))
+  ; What each of them gave, in the same order.
+  (sig join-all (Fn [(Array (Thread a))] (Array a)))
+  (defn join-all [threads] (Array.map &threads (fn [thread] (result-of thread))))
+
+  (sig end (Fn [(Ref (Thread a))] Unit))
+  (defn end [thread]
+    (let [record @(Thread.record thread) result @(Thread.result thread)]
+      (do (wait record)
+          (when (= (Pointer.get record 9) 1) (let [unused (Pointer.take result 0)] ()))
+          (Raw.free result)
+          (Raw.free record))))
+  (implement drop Thread end))
+
+; ------------------------------------------------------------ what several threads have
+
+; It has a count of who has it. That is the first number of its memory, and who goes last frees it.
+(defmodule Raw.Count
+  (sig one-more (Fn [(Ptr Int)] Unit))
+  (defn one-more [count] (do (Pointer.add-relaxed! count 1) ()))
+  ; How many are left. If that is none, all that the others did to it has happened.
+  (sig one-less (Fn [(Ptr Int)] Int))
+  (defn one-less [count]
+    (let [left (- (Pointer.add-release! count -1) 1)] (do (when (= left 0) (Pointer.fence-acquire)) left))))
+
+; A lock is 0 when it is free, 1 when a thread has it, and 2 when others may be asleep until it is free.
+(defmodule Raw.Mutex
+  (sig lock (Fn [(Ptr UInt32)] Unit))
+  (defn lock [word]
+    (when (/= (Pointer.compare-swap-acquire! word 0u32 1u32) 0u32)
+      (while (/= (Pointer.swap-acquire! word 2u32) 0u32) (Raw.sleep word 2u32))))
+  (sig unlock (Fn [(Ptr UInt32)] Unit))
+  (defn unlock [word] (when (= (Pointer.swap-release! word 0u32) 2u32) (Raw.os-wake word 0)))
+
+  ; This value has the lock, and gives it back when it is dropped.
+  (deftype Held [word (Ptr UInt32)])
+  (sig hold (Fn [(Ptr UInt32)] Held))
+  (defn hold [word] (do (lock word) (Held.init word)))
+  (sig give-back (Fn [(Ref Held)] Unit))
+  (defn give-back [held] (unlock @(Held.word held)))
+  (implement drop Held give-back))
+
+; Threads that sleep until something changes. They look at a number that changes along with it, `turn`, and are counted in `sleepers`.
+;
+; Who waits: read turn, count itself, look once more whether there is something, and only then sleep, as long as turn is what it was.
+; Who changes something: change it, and look whether anybody sleeps. One of the two sees the other: that is what both fences are for.
+(defmodule Raw.Event
+  (sig turn (Fn [(Ptr Int)] (Ptr UInt32)))
+  (defn turn [event] (Raw.as-word event))
+  (sig sleepers (Fn [(Ptr Int)] (Ptr Int)))
+  (defn sleepers [event] (Pointer.add event 1))
+
+  (sig begin (Fn [(Ptr Int)] UInt32))
+  (defn begin [event]
+    (let [seen (Pointer.load-acquire (turn event))] (do (Pointer.add-seq! (sleepers event) 1) (Pointer.fence-seq) seen)))
+  (sig sleep (Fn [(Ptr Int) UInt32] Unit))
+  (defn sleep [event seen] (Raw.sleep (turn event) seen))
+  (sig end (Fn [(Ptr Int)] Unit))
+  (defn end [event] (do (Pointer.add-relaxed! (sleepers event) -1) ()))
+
+  (sig tell (Fn [(Ptr Int)] Unit))
+  (defn tell [event]
+    (do (Pointer.fence-seq) (when (> (Pointer.load-relaxed (sleepers event)) 0) (tell-all event))))
+  (sig tell-all (Fn [(Ptr Int)] Unit))
+  (defn tell-all [event] (do (Pointer.add-seq! (turn event) 1u32) (Raw.os-wake (turn event) 1))))
+
+; A queue in a circle, after Dmitry Vyukov. Each place has a turn: the number of the push that it is free for, or one more than that when
+; it is full. So whoever comes for a place knows from the turn alone whether it is time, and all that threads fight over is a number.
+; Nobody waits for anybody. A thread that is stopped halfway a push only hides what was pushed after it.
+(defmodule Raw.Queue
+  (private closed)
+  (deftype (Queue a) [count (Ptr Int) turns (Ptr Int) values (Ptr a) room Int])
+  (def head 16) ; in the memory at count: which place is next for a pop, and which for a push. These only grow
+  (def tail 32) ; they are far from each other, as two processors that write near each other are slow
+
+  ; Room for at least n: a power of two, and at least 2. The memory at count begins with a 1 and then has zeros.
+  (sig new (Fn [Int] (Queue a)))
+  (defn new [n]
+    (let [room 2 count (the (Ptr Int) (Raw.new 48)) i 1]
+      (do (assert (<= n (Raw.most-bytes)) "out of memory")
+          (while (< room n) (set! room (* room 2)))
+          (Pointer.set! count 0 1)
+          (while (< i 48) (do (Pointer.set! count i 0) (set! i (+ i 1))))
+          (let [turns (the (Ptr Int) (Raw.new room))]
+            (do (set! i 0)
+                (while (< i room) (do (Pointer.set! turns i i) (set! i (+ i 1))))
+                (Queue.init count turns (Raw.new room) room))))))
+
+  ; Which place is next, if its turn is `ahead` of its number: -1 if it is not that far yet.
+  (sig claim (Fn [(Ref (Queue a)) Int Int] Int))
+  (defn claim [queue end ahead]
+    (let [turns @(Queue.turns queue) last (- @(Queue.room queue) 1) next (Pointer.add @(Queue.count queue) end) at (Pointer.load-relaxed next) found -2]
+      (do (while (= found -2)
+            (let [early (- (Pointer.load-acquire (Pointer.add turns (bit-and at last))) (+ at ahead))]
+              (cond (< early 0) (set! found -1)
+                    (> early 0) (set! at (Pointer.load-relaxed next))
+                    (let [was (Pointer.compare-swap-relaxed! next at (+ at 1))]
+                      (if (= was at) (set! found at) (set! at was))))))
+          found)))
+
+  ; Nothing if x is in there now, and x itself if it is full.
+  (sig push (Fn [(Ref (Queue a)) a] (Maybe a)))
+  (defn push [queue x]
+    (let [at (claim queue tail 0) i (bit-and at (- @(Queue.room queue) 1))]
+      (if (< at 0)
+        (Maybe.Just x)
+        (do (Pointer.put! @(Queue.values queue) i x)
+            (Pointer.store-release! (Pointer.add @(Queue.turns queue) i) (+ at 1))
+            (Maybe.Nothing)))))
+  (sig pop (Fn [(Ref (Queue a))] (Maybe a)))
+  (defn pop [queue]
+    (let [at (claim queue head 1) room @(Queue.room queue) i (bit-and at (- room 1))]
+      (if (< at 0)
+        (Maybe.Nothing)
+        (let [x (Pointer.take @(Queue.values queue) i)]
+          (do (Pointer.store-release! (Pointer.add @(Queue.turns queue) i) (+ at room))
+              (Maybe.Just x))))))
+
+  ; A queue can close: then 2^60 is added to `tail`. No place ever has that turn, so each push after that finds the queue full, and each
+  ; one that got a place came before it. So whoever sees that it is closed also sees how many values there were in all.
+  (sig closed (Fn [] Int))
+  (defn closed [] (* 1073741824 1073741824))
+  (sig close (Fn [(Ref (Queue a))] Unit))
+  (defn close [queue] (do (Pointer.or-release! (Pointer.add @(Queue.count queue) tail) (closed)) ()))
+  (sig is-closed (Fn [(Ref (Queue a))] Bool))
+  (defn is-closed [queue] (>= (Pointer.load-acquire (Pointer.add @(Queue.count queue) tail)) (closed)))
+  ; Is it closed, and did everything that was in it come out? If a push is halfway, it did not.
+  (sig is-done (Fn [(Ref (Queue a))] Bool))
+  (defn is-done [queue]
+    (let [all (- (Pointer.load-acquire (Pointer.add @(Queue.count queue) tail)) (closed))]
+      (and (>= all 0) (= (Pointer.load-relaxed (Pointer.add @(Queue.count queue) head)) all))))
+
+  ; The same queue once more, and one less. That says how many are left, and after the last one there is nothing.
+  (sig share (Fn [(Ref (Queue a))] (Queue a)))
+  (defn share [queue] (do (Raw.Count.one-more @(Queue.count queue)) @queue))
+  (sig end (Fn [(Ref (Queue a))] Int))
+  (defn end [queue]
+    (let [left (Raw.Count.one-less @(Queue.count queue)) more (= left 0)]
+      (do (while more (match (pop queue) (Maybe.Just _) () (Maybe.Nothing) (set! more false)))
+          (when (= left 0)
+            (do (Raw.free @(Queue.values queue)) (Raw.free @(Queue.turns queue)) (Raw.free @(Queue.count queue))))
+          left))))
+
+; A queue of a fixed size that nobody ever waits for, and that does not ask for memory after Ring.new: for the thread that makes sound,
+; and for an interrupt. Every thread that uses it gets one of its own from Ring.share, and all of those are the same ring.
+(defmodule Ring
+  (sealed)
+  (opaque Ring)
+  (private end)
+  (offer new share push! pop!)
+  (concurrent Ring share (keeps new push!) (anywhere push! pop!))
+  (deftype (Ring a) [queue (Raw.Queue.Queue a)])
+
+  ; Room for at least n: a power of two, and at least 2.
+  (sig new (Fn [Int] (Ring a)))
+  (defn new [n] (Ring.init (Raw.Queue.new n)))
+  (sig share (Fn [(Ref (Ring a))] (Ring a)))
+  (defn share [ring] (Ring.init (Raw.Queue.share (Ring.queue ring))))
+  ; False if it is full, and then x is dropped.
+  (sig push! (Fn [(Ref (Ring a)) a] Bool))
+  (defn push! [ring x] (match (Raw.Queue.push (Ring.queue ring) x) (Maybe.Nothing) true (Maybe.Just _) false))
+  ; The oldest that is in there.
+  (sig pop! (Fn [(Ref (Ring a))] (Maybe a)))
+  (defn pop! [ring] (Raw.Queue.pop (Ring.queue ring)))
+
+  (sig end (Fn [(Ref (Ring a))] Unit))
+  (defn end [ring] (do (Raw.Queue.end (Ring.queue ring)) ()))
+  (implement drop Ring end))
+
+; A queue of a fixed size between threads. Every thread that uses it gets one of its own from Channel.share, and all of those are the same
+; channel. It is closed by Channel.close!, and also when nobody else has it anymore: then waiting would never end.
+(defmodule Channel
+  (sealed)
+  (opaque Channel)
+  (private end more space users at is-alone is-left)
+  (offer new share send! offer! send-over! receive! poll! close!)
+  (concurrent Channel share receive! poll! close! (keeps new send! offer! send-over!))
+  (deftype (Channel a) [queue (Raw.Queue.Queue a)])
+
+  (def more 2)   ; in the memory of the queue: the event that something was sent
+  (def space 4)  ; and that something was received
+  (def users 6)  ; how many threads have it. The count of the queue says how many can still look at its memory
+  (sig at (Fn [(Ref (Channel a)) Int] (Ptr Int)))
+  (defn at [channel i] (Pointer.add @(Raw.Queue.Queue.count (Channel.queue channel)) i))
+
+  ; Room for at least n: a power of two, and at least 2.
+  (sig new (Fn [Int] (Channel a)))
+  (defn new [n] (let [channel (Channel.init (Raw.Queue.new n))] (do (Pointer.set! (at &channel users) 0 1) channel)))
+  (sig share (Fn [(Ref (Channel a))] (Channel a)))
+  (defn share [channel] (do (Raw.Count.one-more (at channel users)) (Channel.init (Raw.Queue.share (Channel.queue channel)))))
+
+  ; Is there nobody else who can end the waiting?
+  (sig is-alone (Fn [(Ref (Channel a))] Bool))
+  (defn is-alone [channel] (= (Pointer.load-acquire (at channel users)) 1))
+  (sig is-left (Fn [(Ref (Maybe a))] Bool))
+  (defn is-left [x] (match-ref x (Maybe.Just _) true (Maybe.Nothing) false))
+
+  ; Nothing if x is sent, and x itself if it is full or closed.
+  (sig offer! (Fn [(Ref (Channel a)) a] (Maybe a)))
+  (defn offer! [channel x]
+    (let [left (Raw.Queue.push (Channel.queue channel) x)] (do (when (not (is-left &left)) (Raw.Event.tell (at channel more))) left)))
+
+  ; Waits while it is full. False if it is closed, and then x is dropped.
+  (sig send! (Fn [(Ref (Channel a)) a] Bool))
+  (defn send! [channel x]
+    (let [left (offer! channel x) event (at channel space) waiting (is-left &left) sent (not waiting)]
+      (do (while waiting
+            (let [seen (Raw.Event.begin event)]
+              (do (set! left (match left (Maybe.Just y) (offer! channel y) (Maybe.Nothing) (Maybe.Nothing)))
+                  (cond (not (is-left &left)) (do (set! waiting false) (set! sent true))
+                        (or (Raw.Queue.is-closed (Channel.queue channel)) (is-alone channel)) (set! waiting false)
+                        (Raw.Event.sleep event seen))
+                  (Raw.Event.end event))))
+          sent)))
+
+  ; Never waits: if it is full, x takes the place of the oldest one. It gives what is not in there now: nothing if there was room, and
+  ; else that oldest one. It can be more than one, if other threads take the place that came free. And x itself is there too if it
+  ; is not sent: the channel is closed, or other threads are halfway with all of its places.
+  (sig send-over! (Fn [(Ref (Channel a)) a] (Array a)))
+  (defn send-over! [channel x]
+    (let [left (offer! channel x) out [] going true queue (Channel.queue channel)]
+      (do (while (and going (is-left &left))
+            (match (if (Raw.Queue.is-closed queue) (Maybe.Nothing) (Raw.Queue.pop queue))
+              (Maybe.Just old) (do (set! out (Array.push-back out old))
+                                   (set! left (match left (Maybe.Just y) (offer! channel y) (Maybe.Nothing) (Maybe.Nothing))))
+              (Maybe.Nothing) (set! going false)))
+          (match left (Maybe.Just y) (Array.push-back out y) (Maybe.Nothing) out))))
+
+  ; What was sent first, or nothing if there is nothing now.
+  (sig poll! (Fn [(Ref (Channel a))] (Maybe a)))
+  (defn poll! [channel]
+    (let [x (Raw.Queue.pop (Channel.queue channel))]
+      (do (when (is-left &x) (Raw.Event.tell (at channel space))) x)))
+
+  ; Waits while there is nothing. Nothing if all came out of a closed one, or if nobody else has it and nothing is in there.
+  (sig receive! (Fn [(Ref (Channel a))] (Maybe a)))
+  (defn receive! [channel]
+    (let [x (poll! channel) event (at channel more) waiting (not (is-left &x))]
+      (do (while waiting
+            (let [seen (Raw.Event.begin event) alone (is-alone channel)] ; before it looks: what was sent before that still counts
+              (do (set! x (poll! channel))
+                  (cond (is-left &x) (set! waiting false)
+                        (or alone (Raw.Queue.is-done (Channel.queue channel))) (set! waiting false)
+                        (Raw.Event.sleep event seen))
+                  (Raw.Event.end event))))
+          x)))
+
+  ; Nothing can be sent from now on. What is in there can still be received.
+  (sig close! (Fn [(Ref (Channel a))] Unit))
+  (defn close! [channel]
+    (do (Raw.Queue.close (Channel.queue channel)) (Raw.Event.tell-all (at channel more)) (Raw.Event.tell-all (at channel space))))
+
+  ; If one is left, that one can be waiting for the others.
+  (sig end (Fn [(Ref (Channel a))] Unit))
+  (defn end [channel]
+    (do (when (= (Raw.Count.one-less (at channel users)) 1) (do (Raw.Event.tell-all (at channel more)) (Raw.Event.tell-all (at channel space))))
+        (Raw.Queue.end (Channel.queue channel))
+        ()))
+  (implement drop Channel end))
+
+; ------------------------------------------------------------ Lock
+
+; A value that one thread at a time can use. Every thread that uses it gets one of its own from Lock.share, and all of those are the same
+; lock. What is inside only comes out through a function that has the lock, and a reference to it cannot leave that.
+(defmodule Lock
+  (sealed)
+  (opaque Lock)
+  (private end word)
+  (offer new share with! change! swap! with2!)
+  (concurrent Lock share with! change! with2! (keeps new swap!))
+  (deftype (Lock a) [count (Ptr Int) inside (Ptr a)])
+  (sig word (Fn [(Ref (Lock a))] (Ptr UInt32)))
+  (defn word [lock] (Raw.as-word (Pointer.add @(Lock.count lock) 1)))
+
+  (sig new (Fn [a] (Lock a)))
+  (defn new [x]
+    (let [count (the (Ptr Int) (Raw.new 2)) inside (Raw.new 1)]
+      (do (Pointer.set! count 0 1) (Pointer.set! count 1 0) (Pointer.put! inside 0 x) (Lock.init count inside))))
+  (sig share (Fn [(Ref (Lock a))] (Lock a)))
+  (defn share [lock] (do (Raw.Count.one-more @(Lock.count lock)) (Lock.init @(Lock.count lock) @(Lock.inside lock))))
+
+  ; What f gives when it gets a reference to the value. Nobody else has it until f is done. If f asks for the same lock, it waits forever.
+  (sig with! (Fn [(Ref (Lock a)) (Fn [(Ref a)] b)] b))
+  (defn with! [lock f] (let [held (Raw.Mutex.hold (word lock))] (f (Pointer.ref @(Lock.inside lock)))))
+  ; The value becomes what f makes of it.
+  (sig change! (Fn [(Ref (Lock a)) (Fn [a] a)] Unit))
+  (defn change! [lock f]
+    (let [held (Raw.Mutex.hold (word lock)) inside @(Lock.inside lock)] (Pointer.put! inside 0 (f (Pointer.take inside 0)))))
+  ; The value becomes x, and this gives what it was.
+  (sig swap! (Fn [(Ref (Lock a)) a] a))
+  (defn swap! [lock x]
+    (let [held (Raw.Mutex.hold (word lock)) inside @(Lock.inside lock) old (Pointer.take inside 0)] (do (Pointer.put! inside 0 x) old)))
+
+  ; The same with two locks at once. The one that comes first in memory is taken first, so two threads that need the same two never wait
+  ; for each other. It has to be two different locks.
+  (sig with2! (Fn [(Ref (Lock a)) (Ref (Lock b)) (Fn [(Ref a) (Ref b)] c)] c))
+  (defn with2! [one two f]
+    (let [p (word one) q (word two) first (< (Pointer.address p) (Pointer.address q))]
+      (do (assert (not (Pointer.eq p q)) "Lock.with2!: this is the same lock twice")
+          (let [held (Raw.Mutex.hold (if first p q)) held-too (Raw.Mutex.hold (if first q p))]
+            (f (Pointer.ref @(Lock.inside one)) (Pointer.ref @(Lock.inside two)))))))
+
+  (sig end (Fn [(Ref (Lock a))] Unit))
+  (defn end [lock]
+    (when (= (Raw.Count.one-less @(Lock.count lock)) 0)
+      (do (let [last (Pointer.take @(Lock.inside lock) 0)] ())
+          (Raw.free @(Lock.inside lock))
+          (Raw.free @(Lock.count lock)))))
+  (implement drop Lock end))
+
+; ------------------------------------------------------------ Shared and Snapshot
+
+; A value that many threads can read and nobody can change. Every thread that uses it gets one of its own from Shared.share.
+(defmodule Shared
+  (sealed)
+  (opaque Shared)
+  (private end)
+  (offer new share with)
+  (concurrent Shared share (shows with) (keeps new))
+  (deftype (Shared a) [count (Ptr Int) inside (Ptr a)])
+
+  (sig new (Fn [a] (Shared a)))
+  (defn new [x]
+    (let [count (the (Ptr Int) (Raw.new 1)) inside (Raw.new 1)] (do (Pointer.set! count 0 1) (Pointer.put! inside 0 x) (Shared.init count inside))))
+  (sig share (Fn [(Ref (Shared a))] (Shared a)))
+  (defn share [it] (do (Raw.Count.one-more @(Shared.count it)) (Shared.init @(Shared.count it) @(Shared.inside it))))
+  ; What f gives when it gets a reference to the value. It can only read that.
+  (sig with (Fn [(Ref (Shared a)) (Fn [(Ref a)] b)] b))
+  (defn with [it f] (f (Pointer.ref @(Shared.inside it))))
+
+  (sig end (Fn [(Ref (Shared a))] Unit))
+  (defn end [it]
+    (when (= (Raw.Count.one-less @(Shared.count it)) 0)
+      (do (let [last (Pointer.take @(Shared.inside it) 0)] ())
+          (Raw.free @(Shared.inside it))
+          (Raw.free @(Shared.count it)))))
+  (implement drop Shared end))
+
+; A value that many threads can read, and that is replaced as a whole. Whoever reads has the one that was there when it began, and nobody
+; waits for that: a new one can come at any time.
+(defmodule Snapshot
+  (sealed)
+  (opaque Snapshot)
+  (offer new share now with replace!)
+  (concurrent Snapshot share now (shows with) (keeps new replace!))
+  (deftype (Snapshot a) [lock (Lock.Lock (Shared.Shared a))])
+
+  (sig new (Fn [a] (Snapshot a)))
+  (defn new [x] (Snapshot.init (Lock.new (Shared.new x))))
+  (sig share (Fn [(Ref (Snapshot a))] (Snapshot a)))
+  (defn share [it] (Snapshot.init (Lock.share (Snapshot.lock it))))
+  ; The value as it is now. That stays the same.
+  (sig now (Fn [(Ref (Snapshot a))] (Shared.Shared a)))
+  (defn now [it] (Lock.with! (Snapshot.lock it) (fn [x] (Shared.share x))))
+  (sig with (Fn [(Ref (Snapshot a)) (Fn [(Ref a)] b)] b))
+  (defn with [it f] (let [x (now it)] (Shared.with &x f)))
+  (sig replace! (Fn [(Ref (Snapshot a)) a] Unit))
+  (defn replace! [it x] (let [old (Lock.swap! (Snapshot.lock it) (Shared.new x))] ())))
+
+; ------------------------------------------------------------ atomics
+
+; One number that all threads can read and change, each time in one step. Every thread that uses it gets one of its own from
+; AtomicInt.share, and all of those are the same number. The end of a name says what that promises about other memory:
+;
+;   relaxed   nothing: for a count that nobody draws conclusions from
+;   acquire   for a load: what the thread did before it stored this has happened
+;   release   for a store: whoever loads this with acquire can count on what this thread did before it
+;   acq-rel   both, for what loads and stores
+;   seq       both, and all threads see all of these in the same order. If in doubt, this one
+;
+; What changes the number gives what it was before.
+(defmodule AtomicInt
+  (sealed)
+  (opaque AtomicInt)
+  (private end place)
+  (offer new share load-relaxed load-acquire load-seq store-relaxed! store-release! store-seq! add-relaxed! add-acquire! add-release!
+         add-acq-rel! add-seq! swap-acq-rel! swap-seq! compare-swap-acq-rel! compare-swap-seq!)
+  (concurrent AtomicInt new share
+              (anywhere load-relaxed load-acquire load-seq store-relaxed! store-release! store-seq! add-relaxed! add-acquire! add-release!
+                        add-acq-rel! add-seq! swap-acq-rel! swap-seq! compare-swap-acq-rel! compare-swap-seq!))
+  (deftype AtomicInt [count (Ptr Int)])
+  (sig place (Fn [(Ref AtomicInt)] (Ptr Int)))
+  (defn place [it] (Pointer.add @(AtomicInt.count it) 1))
+
+  (sig new (Fn [Int] AtomicInt))
+  (defn new [n] (let [count (the (Ptr Int) (Raw.new 2))] (do (Pointer.set! count 0 1) (Pointer.set! count 1 n) (AtomicInt.init count))))
+  (sig share (Fn [(Ref AtomicInt)] AtomicInt))
+  (defn share [it] (do (Raw.Count.one-more @(AtomicInt.count it)) (AtomicInt.init @(AtomicInt.count it))))
+
+  (sig load-relaxed (Fn [(Ref AtomicInt)] Int))
+  (defn load-relaxed [it] (Pointer.load-relaxed (place it)))
+  (sig load-acquire (Fn [(Ref AtomicInt)] Int))
+  (defn load-acquire [it] (Pointer.load-acquire (place it)))
+  (sig load-seq (Fn [(Ref AtomicInt)] Int))
+  (defn load-seq [it] (Pointer.load-seq (place it)))
+  (sig store-relaxed! (Fn [(Ref AtomicInt) Int] Unit))
+  (defn store-relaxed! [it n] (Pointer.store-relaxed! (place it) n))
+  (sig store-release! (Fn [(Ref AtomicInt) Int] Unit))
+  (defn store-release! [it n] (Pointer.store-release! (place it) n))
+  (sig store-seq! (Fn [(Ref AtomicInt) Int] Unit))
+  (defn store-seq! [it n] (Pointer.store-seq! (place it) n))
+  (sig add-relaxed! (Fn [(Ref AtomicInt) Int] Int))
+  (defn add-relaxed! [it n] (Pointer.add-relaxed! (place it) n))
+  (sig add-acquire! (Fn [(Ref AtomicInt) Int] Int))
+  (defn add-acquire! [it n] (Pointer.add-acquire! (place it) n))
+  (sig add-release! (Fn [(Ref AtomicInt) Int] Int))
+  (defn add-release! [it n] (Pointer.add-release! (place it) n))
+  (sig add-acq-rel! (Fn [(Ref AtomicInt) Int] Int))
+  (defn add-acq-rel! [it n] (Pointer.add-acq-rel! (place it) n))
+  (sig add-seq! (Fn [(Ref AtomicInt) Int] Int))
+  (defn add-seq! [it n] (Pointer.add-seq! (place it) n))
+  (sig swap-acq-rel! (Fn [(Ref AtomicInt) Int] Int))
+  (defn swap-acq-rel! [it n] (Pointer.swap-acq-rel! (place it) n))
+  (sig swap-seq! (Fn [(Ref AtomicInt) Int] Int))
+  (defn swap-seq! [it n] (Pointer.swap-seq! (place it) n))
+  ; Becomes `new` if it was `old`: that is so if this gives `old`.
+  (sig compare-swap-acq-rel! (Fn [(Ref AtomicInt) Int Int] Int))
+  (defn compare-swap-acq-rel! [it old new] (Pointer.compare-swap-acq-rel! (place it) old new))
+  (sig compare-swap-seq! (Fn [(Ref AtomicInt) Int Int] Int))
+  (defn compare-swap-seq! [it old new] (Pointer.compare-swap-seq! (place it) old new))
+
+  (sig end (Fn [(Ref AtomicInt)] Unit))
+  (defn end [it] (when (= (Raw.Count.one-less @(AtomicInt.count it)) 0) (Raw.free @(AtomicInt.count it))))
+  (implement drop AtomicInt end))
+
+; The same for true or false.
+(defmodule AtomicBool
+  (sealed)
+  (opaque AtomicBool)
+  (offer new share load-relaxed load-acquire load-seq store-relaxed! store-release! store-seq! swap-acq-rel! swap-seq!)
+  (concurrent AtomicBool new share (anywhere load-relaxed load-acquire load-seq store-relaxed! store-release! store-seq! swap-acq-rel! swap-seq!))
+  (deftype AtomicBool [number AtomicInt.AtomicInt])
+  (sig new (Fn [Bool] AtomicBool))
+  (defn new [on] (AtomicBool.init (AtomicInt.new (if on 1 0))))
+  (sig share (Fn [(Ref AtomicBool)] AtomicBool))
+  (defn share [it] (AtomicBool.init (AtomicInt.share (AtomicBool.number it))))
+  (sig load-relaxed (Fn [(Ref AtomicBool)] Bool))
+  (defn load-relaxed [it] (/= (AtomicInt.load-relaxed (AtomicBool.number it)) 0))
+  (sig load-acquire (Fn [(Ref AtomicBool)] Bool))
+  (defn load-acquire [it] (/= (AtomicInt.load-acquire (AtomicBool.number it)) 0))
+  (sig load-seq (Fn [(Ref AtomicBool)] Bool))
+  (defn load-seq [it] (/= (AtomicInt.load-seq (AtomicBool.number it)) 0))
+  (sig store-relaxed! (Fn [(Ref AtomicBool) Bool] Unit))
+  (defn store-relaxed! [it on] (AtomicInt.store-relaxed! (AtomicBool.number it) (if on 1 0)))
+  (sig store-release! (Fn [(Ref AtomicBool) Bool] Unit))
+  (defn store-release! [it on] (AtomicInt.store-release! (AtomicBool.number it) (if on 1 0)))
+  (sig store-seq! (Fn [(Ref AtomicBool) Bool] Unit))
+  (defn store-seq! [it on] (AtomicInt.store-seq! (AtomicBool.number it) (if on 1 0)))
+  (sig swap-acq-rel! (Fn [(Ref AtomicBool) Bool] Bool))
+  (defn swap-acq-rel! [it on] (/= (AtomicInt.swap-acq-rel! (AtomicBool.number it) (if on 1 0)) 0))
+  (sig swap-seq! (Fn [(Ref AtomicBool) Bool] Bool))
+  (defn swap-seq! [it on] (/= (AtomicInt.swap-seq! (AtomicBool.number it) (if on 1 0)) 0)))

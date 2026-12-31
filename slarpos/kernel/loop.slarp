@@ -1,27 +1,83 @@
-; The loop: run an app until something happens, do something about that, and choose who goes on. It is all that the
-; kernel does, and nothing ever interrupts it.
+; The loop: do something about what happened, and choose which app goes on. Each core does that, one at a time: see
+; core/turns.slarp, which has the kernel for the core that is in here, and runs the app that this chooses. Nothing ever interrupts it.
 (defmodule Loop
-  (private turn-time rank-of choose interrupt keys drain settle next-moment fault step events idle leave-in-time alone)
+  (private turn-time rank-of waits choose interrupt keys drain settle next-moment fault back events number-in spread lowest-core sleeping-core hand-out
+           leave-in-time some-app)
+
+  ; What a core does until it has the kernel again.
+  (deftype Job [room Room             ; the app that it runs has its memory and registers here. Room.Away if it sleeps
+                who Int               ; the slot of that app, or -1
+                id Int                ; and its id, as the slot can have another app by then
+                over Int              ; when the turn of that app is over
+                moment Int])          ; the first moment that somebody waited for
+  (deftype Turned (Now [Kernel Job])
+                  Over)               ; no app is left
+  (sig no-job (Fn [] Job))
+  (defn no-job [] (Job.init (Room.Away) -1 0 0 0))
 
   (def turn-time 20000)                ; microseconds that an app goes on when others of its rank can run
 
-  ; The rank of an app that can run, or -1.
+  ; The rank of an app that can run and that no core runs now, or -1.
   (sig rank-of (Fn [(Ref Kernel) Int] Int))
   (defn rank-of [k who]
     (match-ref (Array.nth (Kernel.slots k) who)
-      (Slot.Busy a) (if (< @(App.waits a) 0) @(App.rank a) -1)
+      (Slot.Busy a) (if (and (< @(App.waits a) 0) (< @(App.on a) 0)) @(App.rank a) -1)
       (Slot.Free) -1))
 
-  ; The app with the highest rank, or -1 if they all wait. Of the same rank it is the first one
-  ; after `last`, and that one itself while its turn is not over.
+  ; Is there an app in this slot that waits for something?
+  (sig waits (Fn [(Ref Kernel) Int] Bool))
+  (defn waits [k who]
+    (match-ref (Array.nth (Kernel.slots k) who) (Slot.Busy a) (>= @(App.waits a) 0) (Slot.Free) false))
+
+  ; The app with the highest rank, or -1 if none can run here. Of the same rank it is `mine`, the one that this core ran, while its turn
+  ; is not over. Else it is the first one after the last one that got a turn, on any core. So they all get theirs.
   (sig choose (Fn [(Ref Kernel) Int Bool] Int))
-  (defn choose [k last over]
-    (let [n (Array.length (Kernel.slots k)) best -1 rank -1 i (if over 1 0)]
-      (do (while (< i (if over (+ n 1) n))
-            (let [who (mod (+ last i) n) r (rank-of k who)]
+  (defn choose [k mine over]
+    (let [n (Array.length (Kernel.slots k)) best -1 rank -1 i 1]
+      (do (when (and (>= mine 0) (not over)) (do (set! rank (rank-of k mine)) (when (>= rank 0) (set! best mine))))
+          (while (<= i n)
+            (let [who (mod (+ @(Kernel.last k) i) n) r (rank-of k who)]
               (do (when (> r rank) (do (set! best who) (set! rank r)))
                   (set! i (+ i 1)))))
           best)))
+
+  ; ---- the other cores
+
+  ; A core that sleeps, or -1.
+  (sig sleeping-core (Fn [(Ref Kernel)] Int))
+  (defn sleeping-core [k] (Array.reduce &(Array.range 0 (Array.length (Kernel.cores k))) -1 (fn [found c] (if (= @(Array.nth (Kernel.cores k) @c) Kernel.sleeps) @c found))))
+
+  ; The core that runs the app with the lowest rank, if that is below this one. Or -1.
+  (sig lowest-core (Fn [(Ref Kernel) Int] Int))
+  (defn lowest-core [k below]
+    (let [who 0 lowest below core -1]
+      (do (while (< who (Array.length (Kernel.slots k)))
+            (do (match-ref (Array.nth (Kernel.slots k) who)
+                  (Slot.Busy a) (when (and (>= @(App.on a) 0) (< @(App.rank a) lowest)) (do (set! lowest @(App.rank a)) (set! core @(App.on a))))
+                  (Slot.Free) ())
+                (set! who (+ who 1))))
+          core)))
+
+  ; This core knows what it does next. If there is still an app that can run, call one core for it: one that sleeps, or else one whose app has
+  ; a lower rank. That one does the same when it has chosen.
+  (sig spread (Fn [(Ref Kernel)] Unit))
+  (defn spread [k]
+    (let [who (choose k -1 true)]
+      (when (>= who 0)
+        (let [sleeping (sleeping-core k)]
+          (if (>= sleeping 0)
+            (do (Array.aset! (Kernel.cores k) sleeping Kernel.comes) (Cores.kick sleeping))
+            (Cores.kick (lowest-core k (rank-of k who))))))))
+
+  ; This core gets the app. From here on nobody else can get at its memory.
+  (sig hand-out (Fn [Kernel Int Int Int Int] Turned))
+  (defn hand-out [k0 me who over moment]
+    (let [k k0 pieces (Space.pieces (Kernel.space &k who)) id @(App.id (Kernel.app &k who)) room (replace! (Array.nth (Kernel.rooms &k) who) (Room.Away))]
+      (do (let [app (Kernel.app &k who)]
+            (do (App.set-on! app me) (App.set-since! app (Clock.now)) (App.set-pieces! app pieces)))
+          (Kernel.set-last! &k who)
+          (Array.aset! (Kernel.cores &k) me who)
+          (Turned.Now k (Job.init room who id over moment)))))
 
   ; Somebody pressed ctrl-c. That ends the app that got the keys last, if it got them with less than all of it.
   ; Else it is a key like the others.
@@ -69,7 +125,7 @@
     (let [who 0 first (+ (Clock.now) (if (Sound.busy) 10000 5000000))]       ; see Sound.look
       (do (when (> @(Kernel.leave k) 0) (set! first (Int.min first @(Kernel.leave k))))
           (while (< who (Array.length (Kernel.slots k)))
-            (do (when (and (Kernel.busy k who) (< (rank-of k who) 0)) (set! first (Int.min first (Answers.until-of k who))))
+            (do (when (waits k who) (set! first (Int.min first (Answers.until-of k who))))
                 (set! who (+ who 1))))
           (if (> (Queue.waiting (Kernel.out k)) 0) (Int.min first (+ (Clock.now) 1000)) first))))
 
@@ -85,20 +141,19 @@
               (do (Kernel.set-changed! &k false)
                   (set! k (keys k))
                   (while (< who (Array.length (Kernel.slots &k)))
-                    (do (when (and (Kernel.busy &k who) (< (rank-of &k who) 0))
+                    (do (when (waits &k who)
                           (let [call @(App.waits (Kernel.app &k who))]
                             (set! k (Answers.answer k who call))))
                         (set! who (+ who 1))))
                   (drain &k))))
           k)))
 
+  ; What the handler of any core noted, see Interrupts.
   (sig events (Fn [Kernel] Kernel))
   (defn events [k0]
-    (let [k k0 what (Interrupts.next)]
-      (do (while (/= what 0)
-            (do (when (= what 2) (set! k (keys k)))
-                (when (= what 3) (do (Ethernet.quiet) (Kernel.set-changed! &k true)))
-                (set! what (Interrupts.next))))
+    (let [k k0 what (Interrupts.take-news)]
+      (do (when (/= (bit-and what 2) 0) (set! k (keys k)))
+          (when (/= (bit-and what 4) 0) (do (Ethernet.quiet) (Interrupts.listen) (Kernel.set-changed! &k true)))
           k)))
 
   ; The app did something that it cannot do, and the processor says what. Returns the code that it ends with, or -1
@@ -115,20 +170,22 @@
             (and (= class 0x3C) (= (bit-and why 0xFF00) 0x5500)) (+ Call.trap (bit-and why 0xFF))
             Call.bad-instruction)))
 
-  ; Run this app until something happens, at the latest at this moment.
-  (sig step (Fn [Kernel Int Int] Kernel))
-  (defn step [k who until]
-    (let [start (Clock.now) why (do (Clock.alarm until) (Space.enter (Kernel.space &k who)))]
-      (do (let [app (Kernel.app &k who)] (App.set-ran! app (+ @(App.ran app) (- (Clock.now) start))))
-          (cond (= why 0) (events k)
-                (= (bit-and (bit-shift-right why 26) 63) 0x15)
-                (let [call (Space.register (Kernel.space &k who) 8)] (Answers.answer k who call))
-                (let [code (fault (Kernel.space &k who) why)]
-                  (if (< code 0) k (Apps.end k who code)))))))
-
-  ; Everybody waits, so the processor does too.
-  (sig idle (Fn [Kernel Int] Kernel))
-  (defn idle [k until] (do (Clock.alarm until) (Interrupts.sleep) (events k)))
+  ; This core ran an app until something happened: `why` is what Space.enter gave. If the app was ended while it ran, its room is not put
+  ; back, so that is dropped here. That can be what ends the wait of an app that shared memory with it.
+  (sig back (Fn [Kernel Job Int] Kernel))
+  (defn back [k0 job0 why]
+    (let [k k0 job job0 who @(Job.who &job) room (replace! (Job.room &job) (Room.Away))]
+      (if (not (and (>= who 0) (and (Kernel.busy &k who) (= @(App.id (Kernel.app &k who)) @(Job.id &job)))))
+        (do (when (>= who 0) (Kernel.set-changed! &k true)) k)
+        (do (replace! (Array.nth (Kernel.rooms &k) who) room)
+            (let [app (Kernel.app &k who)]
+              (do (App.set-ran! app (+ @(App.ran app) (- (Clock.now) @(App.since app))))
+                  (App.set-on! app -1)))
+            (cond (= why 0) k
+                  (= (bit-and (bit-shift-right why 26) 63) 0x15)
+                  (let [call (Space.register (Kernel.space &k who) 8)] (Answers.answer k who call))
+                  (let [code (fault (Kernel.space &k who) why)]
+                    (if (< code 0) k (Apps.end k who code))))))))
 
   ; Before the machine stops: wait until all text is out.
   (sig finish (Fn [(Ref Kernel)] Unit))
@@ -142,41 +199,59 @@
           (finish k)
           (Firmware.restart false))))
 
-  (sig run (Fn [Kernel] Unit))
-  (defn run [k0]
-    (let [k k0 last 0 over 0 moment 0 apps true]
-      (do (while apps
-        (do (Watchdog.pet)
-            (leave-in-time &k)
-            (set! k (settle k moment))
-            (set! moment (next-moment &k))
-            (let [now (Clock.now) who (choose &k last (>= now over))]
-              (cond (>= who 0) (do (when (or (/= who last) (>= now over)) (set! over (+ now turn-time)))
-                                   (set! last who)
-                                   (set! k (step k who (Int.min over moment))))
-                    (Array.reduce (Kernel.slots &k) false (fn [yes s] (or yes (match-ref s (Slot.Busy _) true (Slot.Free) false))))
-                    (set! k (idle k moment))
-                    (set! apps false)))))
-          (Kernel.tell! &k &(String.from-cstr "nothing left to run\n"))
-          (finish &k))))
+  (sig some-app (Fn [(Ref Kernel)] Bool))
+  (defn some-app [k] (Array.reduce (Kernel.slots k) false (fn [yes s] (or yes (match-ref s (Slot.Busy _) true (Slot.Free) false)))))
 
-  ; How long this machine may go on when no agent comes: etc/alone has that in seconds. The kernel sees to it, because the
-  ; apps that an agent needs may be what is broken. 0 if there is no such file.
-  (sig alone (Fn [(Ref Kernel)] Int))
-  (defn alone [k]
-    (let [place (Files.find (Kernel.files k) &(String.from-cstr "etc/alone")) seconds 0 i 0]
+  ; Core `me` has the kernel. It gives back what it had, and gets what it does next.
+  (sig turn (Fn [Kernel Int Job Int] Turned))
+  (defn turn [k0 me job why]
+    (let [k k0 mine @(Job.who &job) over @(Job.over &job) moment @(Job.moment &job)]
+      (do (set! k (back k job why))
+          (set! k (events k))
+          (Watchdog.pet)
+          (leave-in-time &k)
+          (when (and (= me 0) @(Kernel.ask &k)) (do (Kernel.set-ask! &k false) (Kernel.set-changed! &k true)))
+          (set! k (settle k moment))
+          (set! moment (next-moment &k))
+          (let [now (Clock.now) who (choose &k mine (>= now over))]
+            (cond (>= who 0) (do (when (or (/= who mine) (>= now over)) (set! over (+ now turn-time)))
+                                 (Clock.alarm (Int.min over moment))
+                                 (match (hand-out k me who over moment)
+                                   (Turned.Now after next) (do (spread &after) (Turned.Now after next))
+                                   (Turned.Over) (Turned.Over)))
+                  ; All that can run do that on other cores, or everybody waits. So this core sleeps.
+                  (some-app &k) (do (Array.aset! (Kernel.cores &k) me Kernel.sleeps)
+                                    (Clock.alarm moment)
+                                    (Turned.Now k (Job.init (Room.Away) -1 0 0 moment)))
+                  (do (Kernel.tell! &k &(String.from-cstr "nothing left to run\n"))
+                      (finish &k)
+                      (Turned.Over)))))))
+
+  ; The number in a file, or this one if there is no such file.
+  (sig number-in (Fn [(Ref Kernel) (Ptr Byte) Int] Int))
+  (defn number-in [k name else]
+    (let [place (Files.find (Kernel.files k) &(String.from-cstr name)) n 0 i 0]
       (if (< place 0)
-        0
+        else
         (let [f (Array.nth (Kernel.files k) place)]
           (do (while (and (< i (Int.min @(File.size f) 9)) (Byte.is-digit (Files.byte f i)))
-                (do (set! seconds (+ (* 10 seconds) (- (Byte.to-int (Files.byte f i)) 48))) (set! i (+ i 1))))
-              seconds)))))
+                (do (set! n (+ (* 10 n) (- (Byte.to-int (Files.byte f i)) 48))) (set! i (+ i 1))))
+              n)))))
 
-  ; Start the first app, with everything that there is. What the others have comes from that one.
-  (sig begin (Fn [] Unit))
+  ; How many cores to use, with the first one: all, or what etc/cores says. For who thinks that a mistake comes from having more than one.
+  (sig wanted-cores (Fn [(Ref Kernel)] Int))
+  (defn wanted-cores [k] (number-in k "etc/cores" 4))
+
+  ; Start the first app, with everything that there is. What the others have comes from that one. Nothing if that does not work.
+  (sig begin (Fn [] (Maybe Kernel)))
   (defn begin []
-    (let [k (Kernel.init (Array.map &(Array.range 0 63) (fn [i] (Slot.Free))) (Files.from-image)
+    (let [k (Kernel.init (Array.map &(Array.range 0 63) (fn [i] (Slot.Free))) (Array.map &(Array.range 0 63) (fn [i] (Room.Away)))
+                         [Kernel.absent Kernel.absent Kernel.absent Kernel.absent] 0 false (Files.from-image)
+                         (Array.map &(Array.range 0 64) (fn [i] (Cell.Empty)))
                          (Console.make) (Queue.make 1024) (Queue.make 16384) true 0 0 0)
+          ; How long this machine may go on when no agent comes, in seconds. The kernel sees to it, because the apps that an agent needs may
+          ; be what is broken. 0 if there is no such file.
+          alone (number-in &k "etc/alone" 0)
           name (String.from-cstr "init") file (Files.find (Kernel.files &k) &name)
           kinds [(Kind.Keys) (Kind.Text) (Kind.Text) (Kind.Folder) (Kind.Folder) (Kind.Screen) (Kind.Apps) (Kind.Machine) (Kind.Wire)
                  (Kind.Nothing) (Kind.Nothing) (Kind.Sound)]             ; the two before the last are for ends of channels
@@ -184,9 +259,9 @@
                    (let [all &kinds]
                      (fn [i] (if (< @i (Array.length all)) (Thing.init @(Array.nth all @i) 0 1 0 true) (Thing.none)))))]
       (do (Kernel.tell! &k &(String.from-cstr "SlarpOS\n"))
-          (when (> (alone &k) 0) (Kernel.set-leave! &k (+ (Clock.now) (* 1000000 (alone &k)))))
+          (when (> alone 0) (Kernel.set-leave! &k (+ (Clock.now) (* 1000000 alone))))
           (if (< file 0)
-            (do (Kernel.tell! &k &(String.from-cstr "there is no init\n")) (finish &k))
+            (do (Kernel.tell! &k &(String.from-cstr "there is no init\n")) (finish &k) (Maybe.Nothing))
             (match (Apps.start k file (Array.push-back name 0u8) things 10 0 false)
               (Apps.Started.Now after id)
-              (if (< id 0) (println "init does not start") (run after))))))))
+              (if (< id 0) (do (println "init does not start") (Maybe.Nothing)) (Maybe.Just after))))))))

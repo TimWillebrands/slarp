@@ -8,6 +8,7 @@
 ; linux.slarp and linux-x64.slarp have what is not the same for the two processors, in Kernel.
 (include "c.slarp")
 (include "stopped.slarp")
+(include "linux-threads.slarp")
 (include "linux-files.slarp")
 
 (defmodule Runtime
@@ -31,6 +32,8 @@
   (defn exit-now [code] (while true (call Kernel.exit-group (cast Int code) 0 0 0 0 0)))
   (export exit-now "_exit")
   ; What atexit was given runs first, the last one before the others. Each runs once, also if it calls exit itself.
+  ; If two threads end the program at the same time, only the first one does this.
+  (def ending (static Int 1))
   (def at-exit (static Int 32))
   (def at-exit-count 0)
   (sig atexit (Fn [(Ptr Byte)] Int))
@@ -38,7 +41,8 @@
   (export atexit "atexit")
   (sig leave (Fn [Int32] Unit))
   (defn leave [code]
-    (do (while (> at-exit-count 0)
+    (do (Threads.alone ending)
+        (while (> at-exit-count 0)
           (do (set! at-exit-count (- at-exit-count 1))
               (Pointer.call (Fn [] Unit) (Pointer.at Byte (Pointer.get at-exit at-exit-count)))))
         (exit-now code)))
@@ -51,7 +55,9 @@
 
   ; Memory comes from the kernel in pieces of at least 64 MB: what nobody uses of that is only a number.
   (sig take (Fn [Int] (Ptr Byte)))
-  (defn take [size]
+  (defn take [size] (if alone (take-alone size) (do (lock) (let [p (take-alone size)] (do (unlock) p)))))
+  (sig take-alone (Fn [Int] (Ptr Byte)))
+  (defn take-alone [size]
     (let [p (Heap.take size)]
       (if (or (/= (at p) 0) (or (< size 0) (> size 0x40000000)))
         p
@@ -59,7 +65,7 @@
           (if (and (< new 0) (>= new -4095)) p (do (Heap.open new (+ new piece)) (Heap.take size)))))))
   (export take "malloc")
   (sig give (Fn [(Ptr Byte)] Unit))
-  (defn give [p] (Heap.give p))
+  (defn give [p] (if alone (Heap.give p) (do (lock) (Heap.give p) (unlock))))
   (export give "free")
 
   ; ------------------------------------------------------------ files
@@ -201,7 +207,8 @@
   (export socketpair "socketpair")
 
   (sig fork (Fn [] Int))
-  (defn fork [] (do-it Kernel.clone 17 0 0 0))
+  ; The new process only has this thread, so no other one can be in the heap.
+  (defn fork [] (if alone (do-it Kernel.clone 17 0 0 0) (do (lock) (let [pid (do-it Kernel.clone 17 0 0 0)] (do (unlock) pid)))))
   (export fork "fork")
   (sig execv (Fn [(Ptr Byte) (Ptr (Ptr Byte))] Int))
   (defn execv [path words] (do-it Kernel.execve (at path) (Pointer.address words) C.environment 0))

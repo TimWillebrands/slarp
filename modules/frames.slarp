@@ -1,0 +1,108 @@
+; Memory that the CPU writes and the GPU reads, a part for each frame. The GPU is another thread: it still reads a frame while the CPU makes
+; the next one. So a Frame is a value that you have while you may write there, and no longer.
+;
+;   (match (Frames.begin! &frames done)               ; done: the last frame that the GPU is ready with, from its fence
+;     (Maybe.Just frame)
+;     (let [vertices (Frame.put! &frame &corners)]    ; a (GpuPtr Vertex), for in a command
+;       (Frames.submit! &frames frame))               ; the number of this frame, for its fence. `frame` is gone now
+;     (Maybe.Nothing) ...)                            ; the GPU still has them all: wait for its fence
+;
+; This knows nothing of a graphics API. You give it memory that both can use, with its address for each of the two.
+
+;
+; Every frame that begins has to be submitted, also if there is nothing in it. The memory of one that is dropped does not come back.
+(include "cell.slarp")
+
+; An address on the GPU of so many of type a. The CPU cannot read or write there: there is no function for that.
+(deftype (GpuPtr a) [address Int])
+
+(defmodule Frame
+  (sealed)
+  (opaque Frame)
+  (private take words nothing-to-do)
+  (concurrent Frame (writes put!) (lends fill!)) ; whoever has it can write to it, on any thread
+  ; Where it is for the CPU and for the GPU, how large, what is used, and which number it had or -1.
+  (deftype Frame [here Int there Int size Int used Int number Int])
+
+  ; There is nothing to do, but what has a drop function moves, and cannot be copied. So a frame that was submitted is gone.
+  (sig nothing-to-do (Fn [(Ref Frame)] Unit))
+  (defn nothing-to-do [frame] ())
+  (implement drop Frame nothing-to-do)
+
+  ; For Frames only: whoever makes one has to see to it that nobody else has this memory.
+  (sig of (Fn [Int Int Int] Frame))
+  (defn of [here there size] (Frame.init here there size 0 -1))
+  (sig number (Fn [(Ref Frame)] Int))
+  (defn number [frame] @(Frame.number frame))
+  (sig again (Fn [Frame] Frame))
+  (defn again [frame] (Frame.set-used frame 0))
+  (sig numbered (Fn [Frame Int] Frame))
+  (defn numbered [frame n] (Frame.set-number frame n))
+
+  ; Bytes that are still free.
+  (sig room (Fn [(Ref Frame)] Int))
+  (defn room [frame] (- @(Frame.size frame) @(Frame.used frame)))
+  ; Take n bytes, from a multiple of 256: that is enough for whatever a GPU reads there. Where they begin.
+  (sig take (Fn [(Ref Frame) Int] Int))
+  (defn take [frame n]
+    (let [from @(Frame.used frame)]
+      (do (assert (and (>= n 0) (<= n (room frame))) "Frame: this does not fit in the memory of one frame")
+          (Frame.set-used! frame (Int.min @(Frame.size frame) (* 256 (/ (+ (+ from n) 255) 256))))
+          from)))
+
+  ; A copy of xs, for the GPU.
+  (sig put! (Fn [(Ref Frame) (Ref (Array a))] (GpuPtr a)))
+  (defn put! [frame xs]
+    (let [n (Array.length xs) nothing (Pointer.add (Array.unsafe-raw xs) 0) size (- (Pointer.address (Pointer.add nothing 1)) (Pointer.address nothing))
+          from (take frame (* n size)) to (Pointer.at a (+ @(Frame.here frame) from))]
+      (do (for [i 0 n] (Pointer.set! to i @(Array.nth xs i)))
+          (GpuPtr.init (+ @(Frame.there frame) from)))))
+
+  (sig words (Fn [(Ref (Array a))] (Ptr Int)))
+  (defn words [xs] (Pointer.at Int (Pointer.address (Pointer.to xs))))
+  ; Room for n of them, that f fills in right there, on lanes if it wants. What it was before that, nobody knows.
+  (sig fill! (Fn [(Ref Frame) Int (Fn [(Ref (Array a))] Unit)] (GpuPtr a)))
+  (defn fill! [frame n f]
+    (let [nothing (Pointer.at a 0) size (- (Pointer.address (Pointer.add nothing 1)) (Pointer.address nothing))
+          fits (and (>= n 0) (<= n (/ (room frame) size))) ; n * size can be more than fits in an Int
+          from (take frame (if fits (* n size) -1)) room (the (Array a) []) p (words &room)]
+      (do (when (< n 0) (do (Pointer.get nothing 0) ())) ; never happens: it is there so that only plain data compiles
+          (Pointer.set! p 0 (+ @(Frame.here frame) from)) (Pointer.set! p 1 n) (Pointer.set! p 2 n)
+          (f &room)
+          (for [i 0 3] (Pointer.set! p i 0)) ; the array was not ours to free
+          (GpuPtr.init (+ @(Frame.there frame) from))))))
+
+(defmodule Frames
+  (sealed)
+  (opaque Frames)
+  (deftype Frames [free (List.List Frame.Frame) busy (List.List Frame.Frame) next (List.List Int)])
+
+  ; So many frames in these `size` bytes, that begin at p for the CPU and at `there` for the GPU. Both have to be multiples of 256, and the
+  ; memory has to stay there and be used by nothing else.
+  (sig of (Fn [(Ptr Byte) Int Int Int] Frames))
+  (defn of [p there size count]
+    (let [each (* 256 (/ (/ size count) 256)) free (List.new)]
+      (do (assert (> each 0) "Frames.of: there is no room for a frame")
+          (assert (= (mod (bit-or (Pointer.address p) there) 256) 0) "Frames.of: the memory does not begin at a multiple of 256")
+          (for [i 0 count] (List.push! &free (Frame.of (+ (Pointer.address p) (* i each)) (+ there (* i each)) each)))
+          (Frames.init free (List.new) (List.of [0])))))
+
+  ; A frame that you can write to: the GPU is ready with frame `done`, and all before that. It is -1 as long as it did none. Nothing if
+  ; the GPU still has all of them.
+  (sig begin! (Fn [(Ref Frames) Int] (Maybe Frame.Frame)))
+  (defn begin! [frames done]
+    (let [busy (Frames.busy frames) i 0]
+      (do (assert (< done (List.get (Frames.next frames) 0)) "Frames.begin!: there was no such frame yet")
+          (while (< i (List.length busy))
+            (if (<= (List.at busy i (fn [frame] (Frame.number frame))) done)
+              (List.push! (Frames.free frames) (Frame.again (List.remove! busy i)))
+              (set! i (+ i 1))))
+          (List.pop! (Frames.free frames)))))
+
+  ; The GPU gets it. Its number: once the GPU is ready with it, that is the `done` of begin!.
+  (sig submit! (Fn [(Ref Frames) Frame.Frame] Int))
+  (defn submit! [frames frame]
+    (let [n (List.get (Frames.next frames) 0)]
+      (do (List.put! (Frames.next frames) 0 (+ n 1))
+          (List.push! (Frames.busy frames) (Frame.numbered frame n))
+          n))))
