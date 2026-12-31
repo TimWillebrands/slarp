@@ -27,6 +27,8 @@ Everything on this page is in `(include "threads.slarp")`. A program without it 
 | State that several threads change | [A lock](#locks), or [an atomic](#atomics) for one number |
 | State that many read and one replaces | [A snapshot](#read-by-many-replaced-by-one) |
 
+If you are here to make a loop quicker, first see whether [vectors, lanes or a shader](#vectors-lanes-or-a-shader) fits it.
+
 ## Lanes
 
 A lane is a thread that helps with one job. The function that starts the lanes returns when all of them are done, so what the
@@ -79,6 +81,48 @@ number of lanes first. With 1 it starts no threads. `(Lanes.all)` is how many pr
 
 Every call starts its threads and ends them: there is no pool of threads that waits for work. With 8 lanes that took about 0.1 ms on a Mac with
 Apple silicon. So give lanes a job that takes longer than that, such as one part of a frame.
+
+## Vectors, lanes or a shader
+
+| | [Vectors](vectors.md) | [Lanes](#lanes) | [A shader](gpu.md) |
+| --- | --- | --- | --- |
+| Runs on | One processor, with 16 bytes of numbers in each step | All processors | The graphics processor |
+| Fits | A simple loop over an array of numbers | Parts that do not need the answer of another part | Thousands of calls that do the same, with only numbers |
+| You write | The loop again, with vectors | An `fn` for one part | A `defkernel`, that can call the function that you have |
+| It cannot | Do something else for each number, except with a mask | Write to what another lane can see | Use arrays, text, closures or `Float64` |
+| Checks | That `load` and `store!` are inside the array | The same, and that there is no data race | Neither. A wrong pointer or two calls that write to one place are up to you |
+| Costs | Nothing | About 0.1 ms to start | About 0.1 ms to start, and a copy there and back |
+
+Try lanes first. They take the least work, are checked, and give the same answers on every system, also one without threads. A lane can use vectors too. Go on to a shader if
+the job is large and that is still too slow.
+
+This is what they gave for jobs in [`modules/`](../modules/README.md), and for the function on [the front page](../README.md#the-whole-machine) with a million numbers. All
+in milliseconds, on an M4 Pro with 14 processors, of which 4 are slow. The shaders include the copies:
+
+| Job | One processor | Lanes | Shader |
+| --- | --- | --- | --- |
+| Steps from a million numbers to 1 | 265 | 20 | 2.1 |
+| Scale a photo of 6 megapixels to half its width | 141 | 17 | 4.8 |
+| Blur it | 302 | 38 | 8.2 |
+| Make it grey | 8.7 | 1.9 | 2.9 |
+| Mix it with another one | 27 | 5.6 | It needs `Float64` |
+| A minute of sound from 44,100 to 48,000 Hz | 30 | 3.1 | It needs `Float64` |
+| Write half a megapixel as a PNG | 490 | 56 | Not made |
+| Filter a minute of sound | 112 | 112 | It needs `Float64` |
+
+- **The filter gains nothing**: each number needs the one before it. No number of processors helps with that.
+- **Grey is slower as a shader**, as the copies take longer than the work. [Do such a step](gpu.md#large-pictures) between two others that are there already.
+- **Leave a pause between two measurements.** After about 0.1 seconds of work on all processors, that Mac took twice as long for the same blur. A program that never pauses gets that
+  speed.
+
+To use lanes and a shader in one program:
+
+- Only the first thread of the program can use a device. In a lane or another thread, the compiler refuses `Gpu.open`, `Gpu.start!` and the others that need one. Vectors such as
+  `Vec3` and functions such as `Gpu.sqrt` work everywhere.
+- `Gpu.finish!` waits for the shader, so lanes and shaders take turns.
+- A lane cannot write to the memory of a device, since that is a raw pointer. Make an array with `Lanes.make` and copy it. Or use [`frames.slarp`](#game-state):
+  `Frame.fill!` gives lanes a part of that memory as an array.
+- If there is no graphics processor, a shader runs on one processor, and lanes are quicker. `(Gpu.is-cpu device)` says so.
 
 ## What can go to another thread
 
@@ -394,6 +438,6 @@ The check does not know everything, and then it refuses. These programs have no 
 | Two parts of one array in `Lanes.split2!`, such as the left and the right half | `Lanes.split!` with parts that hold a piece of both, or two arrays |
 | A picture that is split in tiles. A part is a row of elements that are next to each other | Split it in strips of whole rows |
 | A function with more than 20 parameters and captures that starts lanes. The check sees those after number 20 as one | A struct |
-| An `fn` out of an array or a field that lanes call, if any `fn` of that type in the program does something that lanes cannot | A type of its own for those: one more parameter is enough |
+| A function that gets an `fn` and calls it in lanes, or takes one out of an array or a field, if another `fn` of that type in the program does something that lanes cannot. One `(fn [i] (Pointer.get p i))` spoils each `(Fn [Int] Int)` that goes to lanes in this way | Make that other `fn` a function with a name, that gets `p` as an argument. Or give the first a type of its own: one more parameter is enough |
 
 There is also no task that names all the values that it needs and starts when it has them. `Lock.with2!` does that for two locks.

@@ -38,9 +38,54 @@ there is no garbage collector.
 ```
 
 Slarp also has generic functions and data types, references in data without lifetime
-annotations, compact sum types, modules, macros, bit operators, [vectors](docs/vectors.md), [shaders](docs/gpu.md) and raw addresses. A program can [use all
-processors](docs/concurrency.md), and one with a data race does not compile. Its small
+annotations, compact sum types, modules, macros, bit operators, [vectors](docs/vectors.md) and raw addresses. Its small
 standard library [runs other programs](docs/library.md#running-programs) without a shell.
+
+## The whole machine
+
+One function can run on all processors, and on the graphics processor:
+
+```clojure
+(include "std.slarp")
+(include "threads.slarp")
+(include "gpu/device.slarp")
+
+; How many steps it is from n to 1, if you halve an even number and take 3n + 1 of an odd one.
+(sig steps (Fn [Int] Int))
+(defn steps [n]
+  (let [x n count 0]
+    (do (while (> x 1)
+          (do (set! x (if (= (mod x 2) 0) (/ x 2) (+ (* 3 x) 1)))
+              (set! count (+ count 1))))
+        count)))
+
+(Gpu.defkernel steps! [64 1 1] [out (Ptr Int)]  ; a shader that calls it, in groups of 64
+  (Pointer.set! out (Gpu.id-x) (steps (Gpu.id-x))))
+
+(defn most [counts] (Array.reduce &counts 0 (fn [top n] (Int.max top @n))))
+
+(defn main []
+  (let [device (Gpu.open) out (Gpu.memory! device Int 640000)]
+    (do (println-show (most (Lanes.make 640000 steps)))         ; on all processors
+        (Gpu.start! device)
+        (Gpu.dispatch! device steps! [10000 1 1] (.there &out)) ; on the graphics processor
+        (Gpu.finish! device)
+        (println-show (most (Array.append-raw [] (.here &out) 640000)))
+        0)))
+```
+
+```text
+508
+508
+```
+
+On an M4 Pro, one processor needs 163 ms for these numbers, all 14 together 12.5 ms, and the graphics processor 1.4 ms.
+
+- **[Lanes and threads](docs/concurrency.md)** use all processors. A program with a data race does not compile.
+- **[Shaders](docs/gpu.md)** need no other language and no other compiler. Slarp writes them for Metal and Vulkan, and for the chip of a Raspberry Pi 4.
+  Without a graphics processor they run on the processor.
+
+[Vectors, lanes or a shader](docs/concurrency.md#vectors-lanes-or-a-shader) says which one to use, with more measurements.
 
 ## Get started
 
@@ -96,7 +141,7 @@ your `PATH`. [Start](docs/start.md) goes through this step by step.
 | [`raylib/`](raylib/README.md) | Desktop graphics and audio with the `Raylib` and `R3D` modules |
 | [`filament/`](filament/README.md) | 3D scenes with materials and light: the renderer Filament as the `Filament` module |
 | [`jolt/`](jolt/README.md) | Things that fall and collide: Jolt Physics as the `Jolt` module |
-| `modules/` | [Modules to share](modules/README.md) between programs, that are not in `std/`: ciphers, a network, JSON, shaders |
+| `modules/` | [Modules to share](modules/README.md) between programs, that are not in `std/`: ciphers, a network, JSON, pictures, sound, shaders |
 | `docs/` | The documentation |
 | `examples/` | Small programs |
 | `bench/` | [Tasks for a coding agent](bench/README.md), to measure whether a change of the compiler or the documentation helps it |
@@ -110,7 +155,9 @@ your `PATH`. [Start](docs/start.md) goes through this step by step.
 | Get started | [Start](docs/start.md) |
 | Write Slarp now, as a human or an agent | [Cheat sheet](docs/cheatsheet.md) |
 | Choose a numeric type or convert between types | [Numbers](docs/numbers.md) |
+| Make a loop quicker | [Vectors, lanes or a shader](docs/concurrency.md#vectors-lanes-or-a-shader), and then one of the next three |
 | Work on many numbers at once, with SIMD | [Vectors](docs/vectors.md) |
+| Use all processors, or do two things at once | [Threads and lanes](docs/concurrency.md) |
 | Run a function on the graphics processor | [Shaders](docs/gpu.md) |
 | Know how something works | [Syntax](docs/syntax.md), [Ownership](docs/ownership.md), [Data types](docs/data-types.md), [Functions](docs/functions.md), [Modules](docs/modules.md), [Macros](docs/macros.md) |
 | Run code that you do not trust, such as a plugin | [Safe code](docs/safe-code.md) |

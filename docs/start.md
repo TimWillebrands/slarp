@@ -231,6 +231,7 @@ Then `chmod +x hello.slarp` and `./hello.slarp`. [Scripts](scripts.md) is about 
 
 - Writing Slarp: keep the [cheat sheet](cheatsheet.md) open.
 - Writing a script: read [Scripts](scripts.md).
+- Making a loop quicker: see [Vectors, lanes or a shader](concurrency.md#vectors-lanes-or-a-shader).
 - Looking for a command or an option: see [Commands](commands.md).
 - Stuck on a message: look it up in [Errors](errors.md).
 - Running code that you do not trust: read [Safe code](safe-code.md).

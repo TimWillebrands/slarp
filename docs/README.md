@@ -21,7 +21,7 @@ Language
 - [Ownership](ownership.md): who frees what, moves, borrows, copies
 - [Data types](data-types.md): structs, sum types, generic types, `match`, memory layout
 - [Functions](functions.md): inference, generics, closures
-- [Threads and lanes](concurrency.md): all processors of the machine, locks, channels, atomics, and no data races
+- [Threads and lanes](concurrency.md): all processors of the machine, locks, channels, atomics, and no data races. Also when to use vectors, lanes or a shader
 - [Modules](modules.md): `defmodule`, `use`, `private`, `sealed`, and what a name means
 - [Macros](macros.md): code that writes code, in the compiler
 - [Safe code](safe-code.md): run code that you do not trust, such as a plugin

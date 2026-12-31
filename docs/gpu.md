@@ -44,6 +44,8 @@ This page uses [modules](../modules/README.md): `gpu/device.slarp` has everythin
 4. `dispatch!` starts 16 groups of 64 calls. It checks the arguments by their types, as a call does.
 5. `finish!` waits until everything since `start!` is done.
 
+Is a shader what you need? [Vectors, lanes or a shader](concurrency.md#vectors-lanes-or-a-shader) compares the three, with measurements.
+
 [`examples/path-tracer.slarp`](../examples/path-tracer.slarp) is a longer program, that makes a picture on the graphics processor or without it.
 
 The modules are trusted code: nothing checks where a pointer in a shader points. [Safe code](safe-code.md) cannot define or start a shader.
@@ -56,7 +58,7 @@ It can use the vectors and [the functions of numbers](#numbers). To let a plugin
 | macOS | Metal | macOS 13 or later |
 | Linux, Windows | Vulkan | A driver with Vulkan 1.3, and `libvulkan.so.1` or `vulkan-1.dll` |
 | A Raspberry Pi 4 | | [Only the code for the chip](#raspberry-pi-4) |
-| All others, and a computer without such a driver | | Nothing: the shaders run on the processor. [SlarpOS](os.md) and a program for `pi4` cannot include `device.slarp` |
+| All others, and a computer without such a driver | | Nothing: the shaders run on one processor of the computer. [SlarpOS](os.md) and a program for `pi4` cannot include `device.slarp` |
 
 Your program does not need a compiler or a file for its shaders. Their code is in the program, and `slarp com --target` works for shaders too.
 `(device-name device)` says what was found, and `(is-cpu device)` whether that is only the processor. `(open-cpu)` takes the processor in any case.
@@ -290,7 +292,7 @@ says whether something solid is in between.
 
 ## Large pictures
 
-[`picture/gpu.slarp`](../modules/picture/gpu.slarp) scales, blurs and greys pictures with four short shaders. What comes out is the same as from
+[`picture/gpu.slarp`](../modules/picture/gpu.slarp) scales, blurs and greys pictures with a few short shaders. What comes out is the same as from
 [`picture.slarp`](../modules/README.md), byte for byte, as they only use whole numbers.
 
 ```clojure
@@ -309,18 +311,18 @@ says whether something solid is in between.
 the same
 ```
 
-It shows when a shader is worth it. These are milliseconds on an M4 Pro, where `Picture` uses all 14 processors. The numbers of the graphics processor count the copy
-there and back, and those between brackets are for a picture that is there already:
+It shows when a shader is worth it. These are milliseconds on an M4 Pro, where `Picture` uses all 14 processors with [lanes](concurrency.md#lanes). The numbers of the
+graphics processor count the copy there and back, and those between brackets are for a picture that is there already:
 
 | Job | 600 x 400 | 3000 x 2000 | 6000 x 4000 |
 | --- | --- | --- | --- |
-| Half as wide | 1.5 → 0.7 (0.6) | 18 → 6.1 (2.8) | 78 → 16 (7.5) |
-| Out of focus | 2.7 → 0.8 (0.7) | 50 → 8.2 (4.6) | 280 → 26 (13) |
-| In grey | 0.19 → 0.24 (0.16) | 1.9 → 2.9 (0.6) | 8.6 → 10 (1.9) |
+| Half as wide | 1.4 → 0.7 (0.6) | 18 → 4.9 (2.7) | 71 → 16 (7.8) |
+| Out of focus | 2.9 → 0.8 (0.7) | 38 → 8.1 (4.7) | 185 → 28 (14) |
+| In grey | 0.4 → 0.3 (0.2) | 2.0 → 2.8 (0.7) | 7.3 → 11 (2.0) |
 
-- A job that does little for each pixel, such as grey, takes longer: the copies cost more than the work. Do such a step between two others.
+- A job that does little for each pixel, such as grey, takes longer for a large picture: the copies cost more than the work. Do such a step between two others.
 - Without a graphics processor it works too, but takes 3 to 5 times as long as `Picture`. Ask `Gpu.is-cpu` which one to use.
-- Numbers of 64 bits with a point are not there in a shader. So `Picture.mixed` and the filters of `sound.slarp` stay on the processor.
+- A shader has no `Float64`. So `Picture.mixed` and the filters of `sound.slarp` stay on the processor.
 
 [`speed-gpu.slarp`](../modules/tests/speed-gpu.slarp) measures it on your computer.
 
@@ -372,6 +374,7 @@ What is at that address is in [Back end](back-end.md#shaders).
 
 - Buffers of indices or corners for triangles, lines and points, stencils, several samples for a pixel, and other shaders than these three.
 - Work that a shader starts itself, more than one queue, and choosing between two graphics processors.
+- A device in [a lane or another thread](concurrency.md#vectors-lanes-or-a-shader). The first thread of the program has it, and waits in `finish!`.
 - Showing a picture in a window. [Raylib](raylib.md) and [Filament](filament.md) do that with shaders of their own.
 - WebGPU: in a [WebAssembly module](webassembly.md) shaders run on the processor.
 - Mesa's driver that uses the processor (`llvmpipe`) crashes in `new-mesh` if it has vectors of 128 bits, as on every ARM processor, since Mesa 25.2 or earlier.

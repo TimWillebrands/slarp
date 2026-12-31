@@ -117,6 +117,7 @@ a value that holds one, with `@`. [Read more](ownership.md#run-code-when-a-value
 
 `(.x p)` is a copy of field `x` of a struct, or of what a reference points at. The type of `p` has to be known there, so give a parameter a
 `sig`. `(implement + Vec2 Vec2.add)` makes `(+ a b)` work for a type of yours, and `(implement swizzle Vec2 Vec2.of)` makes `(.yx v)` work.
+With `(include "parts.slarp")`, `(defparts Vec2 Float32 [x y])` writes `+`, `-`, `*` and `/` for you.
 [Read more](data-types.md#operators).
 
 ## Numbers
@@ -126,6 +127,21 @@ suffix, as in `-7i16`, `255u8`, `42u32` or `1.5f32`. Arithmetic takes two of the
 do `bit-and`, `bit-or`, `bit-xor`, `bit-shift-left` and `bit-shift-right`. `bit-not` takes one.
 Use `(+ (cast Float64 n) 0.5)` to add half to an integer.
 [All widths and conversions](numbers.md).
+
+## All processors
+
+[Threads and lanes](concurrency.md), with `(include "threads.slarp")`. A program with a data race does not compile. Try this before a shader:
+[the comparison](concurrency.md#vectors-lanes-or-a-shader) says why.
+
+| Write | For |
+| --- | --- |
+| `(Lanes.each n (fn [i] ...))` | `f` for each number, on all processors. The `fn` can only read what it captured |
+| `(Lanes.map &xs f)` | `Array.map` on all processors |
+| `(Lanes.split! &xs 64 (fn [part i] ...))` | Change an array in parts of 64 elements, each for one lane |
+| `(Lanes.sum n 64 (fn [from to] ...) (fn [a b] (+ a b)))` | A total for each part, and one of those. The same answer on any number of processors |
+| `(Thread.spawn (fn [] ...))`, `(Thread.join t)` | Work that goes on by itself. What the `fn` captured moves there |
+| `(let [mine (Channel.share &c)] (Thread.spawn (fn [] (Channel.send! &mine x))))` | A queue between threads. Each thread has its own `share` |
+| `(Lock.with! &l (fn [x] ...))` | A value that one thread at a time can use |
 
 ## Shaders
 
@@ -212,6 +228,10 @@ For the rules, see [C](c.md) and [Raw memory and instructions](memory.md). For a
 | `(Array.each xs f)` | `(Array.each &xs f)` | It wants a reference. The compiler says `expected (Ref ...)` |
 | `(fn [x] (+ x 1))` in `Array.map` | `(fn [x] (+ @x 1))` | Elements arrive as references |
 | `(set! n (+ n 1))` in a `fn` | `Array.reduce`, or a loop | A closure has its own copy, and cannot change it |
+| `(Array.aset! xs i (f i))` in `Lanes.each` | `(Lanes.make n f)`, or `Lanes.split!` | Lanes can only read what they share. The compiler says `data race` |
+| `(set! total (+ total n))` in a lane | `Lanes.sum` | A `fn` cannot change what it captured, and a global is shared. Each part gets a total of its own |
+| `(dispatch! device f [1000 1 1] ...)` for 1000 calls | `[16 1 1]`, and `(when (< (id-x) 1000) ...)` in the shader | It counts groups, here of 64 calls |
+| `&xs`, for a shader | `(.there &m)`, with `m` from `memory!` | A shader has no arrays, and only reaches memory of the device |
 | `(fn [] (Array.length &xs))`, and then `xs` | `(let [r &xs] (fn [] (Array.length r)))` | The first moves `xs` into the closure, the second [borrows](ownership.md#hold-a-reference) |
 | `(let [v (view &a) b ...] (set! v (view &b)))` | Declare `b` before `v` | A variable can only borrow from one that was declared before it |
 | `(View.set-text! &v r)` | `(set! v (View.set-text v r))` | No setter with `!` for a field that is a reference |
@@ -242,20 +262,6 @@ For the rules, see [C](c.md) and [Raw memory and instructions](memory.md). For a
 | `` `(+ x 1) `` in a macro | `` `(+ %x 1) `` | Without `%` it is the name `x`, not the parameter |
 | `` `(set! i (+ i 1)) `` in a macro, for the caller's `i` | `` `(set! %v (+ %v 1)) `` | A macro has its own names. Pass in what it should share |
 | `(use M)` for a file you include | `(use M)` in that file | `use` is for one file, or one `defmodule` |
-
-## All processors
-
-[Threads and lanes](concurrency.md), with `(include "threads.slarp")`. A program with a data race does not compile.
-
-| Write | For |
-| --- | --- |
-| `(Lanes.each n (fn [i] ...))` | `f` for each number, on all processors. The `fn` can only read what it captured |
-| `(Lanes.map &xs f)` | `Array.map` on all processors |
-| `(Lanes.split! &xs 64 (fn [part i] ...))` | Change an array in parts of 64 elements, each for one lane |
-| `(Lanes.sum n 64 (fn [from to] ...) (fn [a b] (+ a b)))` | A total for each part, and one of those. The same answer on any number of processors |
-| `(Thread.spawn (fn [] ...))`, `(Thread.join t)` | Work that goes on by itself. What the `fn` captured moves there |
-| `(let [mine (Channel.share &c)] (Thread.spawn (fn [] (Channel.send! &mine x))))` | A queue between threads. Each thread has its own `share` |
-| `(Lock.with! &l (fn [x] ...))` | A value that one thread at a time can use |
 
 ## Not there yet
 
