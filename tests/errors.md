@@ -8542,6 +8542,8 @@ The type of a function says where its result can point, and the callers count on
 | `(sig f (Fn [(Ref (Array Int)) (Ref Count)] (Ref Count))) (defn f [xs c] c)` | accepted |
 | `(sig f (Fn [(Ref (Array Int)) (Ref Count)] (Ref Count))) (defn f [xs c] (if (= (Array.length xs) 0) c (Pointer.ref (Pointer.at Count (Pointer.address (Array.unsafe-raw xs))))))` | `the type of this function hides that the result points into xs` |
 | `(sig f (Fn [(Ref (Array Int))] (Ref Count))) (defn f [xs] (Pointer.ref (Pointer.at Count (Pointer.address (Array.unsafe-raw xs))))) (concurrent f)` | accepted |
+| `(sig f (Fn [(Ref (Array Int))] Int)) (defn f [xs] (Pointer.address (Array.unsafe-raw xs)))` | accepted |
+| `(defn at-of [xs] (Pointer.address (Array.unsafe-raw xs))) (sig f (Fn [(Ref (Array Int))] Unit)) (defn f [xs] (Lanes.each 3 (fn [i] (Pointer.set! (Pointer.at Int (at-of xs)) i 1))))` | `data race: others can use this memory, and it is written here` |
 | `(defn f [] (let [own [1] g (the (Fn [] (Ref Count)) (fn [] (Pointer.ref (Pointer.at Count (Pointer.address (Array.unsafe-raw &own))))))] (print-int @(Count.n (g)))))` | `the type of this function hides that the result points into own` |
 | `(defn f [] (Pointer.get (Pointer.at Int 4096) 0)) (concurrent (entry f))` | `not known to be safe on several threads: Pointer.at` |
 | `(defn f [] (Pointer.get (Pointer.at Int 4096) 0)) (concurrent (interrupt f))` | `not known to be safe on several threads: Pointer.at` |

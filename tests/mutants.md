@@ -6855,6 +6855,15 @@ Also without inference.
 +      (let [t
 ```
 
+## race: a function that gives an address hides nothing
+
+```diff
+-(when (and (leads-away t) (not (has-pointer t)))
+-            (while (< i
++(when (not (has-pointer t))
++            (while (< i
+```
+
 ## race: an entry is a thread
 
 ```diff
