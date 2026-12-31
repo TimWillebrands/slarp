@@ -29,6 +29,7 @@ Comments in the file explain its functions. `./slarp look modules/json.slarp 'Js
 | `frames.slarp` | `Frames` `Frame` `GpuPtr` | **Trusted.** Memory that the CPU fills for the GPU, a part for each frame. While the GPU can read a frame, nobody can write to it |
 | `png.slarp` | `Png` | Writes a picture of a screen as a PNG |
 | `picture.slarp` | `Picture` | **Trusted.** A picture as a value: draw, scale, blur, blend, and choose fewer colours, all as Pillow does, and read and write PNG and read JPEG. `picture/` has its parts, of which `Flate` (zlib) and `Jpeg` are safe code |
+| `picture/gpu.slarp` | `GpuPicture` | **Trusted.** Scale, blur and grey for large pictures on the [graphics processor](../docs/gpu.md#large-pictures), with the same bytes as `Picture`. Not for SlarpOS |
 | `curves.slarp` | `Curves` | Sine, cosine, powers of 2 and which power of 2 something is, for a system without a library for them |
 | `maths.slarp` | `Maths` | **Trusted.** The functions of the maths library of C, such as `sin` and `pow`, and rounding, limits and angles |
 | `random.slarp` | `Random` `Noise` | **Trusted.** Random numbers that come back for the same seed: those of Python's `random`, and those of numpy, with a bell curve |
@@ -80,4 +81,5 @@ These stay out, for now:
 
 `./slarp test modules/tests/crypto-test.slarp` runs one of [`tests/`](tests). `./nob.slarp os-test modules` runs all of them.
 `./slarp com modules/tests/speed.slarp -o build/speed && build/speed` says how long the large jobs of `picture.slarp` and `sound.slarp` take, with a check of what they gave.
+`speed-gpu.slarp` in the same folder does that for `picture/gpu.slarp`, next to `picture.slarp`.
 `./slarp modules/tests/net/faults.slarp` makes one mistake after another in a copy of `net/`, and checks that a test fails for each.
