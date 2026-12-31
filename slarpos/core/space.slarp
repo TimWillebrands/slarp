@@ -6,13 +6,13 @@
 ; no other core can change or free that memory then. All but `enter` is for the core that has the kernel, see State.
 (defmodule Space
   (sealed)
-  (opaque Space)
+  (opaque Space Piece)
   (private piece kernel-top kernel-low tops lows saved used frames frame-count current floats-of last-core normal
            device uncached kernel-only for-app entry-of place-of use-table release zero sync-code row
-           enter-user save-floats load-floats chunk)
+           enter-user save-floats load-floats chunk users one-less drop-piece shared forget)
   (concurrent (anywhere enter))
   (offer make enter register set-register! map! has pieces read put! fault-address picture free-pieces first
-         size piece-size)
+         size piece-size new-piece share! unshare! number-in is-used-by-more)
 
   ; One for each app that the kernel can have, and one for each core that still has that of an app that ended.
   (def slots 67)
@@ -123,18 +123,94 @@
                     (do (Pointer.set! saved (+ (* slot Boot.saved-size) i) 0) (set! i (+ i 1))))
                   (Maybe.Just (Space.init slot))))))))
 
+  ; ---- memory that more than one app has
+
+  ; For each 2 MB of the memory of the machine: how many tables and how many of the values below have it. 0 for what belongs to one app
+  ; or to nobody.
+  (def users (static Int 512))
+  ; In an entry of a low table, a bit that the processor does not look at: this piece is counted there.
+  (def shared 0x80000000000000)
+
+  (sig one-less (Fn [Int] Unit))
+  (defn one-less [frame]
+    (let [n (- (Pointer.get users (/ frame piece)) 1)]
+      (do (Pointer.set! users (/ frame piece) n)
+          (when (= n 0) (do (Pointer.set! frames frame-count frame) (set! frame-count (+ frame-count 1)))))))
+
+  ; One such piece. It is free again when this is dropped and no app has it in its tables.
+  (deftype Piece [frame Int])
+  (sig drop-piece (Fn [(Ref Piece)] Unit))
+  (defn drop-piece [p] (one-less @(Piece.frame p)))
+  (implement drop Piece drop-piece)
+
+  (sig new-piece (Fn [] (Maybe Piece)))
+  (defn new-piece []
+    (if (= frame-count 0)
+      (Maybe.Nothing)
+      (let [frame (Pointer.get frames (- frame-count 1))]
+        (do (set! frame-count (- frame-count 1))
+            (zero frame)
+            (Pointer.set! users (/ frame piece) 1)
+            (Maybe.Just (Piece.init frame))))))
+
+  ; Is there a table that has it, next to that of this space?
+  (sig is-used-by-more (Fn [(Ref Piece) (Ref Space)] Bool))
+  (defn is-used-by-more [p s]
+    (let [i 0 n (- (Pointer.get users (/ @(Piece.frame p) piece)) 1)]
+      (do (while (< i 512)
+            (let [entry (Pointer.get lows (+ (* @(Space.slot s) 512) i))]
+              (do (when (and (/= (bit-and entry shared) 0) (= (bit-and entry 0xFFFFFE00000) @(Piece.frame p))) (set! n (- n 1)))
+                  (set! i (+ i 1)))))
+          (> n 0))))
+
+  ; Put it at the first free address behind the half of the memory of the app, where neither its heap nor its stack comes. That address, or 0
+  ; if there is none.
+  (sig share! (Fn [(Ref Space) (Ref Piece)] Int))
+  (defn share! [s p]
+    (let [low (Pointer.add lows (* @(Space.slot s) 512)) i 256 frame @(Piece.frame p)]
+      (do (while (and (< i 320) (/= (Pointer.get low i) 0)) (set! i (+ i 1)))
+          (if (= i 320)
+            0
+            (do (Pointer.set! low i (bit-or shared (bit-or frame (for-app false))))
+                (Pointer.set! users (/ frame piece) (+ (Pointer.get users (/ frame piece)) 1))
+                (asm "dsb ish\n\tisb")
+                (+ first (* i piece)))))))
+
+  ; Take it from this address again. False if there is no such memory there.
+  (sig unshare! (Fn [(Ref Space) Int] Bool))
+  (defn unshare! [s address]
+    (let [at (entry-of s address) entry (if (< at 0) 0 (Pointer.get lows at))]
+      (if (= (bit-and entry shared) 0)
+        false
+        (do (Pointer.set! lows at 0)
+            (forget @(Space.slot s))
+            (one-less (bit-and entry 0xFFFFFE00000))
+            true))))
+
+  ; The 8 bytes at this place in it. An app can write there at the same time, so this reads them once.
+  (sig number-in (Fn [(Ref Piece) Int] Int))
+  (defn number-in [p place]
+    (do (assert (and (>= place 0) (and (< place piece) (= (mod place 8) 0))) "no such place in shared memory")
+        (Pointer.load-seq (Pointer.at Int (+ @(Piece.frame p) place)))))
+
+  ; All cores forget what they know of the tables of this one.
+  (sig forget (Fn [Int] Unit))
+  (defn forget [slot] (asm "dsb ish\n\ttlbi aside1is, $0\n\tdsb ish\n\tisb" "r" (bit-shift-left (+ slot 1) 48)))
+
   ; Nobody has the space any more: its memory and its slot can be used again. A core can still have its table, so all of
   ; them have to forget what was in there.
   (sig release (Fn [(Ref Space)] Unit))
   (defn release [s]
     (let [slot @(Space.slot s) low (Pointer.add lows (* slot 512)) i 0]
       (do (while (< i 512)
-            (do (when (/= (Pointer.get low i) 0)
-                  (do (Pointer.set! frames frame-count (bit-and (Pointer.get low i) 0xFFFFFE00000))
-                      (set! frame-count (+ frame-count 1))
-                      (Pointer.set! low i 0)))
-                (set! i (+ i 1))))
-          (asm "dsb ish\n\ttlbi aside1is, $0\n\tdsb ish\n\tisb" "r" (bit-shift-left (+ slot 1) 48))
+            (let [entry (Pointer.get low i) frame (bit-and entry 0xFFFFFE00000)]
+              (do (when (/= entry 0)
+                    (do (if (= (bit-and entry shared) 0)
+                          (do (Pointer.set! frames frame-count frame) (set! frame-count (+ frame-count 1)))
+                          (one-less frame))
+                        (Pointer.set! low i 0)))
+                  (set! i (+ i 1)))))
+          (forget slot)
           (Pointer.set! used slot false))))
   (implement drop Space release)
 

@@ -181,7 +181,7 @@ One message for each item is slow if there are many small items. For those, two 
 
 ![The usb driver pushes two keys into a ring in shared memory and raises a flag if the shell sleeps. The kernel wakes the shell, which takes all there is, decides who is in front, and sends the key to the game as a message.](os-streams.png)
 
-Each side has its own mark in the ring. The marks show how far each side is, so neither has to confirm anything.
+Each side counts what it put in or took out, and writes that count where the other side can see it. So neither has to confirm anything.
 What happens when the ring is full depends on the stream:
 
 | Stream | When the ring is full |
@@ -194,10 +194,21 @@ What happens when the ring is full depends on the stream:
 - The compiler cannot check two apps that write in the same memory. So the ring is in the trusted core, and safe code only
   has `push` and `pop`.
 - `pop` copies an item before the app uses it, because the other side could still change it in the ring.
+- Neither side believes the other one. Each keeps its own count, and never reads that back from the shared memory. A count or a length of the other
+  side that cannot be right gives the error `Broken`. So a mistake in one app cannot break the memory of the other one.
 - Keys go through `shell`, which gives them to the app in front. Otherwise each app with that stream could
   read what you type in another.
 
-We build messages first. Rings can wait until a disk or a network needs them: messages can handle a few thousand events a second.
+In SlarpOS, `Memory.make` asks the kernel for 2 MB that more than one app can have, and `Memory.gift` gives it to another one. `Ring.sender` and
+`Ring.receiver` make the two sides of a ring in it. [`apps/ring.slarp`](../slarpos/apps/ring.slarp) is an example.
+
+- **The kernel only hears of it when a side sleeps.** That side first says so in the shared memory, and the other side then wakes it. A sender that waits for room
+  is woken when half of the ring is free.
+- **The end of an app ends the ring.** `pop` gives what is still in there, and then `Closed`.
+- **The memory is free again when no app has it.** The kernel counts that, so no app can keep it from the others by mistake.
+
+In the emulator with four cores an item takes 0.4 microseconds, and a message over a channel 150. With one core the ring is no faster, if the receiver has a higher rank and
+so gets each item at once. No driver or app uses a ring yet. The keys, the network and the sound still go through calls to the kernel.
 
 ## Frames
 
@@ -444,13 +455,14 @@ A renderer gains the most from more cores. The lock costs little as long as apps
 - For an app, a permission is a value of an [opaque type](modules.md#opaque-types). So the ownership rules hold for it: lend it, or give it away.
 - [Sound over HDMI](#sound), which no real Pi has played yet.
 - Files in memory, which the image starts with, a console with colours, and a shell with pipes, all of it safe code.
+- [Rings](#streams) in memory that two apps share.
 - The compiler. It compiles programs on SlarpOS, also itself.
 
 SlarpOS differs from the design above in this:
 
 | Here | In SlarpOS now | Because |
 | --- | --- | --- |
-| A game sends a list, and a renderer draws it | An app makes its own picture, and the kernel copies that to the screen | It works without shared memory. The copy is work in the kernel for each frame, so this should change |
+| A game sends a list, and a renderer draws it | An app makes its own picture, and the kernel copies that to the screen | It came before shared memory. The copy is work in the kernel for each frame, so this should change |
 | Flags wake the apps that wait | The kernel tries a waiting call again when something changed | Less to keep track of. It costs more with many apps that wait |
 | Uxn comes before page tables | There is no Uxn | With page tables an app can be any program, and the compiler could already make those |
 | It does not mention files | Files are in the kernel, in memory | The compiler and the shell needed some. With a disk they could be an app |
@@ -484,7 +496,7 @@ Not tried yet, also not in SlarpOS:
 
 - **Times on a real Raspberry Pi.** The emulator counts instructions, and not the time that they take. It also does not show most mistakes with caches and
   the order of memory, and [on a real one](#on-a-real-raspberry-pi-4) not much was tried.
-- **Shared memory**: rings, and the lists and pictures of [frames](#frames).
+- **The lists and pictures of [frames](#frames) in shared memory.**
 - **More than one core on a real Pi.** The emulator does not show a mistake with the caches of a core, or with an old entry of a page table that a core still knows.
   A test with a mistake of that last kind in the kernel passed.
 
@@ -585,7 +597,7 @@ and by a list of instructions with the numbers that LLVM gave them.
 9. The renderer as an app, with shared memory, and the first game of the console
 10. Uxn, if the console wants games that are not compiled
 11. Done: [more cores](#more-cores). Not yet on a real Pi
-12. Rings
+12. Done: [rings](#streams). Next, a driver that uses one
 13. [Sound over HDMI](#sound), once a real Pi has played it
 14. The graphics chip
 

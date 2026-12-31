@@ -7,6 +7,7 @@
 ;
 ; What an app got from who started it is `mine`, as in (Folder.mine). That comes from nothing, so it is not for safe code.
 (include "../calls.slarp")
+(include "ring.slarp")
 
 (defmodule OS
   (sealed)
@@ -22,7 +23,8 @@
     Closed            ; nobody has the other end
     Wrong             ; what was asked makes no sense
     Late              ; it did not happen in time
-    NotEmpty)         ; a folder with something in it
+    NotEmpty          ; a folder with something in it
+    Broken)           ; the other side of a ring wrote something in it that cannot be
 
   ; The same for a person.
   (sig because (Fn [(Ref Problem)] (Ptr Byte)))
@@ -34,7 +36,8 @@
       (Problem.Closed) "there is nobody at the other end"
       (Problem.Wrong) "that cannot be done"
       (Problem.Late) "it took too long"
-      (Problem.NotEmpty) "that folder is not empty"))
+      (Problem.NotEmpty) "that folder is not empty"
+      (Problem.Broken) "the other side broke it"))
 
   (sig why (Fn [Int] Problem))
   (defn why [n]
@@ -347,6 +350,105 @@
           (Result.Err (why n))
           (do (for [i 0 (bit-and n 0xFFFF)] (set! text (Array.push-back text (Pointer.get room i))))
               (Result.Ok (Message.init text (Gift.of (Thing.init (- (bit-shift-right n 32) 1))))))))))
+
+  ; ------------------------------------------------------------ memory that two apps share, and a ring in it
+
+  ; 2 MB, with zeroes at first. Every app that has it sees at once what another one writes there, so it is no value of any of them. Safe code can only
+  ; make it, give it away, and put a ring in it.
+  (defmodule Memory
+    (opaque Memory)
+    (private Place leave map)
+    (offer make gift of-gift)
+    (def size 0x200000)
+    (deftype Place [at Int])
+    (sig leave (Fn [(Ref Place)] Unit))
+    (defn leave [p] (do (raw Call.unmap @(Place.at p) 0 0 0 0 0) ()))
+    (implement drop Place leave)
+    (deftype Memory [thing Thing place Place])
+
+    (sig map (Fn [Int] (Result Memory Problem)))
+    (defn map [h]
+      (if (< h 0)
+        (Result.Err (why h))
+        (let [thing (Thing.init h) at (ask Call.map &thing 0 0 0)]
+          (if (< at 0) (Result.Err (why at)) (Result.Ok (Memory.init thing (Place.init at)))))))
+
+    (sig make (Fn [] (Result Memory Problem)))
+    (defn make [] (map (raw Call.memory 0 0 0 0 0 0)))
+    ; The one that this app got at place n, and the one that came with a message.
+    (sig mine (Fn [Int] (Result Memory Problem)))
+    (defn mine [n] (map (raw Call.copy n 0 0 0 0 0)))
+    (sig of-gift (Fn [Gift.Gift] (Result Memory Problem)))
+    (defn of-gift [g] (map (raw Call.copy (Gift.place &g) 0 0 0 0 0)))
+    ; For the other app. This one still has it too.
+    (sig gift (Fn [(Ref Memory)] Gift.Gift))
+    (defn gift [m] (Gift.of (copy @(Thing.h (Memory.thing m)))))
+    ; Wait until the 8 bytes at `place` are not `seen` any more, or until that moment: 0, or why not. And make who waits look again.
+    (sig changed (Fn [(Ref Memory) Int Int Int] Int))
+    (defn changed [m place seen until] (ask Call.changed (Memory.thing m) place seen until))
+    (sig tell (Fn [(Ref Memory)] Unit))
+    (defn tell [m] (do (ask Call.tell (Memory.thing m) 0 0 0) ()))
+    ; Where it is. What is there can change at any moment.
+    (sig address (Fn [(Ref Memory)] Int))
+    (defn address [m] @(Place.at (Memory.place m))))
+
+  ; A stream of items from one app to another, without the kernel while there is room and there are items. One app makes the Memory and gives it to
+  ; the other. Then one makes a Sender of it and the other a Receiver, with the same two numbers. An item is a copy, so nobody can change it
+  ; after it came out. What the other app does wrong is Broken here, and no more than that.
+  (defmodule Ring
+    (opaque Sender Receiver)
+    (private sleep wake)
+    (offer sender receiver push pop)
+    (deftype Sender [memory Memory.Memory side RawRing.Side])
+    (deftype Receiver [memory Memory.Memory side RawRing.Side])
+
+    ; For items of at most so many bytes, and room for so many of them. Wrong if that is more than fits.
+    (sig sender (Fn [Memory.Memory Int Int] (Result Sender Problem)))
+    (defn sender [m most many]
+      (match (RawRing.over (Memory.address &m) Memory.size most many RawRing.sender)
+        (Maybe.Nothing) (Result.Err (Problem.Wrong))
+        (Maybe.Just side) (Result.Ok (Sender.init m side))))
+    (sig receiver (Fn [Memory.Memory Int Int] (Result Receiver Problem)))
+    (defn receiver [m most many]
+      (match (RawRing.over (Memory.address &m) Memory.size most many RawRing.receiver)
+        (Maybe.Nothing) (Result.Err (Problem.Wrong))
+        (Maybe.Just side) (Result.Ok (Receiver.init m side))))
+
+    ; Until the other side did something, or until that moment. 0, or why not.
+    (sig sleep (Fn [(Ref Memory.Memory) (Ref RawRing.Side) Int] Int))
+    (defn sleep [m side until]
+      (let [s (RawRing.sleeps! side)
+            n (Memory.changed m @(RawRing.Sleep.place &s) @(RawRing.Sleep.seen &s) until)]
+        (do (RawRing.woke! side) n)))
+    (sig wake (Fn [(Ref Memory.Memory) (Ref RawRing.Side)] Unit))
+    (defn wake [m side] (when (RawRing.wakes! side) (Memory.tell m)))
+
+    ; Put a copy of the item in. If the ring is full this waits: Late if there was no room before that moment, 0 is no such moment and 1 is always
+    ; over. Closed if nobody can make room any more. That nobody takes the items out while there is room is not something that this sees.
+    (sig push (Fn [(Ref Sender) (Ref (Array Byte)) Int] (Result Int Problem)))
+    (defn push [s item until]
+      (let [side (Sender.side s) n 0 why-not 0]
+        (if (not (RawRing.fits side item))
+          (Result.Err (Problem.Wrong))
+          (do (set! n (RawRing.put! side item))
+              (while (and (= n 0) (= why-not 0))
+                (do (set! why-not (sleep (Sender.memory s) side until))
+                    (set! n (RawRing.put! side item))))
+              (cond (> n 0) (do (wake (Sender.memory s) side) (Result.Ok (Array.length item)))
+                    (< n 0) (Result.Err (Problem.Broken))
+                    (Result.Err (why why-not)))))))
+
+    ; The oldest item. If there is none this waits: Late if none came before that moment. Closed if there is none and no other app has the memory.
+    (sig pop (Fn [(Ref Receiver) Int] (Result (Array Byte) Problem)))
+    (defn pop [r until]
+      (let [side (Receiver.side r) got (RawRing.take! side) why-not 0]
+        (do (while (and (= why-not 0) (match-ref &got (RawRing.Taken.Empty) true _ false))
+              (do (set! why-not (sleep (Receiver.memory r) side until))
+                  (set! got (RawRing.take! side))))
+            (match got
+              (RawRing.Taken.Got item) (do (wake (Receiver.memory r) side) (Result.Ok item))
+              (RawRing.Taken.Broken) (Result.Err (Problem.Broken))
+              (RawRing.Taken.Empty) (Result.Err (why why-not)))))))
 
   ; ------------------------------------------------------------ apps
 
