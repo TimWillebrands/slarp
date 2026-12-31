@@ -48,6 +48,8 @@ Comments in the file explain its functions. `./slarp look modules/json.slarp 'Js
 | `net/ip.slarp` | `Ip` | Addresses as text |
 | `net/dns.slarp` | `Dns` | A question for the address of a name, and its answer |
 
+Large pictures, and sound at another rate, use [all processors](../docs/concurrency.md#lanes), on a system that has threads. What they give is the same for any number of them.
+
 All files except those that say **Trusted** are [safe code](../docs/safe-code.md), and cannot use the system: your program gives
 them the time and random numbers, and moves the bytes. So they work the same on SlarpOS, on a Mac and in a test.
 
@@ -72,4 +74,5 @@ These stay out, for now:
 ## Tests
 
 `./slarp test modules/tests/crypto-test.slarp` runs one of [`tests/`](tests). `./nob.slarp os-test modules` runs all of them.
+`./slarp com modules/tests/speed.slarp -o build/speed && build/speed` says how long the large jobs of `picture.slarp` and `sound.slarp` take, with a check of what they gave.
 `./slarp modules/tests/net/faults.slarp` makes one mistake after another in a copy of `net/`, and checks that a test fails for each.
