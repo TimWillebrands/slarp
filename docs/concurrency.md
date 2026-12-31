@@ -59,6 +59,7 @@ A lane is a thread that helps with one job. The function that starts the lanes r
 | --- | --- |
 | `(Lanes.each n f)` | `(f i)` for each `i` from 0 up to `n` |
 | `(Lanes.ranges n size f)` | `(f from to)` for each part of `size` numbers |
+| `(Lanes.make n f)` | `(f i)` for each `i` from 0 up to `n`, and an array of what that gives |
 | `(Lanes.map &xs f)` | `(f x)` for each element, and an array of what that gives |
 | `(Lanes.split! &xs size f)` | `(f part i)` for each part of `size` elements. `f` can change that part |
 | `(Lanes.split2! &xs &ys size f)` | The same with a part of each of two arrays of the same length |

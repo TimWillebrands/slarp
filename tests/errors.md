@@ -8012,6 +8012,8 @@ What is split is for the lane that gets it, so nothing else that goes in may lea
 | `(Lanes.split! xs 1 (fn [part i] (Lanes.split! part 1 (fn [own j] (put part)))))` | `data race: what is split here is used in another way too` |
 | `(Lanes.split! xs 1 (fn [part i] (Array.each part (fn [x] (put part)))))` | accepted |
 | `(println-show &(Lanes.map xs (fn [x] (+ @x 1))))` | accepted |
+| `(println-show &(Lanes.make 3 (fn [i] @(Array.nth xs i))))` | accepted |
+| `(println-show &(Lanes.make 3 (fn [i] (do (Array.aset! xs i 0) i))))` | `data race: xs is shared, and written here` |
 | `(println-show &(Lanes.sum 2 1 (fn [from to] @(Array.nth xs from)) (fn [a b] (+ a b))))` | accepted |
 | `(println-show &(Lanes.sum 2 1 (fn [from to] (do (put xs) 1)) (fn [a b] (+ a b))))` | `data race: xs is shared, and written here` |
 | `(Lanes.each 3 (fn [i] (Lanes.split! xs 1 (fn [part j] (put part)))))` | `data race: xs is shared, and written here` |

@@ -451,9 +451,10 @@ this, if your program includes the file.
 | `Lanes.ranges` | `(Fn [Int Int (Fn [Int Int] Unit)] Unit)` | How many numbers, how many in a part, and a function that gets where a part starts and ends |
 | `Lanes.split!` | `(Fn [(Ref (Array a)) Int (Fn [(Ref (Array a)) Int] Unit)] Unit)` | The function gets a part that it can change, and the number of that part |
 | `Lanes.split2!` | `(Fn [(Ref (Array a)) (Ref (Array b)) Int (Fn [(Ref (Array a)) (Ref (Array b)) Int] Unit)] Unit)` | The same for two arrays of one length |
+| `Lanes.make` | `(Fn [Int (Fn [Int] b)] (Array b))` | How many, and what each of them is |
 | `Lanes.map` | `(Fn [(Ref (Array a)) (Fn [(Ref a)] b)] (Array b))` | |
 | `Lanes.sum` | `(Fn [Int Int (Fn [Int Int] a) (Fn [a a] a)] a)` | The total of each part, added in the order of the parts |
-| `Lanes.each-on` `Lanes.ranges-on` `Lanes.split-on!` `Lanes.split2-on!` `Lanes.map-on` `Lanes.sum-on` | The number of lanes first, and then the same | |
+| `Lanes.each-on` `Lanes.make-on` `Lanes.ranges-on` `Lanes.split-on!` `Lanes.split2-on!` `Lanes.map-on` `Lanes.sum-on` | The number of lanes first, and then the same | |
 | `Thread.spawn` | `(Fn [(Fn [] a)] (Thread a))` | Starts a thread |
 | `Thread.join` | `(Fn [(Thread a)] a)` | Waits for it, and gives what the function gave |
 | `Thread.join-all` | `(Fn [(Array (Thread a))] (Array a))` | |
