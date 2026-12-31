@@ -7435,6 +7435,7 @@ A file read by `include-safe` can use what the trusted code around it offers, bu
 (register malloc (Fn [Int] (Ptr Byte)) "malloc") (register c-abs (Fn [Int32] Int32) "abs")
 (defn alloc [n] (malloc n)) (defn dealloc [p] ()) (sig write-bytes (Fn [(Ptr Byte)] Unit)) (defn write-bytes [p] ())
 (defn cmd-get [i] i) (defn cmd-more [i] i) (defn pipe-fd [i] i) (defmodule Pointer (defn null [] 0))
+(defmodule Raw (defn new [n] n) (defn free [n] n) (defn next [n] n))
 (def buffer (static Byte 8)) (def level 1) (defn total [x] (+ x 1))
 (defmacro raw-def [name] '(static Int 1)) (def hidden (raw-def x))
 (include-safe "plugin.slarp")
@@ -7468,6 +7469,9 @@ ___
 | `(defn f [] (cmd-get 1))` | `not allowed in safe code: cmd-get` |
 | `(defn f [] (cmd-more 1))` | `not allowed in safe code: cmd-more` |
 | `(defn f [] (pipe-fd 1))` | `not allowed in safe code: pipe-fd` |
+| `(defn f [] (Raw.new 1))` | `not allowed in safe code: Raw.new` |
+| `(defn f [] (Raw.free 1))` | `not allowed in safe code: Raw.free` |
+| `(defn f [] (Raw.next 1))` | accepted |
 | `(defn f [] (c-abs (to-c-int 1)))` | `not allowed in safe code: c-abs` |
 | `(defn f [] (let [g c-abs] (g (to-c-int 1))))` | `not allowed in safe code: c-abs` |
 | `(defn f [] (Pointer.eq buffer "abc"))` | `not allowed in safe code: buffer` |
@@ -8394,6 +8398,28 @@ Safe code cannot say that something is fine.
 
 ```text
 plugin.slarp:2: error: not allowed in safe code: concurrent
+```
+
+It can use lanes and threads, and is checked like all other code.
+
+```clojure
+(include "std.slarp") (include "threads.slarp")
+(include-safe "plugin.slarp")
+(defn main [] 0)
+; plugin.slarp
+(defn f [xs] (Lanes.each (Array.length xs) (fn [i] (Array.aset! xs i 0))))
+```
+
+```text
+plugin.slarp:1: error: data race: xs is shared, and written here
+```
+
+```clojure
+(include "std.slarp") (include "threads.slarp")
+(include-safe "plugin.slarp")
+(defn main [] 0)
+; plugin.slarp
+(defn f [xs] (Lanes.split! xs 1 (fn [part i] (Array.aset! part 0 i))))
 ```
 
 ## Macros

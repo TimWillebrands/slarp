@@ -9,6 +9,8 @@
 ;
 ; A program with a data race does not compile. For that the compiler believes what (concurrent ...) says of the functions in
 ; here, and does not look into them. All else it checks.
+;
+; Safe code can use what is offered here: it only takes time and memory. So each of those has to hold for any argument.
 
 ; ------------------------------------------------------------ memory
 
@@ -19,10 +21,14 @@
   (sig size-of (Fn [(Ptr a)] Int))
   (defn size-of [p] (- (Pointer.address (Pointer.add p 1)) (Pointer.address p)))
 
+  ; More than there is, and still a size that fits in an Int.
+  (sig most-bytes (Fn [] Int))
+  (defn most-bytes [] (* 1073741824 65536))
   ; Room for so many values, each at a multiple of 16 or more often. Nothing is in there yet.
   (sig new (Fn [Int] (Ptr a)))
   (defn new [n]
-    (let [p (Pointer.at a 0) bytes (Int.max 16 (* n (size-of p))) at (Pointer.address (alloc bytes))]
+    (let [p (Pointer.at a 0) size (Int.max 1 (size-of p)) fits (and (>= n 0) (<= n (/ (most-bytes) size)))
+          at (if fits (Pointer.address (alloc (Int.max 16 (* n size)))) 0)]
       (do (when (= at 0) (panic "out of memory")) (Pointer.at a at))))
   (sig free (Fn [(Ptr a)] Unit))
   (defn free [p] (dealloc (Pointer.at Byte (Pointer.address p))))
@@ -50,6 +56,7 @@
 (defmodule Lanes
   (sealed)
   (private main run most-lanes record parts whole)
+  (offer all each each-on ranges ranges-on split! split-on! split2! split2-on! map map-on sum sum-on)
   (concurrent all (lanes each each-on ranges ranges-on split! split-on! split2! split2-on! sum sum-on) (looks map map-on))
 
   ; How many processors there are for this program.
@@ -89,7 +96,7 @@
   ; How many parts of this size n is, and where a part ends.
   (sig parts (Fn [Int Int] Int))
   (defn parts [n size]
-    (do (assert (> size 0) "Lanes: a part needs a size above 0") (/ (+ n (- size 1)) size)))
+    (do (assert (> size 0) "Lanes: a part needs a size above 0") (if (<= n 0) 0 (+ (/ (- n 1) size) 1))))
 
   ; (f from to) for each part of `size` numbers of those from 0 up to n. The last part can be smaller.
   (sig ranges-on (Fn [Int Int Int (Fn [Int Int] Unit)] Unit))
@@ -99,7 +106,7 @@
            (fn [lane]
              (let [i (Pointer.add-relaxed! at 1)]
                (while (< i count)
-                 (do (g (* i size) (Int.min n (* (+ i 1) size)))
+                 (do (g (* i size) (if (= i (- count 1)) n (* (+ i 1) size)))
                      (set! i (Pointer.add-relaxed! at 1)))))))))
   (sig ranges (Fn [Int Int (Fn [Int Int] Unit)] Unit))
   (defn ranges [n size f] (ranges-on (all) n size f))
@@ -175,6 +182,7 @@
   (sealed)
   (opaque Thread)
   (private main numbers work-of do-work wait result-of end)
+  (offer spawn join join-all)
   (concurrent Thread join join-all (thread spawn))
   (deftype (Thread a) [record (Ptr Int) result (Ptr a)])
 
@@ -291,7 +299,8 @@
   (sig new (Fn [Int] (Queue a)))
   (defn new [n]
     (let [room 2 count (the (Ptr Int) (Raw.new 48)) i 1]
-      (do (while (< room n) (set! room (* room 2)))
+      (do (assert (<= n (Raw.most-bytes)) "out of memory")
+          (while (< room n) (set! room (* room 2)))
           (Pointer.set! count 0 1)
           (while (< i 48) (do (Pointer.set! count i 0) (set! i (+ i 1))))
           (let [turns (the (Ptr Int) (Raw.new room))]
@@ -346,6 +355,7 @@
   (sealed)
   (opaque Ring)
   (private end)
+  (offer new share push! pop!)
   (concurrent Ring share (keeps new push!) (anywhere push! pop!))
   (deftype (Ring a) [queue (Raw.Queue.Queue a)])
 
@@ -371,6 +381,7 @@
   (sealed)
   (opaque Channel)
   (private end closed more space users at is-closed is-over)
+  (offer new share send! offer! send-over! receive! poll! close!)
   (concurrent Channel share receive! poll! close! (keeps new send! offer! send-over!))
   (deftype (Channel a) [queue (Raw.Queue.Queue a)])
 
@@ -467,6 +478,7 @@
   (sealed)
   (opaque Lock)
   (private end word)
+  (offer new share with! change! swap! with2!)
   (concurrent Lock share with! change! with2! (keeps new swap!))
   (deftype (Lock a) [count (Ptr Int) inside (Ptr a)])
   (sig word (Fn [(Ref (Lock a))] (Ptr UInt32)))
@@ -515,6 +527,7 @@
   (sealed)
   (opaque Shared)
   (private end)
+  (offer new share with)
   (concurrent Shared share (shows with) (keeps new))
   (deftype (Shared a) [count (Ptr Int) inside (Ptr a)])
 
@@ -540,6 +553,7 @@
 (defmodule Snapshot
   (sealed)
   (opaque Snapshot)
+  (offer new share now with replace!)
   (concurrent Snapshot share now (shows with) (keeps new replace!))
   (deftype (Snapshot a) [lock (Lock.Lock (Shared.Shared a))])
 
@@ -571,6 +585,8 @@
   (sealed)
   (opaque AtomicInt)
   (private end place)
+  (offer new share load-relaxed load-acquire load-seq store-relaxed! store-release! store-seq! add-relaxed! add-acquire! add-release!
+         add-acq-rel! add-seq! swap-acq-rel! swap-seq! compare-swap-acq-rel! compare-swap-seq!)
   (concurrent AtomicInt new share
               (anywhere load-relaxed load-acquire load-seq store-relaxed! store-release! store-seq! add-relaxed! add-acquire! add-release!
                         add-acq-rel! add-seq! swap-acq-rel! swap-seq! compare-swap-acq-rel! compare-swap-seq!))
@@ -623,6 +639,7 @@
 (defmodule AtomicBool
   (sealed)
   (opaque AtomicBool)
+  (offer new share load-relaxed load-acquire load-seq store-relaxed! store-release! store-seq! swap-acq-rel! swap-seq!)
   (concurrent AtomicBool new share (anywhere load-relaxed load-acquire load-seq store-relaxed! store-release! store-seq! swap-acq-rel! swap-seq!))
   (deftype AtomicBool [number AtomicInt.AtomicInt])
   (sig new (Fn [Bool] AtomicBool))

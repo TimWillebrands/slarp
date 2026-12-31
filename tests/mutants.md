@@ -3357,6 +3357,20 @@ Also without inference.
 +(sym-is s "cmd-reset")
 ```
 
+## safe: call Raw.new
+
+```diff
+-(or (sym-is s "Raw.new") (sym-is s "Raw.free"))
++(sym-is s "Raw.free")
+```
+
+## safe: call Raw.free
+
+```diff
+-(or (sym-is s "Raw.new") (sym-is s "Raw.free"))
++(sym-is s "Raw.new")
+```
+
 ## safe: C functions and raw memory
 
 ```diff
