@@ -117,6 +117,9 @@ Functions that share a name in C++ get a suffix here: the type that differs, as 
 `setParameter-Float3`, with an `s` for an array of them, or a word, as in `Camera.setProjection-fov` and
 `Texture.setImage-region`. `look` with `Filament.Camera.setProjection*` shows them all.
 
+`Float2` to `Float4` and `Double2` to `Double4` have `+`, `-`, `*` and `/`, for two of them and with a number in either order. `(* a b)` of two `Mat4f`
+does `b` first, as in C++, and `(* m v)` is for a `Float4`.
+
 A `LinearToneMapper` is a `ToneMapper`, but its pointer has another type. `(Filament.as Filament.ToneMapper mapper)` is the
 cast. Nothing checks that the cast is right.
 

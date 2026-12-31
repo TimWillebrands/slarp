@@ -95,6 +95,16 @@ Take the name from `joltc.h`. `JPH_BodyInterface_GetPosition` is `Jolt.BodyInter
 A `BoxShape` is a `Shape`, but its pointer has another type. `(Jolt.as Jolt.Shape box)` is the cast.
 Nothing checks that the cast is right.
 
+## Operators
+
+| What | How |
+| --- | --- |
+| `Vec3`, `Vec4` | `+`, `-`, `*` and `/` of two, and of one and a `Float32` in either order: `(+ place (* speed step))` |
+| `Quat` | `(* a b)` turns by `b` first and then by `a`. `(* q v)` turns a `Vec3`, and `(* q k)` is for a `Float32` |
+| `Mat4` | `(* a b)` does `b` first. `(* m v)` moves a `Vec3` |
+
+Those of vectors do not call Jolt. To move 100,000 points a step took 0.2 ms on an M4 Pro, and 3.8 ms with functions such as `Vec3.Add`.
+
 ## Who frees what
 
 These are trusted bindings: Slarp frees nothing of Jolt, and does not notice if you use something after you destroyed it.

@@ -219,6 +219,26 @@ Limits:
 - It is a call like any other. A value that owns memory moves into it.
 - Comparing is for numbers only.
 
+If each operator only does the same for every field, [`parts.slarp`](../modules/README.md) writes them for you:
+
+```clojure
+(include "std.slarp")
+(include "parts.slarp")
+
+(deftype Point [x Float64 y Float64])
+(defparts Point Float64 [x y])
+
+(defn main []
+  (let [a (Point.init 1.0 2.0) b (Point.init 10.0 20.0)]
+    (do (println-show (/ (+ a (* 2.0 b)) 2.0)) 0)))
+```
+
+```text
+(Point 10.5 21.0)
+```
+
+That gives `+`, `-`, `*` and `/` for two points, and for a point and a number in either order. `(Point.splat 1.0)` has the number in every field.
+
 ## Match
 
 | | `match` | `match-ref` |

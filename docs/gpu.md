@@ -134,7 +134,7 @@ An `Int` has 64 bits in a shader too, and gives the same results. An `Int32` or 
 A matrix has its columns one after the other. `Mat4.perspective` gives the depth 1 to what is near and 0 to what is infinitely far: that is what
 [the picture for the depth](#triangles) expects.
 
-Your own types can have [operators](data-types.md#operators) in the same way.
+Your own types can have [operators](data-types.md#operators) in the same way, and those of [Raylib](raylib-api.md), [Jolt](jolt.md#operators) and [Filament](filament.md#find-a-call) have them.
 
 ## Numbers
 

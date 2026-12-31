@@ -38,6 +38,7 @@ Comments in the file explain its functions. `./slarp look modules/json.slarp 'Js
 | `unix.slarp` | `Unix` | **Trusted.** Time, random numbers and sockets of macOS and Linux. Not for SlarpOS |
 | `native.slarp` | `Native` | **Trusted.** Loads a shared library and finds its functions, on macOS, Linux and Windows, for the bindings in `raylib/`, `filament/` and `jolt/` |
 | `clang.slarp` | `Clang` | **Trusted.** Reads a C header with Clang, for the programs that generate those bindings |
+| `parts.slarp` | `defparts` | [Operators](../docs/data-types.md#operators) for a type that is a few numbers of one kind, such as a point or a colour. Include it with `include`, as safe code can use it too |
 | `vec.slarp` | `Vec2` `Vec3` `Vec4` `Mat3` `Mat4` | **Trusted.** Vectors and matrices of `Float32` for graphics, with operators. They work the same in a [shader](../docs/gpu.md) |
 | `gpu.slarp` | `Gpu` | **Trusted.** [Shaders](../docs/gpu.md): `defkernel`, `defvertex`, `deffragment`, the functions that a shader can use, and a way to run them without a graphics processor |
 | `gpu/device.slarp` | `Gpu` | **Trusted.** The same, and the graphics processor: memory, textures, triangles and rays, through Metal or Vulkan. The other files of `gpu/` are parts of it. Not for SlarpOS |
