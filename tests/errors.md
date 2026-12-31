@@ -7981,6 +7981,43 @@ ___
 | `(defn f [files path] (try [d (Files.under files path) r (Files.read-only &d)] (Files.write &r "a" &[])))` | accepted |
 | `(defn f [programs] (try [some (Programs.only programs (sh ls -l))] (Programs.output &some (sh ls -l x))))` | accepted |
 
+The modules for [shaders](../docs/gpu.md) believe their pointers and numbers, so safe code can only calculate with them.
+
+```clojure
+(include "std/std.slarp") (include "modules/gpu/device.slarp")
+(Gpu.defkernel fill [1 1 1] [xs (Ptr Int) n Int] (Pointer.set! xs (Gpu.id-x) n))
+(defn fills [d m] (Gpu.dispatch! d fill [1 1 1] (.there (the (Ref (Gpu.Memory Int)) m)) 8)) (offer fills)
+(include-safe "plugin.slarp")
+(defn main [] 0)
+; plugin.slarp
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn f [x] (Gpu.floor (+ x (.y (Vec3.cross (vec3 1f32 x 2f32) (Vec3.splat 1f32))))))` | accepted |
+| `(defn f [d m] (fills d m))` | accepted |
+| `(Gpu.defkernel mine [1 1 1] [] ())` | `not allowed in safe code: Shader.compute` |
+| `(defn f [] (do (fill.kernel) ()))` | `not allowed in safe code: fill.kernel` |
+| `(defn f [d m] (Gpu.dispatch! d fill [1 1 1] (.there (the (Ref (Gpu.Memory Int)) m)) 8))` | `not allowed in safe code: Gpu.send` |
+| `(defn f [k] (Gpu.run-on-cpu k "" 1 1 1))` | `not allowed in safe code: Gpu.run-on-cpu` |
+| `(defn f [] (do (Gpu.open) ()))` | `not allowed in safe code: Gpu.open` |
+| `(defn f [] (Gpu.argument-size "abc"))` | `not allowed in safe code: Gpu.argument-size` |
+| `(defn f [] (Gpu.is-whole "abc" 9))` | `not allowed in safe code: Gpu.is-whole` |
+| `(defn f [] (do (Gpu.code-bytes "abc") ()))` | `not allowed in safe code: Gpu.code-bytes` |
+| `(defn f [] (Gpu.load (Gpu.Image.init 9u32) 0 0))` | `not allowed in safe code: Gpu.load` |
+| `(defn f [t s] (Gpu.sample-level t s (vec2 0f32 0f32) 0f32))` | `not allowed in safe code: Gpu.sample-level` |
+| `(defn f [p] (do (Gpu.atomic-add! p 1u32) ()))` | `not allowed in safe code: Gpu.atomic-add!` |
+| `(defn f [p] (do (Gpu.atomic-min! p 1i32) ()))` | `not allowed in safe code: Gpu.atomic-min!` |
+| `(defn f [] (Gpu.put-place! 999999 1))` | `not allowed in safe code: Gpu.put-place!` |
+| `(defn f [] (Pictures.set-sampler! 999999 true true))` | `not allowed in safe code: Pictures.set-sampler!` |
+| `(defn f [t] (do (Rays.scene (the (Ref Rays.Tree) t)) ()))` | `not allowed in safe code: Rays.scene` |
+| `(defn f [] (Rays.has-hit 999999))` | `not allowed in safe code: Rays.has-hit` |
+| `(defn f [] (Cpu.set-targets! &[1 2 3 4 5 6 7 8 9] 0))` | `not allowed in safe code: Cpu.set-targets!` |
+| `(defn f [] (V3d.memory -255))` | `not allowed in safe code: V3d.memory` |
+| `(defn f [] (V3d.dispatch "" "" 1 1 1 1 1 false))` | `not allowed in safe code: V3d.dispatch` |
+| `(defn f [] (Vulkan.here 999999))` | `not allowed in safe code: Vulkan.here` |
+
 An allocator that calls no C is still for trusted code only.
 
 ```clojure

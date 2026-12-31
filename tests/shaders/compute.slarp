@@ -1,0 +1,272 @@
+; Compute shaders that say the same on the processor of the computer and on a device: Metal, Vulkan or the V3D that is not there. tests/shaders.slarp
+; runs this with each that there is.
+(include "compare.slarp")
+(use Gpu)
+
+; ---- structs, sums and `match`
+(deftype Item [kind Int32 a Int32 b Float32 v Vec3])
+(deftype Shape Nothing (Ball [Vec3 Float32]) (Box [Vec3 Vec3]))
+(sig shape-of (Fn [(Ptr Item) Int] Shape))
+(defn shape-of [p i]
+  (let [it (Pointer.get p i)]
+    (cond (= (.kind it) 0i32) (Shape.Nothing)
+          (= (.kind it) 1i32) (Shape.Ball (.v it) (.b it))
+          (Shape.Box (.v it) (* 2f32 (.v it))))))
+(sig volume (Fn [Shape] Float32))
+(defn volume [s]
+  (match s
+    (Shape.Nothing) 0f32
+    (Shape.Ball c r) (* (* r r) (* r 4f32))
+    (Shape.Box a b) (let [d (Vec3.abs (- b a))] (* (.x d) (* (.y d) (.z d))))))
+(defkernel shapes [16 1 1] [items (Ptr Item) out (Ptr Float32) n Int]
+  (let [i (id-x)] (when (< i n) (Pointer.set! out i (volume (shape-of items i))))))
+
+; ---- loops with an end in the middle, and one in another
+(sig steps (Fn [Int] Int))
+(defn steps [n]
+  (let [k 0 x n]
+    (do (while (/= x 1)
+          (do (while (= (mod x 2) 0) (do (set! x (/ x 2)) (set! k (+ k 1))))
+              (when (/= x 1) (do (set! x (+ (* 3 x) 1)) (set! k (+ k 1))))))
+        k)))
+(sig find-pair (Fn [(Ptr Int32) Int Int32] Int))
+(defn find-pair [xs n sum]
+  (let [i 0 found -1]
+    (do (while (and (< i n) (< found 0))
+          (let [j (+ i 1)]
+            (do (while (and (< j n) (< found 0))
+                  (do (when (= (+ (Pointer.get xs i) (Pointer.get xs j)) sum) (set! found (+ (* i 100) j)))
+                      (set! j (+ j 1))))
+                (set! i (+ i 1)))))
+        found)))
+(defkernel loops [16 1 1] [xs (Ptr Int32) out (Ptr Int) n Int]
+  (let [i (id-x)]
+    (Pointer.set! out i (+ (* 1000000 (steps (+ i 1))) (+ 1 (find-pair xs n (cast Int32 i)))))))
+
+; ---- the memory of a group, barriers and atomics
+(def heap (static Int32 64))
+(defkernel sort [64 1 1] [xs (Ptr Int32)]
+  (let [i (in-group-x) p (Pointer.add xs (* 64 (group-x))) round 0]
+    (do (Pointer.set! heap i (Pointer.get p i))
+        (barrier!)
+        (while (< round 64)
+          (do (when (and (= (mod (+ i round) 2) 0) (< (+ i 1) 64))
+                (let [a (Pointer.get heap i) b (Pointer.get heap (+ i 1))]
+                  (when (> a b) (do (Pointer.set! heap i b) (Pointer.set! heap (+ i 1) a)))))
+              (barrier!)
+              (set! round (+ round 1))))
+        (Pointer.set! p i (Pointer.get heap i)))))
+(defkernel count! [8 8 1] [u (Ptr UInt32) s (Ptr Int32)]
+  (let [n (+ (id-x) (* 100 (id-y))) x (cast UInt32 n) y (cast Int32 (- 200 n))]
+    (do (atomic-add! u x) (atomic-most! (Pointer.add u 1) x) (atomic-least! (Pointer.add u 2) x)
+        (atomic-and! (Pointer.add u 3) (bit-not (bit-shift-left 1u32 (bit-and x 31u32)))) (atomic-or! (Pointer.add u 4) (bit-shift-left 1u32 (bit-and x 31u32)))
+        (atomic-xor! (Pointer.add u 5) (* x x)) (atomic-min! s y) (atomic-max! (Pointer.add s 1) y)
+        ; everybody adds 3 in the slow way
+        (let [p (Pointer.add u 6) old (Pointer.get-volatile p 0) going true]
+          (while going (let [now (atomic-compare! p old (+ old 3u32))] (if (= now old) (set! going false) (set! old now))))))))
+; Which one is it? Groups of an odd size share 16 lanes of a V3D with others.
+(defkernel who [5 3 2] [out (Ptr Int)]
+  (let [n (+ (id-x) (* (* 5 (groups-x)) (+ (id-y) (* (* 3 (groups-y)) (id-z))))) p (Pointer.add out (* 4 n))]
+    (do (Pointer.set! p 0 (+ (in-group-x) (* 10 (+ (in-group-y) (* 10 (in-group-z))))))
+        (Pointer.set! p 1 (+ (group-x) (* 10 (+ (group-y) (* 10 (group-z))))))
+        (Pointer.set! p 2 (index-in-group))
+        (Pointer.set! p 3 (+ (groups-x) (* 10 (+ (groups-y) (* 10 (groups-z)))))))))
+
+; ---- small numbers in memory
+(defkernel small [16 1 1] [bytes (Ptr Byte) shorts (Ptr Int16) out (Ptr Int)]
+  (let [i (id-x) b (Pointer.get bytes i) s (Pointer.get shorts i)]
+    (do (Pointer.set! bytes i (+ b 200u8)) (Pointer.set! shorts i (* s -3i16))
+        (Pointer.set! out i (+ (cast Int (+ b 200u8)) (* 1000 (cast Int (* s -3i16))))))))
+; Two numbers that belong together, at places that are no multiple of 8 or 16.
+(deftype Row [a Vec3 n Int32 b Vec2 c Vec3])
+(defkernel rows [8 1 1] [xs (Ptr Row) ys (Ptr Vec3)]
+  (let [i (id-x) r (Pointer.get xs i)]
+    (do (Pointer.set! xs i (Row.init (.c r) (+ (.n r) 1i32) (.yx (.b r)) (.a r)))
+        (Pointer.set! ys i (+ (Pointer.get ys i) (vec3 1f32 2f32 3f32))))))
+
+; ---- whole numbers of all widths, also those that are hard
+(sig yes (Fn [Bool Int] Int))
+(defn yes [so k] (if so (bit-shift-left 1 k) 0))
+(defkernel whole [16 1 1] [xs (Ptr Int) n Int out (Ptr Int)]
+  (let [i (id-x) j (id-y) p (Pointer.add out (* 32 (+ i (* n j)))) a (Pointer.get xs i) b (Pointer.get xs j) u (cast UInt64 a) v (cast UInt64 b)
+        c (cast Int32 a) d (cast Int32 b) x (cast UInt32 a) y (cast UInt32 b)
+        by (bit-or (bit-and b 0xffffff) 1) fine (and (/= b 0) (/= b -1)) by-32 (bit-or (bit-and d 1023i32) 1i32)]
+    (do (Pointer.set! p 0 (+ a b)) (Pointer.set! p 1 (- a b)) (Pointer.set! p 2 (* a b))
+        (Pointer.set! p 3 (if fine (/ a b) 0)) (Pointer.set! p 4 (if fine (mod a b) 0)) (Pointer.set! p 5 (/ a by)) (Pointer.set! p 6 (mod a (- 0 by)))
+        (Pointer.set! p 7 (if fine (cast Int (/ u v)) 0)) (Pointer.set! p 8 (if fine (cast Int (mod u v)) 0))
+        (Pointer.set! p 9 (bit-shift-left a (bit-and b 63))) (Pointer.set! p 10 (bit-shift-right a (bit-and b 63))) (Pointer.set! p 11 (cast Int (bit-shift-right u (cast UInt64 (bit-and b 63)))))
+        (Pointer.set! p 12 (bit-xor (bit-and a b) (bit-or a (bit-not b))))
+        (Pointer.set! p 13 (+ (+ (yes (< a b) 0) (+ (yes (= a b) 1) (yes (<= a b) 2))) (+ (yes (< u v) 3) (+ (yes (<= u v) 4) (yes (> u v) 5)))))
+        (Pointer.set! p 14 (+ (+ (yes (< c d) 0) (+ (yes (= c d) 1) (yes (<= c d) 2))) (+ (yes (< x y) 3) (+ (yes (<= x y) 4) (yes (> x y) 5)))))
+        (Pointer.set! p 15 (cast Int (* c d))) (Pointer.set! p 16 (cast Int (/ c by-32))) (Pointer.set! p 17 (cast Int (mod c by-32)))
+        (Pointer.set! p 18 (cast Int (/ x (bit-or y 1u32)))) (Pointer.set! p 19 (cast Int (mod x (bit-or y 1u32))))
+        (Pointer.set! p 20 (cast Int (bit-shift-left c (bit-and d 31i32)))) (Pointer.set! p 21 (cast Int (bit-shift-right c (bit-and d 31i32)))) (Pointer.set! p 22 (cast Int (bit-shift-right x (bit-and y 31u32))))
+        (Pointer.set! p 23 (cast Int (cast Int16 a))) (Pointer.set! p 24 (cast Int (cast Int8 a))) (Pointer.set! p 25 (cast Int (cast UInt16 a)))
+        (Pointer.set! p 26 (cast Int (+ (cast Byte a) (cast Byte b)))) (Pointer.set! p 27 (+ (cast Int (count-bits x)) (* 100 (cast Int (reverse-bits y)))))
+        (Pointer.set! p 28 (if (< a b) (+ a 1) (- b 1))) (Pointer.set! p 29 (+ a (* 8 (+ b 5)))) (Pointer.set! p 30 (* (cast Int c) (cast Int d))) (Pointer.set! p 31 (- 0 a)))))
+
+; Of a number that the shader itself has: the driver of macOS gets some of these wrong, see divide in src/native/gpu/metal.slarp.
+(defkernel known [16 1 1] [out (Ptr Int)]
+  (let [i (id-x) d (+ 1 (bit-and (* i 77) 15)) e (cast UInt32 d) f (- 0 d) p (Pointer.add out (* 12 i))]
+    (do (Pointer.set! p 0 (cast Int (/ 4294967295u32 e))) (Pointer.set! p 1 (cast Int (mod 4294967295u32 e))) (Pointer.set! p 2 (cast Int (/ 4294967168u32 e))) (Pointer.set! p 3 (cast Int (mod 4294967167u32 e)))
+        (Pointer.set! p 4 (/ 4294967290 d)) (Pointer.set! p 5 (mod 4294967290 f)) (Pointer.set! p 6 (/ -4294967290 d)) (Pointer.set! p 7 (mod -4294967295 f))
+        (Pointer.set! p 8 (cast Int (/ 4294967290u64 (cast UInt64 d)))) (Pointer.set! p 9 (cast Int (mod 4294967290u64 (cast UInt64 d)))) (Pointer.set! p 10 (cast Int (/ -6i32 (cast Int32 d)))) (Pointer.set! p 11 (/ -1 d)))))
+
+; ---- numbers with a point: these are exact everywhere
+(defkernel points [16 1 1] [xs (Ptr Int) n Int out (Ptr Float32) back (Ptr Int)]
+  (let [i (id-x) a (Pointer.get xs i) p (Pointer.add out (* 8 i)) q (Pointer.add back (* 4 i)) f (/ (cast Float32 (cast Int32 a)) 8f32) g (- f 3.25f32)]
+    (do (Pointer.set! p 0 (cast Float32 a)) (Pointer.set! p 1 (cast Float32 (cast UInt64 a))) (Pointer.set! p 2 (cast Float32 (cast Int32 a))) (Pointer.set! p 3 (cast Float32 (cast UInt32 a)))
+        (Pointer.set! p 4 (+ (floor f) (* 0.5f32 (ceil f)))) (Pointer.set! p 5 (- (round f) (trunc f))) (Pointer.set! p 6 (min g (max 1f32 (abs f)))) (Pointer.set! p 7 (if (< f g) 1f32 (if (= g g) 2f32 3f32)))
+        (Pointer.set! q 0 (cast Int (* 0.25f32 (cast Float32 a)))) (Pointer.set! q 1 (cast Int (cast Int32 (* 0.25f32 (cast Float32 (cast Int16 a)))))) (Pointer.set! q 2 (cast Int (cast UInt32 (abs (cast Float32 (cast Int16 a))))))
+        (Pointer.set! q 3 (cast Int (* -0.5f32 (cast Float32 a)))))))
+; These too, at the ends of what there is: with a sign, and to 16 bits and back.
+(defkernel edges [16 1 1] [zero UInt32 out (Ptr Int)]
+  (let [i (id-x) z (Float32.of-bits (cast Int (bit-or zero 2147483648u32))) p (Pointer.add out (* 4 i)) half (cast UInt32 (* i 4369)) x (cast Float32 i)]
+    (do (Pointer.set! p 0 (cast Int (to-half (of-half (if (= (bit-and half 31744u32) 31744u32) (bit-or zero 32768u32) half)))))
+        (Pointer.set! p 1 (cast Int (to-half (+ 65504f32 x)))) (Pointer.set! p 2 (cast Int (to-half (- -65512f32 x))))
+        (Pointer.set! p 3 (if (= i 0) (cast Int (* 100f32 (pow 2f32 z))) (if (= i 1) (cast Int (atan2 z (- 0f32 x))) 0))))))
+; and these are near
+(defkernel numbers [16 1 1] [xs (Ptr Float32) out (Ptr Float32)]
+  (let [i (id-x) x (Pointer.get xs i) p (Pointer.add out (* i 24)) v (vec3 x 2f32 -1f32)]
+    (do (Pointer.set! p 0 (sqrt x)) (Pointer.set! p 1 (sin x)) (Pointer.set! p 2 (cos x)) (Pointer.set! p 3 (exp (- 0f32 x))) (Pointer.set! p 4 (log x)) (Pointer.set! p 5 (pow x 1.5f32))
+        (Pointer.set! p 6 (/ 1f32 x)) (Pointer.set! p 7 (atan2 (- 0f32 x) 2f32)) (Pointer.set! p 8 (atan2 x -2f32)) (Pointer.set! p 9 (fract x)) (Pointer.set! p 10 (atan (- 0f32 x))) (Pointer.set! p 11 (* 0.01f32 (tan (* 0.1f32 x))))
+        (Pointer.set! p 12 (exp2 (* 0.1f32 x))) (Pointer.set! p 13 (log2 x)) (Pointer.set! p 14 (inverse-sqrt x)) (Pointer.set! p 15 (smoothstep 0f32 5f32 x)) (Pointer.set! p 16 (fma x x 1f32)) (Pointer.set! p 17 (mix x 1f32 0.3f32))
+        (Pointer.set! p 18 (asin (- 0f32 (fract x)))) (Pointer.set! p 19 (acos (- 0f32 (fract x)))) (Pointer.set! p 20 (Vec3.length v)) (Pointer.set! p 21 (.x (Vec3.normalize v)))
+        (Pointer.set! p 22 (.y (Vec3.cross v (.zxy v)))) (Pointer.set! p 23 (Vec3.dot v (.yzx v))))))
+
+; ---- an array of this call of the shader, and more numbers at once than a V3D has registers
+(sig x (Fn [Int32 Int32] Int))
+(defn x [y z] (cast Int (+ (* y z) 7i32)))
+(defkernel wide [16 1 1] [all (Ptr Int32) out (Ptr Int)]
+  (let [i (id-x) xs (Pointer.add all i)
+        a (Pointer.get xs 0) b (Pointer.get xs 1) c (Pointer.get xs 2) d (Pointer.get xs 3) e (Pointer.get xs 4) f (Pointer.get xs 5) g (Pointer.get xs 6) h (Pointer.get xs 7) k (Pointer.get xs 8) l (Pointer.get xs 9) m (Pointer.get xs 10) n (Pointer.get xs 11) o (Pointer.get xs 12) p (Pointer.get xs 13) q (Pointer.get xs 14) r (Pointer.get xs 15)
+        a1 (x a b) b1 (x b c) c1 (x c d) d1 (x d e) e1 (x e f) f1 (x f g) g1 (x g h) h1 (x h k) k1 (x k l) l1 (x l m) m1 (x m n) n1 (x n o) o1 (x o p) p1 (x p q) q1 (x q r) r1 (x r a)
+        a2 (* a1 r1) b2 (* b1 q1) c2 (* c1 p1) d2 (* d1 o1) e2 (* e1 n1) f2 (* f1 m1) g2 (* g1 l1) h2 (* h1 k1) sum 0 j 0]
+    (do (while (< j (+ 1 (mod i 5)))
+          (do (set! sum (+ (* sum 3) (+ (- (+ a2 (* 2 b2)) (+ (* 3 c2) (* 4 d2))) (- (+ (* 5 e2) (* 6 f2)) (+ (* 7 g2) (* 8 h2))))))
+              (set! sum (bit-xor sum (+ (+ a1 (+ b1 (+ c1 d1))) (* (+ e1 (+ f1 (+ g1 h1))) (+ k1 (+ l1 (+ m1 (+ n1 (+ o1 (+ p1 (+ q1 r1)))))))))))
+              (set! j (+ j 1))))
+        (Pointer.set! out i sum)
+        (Pointer.set! out (+ i 16) (+ (cast Int (+ a (+ b (+ c (+ d (+ e (+ f (+ g h)))))))) (cast Int (* k (- l (* m (- n (* o (- p (* q r)))))))))))))
+
+; Values of a call or a group that are read by a number that only the shader knows, so they are in memory: of 8, 4, 2 and 1 bytes.
+(deftype Own [a Int b Int c Float32 d Int32 e Byte f Byte g Int16])
+(def group-owns (static Own 8))
+(def group-ints (static Int 8))
+(defkernel own [8 1 1] [xs (Ptr Int32) out (Ptr Int)]
+  (let [i (id-x) m (in-group-x) x (Pointer.get xs i) n (cast Int x)
+        mine (Own.init n (* n -3) (* 0.5f32 (cast Float32 x)) (- x 9i32) (cast Byte n) (cast Byte (* 7 n)) (cast Int16 (* n -11))) turn (Mat4.turn (vec3 0f32 0f32 1f32) 0f32)
+        ints (Pointer.at Int (Pointer.address (Pointer.to &mine))) bytes (Pointer.at Byte (Pointer.address (Pointer.to &mine))) rows (Pointer.at Vec4 (Pointer.address (Pointer.to &turn)))]
+    (do (Pointer.set! ints (mod n 2) (+ 5 (Pointer.get ints (mod (+ n 1) 2))))
+        (Pointer.set! bytes (+ 24 (mod n 2)) 77u8)
+        (Pointer.set! group-owns m mine) (Pointer.set! group-ints m (* n 0x123456789))
+        (barrier!)
+        (let [other (Pointer.get group-owns (mod (+ m 3) 8)) p (Pointer.add out (* 8 i))]
+          (do (Pointer.set! p 0 (.a other)) (Pointer.set! p 1 (.b other)) (Pointer.set! p 2 (cast Int (* 2f32 (.c other)))) (Pointer.set! p 3 (cast Int (.d other)))
+              (Pointer.set! p 4 (+ (cast Int (.e other)) (* 1000 (cast Int (.f other))))) (Pointer.set! p 5 (cast Int (.g other)))
+              (Pointer.set! p 6 (Pointer.get group-ints (mod (+ m n) 8))) (Pointer.set! p 7 (cast Int (.y (Pointer.get rows (mod n 4))))))))))
+
+; Members write next to each other, in one word of the memory of their group: each keeps what the others wrote.
+(def group-bytes (static Byte 32))
+(def group-shorts (static Int16 32))
+(defkernel together [32 1 1] [out (Ptr Int)]
+  (let [i (id-x) m (in-group-x) k 0 sum 0]
+    (do (while (< k 20)
+          (do (Pointer.set! group-bytes m (cast Byte (+ i (* k 7)))) (Pointer.set! group-shorts m (cast Int16 (- (* k 300) i)))
+              (barrier!)
+              (set! sum (+ (* sum 3) (+ (cast Int (Pointer.get group-bytes (mod (+ m k) 32))) (* 256 (cast Int (Pointer.get group-shorts (mod (+ m 1) 32)))))))
+              (barrier!)
+              (set! k (+ k 1))))
+        (Pointer.set! out i sum))))
+; A struct with more in it than goes in registers, that does not start at a multiple of 4.
+(deftype B4 [a Byte b Byte c Byte d Byte]) (deftype B16 [a B4 b B4 c B4 d B4]) (deftype B80 [a B16 b B16 c B16 d B16 e B16]) (deftype Much [first Byte all B80 last Byte])
+(sig four (Fn [Int] B4)) (defn four [n] (B4.init (cast Byte n) (cast Byte (* 3 n)) (cast Byte (- 200 n)) (cast Byte (+ n 77))))
+(sig sixteen (Fn [Int] B16)) (defn sixteen [n] (B16.init (four n) (four (+ n 1)) (four (* n 5)) (four (- 9 n))))
+(sig eighty (Fn [Int] B80)) (defn eighty [n] (B80.init (sixteen n) (sixteen (+ n 40)) (sixteen (* 3 n)) (sixteen (- 1 n)) (sixteen 6)))
+(def group-much (static Much 3))
+(defkernel large [8 1 1] [bytes (Ptr Byte) out (Ptr Byte)]
+  (let [i (id-x) from (Pointer.at Much (Pointer.address (Pointer.add bytes (+ 1 i)))) into (Pointer.at Much (Pointer.address (Pointer.add out (* i 82))))
+        made (Much.init (cast Byte i) (eighty i) 9u8) copy (.all made) read (Pointer.get from 0)]
+    (do (when (= (in-group-x) 1) (do (Pointer.set! group-much 1 (Much.init 5u8 (eighty 100) 6u8)) (Pointer.set! group-much 2 (Much.init 7u8 (eighty 50) 8u8))))
+        (barrier!)
+        (Pointer.set! into 0 (cond (= (mod i 4) 0) (Much.init 1u8 copy 2u8) (= (mod i 4) 1) read (Pointer.get group-much (- (mod i 4) 1)))))))
+
+; To compare and exchange works at every number, also where two of them would not fit in 16 bytes.
+(defkernel swaps [8 1 1] [u (Ptr UInt32)]
+  (let [i (id-x)] (atomic-compare! (Pointer.add u i) (cast UInt32 (* 2 (/ i 2))) (cast UInt32 (+ 100 i)))))
+; The first group is still busy when a thousand others have finished, and keeps its own memory.
+(def left (static Int32 16))
+(defkernel slow [16 1 1] [out (Ptr Int)]
+  (let [g (group-x) i (in-group-x) n 0]
+    (do (Pointer.set! left i (cast Int32 g))
+        (barrier!)
+        (when (= g 0) (while (< n 1000) (do (barrier!) (set! n (+ n 1)))))
+        (Pointer.set! out (id-x) (cast Int (Pointer.get left (- 15 i)))))))
+; A barrier is of one group: the others do not come there.
+(defkernel one-group-waits [17 1 1] [out (Ptr Int)]
+  (do (when (= (group-x) 1) (barrier!)) (Pointer.set! out (id-x) (id-x))))
+(defkernel never [4 1 1] [out (Ptr Int)] (Pointer.set! out 0 1))
+
+; ---- a check that fails ends that call of the shader, and no other
+(defkernel stops [4 1 1] [out (Ptr Int) zero Int]
+  (let [i (id-x)]
+    (do (Pointer.set! out i 1)
+        (when (= (mod i 3) 1) (Pointer.set! out i (/ i zero)))
+        (Pointer.set! out i (+ 2 i)))))
+
+(sig all (Fn [Device] (Array (Array Int))))
+(defn all [d]
+  (let [items (memory! d Item 16) a (memory! d Float32 16) xs (memory! d Int32 128) out (memory! d Int 32) u (memory! d UInt32 8) s (memory! d Int32 2)
+        bytes (memory! d Byte 16) shorts (memory! d Int16 16) from-small (memory! d Int 16) places (memory! d Int 2880) them (memory! d Row 8) ys (memory! d Vec3 8)
+        hard (memory! d Int 32) answers (memory! d Int 32768) fs (memory! d Float32 256) back (memory! d Int 128) sums (memory! d Int 32) owns (memory! d Int 128) swapped (memory! d UInt32 8) divided (memory! d Int 192) ends (memory! d Int 64) apart (memory! d Int 68) lefts (memory! d Int 16640) nothing (memory! d Int 1) near-each-other (memory! d Int 64) much (memory! d Byte 656)
+        values [0 1 -1 2 -2 3 7 -10 63 64 100 255 256 -1000 65535 -65536 1000003 -16777217 0x7fffffff 0x80000000 -2147483648 0xffffffff 0x100000000 -4294967296 0x123456789abcdef -81985529216486896 999999999999 -999999999999 0x7fffffffffffffff -9223372036854775807i64 0x4000000000000001 -7]]
+    (do (for [i 0 16] (Pointer.set! (.here &items) i (Item.init (cast Int32 (mod i 3)) 0i32 (cast Float32 i) (vec3 (cast Float32 i) 2f32 -1f32))))
+        (for [i 0 16] (do (Pointer.set! (.here &bytes) i (cast Byte (* i 9))) (Pointer.set! (.here &shorts) i (cast Int16 (* i 1234)))))
+        (for [i 0 128] (Pointer.set! (.here &xs) i (cast Int32 (mod (* i 37) 61))))
+        (for [i 0 32] (Pointer.set! (.here &hard) i @(Array.nth &values i)))
+        (for [i 0 8] (do (Pointer.set! (.here &ys) i (Vec3.splat (cast Float32 i))) (Pointer.set! (.here &them) i (Row.init (Vec3.splat (cast Float32 i)) (cast Int32 i) (vec2 1f32 (cast Float32 i)) (vec3 (cast Float32 i) 5f32 6f32)))))
+        (for [i 0 8] (Pointer.set! (.here &u) i (if (or (= i 2) (= i 3)) 4294967295u32 0u32)))
+        (for [i 0 8] (Pointer.set! (.here &swapped) i (cast UInt32 i)))
+        (start! d)
+        (dispatch! d swaps [1 1 1] (.there &swapped))
+        (dispatch! d slow [1040 1 1] (.there &lefts))
+        (dispatch! d known [1 1 1] (.there &divided)) (dispatch! d edges [1 1 1] 0u32 (.there &ends)) (dispatch! d one-group-waits [4 1 1] (.there &apart))
+        (dispatch! d together [2 1 1] (.there &near-each-other))
+        (dispatch! d large [1 1 1] (Pointer.at Byte (Pointer.address (.there &hard))) (.there &much))
+        (dispatch! d never [0 1 1] (.there &nothing)) (dispatch! d never [1 0 1] (.there &nothing)) (dispatch! d never [1 1 0] (.there &nothing))
+        (dispatch! d shapes [1 1 1] (.there &items) (.there &a) 15)
+        (dispatch! d loops [2 1 1] (.there &xs) (.there &out) 20)
+        (dispatch! d wide [1 1 1] (.there &xs) (.there &sums))
+        (dispatch! d own [2 1 1] (.there &xs) (.there &owns))
+        (wait! d)
+        (dispatch! d sort [2 1 1] (.there &xs))
+        (dispatch! d count! [3 2 1] (.there &u) (.there &s))
+        (dispatch! d who [3 4 2] (.there &places))
+        (dispatch! d small [1 1 1] (.there &bytes) (.there &shorts) (.there &from-small))
+        (dispatch! d rows [1 1 1] (.there &them) (.there &ys))
+        (dispatch! d whole [2 32 1] (.there &hard) 32 (.there &answers))
+        (dispatch! d points [2 1 1] (.there &hard) 32 (.there &fs) (.there &back))
+        (finish! d)
+        [(as-ints (.here &a) 8) (as-ints (.here &out) 32) (as-ints (.here &sums) 32) (as-ints (.here &xs) 64) (as-ints (.here &u) 4) (as-ints (.here &s) 1) (as-ints (.here &places) 2880) (as-ints (.here &bytes) 2) (as-ints (.here &shorts) 4) (as-ints (.here &from-small) 16)
+         (as-ints (.here &them) 36) (as-ints (.here &ys) 12) (as-ints (.here &answers) 32768) (as-ints (.here &fs) 128) (as-ints (.here &back) 128) (as-ints (.here &owns) 128) (as-ints (.here &swapped) 4) (as-ints (.here &lefts) 16640) (as-ints (.here &nothing) 1) (as-ints (.here &near-each-other) 64) (as-ints (.here &much) 82) (as-ints (.here &divided) 192) (as-ints (.here &ends) 64) (as-ints (.here &apart) 68)])))
+(sig near-ones (Fn [Device] (Array Float32)))
+(defn near-ones [d]
+  (let [fs (memory! d Float32 64) gs (memory! d Float32 1536)]
+    (do (for [i 0 64] (Pointer.set! (.here &fs) i (+ 0.1f32 (* 0.37f32 (cast Float32 i)))))
+        (start! d) (dispatch! d numbers [4 1 1] (.there &fs) (.there &gs)) (finish! d)
+        (as-floats (.here &gs) 1536))))
+
+(sig main (Fn [Int (Ptr (Ptr Byte))] Int))
+(defn main [argc argv]
+  (both-ways argc argv (fn [c d]
+    (let [a (all c) b (all d) names ["shapes" "loops" "wide" "sort" "atomics" "atomics with a sign" "who" "bytes" "shorts" "from bytes and shorts" "rows" "vectors" "whole numbers" "to a float" "back from a float" "memory of its own" "compare and exchange" "a slow group" "no groups" "next to each other" "a large struct" "known numbers divided" "the ends of numbers" "one group at a barrier"] out (memory! d Int 16)]
+      (do (for [i 0 (Array.length &a)] (same @(Array.nth &names i) @(Array.nth &a i) @(Array.nth &b i)))
+          ; on the processor only: just beside the middle of two numbers, and all numbers of 16 bits that are one
+          (same "rounded once" [(Float32.bits-of (fma 1.5f32 (Float32.of-bits 0x3f800001) -1e-20f32)) (Float32.bits-of (fma -1.5f32 (Float32.of-bits 0x3f800001) 1e-20f32)) (Float32.bits-of (fma 1.5f32 (Float32.of-bits 0x3f800003) 1e-20f32))]
+                               [0x3fc00001 (Float32.bits-of -1.5000001f32) 0x3fc00005])
+          (let [there [] back []]
+            (do (for [i 0 65536] (when (<= (bit-and i 32767) 31744) (do (set! there (Array.push-back there i)) (set! back (Array.push-back back (cast Int (to-half (of-half (cast UInt32 i)))))))))
+                (same "to 16 bits and back" there back)))
+          (near "numbers" (near-ones c) (near-ones d) (if (= (.kind d) v3d) 0.00002f32 0.0006f32)) ; Vulkan promises no more
+          (start! d) (dispatch! d stops [4 1 1] (.there &out) 0) (finish! d)
+          (same "a check that fails" (Array.map &(as-ints (.here &out) 16) (fn [x] 0)) (let [ys []] (do (for [i 0 16] (set! ys (Array.push-back ys (- (Pointer.get (.here &out) i) (if (= (mod i 3) 1) 1 (+ 2 i)))))) ys))))))))

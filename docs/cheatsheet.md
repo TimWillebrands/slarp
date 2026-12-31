@@ -127,6 +127,33 @@ do `bit-and`, `bit-or`, `bit-xor`, `bit-shift-left` and `bit-shift-right`. `bit-
 Use `(+ (cast Float64 n) 0.5)` to add half to an integer.
 [All widths and conversions](numbers.md).
 
+## Shaders
+
+A function can run on the graphics processor, and still be called by the rest of the program and by a test. It has no arrays, text or
+closures there. [Read more](gpu.md).
+
+```clojure
+(include "std.slarp")
+(include "gpu/device.slarp")
+(use Gpu)
+
+(defkernel scale! [64 1 1] [xs (Ptr Float32) by Float32]     ; groups of 64 calls, and the arguments
+  (let [i (id-x)] (Pointer.set! xs i (* by (Pointer.get xs i)))))
+
+(defn main []
+  (let [device (Gpu.open) xs (memory! device Float32 640)]
+    (do (for [i 0 640] (Pointer.set! (.here &xs) i (cast Float32 i)))
+        (start! device)
+        (dispatch! device scale! [10 1 1] (.there &xs) 0.5f32)  ; ten groups
+        (finish! device)
+        (println-show (Pointer.get (.here &xs) 639))
+        0)))
+```
+
+```text
+319.5
+```
+
 ## Vectors
 
 `Float32x4` holds four `Float32`, in one register. `Bytex16`, `Int32x4`, `Float64x2` and [the others](vectors.md#the-types) work the same.

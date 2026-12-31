@@ -1,0 +1,99 @@
+; Shaders in Slarp: functions that also run on a graphics processor. See docs/gpu.md.
+;
+;   (defkernel scale! [64 1 1] [xs (Ptr Float32) by Float32]
+;     (let [i (Gpu.id-x)] (Pointer.set! xs i (* by (Pointer.get xs i)))))
+;
+; makes the ordinary function scale!, the type scale!.Arguments of its arguments, and (scale!.kernel), which is what a device takes.
+; Trusted: a shader uses pointers, and nothing checks where they point.
+(include "gpu/cpu.slarp")
+
+; What a device needs to know of a shader. `code` is what the compiler made: see Gpu.format. on-cpu is the same function, for a system
+; without a device.
+(deftype Gpu.Kernel [code (Ptr Byte) on-cpu (Fn [(Ptr Byte)] Unit)])
+; The same for a vertex or fragment shader: its function also gets what comes in and where it puts what goes out. That is `size` bytes for
+; each vertex or pixel.
+(deftype Gpu.Stage [code (Ptr Byte) on-cpu (Fn [(Ptr Byte) (Ptr Byte) (Ptr Byte)] Unit) size Int])
+
+(defmodule Gpu
+  (private pairs-names pairs-types pairs-calls number-of member)
+  (defndynamic pairs-names [xs] (if (empty? xs) '() (cons (car xs) (pairs-names (cdr (cdr xs))))))
+  (defndynamic pairs-types [xs] (if (empty? xs) '() (cons (car (cdr xs)) (pairs-types (cdr (cdr xs))))))
+  (defndynamic pairs-calls [xs all] (if (empty? xs) '() (cons (list (Symbol.concat '. (car xs)) all) (pairs-calls (cdr (cdr xs)) all))))
+
+  ; (defkernel name [64 1 1] [xs (Ptr Float32) by Float32] body): a compute shader, with groups of 64 members.
+  (defmacro defkernel [name size arguments body]
+    `(do (deftype %(Symbol.concat name '.Arguments) [%@(if (empty? arguments) '(nothing Int) arguments)])
+         (sig %name (Fn [%@(pairs-types arguments)] Unit))
+         (defn %name [%@(pairs-names arguments)] %body)
+         (sig %(Symbol.concat name '.entry) (Fn [(Ptr %(Symbol.concat name '.Arguments))] Unit))
+         (defn %(Symbol.concat name '.entry) [all] (%name %@(pairs-calls arguments 'all)))
+         (sig %(Symbol.concat name '.kernel) (Fn [] Gpu.Kernel))
+         (defn %(Symbol.concat name '.kernel) []
+           (Gpu.Kernel.init (Shader.compute %(Symbol.concat name '.entry) %@size)
+             (fn [p] (%(Symbol.concat name '.entry) (Pointer.at %(Symbol.concat name '.Arguments) (Pointer.address p))))))))
+
+  ; (defvertex flag Corner [frame (Ptr Frame)] body): a vertex shader, of which the body gives a Corner. That is a struct of numbers of 32
+  ; bits, and the first four are the place on the screen: x and y from -1 to 1 with y up, the depth from 0 to 1, and what these are
+  ; divided by. The others go to the fragment shader, a Float32 as the mean for each pixel.
+  (defmacro defvertex [name out arguments body]
+    `(do (deftype %(Symbol.concat name '.Arguments) [%@(if (empty? arguments) '(nothing Int) arguments)])
+         (sig %name (Fn [%@(pairs-types arguments)] %out))
+         (defn %name [%@(pairs-names arguments)] %body)
+         (sig %(Symbol.concat name '.entry) (Fn [(Ptr %(Symbol.concat name '.Arguments)) (Ptr %out)] Unit))
+         (defn %(Symbol.concat name '.entry) [all out] (Pointer.set! out 0 (%name %@(pairs-calls arguments 'all))))
+         (sig %(Symbol.concat name '.stage) (Fn [] Gpu.Stage))
+         (defn %(Symbol.concat name '.stage) []
+           (Gpu.Stage.init (Shader.vertex %(Symbol.concat name '.entry))
+             (fn [p in out] (%(Symbol.concat name '.entry) (Pointer.at %(Symbol.concat name '.Arguments) (Pointer.address p)) (Pointer.at %out (Pointer.address out))))
+             (size-behind (the (Ptr %out) (Pointer.null)))))))
+  ; (deffragment paint [corner Corner] Vec4 [frame (Ptr Frame)] body): a fragment shader, that gets a Corner and gives a Vec4, the colour of
+  ; the pixel. With more than one picture to draw in, it is a struct with four numbers for each. In `corner` the place is that of the
+  ; pixel: x and y in pixels from the corner at the top left, and the depth.
+  (defmacro deffragment [name in out arguments body]
+    `(do (deftype %(Symbol.concat name '.Arguments) [%@(if (empty? arguments) '(nothing Int) arguments)])
+         (sig %name (Fn [%(nth in 1) %@(pairs-types arguments)] %out))
+         (defn %name [%(nth in 0) %@(pairs-names arguments)] %body)
+         (sig %(Symbol.concat name '.entry) (Fn [(Ptr %(Symbol.concat name '.Arguments)) (Ptr %(nth in 1)) (Ptr %out)] Unit))
+         (defn %(Symbol.concat name '.entry) [all in out] (Pointer.set! out 0 (%name (Pointer.get in 0) %@(pairs-calls arguments 'all))))
+         (sig %(Symbol.concat name '.stage) (Fn [] Gpu.Stage))
+         (defn %(Symbol.concat name '.stage) []
+           (Gpu.Stage.init (Shader.fragment %(Symbol.concat name '.entry))
+             (fn [p in out] (%(Symbol.concat name '.entry) (Pointer.at %(Symbol.concat name '.Arguments) (Pointer.address p)) (Pointer.at %(nth in 1) (Pointer.address in))
+                              (Pointer.at %out (Pointer.address out))))
+             (size-behind (the (Ptr %out) (Pointer.null)))))))
+  (sig size-behind (Fn [(Ptr a)] Int))                 ; of what a pointer points at
+  (defn size-behind [p] (- (Pointer.address (Pointer.add p 1)) (Pointer.address p)))
+
+  ; ---- what is in the code: 8 numbers, 64 letters, and then the text or the words for the driver
+  (sig number-of (Fn [(Ptr Byte) Int] Int))
+  (defn number-of [code i] (do (trusted) (Pointer.get (Pointer.at Int (Pointer.address code)) i)))
+  (def spirv 1) (def metal 2) (def v3d 3)
+  (sig format (Fn [(Ptr Byte)] Int))                   ; one of these three, or 0 if this program has no code for a device
+  (defn format [code] (number-of code 0))
+  (sig code-size (Fn [(Ptr Byte)] Int))
+  (defn code-size [code] (number-of code 1))
+  (sig code-bytes (Fn [(Ptr Byte)] (Ptr Byte)))
+  (defn code-bytes [code] (do (trusted) (Pointer.add code 128)))
+  (sig member (Fn [(Ptr Byte) Int] Int))               ; the members of a group, along x, y and z
+  (defn member [code i] (number-of code (+ 2 i)))
+  (sig argument-size (Fn [(Ptr Byte)] Int))
+  (defn argument-size [code] (number-of code 5))
+  (sig is-whole (Fn [(Ptr Byte) Int] Bool))            ; is number i of what goes between the two stages a whole one?
+  (defn is-whole [code i] (do (trusted) (= (Pointer.get code (+ 64 i)) \i)))
+  (sig stage (Fn [(Ptr Byte)] Int))                    ; 1 compute, 2 vertex, 3 fragment
+  (defn stage [code] (number-of code 6))
+  ; What the shader uses, added up: a device can lack it.
+  (sig needs (Fn [(Ptr Byte)] Int))
+  (defn needs [code] (number-of code 7))
+  (def barriers 1) (def atomics 2) (def textures 4) (def images 8) (def volumes 16) (def rays 32) (def slopes 64)
+  (sig uses (Fn [(Ptr Byte) Int] Bool))
+  (defn uses [code what] (/= (bit-and (needs code) what) 0))
+
+  ; Runs it here, with the arguments at p. (run! bend [16 1 1] frame 0.5f32) makes those, and checks their types.
+  (sig run-on-cpu (Fn [Gpu.Kernel (Ptr Byte) Int Int Int] Unit))
+  (defn run-on-cpu [k p x y z]
+    (let [code (.code &k) f @(Gpu.Kernel.on-cpu &k)]
+      (Cpu.run (fn [] (f p)) x y z (member code 0) (member code 1) (member code 2) (uses code barriers))))
+  (defmacro run! [name groups :rest arguments]
+    `(let [all (%(Symbol.concat name '.Arguments.init) %@(if (empty? arguments) '(0) arguments))]
+       (run-on-cpu (%(Symbol.concat name '.kernel)) (Pointer.at Byte (Pointer.address (Pointer.to &all))) %@groups))))

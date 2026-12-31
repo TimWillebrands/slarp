@@ -35,6 +35,7 @@ C and systems
 
 Graphics, audio and physics
 
+- [Shaders](gpu.md): functions that run on the graphics processor, for compute, triangles and rays
 - [Raylib](raylib.md): open a window, draw at the mouse and play a sound
 - [R3D](r3d.md): light a mesh and draw text over the scene
 - [Binding reference](raylib-api.md): look up a call, pass pointers and manage resources

@@ -1,0 +1,108 @@
+; Textures for shaders that run on the processor of the computer: pictures of four numbers for each pixel, in memory. As in a device,
+; they stand in tables, and a shader names one by its number.
+(include "rays.slarp")
+
+(defmodule Pictures
+  (private most-pictures place mixed wrapped at-level corner kept)
+  (def textures 0) (def images 1) (def volumes 2) (def volume-images 3)
+  (def most-pictures 1024)
+  (def pixels (static (Ptr Float32) 4096))
+  (def widths (static Int 4096))
+  (def heights (static Int 4096))
+  (def depths (static Int 4096))
+  (def levels (static Int 4096))
+  (def kinds (static Int 4096))                        ; the bytes that a pixel has in a device: 4, 8 or 16. Here it always has 16
+  (def is-smooth (static Bool 1024))                   ; samplers: do they mix the pixels around a place?
+  (def is-repeating (static Bool 1024))                ; does the picture go on after its end? Otherwise its edge does
+
+  (sig place (Fn [Int UInt32] Int))
+  (defn place [table i]
+    (let [n (+ (* table most-pictures) (cast Int i))]
+      (do (Gpu.trusted)
+          (when (or (>= (cast Int i) most-pictures) (Pointer.null? (Pointer.get pixels n))) (panic "a shader uses a texture that is not there")) n)))
+  ; Picture i of this table: its pixels, row by row, and then every smaller level, each half as wide and high.
+  (sig set-picture! (Fn [Int Int (Ptr Float32) Int Int Int Int Int] Unit))
+  (defn set-picture! [table i p kind width height depth count]
+    (let [n (+ (* table most-pictures) i)]
+      (do (Gpu.trusted)
+          (Pointer.set! kinds n kind) (Pointer.set! pixels n p) (Pointer.set! widths n width) (Pointer.set! heights n height) (Pointer.set! depths n depth) (Pointer.set! levels n count))))
+  (sig set-sampler! (Fn [Int Bool Bool] Unit))
+  (defn set-sampler! [i smooth repeating] (do (Gpu.trusted) (Pointer.set! is-smooth i smooth) (Pointer.set! is-repeating i repeating)))
+
+  (sig size (Fn [Int Int] Int))
+  (defn size [full level] (let [n (bit-shift-right full level)] (if (< n 1) 1 n)))
+  (sig width (Fn [Int UInt32 Int] Int))
+  (defn width [table i level] (size (Pointer.get widths (place table i)) level))
+  (sig height (Fn [Int UInt32 Int] Int))
+  (defn height [table i level] (size (Pointer.get heights (place table i)) level))
+  (sig start (Fn [Int Int] Int))                       ; how many pixels come before this level
+  (defn start [n level]
+    (let [sum 0 i 0]
+      (do (Gpu.trusted)
+          (while (< i level)
+            (do (set! sum (+ sum (* (size (Pointer.get widths n) i) (* (size (Pointer.get heights n) i) (size (Pointer.get depths n) i))))) (set! i (+ i 1))))
+          sum)))
+  (sig corner (Fn [Int Int Int Int Int] (Ptr Float32)))
+  (defn corner [n x y z level]
+    (let [w (size (Pointer.get widths n) level) h (size (Pointer.get heights n) level) d (size (Pointer.get depths n) level)]
+      (do (when (or (or (or (< x 0) (>= x w)) (or (< y 0) (>= y h))) (or (or (< z 0) (>= z d)) (or (< level 0) (>= level (Pointer.get levels n)))))
+            (panic "a shader uses a pixel outside a texture"))
+          (Pointer.add (Pointer.get pixels n) (* 4 (+ (start n level) (+ x (* w (+ y (* h z))))))))))
+  (sig level-at (Fn [Int UInt32 Int] (Ptr Byte)))      ; where it starts
+  (defn level-at [table i level] (Pointer.at Byte (Pointer.address (corner (place table i) 0 0 0 level))))
+  (sig get (Fn [Int UInt32 Int Int Int Int] Vec4))
+  (defn get [table i x y z level]
+    (let [p (corner (place table i) x y z level)] (vec4 (Pointer.get p 0) (Pointer.get p 1) (Pointer.get p 2) (Pointer.get p 3))))
+  (sig put! (Fn [Int UInt32 Int Int Int Vec4] Unit))
+  (defn put! [table i x y z c]
+    (let [n (place table i) p (corner n x y z 0) kind (Pointer.get kinds n)]
+      (do (Pointer.set! p 0 (kept kind (.x c))) (Pointer.set! p 1 (kept kind (.y c))) (Pointer.set! p 2 (kept kind (.z c))) (Pointer.set! p 3 (kept kind (.w c))))))
+  ; What is left of a number in a pixel of so many bytes.
+  (sig kept (Fn [Int Float32] Float32))
+  (defn kept [kind x]
+    (cond (= kind 4) (/ (Gpu.round (* 255f32 (Gpu.saturate x))) 255f32) (= kind 8) (Gpu.of-half (Gpu.to-half x)) x))
+  ; Pixel n of a picture of a device, at p, and back.
+  (sig read-pixel (Fn [Int (Ptr Byte) Int] Vec4))
+  (defn read-pixel [kind p n]
+    (let [part (fn [i]
+            (cond (= kind 4) (/ (cast Float32 (Pointer.get p (+ i (* 4 n)))) 255f32)
+                  (= kind 8) (Gpu.of-half (cast UInt32 (Pointer.get (Pointer.at UInt16 (Pointer.address p)) (+ i (* 4 n)))))
+                  (Pointer.get (Pointer.at Float32 (Pointer.address p)) (+ i (* 4 n)))))]
+      (do (Gpu.trusted) (vec4 (part 0) (part 1) (part 2) (part 3)))))
+  (sig write-pixel (Fn [Int (Ptr Byte) Int Vec4] Unit))
+  (defn write-pixel [kind p n c]
+    (let [part (fn [i x]
+            (cond (= kind 4) (Pointer.set! p (+ i (* 4 n)) (cast Byte (cast Int32 (Gpu.round (* 255f32 (Gpu.saturate x))))))
+                  (= kind 8) (Pointer.set! (Pointer.at UInt16 (Pointer.address p)) (+ i (* 4 n)) (cast UInt16 (Gpu.to-half x)))
+                  (Pointer.set! (Pointer.at Float32 (Pointer.address p)) (+ i (* 4 n)) x)))]
+      (do (Gpu.trusted) (part 0 (.x c)) (part 1 (.y c)) (part 2 (.z c)) (part 3 (.w c)))))
+
+  (sig wrapped (Fn [Int Int Bool] Int))
+  (defn wrapped [x n repeating] (cond repeating (let [m (mod x n)] (if (< m 0) (+ m n) m)) (< x 0) 0 (>= x n) (- n 1) x))
+  ; One level, at a place from 0 to 1.
+  (sig at-level (Fn [Int UInt32 UInt32 Vec3 Int] Vec4))
+  (defn at-level [table t s at level]
+    (let [n (place table t) w (size (Pointer.get widths n) level) h (size (Pointer.get heights n) level) d (size (Pointer.get depths n) level)
+          repeating (Pointer.get is-repeating (cast Int s)) x (* (.x at) (cast Float32 w)) y (* (.y at) (cast Float32 h)) z (* (.z at) (cast Float32 d))
+          pixel (fn [i j k] (get table t (wrapped i w repeating) (wrapped j h repeating) (wrapped k d repeating) level))
+          whole (fn [a] (cast Int (Gpu.floor a)))]
+      (if (not (Pointer.get is-smooth (cast Int s))) (pixel (whole x) (whole y) (whole z))
+        (let [u (- x 0.5f32) v (- y 0.5f32) q (- z 0.5f32) i (whole u) j (whole v) k (whole q) fu (Gpu.fract u) fv (Gpu.fract v)
+              plane (fn [k] (Vec4.mix (Vec4.mix (pixel i j k) (pixel (+ i 1) j k) fu) (Vec4.mix (pixel i (+ j 1) k) (pixel (+ i 1) (+ j 1) k) fu) fv))]
+          (if (= d 1) (plane 0) (Vec4.mix (plane k) (plane (+ k 1)) (Gpu.fract q)))))))
+  (sig mixed (Fn [Int UInt32 UInt32 Vec3 Float32] Vec4))
+  (defn mixed [table t s at level]
+    (let [last (- (Pointer.get levels (place table t)) 1) l (Gpu.clamp level 0f32 (cast Float32 last)) low (cast Int l) f (Gpu.fract l)]
+      (cond (not (Pointer.get is-smooth (cast Int s))) (at-level table t s at (cast Int (Gpu.round l)))
+            (= f 0f32) (at-level table t s at low)
+            (Vec4.mix (at-level table t s at low) (at-level table t s at (+ low 1)) f))))
+  (sig sample (Fn [UInt32 UInt32 Float32 Float32 Float32 Float32] Vec4))
+  (defn sample [t s x y z level] (mixed textures t s (vec3 x y z) level))
+  (sig sample-volume (Fn [UInt32 UInt32 Float32 Float32 Float32 Float32] Vec4))
+  (defn sample-volume [t s x y z level] (mixed volumes t s (vec3 x y z) level))
+  ; Which level has pixels as large as those of the screen.
+  (sig level (Fn [UInt32 Float32 Float32 Float32 Float32] Float32))
+  (defn level [t dx-x dx-y dy-x dy-y]
+    (let [w (cast Float32 (width textures t 0)) h (cast Float32 (height textures t 0))
+          a (Vec2.length (vec2 (* dx-x w) (* dx-y h))) b (Vec2.length (vec2 (* dy-x w) (* dy-y h)))]
+      (Gpu.log2 (Gpu.max 1e-10f32 (Gpu.max a b))))))

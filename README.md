@@ -38,7 +38,7 @@ there is no garbage collector.
 ```
 
 Slarp also has generic functions and data types, references in data without lifetime
-annotations, compact sum types, modules, macros, bit operators, [vectors](docs/vectors.md) and raw addresses. A program can [use all
+annotations, compact sum types, modules, macros, bit operators, [vectors](docs/vectors.md), [shaders](docs/gpu.md) and raw addresses. A program can [use all
 processors](docs/concurrency.md), and one with a data race does not compile. Its small
 standard library [runs other programs](docs/library.md#running-programs) without a shell.
 
@@ -66,6 +66,7 @@ After that Slarp builds itself, with [`nob.slarp`](nob.slarp), a build script in
 ./nob.slarp lean       # check the proof, compare compiler and model (needs elan)
 ./nob.slarp native-test  # compare programs with and without the steps that make them faster
 ./nob.slarp wasm-test  # compare programs as WebAssembly with the same ones here (needs Node.js)
+./nob.slarp gpu-test   # compare shaders with the functions that they are made from
 ./nob.slarp os-test    # build SlarpOS and try it in the emulator (needs qemu)
 ./nob.slarp windows-test  # make slarp.exe and try it (needs Wine)
 ```
@@ -95,7 +96,7 @@ your `PATH`. [Start](docs/start.md) goes through this step by step.
 | [`raylib/`](raylib/README.md) | Desktop graphics and audio with the `Raylib` and `R3D` modules |
 | [`filament/`](filament/README.md) | 3D scenes with materials and light: the renderer Filament as the `Filament` module |
 | [`jolt/`](jolt/README.md) | Things that fall and collide: Jolt Physics as the `Jolt` module |
-| `modules/` | [Modules to share](modules/README.md) between programs, that are not in `std/`: ciphers, a network, JSON |
+| `modules/` | [Modules to share](modules/README.md) between programs, that are not in `std/`: ciphers, a network, JSON, shaders |
 | `docs/` | The documentation |
 | `examples/` | Small programs |
 | `bench/` | [Tasks for a coding agent](bench/README.md), to measure whether a change of the compiler or the documentation helps it |
@@ -110,6 +111,7 @@ your `PATH`. [Start](docs/start.md) goes through this step by step.
 | Write Slarp now, as a human or an agent | [Cheat sheet](docs/cheatsheet.md) |
 | Choose a numeric type or convert between types | [Numbers](docs/numbers.md) |
 | Work on many numbers at once, with SIMD | [Vectors](docs/vectors.md) |
+| Run a function on the graphics processor | [Shaders](docs/gpu.md) |
 | Know how something works | [Syntax](docs/syntax.md), [Ownership](docs/ownership.md), [Data types](docs/data-types.md), [Functions](docs/functions.md), [Modules](docs/modules.md), [Macros](docs/macros.md) |
 | Run code that you do not trust, such as a plugin | [Safe code](docs/safe-code.md) |
 | Call C, or be called by it | [C](docs/c.md) |
