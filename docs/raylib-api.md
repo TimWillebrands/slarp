@@ -47,6 +47,21 @@ Call `(Raylib.RED)` or `(R3D.CAMERA_BASE)` for a fresh value. The same
 goes for `R3D.MATERIAL_BASE`, `R3D.DECAL_BASE`, `R3D.PROCEDURAL_SKY_BASE`
 and [`R3D.ENVIRONMENT_BASE`](r3d.md#change-one-setting).
 
+## Operators
+
+These do what they do in C++, where `raymath.h` has them too:
+
+| What | How |
+| --- | --- |
+| `Vector2`, `Vector3`, `Vector4` | `+`, `-`, `*` and `/` of two, and of one and a `Float32` in either order: `(+ place (* speed (Raylib.GetFrameTime)))` |
+| `Matrix` | `+`, `-` and `*` of two. `(* a b)` does `a` first |
+| `Vector2` or `Vector3`, and a `Matrix` | `(* v m)` moves the vector |
+
+Those of vectors do not call Raylib. To move 100,000 points a step took 0.2 ms on an M4 Pro, and 2.4 ms with functions such as `Vector3Add`.
+A `Quaternion` is a `Vector4`, and `*` of two goes field by field. For one rotation after another, use `QuaternionMultiply`.
+
+## Flags and IDs
+
 Gesture flags are unsigned. Compare `(cast UInt32 (Raylib.GetGestureDetected))`
 with `Raylib.GESTURE_TAP`. Keep light and probe IDs separate. A probe ID
 can also be a valid ID for an unrelated light.

@@ -134,7 +134,7 @@ An `Int` has 64 bits in a shader too, and gives the same results. An `Int32` or 
 A matrix has its columns one after the other. `Mat4.perspective` gives the depth 1 to what is near and 0 to what is infinitely far: that is what
 [the picture for the depth](#triangles) expects.
 
-Your own types can have [operators](data-types.md#operators) in the same way.
+Your own types can have [operators](data-types.md#operators) in the same way, and those of [Raylib](raylib-api.md), [Jolt](jolt.md#operators) and [Filament](filament.md#find-a-call) have them.
 
 ## Numbers
 
@@ -287,6 +287,42 @@ The modules open no window. Show the picture with another program or library, or
 
 `ray-next!` stops at each triangle of a mesh that is not solid (`false` for `new-mesh`), and the shader says whether it counts. `(is-blocked scene from way 0.001f32 10f32)` only
 says whether something solid is in between.
+
+## Large pictures
+
+[`picture/gpu.slarp`](../modules/picture/gpu.slarp) scales, blurs and greys pictures with four short shaders. What comes out is the same as from
+[`picture.slarp`](../modules/README.md), byte for byte, as they only use whole numbers.
+
+```clojure
+(include "std.slarp")
+(include "picture/gpu.slarp")
+
+(defn main []
+  (let [device (Gpu.open) photo (Picture.made 600 400 3 (fn [i] (mod (/ (* i i) 977) 256)))
+        soft (GpuPicture.blurred &(GpuPicture.of device &photo) 6.0)
+        small (GpuPicture.picture &(GpuPicture.scaled &soft 300 200 Picture.lanczos))]
+    (do (println (if (String.= (Picture.bytes &small) (Picture.bytes &(Picture.scaled &(Picture.blurred &photo 6.0) 300 200 Picture.lanczos))) "the same" "not the same"))
+        0)))
+```
+
+```text
+the same
+```
+
+It shows when a shader is worth it. These are milliseconds on an M4 Pro, where `Picture` uses all 14 processors. The numbers of the graphics processor count the copy
+there and back, and those between brackets are for a picture that is there already:
+
+| Job | 600 x 400 | 3000 x 2000 | 6000 x 4000 |
+| --- | --- | --- | --- |
+| Half as wide | 1.5 → 0.7 (0.6) | 18 → 6.1 (2.8) | 78 → 16 (7.5) |
+| Out of focus | 2.7 → 0.8 (0.7) | 50 → 8.2 (4.6) | 280 → 26 (13) |
+| In grey | 0.19 → 0.24 (0.16) | 1.9 → 2.9 (0.6) | 8.6 → 10 (1.9) |
+
+- A job that does little for each pixel, such as grey, takes longer: the copies cost more than the work. Do such a step between two others.
+- Without a graphics processor it works too, but takes 3 to 5 times as long as `Picture`. Ask `Gpu.is-cpu` which one to use.
+- Numbers of 64 bits with a point are not there in a shader. So `Picture.mixed` and the filters of `sound.slarp` stay on the processor.
+
+[`speed-gpu.slarp`](../modules/tests/speed-gpu.slarp) measures it on your computer.
 
 ## Test a shader
 
