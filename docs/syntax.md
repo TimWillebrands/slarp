@@ -18,8 +18,10 @@ come before the types that contain them.
 | `(deftype Name ...)` | [Struct or sum type](data-types.md) |
 | `(deftype (Name a b) ...)` | [Generic](data-types.md#generic-types) struct or sum type |
 | `(implement drop Name function)` | Calls the function when a value of that type [is dropped](ownership.md#run-code-when-a-value-is-dropped) |
+| `(implement + Name function)` | Lets [an operator](data-types.md#operators) work on that type. Also `-`, `*`, `/` and `mod`, and `swizzle` for [several fields at once](data-types.md#a-field-by-its-name) |
 | `(register name (Fn [Int] Int) "c_name")` | [C function](c.md). Without a string it has the same name, [without the module](modules.md#c-functions) |
 | `(asm "text")` | [Assembler outside any function](memory.md#outside-a-function) |
+| `(on-gpu name "sqrt")` | A [shader](gpu.md#without-the-modules) has an instruction for this function |
 | `(export name "c_name")` | [Lets C call](c.md#export-a-function) the function. Without a string by the same name, without the module |
 | `(include "file.slarp")` | Reads that file here |
 | `(include-safe "file.slarp")` | The same, for a file you do not trust: [it cannot reach memory, files or programs](safe-code.md) |
@@ -163,5 +165,5 @@ define one, or a local has that name, it means yours. A local can shadow any oth
 
 A name cannot start with `'`, `` ` `` or `%`, because these have a meaning
 [in macros](macros.md#templates). A name cannot start with a dot either, because `slarp eval` and `slarp test` use such names for the functions
-that they add to a program. A word of a command can, as in `(sh ls .git)`. For what a name refers to, with or without a dot in it, see
+that they add to a program. `(.x v)` is [field `x` of `v`](data-types.md#a-field-by-its-name), and a word of a command can start with a dot too, as in `(sh ls .git)`. For what a name refers to, with or without a dot in it, see
 [Modules](modules.md#what-a-name-means).

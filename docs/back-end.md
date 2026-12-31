@@ -60,6 +60,30 @@ at an address that is a multiple of 16. And on ARM no register keeps a vector ov
 
 `tests/vectors.slarp` compares each operation, on many numbers and in all lanes, with the same operation done lane by lane. Run it for each processor after a change.
 
+## Shaders
+
+`(Shader.compute f 64 1 1)` becomes the address of a symbol such as `.shader.0`, and the IR says with a line `shader` which function it is, its stage, the size of a group, and what goes in and out. A
+line `gpu` says which functions a shader has an instruction for, and with a letter for each number what these take and give. `Native.Shader` makes the code when the program itself is done, and puts it in the
+constants. A program without shaders costs nothing.
+
+For a shader, the back end reads its function again and puts every function that it calls inside it, because not every graphics processor has calls. After that it is one graph, and these
+files in `src/native/gpu/` take over:
+
+| Step | Files |
+| --- | --- |
+| Which functions are instructions, and what a device needs for them | `builtins` |
+| Turn the blocks with jumps into `if`, `loop` and `break` | `structure` |
+| Find out for each address which memory it is in: of the call, of the group, the arguments, or what everybody shares | `spaces` |
+| Choose which values need a variable | `values` |
+| Write it | `metal` as text, `spirv` as words, `v3d` as instructions |
+| For `v3d`: registers, spills, two instructions in one word, and the places behind a jump | `machine`, with `qpu` for how an instruction is written |
+
+At the symbol are 8 numbers of 8 bytes, then 64 letters, and then the code: what it is (1 SPIR-V, 2 Metal, 3 V3D, 0 nothing), its size, the three sizes of a group, the size of the
+arguments, the stage, and what it needs from a device. The letters are `f` or `i` for each number that goes from a vertex shader to a fragment shader.
+[`modules/gpu.slarp`](../modules/gpu.slarp) reads them.
+
+`./nob.slarp gpu-test` compares shaders with the same functions on the processor, also random ones. Run it after a change here, on a Mac and on Linux.
+
 ## A check that stops the program
 
 `emit-trap` in `Gen.Instructions` writes two instructions: a call of `.trap<why>` with two numbers and the line, and the trap itself. `Native.Reader`

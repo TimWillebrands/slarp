@@ -1,0 +1,103 @@
+; A path tracer: light that bounces between balls. The same function runs on the graphics processor and on the processor of the computer.
+; ./slarp examples/path-tracer.slarp picture.png       on the device, 960 by 540
+; ./slarp examples/path-tracer.slarp picture.png cpu   without it, to compare
+; ./slarp examples/path-tracer.slarp                   small, as text, without a device
+(include "std.slarp")
+(include "../modules/gpu/device.slarp")
+(include "../modules/png.slarp")
+(use Gpu)
+
+(deftype Ball [middle Vec3 radius Float32 colour Vec3 glow Float32 mirror Float32])
+; What all rays share. The program fills it, and the shader reads it: the same type on both sides.
+(deftype View [balls (Ptr Ball) ball-count Int width Int height Int samples Int])
+
+; Random numbers: each pixel has its own state, and each call gives the next one.
+(sig next-random (Fn [UInt32] UInt32))
+(defn next-random [s]
+  (let [a (bit-xor s (bit-shift-left s 13u32)) b (bit-xor a (bit-shift-right a 17u32))] (bit-xor b (bit-shift-left b 5u32))))
+(sig fraction (Fn [UInt32] Float32))
+(defn fraction [s] (* (cast Float32 (bit-shift-right s 8u32)) 0.000000059604645f32))
+; Somewhere on a ball of radius 1.
+(sig direction (Fn [UInt32 UInt32] Vec3))
+(defn direction [a b]
+  (let [z (- 1f32 (* 2f32 (fraction a))) angle (* tau (fraction b)) r (sqrt (max 0f32 (- 1f32 (* z z))))]
+    (vec3 (* r (cos angle)) (* r (sin angle)) z)))
+
+; How far a ray goes to this ball, or something very large.
+(sig distance-to (Fn [Ball Vec3 Vec3] Float32))
+(defn distance-to [ball from way]
+  (let [to (- (.middle ball) from) along (Vec3.dot to way) d (- (* (.radius ball) (.radius ball)) (- (Vec3.dot to to) (* along along)))]
+    (if (< d 0f32) 1e30f32
+      (let [half (sqrt d) near (- along half) far (+ along half)]
+        (cond (> near 0.001f32) near (> far 0.001f32) far 1e30f32)))))
+
+(sig sky (Fn [Vec3] Vec3))
+(defn sky [way] (Vec3.mix (vec3 0.9f32 0.9f32 0.95f32) (vec3 0.3f32 0.5f32 0.9f32) (saturate (+ 0.5f32 (* 0.5f32 (.y way))))))
+
+; What comes back along one ray. A shader has no recursion, so this goes on with what is left of the light.
+(sig light (Fn [(Ptr View) Vec3 Vec3 UInt32] Vec3))
+(defn light [view start towards seed]
+  (let [from start way towards random seed left (vec3 1f32 1f32 1f32) all (vec3 0f32 0f32 0f32) bounce 0 balls (.balls view)]
+    (do (while (< bounce 6)
+          (let [nearest 1e30f32 which 0]
+            (do (for [i 0 (.ball-count view)]
+                  (let [d (distance-to (Pointer.get balls i) from way)] (when (< d nearest) (do (set! nearest d) (set! which i)))))
+                (if (= nearest 1e30f32)
+                  (do (set! all (+ all (* left (sky way)))) (set! bounce 6))
+                  (let [ball (Pointer.get balls which) place (+ from (* nearest way)) out (/ (- place (.middle ball)) (.radius ball))
+                        a (next-random random) b (next-random a)]
+                    (do (set! all (+ all (* (.glow ball) (* left (.colour ball)))))
+                        (set! left (* left (.colour ball)))
+                        (set! way (if (< (fraction b) (.mirror ball)) (Vec3.reflect way out) (Vec3.normalize (+ (* 1.001f32 out) (direction a b)))))
+                        (set! from place)
+                        (set! random (next-random b))
+                        (set! bounce (+ bounce 1))))))))
+        all)))
+
+; A screen shows a number that is half as large much darker than half as light. The square root is close to what undoes that.
+(sig byte (Fn [Float32] UInt32))
+(defn byte [x] (cast UInt32 (* 255f32 (sqrt (saturate x)))))
+(defkernel trace! [8 8 1] [view (Ptr View) out (Ptr UInt32)]
+  (let [x (id-x) y (id-y) width (.width view) height (.height view)]
+    (when (and (< x width) (< y height))
+      (let [sum (vec3 0f32 0f32 0f32) random (+ 1u32 (* 2654435761u32 (cast UInt32 (+ x (* y width))))) size (cast Float32 height)]
+        (do (for [i 0 (.samples view)]
+              (let [a (next-random random) b (next-random a)
+                    u (/ (- (+ (cast Float32 x) (fraction a)) (* 0.5f32 (cast Float32 width))) size) v (/ (- (* 0.5f32 size) (+ (cast Float32 y) (fraction b))) size)]
+                (do (set! random (next-random b))
+                    (set! sum (+ sum (light view (vec3 0f32 1f32 5f32) (Vec3.normalize (vec3 u (- v 0.1f32) -1f32)) random))))))
+            (let [c (/ sum (cast Float32 (.samples view)))]
+              (Pointer.set! out (+ x (* y width)) (bit-or (byte (.x c)) (bit-or (bit-shift-left (byte (.y c)) 8u32) (bit-shift-left (byte (.z c)) 16u32))))))))))
+
+(defn balls []
+  [(Ball.init (vec3 0f32 -1000f32 0f32) 1000f32 (vec3 0.6f32 0.6f32 0.55f32) 0f32 0f32)
+   (Ball.init (vec3 0f32 1f32 0f32) 1f32 (vec3 0.95f32 0.95f32 0.95f32) 0f32 1f32)
+   (Ball.init (vec3 -2f32 0.7f32 0.6f32) 0.7f32 (vec3 0.9f32 0.3f32 0.2f32) 0f32 0f32)
+   (Ball.init (vec3 1.9f32 0.6f32 0.9f32) 0.6f32 (vec3 0.2f32 0.6f32 0.3f32) 0f32 0.15f32)
+   (Ball.init (vec3 0.5f32 0.25f32 2.2f32) 0.25f32 (vec3 1f32 0.8f32 0.4f32) 4f32 0f32)])
+
+(sig traced (Fn [Device Int Int Int] (Array Byte)))
+(defn traced [device width height samples]
+  (let [all (balls) n (Array.length &all) there (memory! device Ball n) view (memory! device View 1) out (memory! device UInt32 (* width height))]
+    (do (for [i 0 n] (Pointer.set! (.here &there) i @(Array.nth &all i)))
+        (Pointer.set! (.here &view) 0 (View.init (.there &there) n width height samples))
+        (start! device)
+        (dispatch! device trace! [(/ (+ width 7) 8) (/ (+ height 7) 8) 1] (.there &view) (.there &out))
+        (finish! device)
+        (let [pixels (.here &out) bytes (Array.map &(Array.range 0 (* 3 (* width height))) (fn [i] (cast Byte (bit-shift-right (Pointer.get pixels (/ @i 3)) (cast UInt32 (* 8 (mod @i 3)))))))]
+          (do (free! device there) (free! device view) (free! device out) bytes)))))
+
+; A letter for how light each pixel is.
+(sig as-text (Fn [(Ref (Array Byte)) Int Int] (Array Byte)))
+(defn as-text [pixels width height]
+  (Array.map &(Array.range 0 (* (+ width 1) height))
+    (fn [i] (let [x (mod @i (+ width 1)) y (/ @i (+ width 1))]
+              (if (= x width) \newline (Pointer.get " .:-=+*#%@" (/ (* 10 (cast Int @(Array.nth pixels (+ 1 (* 3 (+ x (* y width))))))) 256)))))))
+
+(sig main (Fn [Int (Ptr (Ptr Byte))] Int))
+(defn main [argc argv]
+  (if (< (cast Int argc) 2)
+    (do (String.print &(as-text &(traced (open-cpu) 72 24 4) 72 24)) 0)
+    (let [device (if (> (cast Int argc) 2) (open-cpu) (open)) width 960 height 540]
+      (do (print "on ") (println (device-name device))
+          (if (write-file (Pointer.get argv 1) &(Png.of &(traced device width height 256) width height)) 0 1)))))

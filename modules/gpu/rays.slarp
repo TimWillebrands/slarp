@@ -1,0 +1,123 @@
+; A ray through a scene of triangles, on the processor of the computer. A device does this with instructions of its own: gpu.slarp has
+; both. The triangles are in a tree of boxes, that is made once with (Rays.tree triangles).
+(include "../vec.slarp")
+
+(defmodule Rays
+  (private Box State most-rays states box-of middle part hits-box look stacks deepest)
+  (deftype Triangle [a Vec3 b Vec3 c Vec3 instance UInt32 geometry UInt32 primitive UInt32 mask UInt32 is-solid Bool])
+  (deftype Box [low Vec3 high Vec3 first Int count Int]) ; a count of 0: its two halves are boxes `first` and the one after it
+  (deftype Tree [triangles (Array Triangle) boxes (Array Box)])
+  (deftype Scene [triangles (Ptr Triangle) boxes (Ptr Box)]) ; the same tree, for a shader, that only has pointers
+  (deftype Found [distance Float32 u Float32 v Float32 instance UInt32 geometry UInt32 primitive UInt32 is-front Bool])
+
+  (sig box-of (Fn [(Ref (Array Triangle)) Int Int] Box))
+  (defn box-of [all from n]
+    (let [low (Vec3.splat 1e30f32) high (Vec3.splat -1e30f32)]
+      (do (for [i from (+ from n)]
+            (let [t (Array.nth all i)]
+              (do (set! low (Vec3.min low (Vec3.min (.a t) (Vec3.min (.b t) (.c t))))) (set! high (Vec3.max high (Vec3.max (.a t) (Vec3.max (.b t) (.c t))))))))
+          (Box.init low high from n))))
+  (sig middle (Fn [(Ref Triangle) Int] Float32))       ; three times it, along one direction
+  (defn middle [t way] (let [m (+ (.a t) (+ (.b t) (.c t)))] (cond (= way 0) (.x m) (= way 1) (.y m) (.z m))))
+  ; Those with a middle below `at` come first. Gives how many that are.
+  (sig part (Fn [(Ref (Array Triangle)) Int Int Int Float32] Int))
+  (defn part [all from n way at]
+    (let [k 0]
+      (do (for [i from (+ from n)]
+            (when (< (middle (Array.nth all i) way) at)
+              (let [t @(Array.nth all i)] (do (Array.aset! all i @(Array.nth all (+ from k))) (Array.aset! all (+ from k) t) (set! k (+ k 1))))))
+          k)))
+  (sig tree (Fn [(Array Triangle)] Tree))
+  (defn tree [all]
+    (let [boxes [(box-of &all 0 (Array.length &all))] i 0]
+      (do (while (< i (Array.length &boxes))
+            (let [b @(Array.nth &boxes i) n (.count b)]
+              (do (when (> n 4)
+                    (let [size (- (.high b) (.low b)) way (cond (and (>= (.x size) (.y size)) (>= (.x size) (.z size))) 0 (>= (.y size) (.z size)) 1 2)
+                          sum 0f32 from (.first b)]
+                      (do (for [j from (+ from n)] (set! sum (+ sum (middle (Array.nth &all j) way))))
+                          (let [k (part &all from n way (/ sum (cast Float32 n))) half (if (or (= k 0) (= k n)) (/ n 2) k)]
+                            (do (Array.aset! &boxes i (Box.init (.low b) (.high b) (Array.length &boxes) 0))
+                                (set! boxes (Array.push-back boxes (box-of &all from half)))
+                                (set! boxes (Array.push-back boxes (box-of &all (+ from half) (- n half)))))))))
+                  (set! i (+ i 1)))))
+          (Tree.init all boxes))))
+  ; The tree has to stay as it is as long as a shader uses this.
+  (sig scene (Fn [(Ref Tree)] Scene))
+  (defn scene [t] (do (Gpu.trusted) (Scene.init (Array.unsafe-raw (Tree.triangles t)) (Array.unsafe-raw (Tree.boxes t)))))
+
+  ; The same, for a tree that nobody frees.
+  (sig keep-scene (Fn [Tree] Scene))
+  (defn keep-scene [t]
+    (let [n (Array.length (Tree.triangles &t)) m (Array.length (Tree.boxes &t)) triangles (Pointer.at Triangle (Pointer.address (c-calloc n (size-behind (the (Ptr Triangle) (Pointer.null))))))
+          boxes (Pointer.at Box (Pointer.address (c-calloc m (size-behind (the (Ptr Box) (Pointer.null))))))]
+      (do (for [i 0 n] (Pointer.set! triangles i @(Array.nth (Tree.triangles &t) i))) (for [i 0 m] (Pointer.set! boxes i @(Array.nth (Tree.boxes &t) i)))
+          (Scene.init triangles boxes))))
+  (register c-calloc (Fn [Int Int] (Ptr Byte)) "calloc")
+  (private c-calloc size-behind)
+  (sig size-behind (Fn [(Ptr a)] Int))
+  (defn size-behind [p] (- (Pointer.address (Pointer.add p 1)) (Pointer.address p)))
+
+  ; ---- the rays that are on their way: one for each member of a group
+
+  (def most-rays 1024)
+  (def deepest 128)
+  (deftype State [scene (Ptr Scene) from Vec3 least Float32 way Vec3 most Float32 mask UInt32 how UInt32 depth Int at Int end Int found Bool best Found candidate Found])
+  (def states (static State 1024))
+  (def stacks (static Int 131072))
+
+  (sig start (Fn [(Ptr Scene) Int Vec3 Float32 Vec3 Float32 UInt32 UInt32] Unit))
+  (defn start [scene i from least way most mask how]
+    (let [none (Found.init most 0f32 0f32 0u32 0u32 0u32 false)]
+      (do (Gpu.trusted)
+          (Pointer.set! states i (State.init scene from least way most mask how 1 0 0 false none none))
+          (Pointer.set! stacks (* i deepest) 0))))
+  (sig hits-box (Fn [(Ref Box) Vec3 Vec3 Float32 Float32] Bool))
+  (defn hits-box [b from way least most]
+    (let [a (/ (- (.low b) from) way) c (/ (- (.high b) from) way) near (Vec3.min a c) far (Vec3.max a c)]
+      (<= (Gpu.max least (Gpu.max (.x near) (Gpu.max (.y near) (.z near)))) (Gpu.min most (Gpu.min (.x far) (Gpu.min (.y far) (.z far)))))))
+  ; Where the ray meets a triangle, or a distance below 0.
+  (sig look (Fn [(Ref Triangle) Vec3 Vec3] Found))
+  (defn look [t from way]
+    (let [e (- (.b t) (.a t)) f (- (.c t) (.a t)) p (Vec3.cross way f) d (Vec3.dot e p) s (- from (.a t)) q (Vec3.cross s e)
+          u (/ (Vec3.dot s p) d) v (/ (Vec3.dot way q) d) k (/ (Vec3.dot f q) d) fine (and (/= d 0f32) (and (>= u 0f32) (and (>= v 0f32) (<= (+ u v) 1f32))))]
+      (Found.init (if fine k -1f32) u v (.instance t) (.geometry t) (.primitive t) (> d 0f32))))
+
+  ; The next triangle that asks. Solid ones on the way there count at once.
+  (sig next! (Fn [Int] Bool))
+  (defn next! [i]
+    (let [s (Pointer.get states i) asks false going true scene (.scene s) depth (.depth s) at (.at s) end (.end s) found (.found s) best (.best s) candidate (.candidate s)
+          triangles (.triangles scene) boxes (.boxes scene)]
+      (do (Gpu.trusted)
+          (while (and going (not asks))
+            (cond (< at end)
+                  (let [t (Pointer.get triangles at)]
+                    (do (set! at (+ at 1))
+                        (when (/= (bit-and (.mask t) (.mask s)) 0u32)
+                          (let [f (look &t (.from s) (.way s)) solid (and (or (.is-solid t) (/= (bit-and (.how s) 2u32) 0u32)) (= (bit-and (.how s) 4u32) 0u32))]
+                            (when (and (>= (.distance f) (.least s)) (< (.distance f) (.distance best)))
+                              (if solid
+                                (do (set! best f) (set! found true) (when (/= (bit-and (.how s) 1u32) 0u32) (set! going false)))
+                                (do (set! candidate f) (set! asks true))))))))
+                  (= depth 0) (set! going false)
+                  (let [b (Pointer.get boxes (Pointer.get stacks (+ (* i deepest) (- depth 1))))]
+                    (do (set! depth (- depth 1))
+                        (when (hits-box &b (.from s) (.way s) (.least s) (.distance best))
+                          (if (> (.count b) 0)
+                            (do (set! at (.first b)) (set! end (+ (.first b) (.count b))))
+                            (do (Pointer.set! stacks (+ (* i deepest) depth) (.first b))
+                                (Pointer.set! stacks (+ (* i deepest) (+ depth 1)) (+ (.first b) 1))
+                                (set! depth (+ depth 2)))))))))
+          (when (not going) (do (set! depth 0) (set! at 0) (set! end 0)))
+          (Pointer.set! states i (State.init scene (.from s) (.least s) (.way s) (.most s) (.mask s) (.how s) depth at end found best candidate))
+          asks)))
+  ; The one that asks counts.
+  (sig accept! (Fn [Int] Unit))
+  (defn accept! [i]
+    (let [s (do (Gpu.trusted) (Pointer.get states i)) stop (/= (bit-and (.how s) 1u32) 0u32)]
+      (Pointer.set! states i
+        (State.init (.scene s) (.from s) (.least s) (.way s) (.most s) (.mask s) (.how s) (if stop 0 (.depth s)) (if stop 0 (.at s)) (if stop 0 (.end s)) true (.candidate s) (.candidate s)))))
+  (sig has-hit (Fn [Int] Bool))
+  (defn has-hit [i] (do (Gpu.trusted) (.found (Pointer.get states i))))
+  (sig hit (Fn [Int Bool] Found))
+  (defn hit [i done] (let [s (do (Gpu.trusted) (Pointer.get states i))] (if done (.best s) (.candidate s)))))

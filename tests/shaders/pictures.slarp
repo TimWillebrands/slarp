@@ -1,0 +1,97 @@
+; Textures, images, triangles and rays, on the processor of the computer and on a device. A device may be less exact in how it takes the mean of pixels.
+; tests/shaders.slarp runs this.
+(include "compare.slarp")
+(use Gpu)
+
+(sig float (Fn [Int] Float32))
+(defn float [i] (cast Float32 i))
+(defkernel look [8 8 1] [t Texture near Sampler far Sampler v Volume out (Ptr Vec4) back Image]
+  (let [i (id-x) j (id-y) p (Pointer.add out (* 6 (+ i (* j 16)))) at (vec2 (+ -0.3f32 (* 0.11f32 (float i))) (+ -0.2f32 (* 0.1f32 (float j))))]
+    (do (Pointer.set! p 0 (sample-level t near at 0f32))
+        (Pointer.set! p 1 (sample-level t far at 0.5f32))
+        (Pointer.set! p 2 (texel t (mod i 8) (mod j 8) 0))
+        (Pointer.set! p 3 (sample-volume v far (vec3 (.x at) (.y at) 0.4f32) 0f32))
+        (Pointer.set! p 4 (sample-slopes t far at (vec2 0.3f32 0f32) (vec2 0f32 0.1f32)))
+        (Pointer.set! p 5 (vec4 (.x (texture-size t 1)) (float (image-width back)) (float (image-height back)) (.y (texture-size t 0))))
+        (store! back i j (vec4 (.x at) (.y at) 0.3f32 1f32)))))
+
+; ---- triangles
+(deftype Corner [place Vec4 uv Vec2 shade Float32 which UInt32])
+(defvertex corner-of Corner [turn Mat4 size Float32]
+  (let [i (vertex-index) n (mod i 3) k (/ i 3) x (cond (= n 0) -1f32 (= n 1) 1f32 0f32) y (if (= n 2) 1f32 -1f32)]
+    ; A little to the side: where a pixel is exactly on an edge of the pattern, nobody can say on which side.
+    (Corner.init (* turn (vec4 (* size x) (* size y) (* 0.7f32 (float k)) 1f32)) (vec2 (+ 0.013f32 (* 4f32 x)) (+ 0.017f32 (* 4f32 y))) (float n) (cast UInt32 (+ k (* 2 (instance-index)))))))
+(deffragment paint [c Corner] Vec4 [tint Vec4 mode Int]
+  (let [u (.x (.uv c)) check (if (= (< (Gpu.fract u) 0.5f32) (< (Gpu.fract (.y (.uv c))) 0.5f32)) 1f32 0.3f32)]
+    (do (when (and (= mode 1) (< check 0.5f32)) (discard!))
+        (* tint (vec4 check (* 0.3f32 (.shade c)) (if (= (.which c) 1u32) 1f32 0.2f32) (* 5f32 (across-both u)))))))
+(deffragment where-it-is [c Corner] Vec4 []
+  (vec4 (.x (.place c)) (.y (.place c)) (.z (.place c)) (if (is-front) (.w (.place c)) (- 0f32 (.w (.place c))))))
+(deffragment between [c Corner] Vec4 [] (vec4 (.x (.uv c)) (.y (.uv c)) (.shade c) (float (cast Int (.which c)))))
+(deffragment slopes [c Corner] Vec4 [] (vec4 (across-x (.x (.uv c))) (across-y (.x (.uv c))) (across-x (.y (.uv c))) (across-y (.y (.uv c)))))
+
+(sig pixels (Fn [Device Picture] (Array Float32)))
+(defn pixels [d p] (let [m (memory! d Vec4 (* 65 48))] (do (read-picture! d p 0 m) (as-floats (.here &m) (* 4 (* 65 48))))))
+(sig drawn (Fn [Device Int] (Array Float32)))
+(defn drawn [d n]
+  (let [into (new-picture d floats 65 48 1 1) depth (new-picture d depths 65 48 1 1) black (vec4 0f32 0f32 0f32 0f32)
+        turn (* (Mat4.perspective 1.2f32 1.3f32 0.1f32) (* (Mat4.move (vec3 0f32 0f32 -3f32)) (Mat4.turn (vec3 0f32 1f32 0f32) 0.8f32)))]
+    (do (start! d)
+        (start-drawing! d &[into] (if (= n 0) (Maybe.Just depth) (Maybe.Nothing)) (if (= n 0) (vec4 0.1f32 0.2f32 0.3f32 0.5f32) black))
+        (cond (= n 0) (do (draw! d [6 2 solid] (corner-of turn 1f32) (paint (vec4 1f32 1f32 1f32 1f32) 0))
+                          (draw! d [6 1 blended] (corner-of (* turn (Mat4.move (vec3 0f32 0f32 0.2f32))) 1.5f32) (paint (vec4 0f32 1f32 1f32 0.5f32) 1)))
+              (= n 1) (draw! d [3 1 solid] (corner-of turn 1f32) (where-it-is))
+              (= n 2) (draw! d [6 1 added] (corner-of turn 1f32) (between))
+              (draw! d [3 1 solid] (corner-of turn 1f32) (slopes)))
+        (end-drawing! d)
+        (finish! d)
+        (pixels d into))))
+
+; ---- rays
+(defkernel trace [8 8 1] [scene (Ptr Scene) out (Ptr Vec4)]
+  (let [i (id-x) j (id-y) p (Pointer.add out (* 3 (+ i (* j 32)))) from (vec3 0.1f32 0.2f32 5f32) none (vec4 0f32 0f32 0f32 0f32)
+        way (Vec3.normalize (vec3 (* 0.05f32 (- (float i) 15.5f32)) (* 0.05f32 (- (float j) 15.5f32)) -1f32))]
+    (do (ray-start! scene from way 0f32 100f32 255u32 0u32)
+        (while (ray-next!)
+          (let [h (ray-candidate)] (when (< (.u h) 0.4f32) (ray-accept!))))
+        (let [h (ray-nearest) found (ray-hit)]
+          (do (Pointer.set! p 0 (if found (vec4 (.distance h) (.u h) (.v h) (if (.is-front h) 1f32 0f32)) none))
+              (Pointer.set! p 1 (if found (vec4 (cast Float32 (.instance h)) (cast Float32 (.geometry h)) (cast Float32 (.primitive h)) 1f32) none))))
+        (Pointer.set! p 2 (vec4 (if (is-blocked scene from way 0f32 100f32) 1f32 0f32) (if (is-blocked scene from way 0f32 5f32) 1f32 0f32) 0f32 0f32)))))
+(sig traced (Fn [Device] (Array Float32)))
+(defn traced [d]
+  (let [corners (memory! d Vec3 30) numbers (memory! d UInt32 30) rays (memory! d Vec4 3072)]
+    (do (for [i 0 30] (do (Pointer.set! (.here &corners) i (vec3 (* 0.1f32 (float (- (mod (* i 37) 31) 15))) (* 0.1f32 (float (- (mod (* i 23) 29) 14))) (* 0.1f32 (float (- (mod (* i 11) 19) 9)))))
+                          (Pointer.set! (.here &numbers) i (cast UInt32 (mod (* i 7) 30)))))
+        (let [a (new-mesh d corners numbers true) b (new-mesh d corners numbers false)
+              scene (new-scene d &[(Instance.init a (Mat4.move (vec3 -0.5f32 0f32 0f32)) 5u32 255u32) (Instance.init b (* (Mat4.move (vec3 0.8f32 0.3f32 1f32)) (Mat4.turn (vec3 0f32 0f32 1f32) 1f32)) 9u32 1u32)])]
+          (do (start! d) (dispatch! d trace [4 4 1] scene (.there &rays)) (finish! d)
+              (as-floats (.here &rays) 12288))))))
+
+(sig looked (Fn [Device] (Array (Array Float32))))
+(defn looked [d]
+  (let [t (new-picture d bytes 8 8 1 2) m (memory! d Byte 1024) near (new-sampler d false true) far (new-sampler d true false) v (new-picture d halves 4 4 4 1) h (memory! d UInt16 256)
+        back (new-picture d bytes 16 16 1 1) out (memory! d Vec4 1536)]
+    (do (for [i 0 256] (Pointer.set! (.here &m) i (cast Byte (* i 37))))
+        (fill-picture! d t 0 m)
+        (for [i 0 256] (Pointer.set! (.here &m) i (cast Byte (* i 91))))
+        (fill-picture! d t 1 m)
+        (for [i 0 256] (Pointer.set! (.here &h) i (cast UInt16 (to-half (* 0.01f32 (float (mod (* i 17) 311)))))))
+        (fill-picture! d v 0 h)
+        (start! d)
+        (dispatch! d look [2 2 1] (.texture t) near far (.volume v) (.there &out) (.image back))
+        (finish! d)
+        (read-picture! d back 0 m)
+        [(as-floats (.here &out) 6144) (Array.map &(Array.append-raw [] (.here &m) 1024) (fn [b] (/ (cast Float32 @b) 255f32)))])))
+
+(sig main (Fn [Int (Ptr (Ptr Byte))] Int))
+(defn main [argc argv]
+  (both-ways argc argv (fn [c d]
+    (let [a (looked c) b (looked d)]
+      (do (near "textures" @(Array.nth &a 0) @(Array.nth &b 0) 0.012f32)
+          (near "an image" @(Array.nth &a 1) @(Array.nth &b 1) 0.0045f32) ; one of 255 steps
+          (near "triangles" (drawn c 0) (drawn d 0) 0.004f32)
+          (near "places" (drawn c 1) (drawn d 1) 0.002f32)
+          (near "what is between the corners" (drawn c 2) (drawn d 2) 0.002f32)
+          (near "slopes" (drawn c 3) (drawn d 3) 0.002f32)
+          (if (can-trace-rays d) (near "rays" (traced c) (traced d) 0.002f32) (println "no rays here")))))))

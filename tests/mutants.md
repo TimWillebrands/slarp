@@ -244,10 +244,10 @@ Also without inference.
 ## call: result borrows args
 
 ```diff
--                  (when (or (borrows ret) (and noting (leads-away ret)))
--                    (do (set! coming-out
-+                  (when (and (not (borrows ret)) (and noting (leads-away ret)))
-+                    (do (set! coming-out
+-(when (or (borrows ret) (and noting (leads-away ret)))
+-      (do (set! coming-out (comes-out s ret (type-of x)))
++(when (and (not (borrows ret)) (and noting (leads-away ret)))
++      (do (set! coming-out (comes-out s ret (type-of x)))
 ```
 
 ## C call: small integers are extended
@@ -796,9 +796,9 @@ Also without inference.
 Also without inference.
 
 ```diff
--(do (expect x t n a)
--              (expect y (if
-+(do (expect y (if
+-                  (expect x t n a)
+-                  (expect y (if
++                  (expect y (if
 ```
 
 ## numeric: same operands
@@ -1869,8 +1869,8 @@ Also without inference.
 ## macro: static keeps its name
 
 ```diff
--(or (or (sym-is s "static") (sym-is s "offer")) (sym-is s "implement"))
-+(or (sym-is s "offer") (sym-is s "implement"))
+-(or (or (sym-is s "static") (sym-is s "offer")) (or
++(or (sym-is s "offer") (or
 ```
 
 ## names: numeric types are built in
@@ -2814,8 +2814,8 @@ Also without inference.
 ## drop function: name is taken
 
 ```diff
--                    (or (or (sym-is s "static") (sym-is s "offer")) (sym-is s "implement")))))))
-+                    (or (sym-is s "static") (sym-is s "offer")))))))
+-(or (sym-is s "implement") (sym-is s "on-gpu"))))))))
++(sym-is s "on-gpu")))))))
 ```
 
 ## drop function: makes a type managed
@@ -3877,8 +3877,8 @@ Also without inference.
 ## safe: atomics
 
 ```diff
--(or (or (sym-is s "asm") (sym-is s "Pointer.call")) (/= (atomic-of s) 0))
-+(or (sym-is s "asm") (sym-is s "Pointer.call"))
+-(or (/= (atomic-of s) 0) (/= (stage-of s) 0))))
++(/= (stage-of s) 0)))
 ```
 
 ## An atomic of any number, also what is not written in one piece
@@ -3898,8 +3898,8 @@ Also without inference.
 ## safe: export
 
 ```diff
--(or (sym-is s "export") (or (sym-is s "register") (sym-is s "static")))
-+(or (sym-is s "register") (sym-is s "static"))
+-(or (or (sym-is s "export") (sym-is s "on-gpu")) (or
++(or (sym-is s "on-gpu") (or
 ```
 
 ## safe: define show
@@ -4084,8 +4084,8 @@ Also without inference.
 ## outside: the type of a drop function
 
 ```diff
--(node-is (value f) "implement") (value (next (next (value f))))
-+(node-is (value f) "implement") -1
+-(if (node-is (next (value f)) "drop") (value (next (next (value f)))) -1)
++-1
 ```
 
 ## outside: what only a sealed module can make
@@ -4950,9 +4950,9 @@ Also without inference.
 ## more errors: while functions are looked at
 
 ```diff
--          (link-exports)
+-          (check-native)
 -          (set! looking true)
-+          (link-exports)
++          (check-native)
 ```
 
 ## more errors: one that was left out is told
@@ -5953,6 +5953,436 @@ Also without inference.
 +(can-copy t)
 ```
 
+## operators: only for a deftype
+
+```diff
+-(when (= d 0) (die-sym (line-of f) "only a deftype can have an operator" s))
++()
+```
+
+## operators: not for a type with parameters
+
+```diff
+-(when (> (params-of d) 0) (die-sym (line-of f) "a type with parameters cannot have an operator" s))
++()
+```
+
+## operators: at home
+
+```diff
+-(when (not (is-at-home f (Pointer.get ns-typeform s)))
+-            (die-sym (line-of f) "operator outside
++(when false
++            (die-sym (line-of f) "operator outside
+```
+
+## operators: a sig without type variables
+
+```diff
+-(die-sym (line-of f) "an operator needs a function with a sig and no type variables" s)
++()
+```
+
+## operators: two values, one of the type
+
+```diff
+-(and (/= (param-of t 0) d) (/= (param-of t 1) d)))
++false)
+```
+
+## operators: one function for the same types
+
+```diff
+-(when (and (= (operator-of i) (operator-of j)) (same-params i j))
++(when false
+```
+
+## swizzle: fields of one type, that make the type
+
+```diff
+-(when (or (or (< (params-of t) 2) (/= k (params-of t))) (/= (ty-arg t) d))
++(when false
+```
+
+## operators: the types choose the function
+
+```diff
+-(when (and (= (operator-of i) s) (and (= (param i 0) a) (= (param i 1) b))) (set! found i))
++(when (= (operator-of i) s) (set! found i))
+```
+
+## operators: the only one that fits an operand that is not known
+
+```diff
+-(if (and (< found 0) (= fits 1)) one found)
++found
+```
+
+## operators: and only if there is one
+
+```diff
+-(if (and (< found 0) (= fits 1)) one found)
++(if (< found 0) one found)
+```
+
+## operators: a number beside it has none
+
+```diff
+-(and (< i operator-count) (is-data-kind (tm-kind-of t)))
++(< i operator-count)
+```
+
+## operators: one that reaches outside needs an offer
+
+```diff
+-(when (and Source.safe-code (reaches-outside s)) (die-sym (line-of f) "safe code can use this operator, so its function needs an offer" s))
++()
+```
+
+## operators: what comes out can borrow from what went in
+
+```diff
+-(absorb-result r s ret (Pointer.get arg-val i))
+-                (set! i (+ i 1))))
+-          (emit
++(set! i (+ i 1))))
++          (emit
+```
+
+## operators: lanes see the call
+
+```diff
+-(put \newline)
+-          (note-call n s t base)
++(put \newline)
+```
+
+## shaders: no atomics of the processor
+
+```diff
+-(= what some-atomic) (do (forbid at "a shader has atomics of its own, such as Gpu.atomic-add!") (blame at))
++(= what some-atomic) ()
+```
+
+## fields: a copy through a reference borrows what the field does
+
+```diff
+-(let [v (emit-load (emit-member x t i (make-type ty-ref ft)) ft)] (do (absorb-inner v x) v))
++(emit-load (emit-member x t i (make-type ty-ref ft)) ft)
+```
+
+## fields: a copy of a value borrows what the value does
+
+```diff
+-(let [v (emit-extract x i ft)] (do (absorb-value v x) v))
++(emit-extract x i ft)
+```
+
+## fields: also what a reference in it points to
+
+```diff
+-(let [v (emit-extract x i ft)] (do (absorb-value v x) v))
++(let [v (emit-extract x i ft)] (do (borrow-from v x) v))
+```
+
+## fields: the type has to be known
+
+```diff
+-(do (when (not unsure) (ifail-use n "the type of this is not known here, add a sig")) (new-var))
++(new-var)
+```
+
+## fields: not of what is private
+
+```diff
+-(when (>= hidden 0) (die-sym (line-of n) "private" hidden))
++()
+```
+
+## fields: no copy of what owns memory
+
+```diff
+-(when (managed ft) (die-type-in n "a field that owns memory cannot be copied like this: " ft))
++()
+```
+
+## fields: not out of a value that owns memory
+
+```diff
+-(when (and (managed t) (not (is-behind (type-of x)))) (die-type-in n "this would use it up, lend it with &: " t))
++()
+```
+
+## swizzle: letters of one type
+
+```diff
+-(when (and (>= e 0) (/= e q)) (set! fine false))
++()
+```
+
+```diff
+-(or (< p 0) (and (>= e 0) (/= e (Pointer.get field-type p))))
++(< p 0)
+```
+
+## shaders: values without an owner
+
+```diff
+-(do (forbid at "a shader has no values of type ") (emit-term of) (blame at))
++()
+```
+
+## shaders: no recursion
+
+```diff
+-(do (forbid line "a shader cannot call a function that calls itself: ") (emit-sym s) (blame line))
++()
+```
+
+## shaders: no C
+
+```diff
+-(do (forbid line "a shader cannot call C: ") (emit-sym s) (blame line))
++()
+```
+
+## shaders: what C can call is not C
+
+```diff
+-(= (Pointer.get sym-fn s) 0) (do (forbid line
++(/= (Pointer.get sym-link s) 0) (do (forbid line
+```
+
+## shaders: globals stay as they are
+
+```diff
+-(do (forbid at "a shader cannot change a global: ") (emit-sym of) (blame at))
++()
+```
+
+## shaders: nor do they read one that changes
+
+```diff
+-(and (= what a-read) (Pointer.get changed of))
++(and (= what a-read) false)
+```
+
+## shaders: they read one that does not
+
+```diff
+-(and (= what a-read) (Pointer.get changed of))
++(= what a-read)
+```
+
+## shaders: no text
+
+```diff
+-(do (forbid at "a shader has no text") (blame at))
++()
+```
+
+## shaders: no asm
+
+```diff
+-(do (forbid at "a shader cannot use asm") (blame at))
++()
+```
+
+## shaders: no pointers to code
+
+```diff
+-(do (forbid at "a shader has no pointers to code") (blame at))
++()
+```
+
+## shaders: a group is for a compute shader
+
+```diff
+-(when (not compute-shader) (do (forbid at
++(when false (do (forbid at
+```
+
+## shaders: one kind is no other kind
+
+```diff
+-(and (= known 3) compute-shader)
++(= known 3)
+```
+
+## shaders: what it calls has memory of a group
+
+```diff
+-(when (= (Pointer.get state (function-at of)) 3u8) (set! own-room true))
++()
+```
+
+## shaders: stop at an instruction of its own
+
+```diff
+-(and (>= f 0) (is-native f)) ()
++false ()
+```
+
+## shaders: a group of three numbers
+
+```diff
+-(do (ifail n "a group of a compute shader needs three numbers, that are written out") (set! i 0) (set! size 0))
++()
+```
+
+## shaders: a group has members
+
+```diff
+-(or (< (value i) 1) (> (value i) 1024))
++false
+```
+
+## shaders: a group is not too large
+
+```diff
+-(when (> size 1024) (ifail n "a group of a compute shader has at most 1024 members"))
++()
+```
+
+## shaders: the name of a function
+
+```diff
+-(when (or (/= (kind a) k-sym) (/= (Pointer.get sym-kind (value a)) g-fn)) (die-in n "a shader needs the name of a function"))
++()
+```
+
+## shaders: a function with one type
+
+```diff
+-(when (or (not (Pointer.get fn-sigged (Pointer.get sym-fn (value a)))) (Pointer.get fn-generic (Pointer.get sym-fn (value a))))
+-          (die-sym-in n "a shader needs a function with a sig and no type variables" (value a)))
++()
+```
+
+## shaders: pointers go in
+
+```diff
+-(do (set! fine (is-pointer-to t i)) (set! i (+ i 1)))
++(set! i (+ i 1))
+```
+
+## shaders: nothing comes out
+
+```diff
+-(= (ty-arg t) t-unit))]
+-      (do (while (and fine (< i count))
++true)]
++      (do (while (and fine (< i count))
+```
+
+## shaders: arguments that fit
+
+```diff
+-(cond (= stage as-compute) 128 (= stage as-vertex) 80 48)
++100000
+```
+
+## shaders: arguments of a vertex shader that fit
+
+```diff
+-(cond (= stage as-compute) 128 (= stage as-vertex) 80 48)
++(if (= stage as-fragment) 48 128)
+```
+
+## shaders: numbers of 32 bits between stages
+
+```diff
+-(= (Pointer.get num-bits t) 32)) 1
++true) 1
+```
+
+## shaders: not too many of those
+
+```diff
+-(or (< m 0) (> m most))
++(< m 0)
+```
+
+## shaders: the place has four numbers
+
+```diff
+-(when (< m 4) (set! fine false))
++()
+```
+
+## shaders: the place comes first
+
+```diff
+-(set! fine (is-float-at t i))
++(set! i i)
+```
+
+## shaders: a picture gets four numbers
+
+```diff
+-(when (/= (mod m 4) 0) (set! fine false))
++()
+```
+
+## shaders: of one type
+
+```diff
+-(set! fine (= (is-float-at t i) (is-float-at t (- i (mod i 4)))))
++(set! i i)
+```
+
+## on-gpu: a function that is there
+
+```diff
+-(when (/= (Pointer.get sym-kind s) g-fn) (die-sym (line-of f) "unknown function" s))
+-              (when (or (not (Pointer.get fn-sigged (Pointer.get sym-fn s))) (Pointer.get fn-generic (Pointer.get sym-fn s)))
+-                (die-sym (line-of f) "on-gpu needs a function with a sig and no type variables" s))
++(when (or (not (Pointer.get fn-sigged (Pointer.get sym-fn s))) (Pointer.get fn-generic (Pointer.get sym-fn s)))
++                (die-sym (line-of f) "on-gpu needs a function with a sig and no type variables" s))
+```
+
+## on-gpu: a function with one type
+
+```diff
+-(die-sym (line-of f) "on-gpu needs a function with a sig and no type variables" s)
++()
+```
+
+## on-gpu: the name of an instruction
+
+```diff
+-(when (/= (kind (next name)) k-str) (die (line-of f) "on-gpu needs the name of an instruction in quotes"))
++()
+```
+
+## on-gpu: nothing else has that name
+
+```diff
+-(or (sym-is s "implement") (sym-is s "on-gpu"))))))))
++(sym-is s "implement")))))))
+```
+
+## on-gpu: not in safe code
+
+```diff
+-(or (or (sym-is s "export") (sym-is s "on-gpu")) (or
++(or (sym-is s "export") (or
+```
+
+## shaders: not in safe code
+
+```diff
+-(or (/= (atomic-of s) 0) (/= (stage-of s) 0))))
++(/= (atomic-of s) 0)))
+```
+
+## operators: a field behind a raw pointer, in safe code
+
+```diff
+-(when (and (= (ty-kind (type-of x)) ty-ptr) (Pointer.get node-safe (value n))) (not-safe (line-of n) s))
++()
+```
+
 ## race: writing what others can be in
 
 ```diff
@@ -6687,7 +7117,7 @@ Also without inference.
 ## race: what comes out of a channel is not the channel
 
 ```diff
--(set! coming-out (comes-out s ret (type-of (Pointer.get arg-val i))))
+-(set! coming-out (comes-out s ret (type-of x)))
 +()
 ```
 

@@ -39,6 +39,15 @@
 (defn deep-template []
   (join &[(str "(defndynamic f [] `") (repeat "&" 500) (str "%(f))\n(defmacro m [] (f))\n(defn main [] (m))")]))
 
+; What the back end says of a compute shader, that front of it is fine. The shader has groups of `size`, and is made for `format`.
+(sig shader-check (Fn [(Ptr Byte) (Ptr Byte) (Ptr Byte) (Ptr Byte) (Ptr Byte)] Check))
+(defn shader-check [name body size format expected]
+  (let [words (str "./slarp com % -o build/bad --gpu " format)]
+    (Check.init (str name) words
+                (str "(deftype All [n Int xs (Ptr Int)]) (def s (static Int 4096)) (def large (static Int 4097)) (sig f (Fn [(Ptr All)] Unit)) (defn f [a] " body
+                     ") (defn main [] (do (Shader.compute f " size ") 0))")
+                (if (cstr= expected "") (str "exit 0\n") (str "slarp: a shader cannot be made of f: " expected "\nexit 1\n")) both)))
+
 ; What does not fit in errors.md: too large, or about more than the program.
 (defn special-checks [checks]
   (let [large "x.slarp:1: error: type too large\nexit 1\n"
@@ -116,6 +125,31 @@ exit 0
         ; For another machine. That such a program works is for ./nob.slarp os-test.
         (check "a target that is not there" "./slarp com % --target toaster" (str "(defn main [] 0)")
                "slarp: the targets are macos, macos-x64, macos-universal, linux, linux-x64, windows-x64, slarpos, pi4 and wasm, not toaster\nexit 1\n")
+        (check "shaders that are not there" "./slarp com % --gpu toaster" (str "(defn main [] 0)")
+               "slarp: --gpu is spirv, metal, v3d or none, not toaster\nexit 1\n")
+        (check "a file of shaders without one" "./slarp shaders % --gpu spirv -o build" (str "(defn main [] 0)")
+               "slarp: there are no shaders in x.slarp\nexit 1\n")
+        (shader-check "a group with all the memory that it can have" "(Pointer.set! s (.n a) 1)" "1 1 1" "spirv" "")
+        (shader-check "a group with too much memory" "(Pointer.set! large (.n a) 1)" "1 1 1" "metal" "a group has at most 32768 bytes of memory")
+        (shader-check "a group that a V3D can have" "(Pointer.set! s 0 1)" "16 16 1" "v3d" "")
+        (shader-check "a group that is too large for a V3D" "(Pointer.set! s 0 1)" "16 16 2" "v3d" "a group on a V3D has at most 256 members")
+        (shader-check "a group that is too large for a V3D only" "(Pointer.set! s 0 1)" "16 16 2" "spirv" "")
+        (shader-check "a shader that changes its arguments" "(Pointer.set! (Pointer.at Int (Pointer.address a)) 0 1)" "1 1 1" "metal" "it writes to what it was given")
+        ; An address of its group is no number that anyone else understands.
+        (shader-check "an address of a static that goes in memory" "(Pointer.set! (Pointer.at (Ptr Int) (Pointer.address (.xs a))) 0 s)" "1 1 1" "spirv"
+                      "the address of a local or a static would go in memory")
+        (shader-check "an address of a static or of other memory" "(let [p (if (> (.n a) 0) (Pointer.add s 1) (.xs a))] (Pointer.set! p 0 1))" "1 1 1" "metal"
+                      "one address here is of a local or a static on one way, and of other memory on another")
+        (shader-check "an address of a static on both ways" "(let [p (if (> (.n a) 0) (Pointer.add s 1) s)] (Pointer.set! p 0 1))" "1 1 1" "metal" "")
+        (shader-check "an address of a static or of nothing" "(let [p (if (> (.n a) 0) s (Pointer.at Int 0))] (Pointer.set! p 0 1))" "1 1 1" "metal" "")
+        (shader-check "an address of a static beside another" "(when (= (Pointer.address s) (Pointer.address (.xs a))) (Pointer.set! s 0 1))" "1 1 1" "spirv"
+                      "it compares the address of a local or a static with something else")
+        (shader-check "two addresses of one static" "(when (= (Pointer.address (Pointer.add s (.n a))) (Pointer.address s)) (Pointer.set! s 0 1))" "1 1 1" "spirv" "")
+        (check "an instruction for shaders with other types" "./slarp com % -o build/bad"
+               (str "(sig half (Fn [Float64] Float64)) (defn half [x] x) (on-gpu half \"sqrt\") (sig f (Fn [(Ptr Int)] Unit)) (defn f [a] ()) (defn main [] (do (Shader.compute f 1 1 1) 0))")
+               "slarp: on-gpu names an instruction for shaders that is for other types: gpu @\"slarp.half\" \"sqrt\" -:-\nexit 1\n")
+        (check "an instruction for shaders with its types" "./slarp com % -o build/bad"
+               (str "(sig half (Fn [Float32] Float32)) (defn half [x] x) (on-gpu half \"sqrt\") (sig f (Fn [(Ptr Int)] Unit)) (defn f [a] ()) (defn main [] (do (Shader.compute f 1 1 1) 0))") "exit 0\n")
         (check "a library where there are none" "./slarp com % -o build/bad --library --target pi4" (str "(defn f [] 0) (export f)")
                "slarp: there are no shared libraries for pi4\nexit 1\n")
         (check "a library with nothing in it" "./slarp com % -o build/bad --library --target macos-universal" (str "(defn main [] 0)")

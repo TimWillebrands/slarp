@@ -1,0 +1,622 @@
+; A shader as SPIR-V, that the driver of Vulkan takes: words of 32 bits, in version 1.5. Each instruction is a word with its size and
+; number, and then its operands. What an instruction makes gets a number of its own, and so does each type and constant.
+;
+; What the program gives comes as push constants, in words: those of a fragment shader from byte 80 on, as the vertex shader has the first. All other memory is at an address of 64 bits. Set 0 has the
+; tables: binding 0 the textures, 1 the samplers, 2 the images, 3 the volumes and 4 the images of volumes.
+(defmodule Native.Spirv
+  (use Text)
+  (use Graph)
+  (use Values)
+  (use Structure)
+
+  ; ---- the four parts that the file is made of, as they grow at the same time
+
+  (def head 0) (def marks 1) (def globals 2) (def code 3)
+  (def most-words 200000)              ; of each part but the last, and that is the code
+  (def most-code 1000000)
+  (def words (static Int32 1600000))
+  (def lengths (static Int 4))
+  (sig word (Fn [Int Int] Unit))
+  (defn word [part n]
+    (let [i (Pointer.get lengths part)]
+      (do (check-function i (if (= part code) most-code most-words))
+          (Pointer.set! words (+ (* part most-words) i) (cast Int32 n))
+          (Pointer.set! lengths part (+ i 1)))))
+  ; The operands come first, as those can need instructions of their own.
+  (defndynamic new-names [xs] (if (empty? xs) '() (cons (gensym) (new-names (cdr xs)))))
+  (defndynamic with-names [names xs] (if (empty? xs) '() (cons (car names) (cons (car xs) (with-names (cdr names) (cdr xs))))))
+  (defndynamic each-word [part names] (if (empty? names) '() (cons `(word %part %(car names)) (each-word part (cdr names)))))
+  (defndynamic put-all [part number names operands]
+    `(let [%@(with-names names operands)]
+       (do (word %part (bit-or (bit-shift-left %(+ 1 (length operands)) 16) %number)) %@(each-word part names))))
+  (defmacro put [part number :rest operands] (put-all part number (new-names operands) operands))
+  ; The size of an instruction that has one text or list, once it is all there.
+  (sig size-it (Fn [Int Int Int] Unit))
+  (defn size-it [part from number]
+    (Pointer.set! words (+ (* part most-words) from) (cast Int32 (bit-or (bit-shift-left (- (Pointer.get lengths part) from) 16) number))))
+  (sig text-in (Fn [Int (Ptr Byte)] Unit))
+  (defn text-in [part s]
+    (let [n (size-of s) i 0 w 0]
+      (do (while (<= i n)
+            (do (when (< i n) (set! w (bit-or w (bit-shift-left (cast Int (Pointer.get s i)) (* 8 (mod i 4))))))
+                (when (or (= (mod i 4) 3) (= i n)) (do (word part w) (set! w 0)))
+                (set! i (+ i 1)))))))
+
+  ; ---- numbers. A value of the graph has its own + first-value, and what is below that is for types and variables
+
+  (def first-value 1000)
+  (def free 0)
+  (sig new (Fn [] Int))
+  (defn new [] (do (set! free (+ free 1)) (- free 1)))
+  (column is-there Byte 1000)          ; was this type or variable made?
+  ; Is n used for the first time?
+  (sig first (Fn [Int] Bool))
+  (defn first [n] (if (= (is-there n) 1) false (do (set-is-there! n 1) true)))
+
+  (column has-capability Byte 8192)
+  (sig capability (Fn [Int] Unit))
+  (defn capability [n] (set-has-capability! n 1))
+
+  (def void 1) (def function-type 2) (def library 3) (def main 4)
+  (def of-kind 10)                     ; + a kind of Values
+  (def vectors 20)                     ; + the number of floats
+  (def cells 25)                       ; + the number of whole numbers
+  (def pointer-to 30)                  ; + a kind: at an address
+  (def variable-of 40)                 ; + a kind: in this call
+  (def row-types 50) (def row-pointers 55) (def rows 60) (def all-pointers 65) ; + frame, shared or arguments of Spaces
+  (def struct 75) (def struct-pointer 76)
+  (def picture-types 80)               ; + a binding: the type of what is in that table
+  (def table-types 85) (def table-pointers 90) (def one-pointers 95) (def tables 100)
+  (def joined 105)                     ; a texture and a sampler
+  (def joined-volume 106)
+  (def scene-type 110) (def query-type 111) (def query-pointer 112) (def query 113)
+  (def way 114)
+  (def input-pointers 120)             ; + 0 a u32, 1 a bool, 2 three u32, 3 four floats, 4 a float, 5 four u32
+  (def output-pointers 130)
+  (def givens 140)                     ; + a number of Vulkan for what each call is told
+  (def place-in 200) (def place-out 201)
+  (def ins 210)                        ; + a location
+  (def outs 250)
+
+  (sig kind-type (Fn [Int] Int))
+  (defn kind-type [k]
+    (let [t (+ of-kind k)]
+      (do (when (first t)
+            (cond (= k bool) (put globals 20 t)
+                  (= k f32) (put globals 22 t 32)
+                  (do (cond (= k i64) (capability 11) (= k i8) (do (capability 39) (capability 4448)) (= k i16) (do (capability 22) (capability 4433)) ())
+                      (put globals 21 t (cond (= k i64) 64 (= k i8) 8 (= k i16) 16 32) 0))))
+          t)))
+  (sig floats (Fn [Int] Int))
+  (defn floats [n] (let [f (kind-type f32) t (+ vectors n)] (do (when (first t) (put globals 23 t f n)) t)))
+  (sig whole-ones (Fn [Int] Int))
+  (defn whole-ones [n] (let [u (kind-type i32) t (+ cells n)] (do (when (first t) (put globals 23 t u n)) t)))
+
+  ; ---- constants, each once
+
+  (def constant-room 65536)
+  (column constant-kind Byte 65536)
+  (column constant-value Int 65536)
+  (column constant-id Int32 65536)
+  (column constant-round Int32 65536)
+  (def round 0)
+  (sig constant (Fn [Int Int] Int))
+  (defn constant [k n]
+    (let [t (kind-type k) i (bit-and (* (+ (* n 31) k) 40503) (- constant-room 1)) tries 0]
+      (do (while (and (= (constant-round i) round) (not (and (= (constant-kind i) k) (= (constant-value i) n))))
+            (do (set! i (bit-and (+ i 1) (- constant-room 1))) (set! tries (+ tries 1)) (check-function tries constant-room)))
+          (when (/= (constant-round i) round)
+            (let [id (new)]
+              (do (set-constant-round! i round) (set-constant-kind! i k) (set-constant-value! i n) (set-constant-id! i id)
+                  (cond (= k bool) (put globals (if (= n 0) 42 41) t id)
+                        (= k i64) (put globals 43 t id n (bit-shift-right n 32))
+                        (put globals 43 t id n)))))
+          (constant-id i))))
+  (sig u32 (Fn [Int] Int))
+  (defn u32 [n] (constant i32 (bit-and n 0xffffffff)))
+
+  ; ---- instructions that make something
+
+  (sig make-1 (Fn [Int Int Int] Int)) ; number, type, operand
+  (defn make-1 [o t a] (let [id (new)] (do (put code o t id a) id)))
+  (sig make-2 (Fn [Int Int Int Int] Int))
+  (defn make-2 [o t a b] (let [id (new)] (do (put code o t id a b) id)))
+  (sig make-3 (Fn [Int Int Int Int Int] Int))
+  (defn make-3 [o t a b c] (let [id (new)] (do (put code o t id a b c) id)))
+  (sig of-library (Fn [Int Int Int] Int))
+  (defn of-library [n t a] (make-3 12 t library n a))
+
+  ; From one kind to another, without looking at a sign.
+  (sig changed (Fn [Int Int Int] Int))
+  (defn changed [x from to]
+    (cond (= from to) x
+          (= to bool) (make-2 171 (kind-type bool) x (constant from 0))
+          (= from bool) (make-3 169 (kind-type to) x (constant to 1) (constant to 0))
+          (= from f32) (if (= to i32) (make-1 124 (kind-type i32) x) (make-1 113 (kind-type to) (make-1 124 (kind-type i32) x)))
+          (= to f32) (make-1 124 (kind-type f32) (changed x from i32))
+          (make-1 113 (kind-type to) x)))
+  (sig own-id (Fn [Int] Int))
+  (defn own-id [v] (+ first-value v))
+  (sig variable (Fn [Int] Int))        ; where value v is, if it needs one
+  (defn variable [v] (+ (+ first-value values) v))
+
+  ; Value v as this kind.
+  (sig as (Fn [Int Int] Int))
+  (defn as [v k]
+    (cond (is-number v)
+          (cond (= (type v) Type.f32) (let [n (bit-and (num v) 0xffffffff)] (if (= k f32) (constant f32 n) (changed (constant i32 n) i32 k)))
+                (= k bool) (constant bool (if (= (num v) 0) 0 1))
+                (= k i64) (constant i64 (num v))
+                (= k f32) (constant f32 (bit-and (num v) 0xffffffff))
+                (changed (u32 (num v)) i32 k))
+          (or (is v Op.slot) (is v Op.symbol)) (constant k (Spaces.start-of v))
+          (is v Op.parameter) (constant k 0)
+          (changed (if (needs-variable v) (make-1 61 (kind-type (kind v)) (variable v)) (own-id v)) (kind v) k)))
+
+  ; ---- memory
+
+  (sig address-type (Fn [Int] Int))    ; a pointer to one of this kind
+  (defn address-type [k] (let [t (kind-type k) p (+ pointer-to k)] (do (when (first p) (put globals 32 p 5349 t)) p)))
+  (sig at-address (Fn [Int Int] Int))
+  (defn at-address [p k] (let [t (address-type k) x (as p i64)] (make-1 120 t x)))
+  (sig bytes-of (Fn [Int] Int))
+  (defn bytes-of [k] (cond (= k i64) 8 (= k i8) 1 (= k i16) 2 4))
+  ; 1 is volatile, and 2 says what the address is a multiple of.
+  (sig how (Fn [Bool] Int))
+  (defn how [volatile] (if volatile 3 2))
+
+  ; A row of words that is a variable: the frame, the memory of the group, or what the program gave.
+  (sig row (Fn [Int] Int))
+  (defn row [s]
+    (let [n (cond (= s Spaces.frame) Spaces.frame-words (= s Spaces.shared) Spaces.shared-words (/ (+ Shader.bytes 3) 4)) store (cond (= s Spaces.frame) 7 (= s Spaces.shared) 4 9)
+          v (+ rows s) t (+ row-types s) p (+ row-pointers s)]
+      (do (when (first v)
+            (let [u (kind-type i32)]
+              (do (put globals 28 t u (u32 (if (< n 1) 1 n)))
+                  (when (= s Spaces.arguments)
+                    (do (put marks 71 t 6 4) (put globals 30 struct t) (put marks 71 struct 2) (put marks 72 struct 0 35 (if (= Spaces.stage Spaces.fragment) 80 0))))
+                  (put globals 32 (if (= s Spaces.arguments) struct-pointer (+ all-pointers s)) store (if (= s Spaces.arguments) struct t))
+                  (when (/= s Spaces.frame)
+                    (do (put globals 59 (if (= s Spaces.arguments) struct-pointer (+ all-pointers s)) v store) (interface v)))
+                  (put globals 32 p store u))))
+          v)))
+  (sig word-pointer (Fn [Int Int] Int))
+  (defn word-pointer [p more]
+    (let [s (Spaces.of p) v (row s) u (kind-type i32)
+          i (if (is-number p) (u32 (+ (/ (num p) 4) more)) (let [x (make-2 194 u (as p i32) (u32 2))] (if (= more 0) x (make-2 128 u x (u32 more)))))]
+      (if (= s Spaces.arguments) (make-3 65 (+ row-pointers s) v (u32 0) i) (make-2 65 (+ row-pointers s) v i))))
+  (sig word-of (Fn [Int Int] Int))
+  (defn word-of [p more] (let [q (word-pointer p more)] (make-1 61 (kind-type i32) q)))
+  ; 8 times where in its word address p is.
+  (sig bits-in-word (Fn [Int] Int))
+  (defn bits-in-word [p] (let [u (kind-type i32)] (make-2 196 u (make-2 199 u (as p i32) (u32 3)) (u32 3))))
+
+  (sig row-load (Fn [Int Int Int] Int))
+  (defn row-load [p n k]
+    (let [u (kind-type i32)]
+      (cond (= n 8) (let [w (kind-type i64) low (changed (word-of p 0) i32 i64) high (changed (word-of p 1) i32 i64)]
+                      (make-2 197 w low (make-2 196 w high (u32 32))))
+            (= n 4) (changed (word-of p 0) i32 k)
+            (changed (make-2 199 u (make-2 194 u (word-of p 0) (bits-in-word p)) (u32 (if (= n 1) 255 65535))) i32 k))))
+  (sig row-store (Fn [Int Int Int] Unit))
+  (defn row-store [p n x]
+    (let [u (kind-type i32)]
+      (cond (= n 8) (let [y (as x i64) low (changed y i64 i32) high (changed (make-2 194 (kind-type i64) y (u32 32)) i64 i32) a (word-pointer p 0) b (word-pointer p 1)]
+                      (do (put code 62 a low) (put code 62 b high)))
+            (= n 4) (let [y (as x i32) a (word-pointer p 0)] (put code 62 a y))
+            ; another member can write to the rest of this word at the same time, so nobody puts back what it read of that
+            (= (Spaces.of p) Spaces.shared)
+            (let [mask (u32 (if (= n 1) 255 65535)) shift (bits-in-word p) a (word-pointer p 0)
+                  others (make-1 200 u (make-2 196 u mask shift)) y (make-2 196 u (make-2 199 u (as x i32) mask) shift)]
+              (do (put code 240 u (new) a (u32 2) (u32 0) others) (put code 241 u (new) a (u32 2) (u32 0) y)))
+            (let [mask (u32 (if (= n 1) 255 65535)) shift (bits-in-word p) a (word-pointer p 0) old (make-1 61 u a)
+                  kept (make-2 199 u old (make-1 200 u (make-2 196 u mask shift))) y (make-2 196 u (make-2 199 u (as x i32) mask) shift)]
+              (put code 62 a (make-2 197 u kept y))))))
+
+  ; ---- between the stages. The place on the screen is known to the driver, and all else goes in rows of four: first those of
+  ; floats, and then those of whole numbers, as one row has one type
+
+  (def faces (static Int32 1000))      ; what the function uses of all variables outside it
+  (def face-count 0)
+  (sig interface (Fn [Int] Unit))
+  (defn interface [v] (do (check-function face-count 1000) (Pointer.set! faces face-count (cast Int32 v)) (set! face-count (+ face-count 1))))
+  (def shape-word (static Int 1))
+  (sig shape-of (Fn [Int] Int))        ; what input-pointers counts: a type
+  (defn shape-of [i] (cond (= i 0) (kind-type i32) (= i 1) (kind-type bool) (= i 2) (whole-ones 3) (= i 3) (floats 4) (= i 4) (kind-type f32) (whole-ones 4)))
+  (sig face-pointer (Fn [Int Bool] Int))
+  (defn face-pointer [shape out]
+    (let [t (shape-of shape) p (+ (if out output-pointers input-pointers) shape)] (do (when (first p) (put globals 32 p (if out 3 1) t)) p)))
+  ; A variable that the driver knows by this number.
+  (sig given (Fn [Int Int] Int))
+  (defn given [n shape]
+    (let [p (face-pointer shape false) v (+ givens n)]
+      (do (when (first v)
+            (do (put globals 59 p v 1) (put marks 71 v 11 n) (interface v)
+                (when (and (= Spaces.stage Spaces.fragment) (/= shape 3)) (put marks 71 v 14))))
+          v)))
+  ; How many of the numbers from 4 up to n are whole, or are not.
+  (sig before (Fn [Int Int Bool] Int))
+  (defn before [s n whole] (let [i 4 k 0] (do (while (< i n) (do (when (= (Metal.is-whole s i) whole) (set! k (+ k 1))) (set! i (+ i 1)))) k)))
+  (sig rows-for (Fn [Int] Int))
+  (defn rows-for [n] (/ (+ n 3) 4))
+  ; A pointer to number n of what comes in or goes out.
+  (sig between (Fn [Int Int] Int))
+  (defn between [s n]
+    (let [out (= s Spaces.out) colour (and out (= Spaces.stage Spaces.fragment)) whole (Metal.is-whole s n)]
+      (if (and (< n 4) (not colour))
+        (let [p (face-pointer 3 out) v (if out place-out place-in)]
+          (do (when (first v)
+                (do (put globals 59 p v (if out 3 1)) (put marks 71 v 11 (if out 0 15)) (interface v)))
+              (make-2 65 (face-pointer 4 out) v (u32 n))))
+        (let [i (if colour n (before s n whole))
+              l (cond colour (/ n 4) whole (+ (/ i 4) (rows-for (before s (if out Shader.out-count Shader.in-count) false))) (/ i 4))
+              p (face-pointer (if whole 5 3) out) v (+ (if out outs ins) l)]
+          (do (when (first v)
+                (do (put globals 59 p v (if out 3 1)) (put marks 71 v 30 l) (interface v) (when (and whole (not colour)) (put marks 71 v 14))))
+              (make-2 65 (face-pointer (if whole 0 4) out) v (u32 (mod i 4))))))))
+
+  (sig load (Fn [Int] Int))
+  (defn load [v]
+    (let [k (kind v) n (num v) p (one v) s (Spaces.target v) m (Metal.in-memory n k) volatile (is v Op.load-volatile)]
+      (cond (= s Spaces.everywhere)
+            (let [q (at-address p m) id (new)] (do (put code 61 (kind-type m) id q (how volatile) (bytes-of m)) (changed id m k)))
+            (or (= s Spaces.in) (= s Spaces.out))
+            (let [i (/ (Spaces.known-offset p) 4) whole (Metal.is-whole s i) q (between s i) from (if whole i32 f32)] (changed (make-1 61 (kind-type from) q) from k))
+            (row-load p n k))))
+  (sig store (Fn [Int] Unit))
+  (defn store [v]
+    (let [x (two v) n (num v) p (one v) s (Spaces.target v) m (Metal.in-memory n (kind x))]
+      (cond (= s Spaces.everywhere) (let [y (as x m) q (at-address p m)] (put code 62 q y (how (is v Op.store-volatile)) (bytes-of m)))
+            (= s Spaces.out)
+            (let [i (/ (Spaces.known-offset p) 4) y (as x (if (Metal.is-whole s i) i32 f32)) q (between s i)] (put code 62 q y))
+            (row-store p n x))))
+
+  ; ---- numbers
+
+  (sig native (Fn [Int] Int))
+  (defn native [v]
+    (let [i (num v) f (kind-type f32) u (kind-type i32)
+          part (fn [n i] (let [x (make-1 61 (whole-ones 3) (given n 2)) id (new)] (do (put code 81 u id x i) id)))
+          plain (fn [n] (make-1 61 u (given n 0)))]
+      (cond (>= i Gpu.id-x)
+            (if (= i Gpu.is-front) (changed (make-1 61 (kind-type bool) (given 17 1)) bool (kind v))
+              (changed (cond (<= i Gpu.id-z) (part 28 (- i Gpu.id-x)) (<= i Gpu.in-group-z) (part 27 (- i Gpu.in-group-x)) (<= i Gpu.group-z) (part 26 (- i Gpu.group-x))
+                             (= i Gpu.index-in-group) (plain 29) (<= i Gpu.groups-z) (part 24 (- i Gpu.groups-x))
+                             (= i Gpu.vertex-index) (plain 42) (plain 43))
+                       i32 (kind v)))
+            (= i Gpu.count-bits) (changed (make-1 205 u (as (one v) i32)) i32 (kind v))
+            (= i Gpu.reverse-bits) (changed (make-1 204 u (as (one v) i32)) i32 (kind v))
+            (let [a (as (one v) f32) b (if (>= (two v) 0) (as (two v) f32) 0) c (if (>= (three v) 0) (as (three v) f32) 0) id (new)]
+              (cond (= i Gpu.least) (make-3 169 f (make-2 184 (kind-type bool) b a) b a)
+                    (= i Gpu.most) (make-3 169 f (make-2 184 (kind-type bool) a b) b a)
+                    (= i Gpu.fma) (do (put code 12 f id library 50 a b c) id)
+                    (= i Gpu.pow) (do (put code 12 f id library 26 a b) id)
+                    (= i Gpu.atan2) (do (put code 12 f id library 25 a b) id)
+                    (of-library (cond (= i Gpu.sqrt) 31 (= i Gpu.inverse-sqrt) 32 (= i Gpu.sin) 13 (= i Gpu.cos) 14 (= i Gpu.tan) 15 (= i Gpu.asin) 16
+                                      (= i Gpu.acos) 17 (= i Gpu.atan) 18 (= i Gpu.exp) 27 (= i Gpu.exp2) 29 (= i Gpu.log) 28 (= i Gpu.log2) 30
+                                      (= i Gpu.floor) 8 (= i Gpu.ceil) 9 (= i Gpu.fract) 10 (= i Gpu.trunc) 3 (= i Gpu.round) 2 4)
+                                f a))))))
+
+  (sig two-of (Fn [Int Int Int] Int))
+  (defn two-of [v o k] (let [a (as (one v) k) b (as (two v) k)] (make-2 o (kind-type k) a b)))
+  (sig shift (Fn [Int Int Int] Int))
+  (defn shift [v o k]
+    (let [a (as (one v) k) most (if (= k i64) 63 31) u (kind-type i32)
+          b (if (is-number (two v)) (u32 (bit-and (num (two v)) most)) (make-2 199 u (as (two v) i32) (u32 most)))]
+      (make-2 o (kind-type k) a b)))
+  (sig larger (Fn [Int Int Int] Int)) ; the first one if instruction o says so
+  (defn larger [v o k] (let [a (as (one v) k) b (as (two v) k)] (make-3 169 (kind-type k) (make-2 o (kind-type bool) a b) a b)))
+  (sig compare (Fn [Int] Int))
+  (defn compare [v]
+    (let [c (num v) k (compares v) a (as (one v) k) b (as (two v) k)]
+      (make-2 (cond (= c Code.eq) 170 (= c Code.ne) 171 (= c Code.lt) 177 (= c Code.lo) 176 (= c Code.le) 179 (= c Code.ls) 178 (= c Code.gt) 173 (= c Code.hi) 172
+                    (= c Code.ge) 175 174)
+              (kind-type bool) a b)))
+  (sig float-compare (Fn [Int] Int))
+  (defn float-compare [v]
+    (let [c (num v) a (as (one v) f32) b (as (two v) f32)]
+      (make-2 (cond (= c Code.eq) 180 (= c Code.ne) 183 (= c Code.mi) 184 (= c Code.ls) 188 (= c Code.gt) 186 190) (kind-type bool) a b)))
+  (sig convert (Fn [Int] Int))
+  (defn convert [v]
+    (let [o (op v) x (one v) k (kind v) t (kind-type k) small (small-signed x)]
+      (cond (= o Op.from-signed) (if (>= small 0) (make-1 111 t (as small i32)) (make-1 111 t (as x i64)))
+            (= o Op.from-unsigned) (make-1 112 t (as x (if (= (kind x) i32) i32 i64)))
+            (= o Op.to-signed) (make-1 110 t (as x f32))
+            (= o Op.to-unsigned) (make-1 109 t (as x f32))
+            (= o Op.bits) (as x k)
+            (= o Op.sign)
+            (let [n (- (if (= k i64) 64 32) (num v))]
+              (cond (= n 0) (as x k)
+                    (= n 32) (make-1 114 t (as x i32))
+                    (make-2 195 t (make-2 196 t (as x k) (u32 n)) (u32 n))))
+            (do (Spaces.refuse "it has a Float64") 0))))
+
+  ; Gives the number of what value v is.
+  (sig make (Fn [Int] Int))
+  (defn make [v]
+    (let [o (op v) k (kind v)]
+      (cond (= o Op.add) (two-of v 128 k) (= o Op.sub) (two-of v 130 k) (= o Op.mul) (two-of v 132 k)
+            (= o Op.sdiv) (two-of v 135 k) (= o Op.udiv) (two-of v 134 k) (= o Op.srem) (two-of v 138 k) (= o Op.urem) (two-of v 137 k)
+            (= o Op.and-op) (two-of v 199 k) (= o Op.or-op) (two-of v 197 k) (= o Op.xor) (two-of v 198 k)
+            (= o Op.shl) (shift v 196 k) (= o Op.shr) (shift v 194 k) (= o Op.sar) (shift v 195 k)
+            (= o Op.smax) (larger v 173 k) (= o Op.smin) (larger v 177 k) (= o Op.umax) (larger v 172 k) (= o Op.umin) (larger v 176 k)
+            (= o Op.compare) (compare v)
+            (= o Op.fadd) (two-of v 129 f32) (= o Op.fsub) (two-of v 131 f32) (= o Op.fmul) (two-of v 133 f32) (= o Op.fdiv) (two-of v 136 f32)
+            (= o Op.fcompare) (float-compare v)
+            (= o Op.choose) (let [c (as (one v) bool) a (as (two v) k) b (as (three v) k)] (make-3 169 (kind-type k) c a b))
+            (= o Op.gpu) (native v)
+            (= o Op.lanes) (do (Spaces.refuse "it has a vector of 16 bytes") 0)
+            (convert v))))
+
+  ; ---- textures
+
+  ; Can two calls of the shader have another number for v? What the program gave is the same for all.
+  (sig differs (Fn [Int] Bool))
+  (defn differs [v]
+    (cond (is-number v) false
+          (or (is v Op.load) (is v Op.load-volatile)) (/= (Spaces.of (one v)) Spaces.arguments)
+          (all-of (>= (op v) Op.add) (<= (op v) Op.sar)) (or (differs (one v)) (differs (two v)))
+          (or (is v Op.sign) (is v Op.bits)) (differs (one v))
+          true))
+  ; What is in table b at x: 0 textures, 1 samplers, 2 images, 3 volumes, 4 images of volumes.
+  (sig from-table (Fn [Int Int] Int))
+  (defn from-table [b x]
+    (let [f (kind-type f32) t (+ picture-types b) v (+ tables b) image (or (= b 2) (= b 4))]
+      (do (when (first v)
+            (do (capability 5302)
+                (if (= b 1) (put globals 26 t) (put globals 25 t f (if (>= b 3) 2 1) 0 0 0 (if image 2 1) 0))
+                (put globals 29 (+ table-types b) t)
+                (put globals 32 (+ table-pointers b) 0 (+ table-types b))
+                (put globals 32 (+ one-pointers b) 0 t)
+                (put globals 59 (+ table-pointers b) v 0)
+                (put marks 71 v 34 0) (put marks 71 v 33 b)
+                (interface v)))
+          (let [i (as x i32) p (make-2 65 (+ one-pointers b) v i) y (make-1 61 t p)]
+            (do (capability (if image 31 29))
+                (when (differs x)
+                  (do (capability 5301) (capability (if image 5309 5307)) (put marks 71 p 5300) (put marks 71 y 5300)
+                      (set! is-different true)))
+                y)))))
+  (def is-different false)             ; was the last one so?
+  (sig vector (Fn [Int Int Int] Int))  ; n floats of the list of v, from i on
+  (defn vector [v i n]
+    (let [t (floats n) a (as (nth v i) f32) b (as (nth v (+ i 1)) f32) c (if (> n 2) (as (nth v (+ i 2)) f32) 0) d (if (> n 3) (as (nth v (+ i 3)) f32) 0) id (new)]
+      (do (cond (= n 2) (put code 80 t id a b) (= n 3) (put code 80 t id a b c) (put code 80 t id a b c d)) id)))
+  (sig cell (Fn [Int Int Int] Int))    ; and whole numbers
+  (defn cell [v i n]
+    (let [t (whole-ones n) a (as (nth v i) i32) b (as (nth v (+ i 1)) i32) c (if (> n 2) (as (nth v (+ i 2)) i32) 0) id (new)]
+      (do (if (= n 2) (put code 80 t id a b) (put code 80 t id a b c)) id)))
+  (sig both (Fn [Int Int] Int))        ; texture and sampler of v, together
+  (defn both [v b]
+    (let [x (do (set! is-different false) (from-table b (nth v 0))) s (from-table 1 (nth v 1)) t (if (= b 0) joined joined-volume)]
+      (do (when (first t) (put globals 27 t (+ picture-types b)))
+          (let [j (make-2 86 t x s)] (do (when is-different (put marks 71 j 5300)) j)))))
+  (sig texture-size (Fn [Int Int Int] Int)) ; its width or height
+  (defn texture-size [v b part]
+    (let [x (from-table b (nth v 0)) t (whole-ones 2) id (new)]
+      (do (capability 50)
+          (put code 81 (kind-type i32) id (if (= b 0) (make-2 103 t x (as (nth v 1) i32)) (make-1 104 t x)) part)
+          id)))
+
+  ; ---- what does something. Gives the number of what comes out, or 0
+
+  (sig atomic (Fn [Int Int] Int))
+  (defn atomic [v i]
+    (let [p (nth v 0) s (Spaces.of p) u (kind-type i32)
+          q (cond (= s Spaces.shared) (word-pointer p 0) (= s Spaces.frame) (do (Spaces.refuse "an atomic of a local") 0) (at-address p i32))
+          x (as (nth v 1) i32) id (new)]
+      (do (if (= i Gpu.atomic-compare)
+            (let [n (as (nth v 2) i32)] (put code 230 u id q (u32 1) (u32 0) (u32 0) n x))
+            (put code (cond (= i Gpu.atomic-add) 234 (= i Gpu.atomic-min) 236 (= i Gpu.atomic-max) 238 (= i Gpu.atomic-least) 237 (= i Gpu.atomic-most) 239
+                            (= i Gpu.atomic-and) 240 (= i Gpu.atomic-or) 241 (= i Gpu.atomic-xor) 242 229)
+                 u id q (u32 1) (u32 0) x))
+          id)))
+
+  (def result-kind 0)                  ; of what `effect` gives, or of its four parts
+  (sig effect (Fn [Int Int] Int))
+  (defn effect [v i]
+    (let [f (kind-type f32) four (floats 4) id (new)]
+      (do (set! result-kind f32)
+          (cond (= i Gpu.barrier) (do (put code 224 (u32 2) (u32 2) (u32 2376)) 0)
+                (and (>= i Gpu.atomic-add) (<= i Gpu.atomic-compare)) (do (set! result-kind i32) (atomic v i))
+                (= i Gpu.across-x) (make-1 207 f (as (nth v 0) f32))
+                (= i Gpu.across-y) (make-1 208 f (as (nth v 0) f32))
+                (= i Gpu.across-both) (make-1 209 f (as (nth v 0) f32))
+                (= i Gpu.discard) (do (capability 5379) (put code 5380) 0)
+                (= i Gpu.sample)
+                (let [t (both v 0) at (vector v 2 2)]
+                  (do (if (= Spaces.stage Spaces.fragment) (put code 87 four id t at) (put code 88 four id t at 2 (constant f32 0))) id))
+                (= i Gpu.sample-level) (let [t (both v 0) at (vector v 2 2) level (as (nth v 4) f32)] (do (put code 88 four id t at 2 level) id))
+                (= i Gpu.sample-slopes) (let [t (both v 0) at (vector v 2 2) a (vector v 4 2) b (vector v 6 2)] (do (put code 88 four id t at 4 a b) id))
+                (= i Gpu.sample-volume) (let [t (both v 3) at (vector v 2 3) level (as (nth v 5) f32)] (do (put code 88 four id t at 2 level) id))
+                (= i Gpu.texel) (let [t (from-table 0 (nth v 0)) at (cell v 1 2) level (as (nth v 3) i32)] (do (put code 95 four id t at 2 level) id))
+                (= i Gpu.volume-texel) (let [t (from-table 3 (nth v 0)) at (cell v 1 3) level (as (nth v 4) i32)] (do (put code 95 four id t at 2 level) id))
+                (= i Gpu.texture-width) (do (set! result-kind i32) (texture-size v 0 0))
+                (= i Gpu.texture-height) (do (set! result-kind i32) (texture-size v 0 1))
+                (= i Gpu.image-width) (do (set! result-kind i32) (texture-size v 2 0))
+                (= i Gpu.image-height) (do (set! result-kind i32) (texture-size v 2 1))
+                (= i Gpu.image-load) (let [t (from-table 2 (nth v 0)) at (cell v 1 2)] (do (capability 55) (put code 98 four id t at) id))
+                (= i Gpu.volume-load) (let [t (from-table 4 (nth v 0)) at (cell v 1 3)] (do (capability 55) (put code 98 four id t at) id))
+                (= i Gpu.image-store) (let [t (from-table 2 (nth v 0)) at (cell v 1 2) c (vector v 3 4)] (do (capability 56) (put code 99 t at c) 0))
+                (= i Gpu.volume-store) (let [t (from-table 4 (nth v 0)) at (cell v 1 3) c (vector v 4 4)] (do (capability 56) (put code 99 t at c) 0))
+                (ray v i)))))
+
+  ; ---- rays. The scene is at an address, as all else
+
+  (sig rays (Fn [] Unit))
+  (defn rays []
+    (when (first query-type)
+      (do (capability 4472)
+          (put globals 5341 scene-type) (put globals 4472 query-type) (put globals 32 query-pointer 6 query-type) (put globals 59 query-pointer query 6)
+          (interface query))))
+  (sig ray (Fn [Int Int] Int))
+  (defn ray [v i]
+    (let [b (kind-type bool) u (kind-type i32) f (kind-type f32) id (new)]
+      (do (rays)
+          (cond (= i Gpu.ray-start)
+                (let [k (kind-type i64) p (at-address (nth v 0) i64) from (vector v 1 3) least (as (nth v 4) f32) way (vector v 5 3) most (as (nth v 8) f32)
+                      mask (make-2 199 u (as (nth v 9) i32) (u32 255)) h (as (nth v 10) i32)
+                      flags (make-2 197 u (make-2 196 u (make-2 199 u h (u32 1)) (u32 2)) (make-2 199 u (make-2 194 u h (u32 1)) (u32 3)))]
+                  (do (put code 61 k id p 2 8)
+                      (let [scene (make-1 4447 scene-type id)] (put code 4473 query scene flags mask from least way most))
+                      0))
+                (= i Gpu.ray-next) (do (set! result-kind bool) (make-1 4477 b query))
+                (= i Gpu.ray-accept) (do (put code 4476 query) 0)
+                (= i Gpu.hit-kind) (do (set! result-kind bool) (make-2 171 b (make-2 4479 u query (u32 1)) (u32 0)))
+                (let [done (u32 (cond (not (is-number (nth v 0))) (do (Spaces.refuse "whether it asks for the nearest hit or the candidate has to be known") 0) (= (num (nth v 0)) 0) 0 1))]
+                  (cond (= i Gpu.hit-distance) (make-2 6018 f query done)
+                        (= i Gpu.hit-instance) (do (set! result-kind i32) (make-2 6019 u query done))
+                        (= i Gpu.hit-geometry) (do (set! result-kind i32) (make-2 6022 u query done))
+                        (= i Gpu.hit-primitive) (do (set! result-kind i32) (make-2 6023 u query done))
+                        (= i Gpu.hit-is-front) (do (set! result-kind bool) (make-2 6025 b query done))
+                        (let [pair (make-2 6024 (floats 2) query done)] (do (put code 81 f id pair (if (= i Gpu.hit-u) 0 1)) id))))))))
+
+  (sig call (Fn [Int] Unit))
+  (defn call [v]
+    (do (when (not (Gpu.is-one (num v))) (do (say "slarp: a shader cannot call ") (Spaces.say-function (num v)) (Spaces.refuse "a function is missing")))
+        (let [i (Gpu.instruction (num v)) used (is-used v) x (if (or used (Gpu.does-something i)) (effect v i) 0) from result-kind r (next v)]
+          (while (and (>= r 0) (is r Op.result))
+            (do (when (> (wanted r) 0)
+                  (keep r (changed (if (Metal.gives-four i) (let [id (new)] (do (put code 81 (kind-type f32) id x (num r)) id)) x) from (kind r))))
+                (set! r (next r)))))))
+
+  ; ---- steps
+
+  ; Number x is what value v is. A number has one name only, so a second name is a copy.
+  (sig keep (Fn [Int Int] Unit))
+  (defn keep [v x] (if (needs-variable v) (put code 62 (variable v) x) (put code 83 (kind-type (kind v)) (own-id v) x)))
+
+  (sig instruction (Fn [Int] Unit))
+  (defn instruction [v]
+    (cond (or (is v Op.phi) (is v Op.result)) ()
+          (or (is v Op.store) (is v Op.store-volatile)) (store v)
+          (is v Op.call) (call v)
+          (is v Op.call-pointer) (Spaces.refuse "it calls a pointer")
+          (and (= (wanted v) 0) (not (is v Op.load-volatile))) ()
+          (or (is v Op.load) (is v Op.load-volatile)) (keep v (load v))
+          (keep v (make v))))
+
+  (column moving Int32 200000)
+  (sig phi-moves (Fn [Int Int] Unit))
+  (defn phi-moves [b to]
+    (let [n 0 v (top to)
+          each (fn [v] (let [x (nth v (from-block v b))] (and (> (wanted v) 0) (/= x v))))]
+      (do (while (and (>= v 0) (is v Op.phi))
+            (do (when (each v) (do (set-moving! n (as (nth v (from-block v b)) (kind v))) (set! n (+ n 1)))) (set! v (next v))))
+          (set! v (top to))
+          (set! n 0)
+          (while (and (>= v 0) (is v Op.phi))
+            (do (when (each v) (do (put code 62 (variable v) (moving n)) (set! n (+ n 1)))) (set! v (next v)))))))
+
+  ; What is open: where it goes on after it, and for a loop its start and the place of a `continue`.
+  (column nest-end Int32 100000)
+  (column nest-more Int32 100000)      ; the other way of an `if`, or the continue of a loop
+  (column nest-start Int32 100000)
+  (column nest-kind Byte 100000)
+  (def nest 0)
+  (def is-open false)                  ; does the block that we are in still go on?
+  (sig label (Fn [Int] Unit))
+  (defn label [id] (do (put code 248 id) (set! is-open true)))
+  (sig to (Fn [Int] Unit))             ; if the block goes on, then there
+  (defn to [id] (do (when is-open (put code 249 id)) (set! is-open false)))
+  (sig enter (Fn [Int] Int))
+  (defn enter [k]
+    (do (check-function nest 100000)
+        (set-nest-kind! nest k) (set-nest-end! nest (new)) (set-nest-more! nest (new)) (set-nest-start! nest (new))
+        (set! nest (+ nest 1))
+        (- nest 1)))
+  (sig start-if (Fn [Int] Unit))
+  (defn start-if [c] (let [i (enter an-if) then (new)] (do (put code 247 (nest-end i) 0) (put code 250 c then (nest-more i)) (label then))))
+  ; Out of the innermost loop or `once`, or on with that loop.
+  (sig out-of (Fn [Bool] Unit))
+  (defn out-of [on]
+    (let [i (- nest 1)]
+      (do (while (or (= (nest-kind i) an-if) (and on (= (nest-kind i) a-once))) (set! i (- i 1)))
+          (to (if on (nest-more i) (nest-end i))))))
+
+  (sig body (Fn [] Unit))
+  (defn body []
+    (let [i 0 u (kind-type i32)]
+      (while (< i steps)
+        (let [s (step i) x (about i) n (- nest 1)]
+          (do (when (not (or is-open (any-of (= s an-else) (= s end-if) (= s end-loop) (= s end-once)))) (label (new))) ; nobody comes here
+              (cond (= s one-value) (instruction x)
+                    (= s moves) (phi-moves x (more i))
+                    (= s an-if) (start-if (as x bool))
+                    (= s an-else) (do (to (nest-end n)) (label (nest-more n)) (set-nest-more! n -1))
+                    (= s end-if)
+                    (do (to (nest-end n))
+                        (when (>= (nest-more n) 0) (do (label (nest-more n)) (to (nest-end n)))) ; it had no `else`
+                        (label (nest-end n))
+                        (set! nest n))
+                    (= s a-loop)
+                    (let [j (enter a-loop) inside (new)]
+                      (do (to (nest-start j)) (label (nest-start j)) (put code 246 (nest-end j) (nest-more j) 0) (put code 249 inside) (label inside)))
+                    (= s end-loop) (do (to (nest-more n)) (label (nest-more n)) (to (nest-start n)) (label (nest-end n)) (set! nest n))
+                    (= s a-once) (let [j (enter a-once) inside (new)] (do (put code 247 (nest-end j) 0) (put code 251 (u32 0) inside) (label inside)))
+                    (= s end-once) (do (to (nest-end n)) (label (nest-end n)) (set! nest n))
+                    (= s a-break) (out-of false)
+                    (= s a-continue) (out-of true)
+                    (= s set-way) (put code 62 way (u32 (+ x 1)))
+                    (= s if-way) (do (start-if (make-2 170 (kind-type bool) (make-1 61 u way) (u32 (+ x 1)))) (put code 62 way (u32 0)))
+                    (= s the-end) (do (put code 253) (set! is-open false))
+                    ())
+              (set! i (+ i 1)))))))
+
+  ; ---- all of it
+
+  (sig own-pointer (Fn [Int] Int))     ; to a variable of this call
+  (defn own-pointer [k] (let [t (kind-type k) p (+ variable-of k)] (do (when (first p) (put globals 32 p 7 t)) p)))
+  (sig has-ways (Fn [] Bool))
+  (defn has-ways [] (let [i 0] (do (while (and (< i steps) (/= (step i) set-way)) (set! i (+ i 1))) (< i steps))))
+  (sig variables (Fn [] Unit))
+  (defn variables []
+    (do (when (has-ways) (put code 59 (own-pointer i32) way 7 (u32 0)))
+        (when (> Spaces.frame-words 0)
+          (let [v (row Spaces.frame)] (put code 59 (+ all-pointers Spaces.frame) v 7)))
+        (each (fn [v b] (when (needs-variable v) (put code 59 (own-pointer (kind v)) (variable v) 7))))))
+
+  (sig say-head (Fn [] Unit))
+  (defn say-head []
+    (let [i 0 extension (fn [s] (let [from (Pointer.get lengths head)] (do (word head 0) (text-in head s) (size-it head from 10))))]
+      (do (while (< i 8192) (do (when (= (has-capability i) 1) (put head 17 i)) (set! i (+ i 1))))
+          (extension "SPV_KHR_physical_storage_buffer")
+          (when (= (has-capability 4472) 1) (extension "SPV_KHR_ray_query"))
+          (when (= (has-capability 5379) 1) (extension "SPV_EXT_demote_to_helper_invocation"))
+          (when (= (has-capability 5302) 1) (extension "SPV_EXT_descriptor_indexing"))
+          (let [from (Pointer.get lengths head)] (do (word head 0) (word head library) (text-in head "GLSL.std.450") (size-it head from 11)))
+          (put head 14 5348 1)
+          (let [from (Pointer.get lengths head) stage (cond (= Spaces.stage Spaces.compute) 5 (= Spaces.stage Spaces.vertex) 0 4) j 0]
+            (do (word head 0) (word head stage) (word head main) (text-in head "main")
+                (while (< j face-count) (do (word head (cast Int (Pointer.get faces j))) (set! j (+ j 1))))
+                (size-it head from 15)))
+          (cond (= Spaces.stage Spaces.compute) (put head 16 main 17 Shader.size-x Shader.size-y Shader.size-z)
+                (= Spaces.stage Spaces.fragment) (put head 16 main 7)
+                ()))))
+
+  (sig function (Fn [] Unit))
+  (defn function []
+    (let [i 0]
+      (do (set! round (+ round 1))
+          (while (< i 4) (do (Pointer.set! lengths i 0) (set! i (+ i 1))))
+          (set! i 0)
+          (while (< i 1000) (do (set-is-there! i 0) (set! i (+ i 1))))
+          (set! i 0)
+          (while (< i 8192) (do (set-has-capability! i 0) (set! i (+ i 1))))
+          (set! face-count 0) (set! nest 0)
+          (set! free (+ first-value (* 2 values)))
+          (capability 1) (capability 5347)
+          (put globals 19 void)
+          (put globals 33 function-type void)
+          (put code 54 void main 0 function-type)
+          (label (new))
+          (variables)
+          (body)
+          (when is-open (put code 253))
+          (put code 56)
+          (say-head)
+          (File.half 0x07230203) (File.half 0x00010500) (File.half 0) (File.half free) (File.half 0)
+          (set! i 0)
+          (while (< i 4)
+            (do (let [n (Pointer.get lengths i) j 0] (while (< j n) (do (File.half (cast Int (Pointer.get words (+ (* i most-words) j)))) (set! j (+ j 1)))))
+                (set! i (+ i 1))))))))

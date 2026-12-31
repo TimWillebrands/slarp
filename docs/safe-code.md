@@ -106,10 +106,14 @@ The compiler refuses these in safe code, directly or through any number of calls
 
 - C functions, except `alloc` and `dealloc` behind an array.
 - `asm`, `Pointer.call`, `Pointer.get-volatile` and `Pointer.set-volatile!`.
+- `Shader.compute`, `Shader.vertex` and `Shader.fragment`, which give the code of a [shader](gpu.md).
 - Making a value of a type that is private in a [sealed](modules.md#sealed) module: with `init`, a variant, or a
   setter such as `set-level`, which makes one out of another.
 - Every function that calls one of these, and every function that calls that one. A type counts as calling its
   [drop function](ownership.md#run-code-when-a-value-is-dropped).
+
+The function of [an operator](data-types.md#operators) has no name where it is called. So if the program has safe code, and that function does one of these,
+its `implement` is an error, unless you offer the function.
 
 So nobody has to keep a list of dangerous functions. The compiler refuses a function of yours that opens a file without any work
 from you, and a new one in the library too:
@@ -165,6 +169,7 @@ Safe code cannot use the forms in this table. It can use all others.
 | `Pointer.get-volatile`, `Pointer.set-volatile!`, `asm`, also outside a function | They reach a device or the processor itself: any instruction, any register |
 | The [atomics](memory.md#atomics), such as `Pointer.add-seq!` | They follow a pointer too |
 | `Pointer.call` | It runs whatever is at an address |
+| `Shader.compute`, `Shader.vertex`, `Shader.fragment`, `on-gpu` | On the graphics processor nothing checks an address |
 | `Pointer.of` | It gives a raw pointer |
 | `Pointer.to` | That pointer stays when the value it points to is gone |
 | `export` | It gives a function a name for the linker, which may be one that C or your code already calls |
@@ -196,6 +201,7 @@ These are allowed, although they may look unsafe:
 | `the` | Says a type, and does not change one |
 | `defn`, `def` of a number, `sig`, `deftype`, `defmodule`, `use`, `private`, `opaque`, `sealed` | In modules of its own |
 | `implement drop` | Only for its own types, as for everyone. The drop function is safe code too, and runs wherever such a value is dropped, also in your code |
+| `implement` of an operator, `(.x v)` | An operator only for its own types, as for everyone. `(+ a b)` calls a function then, which has to be one that [safe code can call](#what-it-can-call). `(.x v)` reads no field of a type that is private or opaque in another module |
 | `show` | It gives the text of a value that safe code holds. A type that is private in a [sealed](modules.md#sealed) module shows as its name only |
 | `defmacro`, `defndynamic` | They run in the compiler, and only make code |
 

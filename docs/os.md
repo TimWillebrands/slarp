@@ -419,7 +419,8 @@ The way there:
 2. **The renderer as an app**, with the lists and pictures of [frames](#frames).
 3. **The console**: games that start, stop and get keys. There is [sound](#sound) for them.
 4. **A renderer for each core**, each with its own strip of the picture and the same list to read. No app needs a second thread for that.
-5. **The graphics chip.** It has [page tables of its own](https://docs.kernel.org/gpu/v3d.html), and the trusted core has to set those. This needs a real Pi.
+5. **The graphics chip.** It has [page tables of its own](https://docs.kernel.org/gpu/v3d.html), and the trusted core has to set those. This needs a real Pi. Slarp
+   already makes [the instructions of the chip](gpu.md#raspberry-pi-4) for a compute shader.
 
 The firmware of the Pi gives a piece of memory that is the screen, so nothing before the last step needs a driver for the graphics chip.
 Keys come over the serial port at first. The USB ports of a real Pi 4 are behind a separate chip, which needs a large driver. The emulator
@@ -602,7 +603,7 @@ and by a list of instructions with the numbers that LLVM gave them.
 11. Done: [more cores](#more-cores). Not yet on a real Pi
 12. Done: [rings](#streams). Next, a driver that uses one
 13. [Sound over HDMI](#sound), once a real Pi has played it
-14. The graphics chip
+14. The graphics chip. Its instructions come [from Slarp](gpu.md#raspberry-pi-4), but nothing starts them yet
 
 The last two need a real Raspberry Pi 4. The emulator has no sound over HDMI and no graphics chip, and also
 [no PWM](https://www.qemu.org/docs/master/system/arm/raspi.html), which makes the sound of the headphone jack. But the whole system is meant for a

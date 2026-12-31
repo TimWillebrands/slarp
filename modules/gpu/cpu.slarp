@@ -1,0 +1,110 @@
+; Runs a shader on the processor of the computer, one call after the other: for a test, and for a system without a device that can. The
+; members of a group that wait for each other take turns.
+(include "instructions.slarp")
+(include "turns.slarp")
+
+(defmodule Cpu
+  (private pause here)
+  (sig pause (Fn [] Unit))
+  (defn pause [] (if (Turns.is-on) (Turns.pause) (panic "a barrier outside a group")))
+  (export pause "slarp_gpu_pause")
+
+  ; f for every member of gx * gy * gz groups of sx * sy * sz. `together` if the members wait for each other: only then they need a stack
+  ; of their own.
+  (sig run (Fn [(Fn [] Unit) Int Int Int Int Int Int Bool] Unit))
+  (defn run [f gx gy gz sx sy sz together]
+    (let [n (* sx (* sy sz)) x 0 y 0 z 0]
+      (when (and (> gx 0) (> gy 0))                    ; without a group nothing runs. For gz the loop says so
+        (do (Gpu.put-barrier! (Pointer.of pause))
+            (Gpu.put-place! 10 gx) (Gpu.put-place! 11 gy) (Gpu.put-place! 12 gz)
+            (while (< z gz)
+              (let [here (here x y z sx sy sz)]
+                (do (Gpu.put-place! 6 x) (Gpu.put-place! 7 y) (Gpu.put-place! 8 z)
+                    (if together (Turns.all n (let [g @&f] (fn [i] (g))) here)
+                      (for [i 0 n] (do (here i) (f))))
+                    (set! x (+ x 1))
+                    (when (= x gx) (do (set! x 0) (set! y (+ y 1))))
+                    (when (= y gy) (do (set! y 0) (set! z (+ z 1)))))))))))
+
+  ; ---- triangles: what a device draws, but one pixel after the other
+
+  (private corners inside pixel-in most-numbers covers draw-one target-count targets target-depth number-at)
+  (def most-numbers 64)
+  (def corners (static Float32 192 16))                ; what the vertex shader gave for the three corners
+  (def inside (static Float32 256 16))                 ; and what each of four pixels gets of that
+  (def pixel-in (static Float32 128 16))               ; what the fragment shader gave for them
+  (def targets (static Int 8))                         ; pictures to draw in, by their number as an image
+  (def target-count 0)
+  (def target-depth -1)
+  (sig set-targets! (Fn [(Ref (Array Int)) Int] Unit)) ; and the number of the one for the depth, or -1
+  (defn set-targets! [all depth] (do (Gpu.trusted) (for [i 0 (Array.length all)] (Pointer.set! targets i @(Array.nth all i))) (set! target-count (Array.length all)) (set! target-depth depth)))
+  (sig number-at (Fn [Int Int] Float64))
+  (defn number-at [corner i] (cast Float64 (Pointer.get corners (+ (* corner most-numbers) i))))
+  (deftype Edge [a Float64 b Float64 c Float64])       ; a x + b y + c is above 0 inside the triangle, and larger further from it
+  (private Edge)
+  (sig edge (Fn [Edge Edge Float64] Edge))             ; what is square to both, divided by d
+  (defn edge [p q d] (Edge.init (/ (- (* (.b p) (.c q)) (* (.c p) (.b q))) d) (/ (- (* (.c p) (.a q)) (* (.a p) (.c q))) d) (/ (- (* (.a p) (.b q)) (* (.b p) (.a q))) d)))
+  (private edge)
+  (sig distance (Fn [Edge Int Int] Float64))
+  (defn distance [e x y] (+ (* (.a e) (+ 0.5 (cast Float64 x))) (+ (* (.b e) (+ 0.5 (cast Float64 y))) (.c e))))
+  (private distance)
+  ; A pixel on the edge of two triangles belongs to one of them: the one to the right of it, or below it.
+  (sig covers (Fn [Edge Float64] Bool))
+  (defn covers [e k] (or (> k 0.0) (and (= k 0.0) (or (> (.a e) 0.0) (and (= (.a e) 0.0) (> (.b e) 0.0))))))
+
+  ; count / 3 triangles, so many times. How a colour goes in the picture: 0 instead of what is there, 1 over it by its fourth number,
+  ; and 2 added to it.
+  (sig draw (Fn [(Ptr Byte) (Fn [(Ptr Byte)] Unit) (Fn [(Ptr Byte) (Ptr Byte)] Unit) Int Int Int Int Bool] Unit))
+  (defn draw [code vertex fragment outs count instances blend together]
+    (for [instance 0 instances]
+      (for [first 0 (/ count 3)]
+        (do (for [i 0 3]
+              (do (Gpu.put-place! 13 (+ i (* 3 first))) (Gpu.put-place! 14 instance)
+                  (vertex (Pointer.at Byte (Pointer.address (Pointer.add corners (* i most-numbers)))))))
+            (draw-one code @&fragment outs blend together)))))
+  (sig draw-one (Fn [(Ptr Byte) (Fn [(Ptr Byte) (Ptr Byte)] Unit) Int Int Bool] Unit))
+  (defn draw-one [code fragment outs blend together]
+    (let [t (cast UInt32 (Pointer.get targets 0)) wide (Pictures.width Pictures.images t 0) high (Pictures.height Pictures.images t 0) w (cast Float64 wide) h (cast Float64 high)
+          on-screen (fn [i] (Edge.init (* 0.5 (* w (+ (number-at i 0) (number-at i 3)))) (* 0.5 (* h (- (number-at i 3) (number-at i 1)))) (number-at i 3)))
+          p (on-screen 0) q (on-screen 1) r (on-screen 2) all (edge q r 1.0) size (+ (* (.a p) (.a all)) (+ (* (.b p) (.b all)) (* (.c p) (.c all))))]
+      (when (/= size 0.0)
+        (let [e (edge q r size) f (edge r p size) g (edge p q size) x 0 y 0]
+          (do (Gpu.put-barrier! (Pointer.of pause))
+              (Gpu.put-place! 15 (if (< size 0.0) 1 0))
+              (while (< y high)
+                (let [seen 0]                          ; four pixels: a bit for each that is drawn
+                  (do (for [i 0 4]
+                        (let [px (+ x (bit-and i 1)) py (+ y (/ i 2)) a (distance e px py) b (distance f px py) c (distance g px py) sum (+ a (+ b c))
+                              mean (fn [n] (/ (+ (* a (number-at 0 n)) (+ (* b (number-at 1 n)) (* c (number-at 2 n)))) sum)) depth (/ (mean 2) (mean 3))
+                              into (Pointer.add inside (* i most-numbers))]
+                          (do (when (and (and (< px wide) (< py high)) (and (and (covers e a) (and (covers f b) (covers g c))) (and (> sum 0.0) (and (>= depth 0.0) (<= depth 1.0)))))
+                                (when (or (< target-depth 0) (>= (cast Float32 depth) (.x (Pictures.get Pictures.images (cast UInt32 target-depth) px py 0 0))))
+                                  (set! seen (bit-or seen (bit-shift-left 1 i)))))
+                              (Pointer.set! into 0 (+ 0.5f32 (cast Float32 px))) (Pointer.set! into 1 (+ 0.5f32 (cast Float32 py)))
+                              (Pointer.set! into 2 (cast Float32 depth)) (Pointer.set! into 3 (cast Float32 sum))
+                              (for [n 4 most-numbers]
+                                (Pointer.set! into n (if (Gpu.is-whole code n) (Pointer.get corners n) (cast Float32 (mean n))))))))
+                      (when (/= seen 0)
+                        (let [one (let [f @&fragment] (fn [i] (f (Pointer.at Byte (Pointer.address (Pointer.add inside (* i most-numbers)))) (Pointer.at Byte (Pointer.address (Pointer.add pixel-in (* i 32)))))))]
+                          (do (if together (Turns.all 4 one (fn [i] (Gpu.put-place! 9 i)))
+                                (for [i 0 4] (when (/= (bit-and seen (bit-shift-left 1 i)) 0) (do (Gpu.put-place! 9 i) (one i)))))
+                              (for [i 0 4]
+                                (when (and (not (Gpu.is-discarded i)) (/= (bit-and seen (bit-shift-left 1 i)) 0))
+                                  (let [px (+ x (bit-and i 1)) py (+ y (/ i 2))]
+                                    (do (for [k 0 (Int.min target-count (/ outs 16))]
+                                          (let [m (cast UInt32 (Pointer.get targets k)) from (Pointer.add pixel-in (+ (* i 32) (* k 4)))
+                                                c (vec4 (Pointer.get from 0) (Pointer.get from 1) (Pointer.get from 2) (Pointer.get from 3)) old (Pictures.get Pictures.images m px py 0 0)]
+                                            (Pictures.put! Pictures.images m px py 0
+                                              (cond (= blend 0) c
+                                                    (= blend 1) (Vec3.with (+ (* (.w c) (.xyz c)) (* (- 1f32 (.w c)) (.xyz old))) (+ (.w c) (* (- 1f32 (.w c)) (.w old))))
+                                                    (+ c old)))))
+                                        (when (>= target-depth 0)
+                                          (Pictures.put! Pictures.images (cast UInt32 target-depth) px py 0 (Vec4.splat (Pointer.get inside (+ 2 (* i most-numbers)))))))))))))
+                      (set! x (+ x 2))
+                      (when (>= x wide) (do (set! x 0) (set! y (+ y 2))))))))))))
+  (sig here (Fn [Int Int Int Int Int Int] (Fn [Int] Unit)))
+  (defn here [x y z sx sy sz]
+    (fn [i]
+      (let [a (mod i sx) b (mod (/ i sx) sy) c (/ i (* sx sy))]
+        (do (Gpu.put-place! 3 a) (Gpu.put-place! 4 b) (Gpu.put-place! 5 c) (Gpu.put-place! 9 i)
+            (Gpu.put-place! 0 (+ a (* x sx))) (Gpu.put-place! 1 (+ b (* y sy))) (Gpu.put-place! 2 (+ c (* z sz))))))))

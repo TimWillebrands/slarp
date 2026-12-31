@@ -49,6 +49,8 @@ Each part is a [module](modules.md) with its own file in `src/compiler/`.
 | `Brackets` | [`brackets.slarp`](../src/compiler/brackets.slarp) | Which lines need other brackets to agree with the indentation, for the hint below an error about a bracket |
 | `Numbers` | [`numbers.slarp`](../src/compiler/numbers.slarp) | Numeric types and literals |
 | `Source` | [`source.slarp`](../src/compiler/source.slarp) | The files of a program: the one on stdin, and what it includes |
+| `Operators` | [`operators.slarp`](../src/compiler/operators.slarp) | [Operators](data-types.md#operators) for the types of a program, and [fields by their name](data-types.md#a-field-by-its-name) |
+| `Shaders` | [`shaders.slarp`](../src/compiler/shaders.slarp) | [Shaders](back-end.md#shaders): which functions one needs, and what those cannot do. `gen` notes for each function what it uses, and a walk from each shader finds what is wrong |
 | `Vectors` | [`vectors.slarp`](../src/compiler/vectors.slarp) | [Vectors](back-end.md#vectors): what there is for them besides the operators, and the code for it |
 | `Types` | [`types.slarp`](../src/compiler/types.slarp) | Types: what they are made of, how they are written, in Slarp and in the IR |
 | `Expand.State` | [`expand/state.slarp`](../src/compiler/expand/state.slarp) | The tables of modules and macros |
@@ -247,6 +249,9 @@ for every node is a `by-node`, which gets its size from there. If there are too 
 made the most. The back end has its own tables, in `src/native/`. If one of those is full, the message is
 `too much of something in this program`. A table that is empty again at every
 function has `check-function` instead: `this function is too large, split it in two:` with the name of the function.
+
+All tables of the back end together have to stay below 512 MB, with room for a heap. On SlarpOS the back end is an app of its own, and
+[an app](os.md) has no more addresses for them. `./nob.slarp os-test itself` stops with `an address that is not its own` if it is too much.
 
 These are the main ones. The source has the others.
 

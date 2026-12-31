@@ -1,0 +1,68 @@
+; Usage: shaders [FIRST [COUNT]], from the root of the repository.
+; A shader has to do the same as the function it was made from. This compares
+; - blocks with jumps with the `if` and `loop` that a shader gets: structure.slarp
+; - the programs of shaders/ on the processor of the computer and on its graphics processor, if it has one that Slarp can use. With GPU=must
+;   it has to have one, as in CI
+; - the same for the V3D of a Raspberry Pi 4, that modules/gpu/v3d.slarp stands in for, and what that reads in its instructions with what Mesa reads
+; - COUNT random shaders of random-shaders.slarp from number FIRST on, on both
+; With spirv-val in the PATH, it also looks at the SPIR-V for Vulkan.
+(include "lib.slarp")
+(include "native-lib.slarp")
+(include "random-shaders.slarp")
+(use Native)
+
+; Compile SOURCE.slarp for these shaders, and run it. An empty format is the usual one of this system.
+(sig made (Fn [(Ref (Array Byte)) (Ref (Array Byte)) (Ptr Byte)] Bool))
+(defn made [source name format]
+  (do (cmd "./slarp com") (arg source) (cmd-more ".slarp") (when (not (cstr= format "")) (do (cmd "--gpu") (cmd format))) (cmd "-o") (arg &(in-run name)) (goes-well &(with-end name ".log") both)))
+(sig ran (Fn [(Ref (Array Byte)) (Ptr Byte)] Int))
+(defn ran [name arguments]
+  (do (arg &(in-run name)) (cmd arguments)
+      (let [out (capture &(str "/dev/null") &(with-end name ".txt") both)]
+        (if (= @(Output.code &out) 0) 0 (fail name &(str "exit 0\n") &(String.append @(Output.text &out) &(exit-line @(Output.code &out))))))))
+
+(sig program (Fn [(Ptr Byte) (Ptr Byte) Bool] Int))
+(defn program [name format must]
+  (let [out (str name format)] (if (made &(str "tests/shaders/" name) &out format) (ran &out (if must "device" "")) 1)))
+
+(defn structure [first]
+  (if (by "./slarp" &(str "tests/structure") &(str "structure")) (do (arg &(in-run &(str "structure"))) (arg &(Int.to-string first)) (cmd "5000") (if (goes-well &(in-run &(str "structure.txt")) both) 0 1)) 1))
+
+; What Vulkan would say of the shaders of this program.
+(sig validated (Fn [(Ptr Byte)] Int))
+(defn validated [name]
+  (let [folder (in-run &(str name "-spirv"))]
+    (do (cmd "mkdir -p") (arg &folder)
+        (assert (goes-well &(in-run &(str name ".mkdir")) both) "cannot make a directory in build/")
+        (cmd "./slarp shaders") (arg &(str "tests/shaders/" name ".slarp")) (cmd "--gpu spirv -o") (arg &folder)
+        (if (not (goes-well &(in-run &(str name ".shaders")) both))
+          1
+          (do (cmd "sh -c") (cmd-arg "for f in \"$1\"/*; do spirv-val --target-env vulkan1.3 --scalar-block-layout \"$f\" || exit 1; done") (cmd "sh") (arg &folder)
+              (if (goes-well &(in-run &(str name ".valid")) both) 0 1))))))
+
+(def at-once 20)
+(sig random-check (Fn [Int Int (Ptr Byte)] Int))
+(defn random-check [first end format]
+  (let [name (str "random-" first format)]
+    (do (write-text &(with-end &name ".slarp") &(Shaders.program first end "../../"))
+        (if (made &(in-run &name) &name format) (ran &name "") 1))))
+
+(sig main (Fn [Int (Ptr (Ptr Byte))] Int))
+(defn main [c-argc argv]
+  (let [argc (cmd-int c-argc) number (fn [i default] (if (> argc i) (count-of &(str (Pointer.get argv i))) default))
+        first (number 1 1) count (number 2 400) chunks (/ (+ count (- at-once 1)) at-once) must (is &(str (env-get "GPU")) "must")
+        has-validator (do (cmd "sh -c") (cmd-arg "command -v spirv-val") (= (cmd-wait (cmd-start 0 1 2)) 0))]
+    (do (main-setup)
+        (Native.start "build/run-shaders/")
+        (let [failed (count-failures
+                       &(fork-map (+ 7 (* 2 chunks)) (job-count)
+                          (fn [i]
+                            (cond (= i 0) (program "words" "none" false) (= i 1) (structure first)
+                                  (= i 2) (program "compute" "" must) (= i 3) (program "pictures" "" must) (= i 4) (program "compute" "v3d" true)
+                                  (= i 5) (if has-validator (validated "compute") 0) (= i 6) (if has-validator (validated "pictures") 0)
+                                  (let [from (+ first (* at-once (/ (- i 7) 2)))]
+                                    (random-check from (Int.min (+ from at-once) (+ first count)) (if (= (mod i 2) 0) "" "v3d")))))))
+              device (read-text &(in-run &(str "compute.txt")))]
+          (do (String.print &device)
+              (say (str (if (= failed 0) "ok: " "FAILED: ") count " random shaders" (if has-validator ", SPIR-V" "") " and those of tests/shaders/, " failed " failed"))
+              (if (= failed 0) 0 1))))))

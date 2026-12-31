@@ -1,0 +1,113 @@
+; vec.slarp, gpu.slarp and gpu/device.slarp, on the processor of the computer: that needs no graphics processor, so every system runs
+; this. tests/shaders.slarp compares a device with it.
+(include "std.slarp")
+(include "../gpu/device.slarp")
+(use Gpu)
+
+(defn close [a b] (< (Gpu.abs (- a b)) 0.00001f32))
+(sig close3 (Fn [Vec3 Vec3] Bool))
+(defn close3 [a b] (and (close (.x a) (.x b)) (and (close (.y a) (.y b)) (close (.z a) (.z b)))))
+
+; ---- vectors
+(defn test-operators []
+  (let [a (vec3 1f32 2f32 3f32) b (vec3 4f32 -5f32 6f32)]
+    (and (close3 (+ a b) (vec3 5f32 -3f32 9f32)) (and (close3 (* 2f32 a) (+ a a)) (and (close3 (- (/ b 2f32) 1f32) (vec3 1f32 -3.5f32 2f32)) (close3 (* a b) (vec3 4f32 -10f32 18f32)))))))
+(defn test-fields [] (let [v (vec4 1f32 2f32 3f32 4f32)] (and (close3 (.zyx v) (vec3 3f32 2f32 1f32)) (and (close3 (.rrg v) (vec3 1f32 1f32 2f32)) (close (.a v) 4f32)))))
+(defn test-dot-and-cross []
+  (let [x (vec3 1f32 0f32 0f32) y (vec3 0f32 1f32 0f32)]
+    (and (close3 (Vec3.cross x y) (vec3 0f32 0f32 1f32)) (and (close (Vec3.dot (+ x y) (vec3 2f32 3f32 4f32)) 5f32) (close (Vec3.length (vec3 2f32 3f32 6f32)) 7f32)))))
+(defn test-mirror [] (close3 (Vec3.reflect (vec3 1f32 -1f32 0f32) (vec3 0f32 1f32 0f32)) (vec3 1f32 1f32 0f32)))
+(defn test-matrix []
+  (let [m (* (Mat4.move (vec3 1f32 2f32 3f32)) (* (Mat4.turn (vec3 0f32 0f32 1f32) 1.5707964f32) (Mat4.scale (vec3 2f32 2f32 2f32)))) p (* m (vec4 1f32 0f32 0f32 1f32)) q (* (Mat4.inverse m) p)]
+    (and (close3 (.xyz p) (vec3 1f32 4f32 3f32)) (and (close3 (.xyz q) (vec3 1f32 0f32 0f32)) (close (.w q) 1f32)))))
+
+; ---- numbers
+(defn test-half [] (and (= (to-half 1f32) 15360u32) (and (= (of-half 49152u32) -2f32) (and (= (to-half 100000f32) 31744u32) (= (of-half 1u32) 5.9604645e-8f32)))))
+
+; ---- compute shaders
+(defkernel count! [4 2 1] [out (Ptr Int) by Int]
+  (Pointer.set! out (+ (id-x) (* 8 (id-y))) (+ (* by (+ (group-x) (* 10 (group-y)))) (index-in-group))))
+(defn test-places []
+  (let [d (open-cpu) m (memory! d Int 32)]
+    (do (start! d) (dispatch! d count! [2 2 1] (.there &m) 100) (finish! d)
+        (let [all (Array.append-raw [] (.here &m) 32)]
+          (String.= &(str &all)
+                    &(str "[0 1 2 3 100 101 102 103 4 5 6 7 104 105 106 107 1000 1001 1002 1003 1100 1101 1102 1103 1004 1005 1006 1007 1104 1105 1106 1107]"))))))
+; Each member adds up what all members of its group wrote: that takes a barrier.
+(def of-group (static Int 16))
+(defkernel together! [16 1 1] [in (Ptr Int) out (Ptr Int) all (Ptr UInt32)]
+  (let [sum 0 me (index-in-group)]
+    (do (Pointer.set! of-group me (Pointer.get in (id-x)))
+        (barrier!)
+        (for [i 0 16] (set! sum (+ sum (Pointer.get of-group i))))
+        (Pointer.set! out (id-x) sum)
+        (atomic-add! all (cast UInt32 me))
+        (atomic-most! (Pointer.add all 1) (cast UInt32 (id-x)))
+        ())))
+(defn test-barrier []
+  (let [d (open-cpu) in (memory! d Int 48) out (memory! d Int 48) all (memory! d UInt32 2)]
+    (do (for [i 0 48] (Pointer.set! (.here &in) i i))
+        (start! d) (dispatch! d together! [3 1 1] (.there &in) (.there &out) (.there &all)) (finish! d)
+        (let [o (.here &out)]
+          (and (= (Pointer.get o 0) 120) (and (= (Pointer.get o 15) 120) (and (= (Pointer.get o 16) 376) (and (= (Pointer.get o 47) 632)
+            (and (= (Pointer.get (.here &all) 0) 360u32) (= (Pointer.get (.here &all) 1) 47u32))))))))))
+; The same function without a device or a dispatch.
+(defn test-run [] (let [x (static-room)] (do (run! count! [1 1 1] x 7) (= (Pointer.get x 11) 7))))
+(def some-room (static Int 16))
+(sig static-room (Fn [] (Ptr Int)))
+(defn static-room [] some-room)
+
+; Without a group nothing runs, and nothing waits for it.
+(defkernel mark! [2 1 1] [out (Ptr Int)] (Pointer.set! out (id-x) (+ 1 (groups-x))))
+(defn test-no-groups []
+  (let [d (open-cpu) out (memory! d Int 2) p (.here &out)]
+    (do (dispatch! d mark! [0 1 1] p) (dispatch! d mark! [1 0 1] p) (dispatch! d mark! [1 1 0] p) (run! mark! [0 0 0] p)
+        (and (= (Pointer.get p 0) 0) (do (dispatch! d mark! [1 1 1] p) (= (Pointer.get p 1) 2))))))
+
+; ---- textures
+(defkernel look! [1 1 1] [t Texture near Sampler smooth Sampler out (Ptr Vec4) back Image]
+  (do (Pointer.set! out 0 (sample-level t near (vec2 0.3f32 0.8f32) 0f32))
+      (Pointer.set! out 1 (sample-level t smooth (vec2 0.5f32 0.5f32) 0f32))
+      (Pointer.set! out 2 (texel t 1 0 0))
+      (store! back 1 0 (vec4 0.25f32 0.5f32 2f32 1f32))
+      (Pointer.set! out 3 (load back 1 0))))
+(defn test-textures []
+  (let [d (open-cpu) t (new-picture d floats 2 2 1 1) m (memory! d Vec4 4) out (memory! d Vec4 4) back (new-picture d floats 2 1 1 1)]
+    (do (for [i 0 4] (Pointer.set! (.here &m) i (vec4 (cast Float32 i) 0f32 0f32 1f32)))
+        (fill-picture! d t 0 m)
+        (start! d) (dispatch! d look! [1 1 1] (.texture t) (new-sampler d false false) (new-sampler d true false) (.there &out) (.image back)) (finish! d)
+        (let [x (fn [i] (.x (Pointer.get (.here &out) i)))]
+          (and (close (x 0) 2f32) (and (close (x 1) 1.5f32) (and (close (x 2) 1f32) (close3 (.xyz (Pointer.get (.here &out) 3)) (vec3 0.25f32 0.5f32 2f32)))))))))
+
+; ---- triangles: one over the half at the lower left of the picture, that is red there
+(deftype Corner [place Vec4 across Float32])
+(defvertex corner-of Corner [depth Float32]
+  (let [i (vertex-index)] (Corner.init (vec4 (if (= i 1) 1f32 -1f32) (if (= i 2) 1f32 -1f32) depth 1f32) (if (= i 1) 1f32 0f32))))
+(deffragment paint [c Corner] Vec4 [red Float32] (vec4 red (.across c) 0f32 1f32))
+(defn test-triangle []
+  (let [d (open-cpu) into (new-picture d floats 8 8 1 1) depth (new-picture d depths 8 8 1 1) m (memory! d Vec4 64)]
+    (do (start! d)
+        (start-drawing! d &[into] (Maybe.Just depth) (vec4 0f32 0f32 1f32 1f32))
+        (draw! d [3 1 solid] (corner-of 0.5f32) (paint 1f32))
+        (draw! d [3 1 solid] (corner-of 0.25f32) (paint 9f32)) ; behind it
+        (end-drawing! d) (finish! d)
+        (read-picture! d into 0 m)
+        (let [at (fn [x y] (.xyz (Pointer.get (.here &m) (+ x (* 8 y)))))]
+          (and (close3 (at 0 7) (vec3 1f32 0.0625f32 0f32)) (and (close3 (at 4 6) (vec3 1f32 0.5625f32 0f32)) (close3 (at 7 0) (vec3 0f32 0f32 1f32))))))))
+
+; ---- rays: a square of two triangles at z = 0, and the same again at z = -2
+(defkernel trace! [1 1 1] [scene (Ptr Scene) from Vec3 out (Ptr Float32)]
+  (do (ray-start! scene from (vec3 0f32 0f32 -1f32) 0f32 100f32 255u32 0u32)
+      (while (ray-next!) ())
+      (let [h (ray-nearest)]
+        (do (Pointer.set! out 0 (if (ray-hit) (.distance h) -1f32))
+            (Pointer.set! out 1 (cast Float32 (.instance h)))
+            (Pointer.set! out 2 (if (is-blocked scene from (vec3 0f32 0f32 -1f32) 0f32 2.5f32) 1f32 0f32))))))
+(defn test-rays []
+  (let [d (open-cpu) corners (memory! d Vec3 4) numbers (memory! d UInt32 6) out (memory! d Float32 3)
+        ray (fn [scene x z] (do (start! d) (dispatch! d trace! [1 1 1] scene (vec3 x 0f32 z) (.there &out)) (finish! d) (vec3 (Pointer.get (.here &out) 0) (Pointer.get (.here &out) 1) (Pointer.get (.here &out) 2))))]
+    (do (for [i 0 4] (Pointer.set! (.here &corners) i (vec3 (if (= (mod i 2) 0) -1f32 1f32) (if (< i 2) -1f32 1f32) 0f32)))
+        (for [i 0 6] (Pointer.set! (.here &numbers) i (cast UInt32 @(Array.nth &[0 1 2 1 3 2] i))))
+        (let [mesh (new-mesh d corners numbers true)
+              scene (new-scene d &[(Instance.init mesh (Mat4.identity) 4u32 255u32) (Instance.init mesh (Mat4.move (vec3 0f32 0f32 -2f32)) 6u32 255u32)])]
+          (and (close3 (ray scene 0.3f32 3f32) (vec3 3f32 4f32 0f32)) (and (close3 (ray scene 0.3f32 -1f32) (vec3 1f32 6f32 1f32)) (close (.x (ray scene 1.5f32 3f32)) -1f32)))))))

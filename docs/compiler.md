@@ -60,6 +60,7 @@ it.
 | `./nob.slarp check-bootstrap` | Whether the bootstrap is what the one before it makes of the source |
 | `./nob.slarp native-test` | Whether programs do the same with and without the steps of the back end that only make them better |
 | `./nob.slarp wasm-test` | Whether programs, and the front end itself, do the same as [WebAssembly](webassembly.md). It needs Node.js |
+| `./nob.slarp gpu-test` | Whether [shaders](gpu.md) do the same as the functions that they are made from, on this graphics processor and on a simulated V3D |
 | `./nob.slarp windows-test` | Whether `slarp.exe` does the same as `./slarp`, and makes itself again. It needs Wine. CI does it on Windows |
 | `./nob.slarp os-test` | Whether [SlarpOS](../slarpos) works, in the emulator. That also runs the compiler and most test programs on it |
 

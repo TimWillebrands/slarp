@@ -113,6 +113,12 @@ that is dropped: at the end of its scope, when it is replaced, or together with 
 happen for a variable that was moved, nor after `exit` or `panic`. Put the `implement` next to the `deftype`. You cannot copy a `File`, or
 a value that holds one, with `@`. [Read more](ownership.md#run-code-when-a-value-is-dropped).
 
+## Fields and operators
+
+`(.x p)` is a copy of field `x` of a struct, or of what a reference points at. The type of `p` has to be known there, so give a parameter a
+`sig`. `(implement + Vec2 Vec2.add)` makes `(+ a b)` work for a type of yours, and `(implement swizzle Vec2 Vec2.of)` makes `(.yx v)` work.
+[Read more](data-types.md#operators).
+
 ## Numbers
 
 `42` is an `Int`, `1.5` a `Float64`, `0xFF` an `Int` in hexadecimal. Pick the width with a
@@ -120,6 +126,33 @@ suffix, as in `-7i16`, `255u8`, `42u32` or `1.5f32`. Arithmetic takes two of the
 do `bit-and`, `bit-or`, `bit-xor`, `bit-shift-left` and `bit-shift-right`. `bit-not` takes one.
 Use `(+ (cast Float64 n) 0.5)` to add half to an integer.
 [All widths and conversions](numbers.md).
+
+## Shaders
+
+A function can run on the graphics processor, and still be called by the rest of the program and by a test. It has no arrays, text or
+closures there. [Read more](gpu.md).
+
+```clojure
+(include "std.slarp")
+(include "gpu/device.slarp")
+(use Gpu)
+
+(defkernel scale! [64 1 1] [xs (Ptr Float32) by Float32]     ; groups of 64 calls, and the arguments
+  (let [i (id-x)] (Pointer.set! xs i (* by (Pointer.get xs i)))))
+
+(defn main []
+  (let [device (Gpu.open) xs (memory! device Float32 640)]
+    (do (for [i 0 640] (Pointer.set! (.here &xs) i (cast Float32 i)))
+        (start! device)
+        (dispatch! device scale! [10 1 1] (.there &xs) 0.5f32)  ; ten groups
+        (finish! device)
+        (println-show (Pointer.get (.here &xs) 639))
+        0)))
+```
+
+```text
+319.5
+```
 
 ## Vectors
 

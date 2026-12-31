@@ -8,6 +8,7 @@ Every command of `slarp`, what it prints and how it exits. To try most of them o
 | `slarp com x.slarp -o x` | Makes an executable. Without `-o` it gets the name of the file without `.slarp` |
 | `slarp com x.slarp --target linux` | Makes it for [another system](#targets) |
 | `slarp com x.slarp --library` | Makes [a shared library](c.md#make-a-shared-library): a `.so`, `.dylib` or `.dll` |
+| `slarp shaders x.slarp -o folder` | Writes [the code of its shaders](#shaders), a file for each |
 | `slarp asm x.slarp` | Prints it as assembler, [to use in a program in C](c.md#use-it-from-c) |
 | `slarp ir x.slarp` | Prints [the IR](compiler.md#the-parts), the instructions that it compiles to. Without a file it reads stdin |
 | `slarp check x.slarp` | [Only looks for errors](#check), and says how to fix them. Also tries generic functions with other types |
@@ -136,6 +137,21 @@ On each system that `slarp` runs on, it can make programs for all of these:
 | `slarpos` | [SlarpOS](os.md) |
 | `pi4` | [An image](freestanding.md#an-image) of a Raspberry Pi 4 without a system |
 | `wasm` | [WebAssembly](webassembly.md) |
+
+## Shaders
+
+Each target has its own kind of [shaders](gpu.md). `--gpu` picks another one:
+
+| `--gpu` | Is | For |
+| --- | --- | --- |
+| `spirv` | SPIR-V 1.5, for Vulkan 1.3 | Linux and Windows |
+| `metal` | Text in the language of Metal 3.0 | macOS |
+| `v3d` | Instructions of the V3D 4.2 | A [Raspberry Pi 4](gpu.md#raspberry-pi-4). No target uses it yet |
+| `none` | Nothing: the shaders run on the processor | All other targets |
+
+`slarp com x.slarp --gpu v3d` puts them in the program. `slarp shaders x.slarp --gpu spirv -o folder` only writes them, in a folder that is there: `bend.comp.spv` for a kernel
+`bend`, `.vert` and `.frag` for the other two stages, and `.metal` or `.v3d` at the end for the other kinds. Without `--gpu` it takes the kind of this computer. It only
+writes the shaders that the program uses.
 
 ## Variables
 

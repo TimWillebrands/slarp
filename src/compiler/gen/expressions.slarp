@@ -1,7 +1,7 @@
 ; Code for expressions: checks types and ownership, and writes the IR.
 (defmodule Gen.Expressions
   (use Tables Output Diagnostics Broken Nodes Numbers Types Infer.Errors Infer.Expressions Instructions
-       Scope Ownership Drops Lifetimes Facts Near Arrays Data Forms Closures Instances Verdict Vectors Reach)
+       Scope Ownership Drops Lifetimes Facts Near Arrays Data Forms Closures Instances Verdict Vectors Operators Shaders Reach)
   (private check-moved gen-string gen-symbol gen-copy gen-discard gen-loop shift-count die-fixed gen-scalar-arith
            check-older)
 
@@ -18,7 +18,7 @@
                   (put \newline) v))
             (= k k-str) (gen-string n)
             (= k k-sym) (gen-symbol n (value n))
-            (= k k-list) (if (= (value n) 0) 0 (gen-list n))
+            (= k k-list) (if (= (value n) 0) 0 (do (now-at n) (gen-list n)))
             (= k k-arr) (if (= (value n) 0) (gen-empty-array n) (gen-array n (value n)))
             (= k k-ref) (gen-ref n (value n))
             (gen-copy n (value n)))))
@@ -34,6 +34,7 @@
       (do (check-room id max-strs)
           (Pointer.set! str-node id n)
           (set! str-count (+ id 1))
+          (note some-text 0 (line-of n))
           (let [v (fresh (make-type ty-ptr t-byte))]
             (do (emit "addressof @\".str") (emit-int id) (emit "\" : ptr\n")
                 v)))))
@@ -44,8 +45,8 @@
       (cond (sym-is s "true") (emit-const t-bool 1)
             (sym-is s "false") (emit-const t-bool 0)
             (>= e 0) (if (Pointer.get env-slot e) (gen-local n e) (Pointer.get env-val e))
-            (= k g-var) (do (note-global ev-read n s) (emit-load (emit-address s t) t))
-            (= k g-static) (let [v (emit-address s t)] (do (note-global ev-static n s) (reach-static v s) v))
+            (= k g-var) (do (note-global ev-read n s) (note-here a-read s) (emit-load (emit-address s t) t))
+            (= k g-static) (let [v (emit-address s t)] (do (note-global ev-static n s) (note-here a-room s) (reach-static v s) v))
             (= k g-fn) (gen-fn-value n s)
             (do (die-unknown n "unbound symbol" s to-use) 0))))
 
@@ -74,7 +75,7 @@
       (cond (and (= (kind x) k-sym)
                  (and (< e 0) (= (Pointer.get sym-kind (value x)) g-var)))
             (let [v (emit-address (value x) (make-type ty-ref (Pointer.get sym-type (value x))))]
-              (do (note-address n (value x)) (reach-anything v) v))
+              (do (note-address n (value x)) (note-here a-read (value x)) (reach-anything v) v))
             (and (>= e 0) (Pointer.get env-slot e))
             (do (check-unmoved e n)
                 (emit-ref n (Pointer.get env-val e) (Pointer.get env-type e) e))
@@ -284,6 +285,7 @@
                 (and (< e 0) (= (Pointer.get sym-kind s) g-var))
                 (do (expect v t n (next name))
                     (note-global ev-set n s)
+                    (note a-write s (line-of n))
                     (emit-store v (emit-address s t)))
                 (die-fixed n s e))
           0))))
@@ -370,11 +372,16 @@
   (sig gen-arith (Fn [Int Int Int] Int))
   (defn gen-arith [n a h]
     (do (arity n 2)
-        (let [x (gen a) y (gen (next a)) t (arithmetic-type (type-of x) (type-of y)) problem (arith-problem h t)]
-          (do (expect x t n a)
-              (expect y (if (and (is-vector t) (shift-op h)) t-int t) n (next a))
-              (when (/= (str-len problem) 0) (die-use n problem))
-              (if (is-vector t) (gen-vector-arith h t x y) (gen-scalar-arith n a h t x y))))))
+        (let [base arg-count can (has-operators) ; else these are numbers, and nothing has to keep them until there is a call
+              x (if can (push-arg (gen a) a) (gen a)) y (if can (push-arg (gen (next a)) (next a)) (gen (next a)))]
+          (if (is-for-function h (type-of x) (type-of y))
+            (gen-operator n h x y base)
+            (let [t (arithmetic-type (type-of x) (type-of y)) problem (arith-problem h t)]
+              (do (set! arg-count base)
+                  (expect x t n a)
+                  (expect y (if (and (is-vector t) (shift-op h)) t-int t) n (next a))
+                  (when (/= (str-len problem) 0) (die-use n problem))
+                  (if (is-vector t) (gen-vector-arith h t x y) (gen-scalar-arith n a h t x y))))))))
 
   ; The same for two numbers of type t.
   (sig gen-scalar-arith (Fn [Int Int Int Int Int Int] Int))
