@@ -244,8 +244,10 @@ Also without inference.
 ## call: result borrows args
 
 ```diff
--                  (when (or (borrows ret) (and noting (leads-away ret))) (absorb-argument r (Pointer.get arg-val i)))
-+                  (when (and (not (borrows ret)) (and noting (leads-away ret))) (absorb-argument r (Pointer.get arg-val i)))
+-                  (when (or (borrows ret) (and noting (leads-away ret)))
+-                    (do (set! coming-out
++                  (when (and (not (borrows ret)) (and noting (leads-away ret)))
++                    (do (set! coming-out
 ```
 
 ## C call: small integers are extended
@@ -403,8 +405,8 @@ Also without inference.
 ## aset: drop old
 
 ```diff
--(do (emit-drop p (ty-arg t)) (emit-store x p) (absorb
-+(do (emit-store x p) (absorb
+-              (emit-drop p (ty-arg t)) (emit-store x p) (absorb
++              (emit-store x p) (absorb
 ```
 
 ## set-field!: managed
@@ -423,8 +425,8 @@ Also without inference.
 ## set-field: drop old
 
 ```diff
--(do (emit-drop p ft) (emit-store x p) (absorb
-+(do (emit-store x p) (absorb
+-              (emit-drop p ft) (emit-store x p) (absorb
++              (emit-store x p) (absorb
 ```
 
 ## Pointer.get managed
