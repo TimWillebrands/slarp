@@ -8110,9 +8110,9 @@ The compiler believes what trusted code says of its own functions with `concurre
 | --- | --- |
 | `(concurrent)` | `bad top-level form` |
 | `(concurrent 1)` | `expected a name` |
-| `(concurrent (tick))` | `expected a name, or (word name ...) with lanes, looks, thread, shows, lends, keeps, writes, entry, interrupt or anywhere` |
-| `(concurrent (nope tick))` | `expected a name, or (word name ...) with lanes, looks, thread, shows, lends, keeps, writes, entry, interrupt or anywhere` |
-| `(concurrent (lanes))` | `expected a name, or (word name ...) with lanes, looks, thread, shows, lends, keeps, writes, entry, interrupt or anywhere` |
+| `(concurrent (tick))` | `expected a name, or (word name ...) with lanes, looks, thread, shows, lends, keeps, holds, writes, entry, interrupt or anywhere` |
+| `(concurrent (nope tick))` | `expected a name, or (word name ...) with lanes, looks, thread, shows, lends, keeps, holds, writes, entry, interrupt or anywhere` |
+| `(concurrent (lanes))` | `expected a name, or (word name ...) with lanes, looks, thread, shows, lends, keeps, holds, writes, entry, interrupt or anywhere` |
 | `(concurrent ())` | `expected a name` |
 | `(concurrent nope)` | `unbound symbol: nope` |
 | `(concurrent (lanes nope))` | `unbound symbol: nope` |
@@ -8217,6 +8217,98 @@ What a function of trusted code lends to an fn stays there, also in a program wi
 | `(println-show ((with box (fn [x] (let [n @x] (fn [] (+ n 1)))))))` | `what this fn gives can hold a reference: (Fn [] Int)` |
 | `(println-show &(with box (fn [x] (Maybe.Just @x))))` | accepted |
 | `(println-show (with box (fn [x] (do (Pointer.set! (Pointer.to x) 0 5) @x))))` | accepted |
+
+What puts a value away keeps it longer than anybody knows, so a function can only stay there if it captured no reference. A drop function is called where the value ends, and
+others can be in what the value refers to. And of a function that is only known by its type, every function of that type counts.
+
+```clojure
+(include "std.slarp") (include "threads.slarp")
+(defmodule Keep (concurrent Keep look (holds new) (lends with)) (deftype (Keep a) [place (Ptr a)])
+  (sig new (Fn [a] (Keep a))) (defn new [x] (let [p (Raw.new 1)] (do (Pointer.put! p 0 x) (Keep.init p)))) (sig look (Fn [(Ref (Keep a))] Int)) (defn look [k] 1)
+  (sig with (Fn [(Ref (Keep a)) (Fn [(Ref a)] b)] b)) (defn with [k f] (f (Pointer.ref @(Keep.place k)))))
+(deftype Guard [r (Ref (Array Int))]) (defn bump [g] (Array.aset! @(Guard.r g) 0 1)) (implement drop Guard bump) (deftype Job [f (Fn [] Unit)]) (deftype Each [f (Fn [(Ref Int)] Unit)]) (defn call [f] (f)) (sig run (Fn [(Ref (Fn [] Int))] Int)) (defn run [f] (f)) (sig both (Fn [(Ref (Array Int)) (Ref (Array Int))] Unit)) (defn both [xs ys] (Lanes.split! xs 1 (fn [part i] (Array.aset! part 0 (Array.length ys))))) (defn with-it [k f] (Keep.with k f)) (sig each-of (Fn [(Ref (Array (Fn [(Fn [(Ref (Array Int)) (Ref (Array Int))] Unit)] Unit)))] Unit)) (defn each-of [fs] (Array.each fs (fn [f] (let [g @f] (g both))))) (sig go (Fn [(Ref (Array Int)) (Ref (Shared.Shared (Array Int)))] Int)) (defn main [] (go &[1 2 3] &(Shared.new [1]))) (defn go [xs s] (do ___ 0))
+```
+
+| Program | Error |
+| --- | --- |
+| `(let [own [1] k (Keep.new (fn [] (Array.length &own)))] ())` | accepted |
+| `(let [own [1] r &own k (Keep.new (fn [] (Array.length r)))] ())` | `a function that captured a reference cannot stay here: (Ref (Array Int))` |
+| `(let [k (Keep.new (fn [] (Array.length xs)))] ())` | `a function that captured a reference cannot stay here: (Ref (Array Int))` |
+| `(let [k (Keep.new [(fn [] (Array.length xs))])] ())` | `a function that captured a reference cannot stay here: (Ref (Array Int))` |
+| `(let [n (call (fn [] (Array.length xs))) k (Keep.new [(fn [] 5)])] ())` | accepted |
+| `(let [n (call (fn [] (Array.length xs))) k (Keep.new (fn [] n))] ())` | accepted |
+| `(let [p (the (Ptr Int) (Raw.new 1)) k (Keep.new (fn [] (Pointer.get p 0)))] ())` | accepted |
+| `(let [p (Array.unsafe-raw xs) k (Keep.new (fn [] (Pointer.get p 0)))] ())` | accepted |
+| `(Lanes.each 3 (fn [i] (let [g (Guard.init xs)] ())))` | `data race: g is shared, and written here` |
+| `(Lanes.each 3 (fn [i] (let [own [i] g (Guard.init &own)] ())))` | accepted |
+| `(Lanes.each 3 (fn [i] (let [own [i] g (Guard.init xs) h (Guard.init &own)] ())))` | `data race: g is shared, and written here` |
+| `(let [g (Guard.init xs)] ())` | accepted |
+| `(Lanes.each 3 (fn [i] (let [g (Guard.init xs) f (fn [] (let [h &g] 1))] ())))` | `data race: g is shared, and written here` |
+| `(Lanes.each 3 (fn [i] (let [own [i] g (Guard.init &own) f (fn [] (let [h &g] 1))] ())))` | accepted |
+| `(Lanes.each 3 (fn [i] (let [gs [(Guard.init xs)]] (set! gs []))))` | `data race: g is shared, and written here` |
+| `(Lanes.each 3 (fn [i] (let [own [i] gs [(Guard.init &own)]] (set! gs []))))` | accepted |
+| `(Shared.with s (fn [x] (let [g (Guard.init x)] ())))` | `data race: g is shared, and written here` |
+| `(Shared.with s (fn [x] (let [own @x g (Guard.init &own)] ())))` | accepted |
+| `(Shared.with s (fn [x] (let [f (if (= (Array.length x) 0) (fn [g] ()) (fn [g] (g x)))] (f (fn [y] (Array.aset! y 0 4))))))` | `data race: x is shared, and written here` |
+| `(Shared.with s (fn [x] (let [f (if (= (Array.length x) 0) (fn [g] ()) (fn [g] (g xs)))] (f (fn [y] (Array.aset! y 0 4))))))` | accepted |
+| `(let [ys xs f (if (= (Array.length xs) 0) (fn [g] ()) (fn [g] (g xs ys)))] (f both))` | `data race: what is split here is used in another way too` |
+| `(let [own [1] ys &own f (if (= (Array.length xs) 0) (fn [g] ()) (fn [g] (g xs ys)))] (f both))` | accepted |
+| `(let [ys xs] (do (each-of &[(fn [g] ())]) (each-of &[(fn [g] (g xs ys))])))` | `data race: what is split here is used in another way too` |
+| `(let [own [1] ys &own] (do (each-of &[(fn [g] ())]) (each-of &[(fn [g] (g xs ys))])))` | accepted |
+| `(let [own [1] f (Shared.new (fn [] (do (Array.aset! &own 0 1) 1)))] (println-show (Shared.with &f run)))` | `data race: own is shared, and written here` |
+| `(let [own [1] f (Shared.new (fn [] (Array.length &own)))] (println-show (Shared.with &f run)))` | accepted |
+| `(let [own [1] job (Job.init (fn [] (Array.aset! &own 0 1))) r &job] (Lanes.each 3 (fn [i] (let [f (Job.f r)] (f)))))` | `data race: own is shared, and written here` |
+| `(let [job (Each.init (fn [y] (Array.aset! xs 0 1))) r &job] (Lanes.each 3 (fn [i] (let [k (Keep.new 1)] (Keep.with &k @(Each.f r))))))` | `data race: xs is shared, and written here` |
+| `(let [job (Each.init (fn [y] ())) r &job] (Lanes.each 3 (fn [i] (let [k (Keep.new 1)] (Keep.with &k @(Each.f r))))))` | accepted |
+| `(let [own [1] job (Job.init (fn [] (Array.aset! &own 0 1)))] (let [f (Job.f &job)] (f)))` | accepted |
+| `(Lanes.each 3 (fn [i] (let [own [i] job (Job.init (fn [] (Array.aset! &own 0 1))) f (Job.f &job)] (f))))` | accepted |
+| `(let [c (Channel.new 2) mine (Channel.share &c) own [1]] (do (Channel.send! &c (fn [] (do (Array.aset! &own 0 1) 1))) (println-show (Thread.join (Thread.spawn (fn [] (match (Channel.receive! &mine) (Maybe.Just job) (job) (Maybe.Nothing) 0)))))))` | accepted |
+| `(let [c (Channel.new 8) m &c own [1]] (do (Channel.send! m (fn [] (Array.aset! &own 0 1))) (Lanes.each 3 (fn [i] (match (Channel.poll! m) (Maybe.Just job) (job) (Maybe.Nothing) ())))))` | accepted |
+| `(let [k (Keep.new [1 2]) r &k] (Keep.with r (fn [x] (Lanes.split! x 1 (fn [part i] (Array.aset! part 0 (Keep.look r)))))))` | `data race: what is split here is used in another way too` |
+| `(let [k (Keep.new [1 2]) r &k] (Keep.with r (fn [x] (let [n (Keep.look r)] (Lanes.split! x 1 (fn [part i] (Array.aset! part 0 n)))))))` | accepted |
+| `(let [k (Keep.new [1 2]) r &k other (Keep.new 1) q &other] (Keep.with r (fn [x] (Lanes.split! x 1 (fn [part i] (Array.aset! part 0 (Keep.look q)))))))` | accepted |
+| `(let [k (Keep.new [1 2]) r &k] (with-it r (fn [x] (Lanes.split! x 1 (fn [part i] (Array.aset! part 0 (Keep.look r)))))))` | `data race: what is split here is used in another way too` |
+| `(let [k (Keep.new [1 2]) r &k other (Keep.new 1) q &other] (with-it r (fn [x] (Lanes.split! x 1 (fn [part i] (Array.aset! part 0 (Keep.look q)))))))` | accepted |
+
+The type of a function says where its result can point, and the callers count on that. A thread cannot make a pointer of a number, as nobody knows who else is there.
+
+```clojure
+(include "std.slarp") (include "threads.slarp")
+(deftype Count [n Int]) (deftype Open [p (Ptr Int)]) (deftype Way (To [(Ptr Int)]) Nowhere) (def place (static Int 1)) (concurrent Open Way place) (defn main [] 0) ___
+```
+
+| Program | Error |
+| --- | --- |
+| `(sig f (Fn [(Ref (Array Int))] (Ref Count))) (defn f [xs] (Pointer.ref (Pointer.at Count (Pointer.address (Array.unsafe-raw xs)))))` | `the type of this function hides that the result points into xs` |
+| `(sig f (Fn [(Ref (Array Int))] (Ref Int))) (defn f [xs] (Pointer.ref (Array.unsafe-raw xs)))` | accepted |
+| `(sig f (Fn [(Ref (Array Int))] (Ptr Count))) (defn f [xs] (Pointer.at Count (Pointer.address (Array.unsafe-raw xs))))` | accepted |
+| `(sig f (Fn [(Ref (Array Int)) (Ref Count)] (Ref Count))) (defn f [xs c] c)` | accepted |
+| `(sig f (Fn [(Ref (Array Int)) (Ref Count)] (Ref Count))) (defn f [xs c] (if (= (Array.length xs) 0) c (Pointer.ref (Pointer.at Count (Pointer.address (Array.unsafe-raw xs))))))` | `the type of this function hides that the result points into xs` |
+| `(sig f (Fn [(Ref (Array Int))] (Ref Count))) (defn f [xs] (Pointer.ref (Pointer.at Count (Pointer.address (Array.unsafe-raw xs))))) (concurrent f)` | accepted |
+| `(defn f [] (let [own [1] g (the (Fn [] (Ref Count)) (fn [] (Pointer.ref (Pointer.at Count (Pointer.address (Array.unsafe-raw &own))))))] (print-int @(Count.n (g)))))` | `the type of this function hides that the result points into own` |
+| `(defn f [] (Pointer.get (Pointer.at Int 4096) 0)) (concurrent (entry f))` | `not known to be safe on several threads: Pointer.at` |
+| `(defn f [] (Pointer.get (Pointer.at Int 4096) 0)) (concurrent (interrupt f))` | `not known to be safe on several threads: Pointer.at` |
+| `(defn f [] (Pointer.get (Pointer.at Int 4096) 0))` | accepted |
+| `(defn f [] (Lanes.each 3 (fn [i] (print-int (Pointer.get (Pointer.at Int 4096) i)))))` | accepted |
+| `(defn f [] (Pointer.null? (Pointer.at Int 0))) (concurrent (entry f))` | accepted |
+| `(sig f (Fn [(Ptr Byte)] Int)) (defn f [p] (Pointer.get (Pointer.at Int (Pointer.address p)) 0)) (concurrent (entry f))` | accepted |
+| `(sig mine (Fn [(Ref (Channel.Channel Int))] (Channel.Channel Int))) (defn mine [c] (Channel.share c)) (sig f (Fn [(Ref (Channel.Channel Int))] Unit)) (defn f [c] (Lanes.each 3 (fn [i] (let [d (mine c)] ()))))` | accepted |
+| `(sig copy (Fn [(Ref Open)] Open)) (defn copy [o] @o) (sig f (Fn [(Ref Open)] Unit)) (defn f [o] (Lanes.each 3 (fn [i] (let [q (copy o)] ()))))` | accepted |
+| `(sig copy (Fn [(Ref Open)] Open)) (defn copy [o] @o) (sig f (Fn [(Ref Open)] Unit)) (defn f [o] (Lanes.each 3 (fn [i] (let [q (copy o)] (Pointer.set! @(Open.p &q) 0 1)))))` | `data race: others can use this memory, and it is written here` |
+| `(sig copy (Fn [(Ref Open)] (Ptr Int))) (defn copy [o] @(Open.p o)) (sig f (Fn [(Ref Open)] Unit)) (defn f [o] (Lanes.each 3 (fn [i] (let [q (copy o)] ()))))` | `data race: this gives a pointer to memory that others can use` |
+| `(sig get (Fn [] Open)) (defn get [] (Open.init place)) (defn f [] (Lanes.each 3 (fn [i] (let [q (get)] (Pointer.set! @(Open.p &q) 0 1)))))` | `data race: others can use this memory, and it is written here` |
+| `(sig get (Fn [] Open)) (defn get [] (Open.init place)) (defn f [] (Lanes.each 3 (fn [i] (let [q (get)] ()))))` | accepted |
+| `(sig get (Fn [] Way)) (defn get [] (Way.To place)) (defn f [] (Lanes.each 3 (fn [i] (match (get) (Way.To p) (Pointer.set! p 0 1) (Way.Nowhere) ()))))` | `data race: others can use this memory, and it is written here` |
+| `(sig get (Fn [] Way)) (defn get [] (Way.To place)) (defn f [] (Lanes.each 3 (fn [i] (let [q (get)] (match-ref &q (Way.To p) (Pointer.set! @p 0 1) (Way.Nowhere) ())))))` | `data race: others can use this memory, and it is written here` |
+| `(sig get (Fn [] Way)) (defn get [] (Way.To place)) (defn f [] (Lanes.each 3 (fn [i] (match (get) (Way.To p) () (Way.Nowhere) ()))))` | accepted |
+| `(defn f [] (Lanes.each 3 (fn [i] (do (Pointer.add-relaxed! place i) ()))))` | accepted |
+| `(defn f [] (Lanes.each 3 (fn [i] (Pointer.store-release! (Pointer.add place 0) i))))` | accepted |
+| `(defn f [] (do (Pointer.swap-acquire! place 1) ())) (concurrent (interrupt f))` | accepted |
+| `(defn f [] (Lanes.each 3 (fn [i] (Pointer.set! place 0 i))))` | `data race: others can use this memory, and it is written here` |
+| `(sig put (Fn [(Ptr Int) Int] Unit)) (defn put [p i] (Pointer.store-release! p i)) (defn f [] (Lanes.each 3 (fn [i] (put place i))))` | `data race: others can use this memory, and it is written here` |
+| `(def other (static Int 1)) (defn f [] (Lanes.each 3 (fn [i] (Pointer.store-release! other i))))` | `data race: others can use this memory, and it is written here` |
+| `(def other (static Int 1)) (sig f (Fn [Bool] Unit)) (defn f [b] (Lanes.each 3 (fn [i] (Pointer.store-release! (if b place other) i))))` | `data race: others can use this memory, and it is written here` |
+| `(sig f (Fn [] (Ptr Int))) (defn f [] place) (defn g [] (Lanes.each 3 (fn [i] (let [p (f)] ()))))` | `data race: this gives a pointer to memory that others can use` |
 
 The message says where it is written, and what the lane got it from.
 
@@ -8342,10 +8434,11 @@ An interrupt comes in the middle of anything, also of a lock that someone has.
 ```
 
 ```text
-x.slarp:5: error: data race: others can use this memory, and it is written here
-  in: (Pointer.add-relaxed! ticks 1)
+x.slarp:4: error: an interrupt cannot wait: c-write
+  in: (println "tick")
+  at std/core.slarp:58: (c-write fd (Pointer.add ...) (- ...)), in write-bytes
   an interrupt can call tick, as it says itself
-  fix: give each thread memory of its own, or say (concurrent NAME) of the function if it takes care of this
+  fix: put what is to be done in a Ring or an AtomicInt, and do it elsewhere
 ```
 
 The compiler does not know a function of C, or what an instruction does.

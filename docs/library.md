@@ -513,6 +513,7 @@ The [memory order](concurrency.md#atomics) is in the name. An `AtomicBool` has t
 | `Raw.Mutex.lock` `Raw.Mutex.unlock` `Raw.Mutex.hold` `Raw.Mutex.give-back` | A lock of one `UInt32`. `hold` gives a value that gives the lock back when it is dropped |
 | `Raw.Event.turn` `Raw.Event.sleepers` `Raw.Event.begin` `Raw.Event.sleep` `Raw.Event.end` `Raw.Event.tell` `Raw.Event.tell-all` | Sleep until something changes, without missing it |
 | `Raw.Queue.new` `Raw.Queue.claim` `Raw.Queue.push` `Raw.Queue.pop` `Raw.Queue.share` `Raw.Queue.end` | The queue in a `Channel` and a `Ring` |
+| `Raw.Queue.close` `Raw.Queue.is-closed` `Raw.Queue.is-done` | Nothing can come in any more, whether that is so, and whether all that came in is out again |
 
 ## Files and programs for safe code
 

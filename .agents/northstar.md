@@ -41,16 +41,17 @@ The console tests the rest of the system. It needs an app that starts another, p
   in a restart, with a kernel that an agent can reach.
 - **Agents.** An agent is a user of the desktop, and the person there sees what it does and can pause it. That is an agreement and not a lock: whoever
   has the key can do everything. A permission for each agent is an open question.
-- **More cores.** One first. Later a loop on each, with one lock around the kernel.
+- **More cores.** A loop on each, and one lock around the kernel. That lock is a value that owns all data of the kernel, so the compiler refuses
+  code that uses it without the lock.
 
 ## How sure is it
 
 | | |
 | --- | --- |
-| Works in the emulator, in `slarpos/` | The loop, turns and ranks, faults, page tables, permissions, messages, apps as files, a screen, a shell, the compiler on top of it, a desktop for a person and agents |
-| Only on paper | Shared memory: rings, and lists for a renderer that is an app. More cores |
+| Works in the emulator, in `slarpos/` | The loop on four cores, turns and ranks, faults, page tables, permissions, messages, shared memory with a ring in it, apps as files, a screen, a shell, the compiler on top of it, a desktop for a person and agents |
+| Only on paper | A driver that uses such a ring, and lists for a renderer that is an app |
 | Worked on a real Pi 4, tried by hand with a kernel that LLVM made | The network, compiling and running there, another kernel in place of this one, a picture on a screen |
-| Not tried on a real Pi | The kernel from Slarp's own back end, and the desktop. They run in the emulator |
+| Not tried on a real Pi | More than one core, the kernel from Slarp's own back end, and the desktop. They run in the emulator |
 | Never measured | The times in the design, on a real Pi |
 | Open | `docs/os.md#open-questions` |
 

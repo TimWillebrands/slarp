@@ -215,7 +215,7 @@ the C functions that it calls.
 ## Threads
 
 The check for [data races](concurrency.md) runs last, on the functions as they are in the program, each instance of a generic one apart. It is skipped if
-nothing in the program is `concurrent` in a way that begins a thread or lends something to an `fn`. It has two parts:
+nothing in the program is `concurrent` in a way that begins a thread, lends something to an `fn` or holds one. It has two parts:
 
 - **What a function does.** While the code is made, `Gen.Reach` notes for every function and every `fn` what it writes, which globals it uses and what it calls. For
   every value it knows what that can *reach*: the place of an input, what that input points to, what is inside that, or memory of the whole program. An input is a capture or a
@@ -226,6 +226,14 @@ nothing in the program is `concurrent` in a way that begins a thread or lends so
 
 What goes to a thread is also checked by its type, in `find-uncrossed`: a raw pointer, a reference that would live on, and a type with a drop function cannot go, unless the type says
 that it is `concurrent`. The type of a function does not show what a closure captured, so `Races` looks at which closures the program makes, and what each of them captured.
+It finds more of those while it walks, so it walks again until nothing is added.
+
+Three things are easy to forget there, and have their own events in `Gen.Reach`:
+
+- **A drop runs code.** At the end of a scope, and at each `set!`, the drop function of the value can use what that value refers to. So what the dropped values can reach is noted as well.
+- **A raw pointer hides where it came from.** What is read through one counts as memory that others can have. `Pointer.at` of a number is noted apart, for threads and interrupts.
+- **A type can hide a reference.** The rules for [borrows](ownership.md) read types. If a function gives something that points into an input, and its type does not say so, that is an error, but only in a program that this
+  check runs for.
 
 `Expand.Survey` reads `(concurrent ...)`, and keeps it with the name: `as-lanes` and the others in `Expand.State`. `Races` believes it and does not look into such a function, except for `entry` and
 `interrupt`. [`tests/orders.slarp`](../tests/orders.slarp) tests the functions of the library that are believed.

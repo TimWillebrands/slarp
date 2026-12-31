@@ -75,7 +75,7 @@ it: nothing drops it, and nothing stops you from taking it out twice. These form
 | --- | --- |
 | `(Pointer.put! p i x)` | Moves `x` to element `i`. What was there is not dropped |
 | `(Pointer.take p i)` | Moves element `i` out. Nothing is there from then on, although its bytes stay |
-| `(Pointer.ref p)` | A `(Ref T)` to what is there. It has to stay there as long as you use the reference: the compiler cannot check that |
+| `(Pointer.ref p)` | A `(Ref T)` to what is there. It has to stay there as long as you use the reference: the compiler cannot check that. A function cannot give such a reference if its type [hides where it points](errors.md#threads-and-lanes) |
 | `(Array.part &xs from n)` | A `(Ref (Array T))` to `n` elements of an array, without a copy. The compiler checks this one: it is a borrow of `xs`, and a range outside the array stops the program |
 
 ```clojure

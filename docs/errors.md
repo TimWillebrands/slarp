@@ -232,10 +232,12 @@ that function, and below it which calls lead there and where the lanes or the th
 | `data race: this gives a pointer to memory that others can use` | A function that a lane calls gives a raw pointer into something shared, and nobody knows what happens with that | Use it where it is, or say `(concurrent f)` of the function |
 | `data race: what is split here is used in another way too` | An array goes to `Lanes.split!`, and its `fn` captures the same array, or it is split twice in one call | Use only the part that the `fn` gets. Of a struct, take the other field out before: `(let [ys (Name.ys &x)] ...)` |
 | `cannot go to another thread` | A raw pointer, a reference that a thread would keep, or a type with a drop function of its own | Move the value itself or a copy. For your own type, `(concurrent T)` says that it can |
-| `not known to be safe on several threads` | A lane or a thread calls a C function, runs `asm` or `Pointer.call`, or uses an allocator of your own | `(concurrent f)`, if several threads can do that at once |
+| `not known to be safe on several threads` | A lane or a thread calls a C function, runs `asm` or `Pointer.call`, or uses an allocator of your own. Or a thread makes a pointer of a number with `Pointer.at` | `(concurrent f)` of the function that does it, if several threads can do that at once |
 | `an interrupt cannot wait` | Something that an `(interrupt f)` calls can wait for a lock, print, or make or free memory | Put what is to be done in a `Ring` or an `AtomicInt`, and do it elsewhere |
+| `a function that captured a reference cannot stay here` | An `fn` goes into a `Cell`, a `List` or something else that [`holds`](concurrency.md#what-the-compiler-believes) it, and nobody knows for how long | Let the `fn` capture the value itself, or a copy: `@x` |
+| `the type of this function hides that the result points into` | It gives a reference that it made with `Pointer.ref`, of something that its type does not name. So whoever calls it cannot see what must stay | Let it take an `fn`, and call that with the reference |
 | `what this fn gives can hold a reference` | The `fn` that `Lock.with!` or `Shared.with` calls gives a reference to what is inside, or a value that can hold one | Give a copy: `@x` |
-| `expected a name, or (word name ...) with lanes, looks, thread, shows, lends, keeps, writes, entry, interrupt or anywhere` | Something else in `(concurrent ...)` | [What the compiler believes](concurrency.md#what-the-compiler-believes) lists the words |
+| `expected a name, or (word name ...) with lanes, looks, thread, shows, lends, keeps, holds, writes, entry, interrupt or anywhere` | Something else in `(concurrent ...)` | [What the compiler believes](concurrency.md#what-the-compiler-believes) lists the words |
 
 ## Names and forms
 

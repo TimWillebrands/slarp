@@ -6003,8 +6003,29 @@ Also without inference.
 ## race: asm and Pointer.call
 
 ```diff
--(= k ev-raw) (when lane
-+(= k ev-raw) (when false
+-(= k ev-raw) (when (if (= a 1) apart lane)
++(= k ev-raw) (when (if (= a 1) apart false)
+```
+
+## race: a thread makes a pointer of a number
+
+```diff
+-(= k ev-raw) (when (if (= a 1) apart lane)
++(= k ev-raw) (when (if (= a 1) false lane)
+```
+
+## race: lanes can make a pointer of a number
+
+```diff
+-(= k ev-raw) (when (if (= a 1) apart lane)
++(= k ev-raw) (when lane
+```
+
+## race: a null pointer is no number
+
+```diff
+-(do (when (not (and (= (kind (next a)) k-int) (= (value (next a)) 0))) (note-raw n 1))
++(do (note-raw n 1)
 ```
 
 ## race: a pointer to memory of the program is given
@@ -6047,14 +6068,56 @@ Also without inference.
 ## race: a drop function runs in a lane
 
 ```diff
--(when lane (do (set! drop-walk
-+(when false (do (set! drop-walk
+-(when (or lane held) (do (set! drop-walk
++(when held (do (set! drop-walk
+```
+
+## race: a drop function runs where others look
+
+```diff
+-(when (or lane held) (do (set! drop-walk
++(when lane (do (set! drop-walk
+```
+
+## race: what a drop function refers to is shared
+
+```diff
+-(drop-in a e (if held not-inside its-own))
++(drop-in a e its-own)
+```
+
+## race: what a drop function refers to can be its own
+
+```diff
+-(drop-in a e (if held not-inside its-own))
++(drop-in a e not-inside)
+```
+
+## race: a local that is dropped
+
+```diff
+-(set! drop-reach (bit-or (Pointer.get env-reach env-count) (Pointer.get env-inside env-count)))
++(set! drop-reach 0)
+```
+
+## race: a local that gets another value
+
+```diff
+-(set! drop-reach (bit-or (Pointer.get env-reach e) (Pointer.get env-inside e)))
++()
+```
+
+## race: each drop of one type counts
+
+```diff
+-(if (< e 0) (note ev-drop 0 t drop-reach) (Pointer.set! event-b e (bit-or (Pointer.get event-b e) drop-reach)))
++(when (< e 0) (note ev-drop 0 t drop-reach))
 ```
 
 ## race: a drop function of what is in an array
 
 ```diff
--(= (ty-kind t) ty-array) (do (Pointer.set! drop-seen t drop-walk) (drop-in (ty-arg t) e))
+-(= (ty-kind t) ty-array) (do (Pointer.set! drop-seen t drop-walk) (drop-in (ty-arg t) e lent))
 +(= (ty-kind t) ty-array) ()
 ```
 
@@ -6152,8 +6215,50 @@ Also without inference.
 ## race: lanes share what the fn captured
 
 ```diff
--(if on-lanes (all-shared l) l)
-+l
+-on-lanes (all-shared l) l) t e later
++l) t e later
+```
+
+## race: lanes share what any fn captured
+
+```diff
+-(if (or on-lanes (is-held g)) others nobody)
++(if (is-held g) others nobody)
+```
+
+## race: any fn out of shared memory
+
+```diff
+-(if (or on-lanes (is-held g)) others nobody)
++(if on-lanes others nobody)
+```
+
+## race: the fn is lent what it can reach already
+
+```diff
+-(set! lent-tangle (tangle-lent e g))
++()
+```
+
+## race: the fn is lent what it captured itself
+
+```diff
+-(when (or (meets a (+ c i)) (meets (+ c i) a)) (set! set
++(when false (set! set
+```
+
+## race: a fn from elsewhere is lent what it can reach
+
+```diff
+-(when (or (meets a g) (meets g a)) (set! set -1))
++()
+```
+
+## race: only what leads there is lent
+
+```diff
+-(when (or (meets a (+ c i)) (meets (+ c i) a)) (set! set
++(when true (set! set
 ```
 
 ## race: a thread is apart from who started it
@@ -6236,23 +6341,28 @@ Also without inference.
 ## race: a pointer has no owner
 
 ```diff
--(= (ty-kind t) ty-ptr) t
--          (is-ref t)
+-(= (ty-kind t) ty-ptr) (if (= away to-stay) -1 t)
 +(= (ty-kind t) ty-ptr) -1
-+          (is-ref t)
+```
+
+## race: a pointer can stay on its thread
+
+```diff
+-(= (ty-kind t) ty-ptr) (if (= away to-stay) -1 t)
++(= (ty-kind t) ty-ptr) t
 ```
 
 ## race: a reference does not outlive its value
 
 ```diff
--(is-ref t) (if away t
+-(is-ref t) (if (/= away for-lanes) t
 +(is-ref t) (if false t
 ```
 
 ## race: a drop function cannot cross
 
 ```diff
--(if (and (not shared) (has-drop t))
+-(if (and (and (not shared) (has-drop t)) (/= away to-stay))
 +(if false
 ```
 
@@ -6287,15 +6397,15 @@ Also without inference.
 ## race: a function that comes out of an array
 
 ```diff
--(= l nobody) (enter-any t e first n lent flags)
+-(= l nobody) (enter-any t e first n lent flags false)
 +(= l nobody) ()
 ```
 
 ## race: one that came from elsewhere shares what it has
 
 ```diff
--(enter-lambda (if (= (bit-and flags in-lane) 0) l (all-shared l))
-+(enter-lambda (if true l (all-shared l))
+-(call-list (if (and (= l nobody) (is-held first)) others l)
++(call-list l
 ```
 
 ## race: where a reference points
@@ -6336,15 +6446,17 @@ Also without inference.
 ## race: the address of a pointer is the same memory
 
 ```diff
--(if (and (= (kind (next a)) k-list) (node-is (value (next a)) "Pointer.address")) (reach-as v i) (reach-anything v))
-+(reach-anything v)
+-(reach-as v i)
+-            (do (when
++(do (reach-anything v))
++            (do (when
 ```
 
 ## race: an address can be any memory
 
 ```diff
--(if (and (= (kind (next a)) k-list) (node-is (value (next a)) "Pointer.address")) (reach-as v i) (reach-anything v))
-+()
+-(note-raw n 1)) (reach-anything v))
++(note-raw n 1)))
 ```
 
 ## race: which function an if gives
@@ -6424,8 +6536,8 @@ Also without inference.
 ## race: what is lent stays there, also without threads
 
 ```diff
--(+ as-lends (+ as-entry as-interrupt))
-+(+ as-entry as-interrupt)
+-(+ (+ as-lends as-holds) (+ as-entry as-interrupt))
++(+ as-holds (+ as-entry as-interrupt))
 ```
 
 ## race: who lends can write
@@ -6501,13 +6613,113 @@ Also without inference.
 ## race: an atomic writes too
 
 ```diff
--(when (writes (operation m)) (note-write n p))
+-(when (writes (operation m)) (note-atomic n p))
 +()
 ```
 
 ## race: an atomic load writes nothing
 
 ```diff
--(when (writes (operation m)) (note-write n p))
-+(note-write n p)
+-(when (writes (operation m)) (note-atomic n p))
++(note-atomic n p)
+```
+
+## race: a fn in an array captured the same memory twice
+
+```diff
+-(push code) (push 0) (push (Pointer.get maker-tangled k))
++(push code) (push 0) (push 0)
+```
+
+## race: a fn that is made after it is used
+
+```diff
+-(while (and grew (= broken-count 0)) (do (begin-again) (walk-all)))
++()
+```
+
+## race: what stays holds no reference
+
+```diff
+-(when (and (/= (bit-and how as-holds) 0) (not (is-ref t))) (check-held e g s))
++()
+```
+
+## race: what borrows nothing can stay
+
+```diff
+-t (if free -1 (uncrossed g to-stay))]
++t (uncrossed g to-stay)]
+```
+
+## race: a function hides where its result points
+
+```diff
+-(= k ev-hides) (die-hides e a)
++(= k ev-hides) ()
+```
+
+## race: a closure hides that its result is its own
+
+```diff
+-(cond (< i (Pointer.get body-caps b)) (input-bit i at-place)
++(cond (< i (Pointer.get body-caps b)) 0
+```
+
+## race: a type that fits hides nothing
+
+```diff
+-(and (is-ref x) (not (points-into t (ty-arg x)))) (input-bit i at-target)
++(is-ref x) (input-bit i at-target)
+```
+
+## race: a function can give a channel
+
+```diff
+-(is-naked (type-of v)))
+-              (note ev-gives
++true)
++              (note ev-gives
+```
+
+## race: what comes out of a channel is not the channel
+
+```diff
+-(set! coming-out (comes-out s ret (type-of (Pointer.get arg-val i))))
++()
+```
+
+## race: an atomic can write to a static for threads
+
+```diff
+-(if (= (Pointer.get ns-concurrent s) 0) (reach-anything v) (widen-reach v (for-atomics) of-program))
++(reach-anything v)
+```
+
+## race: an atomic cannot write to another static
+
+```diff
+-(if (= (Pointer.get ns-concurrent s) 0) (reach-anything v) (widen-reach v (for-atomics) of-program))
++(widen-reach v (for-atomics) of-program)
+```
+
+## race: only an atomic writes to a static for threads
+
+```diff
+-(note ev-write n (settled (Pointer.get val-reach p)) 0)
++(note ev-write n (Pointer.get val-reach p) 0)
+```
+
+## race: a static for threads that goes to a function
+
+```diff
+-(Pointer.set! goes-reach g (settled (Pointer.get val-reach v)))
++(Pointer.set! goes-reach g (Pointer.get val-reach v))
+```
+
+## race: an atomic that can also be somewhere else
+
+```diff
+-(/= (Pointer.get val-reach p) (for-atomics))
++(= (bit-and (Pointer.get val-reach p) (for-atomics)) 0)
 ```

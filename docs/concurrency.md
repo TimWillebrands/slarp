@@ -322,12 +322,13 @@ x.slarp:4: error: an interrupt cannot wait: c-write
 | --- | --- |
 | `f` | Any thread can call this function, or C function. It does not look inside |
 | `T` | A value of this type can go to another thread, and be used by several. Its type parameters are still checked |
-| `counts` | Any thread can use this `static`. Use only atomics on it |
+| `counts` | Any thread can use this `static`, and write there with an [atomic](memory.md#atomics). Another write is an error. Read it with an atomic too: the compiler does not look at that |
 | `(writes f)` | As `f`, and it writes to what its first pointer points to. So a lane can only give it memory of its own |
 | `(looks f)` | It starts lanes, and gives its `fn` references that can only be read |
 | `(lanes f)` | It starts lanes, and gives its `fn` a part that is for that lane |
 | `(thread f)` | It starts a thread that lives on. What the `fn` captures moves there |
 | `(keeps f)` | It keeps what it gets for another thread, as `Channel.send!` does |
+| `(holds f)` | It puts away what it gets, for this thread, as `List.push!` does. So an `fn` that captured a reference cannot go there, also in a program without threads |
 | `(shows f)` | It gives its `fn` a reference that several threads can have: only to read, and it cannot leave |
 | `(lends f)` | It gives its `fn` a reference for now, as `Lock.with!` does. That cannot leave, also in a program without threads |
 | `(anywhere f)` | As `f`, and also in an interrupt: it never waits and never allocates |
@@ -341,7 +342,8 @@ This is what makes [`std/threads.slarp`](../std/threads.slarp) small enough to r
 checks everything that is built on it.
 
 Trusted code that uses raw pointers in a lane is checked as well. It can write through a pointer to memory of its own, and not to memory that others can have.
-A pointer that it gets from a number, as `Pointer.at` does, is not followed: that remains up to you.
+A `Pointer.at` of a number is not followed, since nobody knows what is there. So a thread, an `entry` and an `interrupt` cannot do that, unless the function around it says that it is `concurrent`.
+In lanes it remains up to you.
 
 ## Game state
 
