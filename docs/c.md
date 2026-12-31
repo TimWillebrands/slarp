@@ -118,6 +118,36 @@ You can make each of them on any system, without another compiler, linker or SDK
   the C library that is part of Windows since version 10.
 - Slarp signs a `.dylib`, which is enough for a Mac to load it. To give it to others, sign it again with `codesign` and your own certificate.
 
+### Load a part when you need it
+
+A part of a program can be a library that loads the first time that you call it. The compiler compiles it by itself, so a program can be
+larger than what fits in the tables of the compiler. It also starts without a part that this computer does not have or cannot run.
+[`modules/exec.slarp`](../modules/exec.slarp) does this on macOS, Linux and Windows. Write one list of the functions, as a macro in a file of its own:
+
+```sh
+$ cat counter-list.slarp
+(defmacro counter-list [how] `(%how Counter "counter" (add [Int] Int) (total [] Int)))
+$ cat counter.slarp
+(include "std.slarp") (include "exec.slarp") (include "counter-list.slarp")
+(defmodule Counter (def n 0) (defn add [k] (do (set! n (+ n k)) n)) (defn total [] n))
+(counter-list Exec.provide)
+$ cat main.slarp
+(include "std.slarp") (include "exec.slarp") (include "counter-list.slarp")
+(counter-list Exec.lazy)
+(defn main [] (do (Counter.add 5) (print-int (Counter.total)) (println "") 0))
+$ slarp com counter.slarp --library && slarp main.slarp
+5
+```
+
+- `Exec.provide` exports the functions, and `Exec.lazy` defines functions with the same names that call those. `"counter"` is the name of the library
+  without its ending.
+- `(Exec.from! "lib/")` says in which folder the libraries are. Without it, that is the folder that the program works in.
+- `(Counter.can-load)` loads the library now, and is `false` if that fails. A call of another function stops the program then.
+- The types in the list are those of [the table above](#call-a-c-function), without references as a result. Slarp checks them against the functions in the library.
+- The program refuses a library that was made from another list. It does not notice when a struct has changed that a pointer or reference points to: compile
+  both again.
+- The library has [its own globals](#make-a-shared-library), also of a module that both include.
+
 ### Use it from C
 
 To link your functions into a C program, let Slarp print them as assembler, and give that to the C compiler:

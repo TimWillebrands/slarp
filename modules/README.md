@@ -33,6 +33,7 @@ Comments in the file explain its functions. `./slarp look modules/json.slarp 'Js
 | [`music.slarp`](music.md) | `Music` | Choose phrases and tempo at bar lines and turn a score into timed notes |
 | `unix.slarp` | `Unix` | **Trusted.** Time, random numbers and sockets of macOS and Linux. Not for SlarpOS |
 | `native.slarp` | `Native` | **Trusted.** Loads a shared library and finds its functions, on macOS, Linux and Windows, for the bindings in `raylib/`, `filament/` and `jolt/` |
+| `exec.slarp` | `Exec` | **Trusted.** [Loads a part of your program](../docs/c.md#load-a-part-when-you-need-it) when you first call it, on macOS, Linux and Windows |
 | `clang.slarp` | `Clang` | **Trusted.** Reads a C header with Clang, for the programs that generate those bindings |
 | `crypto/sha.slarp` | `Sha` `Hmac` | SHA-256, and HMAC with it |
 | `crypto/chacha.slarp` | `Chacha` `Poly` `Aead` | ChaCha20-Poly1305 |

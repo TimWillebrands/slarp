@@ -1,0 +1,91 @@
+; Modules that a program loads when it first calls them. Such a module is a shared library, made with `slarp com --library`. So a
+; program can be larger than the tables of the compiler, compile in parts, and do without a part that this computer cannot run.
+; Trusted: it calls what is in the library by its address. For macOS, Linux and Windows.
+;
+; One list of functions says what the module has, as a macro in a file of its own that both sides include:
+;
+;   (defmacro counter-list [how] `(%how Counter "counter" (add [Int] Int) (total [] Int)))
+;
+; The library has the functions, and `(counter-list Exec.provide)` exports them. A program has only `(counter-list Exec.lazy)`, and
+; calls `(Counter.add 5)` as any other function. The first call loads counter.so, .dylib or .dll from the folder of `Exec.from!`.
+;
+; A type in the list is a number, a Bool, or a (Ptr T). An argument can be a (Ref T) too, and a result can be Unit. If T is a struct, both sides
+; have to include the file that defines it: after a change of T, compile both again.
+(include "std.slarp")
+(include "native.slarp")
+
+(defmodule Exec
+  (private folder parameters taken given wrappers stubs links is-same open)
+
+  (def folder 0)   ; the address of its name, or 0 for the one that the program works in
+  ; Where the libraries are, with a / at the end. The text has to stay where it is: a literal, for example.
+  (sig from! (Fn [(Ptr Byte)] Unit))
+  (defn from! [path] (set! folder (Pointer.address path)))
+
+  (sig is-same (Fn [(Ptr Byte) (Ptr Byte)] Bool))
+  (defn is-same [a b] (String.= &(String.from-cstr a) &(String.from-cstr b)))
+
+  ; Load the library and find its functions, `names`. The first gives the text of the list that the library was made from. When it
+  ; returns false it has said why, and nothing changed.
+  (sig open (Fn [(Ptr Int) (Ptr Byte) (Ptr Byte) (Ref (Array (Ptr Byte)))] Bool))
+  (defn open [slots file wanted names]
+    (let [path (String.append (String.append (String.from-cstr (if (= folder 0) "./" (Pointer.at Byte folder))) &(String.from-cstr file))
+                              &(String.from-cstr (Native.choose ".dylib" ".so" ".dll")))
+          first [0] all (String.from-cstr " ") one (String.from-cstr " ")]
+      (do (set! path (Array.push-back path 0u8))
+          (set! one (Array.push-back (String.append-cstr one @(Array.nth names 0)) 0u8))
+          (foreach [name names] (set! all (String.append-cstr (String.append-cstr all @name) " ")))
+          ; without the last space, or it would look for a function without a name
+          (set! all (Array.push-back (String.slice &all 0 (- (Array.length &all) 1)) 0u8))
+          (cond (not (Native.load (Array.unsafe-raw &first) (Array.unsafe-raw &path) (Array.unsafe-raw &one))) false
+                (not (is-same (Pointer.call (Fn [] (Ptr Byte)) (Pointer.at Byte @(Array.nth &first 0))) wanted))
+                  (do (eprint "exec: ") (eprint (Array.unsafe-raw &path)) (eprint " was made from another list of functions, compile it again\n") false)
+                (Native.load slots (Array.unsafe-raw &path) (Array.unsafe-raw &all))))))
+
+  ; For a function with these types: its parameters, what C gets for them, and the types of that.
+  (defndynamic parameters [types i] (if (empty? types) '() (cons (Symbol.concat 'a i) (parameters (cdr types) (+ i 1)))))
+  (defndynamic is-ref [type] (and (list? type) (and (not (empty? type)) (= (car type) 'Ref))))
+  (defndynamic given [types i]
+    (if (empty? types) '()
+      (cons (if (is-ref (car types)) `(Pointer.to %(Symbol.concat 'a i)) (Symbol.concat 'a i)) (given (cdr types) (+ i 1)))))
+  (defndynamic taken [types]
+    (if (empty? types) '() (cons (if (is-ref (car types)) `(Ptr %(nth (car types) 1)) (car types)) (taken (cdr types)))))
+  (defndynamic links [module functions]
+    (if (empty? functions) '() (cons (str (Symbol.concat module '. (car (car functions)))) (links module (cdr functions)))))
+
+  (defndynamic wrappers [module functions]
+    (if (empty? functions) '()
+      (let [f (car functions) name (Symbol.concat 'provided- (nth f 0)) whole (Symbol.concat module '. (nth f 0)) names (parameters (nth f 1) 0)]
+        (append `((sig %name (Fn [%@(nth f 1)] %(nth f 2)))
+                  (defn %name [%@names] (%whole %@names))
+                  (export %name %(str whole)))
+                (wrappers module (cdr functions))))))
+  ; Export these functions of the module, which is in this program. If one has another type than the list says, that is an error.
+  (defmacro provide [module file :rest functions]
+    `(defmodule %module
+       %@(wrappers module functions)
+       (sig provided-list (Fn [] (Ptr Byte)))
+       (defn provided-list [] %(str functions))
+       (export provided-list %(str (Symbol.concat module '.provided-list)))))
+
+  (defndynamic stubs [functions i]
+    (if (empty? functions) '()
+      (let [f (car functions)]
+        (append `((sig %(nth f 0) (Fn [%@(nth f 1)] %(nth f 2)))
+                  (defn %(nth f 0) [%@(parameters (nth f 1) 0)]
+                    (do (when (= (Pointer.get exec-slots %i) 0) (exec-need))
+                        (Pointer.call (Fn [%@(taken (nth f 1))] %(nth f 2)) (Pointer.at Byte (Pointer.get exec-slots %i)) %@(given (nth f 1) 0)))))
+                (stubs (cdr functions) (+ i 1))))))
+  ; Define these functions here. The first call loads the library, and stops the program if that fails. `(Module.can-load)` loads it
+  ; too, but returns false then.
+  (defmacro lazy [module file :rest functions]
+    `(defmodule %module
+       (private exec-slots exec-need)
+       (def exec-slots (static Int %(+ 1 (length functions))))
+       (sig can-load (Fn [] Bool))
+       (defn can-load []
+         (or (/= (Pointer.get exec-slots 0) 0)
+             (open exec-slots %file %(str functions) &[%(str (Symbol.concat module '.provided-list)) %@(links module functions)])))
+       (sig exec-need (Fn [] Unit))
+       (defn exec-need [] (when (not (can-load)) (panic %(str (Symbol.concat "exec: cannot load " module)))))
+       %@(stubs functions 1))))
