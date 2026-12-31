@@ -89,16 +89,16 @@ On an M4 Pro, one processor needs 163 ms for these numbers, all 14 together 12.5
 
 ## Get started
 
-You need macOS with Apple silicon, or Linux on an x86-64 or a 64-bit ARM processor. For Windows, [make a `slarp.exe`](docs/start.md#on-windows) on one
-of these. You do not have to install anything: no LLVM, no C compiler, no assembler and no linker. Copy the first `./slarp` from `bootstrap/`, once
-per clone:
+You need macOS with Apple silicon, or Linux on an x86-64 or a 64-bit ARM processor. Slarp also [runs on Windows](docs/start.md#on-windows). To build it you need
+[Node.js](https://nodejs.org) 22 or later, and nothing else: no LLVM, no C compiler, no assembler and no linker. The repository has the compiler as a small WebAssembly
+module, the same for every system. Let that make the first `./slarp`, once per clone:
 
 ```sh
 git clone https://github.com/TimWillebrands/slarp.git && cd slarp
-cp bootstrap/slarp-macos slarp    # or bootstrap/slarp-linux-x64, or slarp-linux on ARM
+node bootstrap/slarp.mjs
 ```
 
-Copy it again if `./nob.slarp` [fails after a `git pull`](docs/compiler.md#bootstrapping).
+Do that again if `./nob.slarp` [fails after a `git pull`](docs/compiler.md#bootstrapping).
 
 After that Slarp builds itself, with [`nob.slarp`](nob.slarp), a build script in the style of
 [nob.h](https://github.com/tsoding/nob.h):
@@ -134,7 +134,7 @@ your `PATH`. [Start](docs/start.md) goes through this step by step.
 | --- | --- |
 | `src/` | The compiler, written in Slarp: `compiler/` makes simple instructions of a program, the IR, and `native/` makes machine code of those. `slarp.slarp` is the command around them |
 | `runtime/` | The Slarp code that connects a program to its system: on Linux the calls of the kernel, on macOS nearly nothing |
-| `bootstrap/` | The compiler, compiled: a program for macOS and two for Linux, made by an earlier version of itself |
+| `bootstrap/` | The compiler, compiled: a WebAssembly module, made by an earlier version of itself, and the script that runs it |
 | `nob.slarp` | The build script, also in Slarp |
 | `formal/` | Lean model of the ownership rules for the core of the language, with [a proof](docs/ownership.md#is-it-true) that a program that passes them never uses freed memory or frees twice. A second model has threads, with a proof that there is no data race |
 | `std/` | The standard library, also in Slarp |

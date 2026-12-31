@@ -42,7 +42,7 @@ fit in an instruction, which registers there are, and which of those a call chan
 - On ARM a jump that tests one bit reaches no further than 32 KB. In a large function, `jump-when` in `emit` uses it to skip over a jump that reaches
   further. An x86-64 has no such limit.
 
-`./nob.slarp speed` compares the back end with that of the bootstrap. Run it before and after a change, and keep a new step only if it helps each time.
+`./nob.slarp speed` compares the back end with the one that the bootstrap was made with. Run it before and after a change, and keep a new step only if it helps each time.
 
 ## Vectors
 

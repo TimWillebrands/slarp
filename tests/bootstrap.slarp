@@ -1,41 +1,34 @@
-; Usage: bootstrap, from the root of the repository.
+; Usage: bootstrap, from the root of the repository. It needs Node.js.
 ; The committed bootstrap must be what its own commit's source compiles to.
 ; Built with the bootstrap before it, so a changed one cannot vouch for itself.
 (include "lib.slarp")
 
-(defn must-run [what] (assert (= (cmd-wait (cmd-start 0 1 2)) 0) what))
-
-; Write a file as it was in a commit. False if it was not there.
-(defn show [commit path output]
-  (do (cmd "git show") (arg commit) (more path)
-      (= @(Output.code &(capture &(str "/dev/null") output only-stdout)) 0)))
-
-; Run this compiler on the source, to an executable.
-(defn compile-to [compiler system output]
-  (do (cmd-arg compiler) (cmd "com src/slarp.slarp --target") (cmd-arg system) (cmd "-o") (cmd-arg output)
-      (must-run "a stage does not compile the source")))
-
-(defn main []
-  (let [commit (until &(output-of (sh git log -1 --format=%H -- bootstrap/)) 0 "\n")
-        name (String.append (str "slarp-") &(str (system-name)))]
-    (do (fresh-directory "build/run-bootstrap")
-        (cmd "git archive -o build/run-bootstrap/source.tar") (arg &commit)
-        (must-run "git archive failed")
-        (cmd "tar -x -C build/run-bootstrap -f build/run-bootstrap/source.tar")
-        (must-run "tar failed")
-        (assert (show &commit &(join &[(str "^:bootstrap/") @&name]) &(str "build/run-bootstrap/stage0")) "there is no bootstrap before this one")
-        (os-chdir "build/run-bootstrap")
-        (cmd "chmod +x stage0") (must-run "chmod failed")
-        (compile-to "./stage0" (system-name) "stage1")
-        (compile-to "./stage1" (system-name) "stage2")
-        (compile-to "./stage2" (system-name) "stage3")
-        (cmd "cmp stage2 stage3") (must-run "the compiler does not reproduce itself")
-        (foreach [system &["macos" "linux" "linux-x64"]]
-          (do (compile-to "./stage2" @system "made")
-              (cmd "cmp made bootstrap/slarp-") (cmd-more @system)
-              (must-run "a file in bootstrap/ is not what './nob.slarp bootstrap' writes")))
-        (say (join &[(str "ok: bootstrap/ matches its source at ") commit]))
-        0)))
-
 (register system-name (Fn [] (Ptr Byte)) "os_name")
 (register os-chdir (Fn [(Ptr Byte)] Int) "chdir")
+
+(defn must [command why] (assert (= (Command.run command) 0) why))
+
+; Write a file of bootstrap/ as it was before a commit. False if it was not there.
+(defn from-before [commit name output]
+  (do (cmd "git show") (arg commit) (cmd-more "^:bootstrap/") (more name)
+      (= @(Output.code &(capture &(str "/dev/null") &(str output) only-stdout)) 0)))
+
+; Get the module of before in before.wasm. In front of the first one there was a program for each system. That can make a module too,
+; that is only larger. From the next bootstrap on, this part can go.
+(defn get-before [commit]
+  (when (not (from-before commit &(str "slarp.wasm") "before.wasm"))
+    (do (assert (from-before commit &(String.append (str "slarp-") &(str (system-name))) "stage0") "there is no bootstrap before this one")
+        (must (sh chmod +x stage0) "chmod failed")
+        (must (sh ./stage0 com src/bootstrap.slarp --target wasm -o before.wasm) "the bootstrap before this one does not compile the source"))))
+
+(defn main []
+  (let [commit (unpack-bootstrap "build/run-bootstrap") broken "a stage does not compile the source"]
+    (do (os-chdir "build/run-bootstrap")
+        (get-before &commit)
+        (must (sh node bootstrap/slarp.mjs stage1.wasm wasm before.wasm) broken)
+        (must (sh node bootstrap/slarp.mjs stage2.wasm wasm stage1.wasm) broken)
+        (must (sh node bootstrap/slarp.mjs stage3.wasm wasm stage2.wasm) broken)
+        (must (sh cmp stage2.wasm stage3.wasm) "the compiler does not reproduce itself")
+        (must (sh cmp stage2.wasm bootstrap/slarp.wasm) "bootstrap/slarp.wasm is not what './nob.slarp bootstrap' writes")
+        (say (join &[(str "ok: bootstrap/slarp.wasm matches its source at ") commit]))
+        0)))

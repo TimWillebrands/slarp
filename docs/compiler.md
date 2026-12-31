@@ -59,7 +59,7 @@ it.
 | `./nob.slarp docs-test` | Whether the examples in these pages work |
 | `./nob.slarp check-bootstrap` | Whether the bootstrap is what the one before it makes of the source |
 | `./nob.slarp native-test` | Whether programs do the same with and without the steps of the back end that only make them better |
-| `./nob.slarp wasm-test` | Whether programs, and the front end itself, do the same as [WebAssembly](webassembly.md). It needs Node.js |
+| `./nob.slarp wasm-test` | Whether programs, and the compiler itself, do the same as [WebAssembly](webassembly.md), and whether the source makes a good next bootstrap |
 | `./nob.slarp gpu-test` | Whether [shaders](gpu.md) do the same as the functions that they are made from, on this graphics processor and on a simulated V3D |
 | `./nob.slarp windows-test` | Whether `slarp.exe` does the same as `./slarp`, and makes itself again. It needs Wine. CI does it on Windows |
 | `./nob.slarp os-test` | Whether [SlarpOS](../slarpos) works, in the emulator. That also runs the compiler and most test programs on it |
@@ -70,12 +70,12 @@ failure, is in [the verify skill](../.agents/skills/verify-slarp/SKILL.md).
 
 ## Bootstrapping
 
-You need a Slarp compiler to compile the Slarp compiler. So the repository has compiled copies, as that of [Porth](https://gitlab.com/tsoding/porth) does:
-`bootstrap/slarp-macos`, `bootstrap/slarp-linux` for ARM and `bootstrap/slarp-linux-x64`. Copy the one for your system:
+You need a Slarp compiler to compile the Slarp compiler. So the repository has a compiled copy, as that of [Porth](https://gitlab.com/tsoding/porth) does:
+`bootstrap/slarp.wasm`, a [WebAssembly module](webassembly.md) that is the same for every system. Node.js runs it:
 
 ```sh
-cp bootstrap/slarp-macos slarp    # or bootstrap/slarp-linux-x64, or slarp-linux on ARM
-./nob.slarp                       # makes it from the source, and checks that it reproduces itself
+node bootstrap/slarp.mjs    # makes ./slarp
+./nob.slarp                 # makes it again, and checks that it reproduces itself
 ```
 
 `./nob.slarp` starts from the bootstrap too, whenever the source has changed. The compiler that it makes then compiles itself, which has to give the
@@ -92,11 +92,33 @@ The bootstrap compiles `src/`, `runtime/`, `nob.slarp`, `std/cmd.slarp` and `std
 everything in these docs. The rest of `std/` and the tests are free to use it all. To use something new in the compiler:
 
 1. Build the feature without using it, with tests. Commit.
-2. Run `./nob.slarp bootstrap`. If the tests pass, it makes all three files, on any of these systems. Commit only those.
+2. Run `./nob.slarp bootstrap`. If the tests pass, it writes `bootstrap/slarp.wasm`, the same on any system. Commit only that.
 3. Now the compiler may use it.
 
-Never edit these files by hand, and do not squash new ones together with a feature that they need: `./nob.slarp check-bootstrap` makes them again from
-the source of their commit, with the bootstrap before them, and compares every byte. So anybody can check that the programs come from their source.
+Never edit the module by hand, and do not squash a new one together with a feature that it needs: `./nob.slarp check-bootstrap` makes it again from
+the source of its commit, with the bootstrap before it, and compares every byte. So anybody can check that the module comes from its source.
+
+### What is in the module
+
+As little as possible: the front end, and the part of the back end that makes WebAssembly. It knows no processor and no system, so there is a step in between:
+
+| Step | Compiles | To |
+| --- | --- | --- |
+| `bootstrap/slarp.wasm` | [`src/bootstrap-native.slarp`](../src/bootstrap-native.slarp) | A module of the compiler as it is in `src/` now, with all targets. It is not kept |
+| That module | `src/slarp.slarp` | `./slarp` |
+
+A new target, or a mistake in the code for a processor, therefore never needs a new bootstrap. The source of the module itself is
+[`src/bootstrap.slarp`](../src/bootstrap.slarp).
+
+With a file and a target, the script makes the compiler for another system, also where Slarp itself does not run:
+
+```sh
+node bootstrap/slarp.mjs slarp.exe windows-x64
+```
+
+[`slarp.mjs`](../bootstrap/slarp.mjs) is the only part that is not Slarp. It opens the files, and gives the module five functions that work as in C:
+`open`, `close`, `read`, `write` and `exit`. Another program that runs WebAssembly can do the same, if it knows [vectors](vectors.md). The script
+stops in Bun, because version 1.2.15 now and then runs the module wrong.
 
 ## Add or change a page
 

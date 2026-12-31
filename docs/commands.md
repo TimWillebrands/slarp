@@ -161,4 +161,4 @@ writes the shaders that the program uses.
 | `SLARP_FILE` | The path of a program on stdin, for errors and to find what it includes | `<stdin>`, and the current directory |
 | `TMPDIR` | Where temporary files go | `/tmp`, and on Windows `TEMP` |
 
-`slarp` looks for `runtime/` and `std/` next to itself, and next to the folder that it is in. The second place is for a `slarp` in `build/` or `bootstrap/`.
+`slarp` looks for `runtime/` and `std/` next to itself, and next to the folder that it is in. The second place is for a `slarp` in `build/`.
