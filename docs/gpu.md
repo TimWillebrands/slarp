@@ -150,6 +150,7 @@ These functions of `Gpu` are one or a few instructions in a shader, and also wor
 | Angles | `sin` `cos` `tan` `asin` `acos` `atan` `atan2` |
 | Bits | `count-bits` `reverse-bits` `to-half` `of-half` |
 | Other | `(fma a b c)`: `a * b + c`, rounded once. A Raspberry Pi 4 has no such instruction and rounds twice |
+| | `(precise x)`: `x`, with each step that leads to it in this shader [rounded by itself](#rounding) |
 
 ## Groups
 
@@ -381,6 +382,7 @@ The two sides do not always say the same:
 | What | In a shader |
 | --- | --- |
 | The last digits of a `Float32` | They can differ for the functions above, and on a Raspberry Pi 4 also for a division. A driver can be less exact: Mesa's own `acos` is off by 0.00005 |
+| `a * b + c` | A driver can do it in one step that is rounded once, at one place and not at the next. See [below](#rounding) |
 | `sin`, `cos` and `tan` of a large number | A Raspberry Pi 4 loses the angle: at 10000 the answer is off by up to 0.001, and at 10 million nothing is left of it |
 | `(sample t s at)` | The level fits the size on the screen. On the processor it is always level 0 |
 | A check that fails, such as a division by 0 in [safe code](safe-code.md) or a `cond` without an answer | That call of the shader ends there. The program does not stop, and nobody hears of it |
@@ -388,6 +390,41 @@ The two sides do not always say the same:
 | `(cast Int x)` of a float that does not fit, `(pow x y)` with an x below 0 or with both 0 | Any number |
 | Two members that write to one place without an atomic | Any of the two. [The check for data races](concurrency.md) looks at the threads of the processor, and not at this |
 | A loop without an end | The driver stops the shader after some seconds, or the computer hangs |
+
+### Rounding
+
+Most of the time nobody sees whether a sum was rounded once or twice. A hash is different: the last digit of each step decides what comes out. Noise asks for the hash of a corner
+from each cell around it, and when the driver rounds in another way for one of those, the cells do not agree and you see a straight edge. Ask for `precise` there:
+
+```clojure
+(include "std.slarp")
+(include "gpu/device.slarp")
+(use Gpu)
+
+(sig chance (Fn [Vec2] Float32))
+(defn chance [p]
+  (let [q (Vec2.fract (* p (vec2 123.34f32 456.21f32)))
+        q (+ q (Vec2.dot q (+ q 45.32f32)))]
+    (precise (fract (* (.x q) (.y q))))))
+
+(sig corner (Fn [Int] Vec2))
+(defn corner [i] (vec2 (cast Float32 i) 7f32))
+(defkernel chances [8 1 1] [out (Ptr Float32)] (Pointer.set! out (id-x) (chance (corner (id-x)))))
+
+(defn main []
+  (let [device (Gpu.open) out (memory! device Float32 64) same 0]
+    (do (start! device) (dispatch! device chances [8 1 1] (.there &out)) (finish! device)
+        (for [i 0 64] (when (= (Pointer.get (.here &out) i) (chance (corner i))) (set! same (+ same 1))))
+        (println-show same)
+        0)))
+```
+
+```text
+64
+```
+
+It goes back through sums, products, conditions and the functions above, also those of a function that called this one, and stops at what came from memory. With only `+`, `-`, `*`,
+`fract` and the like, the answer is then the same as on the processor. A shader in which every step is rounded by itself can be some percent slower, so it is not the default.
 
 ## Raspberry Pi 4
 
