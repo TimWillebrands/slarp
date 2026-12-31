@@ -6096,7 +6096,7 @@ Also without inference.
 ## race: a function that writes for its caller
 
 ```diff
--(when (and (/= (bit-and how as-writes) 0) (/= last -1))
+-(when (and (/= (bit-and how as-writes) 0) (/= written -1))
 +(when false
 ```
 
@@ -6433,4 +6433,11 @@ Also without inference.
 ```diff
 -(if (and (is-ref t) (not (leads-away (ty-arg t)))) 0 (input-bit i at-inside))
 +(if (is-ref t) 0 (input-bit i at-inside))
+```
+
+## race: the first pointer is what it writes to
+
+```diff
+-(when (and (= written -1) (and (is-pointing t) (not (is-given t))))
++(when (and true (and (is-pointing t) (not (is-given t))))
 ```

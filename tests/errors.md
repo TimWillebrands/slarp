@@ -7926,7 +7926,7 @@ What a function can reach is known by where a pointer came from: a parameter, a 
 
 ```clojure
 (include "std.slarp") (include "threads.slarp")
-(def room (static Int 8)) (def line (static Byte 8)) (deftype Cell [first Int rest Int]) (deftype Two [a (Array Int) b (Array Int)]) (deftype Node No (Yes [(Array Int) (Array Node)])) (register c-fill (Fn [Int (Ptr Byte)] (Ptr Byte)) "fill") (concurrent (writes c-fill))
+(def room (static Int 8)) (def line (static Byte 8)) (deftype Cell [first Int rest Int]) (deftype Two [a (Array Int) b (Array Int)]) (deftype Node No (Yes [(Array Int) (Array Node)])) (register c-fill (Fn [Int (Ptr Byte)] (Ptr Byte)) "fill") (register c-copy (Fn [(Ptr Int) (Ptr Int)] Int) "copy") (concurrent (writes c-fill c-copy))
 (sig go (Fn [(Ref Two)] Int)) (defn main [] (go &(Two.init [1] [2]))) (defn first-of [two] (Two.a two)) (defn some-of [two i] (if (= i 0) (Two.a two) (Two.b two))) (defn there [] room) (defn itself [p] p) (defn cast-it [p] (Pointer.at Byte (Pointer.address p))) (defn hold [p] (Pointer.set! p 0 1)) (defn go [two] (do ___ 0))
 ```
 
@@ -7957,6 +7957,8 @@ What a function can reach is known by where a pointer came from: a parameter, a 
 | `(Lanes.each 3 (fn [i] (let [p (alloc 8)] (do (Pointer.set! p 0 1u8) (dealloc p)))))` | accepted |
 | `(Lanes.each 3 (fn [i] (let [p (the (Ptr (Ptr Int)) (Raw.new 1))] (do (Pointer.set! p 0 room) (Pointer.set! (Pointer.get p 0) 0 i)))))` | `data race: others can use this memory, and it is written here` |
 | `(Lanes.each 3 (fn [i] (let [p (the (Ptr (Ptr Int)) (Raw.new 1))] (do (Pointer.set! p 0 room) (print-int (Pointer.get (Pointer.get p 0) 0))))))` | accepted |
+| `(Lanes.each 3 (fn [i] (let [n 0] (do (c-copy (Pointer.to &n) room) ()))))` | accepted |
+| `(Lanes.each 3 (fn [i] (let [n 0] (do (c-copy room (Pointer.to &n)) ()))))` | `data race: others can use this memory, and it is written here` |
 
 What is split is for the lane that gets it, so nothing else that goes in may lead there. Two fields of one struct are two places.
 

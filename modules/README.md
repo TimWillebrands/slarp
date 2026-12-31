@@ -26,6 +26,7 @@ Comments in the file explain its functions. `./slarp look modules/json.slarp 'Js
 | `cell.slarp` | `Cell` `List` | **Trusted.** A value in a place that stays, for state that a host holds, and a list that grows while others know it. Both check how you use them |
 | `pool.slarp` | `Pool` | **Trusted.** Things that come and go, such as enemies, each with a number that finds nothing anymore when it is gone |
 | `columns.slarp` | `defcolumns` | **Trusted.** A type with an array for each field, for vectors and [lanes](../docs/concurrency.md) |
+| `frames.slarp` | `Frames` `Frame` `GpuPtr` | **Trusted.** Memory that the CPU fills for the GPU, a part for each frame. While the GPU can read a frame, nobody can write to it |
 | `png.slarp` | `Png` | Writes a picture of a screen as a PNG |
 | `picture.slarp` | `Picture` | **Trusted.** A picture as a value: draw, scale, blur, blend, and choose fewer colours, all as Pillow does, and read and write PNG and read JPEG. `picture/` has its parts, of which `Flate` (zlib) and `Jpeg` are safe code |
 | `curves.slarp` | `Curves` | Sine, cosine, powers of 2 and which power of 2 something is, for a system without a library for them |
