@@ -9,6 +9,7 @@ layer over C. Functions that you do not use do not end up in your program. Ciphe
 | `core.slarp` | The same, without an allocator | [Your own allocator](memory.md#your-own-allocator) |
 | `process.slarp` | [Running programs](#running-programs) | `std.slarp` before it |
 | `script.slarp` | [Scripts](scripts.md): files, folders, paths, the environment. It includes `process.slarp` | `std.slarp` before it |
+| `threads.slarp` | [Threads and lanes](#threads-and-lanes): all processors of the machine, locks, channels | `std.slarp` before it |
 | `cmd.slarp` | [Running programs without allocating](#without-allocating) | Nothing |
 | `system.slarp` | [Files and programs for safe code](#files-and-programs-for-safe-code) | `std.slarp` before it |
 
@@ -25,6 +26,7 @@ stops the program.
 | `Array.aset` | `(Fn [(Array a) Int a] (Array a))` | Replaces an element |
 | `Array.aset!` | `(Fn [(Ref (Array a)) Int a] Unit)` | In place, [for plain data](ownership.md#change-something) |
 | `Array.unsafe-raw` | `(Fn [(Ref (Array a))] (Ptr a))` | For [C](c.md) |
+| `Array.part` | `(Fn [(Ref (Array a)) Int Int] (Ref (Array a)))` | The elements from an index, and so many of them, as an array of its own. [It is a view](memory.md#a-value-behind-a-pointer): no copy |
 | `Array.append-raw` | `(Fn [(Array a) (Ptr a) Int] (Array a))` | Adds that many elements from a pointer, for [plain data](memory.md#raw-memory) |
 
 | Function | Type | |
@@ -436,6 +438,80 @@ All of this works on Windows too, with a few differences:
   a full stack gives 139.
 - `Command.exec` starts the other program, waits, and exits with the same code.
 - You can have at most 64 programs that you have started and not waited for.
+
+## Threads and lanes
+
+`(include "threads.slarp")`, after `std.slarp`. [Threads and lanes](concurrency.md) explains when to use which, and what the compiler checks. Safe code can use all of
+this, if your program includes the file.
+
+| Function | Type | |
+| --- | --- | --- |
+| `Lanes.all` | `(Fn [] Int)` | How many processors there are |
+| `Lanes.each` | `(Fn [Int (Fn [Int] Unit)] Unit)` | For each number from 0 up to the first argument |
+| `Lanes.ranges` | `(Fn [Int Int (Fn [Int Int] Unit)] Unit)` | How many numbers, how many in a part, and a function that gets where a part starts and ends |
+| `Lanes.split!` | `(Fn [(Ref (Array a)) Int (Fn [(Ref (Array a)) Int] Unit)] Unit)` | The function gets a part that it can change, and the number of that part |
+| `Lanes.split2!` | `(Fn [(Ref (Array a)) (Ref (Array b)) Int (Fn [(Ref (Array a)) (Ref (Array b)) Int] Unit)] Unit)` | The same for two arrays of one length |
+| `Lanes.map` | `(Fn [(Ref (Array a)) (Fn [(Ref a)] b)] (Array b))` | |
+| `Lanes.sum` | `(Fn [Int Int (Fn [Int Int] a) (Fn [a a] a)] a)` | The total of each part, added in the order of the parts |
+| `Lanes.each-on` `Lanes.ranges-on` `Lanes.split-on!` `Lanes.split2-on!` `Lanes.map-on` `Lanes.sum-on` | The number of lanes first, and then the same | |
+| `Thread.spawn` | `(Fn [(Fn [] a)] (Thread a))` | Starts a thread |
+| `Thread.join` | `(Fn [(Thread a)] a)` | Waits for it, and gives what the function gave |
+| `Thread.join-all` | `(Fn [(Array (Thread a))] (Array a))` | |
+
+Each of these has a `new`, and a `share` that gives the same one for another thread:
+
+| Function | Type | |
+| --- | --- | --- |
+| `Channel.new` | `(Fn [Int] (Channel a))` | With room for at least so many |
+| `Channel.share` | `(Fn [(Ref (Channel a))] (Channel a))` | |
+| `Channel.send!` | `(Fn [(Ref (Channel a)) a] Bool)` | Waits for room. False if it is closed |
+| `Channel.offer!` | `(Fn [(Ref (Channel a)) a] (Maybe a))` | Does not wait. Gives the value back if it cannot be sent |
+| `Channel.send-over!` | `(Fn [(Ref (Channel a)) a] (Maybe a))` | Does not wait. Gives the oldest value, if that had to make room |
+| `Channel.receive!` | `(Fn [(Ref (Channel a))] (Maybe a))` | Waits for a value. `Nothing` if there will be none |
+| `Channel.poll!` | `(Fn [(Ref (Channel a))] (Maybe a))` | Does not wait |
+| `Channel.close!` | `(Fn [(Ref (Channel a))] Unit)` | |
+| `Ring.new` | `(Fn [Int] (Ring a))` | With room for at least so many |
+| `Ring.share` | `(Fn [(Ref (Ring a))] (Ring a))` | |
+| `Ring.push!` | `(Fn [(Ref (Ring a)) a] Bool)` | False if it is full |
+| `Ring.pop!` | `(Fn [(Ref (Ring a))] (Maybe a))` | |
+| `Lock.new` | `(Fn [a] (Lock a))` | |
+| `Lock.share` | `(Fn [(Ref (Lock a))] (Lock a))` | |
+| `Lock.with!` | `(Fn [(Ref (Lock a)) (Fn [(Ref a)] b)] b)` | |
+| `Lock.change!` | `(Fn [(Ref (Lock a)) (Fn [a] a)] Unit)` | |
+| `Lock.swap!` | `(Fn [(Ref (Lock a)) a] a)` | Gives the old value |
+| `Lock.with2!` | `(Fn [(Ref (Lock a)) (Ref (Lock b)) (Fn [(Ref a) (Ref b)] c)] c)` | Two different locks at once |
+| `Shared.new` | `(Fn [a] (Shared a))` | |
+| `Shared.share` | `(Fn [(Ref (Shared a))] (Shared a))` | |
+| `Shared.with` | `(Fn [(Ref (Shared a)) (Fn [(Ref a)] b)] b)` | Only to read |
+| `Snapshot.new` | `(Fn [a] (Snapshot a))` | |
+| `Snapshot.share` | `(Fn [(Ref (Snapshot a))] (Snapshot a))` | |
+| `Snapshot.now` | `(Fn [(Ref (Snapshot a))] (Shared a))` | The value as it is now |
+| `Snapshot.with` | `(Fn [(Ref (Snapshot a)) (Fn [(Ref a)] b)] b)` | |
+| `Snapshot.replace!` | `(Fn [(Ref (Snapshot a)) a] Unit)` | |
+| `AtomicInt.new` `AtomicBool.new` | `(Fn [Int] AtomicInt)` `(Fn [Bool] AtomicBool)` | |
+| `AtomicInt.share` `AtomicBool.share` | `(Fn [(Ref AtomicInt)] AtomicInt)` | The same for `AtomicBool` |
+
+The [memory order](concurrency.md#atomics) is in the name. An `AtomicBool` has the same functions with a `Bool`, except those that add or compare. Those that change it give what it was:
+
+| `AtomicInt` | `AtomicBool` | Type |
+| --- | --- | --- |
+| `AtomicInt.load-relaxed` `AtomicInt.load-acquire` `AtomicInt.load-seq` | `AtomicBool.load-relaxed` `AtomicBool.load-acquire` `AtomicBool.load-seq` | `(Fn [(Ref AtomicInt)] Int)` |
+| `AtomicInt.store-relaxed!` `AtomicInt.store-release!` `AtomicInt.store-seq!` | `AtomicBool.store-relaxed!` `AtomicBool.store-release!` `AtomicBool.store-seq!` | `(Fn [(Ref AtomicInt) Int] Unit)` |
+| `AtomicInt.swap-acq-rel!` `AtomicInt.swap-seq!` | `AtomicBool.swap-acq-rel!` `AtomicBool.swap-seq!` | `(Fn [(Ref AtomicInt) Int] Int)` |
+| `AtomicInt.add-relaxed!` `AtomicInt.add-acquire!` `AtomicInt.add-release!` `AtomicInt.add-acq-rel!` `AtomicInt.add-seq!` | | `(Fn [(Ref AtomicInt) Int] Int)` |
+| `AtomicInt.compare-swap-acq-rel!` `AtomicInt.compare-swap-seq!` | | `(Fn [(Ref AtomicInt) Int Int] Int)`: what it has to be, and what it becomes |
+
+`Raw` and the modules in it are what these are made of. They work on addresses, for trusted code that makes something like a lock itself:
+
+| Functions | |
+| --- | --- |
+| `Raw.new` `Raw.free` | Room for so many values, with nothing in it |
+| `Raw.most-bytes` `Raw.size-of` `Raw.as-int` `Raw.as-word` | How large something can be, how large one value is, and the same address as one of an `Int` or a `UInt32` |
+| `Raw.sleep` | Sleep while this `UInt32` is in this place |
+| `Raw.Count.one-more` `Raw.Count.one-less` | A count of who has something |
+| `Raw.Mutex.lock` `Raw.Mutex.unlock` `Raw.Mutex.hold` `Raw.Mutex.give-back` | A lock of one `UInt32`. `hold` gives a value that gives the lock back when it is dropped |
+| `Raw.Event.turn` `Raw.Event.sleepers` `Raw.Event.begin` `Raw.Event.sleep` `Raw.Event.end` `Raw.Event.tell` `Raw.Event.tell-all` | Sleep until something changes, without missing it |
+| `Raw.Queue.new` `Raw.Queue.claim` `Raw.Queue.push` `Raw.Queue.pop` `Raw.Queue.share` `Raw.Queue.end` | The queue in a `Channel` and a `Ring` |
 
 ## Files and programs for safe code
 

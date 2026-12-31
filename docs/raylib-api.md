@@ -90,7 +90,8 @@ text you want to keep. Raylib reuses its buffers.
 [Export](c.md#export-a-function) a function with the C signature. After
 `(export save-text "save_text")`, pass `(Raylib.callback save_text)` to
 `Raylib.SetSaveFileTextCallback`. Clear it with `(Pointer.null)`. Audio callbacks
-run on the audio thread. Avoid allocation and unsynchronised shared state there.
+run on the audio thread. Say `(concurrent (interrupt fill))` of such a function: then the compiler refuses
+[a data race](concurrency.md#interrupts) in it, and also allocating, printing and waiting for a lock. A `Ring` brings sound to it.
 
 `R3D_AnimationNodeCallback` passes a struct by value. Write
 `(R3D.animation-node-callback adapter_name exported_name)` at the top level

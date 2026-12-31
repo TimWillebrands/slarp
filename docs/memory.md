@@ -66,6 +66,38 @@ With `Pointer.at` you can look at the same memory as another type, or at a fixed
 52 2 and no such variable
 ```
 
+### A value behind a pointer
+
+`Pointer.get` and `Pointer.set!` are for plain data. A value with an owner, such as an array, can be behind a pointer too. The memory does not own
+it: nothing drops it, and nothing stops you from taking it out twice. These forms move it in and out:
+
+| Form | Does |
+| --- | --- |
+| `(Pointer.put! p i x)` | Moves `x` to element `i`. What was there is not dropped |
+| `(Pointer.take p i)` | Moves element `i` out. Nothing is there from then on, although its bytes stay |
+| `(Pointer.ref p)` | A `(Ref T)` to what is there. It has to stay there as long as you use the reference: the compiler cannot check that |
+| `(Array.part &xs from n)` | A `(Ref (Array T))` to `n` elements of an array, without a copy. The compiler checks this one: it is a borrow of `xs`, and a range outside the array stops the program |
+
+```clojure
+(include "std.slarp")
+
+(def place (static Int 3)) ; room for one array, which is a pointer and two numbers
+
+(defn main []
+  (let [p (the (Ptr (Array Int)) (Pointer.at (Array Int) (Pointer.address place)))]
+    (do (Pointer.put! p 0 [1 2 3 4])
+        (println-show &(Array.length (Pointer.ref p)))
+        (let [xs (Pointer.take p 0) middle (Array.part &xs 1 2)] ; xs owns it again, and is dropped here
+          (do (Array.aset! middle 0 20)
+              (println-show &xs)))
+        0)))
+```
+
+```text
+4
+[1 20 3 4]
+```
+
 ### Volatile
 
 The compiler may leave out a read whose value it knows, or a write that is overwritten, and it may change their
@@ -148,6 +180,10 @@ The number is an `Int`, `UInt64`, `Int32` or `UInt32`, at an address that is a m
 ```
 
 They work on every processor that Slarp knows. On WebAssembly, that has one thread, they are ordinary reads and writes.
+
+These forms are for someone who makes a lock or a queue. A program can use [`AtomicInt`](concurrency.md#atomics), which owns its number, and which the compiler lets
+[lanes and threads](concurrency.md) share. It does not know what a program does with an address. So a lane can only use an atomic on memory that others have too in a function or
+a `static` that says that [this is fine](concurrency.md#what-the-compiler-believes): `(concurrent count)`.
 
 ## Instructions
 

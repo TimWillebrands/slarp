@@ -213,6 +213,24 @@ a `def`, or through memory that both know.
 - Reading, adding and writing are three steps, and an interrupt can come in between. For one number, use an
   [atomic](memory.md#atomics) such as `Pointer.add-relaxed!`: that also holds with more than one core. For more than that, turn interrupts off around them with
   `(asm "msr daifset, #2")` and on again with `(asm "msr daifclr, #2")`.
+- Say [`(concurrent (interrupt tick))`](concurrency.md#interrupts) of the function that the assembler calls. The compiler then follows everything that it calls, and refuses
+  an ordinary global, `alloc`, a lock, and all else that the interrupted code can be in the middle of.
+
+## Threads
+
+A program with [`threads.slarp`](concurrency.md) for `--target pi4` has one thread: lanes run one after the other, and what has to wait for
+another thread panics. To give it more, define and [export](c.md#export-a-function) the functions of [`runtime/threads.slarp`](../runtime/threads.slarp) yourself:
+
+| Function | Does |
+| --- | --- |
+| `os_thread` | Starts a thread, or gives -1 if there can be no other one |
+| `os_join` | Waits for it |
+| `os_wait` `os_wake` | Sleep while a number is in a place, and wake who sleeps there |
+| `os_called` | Gives the thread a name, for the message of a check |
+| `os_processors` | How many lanes there should be |
+
+A kernel does not need any of these to run on several cores itself. A core that comes out of reset calls an exported function. Say `(concurrent (entry f))` of that one, and the compiler
+checks the code of all cores as it does that of threads: what they share is behind a lock, or is atomic. [SlarpOS](os.md) works that way.
 
 ## Not there yet
 

@@ -39,7 +39,8 @@ it.
    If it makes or follows a raw pointer, calls C, or skips a check, add it to `unsafe-form`, `unsafe-top` or
    `unsafe-function`, at the top of `Expand.Guard`, and to the table in [Safe code](safe-code.md). Do the same for
    a function in `std/` that does not check what its caller says about memory. You do not have to add a function that reaches the outside world: the compiler finds it
-   and refuses it in safe code. If safe code should be able to use it, `offer` it, and give the reason in
+   and refuses it in safe code. If it reads, writes or calls something in a new way, note that as an event in `Gen.Reach`, or [the check for data races](front-end.md#threads) does not
+   see it. If safe code should be able to use it, `offer` it, and give the reason in
    [`tests/authority.slarp`](../tests/authority.slarp).
 3. For a new rule, add to [`tests/errors.md`](../tests/errors.md) a program that is rejected and a
    similar one that is accepted. Add to [`tests/mutants.md`](../tests/mutants.md) a change that

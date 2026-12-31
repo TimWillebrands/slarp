@@ -57,6 +57,7 @@ that definition.
 | Decide when to read that, or do one other thing | A closure |
 | Use something of your own, such as the `Till` above | A value of a type that is private in a [sealed](modules.md#sealed) module |
 | Call a function of yours that reaches the outside world | [An `offer`](#what-it-can-call) of that function |
+| Use all processors | `(include "threads.slarp")` in your program. Safe code can then use all of [Threads and lanes](concurrency.md), and cannot have a data race either |
 
 The library has two values that stand for a part of the outside world: a `Files`, for one directory, and a `Programs`, for
 starting programs. They come with `(include "system.slarp")`. Your code makes them, and safe code gets them as arguments.
@@ -170,10 +171,12 @@ Safe code cannot use the forms in this table. It can use all others.
 | `(def x (static T n))` | Its value is a raw pointer to `n` elements, and nothing remembers `n` |
 | `register`, and calling a C function | The compiler cannot check the type, and C can do anything |
 | Naming a `static` of trusted code | Its value is a raw pointer too, to memory of your code |
-| `alloc`, `dealloc`, `write-bytes`, `Pointer.null`, `cmd-get`, `cmd-more`, `pipe-fd` | Functions of the library that do not check what the caller says about memory |
+| `alloc`, `dealloc`, `Raw.new`, `Raw.free`, `write-bytes`, `Pointer.null`, `cmd-get`, `cmd-more`, `pipe-fd` | Functions of the library that do not check what the caller says about memory |
 | `read-file`, `run`, `env-get`, and [everything else that reaches the outside world](#what-it-can-call) | Safe code gets what it may use as a value |
 | `cmd-reset` | It throws away the command that your code is putting together |
+| `Pointer.ref`, `Pointer.take`, `Pointer.put!` | They follow a pointer, and a value could get two owners |
 | `offer` | Only trusted code decides what safe code can call |
+| `concurrent` | The compiler believes it. Safe code could say that something is fine on several threads when it is not |
 | Defining `main`, `alloc` or `dealloc` | They belong to the program. An allocator that hands out the same memory twice breaks every guarantee |
 | Defining `show` at the top level | It would replace the built-in [`show`](data-types.md#show) in your code too. In a module of its own it is fine |
 | `include` | The file would become trusted code. `include-safe` is fine |
@@ -185,7 +188,7 @@ These are allowed, although they may look unsafe:
 | In safe code | Because |
 | --- | --- |
 | `Pointer.address` | A number. Nothing in safe code makes a pointer of it again |
-| `Array.nth`, `Array.aset`, `Array.aset!`, `Array.push-back`, `Array.length` | They check the index, and own what they hold |
+| `Array.nth`, `Array.aset`, `Array.aset!`, `Array.push-back`, `Array.length`, `Array.part` | They check the index, and own what they hold or borrow it |
 | [Vectors](vectors.md), also `load` and `store!` | These two check that all lanes are inside the array |
 | `/` and `mod` | A division by 0 stops the program in all code. In safe code, dividing the smallest number of a signed type by -1 stops it too. In trusted code nothing checks for that |
 | Other arithmetic, comparing, `cast`, the `bit-` operators | Numbers only. Every result is defined |

@@ -29,6 +29,7 @@ come before the types that contain them.
 | `(opaque Name)` | In a module: others can name this type, and [only the module can make one or look inside](modules.md#opaque-types) |
 | `(sealed)` | In a module: [nothing outside its brackets adds to it](modules.md#sealed) |
 | `(offer name)` | Lets [safe code](safe-code.md#what-it-can-call) call that function, though it reaches the outside world |
+| `(concurrent name)` | Says that a function, a type or a `static` is fine on [several threads](concurrency.md#what-the-compiler-believes) at once |
 | `(defmacro name [a b] body)` | [Macro](macros.md): a function that runs in the compiler, on code |
 | `(defndynamic name [a b] body)` | A function that macros can call |
 | `(do ...)` | The top-level forms inside it. [For macros](macros.md#at-the-top-level) |
