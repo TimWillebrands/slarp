@@ -89,7 +89,7 @@ your `PATH`. [Start](docs/start.md) goes through this step by step.
 | `runtime/` | The Slarp code that connects a program to its system: on Linux the calls of the kernel, on macOS nearly nothing |
 | `bootstrap/` | The compiler, compiled: a program for macOS and two for Linux, made by an earlier version of itself |
 | `nob.slarp` | The build script, also in Slarp |
-| `formal/` | Lean model of the ownership rules for the core of the language, with [a proof](docs/ownership.md#is-it-true) that a program that passes them never uses freed memory or frees twice |
+| `formal/` | Lean model of the ownership rules for the core of the language, with [a proof](docs/ownership.md#is-it-true) that a program that passes them never uses freed memory or frees twice. A second model has threads, with a proof that there is no data race |
 | `std/` | The standard library, also in Slarp |
 | [`raylib/`](raylib/README.md) | Desktop graphics and audio with the `Raylib` and `R3D` modules |
 | [`filament/`](filament/README.md) | 3D scenes with materials and light: the renderer Filament as the `Filament` module |
