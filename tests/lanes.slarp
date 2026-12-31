@@ -1,0 +1,86 @@
+; What std/threads.slarp does without a second thread, and lanes: each number of them has to give the same. So this also has to
+; run where there is only one thread, as in WebAssembly.
+(include "../std/std.slarp")
+(include "../std/threads.slarp")
+
+(deftype World [xs (Array Float64) speeds (Array Float64) names (Array (Array Byte))])
+
+(defn world [n]
+  (World.init (Array.map &(Array.range 0 n) (fn [i] (* 0.1 (cast Float64 @i))))
+              (Array.map &(Array.range 0 n) (fn [i] (/ 1.0 (cast Float64 (+ @i 3)))))
+              []))
+
+; Everything on this many lanes, as text.
+(defn all-of-it [lanes n]
+  (let [w (world n) hits (AtomicInt.new 0) h &hits words (Lanes.map-on lanes (World.xs &w) (fn [x] (str @x))) seen (Array.map (World.xs &w) (fn [_] 0))]
+    (do (Lanes.each-on lanes n (fn [i] (do (AtomicInt.add-relaxed! h i) ())))
+        (let [speeds (World.speeds &w)]
+          (Lanes.split-on! lanes (World.xs &w) 7
+            (fn [part first] (Array.each &(Array.range 0 (Array.length part))
+              (fn [i] (Array.aset! part @i (+ @(Array.nth part @i) @(Array.nth speeds (+ (* first 7) @i)))))))))
+        (Lanes.split2-on! lanes (World.xs &w) &seen 5
+          (fn [xs seen i] (Array.each &(Array.range 0 (Array.length xs)) (fn [j] (Array.aset! seen @j (+ (* i 100) (Array.length xs)))))))
+        (let [total (let [xs (World.xs &w)] (Lanes.sum-on lanes n 3 (fn [from to] (let [sum 0.0] (do (for [i from to] (set! sum (+ sum @(Array.nth xs i)))) sum))) (fn [a b] (+ a b))))
+              text (let [words &words] (Lanes.sum-on lanes n 4 (fn [from to] (let [all (str "")] (do (for [i from to] (set! all (String.append all (Array.nth words i)))) all))) (fn [a b] (String.append a &b))))]
+          (str (AtomicInt.load-seq &hits) " " total " " &text " " &seen " " (World.xs &w))))))
+
+; A part of a part, and lanes in lanes.
+(defn nested [lanes]
+  (let [grid (Array.range 0 24)]
+    (do (Lanes.split-on! lanes &grid 6
+          (fn [row y] (Lanes.split-on! lanes row 2 (fn [two x] (do (Array.aset! two 0 (+ (* y 10) x)) (Array.aset! two 1 (Array.length two)))))))
+        (str &grid))))
+
+(defn main []
+  (let [one (all-of-it 1 40)]
+    (do (String.print &one) (println "")
+        (Array.each &[2 3 8 40 1000] (fn [lanes] (println (if (String.= &one &(all-of-it @lanes 40)) "the same" "NOT THE SAME"))))
+        (println (if (String.= &(all-of-it 1 1000) &(all-of-it 8 1000)) "the same" "NOT THE SAME"))
+        (println-show &(all-of-it 4 1))
+        (println-show &(nested 1))
+        (println (if (String.= &(nested 1) &(nested 4)) "the same" "NOT THE SAME"))
+        (println-show &(Array.length &(Lanes.map &(the (Array Int) []) (fn [x] (str @x)))))
+        (Lanes.each 0 (fn [i] (println "never")))
+        (Lanes.split! &(the (Array Int) []) 3 (fn [part i] (println "never")))
+        ; two that differ in length by nothing, and what is left at the end
+        (Lanes.split-on! 1 &[1 2 3 4 5] 2 (fn [part i] (println-show &(+ (* i 10) (Array.length part)))))
+        ; a lock, from all lanes
+        (let [names (Lock.new (the (Array Int) [])) l &names]
+          (do (Lanes.each 100 (fn [i] (Lock.change! l (fn [xs] (Array.push-back xs i)))))
+              (println-show &(Lock.with! l (fn [xs] (Array.reduce xs 0 (fn [a b] (+ a @b))))))
+              (println-show &(Array.length &(Lock.swap! l [5])))
+              (println-show &(Lock.with! l (fn [xs] (do (Array.aset! xs 0 6) @(Array.nth xs 0)))))))
+        (let [a (Lock.new 1) b (Lock.new [2 3])]
+          (println-show &(Lock.with2! &a &b (fn [x ys] (+ @x (Array.length ys))))))
+        ; what can only be read
+        (let [s (Shared.new [1 2 3]) mine (Shared.share &s)]
+          (println-show &(+ (Shared.with &mine (fn [xs] @(Array.nth xs 1))) (Shared.with &s (fn [xs] (Array.length xs))))))
+        (let [s (Snapshot.new (str "old")) old (Snapshot.now &s)]
+          (do (Snapshot.replace! &s (str "new"))
+              (println-show &[(Snapshot.with &s (fn [x] @x)) (Shared.with &old (fn [x] @x))])))
+        ; a ring, and a channel that nobody else has
+        (let [r (Ring.new 2)]
+          (println-show &(str (Ring.push! &r (str "a")) (Ring.push! &r (str "b")) (Ring.push! &r (str "c")) (Ring.pop! &r) (Ring.pop! &r) (Ring.pop! &r))))
+        (let [c (Channel.new 2)]
+          (do (println-show &[(Channel.send! &c (str "a")) (Channel.send! &c (str "b")) (Channel.send! &c (str "c"))]) ; nobody would ever make room
+              (println-show &(Channel.offer! &c (str "d")))
+              (println-show &(Channel.send-over! &c (str "e")))
+              (println-show &(Channel.receive! &c))
+              (Channel.close! &c)
+              (println-show &(Channel.offer! &c (str "f")))
+              (println-show &(Channel.send-over! &c (str "g")))
+              (println-show &(Channel.send! &c (str "h")))
+              (println-show &(Channel.receive! &c))
+              (println-show &(Channel.receive! &c))
+              (println-show &(Channel.poll! &c))))
+        ; a thread that needs nobody
+        (println-show &(Thread.join (Thread.spawn (fn [] (str "made " (+ 1 2))))))
+        ; one that nobody waits for is still done before this goes on
+        (let [done (AtomicInt.new 0) d (AtomicInt.share &done)]
+          (do (let [t (Thread.spawn (fn [] (do (AtomicInt.store-release! &d 7) (str "nobody wants this"))))] ())
+              (println-show &(AtomicInt.load-acquire &done))))
+        (let [flag (AtomicBool.new false)]
+          (println-show &[(AtomicBool.swap-seq! &flag true) (AtomicBool.load-seq &flag)]))
+        (let [n (AtomicInt.new 5)]
+          (println-show &[(AtomicInt.add-seq! &n 2) (AtomicInt.compare-swap-seq! &n 7 9) (AtomicInt.compare-swap-seq! &n 7 10) (AtomicInt.swap-acq-rel! &n 1) (AtomicInt.load-seq &n)]))
+        0)))

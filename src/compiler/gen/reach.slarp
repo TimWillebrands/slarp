@@ -3,7 +3,7 @@
 ;
 ; Nothing is noted in a program that has no lanes and no threads.
 (defmodule Gen.Reach
-  (use Tables Output Diagnostics Nodes Types Infer.Terms Broken Ownership Drops Lifetimes Closures Instances)
+  (use Tables Output Diagnostics Nodes Types Infer.Terms Expand.State Broken Ownership Drops Lifetimes Closures Instances)
   (private note add-reach pointer-walk pointer-seen find-pointer can-have-pointer or-function max-bodies input-room)
 
   ; A body has inputs: what an fn captured, and then the parameters. They are the first locals, so an input has the
@@ -57,12 +57,12 @@
   (defn can-have-pointer [t] (do (set! pointer-walk (+ pointer-walk 1)) (set! or-function true) (find-pointer t)))
 
   ; Can a value of type t lead to memory that is not its own? 0: not looked up yet, 1: no, 2: yes.
-  (def type-reaches (static Int 10000))
-  (sig reaches (Fn [Int] Bool))
-  (defn reaches [t]
-    (do (when (= (Pointer.get type-reaches t) 0)
-          (Pointer.set! type-reaches t (if (or (borrows t) (has-pointer t)) 2 1)))
-        (= (Pointer.get type-reaches t) 2)))
+  (def type-leads (static Int 10000))
+  (sig leads-away (Fn [Int] Bool))
+  (defn leads-away [t]
+    (do (when (= (Pointer.get type-leads t) 0)
+          (Pointer.set! type-leads t (if (or (borrows t) (has-pointer t)) 2 1)))
+        (= (Pointer.get type-leads t) 2)))
 
   (sig is-pointing (Fn [Int] Bool))
   (defn is-pointing [t] (or (is-ref t) (= (ty-kind t) ty-ptr)))
@@ -76,7 +76,7 @@
       (Pointer.set! val-reach v (bit-or (Pointer.get val-reach v) (bit-or to inside)))))
   (sig widen-reach (Fn [Int Int Int] Unit))
   (defn widen-reach [v to inside]
-    (when (and noting (reaches (type-of v))) (add-reach v to inside)))
+    (when (and noting (leads-away (type-of v))) (add-reach v to inside)))
 
   ; v points where `from` does, or into the same value.
   (sig reach-as (Fn [Int Int] Unit))
@@ -247,7 +247,7 @@
     (when noting
       (let [t (Pointer.get env-type e) i (add-input (Pointer.get env-sym e) t) to (input-bit i at-target) in (input-bit i at-inside)]
         (do (Pointer.set! body-caps (- body-count 1) (+ i 1))
-            (when (reaches t)
+            (when (leads-away t)
               (do (Pointer.set! env-reach e (if (is-pointing t) to (bit-or to in)))
                   (when (is-pointing t) (Pointer.set! env-inside e in))))
             (Pointer.set! env-code e (* 4 (+ i 1)))))))
@@ -366,9 +366,17 @@
       (do (while (and (>= i first) (not (and (= (Pointer.get event-kind i) k) (= (Pointer.get event-a i) a)))) (set! i (- i 1)))
           (>= i first))))
 
+  ; Does memory go back when a value of type t is dropped? Of a drop function that is believed, nobody knows.
+  (sig frees (Fn [Int] Bool))
+  (defn frees [t]
+    (if (is-data t)
+      (let [i (Pointer.get type-field t) end (+ i (Pointer.get type-fields t)) yes (and (has-drop t) (/= (Pointer.get ns-concurrent (ty-arg t)) 0))]
+        (do (while (and (not yes) (< i end)) (do (set! yes (frees (Pointer.get field-type i))) (set! i (+ i 1)))) yes))
+      (or (= (ty-kind t) ty-array) (= (ty-kind t) ty-fn))))
+
   (sig note-drop (Fn [Int] Unit))
   (defn note-drop [t]
-    (when (and noting (or (/= (find-owned t a-drop) 0) (/= (find-owned t a-function) 0)))
+    (when (and noting (or (or (/= (find-owned t a-drop) 0) (/= (find-owned t a-function) 0)) (and interrupting (frees t))))
       (when (not (is-noted ev-drop t)) (note ev-drop 0 t 0))))
 
   (sig note-alloc (Fn [Int] Unit))
