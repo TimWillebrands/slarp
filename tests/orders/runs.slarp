@@ -50,6 +50,20 @@
         sender (Thread.spawn (fn [] (do (Channel.send! &mine 1) (Channel.close! &mine) 0)))]
     (do (is (sum-of &c) 1 "what was sent before it closed arrives") (Thread.join sender) ())))
 
+; One closes while another sends. What was sent according to `send!` arrives, and nothing else.
+(defn close-while-sending []
+  (let [c (Channel.new 2) a (Channel.share &c) b (Channel.share &c)
+        one (Thread.spawn (fn [] (if (Channel.send! &a 1) 1 0)))
+        two (Thread.spawn (fn [] (let [sent (Channel.send! &b 2)] (do (Channel.close! &b) (if sent 2 0)))))
+        got (sum-of &c)]
+    (is got (+ (Thread.join one) (Thread.join two)) "a channel that closes gives all that was sent")))
+
+; Whoever hears that it is closed also sees what the other one did before that.
+(defn done-before-closing []
+  (let [c (the (Channel.Channel Int) (Channel.new 2)) mine (Channel.share &c) n (AtomicInt.new 0) theirs (AtomicInt.share &n)
+        other (Thread.spawn (fn [] (do (AtomicInt.store-relaxed! &theirs 1) (Channel.close! &mine) (Channel.close! &mine) 0)))]
+    (do (is (sum-of &c) 0 "nothing was sent") (is (AtomicInt.load-relaxed &n) 1 "closing comes after what was done before it") (Thread.join other) ())))
+
 ; A sender that waits for room hears that the channel closes, and that nobody is left to receive.
 (defn close-on-sender [closes]
   (let [c (Channel.new 2) mine (Channel.share &c)
@@ -61,9 +75,18 @@
 (defn newest []
   (let [c (Channel.new 2) mine (Channel.share &c)
         other (Thread.spawn (fn [] (let [got 0] (do (for [i 0 2] (match (Channel.poll! &mine) (Maybe.Just x) (set! got (+ (* got 10) x)) (Maybe.Nothing) ())) got))))]
-    (do (for [i 1 4] (match (Channel.send-over! &c i) (Maybe.Just x) (Model.check (<= x i) "this never was in there") (Maybe.Nothing) ()))
+    (do (for [i 1 4] (foreach [x &(Channel.send-over! &c i)] (Model.check (<= @x i) "this never was in there")))
         (let [got (Thread.join other)]
           (Model.check (or (= got 0) (or (< got 4) (< (/ got 10) (mod got 10)))) "a channel gives what was sent first")))))
+
+; Two that never wait. What went out to make place comes back to one of them, so nothing gets lost.
+(defn sum-over [channel a b]
+  (let [n 0] (do (foreach [x &(Channel.send-over! channel a)] (set! n (+ n @x))) (foreach [x &(Channel.send-over! channel b)] (set! n (+ n @x))) n)))
+(defn two-newest [closes]
+  (let [c (Channel.new 2) mine (Channel.share &c) other (Thread.spawn (fn [] (sum-over &mine 1 10))) got (sum-over &c 100 1000)]
+    (do (when closes (Channel.close! &c))
+        (set! got (+ got (Thread.join other)))
+        (is (+ got (sum-of &c)) 1111 "what gives way comes back"))))
 
 ; ------------------------------------------------------------ rings
 
@@ -182,7 +205,11 @@
         (= i 14) (Model.every n (fn [] (lanes)))
         (= i 15) (Model.every n (fn [] (a-message)))
         (= i 16) (Model.every n (fn [] (send-and-close)))
-        (Model.every n (fn [] (one-sees-the-other)))))
+        (= i 17) (Model.every n (fn [] (one-sees-the-other)))
+        (= i 18) (Model.every n (fn [] (close-while-sending)))
+        (= i 19) (Model.every n (fn [] (done-before-closing)))
+        (= i 20) (Model.every n (fn [] (two-newest false)))
+        (Model.every n (fn [] (two-newest true)))))
 
 ; NUMBER PLACES, and `loud` to see how many orders there were, and what the threads did if something is wrong.
 (sig main (Fn [Int (Ptr (Ptr Byte))] Int))

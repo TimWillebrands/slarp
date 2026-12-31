@@ -467,8 +467,8 @@ Each of these has a `new`, and a `share` that gives the same one for another thr
 | `Channel.share` | `(Fn [(Ref (Channel a))] (Channel a))` | |
 | `Channel.send!` | `(Fn [(Ref (Channel a)) a] Bool)` | Waits for room. False if it is closed |
 | `Channel.offer!` | `(Fn [(Ref (Channel a)) a] (Maybe a))` | Does not wait. Gives the value back if it cannot be sent |
-| `Channel.send-over!` | `(Fn [(Ref (Channel a)) a] (Maybe a))` | Does not wait. Gives the oldest value, if that had to make room |
-| `Channel.receive!` | `(Fn [(Ref (Channel a))] (Maybe a))` | Waits for a value. `Nothing` if there will be none |
+| `Channel.send-over!` | `(Fn [(Ref (Channel a)) a] (Array a))` | Does not wait. Gives what had to make room: nothing, or the oldest value |
+| `Channel.receive!` | `(Fn [(Ref (Channel a))] (Maybe a))` | Waits for a value. `Nothing` if it is closed and empty, or if no other thread has it |
 | `Channel.poll!` | `(Fn [(Ref (Channel a))] (Maybe a))` | Does not wait |
 | `Channel.close!` | `(Fn [(Ref (Channel a))] Unit)` | |
 | `Ring.new` | `(Fn [Int] (Ring a))` | With room for at least so many |

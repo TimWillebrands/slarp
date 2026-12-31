@@ -168,6 +168,7 @@ meanwhile
 ```
 
 - The `fn` has to give a value. Give a number if there is nothing to tell.
+- If the system has no thread left, `Thread.spawn` stops the program. Lanes go on with fewer of them.
 - A `Thread` that is dropped is waited for. So no thread is left behind when a function returns.
 - A `panic` or a failed check in a thread stops the whole program. A failed check says where it was: `index 3 is outside an array of 3, in thread 1`, or
   `in lane 2`. So nobody waits for a thread that is not there anymore, and no lock stays closed.
@@ -205,13 +206,14 @@ line 2
 | --- | --- | --- |
 | `(Channel.send! &c x)` | Sends `x`, and gives `true` | Waits while the channel is full. `false` if it is closed |
 | `(Channel.offer! &c x)` | Sends `x`, and gives `(Maybe.Nothing)` | Does not wait: gives `x` back if it is full or closed |
-| `(Channel.send-over! &c x)` | Sends `x`. If it is full, the oldest one goes out, and that is what this gives | Does not wait. Gives `x` back if it is closed |
-| `(Channel.receive! &c)` | The oldest one, as `(Maybe.Just x)` | Waits. `(Maybe.Nothing)` if nothing can come anymore |
+| `(Channel.send-over! &c x)` | Sends `x`, and gives an array of what had to go out to make room: nothing, or the oldest one. It can be more if other threads send at the same time | Does not wait. `x` itself is in that array if it is closed |
+| `(Channel.receive! &c)` | The oldest one, as `(Maybe.Just x)` | Waits. `(Maybe.Nothing)` if it is closed and all came out, or if no other thread has it |
 | `(Channel.poll! &c)` | The same | Does not wait: `(Maybe.Nothing)` |
 | `(Channel.close! &c)` | Nobody can send from now on. What is in there can still be received | |
 
-So you choose what happens when it is full: wait, get the value back, or lose the oldest one. A channel where only one thread is left closes by
-itself, as nobody else would ever send or receive.
+So you choose what happens when it is full: wait, get the value back, or let the oldest one go. If only one thread still has a channel, that thread never waits,
+as nobody else would ever send or receive. But if two threads that only receive are left, they wait for each other: a channel does not know who sends. So
+call `Channel.close!` after the last value if several threads receive. Every value for which `send!` gave `true` before that still comes out, once.
 
 A `Ring` is the queue without the waiting. `(Ring.push! &r x)` is `false` when it is full, and `(Ring.pop! &r)` gives a `Maybe`. After
 `Ring.new` it does not ask for memory, takes no lock and makes no system call. So it fits a thread that makes sound, and
@@ -357,7 +359,7 @@ are made for that, and use the same rules:
 
 | System | Threads |
 | --- | --- |
-| macOS and Linux | Yes, on both processors. A program for Linux does not need the C library for it |
+| macOS and Linux | Yes, on both processors. A program for Linux does not need the C library for it. One that uses that library anyway, for [another function](c.md#where-c-functions-come-from), needs glibc 2.34 or newer for threads |
 | Windows | Yes |
 | [WebAssembly](webassembly.md) | One lane. `Thread.spawn` runs the `fn` at once, before it returns |
 | [Without an operating system](freestanding.md#threads) | One, until your kernel gives them |
@@ -367,12 +369,13 @@ work there: it stops with `this waits for another thread, and this system has on
 
 ## How sure is this?
 
-- **The rule.** [`formal/Slarp/Lanes.lean`](../formal/Slarp/Lanes.lean) has a model of lanes, threads, locks and moves, with proofs: a program that the checker of the
+- **The rule.** [`formal/Slarp/Lanes.lean`](../formal/Slarp/Lanes.lean) has a model of lanes, threads and moves, with proofs: a program that the checker of the
   model accepts has no data race, in any order of its steps, and lanes give the same end in each order. The model is not the compiler: a person compared
   the two. See [Ownership](ownership.md#is-it-true).
 - **The checker.** [`tests/errors.md`](../tests/errors.md) has a rejected and an accepted program for each rule, and [`tests/mutants.md`](../tests/mutants.md) breaks each rule
   to see that a test notices.
 - **The library.** [`tests/orders.slarp`](../tests/orders.slarp) runs small programs with locks, channels, rings and lanes in every order of their steps, up to a number of
-  switches, and with the old values that a processor can show. It also breaks the library in 33 ways, and has to notice each.
+  switches, and with the old values that a processor can show. It also breaks the library in 36 ways, and has to notice each. Its model of a processor
+  misses two things that a real one can do: a load that sees a store that comes later in the plan of another thread, and a compare-and-swap that fails on an old value.
 
 Not promised: that a program does not wait forever, that waiting threads get their turn in order, and that two threads print in some order.

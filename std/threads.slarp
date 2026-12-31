@@ -210,9 +210,11 @@
           (Pointer.set! record 2 name)
           (Pointer.set! record 8 1)
           (Pointer.set! record 9 1)
-          (when (/= (Raw.os-thread record) 0)
-            (let [old (Raw.os-called name)]
-              (do (Pointer.set! record 8 0) (do-work record) (Raw.os-called old) ())))
+          (let [answer (Raw.os-thread record)]
+            (do (assert (/= answer -2) "Thread.spawn: the system has no thread left")
+                (when (= answer -1) ; there are no threads here at all, so this one does it
+                  (let [old (Raw.os-called name)]
+                    (do (Pointer.set! record 8 0) (do-work record) (Raw.os-called old) ())))))
           (Thread.init record result))))
 
   (sig wait (Fn [(Ptr Int)] Unit))
@@ -342,6 +344,20 @@
           (do (Pointer.store-release! (Pointer.add @(Queue.turns queue) i) (+ at room))
               (Maybe.Just x))))))
 
+  ; A queue can close: then 2^60 is added to `tail`. No place ever has that turn, so each push after that finds the queue full, and each
+  ; one that got a place came before it. So whoever sees that it is closed also sees how many values there were in all.
+  (sig closed (Fn [] Int))
+  (defn closed [] (* 1073741824 1073741824))
+  (sig close (Fn [(Ref (Queue a))] Unit))
+  (defn close [queue] (do (Pointer.or-release! (Pointer.add @(Queue.count queue) tail) (closed)) ()))
+  (sig is-closed (Fn [(Ref (Queue a))] Bool))
+  (defn is-closed [queue] (>= (Pointer.load-acquire (Pointer.add @(Queue.count queue) tail)) (closed)))
+  ; Is it closed, and did everything that was in it come out? If a push is halfway, it did not.
+  (sig is-done (Fn [(Ref (Queue a))] Bool))
+  (defn is-done [queue]
+    (let [all (- (Pointer.load-acquire (Pointer.add @(Queue.count queue) tail)) (closed))]
+      (and (>= all 0) (= (Pointer.load-relaxed (Pointer.add @(Queue.count queue) head)) all))))
+
   ; The same queue once more, and one less. That says how many are left, and after the last one there is nothing.
   (sig share (Fn [(Ref (Queue a))] (Queue a)))
   (defn share [queue] (do (Raw.Count.one-more @(Queue.count queue)) @queue))
@@ -384,13 +400,12 @@
 (defmodule Channel
   (sealed)
   (opaque Channel)
-  (private end closed more space users at is-closed is-over)
+  (private end more space users at is-alone is-left)
   (offer new share send! offer! send-over! receive! poll! close!)
   (concurrent Channel share receive! poll! close! (keeps new send! offer! send-over!))
   (deftype (Channel a) [queue (Raw.Queue.Queue a)])
 
-  (def closed 1) ; in the memory of the queue
-  (def more 2)   ; the event that something was sent
+  (def more 2)   ; in the memory of the queue: the event that something was sent
   (def space 4)  ; and that something was received
   (def users 6)  ; how many threads have it. The count of the queue says how many can still look at its memory
   (sig at (Fn [(Ref (Channel a)) Int] (Ptr Int)))
@@ -402,61 +417,58 @@
   (sig share (Fn [(Ref (Channel a))] (Channel a)))
   (defn share [channel] (do (Raw.Count.one-more (at channel users)) (Channel.init (Raw.Queue.share (Channel.queue channel)))))
 
-  (sig is-closed (Fn [(Ref (Channel a))] Bool))
-  (defn is-closed [channel] (/= (Pointer.load-acquire (at channel closed)) 0))
-  ; Is there nobody who can end the waiting?
-  (sig is-over (Fn [(Ref (Channel a))] Bool))
-  (defn is-over [channel] (or (is-closed channel) (= (Pointer.load-acquire (at channel users)) 1)))
+  ; Is there nobody else who can end the waiting?
+  (sig is-alone (Fn [(Ref (Channel a))] Bool))
+  (defn is-alone [channel] (= (Pointer.load-acquire (at channel users)) 1))
+  (sig is-left (Fn [(Ref (Maybe a))] Bool))
+  (defn is-left [x] (match-ref x (Maybe.Just _) true (Maybe.Nothing) false))
 
   ; Nothing if x is sent, and x itself if it is full or closed.
   (sig offer! (Fn [(Ref (Channel a)) a] (Maybe a)))
   (defn offer! [channel x]
-    (if (is-closed channel)
-      (Maybe.Just x)
-      (let [left (Raw.Queue.push (Channel.queue channel) x)]
-        (do (when (match-ref &left (Maybe.Nothing) true (Maybe.Just _) false) (Raw.Event.tell (at channel more))) left))))
+    (let [left (Raw.Queue.push (Channel.queue channel) x)] (do (when (not (is-left &left)) (Raw.Event.tell (at channel more))) left)))
 
   ; Waits while it is full. False if it is closed, and then x is dropped.
   (sig send! (Fn [(Ref (Channel a)) a] Bool))
   (defn send! [channel x]
-    (let [left (offer! channel x) event (at channel space) waiting (match-ref &left (Maybe.Nothing) false (Maybe.Just _) true) sent (not waiting)]
+    (let [left (offer! channel x) event (at channel space) waiting (is-left &left) sent (not waiting)]
       (do (while waiting
             (let [seen (Raw.Event.begin event)]
               (do (set! left (match left (Maybe.Just y) (offer! channel y) (Maybe.Nothing) (Maybe.Nothing)))
-                  (cond (match-ref &left (Maybe.Nothing) true (Maybe.Just _) false) (do (set! waiting false) (set! sent true))
-                        (is-over channel) (set! waiting false)
+                  (cond (not (is-left &left)) (do (set! waiting false) (set! sent true))
+                        (or (Raw.Queue.is-closed (Channel.queue channel)) (is-alone channel)) (set! waiting false)
                         (Raw.Event.sleep event seen))
                   (Raw.Event.end event))))
           sent)))
 
-  ; Never waits: if it is full, x takes the place of the oldest one. That is what this gives. It gives x itself if x is not sent: the
-  ; channel is closed, or other threads are halfway with all of its places.
-  (sig send-over! (Fn [(Ref (Channel a)) a] (Maybe a)))
+  ; Never waits: if it is full, x takes the place of the oldest one. It gives what is not in there now: nothing if there was room, and
+  ; else that oldest one. It can be more than one, if other threads take the place that came free. And x itself is there too if it
+  ; is not sent: the channel is closed, or other threads are halfway with all of its places.
+  (sig send-over! (Fn [(Ref (Channel a)) a] (Array a)))
   (defn send-over! [channel x]
-    (let [left (offer! channel x) out (Maybe.Nothing) going (not (is-closed channel))]
-      (do (while (and going (match-ref &left (Maybe.Nothing) false (Maybe.Just _) true))
-            (do (match (Raw.Queue.pop (Channel.queue channel))
-                  (Maybe.Just old) (set! out (Maybe.Just old))
-                  (Maybe.Nothing) (set! going false))
-                (set! left (match left (Maybe.Just y) (offer! channel y) (Maybe.Nothing) (Maybe.Nothing)))
-                (when (is-closed channel) (set! going false))))
-          (if (match-ref &left (Maybe.Nothing) true (Maybe.Just _) false) out left))))
+    (let [left (offer! channel x) out [] going true queue (Channel.queue channel)]
+      (do (while (and going (is-left &left))
+            (match (if (Raw.Queue.is-closed queue) (Maybe.Nothing) (Raw.Queue.pop queue))
+              (Maybe.Just old) (do (set! out (Array.push-back out old))
+                                   (set! left (match left (Maybe.Just y) (offer! channel y) (Maybe.Nothing) (Maybe.Nothing))))
+              (Maybe.Nothing) (set! going false)))
+          (match left (Maybe.Just y) (Array.push-back out y) (Maybe.Nothing) out))))
 
   ; What was sent first, or nothing if there is nothing now.
   (sig poll! (Fn [(Ref (Channel a))] (Maybe a)))
   (defn poll! [channel]
     (let [x (Raw.Queue.pop (Channel.queue channel))]
-      (do (when (match-ref &x (Maybe.Nothing) false (Maybe.Just _) true) (Raw.Event.tell (at channel space))) x)))
+      (do (when (is-left &x) (Raw.Event.tell (at channel space))) x)))
 
-  ; Waits while there is nothing. Nothing if there never will be: it is closed, or nobody else has it.
+  ; Waits while there is nothing. Nothing if all came out of a closed one, or if nobody else has it and nothing is in there.
   (sig receive! (Fn [(Ref (Channel a))] (Maybe a)))
   (defn receive! [channel]
-    (let [x (poll! channel) event (at channel more) waiting (match-ref &x (Maybe.Nothing) true (Maybe.Just _) false)]
+    (let [x (poll! channel) event (at channel more) waiting (not (is-left &x))]
       (do (while waiting
-            (let [seen (Raw.Event.begin event) over (is-over channel)] ; before it looks: what was sent before that still counts
+            (let [seen (Raw.Event.begin event) alone (is-alone channel)] ; before it looks: what was sent before that still counts
               (do (set! x (poll! channel))
-                  (cond (match-ref &x (Maybe.Nothing) false (Maybe.Just _) true) (set! waiting false)
-                        over (set! waiting false)
+                  (cond (is-left &x) (set! waiting false)
+                        (or alone (Raw.Queue.is-done (Channel.queue channel))) (set! waiting false)
                         (Raw.Event.sleep event seen))
                   (Raw.Event.end event))))
           x)))
@@ -464,7 +476,7 @@
   ; Nothing can be sent from now on. What is in there can still be received.
   (sig close! (Fn [(Ref (Channel a))] Unit))
   (defn close! [channel]
-    (do (Pointer.store-seq! (at channel closed) 1) (Raw.Event.tell-all (at channel more)) (Raw.Event.tell-all (at channel space))))
+    (do (Raw.Queue.close (Channel.queue channel)) (Raw.Event.tell-all (at channel more)) (Raw.Event.tell-all (at channel space))))
 
   ; If one is left, that one can be waiting for the others.
   (sig end (Fn [(Ref (Channel a))] Unit))
