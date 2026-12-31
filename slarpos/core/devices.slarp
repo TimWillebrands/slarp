@@ -137,21 +137,27 @@
   (sig quiet (Fn [] Unit))
   (defn quiet [] (asm "msr cntp_ctl_el0, $0\n\tisb" "r" 0)))
 
+; Nothing interrupts the kernel. When something happens a core leaves its app, or wakes up, and then `arrive` is the handler: it asks what it
+; was before that core has the kernel, so another one can be busy with that. It may only touch its own registers and `news`, and the
+; compiler checks that: (concurrent (interrupt ...)). What has to be done about it is for the core that has the kernel, which gets it
+; from `take-news`.
 (defmodule Interrupts
   (sealed)
-  (private gate cpu timer serial wire enable all)
-  (offer next sleep)
+  (private gate cpu timer serial wire call enable all ask end quiet-clock quiet-serial hold news)
+  (offer take-news listen)
+  (concurrent news open-here close-here (interrupt arrive) (anywhere sleep ask end quiet-clock quiet-serial hold))
   (def gate 0xFF841000)                ; the GIC-400, that collects them
   (def cpu 0xFF842000)                 ; and its side for this core
   (def timer 30)
   (def serial 153)                     ; 57 of the video core
   (def wire 189)                       ; and the next one, of the Ethernet port
+  (def call 1)                         ; what one core sends to another
 
   (sig enable (Fn [Int] Unit))
   (defn enable [n]
     (let [p (Pointer.at Byte gate)]
       (do (Pointer.set-volatile! p (+ 0x400 n) 160u8)                ; its priority
-          (Pointer.set-volatile! p (+ 0x800 n) 1u8)                    ; for the first core
+          (Pointer.set-volatile! p (+ 0x800 n) 1u8)                    ; for the first core, but each has its own below 32
           (Register.write (+ (+ gate 0x100) (* 4 (/ n 32))) (bit-shift-left 1 (mod n 32))))))
 
   ; Write ones in all eight registers from this one on: for each of 256 interrupts.
@@ -173,25 +179,68 @@
   (sig open (Fn [] Unit))
   (defn open []
     (do (close)
-        (enable timer)
+        (Pointer.store-release! news 0)
         (enable serial)
         (Register.write gate 3)
+        (open-here)))
+
+  ; What each core has to do for itself.
+  (sig open-here (Fn [] Unit))
+  (defn open-here []
+    (do (enable timer)
+        (enable call)
         (Register.write (+ cpu 4) 0xFF)                                ; let every priority through
         (Register.write cpu 3)))
+  (sig close-here (Fn [] Unit))
+  (defn close-here [] (do (quiet-clock) (Register.write cpu 0)))
 
   ; The Ethernet port too, once somebody can make it quiet again.
   (sig add-wire (Fn [] Unit))
   (defn add-wire [] (do (enable wire) (enable (+ wire 1))))
 
-  ; Take one that waits, and say what it was: 1 for the clock, 2 for the serial port, 3 for the Ethernet port, 0 if there is
-  ; none that means something. The one of the serial port ends when its queue is empty.
-  (sig next (Fn [] Int))
-  (defn next []
-    (let [answer (Register.read (+ cpu 0xC)) n (bit-and answer 0x3FF)]
-      (do (when (= n timer) (asm "msr cntp_ctl_el0, $0\n\tisb" "r" 0))
-          (when (= n serial) (Register.write 0xFE201044 0x50))
-          (when (< n 1020) (Register.write (+ cpu 0x10) answer))
-          (cond (= n timer) 1 (= n serial) 2 (or (= n wire) (= n (+ wire 1))) 3 0))))
+  ; Make another core leave its app, or wake up. That one then asks for the kernel, and finds what there is to do.
+  (sig kick (Fn [Int] Unit))
+  (defn kick [core] (do (asm "dsb ish") (Register.write (+ gate 0xF00) (bit-or (bit-shift-left 1 (+ 16 core)) call))))
+
+  ; ---- the handler
+
+  ; What happened and nobody looked at yet: 2 for the serial port and 4 for the Ethernet port.
+  (def news (static Int 1 64))
+
+  ; Which one waits for this core, as the controller says it. That one is then busy until `end` gets the same number.
+  (sig ask (Fn [] Int))
+  (defn ask [] (Register.read (+ cpu 0xC)))
+  (sig end (Fn [Int] Unit))
+  (defn end [answer] (Register.write (+ cpu 0x10) answer))
+  (sig quiet-clock (Fn [] Unit))
+  (defn quiet-clock [] (asm "msr cntp_ctl_el0, $0\n\tisb" "r" 0))
+  ; The serial port asks again when something else comes in.
+  (sig quiet-serial (Fn [] Unit))
+  (defn quiet-serial [] (Register.write 0xFE201044 0x50))
+  ; Not this one, until `listen`: the Ethernet port goes on asking until somebody with the kernel makes it quiet.
+  (sig hold (Fn [Int] Unit))
+  (defn hold [n] (Register.write (+ (+ gate 0x180) (* 4 (/ n 32))) (bit-shift-left 1 (mod n 32))))
+
+  (sig arrive (Fn [] Unit))
+  (defn arrive []
+    (let [answer (ask) n (bit-and answer 0x3FF)]
+      (while (< n 1020)
+        (do (cond (= n timer) (quiet-clock)
+                  (= n serial) (do (quiet-serial) (Pointer.or-release! news 2) ())
+                  (or (= n wire) (= n (+ wire 1))) (do (hold n) (Pointer.or-release! news 4) ())
+                  ())
+            (end answer)
+            (set! answer (ask))
+            (set! n (bit-and answer 0x3FF))))))
+
+  ; ---- for the core that has the kernel
+
+  ; What happened since the last time.
+  (sig take-news (Fn [] Int))
+  (defn take-news [] (Pointer.swap-acquire! news 0))
+  ; The Ethernet port is quiet now, so it can ask again.
+  (sig listen (Fn [] Unit))
+  (defn listen [] (add-wire))
 
   ; Until there is one. It does not have to be let in for that.
   (sig sleep (Fn [] Unit))

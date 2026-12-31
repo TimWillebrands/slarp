@@ -13,6 +13,7 @@
 
 (include "core/boot.slarp")
 (include "core/devices.slarp")
+(include "core/cores.slarp")
 (include "core/screen.slarp")
 (include "core/space.slarp")
 (include "core/image.slarp")
@@ -23,18 +24,16 @@
 
 (defmodule System
   (sealed)
-  (private stop fail give-up failing fact say-what-is-there)
+  (private stop fail give-up claim-end begin-end failing closing fact say-what-is-there)
 
   ; There is no way to go on. Nobody may be there to see it or to pull the plug, so everybody on the wire hears the last things that
   ; the kernel said, three times as a packet can get lost, and then the machine starts again as after the plug. The
   ; emulator stops, so that a test ends.
   ; What goes wrong in here does not come here again, and if it hangs the watchdog is still there.
-  (def failing false)
   (sig give-up (Fn [] Unit))
   (defn give-up []
     (let [halt (Firmware.emulated) times 0]
-      (do (when failing (Firmware.restart halt))
-          (set! failing true)
+      (do (begin-end)
           (Watchdog.pet)
           (Light.set false)
           (while (< times 3)
@@ -45,6 +44,31 @@
           (Serial.finish)
           (Firmware.restart halt))))
 
+  ; Only one core stops the machine, the first that found a reason. From here on no other one goes on in the kernel. If something goes
+  ; wrong in this too, that is the end.
+  (def failing (static Int 1))         ; 1 + the core that does it
+  (def closing false)                  ; it is in give-up
+  (sig claim-end (Fn [] Unit))
+  (defn claim-end []
+    (let [me (+ (Cores.me) 1)
+          ; Before the caches are on a compare and swap may not work, and there is only one core.
+          was (if (State.is-open) (Pointer.compare-swap-acq-rel! failing 0 me)
+                (let [n (Pointer.load-acquire failing)] (do (Pointer.store-release! failing me) n)))]
+      (cond (= was 0) (State.seize)
+            (= was me) ()
+            (while true (asm "wfe")))))
+  (sig begin-end (Fn [] Unit))
+  (defn begin-end []
+    (do (claim-end)
+        (when closing (Firmware.restart (Firmware.emulated)))
+        (set! closing true)))
+
+  ; Nothing is left to do, and a core that has the kernel found that out.
+  (sig end (Fn [] Unit))
+  (defn end []
+    (do (when (not (Firmware.emulated)) (println "nothing is left to run, so the machine starts again"))
+        (give-up)))
+
   ; What panic and a failed assert in the kernel end in. There is nobody to go on.
   (sig stop (Fn [Int] Unit))
   (defn stop [code] (give-up))
@@ -53,7 +77,8 @@
   ; The kernel did something that it cannot do.
   (sig fail (Fn [Int Int Int] Unit))
   (defn fail [why pc address]
-    (do (when failing (give-up))
+    (do (when (= (Pointer.load-acquire failing) (+ (Cores.me) 1)) (give-up))
+        (claim-end)
         (print "\nthe kernel stopped: ")
         (println (cond (= why 0xF2005501) "index out of bounds"
                        (= why 0xF2005502) "no memory left"
@@ -106,9 +131,9 @@
               (Screen.blank 0x07313A)
               (say-what-is-there end)
               (when (not (Image.open)) (panic "there are no files behind this kernel, or they are damaged"))
-              (Loop.begin)
-              (when (not (Firmware.emulated)) (println "nothing is left to run, so the machine starts again"))
-              (give-up)))))
+              (match (Loop.begin)
+                (Maybe.Just k) (let [cores (Loop.wanted-cores &k)] (Turns.start k cores))
+                (Maybe.Nothing) (System.end))))))
   (export main "kernel_main"))
 
 (include "calls.slarp")
@@ -120,3 +145,4 @@
 (include-safe "kernel/apps.slarp")
 (include-safe "kernel/answers.slarp")
 (include-safe "kernel/loop.slarp")
+(include "core/turns.slarp")

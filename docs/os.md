@@ -24,7 +24,7 @@ firmware of the Pi is then Slarp.
 | The highest rank that can run goes first | A frame is on time, whatever else runs |
 | A frame is one list of what to draw, and one message | The kernel has work once a frame, and not for each triangle |
 | Small drivers in the kernel, large ones as an app | A large driver breaks more often, and an app can be started again |
-| One core first, then a loop on each | Apps run at the same time, but the kernel still runs on one core at a time |
+| A loop on each core, and one kernel that they pass on | Apps run at the same time, but the kernel still runs on one core at a time |
 
 ## The parts
 
@@ -110,7 +110,8 @@ The three apps in this picture have the same rank.
 - **The kernel is never interrupted.** An interrupt that comes while the kernel runs waits until the kernel enters an app. So no code in the
   kernel has to expect that something else changes its data.
 - **No interrupt handler works on kernel data.** A global [cannot own anything](syntax.md#top-level), so a handler
-  could not even reach the array of apps.
+  could not even reach the array of apps. The one handler that SlarpOS has says `(concurrent (interrupt arrive))`, and the compiler refuses it if it
+  touches more than atomics.
 - **Waiting costs nothing.** The kernel skips an app that waits for a key, a message or a moment. It sets the timer to
   the first moment that an app waits for. When all apps wait, the processor sleeps.
 - **The kernel uses no floats and no vectors.** So it only has to save those registers of an app when another app goes on, and not at each syscall.
@@ -119,7 +120,7 @@ The three apps in this picture have the same rank.
 
 The price is that long work in the kernel holds up everything. So long work has to be cut into steps, or done by an app.
 
-An app has one thread at first. The kernel could give it more, but the compiler cannot check threads that share data.
+An app has one thread. For more work at the same time you start another app, which the kernel can run on [another core](#more-cores).
 
 ## Who goes first
 
@@ -412,9 +413,23 @@ can have a chip of that kind too.
 
 ## More cores
 
-One core comes first. After that each core gets a loop of its own, with one lock around the kernel. A core takes the lock when something
+Each core has a loop of its own, and there is one lock around the kernel. A core takes the lock when something
 happened, and gives it back when it enters an app. So apps run at the same time, but two cores never run the kernel at the same time. The code of the kernel stays
 the same, and still nothing else changes its data.
+
+**The kernel is a value, and that is what the lock holds.** `State.take` waits and gives a `Kernel`, and `State.give` takes it back. So a core that gave
+it back does not have it any more, and `used after move` is the error for who tries. All functions of the kernel take that value or a reference to it, so
+none of them can run without the lock. Only the trusted core can call `State.take`. This does not cover globals, such as the last text of
+the serial port. For those there is the check for data races: the loop of a core is a `(concurrent (entry ...))`, and may only touch atomics outside of the one function
+that has the kernel. [`slarpos/tests/rules-test.slarp`](../slarpos/tests/rules-test.slarp) has a program for each of these errors.
+
+- **The first core starts the others**, with an address in the word of memory that each of them waits for. A core that does not answer within 0.1 seconds is left out,
+  and the machine goes on without it. With only one core, everything works as before.
+- **A core that runs an app holds its memory.** When another core ends that app, the memory is only freed after the first one came back.
+- **A core with nothing to do sleeps.** Who makes an app ready wakes a sleeping core for it, or interrupts the one whose app has the lowest rank.
+- **The first core gets all interrupts of devices.** The others only have their own timer, and the signal from another core.
+- **An app stays on its core while it can.** Its registers for floats are saved each time it stops, so any core can go on with it.
+- **A new kernel starts with one core.** The others first go back to the place where the firmware let them wait.
 
 A renderer gains the most from more cores. The lock costs little as long as apps seldom need the kernel, which is what [frames](#frames) are for.
 
@@ -423,6 +438,7 @@ A renderer gains the most from more cores. The lock costs little as long as apps
 [SlarpOS](../slarpos) boots in the emulator, and [its tests](../slarpos/README.md#tests) run in CI. Of this design it has:
 
 - The loop, with nothing that interrupts the kernel, turns of 20 ms and [ranks](#who-goes-first). The kernel is safe code around a trusted core in sealed modules.
+- [Four cores](#more-cores), each with that loop. A number in the file `etc/cores` limits how many the next kernel uses, as after `restart`.
 - Page tables for each app, and [apps as files](#apps-are-actors). A mistake ends one app, and the kernel says which mistake.
 - Permissions in a table for each app, and messages where the sender waits. The sender no longer has what it sends along with a message.
 - For an app, a permission is a value of an [opaque type](modules.md#opaque-types). So the ownership rules hold for it: lend it, or give it away.
@@ -469,7 +485,8 @@ Not tried yet, also not in SlarpOS:
 - **Times on a real Raspberry Pi.** The emulator counts instructions, and not the time that they take. It also does not show most mistakes with caches and
   the order of memory, and [on a real one](#on-a-real-raspberry-pi-4) not much was tried.
 - **Shared memory**: rings, and the lists and pictures of [frames](#frames).
-- **More than one core.**
+- **More than one core on a real Pi.** The emulator does not show a mistake with the caches of a core, or with an old entry of a page table that a core still knows.
+  A test with a mistake of that last kind in the kernel passed.
 
 ## What it needs from Slarp
 
@@ -530,7 +547,6 @@ and by a list of instructions with the numbers that LLVM gave them.
 
 - **Other processors.** The back end makes code for the processor of the Pi and for an x86-64, but the kernel only knows the machine of the Pi. A
   computer with an Intel or AMD processor needs its own start, page tables and drivers.
-- **The state of the kernel with more cores.** It has one owner. How does it get from core to core, in a way that the compiler can check?
 - **The format of a game.** Machine code behind page tables is the fastest. WebAssembly in an interpreter runs on any processor and isolates a game
   without page tables, but it is slower. [WASM-4](https://wasm4.org/docs/) would be a small way to try that: 160 by 160 pixels and four colours.
 - **An app with a high rank that never waits.** It could get a limit for the time that it may use, but who sets that?
@@ -568,7 +584,7 @@ and by a list of instructions with the numbers that LLVM gave them.
 8. The SD card, and a keyboard over USB. Then you need no other computer. Done: [a desktop](#people-and-agents) with an editor, for people and agents
 9. The renderer as an app, with shared memory, and the first game of the console
 10. Uxn, if the console wants games that are not compiled
-11. More cores
+11. Done: [more cores](#more-cores). Not yet on a real Pi
 12. Rings
 13. [Sound over HDMI](#sound), once a real Pi has played it
 14. The graphics chip
