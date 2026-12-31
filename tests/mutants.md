@@ -6294,8 +6294,8 @@ Also without inference.
 ## race: where a parameter points
 
 ```diff
--(do (widen-reach v (input-bit i at-target) (input-bit i at-inside))
-+(do (widen-reach v 0 (input-bit i at-inside))
+-(widen-reach v (input-bit i at-target) (inside-of i (type-of v)))
++(widen-reach v 0 (inside-of i (type-of v)))
 ```
 
 ## race: what a function gives is of what goes in
@@ -6405,4 +6405,32 @@ Also without inference.
 -                      (widen-borrow v
 +(do ()
 +                      (widen-borrow v
+```
+
+## race: what is lent stays there, also without threads
+
+```diff
+-(+ as-lends (+ as-entry as-interrupt))
++(+ as-entry as-interrupt)
+```
+
+## race: who lends can write
+
+```diff
+-(+ as-lends as-writes)
++as-lends
+```
+
+## race: nothing is inside what leads nowhere
+
+```diff
+-(if (and (is-ref t) (not (leads-away (ty-arg t)))) 0 (input-bit i at-inside))
++(input-bit i at-inside)
+```
+
+## race: what holds a reference has something inside
+
+```diff
+-(if (and (is-ref t) (not (leads-away (ty-arg t)))) 0 (input-bit i at-inside))
++(if (is-ref t) 0 (input-bit i at-inside))
 ```

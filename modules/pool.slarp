@@ -1,0 +1,90 @@
+; Things that come and go, such as the enemies of a game, each with a number that means only that one. The number of one that is gone finds
+; nothing, also when another one took its place. It is a plain value: it can be in other things, go to other threads, and be sent to a host.
+;
+;   (let [enemies (Pool.new) id (Pool.add! &enemies (Enemy.init 100))]
+;     (Pool.with &enemies id (fn [enemy] @(Enemy.health enemy))))    ; (Maybe.Just 100)
+;
+; Whoever has a reference to a pool can add to it and take out of it. It is made of lists, so it checks what those check.
+(include "cell.slarp")
+
+(defmodule Pool
+  (sealed)
+  (opaque Pool)
+  (private place turn is-now)
+  ; What is at each place, and how often something came or went there: that is odd while there is something.
+  (deftype (Pool a) [items (List.List (Maybe a)) turns (List.List Int) free (List.List Int)])
+  (deftype (Id a) [number Int])
+
+  (sig new (Fn [] (Pool a)))
+  (defn new [] (Pool.init (List.new) (List.new) (List.new)))
+
+  ; An id is a place, and the turn that it had there.
+  (sig place (Fn [(Id a)] Int))
+  (defn place [id] (bit-and @(Id.number &id) 0xffffffff))
+  (sig turn (Fn [(Id a)] Int))
+  (defn turn [id] (bit-shift-right @(Id.number &id) 32))
+  (sig is-now (Fn [(Ref (Pool a)) (Id a)] Bool))
+  (defn is-now [pool id] (and (< (place id) (List.length (Pool.turns pool))) (= (List.get (Pool.turns pool) (place id)) (turn id))))
+
+  ; As a number, for a host or a file. Not every number is one of something: then it finds nothing.
+  (sig to-int (Fn [(Id a)] Int))
+  (defn to-int [id] @(Id.number &id))
+  (sig from-int (Fn [Int] (Id a)))
+  (defn from-int [n] (Id.init (if (= (bit-and (bit-shift-right n 32) 1) 1) (bit-and n 0x7fffffffffffffff) 0)))
+
+  (sig add! (Fn [(Ref (Pool a)) a] (Id a)))
+  (defn add! [pool x]
+    (let [i (match (List.pop! (Pool.free pool)) (Maybe.Just i) i (Maybe.Nothing) (List.length (Pool.items pool)))]
+      (if (= i (List.length (Pool.items pool)))
+        (do (List.push! (Pool.items pool) (Maybe.Just x)) (List.push! (Pool.turns pool) 1) (Id.init (+ i 0x100000000)))
+        (let [turn (+ (List.get (Pool.turns pool) i) 1)]
+          (do (List.put! (Pool.items pool) i (Maybe.Just x))
+              (List.put! (Pool.turns pool) i turn)
+              (Id.init (+ i (bit-shift-left turn 32))))))))
+
+  ; Nothing if it is gone already. Its place is for another one from now on.
+  (sig remove! (Fn [(Ref (Pool a)) (Id a)] (Maybe a)))
+  (defn remove! [pool id]
+    (if (not (is-now pool id))
+      (Maybe.Nothing)
+      (let [i (place id)]
+        (do (List.put! (Pool.turns pool) i (+ (turn id) 1))
+            ; a place of which the turn does not fit in a number anymore is not used again
+            (when (< (turn id) 0x7ffffffd) (List.push! (Pool.free pool) i))
+            (List.swap! (Pool.items pool) i (Maybe.Nothing))))))
+
+  (sig has (Fn [(Ref (Pool a)) (Id a)] Bool))
+  (defn has [pool id] (is-now pool id))
+  (sig length (Fn [(Ref (Pool a))] Int))
+  (defn length [pool]
+    (let [n 0 turns (Pool.turns pool)] (do (for [i 0 (List.length turns)] (set! n (+ n (bit-and (List.get turns i) 1)))) n)))
+  ; A copy of it.
+  (sig get (Fn [(Ref (Pool a)) (Id a)] (Maybe a)))
+  (defn get [pool id] (if (is-now pool id) (List.get (Pool.items pool) (place id)) (Maybe.Nothing)))
+  ; What f gives when it gets a reference to it.
+  (sig with (Fn [(Ref (Pool a)) (Id a) (Fn [(Ref a)] b)] (Maybe b)))
+  (defn with [pool id f]
+    (if (is-now pool id)
+      (let [g &f]
+        (List.at (Pool.items pool) (place id) (fn [item] (match-ref item (Maybe.Just x) (Maybe.Just (g x)) (Maybe.Nothing) (Maybe.Nothing)))))
+      (Maybe.Nothing)))
+  ; It becomes what f makes of it. False if it is gone.
+  (sig change! (Fn [(Ref (Pool a)) (Id a) (Fn [a] a)] Bool))
+  (defn change! [pool id f]
+    (if (is-now pool id)
+      (match (List.swap! (Pool.items pool) (place id) (Maybe.Nothing))
+        (Maybe.Just x) (do (List.put! (Pool.items pool) (place id) (Maybe.Just (f x))) true)
+        (Maybe.Nothing) false) ; f of another change! is busy with it
+      false))
+
+  ; The ids of all that there are, in the order of their places. That is the same each time that the same things came and went.
+  (sig ids (Fn [(Ref (Pool a))] (Array (Id a))))
+  (defn ids [pool]
+    (let [all [] turns (Pool.turns pool)]
+      (do (for [i 0 (List.length turns)]
+            (let [turn (List.get turns i)] (when (= (bit-and turn 1) 1) (set! all (Array.push-back all (Id.init (+ i (bit-shift-left turn 32))))))))
+          all)))
+  ; (f id x) for each. f cannot add or remove: collect the ids, and do that after.
+  (sig each (Fn [(Ref (Pool a)) (Fn [(Id a) (Ref a)] Unit)] Unit))
+  (defn each [pool f]
+    (let [g &f] (foreach [id &(ids pool)] (let [one @id] (do (with pool one (fn [x] (do (g one x) 0))) ()))))))

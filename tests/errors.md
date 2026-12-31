@@ -7873,7 +7873,7 @@ atomic. [Lanes](../docs/concurrency.md) only read what they share.
 (include "std.slarp") (include "threads.slarp")
 (deftype World [items (Array Int) total Int]) (deftype Pair [left World right World]) (def count 0) (def table (static Int 8))
 (register c-abs (Fn [Int] Int) "labs") (sig go (Fn [(Ref (Array Int)) (Ref World) (Ref Pair) (Ptr Int)] Int))
-(defn put [xs i] (Array.aset! xs i 1)) (defn tick [] (set! count (+ count 1))) (defn now [] count) (defn fill [w] (put (World.items w) 0)) (defn call [f] (f)) (defn go [xs w pair p] (do ___ 0))
+(defn put [xs i] (Array.aset! xs i 1)) (defn tick [] (set! count (+ count 1))) (defn now [] count) (defn fill [w] (put (World.items w) 0)) (defn call [f] (f)) (sig lend (Fn [(Ref (Array Int))] Unit)) (defn lend [xs] ()) (concurrent (lends lend)) (defn go [xs w pair p] (do ___ 0))
 (defn main [] (let [n 0] (go &[1 2 3] &(World.init [1] 2) &(Pair.init (World.init [1] 2) (World.init [1] 2)) (Pointer.to &n))))
 ```
 
@@ -7919,6 +7919,8 @@ atomic. [Lanes](../docs/concurrency.md) only read what they share.
 | `(let [own [1 2 3] f (fn [i] (Array.aset! &own i 1))] (do (f 0) (Lanes.each 3 f)))` | `data race: own is shared, and written here` |
 | `(let [f (if (= (Array.length xs) 0) (fn [i] (put xs i)) (fn [i] ()))] (Lanes.each 3 f))` | `data race: xs is shared, and written here` |
 | `(let [f (if (= (Array.length xs) 0) (fn [i] (print-int i)) (fn [i] ()))] (Lanes.each 3 f))` | accepted |
+| `(Lanes.each 3 (fn [i] (lend xs)))` | `data race: xs is shared, and written here` |
+| `(lend xs)` | accepted |
 
 What a function can reach is known by where a pointer came from: a parameter, a capture, the memory of the program, or the function itself.
 
@@ -7962,7 +7964,7 @@ What is split is for the lane that gets it, so nothing else that goes in may lea
 (include "std.slarp") (include "threads.slarp")
 (deftype World [xs (Array Int) vs (Array Int)]) (deftype View [r (Ref (Array Int))]) (deftype Tree [kids (Array Tree) vals (Array Int)]) (sig first-kid (Fn [(Ref Tree)] (Ref Tree)))
 (defn first-kid [t] (Array.nth (Tree.kids t) 0)) (sig go (Fn [(Ref World) (Ref (Array Int)) (Ref (Array Int)) (Ref Tree)] Int))
-(defn put [xs] (Array.aset! xs 0 1)) (sig both (Fn [(Ref (Array Int)) (Ref (Array Int))] Unit)) (defn both [xs ys] (Lanes.split! xs 1 (fn [part i] (Array.aset! part 0 @(Array.nth ys i))))) (defn go [w xs ys tree] (do ___ 0))
+(defn put [xs] (Array.aset! xs 0 1)) (defn its-xs [w] (World.xs w)) (defn its-r [v] (View.r v)) (sig both (Fn [(Ref (Array Int)) (Ref (Array Int))] Unit)) (defn both [xs ys] (Lanes.split! xs 1 (fn [part i] (Array.aset! part 0 @(Array.nth ys i))))) (defn go [w xs ys tree] (do ___ 0))
 (defn main [] (go &(World.init [1 2] [3 4]) &[1 2] &[3 4] &(Tree.init [(Tree.init [] [1])] [2])))
 ```
 
@@ -8006,6 +8008,9 @@ What is split is for the lane that gets it, so nothing else that goes in may lea
 | `(let [t (Tree.init [(Tree.init [] [1])] [2]) vals (Tree.vals (first-kid &t))] (Lanes.split! (Tree.kids &t) 1 (fn [part i] (print-int (+ (Array.length part) @(Array.nth vals 0))))))` | `data race: what is split here is used in another way too` |
 | `(let [t (Tree.init [(Tree.init [] [1])] [2]) kids (Tree.kids &t)] (Lanes.split! (Tree.vals (first-kid &t)) 1 (fn [part i] (print-int (+ (Array.length kids) @(Array.nth part 0))))))` | `data race: what is split here is used in another way too` |
 | `(let [t (World.init [1] [2]) ys (World.vs &t)] (Lanes.split! (World.xs &t) 1 (fn [part i] (Array.aset! part 0 @(Array.nth ys 0)))))` | accepted |
+| `(Lanes.split! &[(World.init [1] [2])] 1 (fn [part i] (put (its-xs (Array.nth part 0)))))` | accepted |
+| `(Lanes.split! &[(View.init xs)] 1 (fn [part i] (put @(its-r (Array.nth part 0)))))` | `data race: part is shared, and written here` |
+| `(Lanes.split! &[(View.init xs)] 1 (fn [part i] (print-int @(Array.nth @(its-r (Array.nth part 0)) 0))))` | accepted |
 
 A thread lives on, so it gets what is moved to it, and nothing that others can still use.
 
@@ -8081,9 +8086,9 @@ The compiler believes what trusted code says of its own functions with `concurre
 | --- | --- |
 | `(concurrent)` | `bad top-level form` |
 | `(concurrent 1)` | `expected a name` |
-| `(concurrent (tick))` | `expected a name, or (word name ...) with lanes, looks, thread, shows, keeps, writes, entry, interrupt or anywhere` |
-| `(concurrent (nope tick))` | `expected a name, or (word name ...) with lanes, looks, thread, shows, keeps, writes, entry, interrupt or anywhere` |
-| `(concurrent (lanes))` | `expected a name, or (word name ...) with lanes, looks, thread, shows, keeps, writes, entry, interrupt or anywhere` |
+| `(concurrent (tick))` | `expected a name, or (word name ...) with lanes, looks, thread, shows, lends, keeps, writes, entry, interrupt or anywhere` |
+| `(concurrent (nope tick))` | `expected a name, or (word name ...) with lanes, looks, thread, shows, lends, keeps, writes, entry, interrupt or anywhere` |
+| `(concurrent (lanes))` | `expected a name, or (word name ...) with lanes, looks, thread, shows, lends, keeps, writes, entry, interrupt or anywhere` |
 | `(concurrent ())` | `expected a name` |
 | `(concurrent nope)` | `unbound symbol: nope` |
 | `(concurrent (lanes nope))` | `unbound symbol: nope` |
@@ -8171,6 +8176,23 @@ Memory that is only an address has no owner. With `Pointer.take` and `Pointer.pu
 | `(deftype View [r (Ref Int)]) (sig f (Fn [(Ptr View)] Int)) (defn f [p] (let [v (Pointer.take p 0)] @@(View.r &v)))` | `holds a reference, cannot be used here: View` |
 | `(deftype View [r (Ref Int)]) (sig f (Fn [(Ptr View) (Ref Int)] Unit)) (defn f [p r] (Pointer.put! p 0 (View.init r)))` | `holds a reference, cannot be used here: View` |
 | `(deftype View [r (Ref Int)]) (sig f (Fn [(Ptr View)] Int)) (defn f [p] @@(View.r (Pointer.ref p)))` | accepted |
+
+What a function of trusted code lends to an fn stays there, also in a program without threads.
+
+```clojure
+(include "std.slarp")
+(deftype Box [p (Ptr Int)]) (def place (static Int 1)) (sig with (Fn [(Ref Box) (Fn [(Ref Int)] b)] b)) (defn with [box f] (f (Pointer.ref @(Box.p box))))
+(concurrent Box (lends with)) (sig go (Fn [(Ref Box)] Int)) (defn main [] (go &(Box.init place))) (defn go [box] (do ___ 0))
+```
+
+| Program | Error |
+| --- | --- |
+| `(println-show (with box (fn [x] (+ @x 1))))` | accepted |
+| `(println-show (with box (fn [x] x)))` | `what this fn gives can hold a reference: (Ref Int)` |
+| `(println-show ((with box (fn [x] (fn [] (+ @x 1))))))` | `what this fn gives can hold a reference: (Fn [] Int)` |
+| `(println-show ((with box (fn [x] (let [n @x] (fn [] (+ n 1)))))))` | `what this fn gives can hold a reference: (Fn [] Int)` |
+| `(println-show &(with box (fn [x] (Maybe.Just @x))))` | accepted |
+| `(println-show (with box (fn [x] (do (Pointer.set! (Pointer.to x) 0 5) @x))))` | accepted |
 
 The message says where it is written, and what the lane got it from.
 

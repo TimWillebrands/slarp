@@ -1,0 +1,91 @@
+; cell.slarp, pool.slarp and columns.slarp.
+(include "std.slarp")
+(include "threads.slarp")
+(include "../cell.slarp")
+(include "../pool.slarp")
+(include "../columns.slarp")
+
+(defn is [got want] (String.= &got &(str want)))
+
+(defn test-cell []
+  (let [c (Cell.new (str "ab"))]
+    (and (= (Cell.with &c (fn [s] (Array.length s))) 2)
+         (do (Cell.change! &c (fn [s] (Array.push-back s \c)))
+             (and (is (Cell.swap! &c (str "new")) "abc") (is (Cell.with &c (fn [s] @s)) "new"))))))
+; Two can look at the same time.
+(defn test-nested [] (let [c (Cell.new 3) r &c] (= (Cell.with r (fn [x] (Cell.with r (fn [y] (+ @x @y))))) 6)))
+(defn test-empty-cell []
+  (let [c (Cell.new [1 2]) out (Cell.take! &c)] (do (Cell.put! &c [3]) (and (= (Array.length &out) 2) (= (Cell.with &c (fn [xs] (Array.length xs))) 1)))))
+; What a host holds stays, and changes, until it comes back.
+(defn test-host []
+  (let [p (Cell.to-host (Cell.new [1 2]))]
+    (do (Cell.change-at! p (fn [xs] (Array.push-back xs 3)))
+        (and (= (Cell.with-at p (fn [xs] (Array.length xs))) 3)
+             (let [back (Cell.from-host p)] (is (Cell.with &back (fn [xs] (str xs))) "[1 2 3]"))))))
+
+(defn test-list []
+  (let [xs (List.new) all &xs]
+    (do (for [i 0 5] (List.push! all (str "n" i)))
+        (List.put! all 1 (str "one"))
+        (and (= (List.length all) 5)
+             (and (is (List.get all 1) "one")
+                  (and (is (List.remove! all 0) "n0")     ; the last one comes there
+                       (and (is (List.swap! all 3 (str "x")) "n3")
+                            (is (List.with all (fn [ys] (String.join ys " "))) "n4 one n2 x"))))))))
+(defn test-pop []
+  (let [xs (List.of [1 2]) all &xs]
+    (is (str &[(Maybe.or (List.pop! all) 0) (Maybe.or (List.pop! all) 0) (Maybe.or (List.pop! all) 0) (List.length all)]) "[2 1 0 0]")))
+(defn test-take-all []
+  (let [xs (List.of [1 2]) all &xs out (List.take-all! all)] (do (List.push! all 7) (and (is (str &out) "[1 2]") (is (str &(List.take-all! all)) "[7]")))))
+; Nobody but the lanes has the array of a list, and each has its own part.
+(defn test-list-lanes []
+  (let [xs (List.of (Array.range 0 100))]
+    (do (List.with &xs (fn [ys] (Lanes.split-on! 3 ys 7 (fn [part i] (for [j 0 (Array.length part)] (Array.aset! part j (* 2 @(Array.nth part j))))))))
+        (= (List.with &xs (fn [ys] (Array.reduce ys 0 (fn [a x] (+ a @x))))) 9900))))
+; A list can go to another thread and come back.
+(defn test-list-thread []
+  (let [xs (List.of [1]) back (Thread.join (Thread.spawn (fn [] (do (List.push! &xs 2) (List.take-all! &xs)))))] (is (str &back) "[1 2]")))
+
+(defn test-pool []
+  (let [p (Pool.new) pool &p a (Pool.add! pool (str "a")) b (Pool.add! pool (str "b")) gone (Pool.remove! pool a) c (Pool.add! pool (str "c"))]
+    (and (is (Maybe.or gone (str "")) "a")
+         (and (and (not (Pool.has pool a)) (and (Pool.has pool b) (Pool.has pool c)))
+              (and (= (Pool.length pool) 2)
+                   (and (is (Maybe.or (Pool.get pool a) (str "none")) "none")
+                        (is (Maybe.or (Pool.with pool c (fn [s] @s)) (str "none")) "c")))))))
+; c has the place of a, and another id.
+(defn test-old-id []
+  (let [p (Pool.new) pool &p a (Pool.add! pool 1)]
+    (do (Pool.remove! pool a)
+        (let [c (Pool.add! pool 2)]
+          (and (= (bit-and (Pool.to-int a) 0xffffffff) (bit-and (Pool.to-int c) 0xffffffff))
+               (and (/= (Pool.to-int a) (Pool.to-int c))
+                    (and (not (Pool.change! pool a (fn [x] 9))) (and (Pool.change! pool c (fn [x] (+ x 1))) (= (Maybe.or (Pool.get pool c) 0) 3)))))))))
+(defn test-any-number []
+  (let [p (Pool.new) pool &p a (Pool.add! pool 5) same (fn [n] (Maybe.or (Pool.get pool (Pool.from-int n)) -1))]
+    (is (str &[(same (Pool.to-int a)) (same 0) (same -1) (same 1) (same 0x100000001) (same 0x7fffffffffffffff)]) "[5 -1 -1 -1 -1 -1]")))
+(defn test-each []
+  (let [p (Pool.new) pool &p sum (List.of [0]) total &sum]
+    (do (for [i 0 5] (Pool.add! pool i))
+        (Pool.remove! pool @(Array.nth &(Pool.ids pool) 2))
+        (Pool.each pool (fn [id x] (List.put! total 0 (+ (* 10 (List.get total 0)) @x))))
+        (= (List.get total 0) 134))))
+
+(defcolumns Bodies [x Float32 speed Float32 alive Bool])
+(defn some-bodies [n]
+  (let [bodies (Bodies.new)] (do (for [i 0 n] (set! bodies (Bodies.add bodies (cast Float32 i) 0.5f32 (= (mod i 2) 0)))) bodies)))
+; Works on all of them, and on a part.
+(defn move-all! [bodies]
+  (let [xs (Bodies.x bodies) speeds (Bodies.speed bodies) i 0 n (Bodies.length bodies)]
+    (do (while (<= (+ i 4) n) (do (Float32x4.store! xs i (+ (Float32x4.load xs i) (Float32x4.load speeds i))) (set! i (+ i 4))))
+        (while (< i n) (do (Array.aset! xs i (+ @(Array.nth xs i) @(Array.nth speeds i))) (set! i (+ i 1)))))))
+
+(defn test-columns []
+  (let [b (some-bodies 3)]
+    (do (set! b (Bodies.remove b 0))
+        (and (= (Bodies.length &b) 2) (and (is (str (Bodies.x &b)) "[2.0 1.0]") (is (str (Bodies.alive &b)) "[true false]"))))))
+(defn test-columns-lanes []
+  (let [one (some-bodies 103) many (some-bodies 103)]
+    (do (move-all! &one)
+        (Bodies.split-on! 5 &many 10 (fn [part i] (move-all! part)))
+        (and (is (str (Bodies.x &one)) &(str (Bodies.x &many))) (= @(Array.nth (Bodies.x &many) 102) 102.5f32)))))

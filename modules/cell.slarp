@@ -1,0 +1,156 @@
+; A value in a place that stays where it is, and that is still checked: for a list that grows while others know it, and for
+; the state of a game that its host only knows by a pointer.
+;
+;   (Cell.with cell (fn [x] ...))        what the fn gives when it gets a reference to the value
+;   (Cell.change! cell (fn [x] ...))     the value becomes what the fn makes of it
+;   (List.push! list x)                  a list, in a cell. All its functions check the index
+;
+; A cell knows how it is used. It stops the program if it is changed while a `with` is busy with it, as the reference of that
+; would point to nothing. A cell can go to another thread and then belongs to that one. For a value that threads have together there is
+; Lock, in std/threads.slarp.
+(defmodule Cell
+  (sealed)
+  (opaque Cell)
+  (private size-of state-of mark-of end hold let-go owned given here Lent)
+  (concurrent Cell raw (keeps new) (writes change! take! put! swap! change-at!) (lends with with-at))
+  (deftype (Cell a) [place (Ptr a)])
+
+  ; In front of the value are two numbers. How many are busy with it, or -1 if it is taken out. And a mark, that says whether a
+  ; cell is here, and whether a Cell has it or the host.
+  (def owned 0x5ce11) (def given 0x5ce11e)
+  (sig size-of (Fn [(Ptr a)] Int))
+  (defn size-of [p] (- (Pointer.address (Pointer.add p 1)) (Pointer.address p)))
+  (sig state-of (Fn [(Ptr a)] (Ptr Int)))
+  (defn state-of [p] (Pointer.at Int (- (Pointer.address p) 16)))
+  (sig mark-of (Fn [(Ptr a)] (Ptr Int)))
+  (defn mark-of [p] (Pointer.add (state-of p) 1))
+  (sig here (Fn [(Ptr a)] (Ptr Int)))
+  (defn here [p]
+    (do (assert (not (Pointer.null? p)) "Cell: this pointer is null")
+        (let [mark (Pointer.get (mark-of p) 0)] (assert (or (= mark owned) (= mark given)) "Cell: there is no cell here, or not anymore"))
+        (state-of p)))
+
+  (sig new (Fn [a] (Cell a)))
+  (defn new [x]
+    (let [nothing (Pointer.at a 0) at (Pointer.address (alloc (+ 16 (size-of nothing)))) p (Pointer.at a (+ at 16))]
+      (do (assert (/= at 0) "Cell: out of memory")
+          (Pointer.set! (state-of p) 0 0)
+          (Pointer.set! (mark-of p) 0 owned)
+          (Pointer.put! p 0 x)
+          (Cell.init p))))
+
+  ; Whoever is busy with a value counts, until this is dropped.
+  (deftype Lent [state (Ptr Int)])
+  (sig hold (Fn [(Ptr Int)] Lent))
+  (defn hold [state]
+    (do (assert (>= (Pointer.get state 0) 0) "Cell: the value is taken out, or is being changed")
+        (Pointer.set! state 0 (+ (Pointer.get state 0) 1))
+        (Lent.init state)))
+  (sig let-go (Fn [(Ref Lent)] Unit))
+  (defn let-go [lent] (let [state @(Lent.state lent)] (Pointer.set! state 0 (- (Pointer.get state 0) 1))))
+  (implement drop Lent let-go)
+
+  ; What f gives when it gets a reference to the value. That cannot be the reference, or something with it in it.
+  (sig with (Fn [(Ref (Cell a)) (Fn [(Ref a)] b)] b))
+  (defn with [cell f] (let [lent (hold (state-of @(Cell.place cell)))] (f (Pointer.ref @(Cell.place cell)))))
+
+  ; Where the value is, for trusted code that reads it and is done before anybody can change it.
+  (sig raw (Fn [(Ref (Cell a))] (Ptr a)))
+  (defn raw [cell]
+    (let [p @(Cell.place cell)] (do (assert (>= (Pointer.get (state-of p) 0) 0) "Cell: the value is taken out, or is being changed") p)))
+
+  ; Take the value out, and put one in. In between there is nothing, and only put! works.
+  (sig take! (Fn [(Ref (Cell a))] a))
+  (defn take! [cell]
+    (let [p @(Cell.place cell) state (state-of p)]
+      (do (assert (<= (Pointer.get state 0) 0) "Cell: somebody is busy with this value")
+          (assert (= (Pointer.get state 0) 0) "Cell: the value is taken out, or is being changed")
+          (Pointer.set! state 0 -1)
+          (Pointer.take p 0))))
+  (sig put! (Fn [(Ref (Cell a)) a] Unit))
+  (defn put! [cell x]
+    (let [p @(Cell.place cell) state (state-of p)]
+      (do (assert (= (Pointer.get state 0) -1) "Cell.put!: there is a value already")
+          (Pointer.put! p 0 x)
+          (Pointer.set! state 0 0))))
+
+  (sig change! (Fn [(Ref (Cell a)) (Fn [a] a)] Unit))
+  (defn change! [cell f] (put! cell (f (take! cell))))
+  ; The value becomes x, and this gives what it was.
+  (sig swap! (Fn [(Ref (Cell a)) a] a))
+  (defn swap! [cell x] (let [old (take! cell)] (do (put! cell x) old)))
+
+  ; A pointer for a host, such as a program in C that calls (export ...) functions. From now on the host has the value, until it gives it
+  ; back with from-host. It can hold the pointer, and pass it to functions that use with-at and change-at!.
+  (sig to-host (Fn [(Cell a)] (Ptr a)))
+  (defn to-host [cell] (let [p @(Cell.place &cell)] (do (Pointer.set! (mark-of p) 0 given) p)))
+  (sig from-host (Fn [(Ptr a)] (Cell a)))
+  (defn from-host [p]
+    (do (here p)
+        (assert (= (Pointer.get (mark-of p) 0) given) "Cell.from-host: this was given back already")
+        (Pointer.set! (mark-of p) 0 owned)
+        (Cell.init p)))
+  (sig with-at (Fn [(Ptr a) (Fn [(Ref a)] b)] b))
+  (defn with-at [p f] (let [lent (hold (here p))] (f (Pointer.ref p))))
+  (sig change-at! (Fn [(Ptr a) (Fn [a] a)] Unit))
+  (defn change-at! [p f] (do (here p) (let [cell (Cell.init p)] (do (change! &cell f) (to-host cell) ()))))
+
+  (sig end (Fn [(Ref (Cell a))] Unit))
+  (defn end [cell]
+    (let [p @(Cell.place cell) state (state-of p)]
+      (when (= (Pointer.get (mark-of p) 0) owned)
+        (do (assert (<= (Pointer.get state 0) 0) "Cell: somebody is busy with this value")
+            (Pointer.set! (mark-of p) 0 0)
+            (when (= (Pointer.get state 0) 0) (let [last (Pointer.take p 0)] ()))
+            (dealloc (Pointer.at Byte (Pointer.address state)))))))
+  (implement drop Cell end))
+
+; An array in a cell: whoever has a reference to the list can make it longer.
+(defmodule List
+  (sealed)
+  (opaque List)
+  (concurrent List new length get (keeps of) (writes push! put! pop! swap! remove! clear! take-all!) (lends with at))
+  (deftype (List a) [cell (Cell.Cell (Array a))])
+
+  (sig new (Fn [] (List a)))
+  (defn new [] (List.init (Cell.new [])))
+  (sig of (Fn [(Array a)] (List a)))
+  (defn of [xs] (List.init (Cell.new xs)))
+
+  ; All of it as one array, for a loop, for vectors or for lanes. Meanwhile the list cannot get longer or shorter.
+  (sig with (Fn [(Ref (List a)) (Fn [(Ref (Array a))] b)] b))
+  (defn with [list f] (Cell.with (List.cell list) f))
+  (sig length (Fn [(Ref (List a))] Int))
+  (defn length [list] (Array.length (Pointer.ref (Cell.raw (List.cell list)))))
+  ; A copy of element i.
+  (sig get (Fn [(Ref (List a)) Int] a))
+  (defn get [list i] @(Array.nth (Pointer.ref (Cell.raw (List.cell list))) i))
+  ; What f gives when it gets a reference to element i.
+  (sig at (Fn [(Ref (List a)) Int (Fn [(Ref a)] b)] b))
+  (defn at [list i f] (let [g &f] (Cell.with (List.cell list) (fn [xs] (g (Array.nth xs i))))))
+
+  (sig push! (Fn [(Ref (List a)) a] Unit))
+  (defn push! [list x] (let [cell (List.cell list)] (Cell.put! cell (Array.push-back (Cell.take! cell) x))))
+  (sig put! (Fn [(Ref (List a)) Int a] Unit))
+  (defn put! [list i x] (let [cell (List.cell list)] (Cell.put! cell (Array.aset (Cell.take! cell) i x))))
+  ; Element i becomes x, and this gives what it was.
+  (sig swap! (Fn [(Ref (List a)) Int a] a))
+  (defn swap! [list i x]
+    (let [cell (List.cell list) xs (Cell.take! cell) p (Array.unsafe-raw &xs) old (do (Array.nth &xs i) (Pointer.take p i))]
+      (do (Pointer.put! p i x) (Cell.put! cell xs) old)))
+  ; The last one.
+  (sig pop! (Fn [(Ref (List a))] (Maybe a)))
+  (defn pop! [list] (let [n (length list)] (if (= n 0) (Maybe.Nothing) (Maybe.Just (remove! list (- n 1))))))
+  ; Element i. The last one comes in its place, so the others do not move.
+  (sig remove! (Fn [(Ref (List a)) Int] a))
+  (defn remove! [list i]
+    (let [cell (List.cell list) xs (Cell.take! cell) last (- (Array.length &xs) 1) p (Array.unsafe-raw &xs) old (do (Array.nth &xs i) (Pointer.take p i))]
+      (do (when (< i last) (Pointer.put! p i (Pointer.take p last)))
+          (Pointer.set! (Pointer.at Int (Pointer.address (Pointer.to &xs))) 1 last) ; an array is a pointer, its length and its room
+          (Cell.put! cell xs)
+          old)))
+  (sig clear! (Fn [(Ref (List a))] Unit))
+  (defn clear! [list] (let [old (Cell.swap! (List.cell list) [])] ()))
+  ; Everything, and the list is empty.
+  (sig take-all! (Fn [(Ref (List a))] (Array a)))
+  (defn take-all! [list] (Cell.swap! (List.cell list) [])))
