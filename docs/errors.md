@@ -265,6 +265,7 @@ A [shader](gpu.md) can do less than another function. If the mistake is in a fun
 | `between the stages of a shader go at most 64 numbers of 32 bits, got`, `a fragment shader gives at most 32 numbers of 32 bits, got` | The type is too large, or has something else in it than `Float32`, `Int32` and `UInt32` | |
 | `on-gpu needs a function with a sig and no type variables` | The same as for a shader | Write its `sig` |
 | `on-gpu needs the name of an instruction in quotes` | `(on-gpu f "sqrt")` | |
+| `each call of a shader can only have its own static` | `(on-gpu x "own")`, where `x` is not a [`static`](gpu.md#memory-of-one-call) | Make it one: `(def x (static Int32 64))` |
 
 Some mistakes only show when the code for the graphics processor is made. Those [have no line](#without-a-line).
 

@@ -73,10 +73,15 @@ files in `src/native/gpu/` take over:
 | --- | --- |
 | Which functions are instructions, and what a device needs for them | `builtins` |
 | Turn the blocks with jumps into `if`, `loop` and `break` | `structure` |
-| Find out for each address which memory it is in: of the call, of the group, the arguments, or what everybody shares | `spaces` |
+| Find out for each address which memory it is in: of the call, of the group, the arguments, or what everybody shares. A `static` with `(on-gpu x "own")` is of the call | `spaces` |
 | Choose which values need a variable | `values` |
 | Write it | `metal` as text, `spirv` as words, `v3d` as instructions |
 | For `v3d`: registers, spills, two instructions in one word, and the places behind a jump | `machine`, with `qpu` for how an instruction is written |
+
+`tidy` turns a small `if` into a choice between two values, and does more of that in a shader than in a program. A graphics processor does many calls
+at once, and where they part it does both ways after each other. Also, its driver only unrolls a loop with few ways through it. So up to 10 operations, also with floats,
+come before the choice, and an `and` or `or` of comparisons has no branch. There is one exception, that measurements found: a comparison of floats in a loop inside a
+loop stays behind its branch. Shaders that search a tree for what a ray hits are like that, and there an early way out saves more.
 
 At the symbol are 8 numbers of 8 bytes, then 64 letters, and then the code: what it is (1 SPIR-V, 2 Metal, 3 V3D, 0 nothing), its size, the three sizes of a group, the size of the
 arguments, the stage, and what it needs from a device. The letters are `f` or `i` for each number that goes from a vertex shader to a fragment shader.

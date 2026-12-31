@@ -198,13 +198,57 @@ you read it.
 [6 6 6 6 22 22 22 22]
 ```
 
+### Memory of one call
+
+With `(on-gpu name "own")`, each call of a shader has a `static` for itself, also in a vertex or fragment shader. That is the place for a small list, such as the
+stack of a walk through a tree:
+
+```clojure
+(include "std.slarp")
+(include "gpu/device.slarp")
+(use Gpu)
+
+(def stack (static Int32 32))
+(on-gpu stack "own")
+
+; Halve what is even, and make 3n + 1 of what is odd, until it is 1. What is halfway? Each call keeps its own way.
+(defkernel climb! [4 1 1] [out (Ptr Int32)]
+  (let [n (cast Int32 (+ 1 (id-x))) depth 0i32]
+    (do (while (and (> n 1i32) (< depth 32i32))
+          (do (Pointer.set! stack (cast Int depth) n) (set! depth (+ depth 1i32))
+              (set! n (if (= (bit-and n 1i32) 0i32) (/ n 2i32) (+ 1i32 (* 3i32 n))))))
+        (Pointer.set! out (id-x) (if (= depth 0i32) 0i32 (Pointer.get stack (cast Int (/ depth 2i32))))))))
+
+(defn main []
+  (let [device (Gpu.open) out (memory! device Int32 8)]
+    (do (start! device) (dispatch! device climb! [2 1 1] (.there &out)) (finish! device)
+        (println-show &(Array.append-raw [] (.here &out) 8))
+        0)))
+```
+
+```text
+[0 2 16 2 8 16 40 4]
+```
+
+- As with other `static`s, anything can be in it at the start.
+- Keep it small. A graphics processor has little fast memory for each call, and what does not fit there goes to ordinary memory.
+- [On the processor](#test-a-shader) all calls of a group share it. So do not read something after a `(barrier!)` that you put there before it.
+
+### Read four numbers at once
+
+`(load-four p)` gives the four `UInt32`s at `p` as a `Whole4`, with the fields `x`, `y`, `z` and `w`. The address has to be a multiple of 16. A graphics processor then goes to memory once, where four times
+`Pointer.get` can be four times. `(Float32.of-bits (cast Int (.x w)))` makes a `Float32` of one. It helps most in a shader that reads from places far
+apart, such as a search through a tree.
+
+### More than one dispatch
+
 Dispatches between `start!` and `finish!` can overlap. Put `(wait! device)` between two of them if the second one reads what the first one wrote.
 
 ## Textures
 
 | Function | What |
 | --- | --- |
-| `(new-picture device bytes 512 512 1 1)` | A picture of 512 by 512, with a depth of 1 and one level. A pixel has four numbers: of a byte each (`bytes`, from 0 to 1), of 16 bits (`halves`) or a `Float32` (`floats`) |
+| `(new-picture device bytes 512 512 1 1)` | A picture of 512 by 512, with a depth of 1 and one level. A pixel has four numbers: of a byte each (`bytes`, from 0 to 1), of 16 bits (`halves`) or a `Float32` (`floats`). With `wholes` it has four `UInt32`s, one level and a depth of 1, and you can [draw](#triangles) in it but not smooth it |
 | `(new-sampler device true true)` | How a texture is read: smooth, and repeating after its edge |
 | `(fill-picture! device picture 0 memory)`, `read-picture!` | Copies level 0 from memory, and back. Not between `start!` and `finish!` |
 
@@ -216,6 +260,7 @@ are `.volume` and `.volume-image`. In the shader:
 | `(sample t s at)` | The colour at a place from 0 to 1. Only in a fragment shader, which picks the level itself |
 | `(sample-level t s at level)`, `(sample-slopes t s at dx dy)` | The same in any shader |
 | `(texel t x y level)`, `(texture-size t level)` | One pixel, and how large it is |
+| `(texel-whole t x y level)` | One pixel of a picture of `wholes`, as a `Whole4`. The shader takes that picture as a `WholeTexture`: give it `(.whole-texture picture)` |
 | `(load image x y)`, `(store! image x y colour)` | One pixel of an image |
 | `(sample-volume t s at level)`, `volume-texel`, `load-volume`, `store-volume!` | The same with a depth |
 
@@ -263,8 +308,8 @@ is a struct that you define. Its first field is a `Vec4` for the place: x and y 
 - A pixel is drawn if its depth is not smaller than what the picture for the depth has. So 1 is near, and 0 is far. Without that picture, give `(Maybe.Nothing)`.
 - `(instance-index)` says which of the times this is. There are no buffers for corners: read them from memory, by `(vertex-index)`.
 - In a fragment shader, the place is that of the pixel, and each `Float32` is the mean of the three corners there. A whole number is that of the first corner.
-  `(is-front)`, `(discard!)`, `(across-x v)` and `(across-y v)` only work there.
-- To draw in more pictures at once, let the fragment shader give a struct with a `Vec4` for each.
+  `(is-front)`, `(primitive-index)`, `(discard!)`, `(across-x v)` and `(across-y v)` only work there. `(primitive-index)` is the number of the triangle in the draw.
+- To draw in more pictures at once, let the fragment shader give a struct with a `Vec4` for each. For a picture of `wholes` that is a `Whole4`.
 
 The modules open no window. Show the picture with another program or library, or write it to a file with `modules/png.slarp`.
 
@@ -365,10 +410,12 @@ The modules are Slarp code, and need only this from the compiler:
 | `(Shader.compute f 64 1 1)` | A `(Ptr Byte)` to the code of `f`, a `(Fn [(Ptr Arguments)] Unit)`. The arguments are a struct of your own of at most 128 bytes |
 | `(Shader.vertex f)`, `(Shader.fragment f)` | The same for a `(Fn [(Ptr Arguments) (Ptr Out)] Unit)` with at most 80 bytes, and a `(Fn [(Ptr Arguments) (Ptr In) (Ptr Out)] Unit)` with at most 48 |
 | `(on-gpu f "sqrt")` | A shader uses this instruction where `f` is called. The body of `f` is for the processor. [`builtins.slarp`](../src/native/gpu/builtins.slarp) has all names |
+| `(on-gpu x "own")` | [Each call](#memory-of-one-call) has the `static` `x` for itself |
 
 A type of your own can have the name `Shader`. If it has a field `compute`, `vertex` or `fragment`, that name is for the field, and the modules do not work.
 
-What is at that address is in [Back end](back-end.md#shaders).
+What is at that address is in [Back end](back-end.md#shaders). `Gpu.code-size`, `Gpu.code-bytes`, `(Gpu.member code i)` for the size `i` of a group, and the other
+functions of [`gpu.slarp`](../modules/gpu.slarp) read it, for a program that has its own way to a graphics processor.
 
 ## Not supported
 

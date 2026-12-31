@@ -437,6 +437,6 @@ The check does not know everything, and then it refuses. These programs have no 
 | Two parts of one array in `Lanes.split2!`, such as the left and the right half | `Lanes.split!` with parts that hold a piece of both, or two arrays |
 | A picture that is split in tiles. A part is a row of elements that are next to each other | Split it in strips of whole rows |
 | A function with more than 20 parameters and captures that starts lanes. The check sees those after number 20 as one | A struct |
-| A function that gets an `fn` and calls it in lanes, or takes one out of an array or a field, if another `fn` of that type in the program does something that lanes cannot. One `(fn [i] (Pointer.get p i))` spoils each `(Fn [Int] Int)` that goes to lanes in this way | Make that other `fn` a function with a name, that gets `p` as an argument. Or give the first a type of its own: one more parameter is enough |
+| A function that takes an `fn` out of an array or a field and gives it to lanes, if another `fn` of that type in the program does something that lanes cannot. One `(fn [i] (Pointer.get p i))` spoils each `(Fn [Int] Int)` that goes to lanes in this way | Give the `fn` as an argument, not in an array or a field: then the check knows which one it is. Or make the other `fn` a function with a name, that gets `p` as an argument |
 
 There is also no task that names all the values that it needs and starts when it has them. `Lock.with2!` does that for two locks.

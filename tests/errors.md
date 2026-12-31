@@ -8120,6 +8120,8 @@ atomic. [Lanes](../docs/concurrency.md) only read what they share.
 | `(let [f (if (= (Array.length xs) 0) (fn [i] (put xs i)) (fn [i] ()))] (Lanes.each 3 f))` | `data race: xs is shared, and written here` |
 | `(let [f (if (= (Array.length xs) 0) (fn [i] (print-int i)) (fn [i] ()))] (Lanes.each 3 f))` | accepted |
 | `(Lanes.each 3 (fn [i] (lend xs)))` | `data race: xs is shared, and written here` |
+| `(let [bad (fn [i] (Pointer.get p i)) f (fn [i] (* i 2))] (do (bad 0) (Lanes.each 3 (fn [i] (print-int (f i))))))` | accepted |
+| `(let [bad (fn [i] (Pointer.get p i)) f (fn [i] (* i 2))] (do (f 0) (Lanes.each 3 (fn [i] (print-int (bad i))))))` | `cannot go to another thread: (Ptr Int)` |
 | `(lend xs)` | accepted |
 | `(do (Lanes.map &[tick tick] (fn [f] (let [g @f] (do (g) 1)))) ())` | `data race: count is shared by the whole program, and written here` |
 | `(do (Lanes.map &[now now] (fn [f] (let [g @f] (g)))) ())` | accepted |
@@ -8129,6 +8131,25 @@ atomic. [Lanes](../docs/concurrency.md) only read what they share.
 | `(let [n 5 f (fn [] n)] (do (Lanes.map &[f] (fn [h] (let [g @h] (Thread.join (Thread.spawn g))))) ()))` | accepted |
 | `(do (Array.each &[tick] (fn [f] (let [g @f] (g)))) (Lanes.each 3 (fn [i] (let [run (fn [g] (g))] (run (fn [] ()))))))` | accepted |
 | `(do (Array.each &[tick] (fn [f] (let [g @f] (g)))) (Lanes.each 3 (fn [i] (let [run (fn [g] (g))] (run tick)))))` | `data race: count is shared by the whole program, and written here` |
+
+What a function captured counts for that function, also when others have its type, and when it got it as an argument. Out of an array or a
+field it can be any function of its type.
+
+```clojure
+(include "std.slarp") (include "threads.slarp") (deftype Box [f (Fn [Int] Int)]) (sig go (Fn [(Ptr Int)] Unit))
+(sig share (Fn [(Fn [Int] Int)] Unit)) (sig deeper (Fn [(Fn [Int] Int)] Unit)) (defn deeper [f] (share (fn [i] (+ 1 (f i)))))
+(defn share [f] (do (Lanes.map &[1 2] (fn [i] (f @i))) ())) (defn go [p] (let [bad (fn [i] (Pointer.get p i)) fine (fn [i] (* i 2)) box (Box.init (fn [i] (+ i 2))) all [(fn [i] (+ i 3))]] (do (bad 0) (fine 0) (@(Box.f &box) 0) ___)))
+(defn main [] (let [n 0] (do (go (Pointer.to &n)) 0)))
+```
+
+| Program | Error |
+| --- | --- |
+| `(share fine)` | accepted |
+| `(share bad)` | `cannot go to another thread: (Ptr Int)` |
+| `(deeper fine)` | accepted |
+| `(deeper bad)` | `cannot go to another thread: (Ptr Int)` |
+| `(share @(Box.f &box))` | `cannot go to another thread: (Ptr Int)` |
+| `(share @(Array.nth &all 0))` | `cannot go to another thread: (Ptr Int)` |
 
 [An operator](../docs/data-types.md#operators) of a type is a call too, and a field leads to what the struct leads to.
 
@@ -10426,6 +10447,19 @@ Only a compute shader has groups. A function that one of those may call can stil
 x.slarp:2: error: only a compute shader has memory of its group: heap, in share from x.slarp:3, in between from x.slarp:5, in p from x.slarp:6
 ```
 
+Memory of the call itself is for each shader:
+
+```clojure
+(deftype All [n Int]) (deftype V [x Float32 y Float32 z Float32 w Float32]) (def heap (static Int32 16)) (sig p (Fn [(Ptr All) (Ptr V) (Ptr V)] Unit))
+(sig share (Fn [Int] Int32)) (defn share [i] (Pointer.get heap i)) (defn p [a in out] (do (share 1) ())) ___
+(defn main [] (do (Shader.fragment p) 0))
+```
+
+| Program | Error |
+| --- | --- |
+| `(on-gpu heap "own")` | accepted |
+| `(def other (static Int32 16)) (on-gpu other "own")` | `only a compute shader has memory of its group: heap, in share from x.slarp:2, in p from x.slarp:3` |
+
 A function that a shader has an instruction for:
 
 ```clojure
@@ -10442,6 +10476,11 @@ ___
 | `(on-gpu none "fract")` | `unknown function: none` |
 | `(on-gpu any "fract")` | `on-gpu needs a function with a sig and no type variables: any` |
 | `(on-gpu guess "fract")` | `on-gpu needs a function with a sig and no type variables: guess` |
+| `(def room (static Int32 4)) (on-gpu room "own")` | accepted |
+| `(on-gpu half "own")` | `each call of a shader can only have its own static: half` |
+| `(def one 1) (on-gpu one "own")` | `each call of a shader can only have its own static: one` |
+| `(def room (static Int32 4)) (on-gpu room "fract")` | `unknown function: room` |
+| `(on-gpu none "own")` | `each call of a shader can only have its own static: none` |
 
 Safe code has no shaders of its own: nothing checks where the pointers in one point.
 
