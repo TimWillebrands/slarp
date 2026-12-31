@@ -3,7 +3,7 @@
   (use Tables Output Diagnostics Nodes Reader Types State Names Values Guard Eval Infer.Expressions
        Gen.Scope Gen.Data Linker)
   (private ns-is-definition ns-name-node ns-keep-link ns-survey-module ns-survey-use
-           ns-name-exists ns-survey-private ns-survey-offer ns-survey-sealed ns-survey-macro ns-define)
+           ns-name-exists ns-concurrent-word ns-note-concurrent ns-survey-concurrent ns-survey-private ns-survey-offer ns-survey-sealed ns-survey-macro ns-define)
 
   ; The last part of name q: what it is called inside its module.
   (sig ns-word (Fn [Int] Int))
@@ -21,7 +21,7 @@
         (or (or (or (sym-is s "deftype") (sym-is s "include"))
                 (or (sym-is s "defmodule") (sym-is s "use")))
             (or (or (or (sym-is s "private") (sym-is s "sealed")) (or (sym-is s "do") (sym-is s "include-safe")))
-                (or (or (sym-is s "defmacro") (or (sym-is s "defndynamic") (sym-is s "opaque")))
+                (or (or (sym-is s "defmacro") (or (sym-is s "defndynamic") (or (sym-is s "opaque") (sym-is s "concurrent"))))
                     (or (or (sym-is s "static") (sym-is s "offer")) (sym-is s "implement")))))))
 
   (sig ns-is-definition (Fn [Int] Bool))
@@ -128,6 +128,44 @@
                   (do (Pointer.set! ns-offered q true) (ns-name-exists f q c)))
                 (set! name (next name)))))))
 
+  ; What a list in a (concurrent ...) begins with, or 0.
+  (sig ns-concurrent-word (Fn [Int] Int))
+  (defn ns-concurrent-word [head]
+    (cond (node-is head "lanes") as-lanes
+          (node-is head "looks") as-looks
+          (node-is head "thread") (+ as-thread as-keeps)
+          (node-is head "shows") as-shows
+          (node-is head "keeps") as-keeps
+          (node-is head "writes") as-writes
+          (node-is head "entry") as-entry
+          (node-is head "interrupt") as-interrupt
+          (node-is head "anywhere") as-anywhere
+          0))
+
+  (sig ns-note-concurrent (Fn [Int Int Int Int] Unit))
+  (defn ns-note-concurrent [f c name how]
+    (do (expect-name name (line-of f))
+        (let [q (ns-qualify c (value name))]
+          (do (Pointer.set! ns-concurrent q (bit-or (Pointer.get ns-concurrent q) how)) (ns-name-exists f q c)))))
+
+  ; (concurrent name... (word name...)...)
+  (sig ns-survey-concurrent (Fn [Int Int] Unit))
+  (defn ns-survey-concurrent [f c]
+    (let [x (next (value f))]
+      (do (when (= x 0) (die (line-of f) "bad top-level form"))
+          (when (Pointer.get ctx-safe c) (not-safe (line-of f) (value (value f))))
+          (while (/= x 0)
+            (do (if (and (= (kind x) k-list) (/= (value x) 0))
+                  (let [how (ns-concurrent-word (value x)) name (next (value x))]
+                    (do (when (or (= how 0) (= name 0)) (die-in f "expected a name, or (word name ...) with lanes, looks, thread, shows, keeps, writes, entry, interrupt or anywhere"))
+                        ; only these make a program one with lanes or threads: the library says of itself what several can use
+                        (when (/= (bit-and how (+ (+ (+ as-lanes as-looks) (+ as-thread as-shows)) (+ as-entry as-interrupt))) 0) (set! watching true))
+                        (while (/= name 0)
+                          (do (ns-note-concurrent f c name (if (or (= how as-entry) (= how as-interrupt)) how (bit-or how as-shared)))
+                              (set! name (next name))))))
+                  (ns-note-concurrent f c x as-shared))
+                (set! x (next x)))))))
+
   ; (sealed)
   (sig ns-survey-sealed (Fn [Int Int] Unit))
   (defn ns-survey-sealed [f c]
@@ -199,6 +237,7 @@
               (or (node-is head "private") (node-is head "opaque")) (ns-survey-private f c)
               (node-is head "offer") (ns-survey-offer f c)
               (node-is head "sealed") (ns-survey-sealed f c)
+              (node-is head "concurrent") (ns-survey-concurrent f c)
               (or (node-is head "defmacro") (node-is head "defndynamic")) (ns-survey-macro f c)
               (and (ns-is-definition head) (/= (ns-name-node f) 0)) (ns-define f c (ns-name-node f))
               ())))))

@@ -1,7 +1,7 @@
 ; Code for lambdas and function values.
 (defmodule Gen.Closures
   (use Tables Output Diagnostics Nodes Types Infer.Terms Infer.Errors Infer.Expressions Instructions
-       Scope Ownership Drops Lifetimes Facts Expressions Layout Instances Helpers)
+       Scope Ownership Drops Lifetimes Facts Expressions Layout Instances Helpers Reach)
   (private max-lambdas lambda-node lambda-type lambda-name lambda-cap lambda-caps max-caps cap-sym
            cap-type cap-node fn-values sym-thunk inst-thunk
            scan-base is-form is-bound capture scan scan-all scan-let scan-cases scan-list
@@ -168,9 +168,11 @@
     (let [t (fn-type-at n s) i (Pointer.get sym-fn s)
           k (if (Pointer.get fn-generic i) (instance i t (line-of n)) 0)]
       (do (Pointer.set! (if (= k 0) sym-thunk inst-thunk) (if (= k 0) s k) true)
-          (emit-insert (emit-zero t)
-                       (emit-fn-pointer (if (= k 0) ".thunk" ".thunk-of") (if (= k 0) s k) "" "" t)
-                       0))))
+          (note-named n s k)
+          (let [v (emit-insert (emit-zero t)
+                               (emit-fn-pointer (if (= k 0) ".thunk" ".thunk-of") (if (= k 0) s k) "" "" t)
+                               0)]
+            (do (is-code v (if (= k 0) (+ (* 4 s) is-function) (+ (* 4 k) is-instance))) v)))))
 
   (sig emit-env-type (Fn [Int] Unit))
   (defn emit-env-type [q]
@@ -253,9 +255,12 @@
         (Pointer.set! lambda-caps q (- cap-count scan-base))
         (let [f (emit-insert (emit-zero t) (emit-fn-pointer ".fn" (Pointer.get lambda-name q) "" "" t) 0)
               base arg-count]
-          (if (= cap-count scan-base)
-            f
-            (absorb-args (emit-insert f (gen-captures n q) 1) base))))))
+          (let [v (if (= cap-count scan-base) f (emit-insert f (gen-captures n q) 1))]
+            (do (note-made n (Pointer.get lambda-name q) base)
+                (when (> arg-count base) (note-alloc n))
+                (absorb-args v base)
+                (is-code v (+ (* 4 (Pointer.get lambda-name q)) is-lambda))
+                v))))))
 
   ; The function to call, as a reference: it is only borrowed. One that the head
   ; computes lives in a temporary until the end of the scope.
@@ -298,7 +303,8 @@
             (emit ") : ptr, ") (emit-code-type t) (put \newline)))
         ; What comes out may borrow from whatever went in, and from where the closure
         ; does. Not from the closure itself, see emit-lambda.
-        (when (borrows ret)
+        (note-call-value n base)
+        (when (or (borrows ret) (and noting (reaches ret)))
           (let [i (+ base 1)]
             (do (absorb-inner v r)
                 (while (< i arg-count)
@@ -367,33 +373,37 @@
                 (set! i (+ i 1)))))
         (emit ") -> ") (emit-type ret) (emit " {\n") (emit "  %one = arith.constant 1 : i64\n")
         (set! to-body true)
+        (begin-body n -1 (+ (* 4 (Pointer.get lambda-name q)) is-lambda) ft)
         (while (< i (Pointer.get lambda-caps q))
           (do (push-env (Pointer.get cap-sym (+ first i)) (emit-env-member 1 q (+ i 2))
                         (Pointer.get cap-type (+ first i)) true false)
+              (note-captured-local i)
               (set! i (+ i 1))))
         (set! capture-count i)
         (let [p (value params) v 2]
           (while (/= p 0)
             (let [t (type-of v)]
-              (do (if (or (managed t) (is-data t))
+              (do (note-param (value p) v)
+                  (if (or (managed t) (is-data t))
                     (do (bind-value (value p) v)
                         (Pointer.set! env-mut (- env-count 1) false))
                     (push-env (value p) v t false false))
                   (set! p (next p))
                   (set! v (+ v 1))))))
         (let [v (gen (next params))]
-          (if (= ret t-unit)
-            (do (drop-value v)
-                (scope-end capture-count 0 n)
-                (emit "  func.return\n}\n"))
-            (do (expect v ret n (next params))
-                ; Nor can the result borrow from the captures: a function that is
-                ; passed a closure can then keep what it returns, and drop it.
-                (when (>= (Pointer.get val-hi v) 0)
-                  (die-outlives (Pointer.get val-hi v) n v))
-                (scope-end capture-count v n)
-                (emit "  func.return ") (emit-val v) (emit " : ") (emit-type ret)
-                (emit "\n}\n"))))
+          (do (if (= ret t-unit)
+                (do (drop-value v)
+                    (scope-end capture-count 0 n)
+                    (emit "  func.return\n}\n"))
+                (do (expect v ret n (next params))
+                    ; Nor can the result borrow from the captures: a function that is
+                    ; passed a closure can then keep what it returns, and drop it.
+                    (when (>= (Pointer.get val-hi v) 0)
+                      (die-outlives (Pointer.get val-hi v) n v))
+                    (scope-end capture-count v n)
+                    (emit "  func.return ") (emit-val v) (emit " : ") (emit-type ret)
+                    (emit "\n}\n")))
+              (end-body v)))
         (set! to-body false)
         (set! capture-count 0)
         (emit-body)

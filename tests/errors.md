@@ -4232,9 +4232,9 @@ type, so each that does has its own.
 ```
 
 ```text
-std/core.slarp:198: error: cannot copy File, as File has a drop function, in Array.filter (Fn [(Ref (Array File)) (Fn [(Ref File)] Bool)] (Array File)) from x.slarp:6
-std/core.slarp:198: error: cannot copy File, as File has a drop function, in Array.filter (Fn [(Ref (Array File)) (Fn [(Ref File)] Bool)] (Array File)) from x.slarp:8
-std/core.slarp:241: error: cannot copy Sock, as Sock has a drop function, in Array.sort (Fn [(Ref (Array Sock)) (Fn [(Ref Sock) (Ref Sock)] Bool)] (Array Sock)) from x.slarp:14
+std/core.slarp:193: error: cannot copy File, as File has a drop function, in Array.filter (Fn [(Ref (Array File)) (Fn [(Ref File)] Bool)] (Array File)) from x.slarp:6
+std/core.slarp:193: error: cannot copy File, as File has a drop function, in Array.filter (Fn [(Ref (Array File)) (Fn [(Ref File)] Bool)] (Array File)) from x.slarp:8
+std/core.slarp:236: error: cannot copy Sock, as Sock has a drop function, in Array.sort (Fn [(Ref (Array Sock)) (Fn [(Ref Sock) (Ref Sock)] Bool)] (Array Sock)) from x.slarp:14
 x.slarp:15: error: unknown function: nope
   in: (nope)
 ```
@@ -4253,7 +4253,7 @@ One without a sig that only hands its argument on is that function, and one that
 ```
 
 ```text
-std/core.slarp:198: error: cannot copy File, as File has a drop function, in Array.filter (Fn [(Ref (Array File)) (Fn [(Ref File)] Bool)] (Array File)) from x.slarp:5
+std/core.slarp:193: error: cannot copy File, as File has a drop function, in Array.filter (Fn [(Ref (Array File)) (Fn [(Ref File)] Bool)] (Array File)) from x.slarp:5
 x.slarp:8: error: unknown function: nope
   in: (nope)
 slarp: there may be errors in more functions than these
@@ -4271,7 +4271,7 @@ slarp: there may be errors in more functions than these
 ```
 
 ```text
-std/core.slarp:198: error: cannot copy File, as File has a drop function, in Array.filter (Fn [(Ref (Array File)) (Fn [(Ref File)] Bool)] (Array File)) from x.slarp:6
+std/core.slarp:193: error: cannot copy File, as File has a drop function, in Array.filter (Fn [(Ref (Array File)) (Fn [(Ref File)] Bool)] (Array File)) from x.slarp:6
 x.slarp:8: error: unknown function: nope
   in: (nope)
 slarp: there may be errors in more functions than these
@@ -7859,6 +7859,457 @@ ___
 | `(offer 1)` | `expected a name` |
 | `(defmacro offer [x] x)` | `already defined: offer` |
 | `(defn offer [x] x)` | accepted |
+
+## Lanes and threads
+
+A program cannot have a data race: no two threads use the same memory while one of them writes there, without a lock or an
+atomic. [Lanes](../docs/concurrency.md) only read what they share.
+
+```clojure
+(include "std.slarp") (include "threads.slarp")
+(deftype World [items (Array Int) total Int]) (deftype Pair [left World right World]) (def count 0) (def table (static Int 8))
+(register c-abs (Fn [Int] Int) "labs") (sig go (Fn [(Ref (Array Int)) (Ref World) (Ref Pair) (Ptr Int)] Int))
+(defn put [xs i] (Array.aset! xs i 1)) (defn tick [] (set! count (+ count 1))) (defn now [] count) (defn fill [w] (put (World.items w) 0)) (defn call [f] (f)) (defn go [xs w pair p] (do ___ 0))
+(defn main [] (let [n 0] (go &[1 2 3] &(World.init [1] 2) &(Pair.init (World.init [1] 2) (World.init [1] 2)) (Pointer.to &n))))
+```
+
+| Program | Error |
+| --- | --- |
+| `(Lanes.each 3 (fn [i] (Array.aset! xs i 1)))` | `data race: xs is shared, and written here` |
+| `(Lanes.each 3 (fn [i] (print-int @(Array.nth xs i))))` | accepted |
+| `(Lanes.each 3 (fn [i] (let [own @xs] (Array.aset! &own i 1))))` | accepted |
+| `(Array.each &[0 1 2] (fn [i] (Array.aset! xs @i 1)))` | accepted |
+| `(Lanes.each 3 (fn [i] (put xs i)))` | `data race: xs is shared, and written here` |
+| `(Lanes.each 3 (fn [i] (print-int (Array.length xs))))` | accepted |
+| `(Lanes.each 3 (fn [i] (fill w)))` | `data race: w is shared, and written here` |
+| `(Lanes.each 3 (fn [i] (fill (Pair.left pair))))` | `data race: pair is shared, and written here` |
+| `(Lanes.each 3 (fn [i] (World.set-total! w 1)))` | `data race: w is shared, and written here` |
+| `(Lanes.each 3 (fn [i] (print-int @(World.total w))))` | accepted |
+| `(let [f (fn [i] (put xs i))] (Lanes.each 3 (fn [i] (f i))))` | `data race: xs is shared, and written here` |
+| `(let [f (fn [i] (put xs i))] (Lanes.each 3 f))` | `data race: xs is shared, and written here` |
+| `(let [f (fn [i] (print-int (Array.length xs)))] (Lanes.each 3 f))` | accepted |
+| `(Lanes.each 3 (fn [i] (call (fn [] (put xs i)))))` | `data race: xs is shared, and written here` |
+| `(Lanes.each 3 (fn [i] (Array.each xs (fn [x] (put xs i)))))` | `data race: xs is shared, and written here` |
+| `(Lanes.each 3 (fn [i] (let [own [0 0 0]] (put &own i))))` | accepted |
+| `(Lanes.each 3 (fn [i] (let [own [0 0 0] o &own] (call (fn [] (put o i))))))` | accepted |
+| `(Lanes.each 3 (fn [i] (set! count i)))` | `data race: count is shared by the whole program, and written here` |
+| `(Lanes.each 3 (fn [i] (tick)))` | `data race: count is shared by the whole program, and written here` |
+| `(Lanes.each 3 (fn [i] (call tick)))` | `data race: count is shared by the whole program, and written here` |
+| `(Lanes.each 3 (fn [i] (print-int (now))))` | accepted |
+| `(do (tick) (Lanes.each 3 (fn [i] (print-int (now)))) (tick))` | accepted |
+| `(Lanes.each 3 (fn [i] (Pointer.set! table i 1)))` | `data race: others can use this memory, and it is written here` |
+| `(Lanes.each 3 (fn [i] (print-int (Pointer.get table i))))` | accepted |
+| `(Lanes.each 3 (fn [i] (Pointer.set! p 0 i)))` | `cannot go to another thread: (Ptr Int)` |
+| `(Lanes.each 3 (fn [i] (let [own 0 q (Pointer.to &own)] (Pointer.set! q 0 i))))` | accepted |
+| `(Lanes.each 3 (fn [i] (print-int (c-abs i))))` | `not known to be safe on several threads: c-abs` |
+| `(Lanes.each 3 (fn [i] (asm "nop")))` | `not known to be safe on several threads: asm` |
+| `(Lanes.each 3 (fn [i] (Pointer.call (Fn [] Unit) (Pointer.of tick))))` | `Pointer.of needs an exported function` |
+
+What a function can reach is known by where a pointer came from: a parameter, a capture, the memory of the program, or the function itself.
+
+```clojure
+(include "std.slarp") (include "threads.slarp")
+(def room (static Int 8)) (def line (static Byte 8)) (deftype Cell [first Int rest Int]) (deftype Two [a (Array Int) b (Array Int)]) (deftype Node No (Yes [(Array Int) (Array Node)])) (register c-fill (Fn [Int (Ptr Byte)] (Ptr Byte)) "fill") (concurrent (writes c-fill))
+(sig go (Fn [(Ref Two)] Int)) (defn main [] (go &(Two.init [1] [2]))) (defn first-of [two] (Two.a two)) (defn some-of [two i] (if (= i 0) (Two.a two) (Two.b two))) (defn there [] room) (defn itself [p] p) (defn cast-it [p] (Pointer.at Byte (Pointer.address p))) (defn hold [p] (Pointer.set! p 0 1)) (defn go [two] (do ___ 0))
+```
+
+| Program | Error |
+| --- | --- |
+| `(Lanes.each 3 (fn [i] (hold (there))))` | `data race: this gives a pointer to memory that others can use` |
+| `(Lanes.each 3 (fn [i] (hold (itself room))))` | `data race: others can use this memory, and it is written here` |
+| `(Lanes.each 3 (fn [i] (let [n 0] (hold (itself (Pointer.to &n))))))` | accepted |
+| `(Lanes.each 3 (fn [i] (Pointer.set! (Pointer.at Int 4096) 0 1)))` | `data race: others can use this memory, and it is written here` |
+| `(Lanes.each 3 (fn [i] (let [c (Cell.init 0 0)] (Pointer.set! (Pointer.at Byte (Pointer.address (Pointer.to &c))) 0 1u8))))` | accepted |
+| `(Lanes.each 3 (fn [i] (let [c (Cell.init 0 0) n (Pointer.address (Pointer.to &c))] (Pointer.set! (Pointer.at Byte n) 0 1u8))))` | `data race: others can use this memory, and it is written here` |
+| `(Lanes.each 3 (fn [i] (Pointer.set! (Pointer.at Byte (Pointer.address room)) 0 1u8)))` | `data race: others can use this memory, and it is written here` |
+| `(Lanes.each 3 (fn [i] (let [c (Cell.init 0 0)] (Pointer.set! (cast-it (Pointer.to &c)) 0 1u8))))` | accepted |
+| `(Lanes.each 3 (fn [i] (Pointer.set! (cast-it room) 0 1u8)))` | `data race: others can use this memory, and it is written here` |
+| `(Lanes.each 3 (fn [i] (Array.aset! (first-of two) 0 i)))` | `data race: two is shared, and written here` |
+| `(Lanes.each 3 (fn [i] (let [own @two] (Array.aset! (first-of &own) 0 i))))` | accepted |
+| `(Lanes.each 3 (fn [i] (Array.aset! (some-of two i) 0 i)))` | `data race: two is shared, and written here` |
+| `(Lanes.each 3 (fn [i] (let [own @two] (Array.aset! (some-of &own i) 0 i))))` | accepted |
+| `(Lanes.each 3 (fn [i] (let [own [0] xs (if (= i 0) &own (Two.a two))] (Array.aset! xs 0 i))))` | `data race: two is shared, and written here` |
+| `(Lanes.each 3 (fn [i] (let [own [0] mine [1] xs (if (= i 0) &own &mine)] (Array.aset! xs 0 i))))` | accepted |
+| `(Lanes.each 3 (fn [i] (let [c (Cell.init 0 0)] (do (c-fill i (Pointer.at Byte (Pointer.address (Pointer.to &c)))) ()))))` | accepted |
+| `(Lanes.each 3 (fn [i] (do (c-fill i line) ())))` | `data race: others can use this memory, and it is written here` |
+| `(Lanes.each 3 (fn [i] (Pointer.store-relaxed! room i)))` | accepted |
+| `(Lanes.each 3 (fn [i] (do (Pointer.add-relaxed! room i) ())))` | accepted |
+| `(Lanes.each 3 (fn [i] (let [n 0 p (Pointer.to &n)] (while (= (Pointer.get p 0) 0) (do (Pointer.set! p 0 1) (set! p room))))))` | `data race: others can use this memory, and it is written here` |
+| `(Lanes.each 3 (fn [i] (let [n 0 m 1 p (Pointer.to &n)] (while (= (Pointer.get p 0) 0) (do (Pointer.set! p 0 1) (set! p (Pointer.to &m)))))))` | accepted |
+| `(Lanes.each 3 (fn [i] (let [p (the (Ptr Int) (Raw.new 1))] (do (Pointer.set! p 0 i) (Raw.free p)))))` | accepted |
+| `(Lanes.each 3 (fn [i] (let [p (alloc 8)] (do (Pointer.set! p 0 1u8) (dealloc p)))))` | accepted |
+
+What is split is for the lane that gets it, so nothing else that goes in may lead there. Two fields of one struct are two places.
+
+```clojure
+(include "std.slarp") (include "threads.slarp")
+(deftype World [xs (Array Int) vs (Array Int)]) (sig go (Fn [(Ref World) (Ref (Array Int)) (Ref (Array Int))] Int))
+(defn put [xs] (Array.aset! xs 0 1)) (sig both (Fn [(Ref (Array Int)) (Ref (Array Int))] Unit)) (defn both [xs ys] (Lanes.split! xs 1 (fn [part i] (Array.aset! part 0 @(Array.nth ys i))))) (defn go [w xs ys] (do ___ 0))
+(defn main [] (go &(World.init [1 2] [3 4]) &[1 2] &[3 4]))
+```
+
+| Program | Error |
+| --- | --- |
+| `(Lanes.split! xs 1 (fn [part i] (put part)))` | accepted |
+| `(Lanes.split! xs 1 (fn [part i] (put xs)))` | `data race: what is split here is used in another way too` |
+| `(Lanes.split! xs 1 (fn [part i] (put ys)))` | `data race: ys is shared, and written here` |
+| `(Lanes.split! xs 1 (fn [part i] (Array.aset! part 0 @(Array.nth ys i))))` | accepted |
+| `(Lanes.split! xs 1 (fn [part i] (Array.aset! part 0 @(Array.nth xs i))))` | `data race: what is split here is used in another way too` |
+| `(Lanes.split! (World.xs w) 1 (fn [part i] (Array.aset! part 0 @(Array.nth (World.vs w) i))))` | `data race: what is split here is used in another way too` |
+| `(let [vs (World.vs w)] (Lanes.split! (World.xs w) 1 (fn [part i] (Array.aset! part 0 @(Array.nth vs i)))))` | accepted |
+| `(let [xs (World.xs w)] (Lanes.split! (World.xs w) 1 (fn [part i] (Array.aset! part 0 @(Array.nth xs i)))))` | `data race: what is split here is used in another way too` |
+| `(Lanes.split! (World.xs w) 1 (fn [part i] (Array.aset! part 0 @(Array.nth (World.xs w) i))))` | `data race: what is split here is used in another way too` |
+| `(Lanes.split! (World.xs w) 1 (fn [part i] (Array.aset! part 0 (+ @(Array.nth (World.vs w) i) @(Array.nth (World.xs w) i)))))` | `data race: what is split here is used in another way too` |
+| `(Lanes.split2! xs ys 1 (fn [a b i] (do (put a) (put b))))` | accepted |
+| `(Lanes.split2! xs xs 1 (fn [a b i] (do (put a) (put b))))` | `data race: what is split here is used in another way too` |
+| `(Lanes.split2! (World.xs w) (World.vs w) 1 (fn [a b i] (do (put a) (put b))))` | accepted |
+| `(both xs ys)` | accepted |
+| `(both xs xs)` | `data race: what is split here is used in another way too` |
+| `(both (World.xs w) (World.vs w))` | accepted |
+| `(both (World.xs w) (World.xs w))` | `data race: what is split here is used in another way too` |
+| `(let [f (fn [a b] (both a b))] (f xs ys))` | accepted |
+| `(let [f (fn [a b] (both a b))] (f xs xs))` | `data race: what is split here is used in another way too` |
+| `(let [part (Array.part xs 0 1)] (Lanes.split! part 1 (fn [own i] (Array.aset! own 0 @(Array.nth part i)))))` | `data race: what is split here is used in another way too` |
+| `(let [half (Array.part xs 0 1) rest (Array.part xs 1 1)] (Lanes.split! half 1 (fn [own i] (Array.aset! own 0 @(Array.nth rest i)))))` | `data race: what is split here is used in another way too` |
+| `(Lanes.split! xs 1 (fn [part i] (Lanes.split! part 1 (fn [own j] (put own)))))` | accepted |
+| `(Lanes.split! xs 1 (fn [part i] (Lanes.split! part 1 (fn [own j] (put part)))))` | `data race: what is split here is used in another way too` |
+| `(Lanes.split! xs 1 (fn [part i] (Array.each part (fn [x] (put part)))))` | accepted |
+| `(println-show &(Lanes.map xs (fn [x] (+ @x 1))))` | accepted |
+| `(println-show &(Lanes.sum 2 1 (fn [from to] @(Array.nth xs from)) (fn [a b] (+ a b))))` | accepted |
+| `(println-show &(Lanes.sum 2 1 (fn [from to] (do (put xs) 1)) (fn [a b] (+ a b))))` | `data race: xs is shared, and written here` |
+
+A thread lives on, so it gets what is moved to it, and nothing that others can still use.
+
+```clojure
+(include "std.slarp") (include "threads.slarp")
+(deftype File [fd Int]) (defn close [f] (print-int @(File.fd f))) (implement drop File close) (deftype Sent [fd Int]) (defn end [f] (print-int @(Sent.fd f))) (implement drop Sent end) (concurrent Sent) (deftype Raw-box [p (Ptr Int)]) (deftype Link [word (Ptr Byte)]) (concurrent Link)
+(def count 0) (def fixed 5) (def table (static Int 8)) (sig go (Fn [(Ref (Array Int))] Int)) (defn tick [] (set! count (+ count 1))) (defn go [xs] (do ___ 0))
+(defn main [] (go &[1 2 3]))
+```
+
+| Program | Error |
+| --- | --- |
+| `(Thread.join (Thread.spawn (fn [] 1)))` | accepted |
+| `(let [own [1 2]] (Thread.join (Thread.spawn (fn [] (Array.length &own)))))` | accepted |
+| `(let [own [1 2]] (Thread.join (Thread.spawn (fn [] (do (Array.aset! &own 0 5) (Array.length &own))))))` | accepted |
+| `(let [own [1 2] c &own] (Thread.join (Thread.spawn (fn [] (Array.length c)))))` | `cannot go to another thread: (Ref (Array Int))` |
+| `(Thread.join (Thread.spawn (fn [] (Array.length xs))))` | `cannot go to another thread: (Ref (Array Int))` |
+| `(let [own @xs] (Thread.join (Thread.spawn (fn [] (Array.length &own)))))` | accepted |
+| `(let [f (File.init 1)] (Thread.join (Thread.spawn (fn [] @(File.fd &f)))))` | `cannot go to another thread: File` |
+| `(let [f (Sent.init 1)] (Thread.join (Thread.spawn (fn [] @(Sent.fd &f)))))` | accepted |
+| `(let [f [(File.init 1)]] (Thread.join (Thread.spawn (fn [] (Array.length &f)))))` | `cannot go to another thread: File` |
+| `(let [b (Raw-box.init table)] (Thread.join (Thread.spawn (fn [] (Pointer.get @(Raw-box.p &b) 0)))))` | `cannot go to another thread: (Ptr Int)` |
+| `(let [b (Link.init "a")] (Thread.join (Thread.spawn (fn [] (do (Link.word &b) 1)))))` | accepted |
+| `(let [p table] (Thread.join (Thread.spawn (fn [] (Pointer.get p 0)))))` | `cannot go to another thread: (Ptr Int)` |
+| `(Thread.join (Thread.spawn (fn [] (Pointer.get table 0))))` | `data race: table is shared by the whole program, and used here` |
+| `(Thread.join (Thread.spawn (fn [] (do (tick) 1))))` | `data race: count is shared by the whole program, and read here` |
+| `(Thread.join (Thread.spawn (fn [] count)))` | `data race: count is shared by the whole program, and read here` |
+| `(Thread.join (Thread.spawn (fn [] fixed)))` | accepted |
+| `(let [own [1 2] f (fn [] (Array.length &own))] (Thread.join (Thread.spawn (fn [] (f)))))` | accepted |
+| `(let [f (File.init 1) g (fn [] @(File.fd &f))] (Thread.join (Thread.spawn (fn [] (g)))))` | `cannot go to another thread: File` |
+| `(let [own [1 2] c &own f (fn [] (Array.length c))] (Thread.join (Thread.spawn f)))` | `cannot go to another thread: (Ref (Array Int))` |
+| `(println-show &(Thread.join (Thread.spawn (fn [] [1 2]))))` | accepted |
+| `(Thread.join (Thread.spawn (fn [] (File.init 1))))` | `cannot go to another thread: File` |
+| `(Thread.join (Thread.spawn (fn [] table)))` | `cannot go to another thread: (Ptr Int)` |
+| `(let [own [1 2] c (Channel.new 2)] (Channel.send! &c own))` | accepted |
+| `(let [f (File.init 1) c (Channel.new 2)] (Channel.send! &c f))` | `cannot go to another thread: File` |
+| `(let [c (Channel.new 2)] (Channel.send! &c table))` | `cannot go to another thread: (Ptr Int)` |
+| `(let [c (Channel.new 2)] (Channel.send! &c (fn [x] (+ x 1))))` | accepted |
+| `(let [f (File.init 1) c (Channel.new 2)] (Channel.send! &c (fn [x] (+ x @(File.fd &f)))))` | `cannot go to another thread: File` |
+| `(Lock.with! &(Lock.new [1]) (fn [x] (Array.aset! x 0 1)))` | accepted |
+| `(Lock.with! &(Lock.new (File.init 1)) (fn [x] (print-int @(File.fd x))))` | `cannot go to another thread: File` |
+| `(Shared.with &(Shared.new [1]) (fn [x] (print-int (Array.length x))))` | accepted |
+| `(Shared.with &(Shared.new [1]) (fn [x] (Array.aset! x 0 1)))` | `data race: x is shared, and written here` |
+| `(Shared.with &(Shared.new [1]) (fn [x] (do (Array.aset! xs 0 1) (print-int (Array.length x)))))` | accepted |
+| `(let [n (AtomicInt.new 0)] (Lanes.each 3 (fn [i] (do (AtomicInt.add-relaxed! &n 1) ()))))` | accepted |
+| `(let [n (AtomicInt.new 0) c &n] (Lanes.each 3 (fn [i] (do (AtomicInt.add-relaxed! c 1) ()))))` | accepted |
+| `(let [lock (Lock.new [1]) c &lock] (Lanes.each 3 (fn [i] (Lock.with! c (fn [x] (Array.aset! x 0 i))))))` | accepted |
+| `(let [lock (Lock.new [1]) c &lock] (Lanes.each 3 (fn [i] (Lock.with! c (fn [x] (Array.aset! xs 0 i))))))` | `data race: xs is shared, and written here` |
+| `(let [f (File.init 1) c &f] (Lanes.each 3 (fn [i] (print-int @(File.fd c)))))` | `cannot go to another thread: File` |
+| `(let [f (Sent.init 1) c &f] (Lanes.each 3 (fn [i] (print-int @(Sent.fd c)))))` | accepted |
+| `(Thread.join (Thread.spawn (fn [] (Sent.init 1))))` | accepted |
+| `(do (Thread.join (Thread.spawn (fn [] (Raw-box.init (Pointer.null))))) ())` | `cannot go to another thread: (Ptr Int)` |
+| `(println-show &(Array.length &(Lanes.map xs (fn [x] (File.init @x)))))` | `cannot go to another thread: File` |
+| `(println-show &(Array.length &(Lanes.map xs (fn [x] [@x]))))` | accepted |
+| `(Lock.with! &(Lock.new [1]) (fn [x] @(Array.nth x 0)))` | accepted |
+| `(let [lock (Lock.new [1])] (println-show (Lock.with! &lock (fn [x] (Array.nth x 0)))))` | `what this fn gives can hold a reference: (Ref Int)` |
+
+The compiler believes what trusted code says of its own functions with `concurrent`, except for the entries, which it checks.
+
+```clojure
+(include "std.slarp") (deftype T [n Int]) (def g 0) (def fixed 1) (def room (static Int 4)) (def words (static Int 4)) (concurrent words) (register c-abs (Fn [Int] Int) "labs") (register c-read-it (Fn [(Ptr Int)] Int) "read_it") (defmacro both [a b] `(do %a %b))
+(sig run (Fn [(Fn [] Unit)] Unit)) (defn run [f] (f)) (defn tick [] (set! g (+ g 1))) (defn quiet [] ()) (defn main [] 0) (defmodule M (private hidden) (defn hidden [] ()) (defn shown [] ())) ___
+```
+
+| Program | Error |
+| --- | --- |
+| `(concurrent)` | `bad top-level form` |
+| `(concurrent 1)` | `expected a name` |
+| `(concurrent (tick))` | `expected a name, or (word name ...) with lanes, looks, thread, shows, keeps, writes, entry, interrupt or anywhere` |
+| `(concurrent (nope tick))` | `expected a name, or (word name ...) with lanes, looks, thread, shows, keeps, writes, entry, interrupt or anywhere` |
+| `(concurrent (lanes))` | `expected a name, or (word name ...) with lanes, looks, thread, shows, keeps, writes, entry, interrupt or anywhere` |
+| `(concurrent ())` | `expected a name` |
+| `(concurrent nope)` | `unbound symbol: nope` |
+| `(concurrent (lanes nope))` | `unbound symbol: nope` |
+| `(concurrent tick)` | accepted |
+| `(concurrent T)` | accepted |
+| `(concurrent c-abs quiet T)` | accepted |
+| `(concurrent M.shown)` | accepted |
+| `(concurrent (lanes run)) (defn test [] (run (fn [] (quiet))))` | accepted |
+| `(concurrent (lanes run)) (defn test [] (run (fn [] (tick))))` | `data race: g is shared by the whole program, and written here` |
+| `(concurrent (lanes run) tick) (defn test [] (run (fn [] (tick))))` | accepted |
+| `(defn test [] (run (fn [] (tick))))` | accepted |
+| `(concurrent (lanes run)) (defn test [] (tick))` | accepted |
+| `(concurrent (lanes run)) (defn test [] (run tick))` | `data race: g is shared by the whole program, and written here` |
+| `(concurrent (lanes run)) (defn test [] (run quiet))` | accepted |
+| `(concurrent (lanes run)) (defn test [] (run (fn [] (do (c-abs 1) ()))))` | `not known to be safe on several threads: c-abs` |
+| `(concurrent (lanes run) c-abs) (defn test [] (run (fn [] (do (c-abs 1) ()))))` | accepted |
+| `(concurrent (thread run)) (defn test [] (run (fn [] (print-int g)))) (defn change [] (set! g 1)) (export change)` | `data race: g is shared by the whole program, and read here` |
+| `(concurrent (thread run)) (defn test [] (run (fn [] (print-int fixed))))` | accepted |
+| `(concurrent (thread run)) (defn test [] (run (fn [] (print-int (Pointer.get room 0)))))` | `data race: room is shared by the whole program, and used here` |
+| `(concurrent (thread run)) (defn test [] (run (fn [] (print-int (Pointer.get words 0)))))` | accepted |
+| `(concurrent (thread run)) (defn test [] (run (fn [] (Pointer.set! words 0 1))))` | `data race: others can use this memory, and it is written here` |
+| `(concurrent (entry tick))` | `data race: g is shared by the whole program, and read here` |
+| `(concurrent (entry quiet))` | accepted |
+| `(concurrent (interrupt quiet))` | accepted |
+| `(concurrent (entry quiet)) (defn other [] (tick))` | accepted |
+| `(defn say [] (print-int g)) (concurrent (entry say))` | `data race: g is shared by the whole program, and read here` |
+| `(defn say [] (print-int g)) (concurrent (entry say)) (defn other [] (tick))` | `data race: g is shared by the whole program, and read here` |
+| `(defn say [] (print-int fixed)) (concurrent (entry say))` | accepted |
+| `(defn say [] (print-int fixed)) (concurrent (interrupt say))` | `an interrupt cannot wait: c-write` |
+| `(defn make [] (do [1] ())) (concurrent (entry make))` | accepted |
+| `(defn make [] (do [1] ())) (concurrent (interrupt make))` | `an interrupt cannot wait` |
+| `(defn see [] (do (Pointer.load-relaxed words) ())) (concurrent (interrupt see))` | accepted |
+| `(defn see [p] (Pointer.set! p 0 1)) (concurrent (entry see))` | accepted |
+| `(sig see (Fn [(Ref (Array Int))] Unit)) (defn see [xs] (Array.aset! xs 0 1)) (concurrent (entry see))` | accepted |
+| `(sig see (Fn [(Ref (Array Int))] Unit)) (defn see [xs] (print-int (Array.length xs))) (concurrent (entry see))` | accepted |
+| `(defn see [] (run (fn [] (quiet)))) (concurrent (interrupt see) (lanes run))` | `an interrupt cannot wait: run` |
+| `(defn see [] (do (c-abs 1) ())) (concurrent (interrupt see) c-abs)` | `an interrupt cannot wait: c-abs` |
+| `(defn see [] (do (c-abs 1) ())) (concurrent (interrupt see) (anywhere c-abs))` | accepted |
+
+Memory that is only an address has no owner. With `Pointer.take` and `Pointer.put!` a value gets one or gives it up, `Pointer.ref` lends what is there, and `Array.part` lends a part of an array.
+
+```clojure
+(include "std.slarp")
+(deftype Cell [n Int]) (deftype Box [xs (Array Int)]) (def room (static Int 8)) (defn main [] 0) ___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn f [xs] @(Array.nth (Array.part xs 1 2) 0))` | accepted |
+| `(defn f [] (let [xs [1 2 3]] (Array.length (Array.part &xs 1 2))))` | accepted |
+| `(defn f [] (Array.part 1 2 3))` | `expected a reference, got Int` |
+| `(defn f [xs] (Array.length (Array.part xs 1 "a")))` | `expected Int, got (Ptr Byte)` |
+| `(defn f [xs] (Array.length (Array.part xs 1)))` | `wrong number of arguments: Array.part` |
+| `(sig f (Fn [(Ref (Array Int))] Int)) (defn f [xs] (Array.length (Array.part xs 0 1)))` | accepted |
+| `(sig f (Fn [(Ref (Array Int))] (Ref (Array Int)))) (defn f [xs] (Array.part xs 0 1))` | `reference outlives the value it borrows` |
+| `(sig f (Fn [(Ref (Array Int))] (Ref (Array Int)))) (defn f [xs] xs)` | accepted |
+| `(sig f (Fn [(Ref (Array Int))] (Ref Int))) (defn f [xs] (Array.nth (Array.part xs 0 1) 0))` | `reference outlives the value it borrows` |
+| `(defn f [] (let [xs [1 2 3] part (Array.part &xs 1 2) ys xs] (Array.length part)))` | `still borrowed: xs` |
+| `(defn f [] (let [xs [1 2 3] part (Array.part &xs 1 2)] (Array.length part)))` | accepted |
+| `(sig f (Fn [(Ref (Array Int))] (Array Int))) (defn f [xs] @(Array.part xs 0 1))` | accepted |
+| `(defn f [] @(Pointer.ref room))` | accepted |
+| `(defn f [] (Pointer.ref 1))` | `expected a pointer, got Int` |
+| `(defn f [] @(Pointer.ref room room))` | `wrong number of arguments: Pointer.ref` |
+| `(defn f [] (let [xs [1]] (Array.length (Pointer.ref (Pointer.to &xs)))))` | accepted |
+| `(defn f [] (Pointer.take room 0))` | accepted |
+| `(defn f [] (Pointer.take &1 0))` | `expected a pointer, got (Ref Int)` |
+| `(defn f [] (Pointer.take room "a"))` | `expected Int, got (Ptr Byte)` |
+| `(sig f (Fn [(Ptr (Array Int))] (Array Int))) (defn f [p] (Pointer.take p 0))` | accepted |
+| `(sig f (Fn [(Ptr (Array Int))] (Array Int))) (defn f [p] (Pointer.get p 0))` | `needs an owner, cannot be used here: (Array Int)` |
+| `(sig f (Fn [(Ptr (Array Int)) (Array Int)] Unit)) (defn f [p xs] (Pointer.put! p 0 xs))` | accepted |
+| `(sig f (Fn [(Ptr (Array Int)) (Array Int)] Int)) (defn f [p xs] (do (Pointer.put! p 0 xs) (Array.length &xs)))` | `used after move: xs` |
+| `(sig f (Fn [(Ptr (Array Int)) (Array Int)] Unit)) (defn f [p xs] (Pointer.set! p 0 xs))` | `needs an owner, cannot be used here: (Array Int)` |
+| `(sig f (Fn [(Ptr Int)] Unit)) (defn f [p] (Pointer.put! p 0 "a"))` | `expected Int, got (Ptr Byte)` |
+| `(sig f (Fn [(Ptr a) a] Unit)) (defn f [p x] (Pointer.put! p 0 x)) (defn g [p] (f p [1]))` | accepted |
+| `(deftype View [r (Ref Int)]) (sig f (Fn [(Ptr View)] Int)) (defn f [p] (let [v (Pointer.take p 0)] @@(View.r &v)))` | `holds a reference, cannot be used here: View` |
+| `(deftype View [r (Ref Int)]) (sig f (Fn [(Ptr View) (Ref Int)] Unit)) (defn f [p r] (Pointer.put! p 0 (View.init r)))` | `holds a reference, cannot be used here: View` |
+| `(deftype View [r (Ref Int)]) (sig f (Fn [(Ptr View)] Int)) (defn f [p] @@(View.r (Pointer.ref p)))` | accepted |
+
+The message says where it is written, and what the lane got it from.
+
+```clojure
+(include "std.slarp") (include "threads.slarp")
+(defn smooth [xs i]
+  (Array.aset! xs i 0))
+(defn main []
+  (let [heights [1 2 3] all &heights]
+    (do (Lanes.each 3 (fn [i] (smooth all i)))
+        0)))
+```
+
+```text
+x.slarp:3: error: data race: all is shared, and written here
+  in: (Array.aset! xs i 0)
+  all was captured by the fn at x.slarp:6
+  threads begin at x.slarp:6: (Lanes.each 3 (fn [i] (smooth all i))), in main
+  fix: Lanes.split! gives each lane a part of its own, and Lanes.sum a total. What all of them change goes in a Lock or an AtomicInt
+slarp: there may be errors in more functions than these
+```
+
+In a split, it names both.
+
+```clojure
+(include "std.slarp") (include "threads.slarp")
+(deftype World [xs (Array Int) speeds (Array Int)])
+(defn main []
+  (let [world (World.init [1 2] [3 4]) w &world]
+    (do (Lanes.split! (World.xs w) 1 (fn [part i]
+          (Array.aset! part 0 @(Array.nth (World.speeds w) i))))
+        0)))
+```
+
+```text
+x.slarp:5: error: data race: what is split here is used in another way too
+  in: (Lanes.split! (World.xs w) 1 (fn [part ...] (Array.aset! ...)))
+  split: (World.xs w)
+  captured by the fn: w
+  fix: let the fn use only the part that it gets. Of a struct, take the field that it reads out before: (let [ys (Name.ys &x)] ...)
+```
+
+A thread cannot have what it only borrows.
+
+```clojure
+(include "std.slarp") (include "threads.slarp")
+(defn main []
+  (let [xs [1 2 3] all &xs]
+    (Thread.join (Thread.spawn (fn [] (Array.length all))))))
+```
+
+```text
+x.slarp:4: error: cannot go to another thread: (Ref (Array Int))
+  in: (Thread.spawn (fn [] (Array.length all)))
+  it is in all, which the fn captured
+  what it refers to can end before that thread does
+  fix: move the value itself, or a copy: @. Or use lanes, that end before it
+```
+
+```clojure
+(include "std.slarp") (include "threads.slarp")
+(def count 0)
+(defn add [] (set! count (+ count 1)))
+(defn main []
+  (let [thread (Thread.spawn (fn [] (do (add) 1)))]
+    (do (add)
+        (Thread.join thread))))
+```
+
+```text
+x.slarp:3: error: data race: count is shared by the whole program, and read here
+  in: (+ count 1)
+  set at x.slarp:3
+  threads begin at x.slarp:5: (Thread.spawn (fn [] (do (add) 1))), in main
+  fix: read it before, and let the fn capture what it was. Or make it an AtomicInt
+slarp: there may be errors in more functions than these
+```
+
+```clojure
+(include "std.slarp") (include "threads.slarp")
+(defmodule File
+  (deftype File [fd Int])
+  (defn close [f] ())
+  (implement drop File close))
+(defn main []
+  (let [f (File.File.init 3)]
+    (Thread.join (Thread.spawn (fn [] @(File.File.fd &f))))))
+```
+
+```text
+x.slarp:8: error: cannot go to another thread: File.File
+  in: (Thread.spawn (fn [] @(File.File.fd &f)))
+  it is in f, which the fn captured
+  it has a drop function, and that can count on being on one thread
+  fix: say (concurrent File.File), if it does not
+```
+
+What a lock lends has to stay there.
+
+```clojure
+(include "std.slarp") (include "threads.slarp")
+(defn main []
+  (let [lock (Lock.new [1 2 3])]
+    @(Lock.with! &lock (fn [xs] (Array.nth xs 0)))))
+```
+
+```text
+x.slarp:4: error: what this fn gives can hold a reference: (Ref Int)
+  in: (Lock.with! &lock (fn [xs] (Array.nth xs 0)))
+  Lock.with! lends the fn something, and that has to stay there
+  fix: give a copy: @
+```
+
+An interrupt comes in the middle of anything, also of a lock that someone has.
+
+```clojure
+(include "std.slarp") (include "threads.slarp")
+(def ticks (static Int 1))
+(concurrent ticks (interrupt tick))
+(defn log [] (println "tick"))
+(defn tick [] (do (Pointer.add-relaxed! ticks 1) (log)))
+(defn main [] 0)
+```
+
+```text
+x.slarp:4: error: an interrupt cannot wait: c-write
+  in: (println "tick")
+  at std/core.slarp:58: (c-write fd (Pointer.add ...) (- ...)), in write-bytes
+  an interrupt can call tick, as it says itself
+  fix: put what is to be done in a Ring or an AtomicInt, and do it elsewhere
+```
+
+The compiler does not know a function of C, or what an instruction does.
+
+```clojure
+(include "std.slarp") (include "threads.slarp")
+(register c-rand (Fn [] Int) "rand")
+(defn roll [] (c-rand))
+(defn main []
+  (do (Lanes.each 3 (fn [i] (do (roll) ())))
+      0))
+```
+
+```text
+x.slarp:3: error: not known to be safe on several threads: c-rand
+  in: (c-rand)
+  it is a C function, which nobody can look into
+  threads begin at x.slarp:5: (Lanes.each 3 (fn [i] (do (roll) ()))), in main
+  fix: say (concurrent c-rand), if what it does can happen on several threads at once
+slarp: there may be errors in more functions than these
+```
+
+An allocator of your own has to say that lanes can share it.
+
+```clojure
+(include "core.slarp") (include "macros.slarp") (include "threads.slarp")
+(def heap (static Byte 100000)) (def used 0)
+(defn alloc [size] (do (set! used (+ used (+ size 16))) (Pointer.add heap (- used size))))
+(sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(defn main []
+  (do (Lanes.each 3 (fn [i] ()))
+      0))
+```
+
+```text
+x.slarp:6: error: not known to be safe on several threads: alloc
+  in: (Lanes.each 3 (fn [i] ()))
+  arrays and closures ask it for memory, on every thread
+  fix: say (concurrent alloc), if several threads can call it at once
+```
+
+Safe code cannot say that something is fine.
+
+```clojure
+(include "std.slarp")
+(include-safe "plugin.slarp")
+(defn main [] 0)
+; plugin.slarp
+(defn f [] 1)
+(concurrent f)
+```
+
+```text
+plugin.slarp:2: error: not allowed in safe code: concurrent
+```
 
 ## Macros
 

@@ -177,7 +177,6 @@ The functions below work on `Int`. See [Output](#output) for printing other widt
 | `Float64.bits-of` `Float32.bits-of` | `(Fn [Float64] Int)` `(Fn [Float32] Int)` | The bits that it is made of, for a file or a message |
 | `Float64.of-bits` `Float32.of-bits` | `(Fn [Int] Float64)` `(Fn [Int] Float32)` | The number that these bits make |
 | `Float64.is-finite` | `(Fn [Float64] Bool)` | False for infinity and NaN |
-| `Int.format` | `(Fn [Int] Int)` | Used by `print-int`: writes digits at the end of `Int.buffer`, returns where they start |
 
 ## Output
 
@@ -186,6 +185,7 @@ The functions below work on `Int`. See [Output](#output) for printing other widt
 | `print` `println` | `(Fn [(Ptr Byte)] Unit)` | C string to stdout |
 | `print-int` | `(Fn [Int] Unit)` | Signed decimal |
 | `print-uint` | `(Fn [UInt64] Unit)` | Unsigned decimal |
+| `Int.write` | `(Fn [Int UInt64 Bool] Unit)` | A number to a file descriptor, with a minus in front of it if the `Bool` is true |
 | `print-float` | `(Fn [Float64] Unit)` | Up to 15 significant digits using C `gcvt` |
 | `println-show` | [Macro](macros.md) | `(println-show &x)` prints [what `x` is](data-types.md#show), of any type, and a newline |
 | `String.print` `String.eprint` | `(Fn [(Ref (Array Byte))] Unit)` | To stdout, and to stderr |
