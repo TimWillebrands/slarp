@@ -8198,6 +8198,9 @@ What a function can reach is known by where a pointer came from: a parameter, a 
 | `(Lanes.each 3 (fn [i] (let [c (Cell.init 0 0)] (Pointer.set! (Pointer.at Byte (Pointer.address (Pointer.to &c))) 0 1u8))))` | accepted |
 | `(Lanes.each 3 (fn [i] (let [c (Cell.init 0 0) n (Pointer.address (Pointer.to &c))] (Pointer.set! (Pointer.at Byte n) 0 1u8))))` | `data race: others can use this memory, and it is written here` |
 | `(Lanes.each 3 (fn [i] (Pointer.set! (Pointer.at Byte (Pointer.address room)) 0 1u8)))` | `data race: others can use this memory, and it is written here` |
+| `(Lanes.each 3 (fn [i] (let [new (alloc (Pointer.address (Pointer.add (Pointer.at Int 0) 8)))] (Pointer.set! new 0 1u8))))` | accepted |
+| `(Lanes.each 3 (fn [i] (let [new (Pointer.at Int (Pointer.address (alloc (Pointer.address (Pointer.add (Pointer.at Int 0) 8)))))] (Pointer.set! new 0 1))))` | accepted |
+| `(Lanes.each 3 (fn [i] (let [old (itself (Pointer.add room 1))] (Pointer.set! old 0 1))))` | `data race: others can use this memory, and it is written here` |
 | `(Lanes.each 3 (fn [i] (let [c (Cell.init 0 0)] (Pointer.set! (cast-it (Pointer.to &c)) 0 1u8))))` | accepted |
 | `(Lanes.each 3 (fn [i] (Pointer.set! (cast-it room) 0 1u8)))` | `data race: others can use this memory, and it is written here` |
 | `(Lanes.each 3 (fn [i] (Array.aset! (first-of two) 0 i)))` | `data race: two is shared, and written here` |

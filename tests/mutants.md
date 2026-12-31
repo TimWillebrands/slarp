@@ -6837,6 +6837,24 @@ Also without inference.
 +(cond (or (not (is-given t)) (and (is-ref t) (/= away for-lanes))) -1
 ```
 
+## race: an address that is an argument is a number
+
+```diff
+-(when (and noting (and (not coming-out) (leads-away (type-of x))))
+-      (widen-reach
++(when (and noting (not coming-out))
++      (widen-reach
+```
+
+## race: what is at an address that is an argument is not in it
+
+```diff
+-(when (and noting (and (not coming-out) (leads-away (type-of x))))
+-      (let [t
++(when (and noting (not coming-out))
++      (let [t
+```
+
 ## race: an entry is a thread
 
 ```diff
