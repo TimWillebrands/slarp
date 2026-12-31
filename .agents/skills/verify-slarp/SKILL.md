@@ -118,8 +118,10 @@ A new checker rule also needs an entry in `tests/mutants.md` that removes the ru
 ## Know what is covered
 
 `formal/Slarp/Sound.lean` proves `program_safe` about the model, not about the compiler. `tests/conformance.slarp` compares the two on random programs. That is testing.
+`formal/Slarp/Lanes.lean` proves `no_data_race` and `same_answer` about another model, with threads. No random programs compare that one with
+`src/compiler/races.slarp`. When you change a rule there, change `check` in that file too, and its examples. `docs/ownership.md#is-it-true` says what it leaves out.
 
-The model has `Int`, `Bool`, `(Array Int)`, `Intx2`, references to them, locals, temporaries, `let`, `do`, `if`, `while`, `set!`, `@`, `&`, `+`, `<`,
+The model of `Sound.lean` has `Int`, `Bool`, `(Array Int)`, `Intx2`, references to them, locals, temporaries, `let`, `do`, `if`, `while`, `set!`, `@`, `&`, `+`, `<`,
 `Array.length`, `Array.nth`, `Array.push-back`, `Intx2.splat`, `Intx2.load` and `Intx2.sum`.
 
 It does not have the rest, so `./nob.slarp lean` says nothing about numeric types other than `Int`, all other vectors and their operations, such as
