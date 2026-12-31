@@ -1,0 +1,86 @@
+; std/threads.slarp with threads that wait for each other. What they do has one outcome, whatever the order of their steps is.
+(include "../std/std.slarp")
+(include "../std/threads.slarp")
+
+(defn total-of [xs] (Array.reduce xs 0 (fn [a b] (+ a @b))))
+
+; Each of `producers` threads sends n numbers, and each of `consumers` adds what it gets.
+(defn many-to-many [producers consumers n room]
+  (let [c (Channel.new room) all &c
+        sending (Array.map &(Array.range 0 producers)
+                  (fn [i] (let [mine (Channel.share all) first (* @i n)]
+                    (Thread.spawn (fn [] (do (for [j first (+ first n)] (Channel.send! &mine j)) n))))))
+        adding (Array.map &(Array.range 0 consumers)
+                 (fn [_] (let [mine (Channel.share all)]
+                   (Thread.spawn (fn []
+                     (let [sum 0 going true]
+                       (do (while going
+                             (match (Channel.receive! &mine) (Maybe.Just x) (set! sum (+ sum x)) (Maybe.Nothing) (set! going false)))
+                           sum)))))))]
+    (do (println-show &(total-of &(Thread.join-all sending)))
+        (Channel.close! &c)
+        (println-show &(total-of &(Thread.join-all adding))))))
+
+; One thread writes, another reads, in the order that it was written, and neither ever waits in the ring itself.
+(defn through-a-ring [n]
+  (let [ring (Ring.new 16) mine (Ring.share &ring)
+        writer (Thread.spawn (fn [] (let [i 0] (do (while (< i n) (when (Ring.push! &mine i) (set! i (+ i 1)))) i))))
+        next 0 wrong 0]
+    (do (while (< next n)
+          (match (Ring.pop! &ring)
+            (Maybe.Just x) (do (when (/= x next) (set! wrong (+ wrong 1))) (set! next (+ next 1)))
+            (Maybe.Nothing) ()))
+        (println-show &[(Thread.join writer) wrong]))))
+
+; Money goes from one account to the other and back, with both locks each time, in both orders.
+(defn accounts [threads n]
+  (let [a (Lock.new 1000) b (Lock.new 1000) one &a two &b
+        all (Array.map &(Array.range 0 threads)
+              (fn [i] (let [x (Lock.share (if (= (mod @i 2) 0) one two)) y (Lock.share (if (= (mod @i 2) 0) two one))]
+                (Thread.spawn (fn [] (do (for [j 0 n] (Lock.with2! &x &y (fn [p q] (do (Pointer.set! (Pointer.to p) 0 (- @p 1)) (Pointer.set! (Pointer.to q) 0 (+ @q 1)))))) 0))))))]
+    (do (Thread.join-all all)
+        (println-show &(Lock.with2! &a &b (fn [p q] [@p @q (+ @p @q)]))))))
+
+; Whoever reads a snapshot sees both numbers of one version.
+(defn versions [readers n]
+  (let [world (Snapshot.new [0 0]) stop (AtomicBool.new false) now &world end &stop
+        all (Array.map &(Array.range 0 readers)
+              (fn [_] (let [mine (Snapshot.share now) done (AtomicBool.share end)]
+                (Thread.spawn (fn []
+                  (let [wrong 0]
+                    (do (while (not (AtomicBool.load-acquire &done))
+                          (Snapshot.with &mine (fn [v] (when (/= (* 2 @(Array.nth v 0)) @(Array.nth v 1)) (panic "torn")))))
+                        wrong)))))))]
+    (do (for [i 0 n] (Snapshot.replace! &world [i (* 2 i)]))
+        (AtomicBool.store-release! &stop true)
+        (println-show &(total-of &(Thread.join-all all)))
+        (println-show &(Snapshot.with &world (fn [v] @v))))))
+
+(defn main []
+  (do (many-to-many 1 1 1000 2)
+      (many-to-many 4 3 5000 8)
+      (many-to-many 3 5 2000 1024)
+      (through-a-ring 100000)
+      (accounts 4 20000)
+      (versions 3 2000)
+      ; a thread that waits gets the news that nothing will come anymore: by close!, or as nobody else has the channel
+      (let [c (the (Channel.Channel (Array Byte)) (Channel.new 2)) mine (Channel.share &c)
+            waiting (Thread.spawn (fn [] (Channel.receive! &mine)))]
+        (do (Channel.close! &c) (println-show &(Thread.join waiting))))
+      (let [c (the (Channel.Channel (Array Byte)) (Channel.new 2)) mine (Channel.share &c)
+            sending (Thread.spawn (fn [] (do (Channel.send! &mine (str "one")) (Channel.send! &mine (str "two")) (Channel.send! &mine (str "three")))))]
+        (println-show &[(Channel.receive! &c) (Channel.receive! &c) (Channel.receive! &c) (Channel.receive! &c)]))
+      ; a full one that nobody will empty
+      (let [c (Channel.new 2) mine (Channel.share &c) t (Thread.spawn (fn [] (let [own &mine] true)))]
+        (println-show &[(Channel.send! &c 1) (Channel.send! &c 2) (Channel.send! &c 3) (Thread.join t)]))
+      ; the oldest gives way
+      (let [c (Channel.new 4)] (do (for [i 0 100] (do (Channel.send-over! &c i) ())) (println-show &[(Channel.poll! &c) (Channel.poll! &c) (Channel.poll! &c) (Channel.poll! &c) (Channel.poll! &c)])))
+      ; a thread from a thread, and lanes in one
+      (println-show &(Thread.join (Thread.spawn (fn [] (+ 1 (Thread.join (Thread.spawn (fn [] (Lanes.sum 1000 10 (fn [from to] (- to from)) (fn [a b] (+ a b)))))))))))
+      ; threads that all make and drop arrays, from the same heap
+      (println-show &(total-of &(Thread.join-all (Array.map &(Array.range 0 6) (fn [i] (let [seed @i] (Thread.spawn (fn []
+        (let [all (the (Array (Array Int)) [])]
+          (do (for [j 0 3000] (do (set! all (Array.push-back all (Array.repeat (mod (* (+ j seed) 7919) 50) j)))
+                                  (when (> (Array.length &all) 40) (set! all []))))
+              (Array.length &all)))))))))))
+      0))

@@ -8,6 +8,8 @@
 ; linux.slarp and linux-x64.slarp have what is not the same for the two processors, in Kernel.
 (include "c.slarp")
 (include "stopped.slarp")
+(include "linux-threads.slarp")
+(include "linux-files.slarp")
 
 (defmodule Runtime
   (sig call (Fn [Int Int Int Int Int Int Int] Int))
@@ -26,18 +28,36 @@
   (defn name [] (Kernel.name))
   (export name "os_name")
 
-  (sig exit (Fn [Int32] Unit))
-  (defn exit [code] (while true (call Kernel.exit-group (cast Int code) 0 0 0 0 0)))
-  (export exit "exit")
   (sig exit-now (Fn [Int32] Unit))
-  (defn exit-now [code] (exit code))
+  (defn exit-now [code] (while true (call Kernel.exit-group (cast Int code) 0 0 0 0 0)))
   (export exit-now "_exit")
+  ; What atexit was given runs first, the last one before the others. Each runs once, also if it calls exit itself.
+  ; If two threads end the program at the same time, only the first one does this.
+  (def ending (static Int 1))
+  (def at-exit (static Int 32))
+  (def at-exit-count 0)
+  (sig atexit (Fn [(Ptr Byte)] Int))
+  (defn atexit [f] (if (= at-exit-count 32) -1 (do (Pointer.set! at-exit at-exit-count (at f)) (set! at-exit-count (+ at-exit-count 1)) 0)))
+  (export atexit "atexit")
+  (sig leave (Fn [Int32] Unit))
+  (defn leave [code]
+    (do (Threads.alone ending)
+        (while (> at-exit-count 0)
+          (do (set! at-exit-count (- at-exit-count 1))
+              (Pointer.call (Fn [] Unit) (Pointer.at Byte (Pointer.get at-exit at-exit-count)))))
+        (exit-now code)))
+  (export leave "os_leave")            ; for _start: a program can have an `exit` of its own
+  (sig exit (Fn [Int32] Unit))
+  (defn exit [code] (leave code))
+  (export exit "exit")
 
   ; ------------------------------------------------------------ memory
 
   ; Memory comes from the kernel in pieces of at least 64 MB: what nobody uses of that is only a number.
   (sig take (Fn [Int] (Ptr Byte)))
-  (defn take [size]
+  (defn take [size] (if alone (take-alone size) (do (lock) (let [p (take-alone size)] (do (unlock) p)))))
+  (sig take-alone (Fn [Int] (Ptr Byte)))
+  (defn take-alone [size]
     (let [p (Heap.take size)]
       (if (or (/= (at p) 0) (or (< size 0) (> size 0x40000000)))
         p
@@ -45,7 +65,7 @@
           (if (and (< new 0) (>= new -4095)) p (do (Heap.open new (+ new piece)) (Heap.take size)))))))
   (export take "malloc")
   (sig give (Fn [(Ptr Byte)] Unit))
-  (defn give [p] (Heap.give p))
+  (defn give [p] (if alone (Heap.give p) (do (lock) (Heap.give p) (unlock))))
   (export give "free")
 
   ; ------------------------------------------------------------ files
@@ -99,6 +119,30 @@
   (sig mkdir (Fn [(Ptr Byte) Int32] Int))
   (defn mkdir [path mode] (do-it Kernel.mkdirat here (at path) (cast Int mode) 0))
   (export mkdir "mkdir")
+  (sig rmdir (Fn [(Ptr Byte)] Int))
+  (defn rmdir [path] (do-it Kernel.unlinkat here (at path) 0x200 0))
+  (export rmdir "rmdir")
+  (sig symlink (Fn [(Ptr Byte) (Ptr Byte)] Int))
+  (defn symlink [target path] (do-it Kernel.symlinkat (at target) here (at path) 0))
+  (export symlink "symlink")
+  (sig readlink (Fn [(Ptr Byte) (Ptr Byte) Int] Int))
+  (defn readlink [path to size] (do-it Kernel.readlinkat here (at path) (at to) size))
+  (export readlink "readlink")
+  ; Written now, or at the two times in microseconds that C gives this.
+  (sig utimes (Fn [(Ptr Byte) (Ptr Int)] Int))
+  (defn utimes [path times]
+    (do (when (/= (Pointer.address times) 0)
+          (do (Pointer.set! new-times 0 (Pointer.get times 0)) (Pointer.set! new-times 1 (* 1000 (Pointer.get times 1)))
+              (Pointer.set! new-times 2 (Pointer.get times 2)) (Pointer.set! new-times 3 (* 1000 (Pointer.get times 3)))))
+        (do-it Kernel.utimensat here (at path) (if (= (Pointer.address times) 0) 0 (Pointer.address new-times)) 0)))
+  (export utimes "utimes")
+  ; One of 1 to share it, 2 to have it alone and 8 to let go, and 4 with that to not wait.
+  (sig flock (Fn [Int32 Int32] Int))
+  (defn flock [fd how] (do-it Kernel.flock (cast Int fd) (cast Int how) 0 0))
+  (export flock "flock")
+  (sig getcwd (Fn [(Ptr Byte) Int] (Ptr Byte)))
+  (defn getcwd [to size] (if (< (do-it Kernel.getcwd (at to) size 0 0) 0) (Pointer.at Byte 0) to))
+  (export getcwd "getcwd")
   (sig chdir (Fn [(Ptr Byte)] Int))
   (defn chdir [path] (do-it Kernel.chdir (at path) 0 0 0))
   (export chdir "chdir")
@@ -163,7 +207,8 @@
   (export socketpair "socketpair")
 
   (sig fork (Fn [] Int))
-  (defn fork [] (do-it Kernel.clone 17 0 0 0))
+  ; The new process only has this thread, so no other one can be in the heap.
+  (defn fork [] (if alone (do-it Kernel.clone 17 0 0 0) (do (lock) (let [pid (do-it Kernel.clone 17 0 0 0)] (do (unlock) pid)))))
   (export fork "fork")
   (sig execv (Fn [(Ptr Byte) (Ptr (Ptr Byte))] Int))
   (defn execv [path words] (do-it Kernel.execve (at path) (Pointer.address words) C.environment 0))

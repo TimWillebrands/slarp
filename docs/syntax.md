@@ -1,7 +1,8 @@
 # Syntax
 
 A program is a list of forms in parentheses. `;` starts a comment. The compiler skips a first line
-that starts with `#!`, so a program can be a script. A function may use one that is defined
+that starts with `#!`, so a program can be a script, and
+[one more line](scripts.md#without-slarp-in-your-path) that is for `sh`. A function may use one that is defined
 further down. Only data types must
 come before the types that contain them.
 
@@ -17,8 +18,10 @@ come before the types that contain them.
 | `(deftype Name ...)` | [Struct or sum type](data-types.md) |
 | `(deftype (Name a b) ...)` | [Generic](data-types.md#generic-types) struct or sum type |
 | `(implement drop Name function)` | Calls the function when a value of that type [is dropped](ownership.md#run-code-when-a-value-is-dropped) |
+| `(implement + Name function)` | Lets [an operator](data-types.md#operators) work on that type. Also `-`, `*`, `/` and `mod`, and `swizzle` for [several fields at once](data-types.md#a-field-by-its-name) |
 | `(register name (Fn [Int] Int) "c_name")` | [C function](c.md). Without a string it has the same name, [without the module](modules.md#c-functions) |
 | `(asm "text")` | [Assembler outside any function](memory.md#outside-a-function) |
+| `(on-gpu name "sqrt")` | A [shader](gpu.md#without-the-modules) has an instruction for this function. With `"own"`, each call has [this `static`](gpu.md#memory-of-one-call) for itself |
 | `(export name "c_name")` | [Lets C call](c.md#export-a-function) the function. Without a string by the same name, without the module |
 | `(include "file.slarp")` | Reads that file here |
 | `(include-safe "file.slarp")` | The same, for a file you do not trust: [it cannot reach memory, files or programs](safe-code.md) |
@@ -28,6 +31,7 @@ come before the types that contain them.
 | `(opaque Name)` | In a module: others can name this type, and [only the module can make one or look inside](modules.md#opaque-types) |
 | `(sealed)` | In a module: [nothing outside its brackets adds to it](modules.md#sealed) |
 | `(offer name)` | Lets [safe code](safe-code.md#what-it-can-call) call that function, though it reaches the outside world |
+| `(concurrent name)` | Says that a function, a type or a `static` is fine on [several threads](concurrency.md#what-the-compiler-believes) at once |
 | `(defmacro name [a b] body)` | [Macro](macros.md): a function that runs in the compiler, on code |
 | `(defndynamic name [a b] body)` | A function that macros can call |
 | `(do ...)` | The top-level forms inside it. [For macros](macros.md#at-the-top-level) |
@@ -35,7 +39,7 @@ come before the types that contain them.
 `main` takes nothing and returns the exit code, an `Int`. It can also
 [take arguments](c.md#command-line-arguments).
 
-Slarp looks for an included file next to the file that includes it, then in `std/`. It reads each
+Slarp looks for an included file next to the file that includes it, then in `std/`, and then in `modules/`. It reads each
 file once, however often it is included. In a name such as `String.append`, the part before the dot
 is the [module](modules.md).
 
@@ -53,7 +57,7 @@ is the [module](modules.md).
 | `(Fn [A B] R)` | `(fn [a b] ...)`, or the name of a function |
 | `(Ptr T)` | [Raw memory](memory.md#raw-memory). `"text\n"` is a `(Ptr Byte)` that ends in a 0 byte |
 
-In a string, `\n`, `\t`, `\"` and `\\` are escapes. So is `\e`, the byte 27 that starts the codes of a terminal, as in `"\e[31mred\e[0m"`.
+In a string, `\n`, `\r`, `\t`, `\"` and `\\` are escapes. So is `\e`, the byte 27 that starts the codes of a terminal, as in `"\e[31mred\e[0m"`.
 
 ## Numbers
 
@@ -81,6 +85,7 @@ Everything is an expression, and every body is one expression.
 | `(match x ...)` `(match-ref r ...)` | [The case that fits](data-types.md#match) |
 | `(the T x)` | `x`, which must be a `T` |
 | `(show &x)` | [The value of `x` as text](data-types.md#show), an `(Array Byte)` |
+| `(str "a" n &x)` | [All of these as one text](data-types.md#str) |
 | `(cast T x)` | The number `x` [converted to numeric type `T`](numbers.md#limits-and-conversions), or each lane of a [vector](vectors.md#other-lanes) |
 
 ```clojure
@@ -155,10 +160,10 @@ only `/=` is true when either operand is NaN.
 
 A name is anything without whitespace, brackets, quotes or `;`. You cannot redefine built-in
 forms and operators: if you define `mod`, `(mod a b)` still means the built-in.
-The exception is [`show`](data-types.md#show): if you
-define it, or a local has that name, `show` means yours. A local can shadow any other name.
+The exceptions are [`show`](data-types.md#show) and [`str`](data-types.md#str): if you
+define one, or a local has that name, it means yours. A local can shadow any other name.
 
 A name cannot start with `'`, `` ` `` or `%`, because these have a meaning
 [in macros](macros.md#templates). A name cannot start with a dot either, because `slarp eval` and `slarp test` use such names for the functions
-that they add to a program. A word of a command can, as in `(sh ls .git)`. For what a name refers to, with or without a dot in it, see
+that they add to a program. `(.x v)` is [field `x` of `v`](data-types.md#a-field-by-its-name), and a word of a command can start with a dot too, as in `(sh ls .git)`. For what a name refers to, with or without a dot in it, see
 [Modules](modules.md#what-a-name-means).

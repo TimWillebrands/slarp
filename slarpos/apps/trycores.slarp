@@ -1,0 +1,148 @@
+; Try whether apps on several cores get in each other's way: for slarpos/tests/cores.session. Each line says what it saw. `trycores 1` is
+; for a machine that uses one core, where all of it has to work too.
+(include "std.slarp")
+(include "../lib/os.slarp")
+(use OS)
+
+(defn str [c] (String.from-cstr c))
+(sig say (Fn [(Ptr Byte) Bool] Unit))
+(defn say [what ok] (do (print (if ok "ok     " "WRONG  ")) (println what)))
+(defn soon [ms] (+ (Clock.now) (* ms 1000)))
+(sig drop-end (Fn [End.End] Unit))
+(defn drop-end [e] ())
+
+; ------------------------------------------------------------ what this program is when it starts itself
+
+; Count for 400 ms, in numbers and in floats. The kernel takes the core away every 20 ms at least, and may go on with this on another one. Then
+; all registers have to come along: the same steps have to give the same numbers.
+(sig count (Fn [] Int))
+(defn count []
+  (let [until (soon 400) good true]
+    (do (while (and good (< (Clock.now) until))
+          (let [i 0 n 1 a 1.0 b 0.5 c 0.25 v (Float32x4.splat 0f32) one (Float32x4.init 1f32 2f32 3f32 4f32)]
+            (do (while (< i 20000)
+                  (do (set! n (+ (* n 5) i))
+                      (set! a (+ (* a 0.5) 1.0)) (set! b (+ (* b 0.25) a)) (set! c (- (+ c b) a))
+                      (set! v (+ v one))
+                      (set! i (+ i 1))))
+                (set! good (and (= n (expected)) (and (and (= a 2.0) (and (> b 2.666) (< b 2.667))) (= (Float32x4.sum v) 200000f32)))))))
+        (if good 7 1))))
+; What n is after that, worked out in another way: n = 5^20000 + the sum of i * 5^(19999 - i), from the last one back.
+(sig expected (Fn [] Int))
+(defn expected []
+  (let [i 19999 power 1 sum 0] (do (while (>= i 0) (do (set! sum (+ sum (* i power))) (set! power (* power 5)) (set! i (- i 1)))) (+ sum power))))
+
+; Sleep often, so that any core can be the one that goes on, with a number in a register for floats. The next number is there each time, also
+; if this core had this app before and still has the last one.
+(sig nap (Fn [] Int))
+(defn nap []
+  (let [i 0 good true]
+    (do (while (and good (< i 300))
+          (do (set! good (= (keeps (+ 1000 i) Call.sleep (+ (Clock.now) (+ 100 (* 100 (mod i 7))))) (+ 1000 i)))
+              (set! i (+ i 1))))
+        (if good 7 1))))
+(def pair (static Int 4 16))
+(sig keeps (Fn [Int Int Int] Int))
+(defn keeps [n call until]
+  (do (Pointer.set! pair 0 n) (Pointer.set! pair 3 n)
+      (asm "ldp q30, q31, [$1]\n\tsvc #0\n\tstp q31, q30, [$1]" "=&{x0},r,{x8},{x0}" (Pointer.address pair) call until)
+      (if (= (Pointer.get pair 2) n) (Pointer.get pair 1) 0)))
+
+; Send back what comes in.
+(sig echo (Fn [(Ref End.End) (Ref End.End)] Int))
+(defn echo [in out]
+  (let [going true]
+    (do (while going
+          (match (End.pull in 0)
+            (Result.Ok t) (if (= (Array.length &t) 0) (set! going false) (do (End.push out &t 0) ()))
+            (Result.Err _) (set! going false)))
+        7)))
+
+; Send 300 texts through one that echoes, and see whether they come back.
+(sig talk (Fn [] Int))
+(defn talk []
+  (match (try [there (End.channel) back (End.channel)] (Result.Ok (Four.Of there back)))
+    (Result.Err _) 2
+    (Result.Ok four)
+    (match four
+      (Four.Of there back)
+      (match there
+        (End.Ends.Both to child-in)
+        (match back
+          (End.Ends.Both child-out from)
+          (let [app (start-one "echo" (End.gift &child-in) (End.gift &child-out)) i 0 good true]
+            (do (drop-end child-in) (drop-end child-out)
+                (while (and good (< i 300))
+                  (let [text (String.append (str "text ") &(Int.to-string (* i 7919)))]
+                    (do (set! good (match (End.push &to &text 0) (Result.Ok n) (= n (Array.length &text)) (Result.Err _) false))
+                        (when good (set! good (match (End.pull &from 0) (Result.Ok got) (String.= &got &text) (Result.Err _) false)))
+                        (set! i (+ i 1)))))
+                (drop-end to)
+                (if (and good (= (code-of &app) 7)) 7 1))))))))
+(deftype Four (Of [End.Ends End.Ends]))
+
+(sig child (Fn [(Ref (Array Byte))] Int))
+(defn child [what]
+  (cond (String.= what &(str "count")) (count)
+        (String.= what &(str "nap")) (nap)
+        (String.= what &(str "talk")) (talk)
+        (String.= what &(str "echo")) (let [in (End.mine 0) out (End.mine 1)] (echo &in &out))
+        (do (while true ()) 0)))                       ; "loop"
+
+(sig start-one (Fn [(Ptr Byte) Gift.Gift Gift.Gift] App.App))
+(defn start-one [what in out]
+  (match (App.start &(Folder.all) &[(str "bin/trycores") (str what)] &[in out (Text.gift &(Text.mine)) (Gift.none) (Folder.gift &(Folder.all))] 3)
+    (Result.Ok app) app
+    (Result.Err why) (do (println (because &why)) (exit 3) (start-one what (Gift.none) (Gift.none)))))
+(sig code-of (Fn [(Ref App.App)] Int))
+(defn code-of [app] (match (App.wait app 0) (Result.Ok n) n (Result.Err _) -1))
+
+; ------------------------------------------------------------ the tests
+
+; How long all apps of this program ran so far, in ms.
+(sig ran (Fn [] Int))
+(defn ran []
+  (match (Apps.list &(Apps.mine))
+    (Result.Err _) 0
+    (Result.Ok text)
+    (Array.reduce &(String.split &text \newline) 0
+      (fn [n l] (let [parts (String.split l \tab)] (if (and (= (Array.length &parts) 6) (String.= (Array.nth &parts 5) &(str "bin/trycores"))) (+ n (Maybe.or (String.to-int (Array.nth &parts 3)) 0)) n))))))
+
+(sig some-of (Fn [Int (Ptr Byte)] (Array App.App)))
+(defn some-of [n what] (Array.map &(Array.range 0 n) (fn [i] (start-one what (Gift.none) (Gift.none)))))
+(sig all-end-with (Fn [(Ref (Array App.App)) Int] Bool))
+(defn all-end-with [apps code] (Array.reduce apps true (fn [good app] (and (= (code-of app) code) good))))
+
+; Four apps that never wait, for 300 ms. On one core they share that time, and on four each has nearly all of it.
+(sig try-time (Fn [Bool] Unit))
+(defn try-time [alone]
+  (let [apps (some-of 4 "loop") from (Clock.now) before (ran)]
+    (do (Clock.sleep (soon 300))
+        (let [parts (/ (* 10000 (- (ran) before)) (Int.max 1 (- (Clock.now) from)))]
+          (say (if alone "four apps share the time of one core" "four apps run at the same time") (if alone (< parts 12) (> parts 20))))
+        (Array.each &apps (fn [app] (do (App.stop app) ())))
+        (say "one that runs can be stopped" (all-end-with &apps Call.stopped)))))
+
+; Start and stop them quickly, so that they are often stopped while another core runs them, and their memory goes to the next.
+(sig try-stops (Fn [] Unit))
+(defn try-stops []
+  (let [i 0 good true]
+    (do (while (and good (< i 60))
+          (let [apps (some-of 4 "loop")]
+            (do (when (= (mod i 3) 0) (Clock.sleep (soon 1)))
+                (Array.each &apps (fn [app] (do (App.stop app) ())))
+                (set! good (all-end-with &apps Call.stopped))
+                (set! i (+ i 1)))))
+        (say "so can 240 of them" good))))
+
+(sig main (Fn [Int (Ptr (Ptr Byte))] Int))
+(defn main [argc argv]
+  (let [word (str (if (> argc 1) (Pointer.get argv 1) "")) alone (String.= &word &(str "1"))]
+    (if (and (> argc 1) (not alone))
+      (child &word)
+      (do (try-time alone)
+          (say "eight that count keep their numbers" (all-end-with &(some-of 8 "count") 7))
+          (say "three that sleep often keep theirs" (all-end-with &(some-of 3 "nap") 7))
+          (say "six pairs get what they send" (all-end-with &(some-of 6 "talk") 7))
+          (try-stops)
+          0))))

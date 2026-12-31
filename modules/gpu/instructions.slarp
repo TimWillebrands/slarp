@@ -1,0 +1,297 @@
+; What a shader can do and an ordinary function cannot: ask which call of the shader this is, wait for its group, change memory that
+; others change too, and read textures. Outside a shader these are stand-ins, for a test: Cpu.run! in cpu.slarp says which call it is,
+; and pictures.slarp has the textures. Trusted.
+(include "../vec.slarp")
+(include "pictures.slarp")
+
+(defmodule Gpu
+  (private place on-barrier atomic near-pixel values raw-sample raw-sample-level raw-sample-slopes raw-texel raw-texel-whole raw-width raw-height raw-sample-volume
+           raw-volume-texel raw-image-load raw-image-store raw-image-width raw-image-height raw-volume-load raw-volume-store raw-start
+           raw-distance raw-instance raw-geometry raw-primitive raw-u raw-v raw-front)
+
+  ; ---- which call this is. A dispatch has groups, and a group has members
+
+  (def place (static Int 21))
+  (sig put-place! (Fn [Int Int] Unit))             ; for who runs a shader on the processor of the computer
+  (defn put-place! [i n] (do (trusted) (Pointer.set! place i n)))
+  (sig id-x (Fn [] Int))                               ; of all members of all groups
+  (defn id-x [] (Pointer.get place 0))
+  (on-gpu id-x "id-x")
+  (sig id-y (Fn [] Int))
+  (defn id-y [] (Pointer.get place 1))
+  (on-gpu id-y "id-y")
+  (sig id-z (Fn [] Int))
+  (defn id-z [] (Pointer.get place 2))
+  (on-gpu id-z "id-z")
+  (sig in-group-x (Fn [] Int))                         ; in its own group
+  (defn in-group-x [] (Pointer.get place 3))
+  (on-gpu in-group-x "in-group-x")
+  (sig in-group-y (Fn [] Int))
+  (defn in-group-y [] (Pointer.get place 4))
+  (on-gpu in-group-y "in-group-y")
+  (sig in-group-z (Fn [] Int))
+  (defn in-group-z [] (Pointer.get place 5))
+  (on-gpu in-group-z "in-group-z")
+  (sig group-x (Fn [] Int))                            ; which group
+  (defn group-x [] (Pointer.get place 6))
+  (on-gpu group-x "group-x")
+  (sig group-y (Fn [] Int))
+  (defn group-y [] (Pointer.get place 7))
+  (on-gpu group-y "group-y")
+  (sig group-z (Fn [] Int))
+  (defn group-z [] (Pointer.get place 8))
+  (on-gpu group-z "group-z")
+  (sig index-in-group (Fn [] Int))                     ; one number for all three
+  (defn index-in-group [] (Pointer.get place 9))
+  (on-gpu index-in-group "index-in-group")
+  (sig groups-x (Fn [] Int))                           ; how many groups there are
+  (defn groups-x [] (Pointer.get place 10))
+  (on-gpu groups-x "groups-x")
+  (sig groups-y (Fn [] Int))
+  (defn groups-y [] (Pointer.get place 11))
+  (on-gpu groups-y "groups-y")
+  (sig groups-z (Fn [] Int))
+  (defn groups-z [] (Pointer.get place 12))
+  (on-gpu groups-z "groups-z")
+  (sig vertex-index (Fn [] Int))                       ; in a vertex shader
+  (defn vertex-index [] (Pointer.get place 13))
+  (on-gpu vertex-index "vertex-index")
+  (sig instance-index (Fn [] Int))
+  (defn instance-index [] (Pointer.get place 14))
+  (on-gpu instance-index "instance-index")
+  (sig is-front (Fn [] Bool))                          ; in a fragment shader: do we see the front of this triangle?
+  (defn is-front [] (/= (Pointer.get place 15) 0))
+  (on-gpu is-front "is-front")
+  (sig primitive-index (Fn [] Int))                    ; and which triangle of this draw is it? Each of the times starts at 0 again
+  (defn primitive-index [] (Pointer.get place 20))
+  (on-gpu primitive-index "primitive-index")
+
+  ; ---- together
+
+  ; All members of the group come here before one goes on. What they wrote before it, all can read after it.
+  (def on-barrier (static (Ptr Byte) 1))
+  (sig put-barrier! (Fn [(Ptr Byte)] Unit))
+  (defn put-barrier! [f] (do (trusted) (Pointer.set! on-barrier 0 f)))
+  (sig barrier! (Fn [] Unit))
+  (defn barrier! [] (when (not (Pointer.null? (Pointer.get on-barrier 0))) (Pointer.call (Fn [] Unit) (Pointer.get on-barrier 0))))
+  (on-gpu barrier! "barrier")
+
+  ; These change a number in memory in one step, and give what it was. Nothing is said about the order of other memory.
+  (sig atomic-add! (Fn [(Ptr UInt32) UInt32] UInt32))
+  (defn atomic-add! [p n] (atomic p (+ (Pointer.get p 0) n)))
+  (on-gpu atomic-add! "atomic-add")
+  (sig atomic-least! (Fn [(Ptr UInt32) UInt32] UInt32)) ; keeps the smaller one
+  (defn atomic-least! [p n] (atomic p (if (< n (Pointer.get p 0)) n (Pointer.get p 0))))
+  (on-gpu atomic-least! "atomic-least")
+  (sig atomic-most! (Fn [(Ptr UInt32) UInt32] UInt32))
+  (defn atomic-most! [p n] (atomic p (if (> n (Pointer.get p 0)) n (Pointer.get p 0))))
+  (on-gpu atomic-most! "atomic-most")
+  (sig atomic-min! (Fn [(Ptr Int32) Int32] Int32))     ; the same for numbers with a sign
+  (defn atomic-min! [p n] (let [was (do (trusted) (Pointer.get p 0))] (do (when (< n was) (Pointer.set! p 0 n)) was)))
+  (on-gpu atomic-min! "atomic-min")
+  (sig atomic-max! (Fn [(Ptr Int32) Int32] Int32))
+  (defn atomic-max! [p n] (let [was (do (trusted) (Pointer.get p 0))] (do (when (> n was) (Pointer.set! p 0 n)) was)))
+  (on-gpu atomic-max! "atomic-max")
+  (sig atomic-and! (Fn [(Ptr UInt32) UInt32] UInt32))
+  (defn atomic-and! [p n] (atomic p (bit-and (Pointer.get p 0) n)))
+  (on-gpu atomic-and! "atomic-and")
+  (sig atomic-or! (Fn [(Ptr UInt32) UInt32] UInt32))
+  (defn atomic-or! [p n] (atomic p (bit-or (Pointer.get p 0) n)))
+  (on-gpu atomic-or! "atomic-or")
+  (sig atomic-xor! (Fn [(Ptr UInt32) UInt32] UInt32))
+  (defn atomic-xor! [p n] (atomic p (bit-xor (Pointer.get p 0) n)))
+  (on-gpu atomic-xor! "atomic-xor")
+  (sig atomic-exchange! (Fn [(Ptr UInt32) UInt32] UInt32))
+  (defn atomic-exchange! [p n] (atomic p n))
+  (on-gpu atomic-exchange! "atomic-exchange")
+  (sig atomic-compare! (Fn [(Ptr UInt32) UInt32 UInt32] UInt32)) ; puts n there if it is `old`
+  (defn atomic-compare! [p old n] (atomic p (if (= (Pointer.get p 0) old) n (Pointer.get p 0))))
+  (on-gpu atomic-compare! "atomic-compare")
+  (sig atomic (Fn [(Ptr UInt32) UInt32] UInt32))
+  (defn atomic [p n] (let [was (do (trusted) (Pointer.get p 0))] (do (Pointer.set! p 0 n) was)))
+
+  ; Four whole numbers of 32 bits, such as a pixel of a WholeTexture.
+  (deftype Whole4 [x UInt32 y UInt32 z UInt32 w UInt32])
+  ; The four that are at p. A card then goes to memory once, and not four times. So the address has to be a multiple of 16.
+  (sig load-four (Fn [(Ptr UInt32)] Whole4))
+  (defn load-four [p]
+    (do (when (/= (bit-and (Pointer.address p) 15) 0) (panic "load-four needs an address that is a multiple of 16"))
+        (Whole4.init (Pointer.get p 0) (Pointer.get p 1) (Pointer.get p 2) (Pointer.get p 3))))
+  (on-gpu load-four "load-four")
+
+  ; ---- in a fragment shader
+
+  ; How much x differs from the same x of the next pixel, to the right and down. Every pixel has to come here, so not inside an `if`.
+  ; Four pixels go together: each writes its x, waits, and reads those of the others.
+  (def values (static Float32 4))
+  (sig near-pixel (Fn [Float32 Int] Float32))
+  (defn near-pixel [x bit]
+    (let [me (index-in-group)]
+      (do (Pointer.set! values me x)
+          (barrier!)
+          (let [d (- (Pointer.get values (bit-or me bit)) (Pointer.get values (bit-and me (bit-not bit))))] (do (barrier!) d)))))
+  (sig across-x (Fn [Float32] Float32))
+  (defn across-x [x] (near-pixel x 1))
+  (on-gpu across-x "across-x")
+  (sig across-y (Fn [Float32] Float32))
+  (defn across-y [x] (near-pixel x 2))
+  (on-gpu across-y "across-y")
+  (sig across-both (Fn [Float32] Float32))             ; the sum of the sizes of both
+  (defn across-both [x] (+ (abs (near-pixel x 1)) (abs (near-pixel x 2))))
+  (on-gpu across-both "across-both")
+  ; This pixel is not drawn. The shader goes on, as others can need its numbers.
+  (sig discard! (Fn [] Unit))
+  (defn discard! [] (Pointer.set! place (+ 16 (index-in-group)) 1))
+  (on-gpu discard! "discard")
+  (sig is-discarded (Fn [Int] Bool))                   ; and forget it, for who runs the shader
+  (defn is-discarded [i] (let [yes (/= (Pointer.get place (+ 16 i)) 0)] (do (trusted) (Pointer.set! place (+ 16 i) 0) yes)))
+
+  ; ---- textures: what a program gives is the number of one in the table of the device
+
+  (deftype Texture [index UInt32])                     ; to read, with a sampler or by pixel
+  (deftype WholeTexture [index UInt32])                ; one with whole numbers, to read by pixel
+  (deftype Sampler [index UInt32])
+  (deftype Image [index UInt32])                       ; to read and write, by pixel
+  (deftype Volume [index UInt32])                      ; a texture with a depth
+  (deftype VolumeImage [index UInt32])
+
+  (sig raw-sample (Fn [UInt32 UInt32 Float32 Float32] Vec4))
+  (defn raw-sample [t s x y] (Pictures.sample t s x y 0f32 0f32))
+  (on-gpu raw-sample "sample")
+  (sig raw-sample-level (Fn [UInt32 UInt32 Float32 Float32 Float32] Vec4))
+  (defn raw-sample-level [t s x y level] (Pictures.sample t s x y 0f32 level))
+  (on-gpu raw-sample-level "sample-level")
+  (sig raw-sample-slopes (Fn [UInt32 UInt32 Float32 Float32 Float32 Float32 Float32 Float32] Vec4))
+  (defn raw-sample-slopes [t s x y dx-x dx-y dy-x dy-y] (Pictures.sample t s x y 0f32 (Pictures.level t dx-x dx-y dy-x dy-y)))
+  (on-gpu raw-sample-slopes "sample-slopes")
+  (sig raw-texel (Fn [UInt32 UInt32 UInt32 UInt32] Vec4))
+  (defn raw-texel [t x y level] (Pictures.get Pictures.textures t (cast Int x) (cast Int y) 0 (cast Int level)))
+  (on-gpu raw-texel "texel")
+  (sig raw-texel-whole (Fn [UInt32 UInt32 UInt32 UInt32] Whole4))
+  (defn raw-texel-whole [t x y level]
+    (let [p (Pictures.whole-at t (cast Int x) (cast Int y) (cast Int level))] (Whole4.init (Pointer.get p 0) (Pointer.get p 1) (Pointer.get p 2) (Pointer.get p 3))))
+  (on-gpu raw-texel-whole "texel-whole")
+  (sig raw-width (Fn [UInt32 UInt32] UInt32))
+  (defn raw-width [t level] (cast UInt32 (Pictures.width Pictures.textures t (cast Int level))))
+  (on-gpu raw-width "texture-width")
+  (sig raw-height (Fn [UInt32 UInt32] UInt32))
+  (defn raw-height [t level] (cast UInt32 (Pictures.height Pictures.textures t (cast Int level))))
+  (on-gpu raw-height "texture-height")
+  (sig raw-sample-volume (Fn [UInt32 UInt32 Float32 Float32 Float32 Float32] Vec4))
+  (defn raw-sample-volume [t s x y z level] (Pictures.sample-volume t s x y z level))
+  (on-gpu raw-sample-volume "sample-volume")
+  (sig raw-volume-texel (Fn [UInt32 UInt32 UInt32 UInt32 UInt32] Vec4))
+  (defn raw-volume-texel [t x y z level] (Pictures.get Pictures.volumes t (cast Int x) (cast Int y) (cast Int z) (cast Int level)))
+  (on-gpu raw-volume-texel "volume-texel")
+  (sig raw-image-load (Fn [UInt32 UInt32 UInt32] Vec4))
+  (defn raw-image-load [t x y] (Pictures.get Pictures.images t (cast Int x) (cast Int y) 0 0))
+  (on-gpu raw-image-load "image-load")
+  (sig raw-image-store (Fn [UInt32 UInt32 UInt32 Float32 Float32 Float32 Float32] Unit))
+  (defn raw-image-store [t x y r g b a] (Pictures.put! Pictures.images t (cast Int x) (cast Int y) 0 (vec4 r g b a)))
+  (on-gpu raw-image-store "image-store")
+  (sig raw-image-width (Fn [UInt32] UInt32))
+  (defn raw-image-width [t] (cast UInt32 (Pictures.width Pictures.images t 0)))
+  (on-gpu raw-image-width "image-width")
+  (sig raw-image-height (Fn [UInt32] UInt32))
+  (defn raw-image-height [t] (cast UInt32 (Pictures.height Pictures.images t 0)))
+  (on-gpu raw-image-height "image-height")
+  (sig raw-volume-load (Fn [UInt32 UInt32 UInt32 UInt32] Vec4))
+  (defn raw-volume-load [t x y z] (Pictures.get Pictures.volume-images t (cast Int x) (cast Int y) (cast Int z) 0))
+  (on-gpu raw-volume-load "volume-load")
+  (sig raw-volume-store (Fn [UInt32 UInt32 UInt32 UInt32 Float32 Float32 Float32 Float32] Unit))
+  (defn raw-volume-store [t x y z r g b a] (Pictures.put! Pictures.volume-images t (cast Int x) (cast Int y) (cast Int z) (vec4 r g b a)))
+  (on-gpu raw-volume-store "volume-store")
+
+  ; The colour at a place, where 0 0 is the first corner and 1 1 the last. Only a fragment shader knows how far apart its pixels are, and
+  ; so which of the smaller copies of the texture to take. The others name the level, with 0 for the full size.
+  (sig sample (Fn [Texture Sampler Vec2] Vec4))
+  (defn sample [t s at] (raw-sample (.index t) (.index s) (.x at) (.y at)))
+  (sig sample-level (Fn [Texture Sampler Vec2 Float32] Vec4))
+  (defn sample-level [t s at level] (raw-sample-level (.index t) (.index s) (.x at) (.y at) level))
+  (sig sample-slopes (Fn [Texture Sampler Vec2 Vec2 Vec2] Vec4)) ; or how far it is to the next pixel, to the right and down
+  (defn sample-slopes [t s at dx dy] (raw-sample-slopes (.index t) (.index s) (.x at) (.y at) (.x dx) (.y dx) (.x dy) (.y dy)))
+  (sig sample-volume (Fn [Volume Sampler Vec3 Float32] Vec4))
+  (defn sample-volume [t s at level] (raw-sample-volume (.index t) (.index s) (.x at) (.y at) (.z at) level))
+  ; By pixel, which has to be in the picture.
+  (sig texel (Fn [Texture Int Int Int] Vec4))
+  (defn texel [t x y level] (raw-texel (.index t) (cast UInt32 x) (cast UInt32 y) (cast UInt32 level)))
+  (sig texel-whole (Fn [WholeTexture Int Int Int] Whole4))
+  (defn texel-whole [t x y level] (raw-texel-whole (.index t) (cast UInt32 x) (cast UInt32 y) (cast UInt32 level)))
+  (sig texture-size (Fn [Texture Int] Vec2))
+  (defn texture-size [t level] (vec2 (cast Float32 (raw-width (.index t) (cast UInt32 level))) (cast Float32 (raw-height (.index t) (cast UInt32 level)))))
+  (sig volume-texel (Fn [Volume Int Int Int Int] Vec4))
+  (defn volume-texel [t x y z level] (raw-volume-texel (.index t) (cast UInt32 x) (cast UInt32 y) (cast UInt32 z) (cast UInt32 level)))
+  (sig load (Fn [Image Int Int] Vec4))
+  (defn load [t x y] (raw-image-load (.index t) (cast UInt32 x) (cast UInt32 y)))
+  (sig store! (Fn [Image Int Int Vec4] Unit))
+  (defn store! [t x y c] (raw-image-store (.index t) (cast UInt32 x) (cast UInt32 y) (.x c) (.y c) (.z c) (.w c)))
+  (sig image-width (Fn [Image] Int))
+  (defn image-width [t] (cast Int (raw-image-width (.index t))))
+  (sig image-height (Fn [Image] Int))
+  (defn image-height [t] (cast Int (raw-image-height (.index t))))
+  (sig load-volume (Fn [VolumeImage Int Int Int] Vec4))
+  (defn load-volume [t x y z] (raw-volume-load (.index t) (cast UInt32 x) (cast UInt32 y) (cast UInt32 z)))
+  (sig store-volume! (Fn [VolumeImage Int Int Int Vec4] Unit))
+  (defn store-volume! [t x y z c] (raw-volume-store (.index t) (cast UInt32 x) (cast UInt32 y) (cast UInt32 z) (.x c) (.y c) (.z c) (.w c)))
+
+  ; ---- a ray through a scene of triangles. A shader has one ray at a time
+
+  (deftype Scene [handle Int])                         ; what the device made of it. A shader gets a (Ptr Scene)
+  (deftype Hit [distance Float32 u Float32 v Float32 instance UInt32 geometry UInt32 primitive UInt32 is-front Bool])
+  (def any-hit 1u32)                                   ; for `how`, added up: stop at the first triangle that counts
+  (def all-solid 2u32)                                 ; no triangle asks
+  (def none-solid 4u32)                                ; all of them do
+
+  (sig raw-start (Fn [(Ptr Scene) Float32 Float32 Float32 Float32 Float32 Float32 Float32 Float32 UInt32 UInt32] Unit))
+  (defn raw-start [scene x y z least dx dy dz most mask how]
+    (Rays.start (Pointer.at Rays.Scene (.handle (Pointer.get scene 0))) (index-in-group) (vec3 x y z) least (vec3 dx dy dz) most mask how))
+  (on-gpu raw-start "ray-start")
+  (sig ray-next! (Fn [] Bool))
+  (defn ray-next! [] (Rays.next! (index-in-group)))
+  (on-gpu ray-next! "ray-next")
+  (sig ray-accept! (Fn [] Unit))
+  (defn ray-accept! [] (Rays.accept! (index-in-group)))
+  (on-gpu ray-accept! "ray-accept")
+  (sig ray-hit (Fn [] Bool))
+  (defn ray-hit [] (Rays.has-hit (index-in-group)))
+  (on-gpu ray-hit "hit-kind")
+  (sig raw-distance (Fn [Bool] Float32))
+  (defn raw-distance [done] (.distance (Rays.hit (index-in-group) done)))
+  (on-gpu raw-distance "hit-distance")
+  (sig raw-instance (Fn [Bool] UInt32))
+  (defn raw-instance [done] (.instance (Rays.hit (index-in-group) done)))
+  (on-gpu raw-instance "hit-instance")
+  (sig raw-geometry (Fn [Bool] UInt32))
+  (defn raw-geometry [done] (.geometry (Rays.hit (index-in-group) done)))
+  (on-gpu raw-geometry "hit-geometry")
+  (sig raw-primitive (Fn [Bool] UInt32))
+  (defn raw-primitive [done] (.primitive (Rays.hit (index-in-group) done)))
+  (on-gpu raw-primitive "hit-primitive")
+  (sig raw-u (Fn [Bool] Float32))
+  (defn raw-u [done] (.u (Rays.hit (index-in-group) done)))
+  (on-gpu raw-u "hit-u")
+  (sig raw-v (Fn [Bool] Float32))
+  (defn raw-v [done] (.v (Rays.hit (index-in-group) done)))
+  (on-gpu raw-v "hit-v")
+  (sig raw-front (Fn [Bool] Bool))
+  (defn raw-front [done] (.is-front (Rays.hit (index-in-group) done)))
+  (on-gpu raw-front "hit-is-front")
+
+  ; From a place in a direction, between two distances, along the instances that have a bit of the mask. Then (ray-next!) is true for
+  ; each triangle that is not solid: look at (ray-candidate), and (ray-accept!) it if the ray stops there. When it is false, (ray-hit)
+  ; says whether there is a hit, and (ray-nearest) which: without a hit it is a triangle very far away.
+  (sig ray-start! (Fn [(Ptr Scene) Vec3 Vec3 Float32 Float32 UInt32 UInt32] Unit))
+  (defn ray-start! [scene from way least most mask how]
+    (raw-start scene (.x from) (.y from) (.z from) least (.x way) (.y way) (.z way) most mask how))
+  (private hit-of)
+  (sig hit-of (Fn [Bool] Hit))
+  (defn hit-of [done]
+    (Hit.init (raw-distance done) (raw-u done) (raw-v done) (raw-instance done) (raw-geometry done) (raw-primitive done) (raw-front done)))
+  (sig ray-candidate (Fn [] Hit))
+  (defn ray-candidate [] (hit-of false))
+  (sig ray-nearest (Fn [] Hit))
+  (defn ray-nearest [] (if (ray-hit) (hit-of true) (Hit.init 1e38f32 0f32 0f32 0u32 0u32 0u32 false))) ; a device may crash on the number of no triangle
+  ; Is there a solid triangle between these two distances?
+  (sig is-blocked (Fn [(Ptr Scene) Vec3 Vec3 Float32 Float32] Bool))
+  (defn is-blocked [scene from way least most]
+    (do (ray-start! scene from way least most 255u32 (+ any-hit all-solid)) (while (ray-next!) ()) (ray-hit))))

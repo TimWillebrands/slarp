@@ -1,9 +1,9 @@
 ; Third round: write every name in a body in full.
 (defmodule Expand.Walk
-  (use Tables Nodes Broken Reader Source State Names Macros Guard Flatten Infer.Expressions Gen.Closures)
+  (use Tables Nodes Broken Reader Source State Names Macros Guard Flatten Infer.Expressions Gen.Closures Shaders)
   (private ns-walk-all ns-bound-mark ns-bound-as ns-bound-node ns-bound-uses ns-use-next ns-in-scope
            rename-count ns-new-name ns-keep-made ns-bind ns-rename ns-use ns-is-literal ns-keep-free
-           ns-bind-all ns-walk-type ns-walk-let ns-walk-cases ns-walk-list ns-walk ns-walk-fields
+           ns-bind-all ns-walk-type ns-walk-let ns-walk-cases field-form ns-walk-list ns-walk ns-walk-fields
            ns-walk-deftype ns-walk-top-form)
 
   ; The walk that expands the macro calls inside a top-level form and gives
@@ -22,9 +22,9 @@
   (def ns-bound-mark (static Int 10000))  ; beside bound-sym, which has the name as written
   (def ns-bound-as (static Int 10000))    ; its name in the program
   (def ns-bound-node (static Int 10000))  ; where it is bound
-  (def bound-by (static Int 500000))      ; by node that is a use of a local: the one that binds it, for Look
+  (by-node bound-by Int)      ; by node that is a use of a local: the one that binds it, for Look
   (def ns-bound-uses (static Int 10000))  ; its uses so far, each with the one before in ns-use-next
-  (def ns-use-next (static Int 500000))
+  (by-node ns-use-next Int)
 
   ; Is name s that of a local in scope?
   (sig ns-in-scope (Fn [Int] Bool))
@@ -163,12 +163,18 @@
             (set! bound-count depth)
             (set! c (if (= (next c) 0) 0 (next (next c))))))))
 
+  ; The name ..x for the head .x: that is no name of the compiler itself.
+  (sig field-form (Fn [Int] Int))
+  (defn field-form [s] (let [off (text-begin)] (do (text-put \.) (text-sym s) (intern-text off))))
+
   (sig ns-walk-list (Fn [Int] Unit))
   (defn ns-walk-list [head]
-    (let [a (next head) depth bound-count
+    (let [a (do (when (and (= (kind head) k-sym) (ns-is-field head)) (Pointer.set! node-val head (field-form (value head)))) (next head))
+          depth bound-count
           form (if (= (kind head) k-sym) (ns-classify (value head)) f-call)]
       (do (when (= (kind head) k-list) (check-made head))
           (when (= form f-set) (check-set head a))
+          (when (= form f-shader) (note-shaders))
           (cond (= form f-let) (ns-walk-let a)
                 (= form f-fn)
                 (do (when (= (kind a) k-arr) (ns-bind-all (value a)))
@@ -182,6 +188,10 @@
                             ())
                       (ns-walk-type a)
                       (ns-walk-all (next a))))
+                (= form f-word) ; (String.word "ls" ls): only a local stays there, so that inference can say that it is one
+                (when (and (/= a 0) (/= (next a) 0))
+                  (let [name (next a)]
+                    (if (and (= (kind name) k-sym) (>= (ns-bound-at name) 0)) (ns-walk name) (Pointer.set! node-next a 0))))
                 ; a built-in form is that also where a local has its name
                 (/= form f-call) (do (note-used head) (ns-walk-all a))
                 (ns-walk-all head))
@@ -239,7 +249,7 @@
       (do (set! cur-ctx (Pointer.get node-ctx f))
           (set! cur-form f)
           (set! bound-count 0)
-          (cond (node-is head "export") ; the name of a function, and maybe one for the linker
+          (cond (or (node-is head "export") (node-is head "on-gpu")) ; the name of a function, and maybe one for the linker
                 (when (= (kind name) k-sym)
                   (do (check-named head name (line-of f))
                       (Pointer.set! node-val name (ns-resolve name as-value (line-of f)))))

@@ -1,0 +1,94 @@
+; The same functions as in linux-files.slarp, for Windows, and those of C that std/script.slarp uses and that are called
+; something else here. Who can do what with a file is no part of it: everybody can read, write and run what is there.
+(include "entries.slarp")
+
+(register find-first (Fn [(Ptr Byte) (Ptr UInt32)] Int) "FindFirstFileA")
+(register find-next (Fn [Int (Ptr UInt32)] Int32) "FindNextFileA")
+(register find-end (Fn [Int] Int32) "FindClose")
+(register about-path (Fn [(Ptr Byte) Int32 (Ptr UInt32)] Int32) "GetFileAttributesExA")
+(register new-link (Fn [(Ptr Byte) (Ptr Byte) UInt32] Byte) "CreateSymbolicLinkA")
+(register lock-file (Fn [Int UInt32 UInt32 UInt32 UInt32 (Ptr Int)] Int32) "LockFileEx")
+(register unlock-file (Fn [Int UInt32 UInt32 UInt32 (Ptr Int)] Int32) "UnlockFileEx")
+(register c-getcwd (Fn [(Ptr Byte) Int32] (Ptr Byte)) "_getcwd")
+(register c-rmdir (Fn [(Ptr Byte)] Int32) "_rmdir")
+(register c-atexit (Fn [(Ptr Byte)] Int32) "_crt_atexit")
+(register c-utime (Fn [(Ptr Byte) (Ptr Int)] Int32) "_utime64")
+
+(defmodule Folders
+  (private found times half pattern overlapped)
+  (def found (static UInt32 100))      ; what is in a folder has the same start as what about-path says, and its name is at 44
+  (def pattern (static Byte 4096))
+
+  (sig list (Fn [(Ptr Byte) (Ptr Byte) Int] Int))
+  (defn list [path to room]
+    (let [n (Start.size-of path) i 0 what (attributes-of path)]
+      (if (or (> n 4000) (or (= what -1i32) (= (bit-and what 16i32) 0i32))) -1
+        (do (while (< i n) (do (Pointer.set! pattern i (Pointer.get path i)) (set! i (+ i 1))))
+            (Pointer.set! pattern n \/) (Pointer.set! pattern (+ n 1) \*) (Pointer.set! pattern (+ n 2) 0u8)
+            (set! Entries.size 0)
+            (let [handle (find-first pattern found) going (/= handle -1)]
+              (do (while going
+                    (do (Entries.add (Pointer.at Byte (+ (Pointer.address found) 44)) to room)
+                        (set! going (/= (find-next handle found) 0i32))))
+                  (when (/= handle -1) (do (find-end handle) ()))
+                  Entries.size))))))
+  (export list "os_list")
+
+  (sig half (Fn [Int] Int))
+  (defn half [i] (cast Int (Pointer.get found i)))
+  ; The attributes are first, at 5 is when it was last written, in tenths of a microsecond since 1601, and at 7 the size.
+  ; Without `follow` a link is a link, and with it this says what Windows says of one: nothing about where it leads.
+  (sig about (Fn [(Ptr Byte) Bool (Ptr Int)] Int))
+  (defn about [path follow to]
+    (if (= (about-path path 0i32 found) 0i32) -1
+      (let [what (half 0)]
+        (do (Pointer.set! to 0 (cond (and (not follow) (/= (bit-and what 0x400) 0)) 3 (/= (bit-and what 0x10) 0) 2 1))
+            (Pointer.set! to 1 (+ (* (half 7) 0x100000000) (half 8)))
+            (Pointer.set! to 2 (- (/ (+ (* (half 6) 0x100000000) (half 5)) 10) 11644473600000000))
+            (Pointer.set! to 3 0x1FF)
+            0))))
+  (export about "os_about")
+
+  (sig getcwd (Fn [(Ptr Byte) Int] (Ptr Byte)))
+  (defn getcwd [to size] (let [whole (c-getcwd to (cast Int32 size))] (do (when (/= (Pointer.address whole) 0) (Runtime.straighten whole)) whole)))
+  (export getcwd "getcwd")
+  (sig rmdir (Fn [(Ptr Byte)] Int))
+  (defn rmdir [path] (cast Int (c-rmdir path)))
+  (export rmdir "rmdir")
+  (sig atexit (Fn [(Ptr Byte)] Int))
+  (defn atexit [f] (cast Int (c-atexit f)))
+  (export atexit "atexit")
+  ; Without the right to do so, this fails. 1 is for a link to a folder, and 2 lets a developer make one.
+  (sig symlink (Fn [(Ptr Byte) (Ptr Byte)] Int))
+  (defn symlink [target path]
+    (let [what (attributes-of target)]
+      (if (= (new-link path target (if (and (/= what -1i32) (/= (bit-and what 16i32) 0i32)) 3u32 2u32)) 0u8) -1 0)))
+  (export symlink "symlink")
+  ; No simple function says where a link leads.
+  (sig readlink (Fn [(Ptr Byte) (Ptr Byte) Int] Int))
+  (defn readlink [_ _ _] -1)
+  (export readlink "readlink")
+  (sig chmod (Fn [(Ptr Byte) Int32] Int))
+  (defn chmod [path _] (if (= (attributes-of path) -1i32) -1 0))
+  (export chmod "chmod")
+  ; Written now, or at the two times in microseconds that C gives this.
+  (def times (static Int 2))
+  (sig utimes (Fn [(Ptr Byte) (Ptr Int)] Int))
+  (defn utimes [path given]
+    (if (= (Pointer.address given) 0) (cast Int (c-utime path given))
+      (do (Pointer.set! times 0 (Pointer.get given 0)) (Pointer.set! times 1 (Pointer.get given 2)) (cast Int (c-utime path times)))))
+  (export utimes "utimes")
+
+  ; One of 1 to share it, 2 to have it alone and 8 to let go, and 4 with that to not wait.
+  (def overlapped (static Int 4))      ; stays zero: from the start of the file
+  (sig flock (Fn [Int32 Int32] Int))
+  (defn flock [fd how]
+    (let [handle (c-handle-of fd) h (cast Int how)]
+      (if (/= (if (= h 8) (unlock-file handle 0u32 1u32 0u32 overlapped)
+                (lock-file handle (cast UInt32 (bit-or (bit-and h 2) (bit-shift-right (bit-and h 4) 2))) 0u32 1u32 0u32 overlapped)) 0i32) 0 -1)))
+  (export flock "flock")
+
+  ; Only a program that this one started, and did not wait for yet.
+  (sig kill (Fn [Int32 Int32] Int))
+  (defn kill [id signal] (Start.stop (cast Int id) (cast Int signal)))
+  (export kill "kill"))

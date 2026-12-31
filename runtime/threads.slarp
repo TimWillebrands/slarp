@@ -1,0 +1,54 @@
+; What std/threads.slarp needs of a system, and what a check says of the thread that it stops. Each system adds its own part:
+;
+;   os_thread   start a thread. It gets a record of 8 numbers, that stays where it is until os_join: which function, the one number that
+;               it gets, and how it is called, see `call-me`. The rest is for the system. 0 if it runs, -1 if this
+;               system has no other threads, and -2 if it has none left
+;   os_join     wait until the thread of this record is done, and give back what it used
+;   os_wait     sleep while this number is still in this place. It can also return for no reason, so whoever calls it looks again. 0, or
+;               -1 if there is no other thread, so that this would last forever
+;   os_wake     wake one thread that sleeps there, or all of them if the second number is not 0
+;   os_called   call this thread by another name from now on. It gives the one that it had
+;   os_processors   how many processors this program can run on
+;
+; Runtime.thread-id says which thread this is: any number but 0, that no other thread has at the same time.
+(defmodule Threads
+  (private most ids names mine)
+  (def most 1024)                      ; more can run, but those have no name
+  (def ids (static Int 1024))          ; which thread has this place, or 0
+  (def names (static Int 1024))        ; only that thread looks at its name
+
+  ; The place of the thread with this id, or -1. A place that is free or new counts as one of another thread.
+  (sig mine (Fn [Int] Int))
+  (defn mine [id] (let [i 0] (do (while (and (< i most) (/= (Pointer.load-relaxed (Pointer.add ids i)) id)) (set! i (+ i 1))) (if (= i most) -1 i))))
+  ; Names are 2n + 2 for lane n and 2n + 1 for thread n, and 0 for the thread that the program started with.
+  (sig call-me (Fn [Int] Int))
+  (defn call-me [name]
+    (let [id (Runtime.thread-id) i (mine id) old (if (< i 0) 0 (Pointer.get names i))]
+      (do (when (and (< i 0) (/= name 0))
+            (do (set! i 0)
+                (while (and (< i most) (/= (Pointer.compare-swap-acquire! (Pointer.add ids i) 0 id) 0)) (set! i (+ i 1)))
+                (when (= i most) (set! i -1))))
+          (when (>= i 0)
+            (do (Pointer.set! names i name)
+                (when (= name 0) (Pointer.store-release! (Pointer.add ids i) 0))))
+          old)))
+  (export call-me "os_called")
+  (sig name (Fn [] Int))
+  (defn name [] (let [i (mine (Runtime.thread-id))] (if (< i 0) 0 (Pointer.get names i))))
+
+  ; What every new thread does.
+  (sig run (Fn [(Ptr Int)] Unit))
+  (defn run [record]
+    (do (call-me (Pointer.get record 2))
+        (Pointer.call (Fn [Int] Unit) (Pointer.at Byte (Pointer.get record 0)) (Pointer.get record 1))
+        (call-me 0)
+        ()))
+
+  ; Only one thread can end the program. `cell` is 0 until the first one says so here, and that one gets true. If it comes again, that is
+  ; false, and any other thread sleeps until the program is gone.
+  (sig alone (Fn [(Ptr Int)] Bool))
+  (defn alone [cell]
+    (let [me (Runtime.thread-id) first (Pointer.compare-swap-acq-rel! cell 0 me)]
+      (do (when (and (/= first 0) (/= first me)) (while true (Runtime.wait never 0u32)))
+          (= first 0))))
+  (def never (static UInt32 1)))

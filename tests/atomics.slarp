@@ -1,0 +1,63 @@
+; Every atomic in every order: what it gives back, and what is in memory after it. With one thread, so this is about the numbers and not
+; about who sees what. There are enough values around each one that some have to wait outside the registers.
+(include "../std/std.slarp")
+
+(def wide (static Int 2))
+(def bare (static UInt64 2))
+(def half (static Int32 2))
+(def plain (static UInt32 2))
+
+; One line for an operation, and the next cell has to stay as it was.
+(defmacro one [cell start line use]
+  `(do (Pointer.set! %cell 0 %start)
+       (let [was %use] (set! %line (str @&%line " " was "/" (Pointer.get %cell 0))))))
+(defndynamic each [cell start line uses]
+  (if (empty? uses) '() (cons `(one %cell %start %line %(car uses)) (each cell start line (cdr uses)))))
+(defmacro row [name cell start :rest uses]
+  `(let [line (str %name)]
+     (do (Pointer.set! %cell 1 %start)
+         %@(each cell start 'line uses)
+         (assert (= (Pointer.get %cell 1) %start) "the next one changed")
+         (String.print &line) (println ""))))
+
+; All of them for a pointer to one type, with a value that sets the highest bit too.
+(defmacro table [name p a b c]
+  `(let [q %p x %a y %b z %c]
+     (do (println %name)
+         (row "load" q x (Pointer.load-relaxed q) (Pointer.load-acquire q) (Pointer.load-seq q))
+         (row "swap" q x (Pointer.swap-relaxed! q y) (Pointer.swap-acquire! q y) (Pointer.swap-release! q y) (Pointer.swap-acq-rel! q z) (Pointer.swap-seq! q z))
+         (row "add" q x (Pointer.add-relaxed! q y) (Pointer.add-acquire! q y) (Pointer.add-release! q y) (Pointer.add-acq-rel! q z) (Pointer.add-seq! q z))
+         (row "and" q x (Pointer.and-relaxed! q y) (Pointer.and-acquire! q y) (Pointer.and-release! q y) (Pointer.and-acq-rel! q z) (Pointer.and-seq! q z))
+         (row "or" q x (Pointer.or-relaxed! q y) (Pointer.or-acquire! q y) (Pointer.or-release! q y) (Pointer.or-acq-rel! q z) (Pointer.or-seq! q z))
+         (row "xor" q x (Pointer.xor-relaxed! q y) (Pointer.xor-acquire! q y) (Pointer.xor-release! q y) (Pointer.xor-acq-rel! q z) (Pointer.xor-seq! q z))
+         (row "same" q x (Pointer.compare-swap-relaxed! q x y) (Pointer.compare-swap-acquire! q x y) (Pointer.compare-swap-release! q x y)
+              (Pointer.compare-swap-acq-rel! q x z) (Pointer.compare-swap-seq! q x z))
+         (row "other" q x (Pointer.compare-swap-relaxed! q y z) (Pointer.compare-swap-acquire! q y z) (Pointer.compare-swap-release! q y z)
+              (Pointer.compare-swap-acq-rel! q z y) (Pointer.compare-swap-seq! q z y))
+         (do (Pointer.store-relaxed! q y) (assert (= (Pointer.get q 0) y) "relaxed")
+             (Pointer.store-release! q z) (assert (= (Pointer.get q 0) z) "release")
+             (Pointer.store-seq! q x) (assert (= (Pointer.get q 0) x) "seq")))))
+
+; An operand that is the answer of another one, a loop, and ten values that are needed afterwards.
+(sig busy (Fn [Int (Ptr Int)] Int))
+(defn busy [n p]
+  (let [a (* n 3) b (+ n 5) c (bit-xor n 9) d (* a b) e (- c d) f (+ e a) g (* f c) h (- g b) i (+ h d) j (bit-xor i a) sum 0]
+    (do (Pointer.store-relaxed! p n)
+        (for [k 0 5] (set! sum (+ sum (Pointer.add-relaxed! p (Pointer.xor-seq! p (Pointer.compare-swap-acq-rel! p (+ n k) (* k 7)))))))
+        (+ sum (+ (+ (+ a b) (+ c d)) (+ (+ e f) (+ (+ g h) (+ i j))))))))
+; Nobody looks at what these give.
+(sig silent (Fn [(Ptr UInt32)] Unit))
+(defn silent [p] (do (Pointer.add-relaxed! p 1u32) (Pointer.or-seq! p 8u32) (Pointer.compare-swap-release! p 0u32 1u32) (Pointer.fence-release) (Pointer.load-seq p) ()))
+; One function for any type.
+(defn twice! [p x] (do (Pointer.add-seq! p x) (Pointer.add-seq! p x)))
+
+(defn main []
+  (do (table "Int" wide 5 -3 0x7000000000000001)
+      (table "UInt64" bare 5u64 18446744073709551600u64 9223372036854775809u64)
+      (table "Int32" half 5i32 -3i32 -2147483647i32)
+      (table "UInt32" plain 5u32 4294967280u32 2147483649u32)
+      (println-show &(busy 4 wide))
+      (Pointer.set! plain 0 0u32) (silent plain) (println-show &(Pointer.get plain 0))
+      (println-show &(+ (twice! wide 2) (cast Int (twice! plain 2u32))))
+      (Pointer.fence-acquire) (Pointer.fence-release) (Pointer.fence-acq-rel) (Pointer.fence-seq)
+      0))

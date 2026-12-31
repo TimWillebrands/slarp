@@ -113,6 +113,13 @@ that is dropped: at the end of its scope, when it is replaced, or together with 
 happen for a variable that was moved, nor after `exit` or `panic`. Put the `implement` next to the `deftype`. You cannot copy a `File`, or
 a value that holds one, with `@`. [Read more](ownership.md#run-code-when-a-value-is-dropped).
 
+## Fields and operators
+
+`(.x p)` is a copy of field `x` of a struct, or of what a reference points at. The type of `p` has to be known there, so give a parameter a
+`sig`. `(implement + Vec2 Vec2.add)` makes `(+ a b)` work for a type of yours, and `(implement swizzle Vec2 Vec2.of)` makes `(.yx v)` work.
+With `(include "parts.slarp")`, `(defparts Vec2 Float32 [x y])` writes `+`, `-`, `*` and `/` for you.
+[Read more](data-types.md#operators).
+
 ## Numbers
 
 `42` is an `Int`, `1.5` a `Float64`, `0xFF` an `Int` in hexadecimal. Pick the width with a
@@ -120,6 +127,48 @@ suffix, as in `-7i16`, `255u8`, `42u32` or `1.5f32`. Arithmetic takes two of the
 do `bit-and`, `bit-or`, `bit-xor`, `bit-shift-left` and `bit-shift-right`. `bit-not` takes one.
 Use `(+ (cast Float64 n) 0.5)` to add half to an integer.
 [All widths and conversions](numbers.md).
+
+## All processors
+
+[Threads and lanes](concurrency.md), with `(include "threads.slarp")`. A program with a data race does not compile. Try this before a shader:
+[the comparison](concurrency.md#vectors-lanes-or-a-shader) says why.
+
+| Write | For |
+| --- | --- |
+| `(Lanes.each n (fn [i] ...))` | `f` for each number, on all processors. The `fn` can only read what it captured |
+| `(Lanes.map &xs f)` | `Array.map` on all processors |
+| `(Lanes.split! &xs 64 (fn [part i] ...))` | Change an array in parts of 64 elements, each for one lane |
+| `(Lanes.sum n 64 (fn [from to] ...) (fn [a b] (+ a b)))` | A total for each part, and one of those. The same answer on any number of processors |
+| `(Thread.spawn (fn [] ...))`, `(Thread.join t)` | Work that goes on by itself. What the `fn` captured moves there |
+| `(let [mine (Channel.share &c)] (Thread.spawn (fn [] (Channel.send! &mine x))))` | A queue between threads. Each thread has its own `share` |
+| `(Lock.with! &l (fn [x] ...))` | A value that one thread at a time can use |
+
+## Shaders
+
+A function can run on the graphics processor, and still be called by the rest of the program and by a test. It has no arrays, text or
+closures there. [Read more](gpu.md).
+
+```clojure
+(include "std.slarp")
+(include "gpu/device.slarp")
+(use Gpu)
+
+(defkernel scale! [64 1 1] [xs (Ptr Float32) by Float32]     ; groups of 64 calls, and the arguments
+  (let [i (id-x)] (Pointer.set! xs i (* by (Pointer.get xs i)))))
+
+(defn main []
+  (let [device (Gpu.open) xs (memory! device Float32 640)]
+    (do (for [i 0 640] (Pointer.set! (.here &xs) i (cast Float32 i)))
+        (start! device)
+        (dispatch! device scale! [10 1 1] (.there &xs) 0.5f32)  ; ten groups
+        (finish! device)
+        (println-show (Pointer.get (.here &xs) 639))
+        0)))
+```
+
+```text
+319.5
+```
 
 ## Vectors
 
@@ -179,6 +228,10 @@ For the rules, see [C](c.md) and [Raw memory and instructions](memory.md). For a
 | `(Array.each xs f)` | `(Array.each &xs f)` | It wants a reference. The compiler says `expected (Ref ...)` |
 | `(fn [x] (+ x 1))` in `Array.map` | `(fn [x] (+ @x 1))` | Elements arrive as references |
 | `(set! n (+ n 1))` in a `fn` | `Array.reduce`, or a loop | A closure has its own copy, and cannot change it |
+| `(Array.aset! xs i (f i))` in `Lanes.each` | `(Lanes.make n f)`, or `Lanes.split!` | Lanes can only read what they share. The compiler says `data race` |
+| `(set! total (+ total n))` in a lane | `Lanes.sum` | A `fn` cannot change what it captured, and a global is shared. Each part gets a total of its own |
+| `(dispatch! device f [1000 1 1] ...)` for 1000 calls | `[16 1 1]`, and `(when (< (id-x) 1000) ...)` in the shader | It counts groups, here of 64 calls |
+| `&xs`, for a shader | `(.there &m)`, with `m` from `memory!` | A shader has no arrays, and only reaches memory of the device |
 | `(fn [] (Array.length &xs))`, and then `xs` | `(let [r &xs] (fn [] (Array.length r)))` | The first moves `xs` into the closure, the second [borrows](ownership.md#hold-a-reference) |
 | `(let [v (view &a) b ...] (set! v (view &b)))` | Declare `b` before `v` | A variable can only borrow from one that was declared before it |
 | `(View.set-text! &v r)` | `(set! v (View.set-text v r))` | No setter with `!` for a field that is a reference |
@@ -192,7 +245,7 @@ For the rules, see [C](c.md) and [Raw memory and instructions](memory.md). For a
 | `(println s)` with a `String` | `(String.print &s)` | A literal is a C string, a `String` is an `(Array Byte)` |
 | `(set! ys (Point.ys p))`, to take it out of a local | `(set! ys (replace! (Point.ys &p) []))` | You cannot move a field out of a local. [`replace!`](ownership.md#take-something-out) puts `[]` in its place and gives you the old value, without a copy |
 | `(set! a 1)` with `a` a parameter | `(let [b a] ...)`, then `set!` `b` | Parameters do not change |
-| `"%d"` or `(str n)` | `(show n)`, `(println-show &x)` | There is no formatting. [`show`](data-types.md#show) gives a value of any type as a `String` |
+| `"%d"`, `(format ...)` | `(str "n is " n)` | [`str`](data-types.md#str) makes one `String` of any number of values. `(Float64.to-string x 2)` writes a float with 2 decimals |
 | `(show xs)` | `(show &xs)` | Without the `&`, `show` would use up the array. Only a value that owns nothing can go without it, as in `(show 5)` |
 | `(system "ls -l")` | `(run ls -l)`, with `process.slarp` | [A command is a value](library.md#running-programs), and no shell reads it |
 | `(run ls dir)` for the String `dir` | `(run ls @&dir)` | A name in a command is a literal word. Only `@`, `&` and `(` start a Slarp expression |

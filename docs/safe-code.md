@@ -57,6 +57,7 @@ that definition.
 | Decide when to read that, or do one other thing | A closure |
 | Use something of your own, such as the `Till` above | A value of a type that is private in a [sealed](modules.md#sealed) module |
 | Call a function of yours that reaches the outside world | [An `offer`](#what-it-can-call) of that function |
+| Use all processors | `(include "threads.slarp")` in your program. Safe code can then use all of [Threads and lanes](concurrency.md), and cannot have a data race either |
 
 The library has two values that stand for a part of the outside world: a `Files`, for one directory, and a `Programs`, for
 starting programs. They come with `(include "system.slarp")`. Your code makes them, and safe code gets them as arguments.
@@ -105,13 +106,17 @@ The compiler refuses these in safe code, directly or through any number of calls
 
 - C functions, except `alloc` and `dealloc` behind an array.
 - `asm`, `Pointer.call`, `Pointer.get-volatile` and `Pointer.set-volatile!`.
+- `Shader.compute`, `Shader.vertex` and `Shader.fragment`, which give the code of a [shader](gpu.md).
 - Making a value of a type that is private in a [sealed](modules.md#sealed) module: with `init`, a variant, or a
   setter such as `set-level`, which makes one out of another.
 - Every function that calls one of these, and every function that calls that one. A type counts as calling its
   [drop function](ownership.md#run-code-when-a-value-is-dropped).
 
-So nobody has to keep a list of dangerous functions. The compiler refuses a function of yours that opens a file without any work
-from you, and a new one in the library too:
+The function of [an operator](data-types.md#operators) has no name where it is called. So if the program has safe code, and that function does one of these,
+its `implement` is an error, unless you offer the function.
+
+The compiler finds these functions itself. So a new one that opens a file is refused without an entry in a list, whether it is yours or one of
+the library:
 
 ```clojure
 (include-safe "tests/safe/reader.slarp")
@@ -130,7 +135,7 @@ call an offered function with any argument, so check the arguments. A C function
 function that checks what it gets, and offer that one.
 
 Printing is the exception. Safe code can always call `print`, `eprint`,
-`print-int`, `print-uint`, `print-float` and `String.print`, and functions that only call those, such as `println`. It can also stop the program, with `panic` or
+`print-int`, `print-uint`, `print-float`, `String.print` and `String.eprint`, and functions that only call those, such as `println`. It can also stop the program, with `panic` or
 `assert`. If your program defines its own function with one of these names, safe code can call that too.
 
 ## What stays up to you
@@ -162,17 +167,21 @@ Safe code cannot use the forms in this table. It can use all others.
 | `Array.unsafe-raw` | That pointer stays when the array is gone |
 | `Array.append-raw` | It reads as many elements from a pointer as it is told |
 | `Pointer.get-volatile`, `Pointer.set-volatile!`, `asm`, also outside a function | They reach a device or the processor itself: any instruction, any register |
+| The [atomics](memory.md#atomics), such as `Pointer.add-seq!` | They follow a pointer too |
 | `Pointer.call` | It runs whatever is at an address |
+| `Shader.compute`, `Shader.vertex`, `Shader.fragment`, `on-gpu` | On the graphics processor nothing checks an address |
 | `Pointer.of` | It gives a raw pointer |
 | `Pointer.to` | That pointer stays when the value it points to is gone |
 | `export` | It gives a function a name for the linker, which may be one that C or your code already calls |
 | `(def x (static T n))` | Its value is a raw pointer to `n` elements, and nothing remembers `n` |
 | `register`, and calling a C function | The compiler cannot check the type, and C can do anything |
 | Naming a `static` of trusted code | Its value is a raw pointer too, to memory of your code |
-| `alloc`, `dealloc`, `write-bytes`, `Pointer.null`, `cmd-get`, `cmd-more`, `pipe-fd` | Functions of the library that do not check what the caller says about memory |
+| `alloc`, `dealloc`, `Raw.new`, `Raw.free`, `write-bytes`, `Pointer.null`, `cmd-get`, `cmd-more`, `pipe-fd` | Functions of the library that do not check what the caller says about memory |
 | `read-file`, `run`, `env-get`, and [everything else that reaches the outside world](#what-it-can-call) | Safe code gets what it may use as a value |
 | `cmd-reset` | It throws away the command that your code is putting together |
+| `Pointer.ref`, `Pointer.take`, `Pointer.put!` | They follow a pointer, and a value could get two owners |
 | `offer` | Only trusted code decides what safe code can call |
+| `concurrent` | The compiler believes it. Safe code could say that something is fine on several threads when it is not |
 | Defining `main`, `alloc` or `dealloc` | They belong to the program. An allocator that hands out the same memory twice breaks every guarantee |
 | Defining `show` at the top level | It would replace the built-in [`show`](data-types.md#show) in your code too. In a module of its own it is fine |
 | `include` | The file would become trusted code. `include-safe` is fine |
@@ -184,7 +193,7 @@ These are allowed, although they may look unsafe:
 | In safe code | Because |
 | --- | --- |
 | `Pointer.address` | A number. Nothing in safe code makes a pointer of it again |
-| `Array.nth`, `Array.aset`, `Array.aset!`, `Array.push-back`, `Array.length` | They check the index, and own what they hold |
+| `Array.nth`, `Array.aset`, `Array.aset!`, `Array.push-back`, `Array.length`, `Array.part` | They check the index, and own what they hold or borrow it |
 | [Vectors](vectors.md), also `load` and `store!` | These two check that all lanes are inside the array |
 | `/` and `mod` | A division by 0 stops the program in all code. In safe code, dividing the smallest number of a signed type by -1 stops it too. In trusted code nothing checks for that |
 | Other arithmetic, comparing, `cast`, the `bit-` operators | Numbers only. Every result is defined |
@@ -192,6 +201,7 @@ These are allowed, although they may look unsafe:
 | `the` | Says a type, and does not change one |
 | `defn`, `def` of a number, `sig`, `deftype`, `defmodule`, `use`, `private`, `opaque`, `sealed` | In modules of its own |
 | `implement drop` | Only for its own types, as for everyone. The drop function is safe code too, and runs wherever such a value is dropped, also in your code |
+| `implement` of an operator, `(.x v)` | An operator only for its own types, as for everyone. `(+ a b)` calls a function then, which has to be one that [safe code can call](#what-it-can-call). `(.x v)` reads no field of a type that is private or opaque in another module |
 | `show` | It gives the text of a value that safe code holds. A type that is private in a [sealed](modules.md#sealed) module shows as its name only |
 | `defmacro`, `defndynamic` | They run in the compiler, and only make code |
 

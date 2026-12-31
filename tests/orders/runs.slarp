@@ -1,0 +1,221 @@
+; What tests/orders.slarp runs in every order that differs from the plain one in a few places. The threads.slarp here is a copy of
+; std/threads.slarp that goes through the model.
+;
+; They are small on purpose: a mistake in a lock or a queue shows with two or three threads that each do one or two things.
+(include "../../std/std.slarp")
+(include "model.slarp")
+(include "threads.slarp")
+
+(defn is [x n why] (Model.check (= x n) why))
+
+; ------------------------------------------------------------ channels
+
+(defn take-all [channel first]
+  (let [next first going true]
+    (do (while going
+          (match (Channel.receive! channel)
+            (Maybe.Just x) (do (is x next "a channel gives what was sent first") (set! next (+ next 1)))
+            (Maybe.Nothing) (set! going false)))
+        next)))
+
+; The sender has to wait for room, and the receiver for something. After the last one the sender is gone, and that ends it.
+(defn one-to-one []
+  (let [c (Channel.new 2) mine (Channel.share &c)
+        sender (Thread.spawn (fn [] (do (for [i 0 3] (Channel.send! &mine i)) 0)))]
+    (do (is (take-all &c 0) 3 "a channel loses nothing") (Thread.join sender) ())))
+
+(defn two-to-one []
+  (let [c (Channel.new 2) a (Channel.share &c) b (Channel.share &c)
+        one (Thread.spawn (fn [] (do (Channel.send! &a 1) (Channel.send! &a 2)))) two (Thread.spawn (fn [] (Channel.send! &b 4)))
+        sum 0 going true]
+    (do (while going (match (Channel.receive! &c) (Maybe.Just x) (set! sum (+ sum x)) (Maybe.Nothing) (set! going false)))
+        (is sum 7 "a channel gives everything once")
+        (Thread.join one)
+        (Thread.join two)
+        ())))
+
+; Everything that was sent before it closed still arrives. Both receivers hear that it did.
+(defn sum-of [channel]
+  (let [n 0 going true]
+    (do (while going (match (Channel.receive! channel) (Maybe.Just x) (set! n (+ n x)) (Maybe.Nothing) (set! going false))) n)))
+(defn one-to-two []
+  (let [c (Channel.new 2) a (Channel.share &c) b (Channel.share &c)
+        one (Thread.spawn (fn [] (sum-of &a))) two (Thread.spawn (fn [] (sum-of &b)))]
+    (do (Channel.send! &c 1) (Channel.send! &c 2) (Channel.close! &c)
+        (is (+ (Thread.join one) (Thread.join two)) 3 "what was sent before it closed arrives"))))
+
+; The same for a channel that the sender closes.
+(defn send-and-close []
+  (let [c (Channel.new 2) mine (Channel.share &c)
+        sender (Thread.spawn (fn [] (do (Channel.send! &mine 1) (Channel.close! &mine) 0)))]
+    (do (is (sum-of &c) 1 "what was sent before it closed arrives") (Thread.join sender) ())))
+
+; One closes while another sends. What was sent according to `send!` arrives, and nothing else.
+(defn close-while-sending []
+  (let [c (Channel.new 2) a (Channel.share &c) b (Channel.share &c)
+        one (Thread.spawn (fn [] (if (Channel.send! &a 1) 1 0)))
+        two (Thread.spawn (fn [] (let [sent (Channel.send! &b 2)] (do (Channel.close! &b) (if sent 2 0)))))
+        got (sum-of &c)]
+    (is got (+ (Thread.join one) (Thread.join two)) "a channel that closes gives all that was sent")))
+
+; Whoever hears that it is closed also sees what the other one did before that.
+(defn done-before-closing []
+  (let [c (the (Channel.Channel Int) (Channel.new 2)) mine (Channel.share &c) n (AtomicInt.new 0) theirs (AtomicInt.share &n)
+        other (Thread.spawn (fn [] (do (AtomicInt.store-relaxed! &theirs 1) (Channel.close! &mine) (Channel.close! &mine) 0)))]
+    (do (is (sum-of &c) 0 "nothing was sent") (is (AtomicInt.load-relaxed &n) 1 "closing comes after what was done before it") (Thread.join other) ())))
+
+; A sender that waits for room hears that the channel closes, and that nobody is left to receive.
+(defn close-on-sender [closes]
+  (let [c (Channel.new 2) mine (Channel.share &c)
+        sender (Thread.spawn (fn [] (do (Channel.send! &mine 1) (Channel.send! &mine 2) (if (Channel.send! &mine 3) 1 0))))]
+    (do (if closes (Channel.close! &c) (let [gone c] ()))
+        (is (Thread.join sender) 0 "nothing fits in a full channel"))))
+
+; The newest one always goes in, unless the other thread is halfway. Each comes out once at most.
+(defn newest []
+  (let [c (Channel.new 2) mine (Channel.share &c)
+        other (Thread.spawn (fn [] (let [got 0] (do (for [i 0 2] (match (Channel.poll! &mine) (Maybe.Just x) (set! got (+ (* got 10) x)) (Maybe.Nothing) ())) got))))]
+    (do (for [i 1 4] (foreach [x &(Channel.send-over! &c i)] (Model.check (<= @x i) "this never was in there")))
+        (let [got (Thread.join other)]
+          (Model.check (or (= got 0) (or (< got 4) (< (/ got 10) (mod got 10)))) "a channel gives what was sent first")))))
+
+; Two that never wait. What went out to make place comes back to one of them, so nothing gets lost.
+(defn sum-over [channel a b]
+  (let [n 0] (do (foreach [x &(Channel.send-over! channel a)] (set! n (+ n @x))) (foreach [x &(Channel.send-over! channel b)] (set! n (+ n @x))) n)))
+(defn two-newest [closes]
+  (let [c (Channel.new 2) mine (Channel.share &c) other (Thread.spawn (fn [] (sum-over &mine 1 10))) got (sum-over &c 100 1000)]
+    (do (when closes (Channel.close! &c))
+        (set! got (+ got (Thread.join other)))
+        (is (+ got (sum-of &c)) 1111 "what gives way comes back"))))
+
+; ------------------------------------------------------------ rings
+
+; What goes through a ring is plain memory of the one who has it.
+(defn a-ring []
+  (let [ring (Ring.new 2) mine (Ring.share &ring)
+        other (Thread.spawn (fn [] (let [n 0] (do (for [i 0 3] (when (Ring.push! &mine i) (set! n (+ n 1)))) n))))
+        got 0 last -1]
+    (do (for [i 0 2] (match (Ring.pop! &ring) (Maybe.Just x) (do (Model.check (> x last) "a ring gives what was pushed first") (set! last x) (set! got (+ got 1))) (Maybe.Nothing) ()))
+        (let [pushed (Thread.join other) going true]
+          (do (while going (match (Ring.pop! &ring) (Maybe.Just _) (set! got (+ got 1)) (Maybe.Nothing) (set! going false)))
+              (is got pushed "a ring loses nothing"))))))
+
+(defn two-push []
+  (let [ring (Ring.new 2) a (Ring.share &ring) b (Ring.share &ring)
+        one (Thread.spawn (fn [] (if (Ring.push! &a 1) 1 0))) two (Thread.spawn (fn [] (if (Ring.push! &b 2) 2 0)))
+        got 0]
+    (do (match (Ring.pop! &ring) (Maybe.Just x) (set! got x) (Maybe.Nothing) ())
+        (let [sum (+ (Thread.join one) (Thread.join two)) going true]
+          (do (while going (match (Ring.pop! &ring) (Maybe.Just x) (set! got (+ got x)) (Maybe.Nothing) (set! going false)))
+              (is sum 3 "there is room for both")
+              (is got 3 "a ring loses nothing")
+              ())))))
+
+; ------------------------------------------------------------ locks
+
+(defn more! [x by] (do (Model.touch! x) (Pointer.set! (Pointer.to x) 0 (+ @x by))))
+(defn value-of [x] (do (Model.look x) @x))
+
+(defn a-lock []
+  (let [lock (Lock.new 0) a (Lock.share &lock) b (Lock.share &lock)
+        one (Thread.spawn (fn [] (do (Lock.with! &a (fn [x] (more! x 1))) (Lock.with! &a (fn [x] (more! x 1))) 0)))
+        two (Thread.spawn (fn [] (do (Lock.with! &b (fn [x] (more! x 4))) 0)))]
+    (do (Lock.with! &lock (fn [x] (more! x 8)))
+        (Thread.join one)
+        (Thread.join two)
+        (is (Lock.with! &lock (fn [x] (value-of x))) 14 "one thread at a time has the lock"))))
+
+; Two threads that need the same two locks, each in its own order. Neither waits forever.
+(defn two-locks []
+  (let [p (Lock.new 10) q (Lock.new 0) a (Lock.share &p) b (Lock.share &q)
+        other (Thread.spawn (fn [] (do (Lock.with2! &b &a (fn [x y] (do (more! x 1) (more! y -1)))) 0)))]
+    (do (Lock.with2! &p &q (fn [x y] (do (more! x -2) (more! y 2))))
+        (Thread.join other)
+        (is (Lock.with2! &p &q (fn [x y] (+ (* 100 (value-of x)) (value-of y)))) 703 "both locks are for one thread"))))
+
+(defn change-and-swap []
+  (let [lock (Lock.new 1) mine (Lock.share &lock)
+        other (Thread.spawn (fn [] (do (Lock.change! &mine (fn [x] (* x 10))) 0)))
+        old (Lock.swap! &lock 2)]
+    (do (Thread.join other)
+        (let [new (Lock.swap! &lock 0)] (Model.check (or (and (= old 1) (= new 20)) (and (= old 10) (= new 2))) "one thread at a time changes it")))))
+
+; ------------------------------------------------------------ Shared, Snapshot and threads
+
+; Whoever goes last frees it, and then nobody uses it anymore.
+(defn last-one []
+  (let [it (Shared.new 5) a (Shared.share &it) b (Shared.share &it)
+        one (Thread.spawn (fn [] (let [again (Shared.share &a)] (Shared.with &again (fn [x] (value-of x))))))
+        two (Thread.spawn (fn [] (let [again (Shared.share &b)] (Shared.with &again (fn [x] (value-of x))))))]
+    (do (is (Shared.with &it (fn [x] (value-of x))) 5 "everybody reads the same")
+        (let [gone it] ())
+        (is (+ (Thread.join one) (Thread.join two)) 10 "everybody reads the same"))))
+
+(defn a-snapshot []
+  (let [it (Snapshot.new 1) mine (Snapshot.share &it)
+        other (Thread.spawn (fn [] (let [a (Snapshot.with &mine (fn [x] (value-of x)))] (+ (* 10 a) (Snapshot.with &mine (fn [x] (value-of x)))))))]
+    (do (Snapshot.replace! &it 2)
+        (let [saw (Thread.join other)] (Model.check (or (= saw 11) (or (= saw 12) (= saw 22))) "a snapshot never goes back")))))
+
+; What a thread gives is there after a join, and a thread that nobody asks for is waited for.
+(defn threads []
+  (let [n (AtomicInt.new 0) a (AtomicInt.share &n) b (AtomicInt.share &n)
+        all (Thread.join-all [(Thread.spawn (fn [] (do (AtomicInt.add-relaxed! &a 1) 7))) (Thread.spawn (fn [] (do (AtomicInt.add-relaxed! &b 1) 8)))])]
+    (do (is (+ @(Array.nth &all 0) @(Array.nth &all 1)) 15 "join gives the result")
+        (let [c (AtomicInt.share &n) dropped (Thread.spawn (fn [] (AtomicInt.add-relaxed! &c 1)))] ())
+        (is (AtomicInt.load-relaxed &n) 3 "whoever is waited for has done everything"))))
+
+(defn lanes []
+  (is (Lanes.sum-on 3 4 1 (fn [from to] (* from from)) (fn [a b] (+ (* 10 a) b))) 149 "each part is added in its place"))
+
+; ------------------------------------------------------------ atomics
+
+; What was done before a store with release has happened for whoever loads that with acquire.
+(defn a-message []
+  (let [flag (AtomicBool.new false) text (AtomicInt.new 0) sent (AtomicBool.share &flag) theirs (AtomicInt.share &text)
+        other (Thread.spawn (fn [] (do (AtomicInt.store-relaxed! &theirs 1) (AtomicBool.store-release! &sent true) 0)))]
+    (do (when (AtomicBool.load-acquire &flag) (is (AtomicInt.load-relaxed &text) 1 "acquire sees what was there before release"))
+        (Thread.join other)
+        ())))
+
+; With seq, one of the two sees what the other did.
+(defn one-sees-the-other []
+  (let [a (AtomicInt.new 0) b (AtomicInt.new 0) x (AtomicInt.share &a) y (AtomicInt.share &b)
+        other (Thread.spawn (fn [] (do (AtomicInt.store-seq! &x 1) (AtomicInt.load-seq &y))))]
+    (do (AtomicInt.store-seq! &b 1)
+        (let [mine (AtomicInt.load-seq &a)] (Model.check (> (+ mine (Thread.join other)) 0) "seq: all threads see one order")))))
+
+; ------------------------------------------------------------
+
+(defn run [i n]
+  (cond (= i 0) (Model.every n (fn [] (one-to-one)))
+        (= i 1) (Model.every n (fn [] (two-to-one)))
+        (= i 2) (Model.every n (fn [] (one-to-two)))
+        (= i 3) (Model.every n (fn [] (close-on-sender true)))
+        (= i 4) (Model.every n (fn [] (close-on-sender false)))
+        (= i 5) (Model.every n (fn [] (newest)))
+        (= i 6) (Model.every n (fn [] (a-ring)))
+        (= i 7) (Model.every n (fn [] (two-push)))
+        (= i 8) (Model.every n (fn [] (a-lock)))
+        (= i 9) (Model.every n (fn [] (two-locks)))
+        (= i 10) (Model.every n (fn [] (change-and-swap)))
+        (= i 11) (Model.every n (fn [] (last-one)))
+        (= i 12) (Model.every n (fn [] (a-snapshot)))
+        (= i 13) (Model.every n (fn [] (threads)))
+        (= i 14) (Model.every n (fn [] (lanes)))
+        (= i 15) (Model.every n (fn [] (a-message)))
+        (= i 16) (Model.every n (fn [] (send-and-close)))
+        (= i 17) (Model.every n (fn [] (one-sees-the-other)))
+        (= i 18) (Model.every n (fn [] (close-while-sending)))
+        (= i 19) (Model.every n (fn [] (done-before-closing)))
+        (= i 20) (Model.every n (fn [] (two-newest false)))
+        (Model.every n (fn [] (two-newest true)))))
+
+; NUMBER PLACES, and `loud` to see how many orders there were, and what the threads did if something is wrong.
+(sig main (Fn [Int (Ptr (Ptr Byte))] Int))
+(defn main [argc argv]
+  (let [i (Maybe.or (String.to-int &(str (Pointer.get argv 1))) 0) n (Maybe.or (String.to-int &(str (Pointer.get argv 2))) 0)]
+    (do (when (> argc 3) (set! Model.loud true))
+        (run i n)
+        (when (> argc 3) (println-show Model.runs))
+        0)))

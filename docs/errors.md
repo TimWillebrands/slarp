@@ -190,6 +190,8 @@ else uses it, and otherwise as a copy: `@&xs`.
 | `bit operations need integers` | A [`bit-` operator](syntax.md#operators) on a float | `cast` to an integer type first |
 | `expected a reference, got` | `@`, or a function that wants `&` | |
 | `show needs a reference, got` | `show` with a value that owns memory, which it would use up | `(show &x)` |
+| `a word, and also a variable` | In `(run ls path)` a name is its own text, but there is a variable with this name too | For the value: `&path`, or `[path]` if it is a reference already. For the text: `"path"` |
+| `str needs a reference, got` | `str` with a variable that owns memory, which it would use up | `(str &x)` |
 | `expected an array, got` | | |
 | `expected a pointer, got` | `Pointer.` functions work on a `(Ptr T)`. A reference is not one | |
 | `expected a function, got`, `cannot call this` | The head of a list is not a function | |
@@ -210,10 +212,84 @@ wrong type gives `expected (Fn [(Ref T)] Unit), got`.
 
 | Message | Cause | Fix |
 | --- | --- | --- |
-| `cannot implement` | Only `drop` can be implemented | |
+| `cannot implement` | Only `drop`, `swizzle` and [the operators `+`, `-`, `*`, `/` and `mod`](data-types.md#operators) can be implemented | |
 | `only a deftype can have a drop function` | A built-in type, or no type at all | Put it in your own struct |
 | `already has a drop function` | A type can have only one | |
 | `drop function outside the module or file of its type` | Only the module or file that defines a type can give it a drop function | Put your own struct around it |
+
+## Operators and fields
+
+These are about [operators](data-types.md#operators) and [fields by their name](data-types.md#a-field-by-its-name).
+
+| Message | Cause | Fix |
+| --- | --- | --- |
+| `only a deftype can have an operator` | `implement` for a built-in type, or no type at all | Put it in your own struct |
+| `a type with parameters cannot have an operator` | `implement` of an operator for a generic type | A function, or a type without parameters |
+| `operator outside the module or file of its type` | Only the module or file that defines a type can say what an operator does for it | Put your own struct around it |
+| `an operator needs a function with a sig and no type variables` | The function has no `sig`, or is generic | Write its `sig` |
+| `an operator needs a function of two values, one of them of the type, got` | | |
+| `a swizzle needs a function of fields with one type, that makes the type, got` | `(implement swizzle Vec2 f)` wants an `f` such as `(Fn [Float32 Float32] Vec2)` | |
+| `safe code can use this operator, so its function needs an offer` | The function reaches the outside world, and the program has [safe code](safe-code.md#what-it-can-call) | `(offer function)` if safe code may do that. Otherwise make it a function without an operator |
+| `already has a function for these types` | Two functions for one operator take the same types | |
+| `no + for X and Y`, `no - for`, `no * for`, `no / for`, `no mod for` | The operator has no function for these two types, in this order | `implement` one. Between two number types, [match the operands](numbers.md#match-the-operands) |
+| `no field` | The struct has no such field. With more letters: a letter without a field, fields of different types, or no `swizzle` for that many | |
+| `the type of this is not known here, add a sig` | `(.x v)` needs to know what `v` is | A `sig`, or `(the Point v)` |
+| `expected a struct, got` | `(.x v)` of something else | |
+| `this would use it up, lend it with &` | `(.x v)` of a struct that owns memory | `(.x &v)` |
+| `a field that owns memory cannot be copied like this` | `(.xs &v)` of an array, for example | `(T.xs &v)` for a reference to it, and `@` of that for a copy |
+
+## Shaders
+
+A [shader](gpu.md) can do less than another function. If the mistake is in a function that the shader calls, the error ends with the way there:
+`in f from x.slarp:7` is the function with the mistake, and the line that calls it.
+
+| Message | Cause | Fix |
+| --- | --- | --- |
+| `a shader has no values of type` | An array, a function, a `Float64`, a vector of 16 bytes, or a type that owns memory | [What to use instead](gpu.md#what-a-shader-can-do) |
+| `a shader has no text` | A `"text"`, also for `panic` or `assert` | |
+| `a shader cannot change a global` | Many calls of the shader run at once, and the graphics processor cannot reach the globals of the program | Write to memory that is an argument |
+| `a shader cannot read a global that something changes` | The shader gets the value that the global has in the source | Make it an argument |
+| `a shader cannot call C` | A function from `register` | [The functions of `Gpu`](gpu.md#numbers) |
+| `a shader cannot call a function that calls itself` | A graphics processor has no stack | A loop |
+| `a shader cannot use asm`, `a shader has no pointers to code` | Those are for the processor of the computer | |
+| `a shader has atomics of its own, such as Gpu.atomic-add!` | [An atomic of `Pointer`](memory.md#atomics) is for the processor of the computer | [Those of `Gpu`](gpu.md#groups) |
+| `only a compute shader has memory of its group` | A `static` in what a vertex or fragment shader does | |
+| `a shader needs the name of a function` | `(Shader.compute f 64 1 1)` with something else than a function that is defined with `defn` | |
+| `a shader needs a function with a sig and no type variables` | The function has no `sig`, or is generic | Write its `sig` |
+| `a compute shader needs a (Fn [(Ptr arguments)] Unit), got`, `a vertex shader needs a (Fn [(Ptr arguments) (Ptr out)] Unit), got`, `a fragment shader needs a (Fn [(Ptr arguments) (Ptr in) (Ptr out)] Unit), got` | [The type](gpu.md#without-the-modules) that this kind of shader has | |
+| `a group of a compute shader needs three numbers, that are written out` | The size of a group is a part of the code, so it has to be three literals from 1 to 1024 | |
+| `a group of a compute shader has at most 1024 members` | The three numbers multiplied | Start more groups |
+| `the arguments of a compute shader take at most 128 bytes, put them in memory`, `the arguments of a vertex shader take at most 80 bytes`, `the arguments of a fragment shader take at most 48 bytes` | More does not fit in what a graphics processor gets with the command | A struct in memory, and its pointer as the argument |
+| `what goes between the stages of a shader starts with a Vec4 for the place, got` | The first four numbers of what a vertex shader gives say [where the corner is](gpu.md#triangles) | Put a `Vec4` first |
+| `a fragment shader gives four numbers of one type for each picture, got` | A colour is four `Float32`, `Int32` or `UInt32` | `(vec4 x 0f32 0f32 1f32)` for one number |
+| `between the stages of a shader go at most 64 numbers of 32 bits, got`, `a fragment shader gives at most 32 numbers of 32 bits, got` | The type is too large, or has something else in it than `Float32`, `Int32` and `UInt32` | |
+| `on-gpu needs a function with a sig and no type variables` | The same as for a shader | Write its `sig` |
+| `on-gpu needs the name of an instruction in quotes` | `(on-gpu f "sqrt")` | |
+| `each call of a shader can only have its own static` | `(on-gpu x "own")`, where `x` is not a [`static`](gpu.md#memory-of-one-call) | Make it one: `(def x (static Int32 64))` |
+
+Some mistakes only show when the code for the graphics processor is made. Those [have no line](#without-a-line).
+
+## Threads and lanes
+
+[Threads and lanes](concurrency.md) explains the rules. An error in a function that a lane or a thread calls has the place where it is written in
+that function, and below it which calls lead there and where the lanes or the thread start.
+
+| Message | Cause | Fix |
+| --- | --- | --- |
+| `data race: X is shared, and written here` | An `fn` that runs on lanes changes something that it captured, or something that the function around it lends it only to read. All lanes have that | `Lanes.split!` gives each lane a part of its own, and `Lanes.sum` makes a total. What all lanes change goes in a `Lock` or an `AtomicInt` |
+| `data race: others can use this memory, and it is written here` | The same, through a raw pointer or a value that came out of a function | Give each thread memory of its own, or say `(concurrent f)` of the function if it takes care of this |
+| `data race: X is shared by the whole program, and written here` | A lane or a thread does `set!` of a global | An `AtomicInt` or a `Lock`, or let the `fn` give what it found |
+| `data race: X is shared by the whole program, and read here` | A thread reads a global that something in the program changes with `set!` or through its address | Read it before the thread starts, and let the `fn` capture what it was |
+| `data race: X is shared by the whole program, and used here` | A thread uses a `static` | `(concurrent X)` of the `static`, if all that uses it is atomic or behind a lock |
+| `data race: this gives a pointer to memory that others can use` | A function that a lane calls gives a raw pointer into something shared, and nobody knows what happens with that | Use it where it is, or say `(concurrent f)` of the function |
+| `data race: what is split here is used in another way too` | An array goes to `Lanes.split!`, and its `fn` captures the same array, or it is split twice in one call | Use only the part that the `fn` gets. Of a struct, take the other field out before: `(let [ys (Name.ys &x)] ...)` |
+| `cannot go to another thread` | A raw pointer, a reference that a thread would keep, or a type with a drop function of its own | Move the value itself or a copy. For your own type, `(concurrent T)` says that it can |
+| `not known to be safe on several threads` | A lane or a thread calls a C function, runs `asm` or `Pointer.call`, or uses an allocator of your own. Or a thread makes a pointer of a number with `Pointer.at` | `(concurrent f)` of the function that does it, if several threads can do that at once |
+| `an interrupt cannot wait` | Something that an `(interrupt f)` calls can wait for a lock, print, or make or free memory | Put what is to be done in a `Ring` or an `AtomicInt`, and do it elsewhere |
+| `a function that captured a reference cannot stay here` | An `fn` goes into a `Cell`, a `List` or something else that [`holds`](concurrency.md#what-the-compiler-believes) it, and nobody knows for how long | Let the `fn` capture the value itself, or a copy: `@x` |
+| `the type of this function hides that the result points into` | It gives a reference that it made with `Pointer.ref`, of something that its type does not name. So whoever calls it cannot see what must stay | Let it take an `fn`, and call that with the reference |
+| `what this fn gives can hold a reference` | The `fn` that `Lock.with!` or `Shared.with` calls gives a reference to what is inside, or a value that can hold one | Give a copy: `@x` |
+| `expected a name, or (word name ...) with lanes, looks, thread, shows, lends, keeps, holds, writes, entry, interrupt or anywhere` | Something else in `(concurrent ...)` | [What the compiler believes](concurrency.md#what-the-compiler-believes) lists the words |
 
 ## Names and forms
 
@@ -221,11 +297,12 @@ wrong type gives `expected (Fn [(Ref T)] Unit), got`.
 | --- | --- | --- |
 | `unbound symbol` | No variable with this name. In the code of a macro: not a parameter or a local of the macro. In what a macro made: a template and its caller [do not see each other's locals](macros.md#where-a-name-comes-from). In `private`: the module has no such name | In a template, `%x` |
 | `unknown function` | No function with this name. Also for a field or variant that does not exist. `quote` or `unquote`: a `'` or `%` outside a macro | See [Library](library.md) |
-| `a name cannot start with a dot` | `.name` is defined or used. Such names are for what `slarp eval` and `slarp test` [add to a program](commands.md#test) | Another name. As a word of a [command](library.md) it is fine: `(sh ls .git)` |
+| `a name cannot start with a dot` | `.name` is defined, or used as a value. Such names are for what `slarp eval` and `slarp test` [add to a program](commands.md#test) | Another name. As the head of a form it is [a field](data-types.md#a-field-by-its-name). As a word of a [command](library.md) it is fine: `(sh ls .git)` |
 | `already defined` | Two things with one name. A macro and a function count. Or the name of a form of the language, such as `mod`, `not` or `Pointer.at`: a call would never reach your definition. Or a macro with a name that is [taken](macros.md#when-it-goes-wrong) | Included files share your names. A [module](modules.md) keeps them apart |
 | `cannot set!` | A parameter, reference, captured value, function or `static` | Bind a new local with `let` |
 | `wrong number of arguments` | Often a body with two expressions, or `(+ 1 2 3)`. Also for a macro | `do`, or nest |
 | `replace! needs a field or an element of a local` | A whole local, a parameter that is a reference, a temporary, or a function of your own in between | `set!` for a whole local. Else [write out the way to the place](ownership.md#take-something-out): `(Array.nth (Point.ys &p) 0)` |
+| `an atomic is an Int, UInt64, Int32 or UInt32` | A [`Pointer.add-seq!`](memory.md#atomics) or another atomic on a `Bool`, a smaller number, a float or a struct | One of these four, with `1` for `true` |
 | `asm needs its text in quotes` | Not a string after `asm` | A macro can make the string |
 | `bad asm constraints` | The second string is empty, or not [one output, then inputs, then clobbers](memory.md#instructions), with commas and no spaces. `*` and `!` cannot be in it | |
 | `cond needs a default` | An even number of parts | Add a last expression |
@@ -288,7 +365,7 @@ A message from [`macro-error`](macros.md#deciding) has the text that the macro g
 | `linker name is reserved` | `main`, or a name that starts with `.` or `slarp.`. Or an `export` of `main`, which C can call without one | |
 | `bad include` | `include` and `include-safe` need one file name in quotes | |
 | `already included as trusted code` | Trusted code has the same file in an `include` and in an `include-safe`. One of the two is a mistake | Choose one |
-| `include not found`, `cannot read` | The file is not next to the file that includes it, and not in `std/` | |
+| `include not found`, `cannot read` | The file is not next to the file that includes it, and not in `std/` or `modules/` | |
 | `no tests` | [`slarp test`](commands.md#test) found nothing to run. A test is in the file itself, has a name that starts with `test-`, no parameters, and gives a `Bool` | |
 
 ## Text
@@ -302,14 +379,15 @@ A message from [`macro-error`](macros.md#deciding) has the text that the macro g
 | `integer literal too large` | More than 18 digits without a suffix. Use `i64` or `u64` |
 | `integer literal out of range for` | The integer does not fit its suffix, or an unsigned literal has a minus sign |
 | `unknown character name` | Only `\space`, `\newline`, `\tab`, `\return` and single characters |
-| `unknown string escape` | Only `\n`, `\t`, `\e`, `\"` and `\\` |
+| `unknown string escape` | Only `\n`, `\r`, `\t`, `\e`, `\"` and `\\` |
 | `nested too deeply` | More than 1000 brackets inside each other, also in code that a macro builds. Or a macro that evaluates more than 2000 forms inside each other. A `defndynamic` that calls itself in an `if` gets about 1000 deep, and about 660 if the call is also in another form, as in `(+ 1 (f x))` |
 
 ## Without a line
 
 | Message | Cause |
 | --- | --- |
-| `input too large, a compiler table is full` | See [limits](front-end.md#limits) |
+| `input too large, a compiler table is full` with a number | The number is how much the table has room for. See [limits](front-end.md#limits) |
+| `too many nodes in this program` with the limit | [A node](front-end.md#limits) is a name, a number, a string or a list. If macros made most of them, look at the macro in the message: one that calls itself with the rest of its arguments copies them each time |
 | `cannot read input` | The compiler could not read stdin, or it was given a directory |
 | `cannot read` with a file | The file does not exist, or you may not read it |
 | `cannot write to` with a directory | Slarp needs to write a temporary file in `TMPDIR` or `/tmp` |
@@ -335,6 +413,16 @@ A message from [`macro-error`](macros.md#deciding) has the text that the macro g
 | `asm outside a function cannot go in assembler text` | It is assembler already. For `slarp asm`, put it in a separate file |
 | `an address that is not aligned` | An `asm` takes `:lo12:` of a name for a load or store that is wider than the name is aligned. Put `.balign` in front of it |
 | `too much of something in this program` | See [limits](front-end.md#limits) |
+| `--gpu is spirv, metal, v3d or none, not` with a name | See [the kinds of shaders](commands.md#shaders) |
+| `there are no shaders in` with a file | `slarp shaders` only writes the code of [shaders](gpu.md) that `main` uses |
+| `which kind of shaders? Use --gpu spirv, metal or v3d` | The target has none of its own, or you said `none` |
+| `on-gpu names an instruction for shaders that is for other types` with a line | The `sig` of the function differs from what [the instruction](gpu.md#without-the-modules) takes and gives. The line ends with both, a letter for each: `f` is a `Float32`, `u` a `UInt32`, `s` an `Int32`, `i` an `Int`, `b` a `Bool`, `p` a pointer and `-` something that no instruction has |
+| `an instruction for shaders that is not known` with a line | [`on-gpu`](gpu.md#without-the-modules) has another name than the instructions that there are |
+| `a shader cannot be made of` with a function and `a group has at most 32768 bytes of memory` | The `static`s that this shader uses are too large together |
+| The same with `the address of a local or a static would go in memory`, `one address here is of a local or a static on one way, and of other memory on another`, or `it compares the address of a local or a static with something else` | In a shader, the memory of a group and the memory of a call are apart from all other memory. An address there says nothing elsewhere. Give a function the memory that it needs as an argument, and do not choose between two kinds with an `if` |
+| The same with `it writes to what it was given` | The arguments themselves cannot change. A pointer in them can point at memory that does |
+| The same with `a group on a V3D has at most 256 members`, `a V3D has only compute shaders here so far` or `a V3D has nothing for rays` | [What there is for a Raspberry Pi 4](gpu.md#raspberry-pi-4) |
+| `this function is too large, split it in two:` with a function | See [limits](front-end.md#limits). It is often one whose macros write a lot |
 | `this is IR, only Slarp can be asked about` with a file | `slarp check`, `sigs`, `look`, `eval` and `test` read the source |
 | `nothing here is called` with a pattern | [`slarp look`](commands.md#look) needs the full name, or `*` for a part of it. It searches the file and the files that it includes |
 | `because of this error, some types or what a function reaches can be missing here` | `slarp look` found the definition, but the program has the error above it |

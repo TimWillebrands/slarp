@@ -1,0 +1,201 @@
+; From blocks that jump to `if`, `loop` and `break`, because no shader can jump. What comes out is a row of steps, that each
+; of the targets goes through once.
+;
+; The tree of which block leads to which (Shape.above) says how things go in each other, as in Native.Wasm. Two things are
+; different. There is only a `break` out of the innermost loop, so a way out of more than one goes in steps, with a number that
+; says where to. And what comes after a loop has to be behind it, also if only one way leads there: a graphics processor
+; does many calls of the shader at once, and those meet again at the end of the loop.
+(defmodule Native.Structure
+  (use Text)
+  (use Graph)
+
+  (def most-steps 400000)
+  (column step Byte 400000)
+  (column about Int32 400000)
+  (column more Int32 400000)
+  (def steps 0)
+  (def an-if 1)                        ; if value `about` is not 0
+  (def an-else 2)
+  (def end-if 3)
+  (def a-loop 4)                       ; until a break
+  (def end-loop 5)
+  (def a-once 6)                       ; once, but a break can leave it. A `continue` in it is that of the loop around it
+  (def end-once 7)
+  (def a-break 8)
+  (def a-continue 9)
+  (def set-way 10)                     ; where to: the number of a block
+  (def if-way 11)                      ; if that is where it goes
+  (def one-value 12)                   ; do instruction `about`
+  (def moves 13)                       ; the phis of block `more` get what they have for block `about`
+  (def the-end 14)                     ; of this call of the shader. `about` is a return, or a check that failed
+
+  (sig add (Fn [Int Int Int] Unit))
+  (defn add [s x y]
+    (when (not dry)
+      (do (check-function steps most-steps) (set-step! steps s) (set-about! steps x) (set-more! steps y) (set! steps (+ steps 1)))))
+
+  ; ---- loops in loops
+
+  (column outer Int32 40000)          ; of a block where a loop starts: the start of the loop around it, or -1
+  (sig contains (Fn [Int Int] Bool))
+  (defn contains [h x]
+    (let [y (Shape.loop-start x)] (do (while (and (>= y 0) (/= y h)) (set! y (outer y))) (and (>= y 0) (= y h)))))
+
+  ; ---- where each block goes: below its parent in the tree, or behind a loop
+
+  (column below Int32 40000)          ; a list in the order of the blocks
+  (column behind Int32 40000)
+  (column beside Int32 40000)
+  (column is-far Byte 40000)          ; a jump to it leaves something
+  (column is-real Byte 40000)         ; that needs a `once`
+  (column is-start Byte 40000)        ; of a loop
+
+  ; A check that failed. That ends the call, so it goes wherever somebody jumps to it.
+  (sig is-end (Fn [Int] Bool))
+  (defn is-end [b] (and (is (bottom b) Op.stop) (= (top b) (bottom b))))
+
+  (sig place (Fn [] Unit))
+  (defn place []
+    (let [i 0]
+      (do (while (< i Shape.reached)
+            (let [b (Shape.order i) j 0 forward 0 back 0]
+              (do (set-below! b -1) (set-behind! b -1) (set-is-real! b 0) (set-outer! b -1)
+                  (while (< j (Shape.comers b))
+                    (let [p (Shape.comer b j)]
+                      (do (if (< (Shape.rank p) i)
+                            (set! forward (+ forward 1))
+                            (do (set! back 1) (when (not (Shape.leads b p)) (stop "a loop with two ways in, in a shader"))))
+                          (set! j (+ j 1)))))
+                  (set-is-far! b (if (> forward 1) 1 0))
+                  (set-is-start! b back)
+                  (set! i (+ i 1)))))
+          (set! i 1)
+          (while (< i Shape.reached)                                   ; from the outside in, so what is around it is known
+            (let [b (Shape.order i)]
+              (do (when (= (is-start b) 1)
+                    (let [h (Shape.loop-start (Shape.above b))]
+                      (do (while (and (>= h 0) (not (loop-has h b))) (set! h (outer h))) (set-outer! b h))))
+                  (set! i (+ i 1)))))
+          (set! i (- Shape.reached 1))
+          (while (> i 0)                                               ; from the last on, so each list is in the order of the blocks
+            (let [b (Shape.order i) p (Shape.above b) h (Shape.loop-start p) after -1]
+              (do (while (and (>= h 0) (not (contains h b))) (do (set! after h) (set! h (outer h))))
+                  (cond (is-end b) ()
+                        (>= after 0) (do (set-is-far! b 1) (set-beside! b (behind after)) (set-behind! after b))
+                        (do (set-beside! b (below p)) (set-below! p b)))
+                  (set! i (- i 1))))))))
+  ; Is b, where a loop starts, in the loop of h? Some block that goes back to h then comes from b.
+  (sig loop-has (Fn [Int Int] Bool))
+  (defn loop-has [h b]
+    (let [found false]
+      (do (set! Shape.seen-round (+ Shape.seen-round 1))
+          (set! todo 0)
+          (come-by h b)
+          (while (and (> todo 0) (not found))
+            (let [x (do (set! todo (- todo 1)) (Shape.work todo))]
+              (do (set! found (or (= (yes x) h) (= (no x) h))) (come-by h (yes x)) (come-by h (no x)))))
+          found)))
+  (def todo 0)
+  (sig come-by (Fn [Int Int] Unit))
+  (defn come-by [h x]
+    (when (and (>= x 0) (/= (Shape.seen x) Shape.seen-round))
+      (when (Shape.leads h x) (do (Shape.set-seen! x Shape.seen-round) (Shape.set-work! todo x) (set! todo (+ todo 1))))))
+
+  ; ---- the walk. It goes over everything twice: first dry, to see which blocks need a `once`.
+
+  (def dry false)
+  (column opened Int32 100000)        ; what is open here: the block of a `once`, or -1 - h for a loop that starts in h
+  (column next-one Int32 100000)      ; and what comes behind it
+  (column leaving Int32 100000)       ; a list of the blocks further out that ways go to from inside it
+  (def open 0)
+  (sig start (Fn [Int Int Int] Unit))
+  (defn start [s x behind-it]
+    (do (check-room open 100000) (set-opened! open x) (set-next-one! open behind-it) (set-leaving! open -1) (set! open (+ open 1)) (add s 0 0)))
+
+  (column leaving-to Int32 200000)
+  (column leaving-next Int32 200000)
+  (def leavings 0)
+  (sig note-leaving (Fn [Int Int] Unit))
+  (defn note-leaving [i t]
+    (let [x (leaving i)]
+      (do (while (and (>= x 0) (/= (leaving-to x) t)) (set! x (leaving-next x)))
+          (when (< x 0)
+            (do (check-function leavings 200000)
+                (set-leaving-to! leavings t) (set-leaving-next! leavings (leaving i)) (set-leaving! i leavings)
+                (set! leavings (+ leavings 1)))))))
+
+  ; Is the loop that starts in t open here? Or something that t comes behind?
+  (sig can-reach (Fn [Int] Bool))
+  (defn can-reach [t]
+    (let [i 0] (do (while (and (< i open) (not (or (= (opened i) (- -1 t)) (= (next-one i) t)))) (set! i (+ i 1))) (< i open))))
+  (sig innermost-loop (Fn [] Int))
+  (defn innermost-loop [] (let [i (- open 1)] (do (while (and (>= i 0) (>= (opened i) 0)) (set! i (- i 1))) (if (< i 0) -1 (- -1 (opened i))))))
+
+  ; From here to block t. `next` is where it goes without a jump. If more than one thing has to be left, whoever closes the
+  ; innermost goes on from there: see `leave`.
+  (sig jump (Fn [Int Int] Unit))
+  (defn jump [t next]
+    (cond (= t next) ()
+          dry (when (not (can-reach t)) (set-is-real! t 1))
+          (= open 0) (stop "a jump in a shader that goes nowhere")
+          (= (next-one (- open 1)) t) (add a-break 0 0)
+          (= (innermost-loop) t) (add a-continue 0 0)
+          (do (note-leaving (- open 1) t) (add set-way t 0) (add a-break 0 0))))
+  (sig leave (Fn [Int Int] Unit))
+  (defn leave [ending next]
+    (do (set! open (- open 1))
+        (add ending 0 0)
+        (let [x (leaving open)]
+          (while (>= x 0)
+            (let [t (leaving-to x)]
+              (do (add if-way t 0) (jump t next) (add end-if 0 0) (set! x (leaving-next x))))))))
+
+  ; From the end of block b to t.
+  (sig go (Fn [Int Int Int] Unit))
+  (defn go [b t next]
+    (if (is-end t)
+      (add the-end (bottom t) 0)
+      (do (when (and (>= (top t) 0) (is (top t) Op.phi)) (add moves b t))
+          (if (or (= (is-far t) 1) (<= (Shape.rank t) (Shape.rank b))) (jump t next) (tree t next)))))
+
+  (sig inside (Fn [Int Int] Unit))
+  (defn inside [b next]
+    (let [v (top b)]
+      (while (>= v 0)
+        (do (cond (not (ends v)) (add one-value v 0)
+                  (is v Op.jump) (go b (yes b) next)
+                  (or (is v Op.return) (is v Op.stop)) (add the-end v 0)
+                  (do (add an-if (one v) 0) (go b (yes b) next) (add an-else 0 0) (go b (no b) next) (add end-if 0 0)))
+            (set! v (Graph.next v))))))
+
+  ; The n-th block of a list that a jump can go to, from 1 on, or -1.
+  (sig far-one (Fn [Int Int] Int))
+  (defn far-one [list n]
+    (let [x list i 0]
+      (do (while (and (>= x 0) (do (when (= (is-far x) 1) (set! i (+ i 1))) (< i n))) (set! x (beside x)))
+          x)))
+  (sig how-many (Fn [Int] Int))
+  (defn how-many [list] (let [x list n 0] (do (while (>= x 0) (do (when (= (is-far x) 1) (set! n (+ n 1))) (set! x (beside x)))) n)))
+
+  ; Block b, or the loop that starts there, and then the first n of these others. After that comes `next`.
+  (sig row (Fn [Bool Int Int Int Int] Unit))
+  (defn row [loop b list n next]
+    (cond (> n 0)
+          (let [x (far-one list n)]
+            (do (if (= (is-real x) 1)
+                  (do (start a-once x x) (row loop b list (- n 1) x) (leave end-once x))
+                  (row loop b list (- n 1) x))
+                (tree x next)))
+          loop (do (start a-loop (- -1 b) next) (row false b (below b) (how-many (below b)) b) (leave end-loop next))
+          (inside b next)))
+  (sig tree (Fn [Int Int] Unit))
+  (defn tree [b next]
+    (if (= (is-start b) 1) (row true b (behind b) (how-many (behind b)) next) (row false b (below b) (how-many (below b)) next)))
+
+  ; For the function that is in the graph.
+  (sig all (Fn [] Unit))
+  (defn all []
+    (do (place)
+        (set! steps 0) (set! open 0) (set! leavings 0)
+        (set! dry true) (tree 0 -1)
+        (set! dry false) (tree 0 -1))))

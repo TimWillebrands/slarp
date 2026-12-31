@@ -5,9 +5,11 @@ layer over C. Functions that you do not use do not end up in your program. Ciphe
 
 | Include | For | Needs |
 | --- | --- | --- |
-| `std.slarp` | Everything on this page that the other rows do not have. It includes `malloc.slarp`, the allocator, and `core.slarp` | |
+| `std.slarp` | Everything on this page that the other rows do not have. It includes `malloc.slarp`, the allocator, `core.slarp` and `floats.slarp` | |
 | `core.slarp` | The same, without an allocator | [Your own allocator](memory.md#your-own-allocator) |
 | `process.slarp` | [Running programs](#running-programs) | `std.slarp` before it |
+| `script.slarp` | [Scripts](scripts.md): files, folders, paths, the environment. It includes `process.slarp` | `std.slarp` before it |
+| `threads.slarp` | [Threads and lanes](#threads-and-lanes): all processors of the machine, locks, channels | `std.slarp` before it |
 | `cmd.slarp` | [Running programs without allocating](#without-allocating) | Nothing |
 | `system.slarp` | [Files and programs for safe code](#files-and-programs-for-safe-code) | `std.slarp` before it |
 
@@ -24,16 +26,22 @@ stops the program.
 | `Array.aset` | `(Fn [(Array a) Int a] (Array a))` | Replaces an element |
 | `Array.aset!` | `(Fn [(Ref (Array a)) Int a] Unit)` | In place, [for plain data](ownership.md#change-something) |
 | `Array.unsafe-raw` | `(Fn [(Ref (Array a))] (Ptr a))` | For [C](c.md) |
+| `Array.part` | `(Fn [(Ref (Array a)) Int Int] (Ref (Array a)))` | The elements from an index, and so many of them, as an array of its own. [It is a view](memory.md#a-value-behind-a-pointer): no copy |
 | `Array.append-raw` | `(Fn [(Array a) (Ptr a) Int] (Array a))` | Adds that many elements from a pointer, for [plain data](memory.md#raw-memory) |
 
 | Function | Type | |
 | --- | --- | --- |
 | `Array.range` | `(Fn [Int Int] (Array Int))` | From the first up to, not including, the second |
+| `Array.repeat` | `(Fn [Int a] (Array a))` | So many copies of a value: `(Array.repeat 8 0)` |
 | `Array.each` | `(Fn [(Ref (Array a)) (Fn [(Ref a)] Unit)] Unit)` | |
 | `Array.map` | `(Fn [(Ref (Array a)) (Fn [(Ref a)] b)] (Array b))` | |
 | `Array.filter` | `(Fn [(Ref (Array a)) (Fn [(Ref a)] Bool)] (Array a))` | Copies what it keeps |
 | `Array.reduce` | `(Fn [(Ref (Array a)) b (Fn [b (Ref a)] b)] b)` | Array, start value, function |
 | `Array.sort` | `(Fn [(Ref (Array a)) (Fn [(Ref a) (Ref a)] Bool)] (Array a))` | Sorted copy. The function says whether the first comes first. Equal elements keep their order |
+| `Array.append` | `(Fn [(Array a) (Ref (Array a))] (Array a))` | The first, with copies of the elements of the second behind it |
+| `Array.slice` | `(Fn [(Ref (Array a)) Int Int] (Array a))` | Copies of the elements from the first index up to, not including, the second |
+| `Array.first` `Array.last` | `(Fn [(Ref (Array a))] (Maybe a))` | A copy of it, or `Nothing` if the array is empty |
+| `Array.any` `Array.all` | `(Fn [(Ref (Array a)) (Fn [(Ref a)] Bool)] Bool)` | Does the function say true to one of them, or to all? |
 
 `Array.sort-part` is the function behind `Array.sort`. It returns the positions in order.
 
@@ -107,20 +115,34 @@ There are two kinds of text. A literal such as `"hi"` is a *C string*: a `(Ptr B
 a 0 byte and never changes. A *String* is an `(Array Byte)`: it has a length, can grow, and
 is freed like any array. Text is bytes: the library does not know Unicode.
 
+The built-in [`(str "a" n &x)`](data-types.md#str) makes a String of any number of values.
+
 | Function | Type | |
 | --- | --- | --- |
 | `String.from-cstr` | `(Fn [(Ptr Byte)] (Array Byte))` | |
 | `String.append` | `(Fn [(Array Byte) (Ref (Array Byte))] (Array Byte))` | |
 | `String.append-cstr` | `(Fn [(Array Byte) (Ptr Byte)] (Array Byte))` | |
 | `String.=` | `(Fn [(Ref (Array Byte)) (Ref (Array Byte))] Bool)` | |
-| `String.to-int` | `(Fn [(Ref (Array Byte))] (Maybe Int))` | Optional `-`, then 1 to 18 digits. Otherwise `Nothing` |
+| `String.to-int` | `(Fn [(Ref (Array Byte))] (Maybe Int))` | Optional `-`, then digits. `Nothing` if there is anything else, or if it does not fit in an `Int` |
 | `String.slice` | `(Fn [(Ref (Array Byte)) Int Int] (Array Byte))` | Copy of a part. From the first index up to, not including, the second |
 | `String.find` | `(Fn [(Ref (Array Byte)) (Ref (Array Byte)) Int] Int)` | First index of the second in the first, from this index on. Otherwise -1 |
 | `String.at` | `(Fn [(Ref (Array Byte)) Int (Ref (Array Byte))] Bool)` | Is it at this index? |
 | `String.split` | `(Fn [(Ref (Array Byte)) Byte] (Array (Array Byte)))` | The parts between a separator |
 | `String.replace` | `(Fn [(Ref (Array Byte)) (Ref (Array Byte)) (Ref (Array Byte))] (Array Byte))` | Copy with the second replaced by the third, everywhere |
+| `String.join` | `(Fn [(Ref (Array (Array Byte))) (Ptr Byte)] (Array Byte))` | The parts with this between them |
+| `String.lines` | `(Fn [(Ref (Array Byte))] (Array (Array Byte)))` | Without the `\n`, or `\r\n`, at their end |
+| `String.words` | `(Fn [(Ref (Array Byte))] (Array (Array Byte)))` | What is between spaces, tabs and newlines. None is empty |
+| `String.trim` | `(Fn [(Ref (Array Byte))] (Array Byte))` | Without those at both ends |
+| `String.last` | `(Fn [(Ref (Array Byte)) Byte] Int)` | Last index of the byte. Otherwise -1 |
+| `String.<` | `(Fn [(Ref (Array Byte)) (Ref (Array Byte))] Bool)` | By their bytes, for `Array.sort` |
+| `String.is-in` | `(Fn [(Ref (Array Byte)) (Ref (Array (Array Byte)))] Bool)` | Is it one of these? |
+| `String.lower` `String.upper` | `(Fn [(Ref (Array Byte))] (Array Byte))` | Only the letters a to z |
+| `String.pad` `String.pad-left` | `(Fn [(Array Byte) Int] (Array Byte))` | With spaces behind or in front of it, up to this many bytes |
+| `Int.with-zeros` | `(Fn [Int Int] (Array Byte))` | A number with zeroes in front, up to this many digits: `007` |
+| `String.has` `String.starts` `String.ends` `String.is` | Macros | `(String.has &s "eel")`: is that in it, at its start, at its end, or all of it? What to look for is a `"literal"`, `&text`, `\c`, or the parts of it: `[&folder "/"]` |
 | `cstr-length` | `(Fn [(Ptr Byte)] Int)` | Without the 0 |
-| `Byte.is-digit` `Byte.is-space` | `(Fn [Byte] Bool)` | |
+| `Byte.is-digit` `Byte.is-space` `Byte.is-letter` | `(Fn [Byte] Bool)` | |
+| `Byte.lower` `Byte.upper` | `(Fn [Byte] Byte)` | |
 
 ```clojure
 (include "std.slarp")
@@ -149,9 +171,14 @@ The functions below work on `Int`. See [Output](#output) for printing other widt
 | --- | --- | --- |
 | `Int.min` `Int.max` | `(Fn [Int Int] Int)` | |
 | `Int.abs` | `(Fn [Int] Int)` | |
+| `Int.wrap` | `(Fn [Int Int] Int)` | What is left when a number goes around at a size: `(Int.wrap -3 8)` is 5, where `(mod -3 8)` is -3 |
 | `Int.to-string` | `(Fn [Int] (Array Byte))` | |
 | `Int.from-c-int` | `(Fn [Int] Int)` | For [results of C functions](c.md#c-int) |
-| `Int.format` | `(Fn [Int] Int)` | Used by `print-int`: writes digits at the end of `Int.buffer`, returns where they start |
+| `Float64.to-string` | `(Fn [Float64 Int] (Array Byte))` | With so many decimals, rounded as C does. `str` gives as many as it takes to read the same value back |
+| `String.to-float` | `(Fn [(Ref (Array Byte))] (Maybe Float64))` | The nearest `Float64`. Digits, with a sign, a `.` and an exponent if you like |
+| `Float64.bits-of` `Float32.bits-of` | `(Fn [Float64] Int)` `(Fn [Float32] Int)` | The bits that it is made of, for a file or a message |
+| `Float64.of-bits` `Float32.of-bits` | `(Fn [Int] Float64)` `(Fn [Int] Float32)` | The number that these bits make |
+| `Float64.is-finite` | `(Fn [Float64] Bool)` | False for infinity and NaN |
 
 ## Output
 
@@ -160,9 +187,10 @@ The functions below work on `Int`. See [Output](#output) for printing other widt
 | `print` `println` | `(Fn [(Ptr Byte)] Unit)` | C string to stdout |
 | `print-int` | `(Fn [Int] Unit)` | Signed decimal |
 | `print-uint` | `(Fn [UInt64] Unit)` | Unsigned decimal |
+| `Int.write` | `(Fn [Int UInt64 Bool] Unit)` | A number to a file descriptor, with a minus in front of it if the `Bool` is true |
 | `print-float` | `(Fn [Float64] Unit)` | Up to 15 significant digits using C `gcvt` |
 | `println-show` | [Macro](macros.md) | `(println-show &x)` prints [what `x` is](data-types.md#show), of any type, and a newline |
-| `String.print` | `(Fn [(Ref (Array Byte))] Unit)` | |
+| `String.print` `String.eprint` | `(Fn [(Ref (Array Byte))] Unit)` | To stdout, and to stderr |
 | `eprint` | `(Fn [(Ptr Byte)] Unit)` | C string to stderr |
 | `write-bytes` | `(Fn [Int (Ptr Byte) Int] Bool)` | File descriptor, bytes, how many. False if it fails |
 
@@ -270,8 +298,9 @@ can `set!` the locals around it, which a `fn` cannot.
 
 | Macro | Does |
 | --- | --- |
-| `(for [i 0 n] body)` | `body` with `i` from 0 up to, not including, `n`. Both limits are evaluated once, before `i` exists |
+| `(for [i 0 n] body)` | `body` with `i` from 0 up to, not including, `n`. Both limits are evaluated once, before `i` exists. `(for [i 0u32 n] body)` has an `i` of that type |
 | `(foreach [x &xs] body)` | `body` for every element of an array, with `x` a reference to it |
+| `(each-row [name n] [["eel" 3] ["bream" 4.5]] body)` | `body` for every row, with `name` and `n` for what is in it. What is under each other can have different types. `body` is written out once for each row |
 | `(unless test body)` | `body` if `test` is false |
 | `(-> x (f a) g)` | `(g (f x a))`: every step gets the result of the step before it as its first argument |
 | `(try [x (f)] body)` | `body` with the value in the `Ok` of `(f)`, or its `Err`: see [Result](#result) |
@@ -304,7 +333,7 @@ passed on as exactly one argument, so a space or a `*` in a file name has no spe
 
 (defn main []
   (let [name (String.from-cstr "two words") year 2026]
-    (do (run echo hello "to you" @&name (Int.to-string year))     ; its exit code
+    (do (run echo hello "to you" &name (+ year 0))                ; its exit code
         (print-int (run sh -c "exit 3")) (println "")
         (let [sorted (Command.capture (pipe (sh printf "carp\neel\nbream\n") (sh sort) (sh head -2)))]
           (do (String.print (Capture.text &sorted))
@@ -322,21 +351,25 @@ carp
 
 | In `(sh ...)` and `(run ...)` | Is |
 | --- | --- |
-| A name: `ls`, `-O2`, `src/x.c` | That text |
-| A whole number: `7`, `-3` | Its value in decimal. `007` and `0x7` are both `7`: write `"007"` to keep the zeroes |
+| A name: `ls`, `-O2`, `src/x.c` | That text. It is an error if a variable has that name: write `&file` or `[file]` for its value, and `"file"` for the text |
+| A number: `7`, `-0`, `007`, `1.50` | As you write it. `(+ 0 007)` is an expression, and gives `7` |
 | `"a string"` | That text. For what cannot be a name: text with a space, `;`, quotes or brackets, with a `.` in a number, or with `&`, `@`, `%`, `'` or a backtick in front |
-| Anything else | An expression that gives a String, which becomes one word: `(Int.to-string n)`, or `@&s` to keep `s` |
+| `[&folder "/" n]` | These parts as one word, as [`str`](data-types.md#str) puts them together |
+| `%@words` | All words that are in an array. `words` is a reference to it, such as `&options` |
+| Anything else | An expression. Its value becomes one word, as `str` writes it: `&s`, or `(+ n 1)` |
 
 | Form | Gives | |
 | --- | --- | --- |
 | `(sh ls -l src)` | `Command` | Nothing runs yet. You can keep this value, pass it, or copy it with `@&` |
 | `(run ls -l src)` | `Int` | Runs it and waits. `(Command.run (sh ls -l src))` |
+| `(arguments -O2 -o &out)` | `(Array (Array Byte))` | Only those words, for `%@` in one command or more |
 | `(pipe a b c)` | `Command` | Joins `Command`s: each reads the output of the one before it |
 
 | Function | Type | |
 | --- | --- | --- |
 | `Command.run` | `(Fn [Command] Int)` | Exit code, or 128 plus the signal that stopped it. In a pipe, that of the last program. 127 if it could not be started, which is also reported on stderr |
 | `Command.capture` | `(Fn [Command] Capture)` | The exit code and what it wrote to stdout: `Capture.code` and `Capture.text` |
+| `Command.capture-all` | `(Fn [Command] Capture)` | The same, with what it wrote to stderr in between |
 | `Command.output` | `(Fn [Command] (Result (Array Byte) Int))` | What it wrote to stdout if it ended with 0, or else how it ended. For [`try`](#result) |
 | `Command.exec` | `(Fn [Command] Unit)` | Replaces your program by the command. Only returns if that fails |
 | `Command.of` | `(Fn [(Array (Array Byte))] Command)` | From words you already have. `sh` makes this |
@@ -380,6 +413,7 @@ hi
 | `cmd-start` | `(Fn [Int Int Int] Int)` | Starts it with these file descriptors as stdin, stdout and stderr. Process id |
 | `cmd-wait` | `(Fn [Int] Int)` | Waits for a process id. Exit code, as `cmd-run` |
 | `cmd-wait-pid` | `(Fn [Int] Int)` | Same, but returns which process it was. -1 waits for any. The exit code is in `cmd-code` |
+| `cmd-poll-pid` | `(Fn [Int] Int)` | The process id if that one ended, with its exit code in `cmd-code`. 0 if it still runs |
 | `pipe-open` | `(Fn [] Unit)` | Makes a pipe: write to `pipe-in`, read from `pipe-out`. Neither is 0, 1 or 2 |
 | `file-open` `file-create` | `(Fn [(Ptr Byte)] Int)` | File descriptor to read, or to write a new file. -1 if that fails. Never 0, 1 or 2, also if the program was started without one of those |
 | `env-get` | `(Fn [(Ptr Byte)] (Ptr Byte))` | Environment variable, or `""` |
@@ -389,7 +423,7 @@ hi
 Set `cmd-timeout` to a number of seconds to stop programs that take longer. [`nob.slarp`](../nob.slarp)
 is a larger example.
 
-The other functions in the file support these: `cmd-put`, `cmd-above`, `cmd-raise`, `cmd-int` and `pipe-fd`.
+The other functions in the file support these: `cmd-put`, `cmd-above`, `cmd-raise`, `cmd-int`, `cmd-launch`, `cmd-ended`, `cmd-look` and `pipe-fd`.
 
 ### On Windows
 
@@ -404,6 +438,82 @@ All of this works on Windows too, with a few differences:
   a full stack gives 139.
 - `Command.exec` starts the other program, waits, and exits with the same code.
 - You can have at most 64 programs that you have started and not waited for.
+
+## Threads and lanes
+
+`(include "threads.slarp")`, after `std.slarp`. [Threads and lanes](concurrency.md) explains when to use which, and what the compiler checks. Safe code can use all of
+this, if your program includes the file.
+
+| Function | Type | |
+| --- | --- | --- |
+| `Lanes.all` | `(Fn [] Int)` | How many processors there are |
+| `Lanes.each` | `(Fn [Int (Fn [Int] Unit)] Unit)` | For each number from 0 up to the first argument |
+| `Lanes.ranges` | `(Fn [Int Int (Fn [Int Int] Unit)] Unit)` | How many numbers, how many in a part, and a function that gets where a part starts and ends |
+| `Lanes.split!` | `(Fn [(Ref (Array a)) Int (Fn [(Ref (Array a)) Int] Unit)] Unit)` | The function gets a part that it can change, and the number of that part |
+| `Lanes.split2!` | `(Fn [(Ref (Array a)) (Ref (Array b)) Int (Fn [(Ref (Array a)) (Ref (Array b)) Int] Unit)] Unit)` | The same for two arrays of one length |
+| `Lanes.make` | `(Fn [Int (Fn [Int] b)] (Array b))` | How many, and what each of them is |
+| `Lanes.map` | `(Fn [(Ref (Array a)) (Fn [(Ref a)] b)] (Array b))` | |
+| `Lanes.sum` | `(Fn [Int Int (Fn [Int Int] a) (Fn [a a] a)] a)` | The total of each part, added in the order of the parts |
+| `Lanes.each-on` `Lanes.make-on` `Lanes.ranges-on` `Lanes.split-on!` `Lanes.split2-on!` `Lanes.map-on` `Lanes.sum-on` | The number of lanes first, and then the same | |
+| `Thread.spawn` | `(Fn [(Fn [] a)] (Thread a))` | Starts a thread |
+| `Thread.join` | `(Fn [(Thread a)] a)` | Waits for it, and gives what the function gave |
+| `Thread.join-all` | `(Fn [(Array (Thread a))] (Array a))` | |
+
+Each of these has a `new`, and a `share` that gives the same one for another thread:
+
+| Function | Type | |
+| --- | --- | --- |
+| `Channel.new` | `(Fn [Int] (Channel a))` | With room for at least so many |
+| `Channel.share` | `(Fn [(Ref (Channel a))] (Channel a))` | |
+| `Channel.send!` | `(Fn [(Ref (Channel a)) a] Bool)` | Waits for room. False if it is closed |
+| `Channel.offer!` | `(Fn [(Ref (Channel a)) a] (Maybe a))` | Does not wait. Gives the value back if it cannot be sent |
+| `Channel.send-over!` | `(Fn [(Ref (Channel a)) a] (Array a))` | Does not wait. Gives what had to make room: nothing, or the oldest value |
+| `Channel.receive!` | `(Fn [(Ref (Channel a))] (Maybe a))` | Waits for a value. `Nothing` if it is closed and empty, or if no other thread has it |
+| `Channel.poll!` | `(Fn [(Ref (Channel a))] (Maybe a))` | Does not wait |
+| `Channel.close!` | `(Fn [(Ref (Channel a))] Unit)` | |
+| `Ring.new` | `(Fn [Int] (Ring a))` | With room for at least so many |
+| `Ring.share` | `(Fn [(Ref (Ring a))] (Ring a))` | |
+| `Ring.push!` | `(Fn [(Ref (Ring a)) a] Bool)` | False if it is full |
+| `Ring.pop!` | `(Fn [(Ref (Ring a))] (Maybe a))` | |
+| `Lock.new` | `(Fn [a] (Lock a))` | |
+| `Lock.share` | `(Fn [(Ref (Lock a))] (Lock a))` | |
+| `Lock.with!` | `(Fn [(Ref (Lock a)) (Fn [(Ref a)] b)] b)` | |
+| `Lock.change!` | `(Fn [(Ref (Lock a)) (Fn [a] a)] Unit)` | |
+| `Lock.swap!` | `(Fn [(Ref (Lock a)) a] a)` | Gives the old value |
+| `Lock.with2!` | `(Fn [(Ref (Lock a)) (Ref (Lock b)) (Fn [(Ref a) (Ref b)] c)] c)` | Two different locks at once |
+| `Shared.new` | `(Fn [a] (Shared a))` | |
+| `Shared.share` | `(Fn [(Ref (Shared a))] (Shared a))` | |
+| `Shared.with` | `(Fn [(Ref (Shared a)) (Fn [(Ref a)] b)] b)` | Only to read |
+| `Snapshot.new` | `(Fn [a] (Snapshot a))` | |
+| `Snapshot.share` | `(Fn [(Ref (Snapshot a))] (Snapshot a))` | |
+| `Snapshot.now` | `(Fn [(Ref (Snapshot a))] (Shared a))` | The value as it is now |
+| `Snapshot.with` | `(Fn [(Ref (Snapshot a)) (Fn [(Ref a)] b)] b)` | |
+| `Snapshot.replace!` | `(Fn [(Ref (Snapshot a)) a] Unit)` | |
+| `AtomicInt.new` `AtomicBool.new` | `(Fn [Int] AtomicInt)` `(Fn [Bool] AtomicBool)` | |
+| `AtomicInt.share` `AtomicBool.share` | `(Fn [(Ref AtomicInt)] AtomicInt)` | The same for `AtomicBool` |
+
+The [memory order](concurrency.md#atomics) is in the name. An `AtomicBool` has the same functions with a `Bool`, except those that add or compare. Those that change it give what it was:
+
+| `AtomicInt` | `AtomicBool` | Type |
+| --- | --- | --- |
+| `AtomicInt.load-relaxed` `AtomicInt.load-acquire` `AtomicInt.load-seq` | `AtomicBool.load-relaxed` `AtomicBool.load-acquire` `AtomicBool.load-seq` | `(Fn [(Ref AtomicInt)] Int)` |
+| `AtomicInt.store-relaxed!` `AtomicInt.store-release!` `AtomicInt.store-seq!` | `AtomicBool.store-relaxed!` `AtomicBool.store-release!` `AtomicBool.store-seq!` | `(Fn [(Ref AtomicInt) Int] Unit)` |
+| `AtomicInt.swap-acq-rel!` `AtomicInt.swap-seq!` | `AtomicBool.swap-acq-rel!` `AtomicBool.swap-seq!` | `(Fn [(Ref AtomicInt) Int] Int)` |
+| `AtomicInt.add-relaxed!` `AtomicInt.add-acquire!` `AtomicInt.add-release!` `AtomicInt.add-acq-rel!` `AtomicInt.add-seq!` | | `(Fn [(Ref AtomicInt) Int] Int)` |
+| `AtomicInt.compare-swap-acq-rel!` `AtomicInt.compare-swap-seq!` | | `(Fn [(Ref AtomicInt) Int Int] Int)`: what it has to be, and what it becomes |
+
+`Raw` and the modules in it are what these are made of. They work on addresses, for trusted code that makes something like a lock itself:
+
+| Functions | |
+| --- | --- |
+| `Raw.new` `Raw.free` | Room for so many values, with nothing in it |
+| `Raw.most-bytes` `Raw.size-of` `Raw.as-int` `Raw.as-word` | How large something can be, how large one value is, and the same address as one of an `Int` or a `UInt32` |
+| `Raw.sleep` | Sleep while this `UInt32` is in this place |
+| `Raw.Count.one-more` `Raw.Count.one-less` | A count of who has something |
+| `Raw.Mutex.lock` `Raw.Mutex.unlock` `Raw.Mutex.hold` `Raw.Mutex.give-back` | A lock of one `UInt32`. `hold` gives a value that gives the lock back when it is dropped |
+| `Raw.Event.turn` `Raw.Event.sleepers` `Raw.Event.begin` `Raw.Event.sleep` `Raw.Event.end` `Raw.Event.tell` `Raw.Event.tell-all` | Sleep until something changes, without missing it |
+| `Raw.Queue.new` `Raw.Queue.claim` `Raw.Queue.push` `Raw.Queue.pop` `Raw.Queue.share` `Raw.Queue.end` | The queue in a `Channel` and a `Ring` |
+| `Raw.Queue.close` `Raw.Queue.is-closed` `Raw.Queue.is-done` | Nothing can come in any more, whether that is so, and whether all that came in is out again |
 
 ## Files and programs for safe code
 
@@ -484,8 +594,8 @@ A `Programs` holds the words that every command has to begin with.
 
 (defn main []
   (let [any (Programs.any)]
-    (do (println-show &(try [echo (Programs.only &any (sh echo))] (Programs.output &echo (sh echo hello "to you"))))
-        (println-show &(try [echo (Programs.only &any (sh echo))] (Programs.output &echo (pipe (sh echo hello) (sh sh)))))
+    (do (println-show &(try [some (Programs.only &any (sh echo))] (Programs.output &some (sh echo hello "to you"))))
+        (println-show &(try [some (Programs.only &any (sh echo))] (Programs.output &some (pipe (sh echo hello) (sh sh)))))
         (println-show &(Programs.output &any (sh sh -c "exit 3")))
         0)))
 ```

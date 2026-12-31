@@ -1,0 +1,211 @@
+; The functions of numbers that a graphics processor has instructions for. In a shader each of them is that instruction. Everywhere
+; else it is the function here, which needs no library, so a test gives the same answer on every system. The two can differ in the
+; last digits: a graphics processor may be less exact. Trusted, because of on-gpu.
+(defmodule Gpu
+  (private wide-sqrt wide-sine wide-exp2 wide-log2 near small-arc wide-arc quarter turn natural)
+
+  ; The other modules call this in what believes a pointer, or a number that stands for a place in memory. It does nothing, but safe code
+  ; cannot call a function that has a volatile write in it, however far down: see docs/safe-code.md.
+  (sig trusted (Fn [] Unit))
+  (defn trusted [] (when false (Pointer.set-volatile! (the (Ptr Int) (Pointer.null)) 0 0)))
+
+  (sig sqrt (Fn [Float32] Float32))
+  (defn sqrt [x] (Float32x4.lane (Float32x4.sqrt (Float32x4.splat x)) 0))
+  (on-gpu sqrt "sqrt")
+  (sig inverse-sqrt (Fn [Float32] Float32))           ; 1 / sqrt x
+  (defn inverse-sqrt [x] (/ 1f32 (sqrt x)))
+  (on-gpu inverse-sqrt "inverse-sqrt")
+  (sig wide-sqrt (Fn [Float64] Float64))
+  (defn wide-sqrt [x] (Float64x2.lane (Float64x2.sqrt (Float64x2.splat x)) 0))
+
+  ; ---- whole numbers near x
+
+  ; The largest whole number that is not above x.
+  (sig floor (Fn [Float32] Float32))
+  (defn floor [x]
+    (if (not (< (abs x) 8388608f32)) x                 ; above 2 to the 23rd there is nothing behind the point
+      (let [n (cast Float32 (cast Int32 x))] (if (< x n) (- n 1f32) n))))
+  (on-gpu floor "floor")
+  (sig ceil (Fn [Float32] Float32))
+  (defn ceil [x] (- 0f32 (floor (- 0f32 x))))
+  (on-gpu ceil "ceil")
+  (sig fract (Fn [Float32] Float32))                   ; what is above that floor, from 0 up to 1
+  (defn fract [x] (- x (floor x)))
+  (on-gpu fract "fract")
+  (sig trunc (Fn [Float32] Float32))                   ; towards 0
+  (defn trunc [x] (if (< x 0f32) (ceil x) (floor x)))
+  (on-gpu trunc "trunc")
+  ; The nearest one, and of two that are as near the even one.
+  (sig round (Fn [Float32] Float32))
+  (defn round [x]
+    (let [low (floor x) more (- x low)]
+      (cond (< more 0.5f32) low
+            (> more 0.5f32) (+ low 1f32)
+            (= (fract (* low 0.5f32)) 0f32) low
+            (+ low 1f32))))
+  (on-gpu round "round")
+
+  (sig abs (Fn [Float32] Float32))
+  (defn abs [x] (Float32x4.lane (Float32x4.abs (Float32x4.splat x)) 0))
+  (on-gpu abs "abs")
+  (sig min (Fn [Float32 Float32] Float32))
+  (defn min [a b] (if (< b a) b a))
+  (on-gpu min "min")
+  (sig max (Fn [Float32 Float32] Float32))
+  (defn max [a b] (if (< a b) b a))
+  (on-gpu max "max")
+  ; x, with each step that leads to it in this shader rounded by itself. Without this a driver may do a * b + c in one step, and with the same
+  ; formula elsewhere in two.
+  (sig precise (Fn [Float32] Float32))
+  (defn precise [x] x)
+  (on-gpu precise "precise")
+  ; a * b + c, rounded once. The product fits in a Float64. The sum may not: then its last bit is made 1, so that the second time it is
+  ; rounded, it is not seen as just in the middle of two numbers.
+  (sig fma (Fn [Float32 Float32 Float32] Float32))
+  (defn fma [a b c]
+    (let [p (* (cast Float64 a) (cast Float64 b)) q (cast Float64 c) sum (+ p q) from-q (- sum p)
+          lost (+ (- p (- sum from-q)) (- q from-q)) bits (Float64.bits-of sum)]
+      (cast Float32 (if (or (= lost 0.0) (or (/= lost lost) (= (bit-and bits 1) 1))) sum
+                        (Float64.of-bits (if (= (> lost 0.0) (> sum 0.0)) (+ bits 1) (- bits 1)))))))
+  (on-gpu fma "fma")
+
+  ; ---- angles, in radians. Of one above a million times a million times a thousand nothing is known: it counts as 0.
+
+  (def quarter 1.5707963267948966)
+  (def turn 6.283185307179586)
+  (sig wide-sine (Fn [Float64] Float64))
+  (defn wide-sine [x]
+    (let [turns (if (or (> x 1e15) (< x -1e15)) (- x x) (+ (/ x turn) 0.5)) n (cast Int turns) whole (cast Float64 (if (< turns (cast Float64 n)) (- n 1) n))
+          t (if (or (> x 1e15) (< x -1e15)) turns (- x (* whole turn))) ; from minus half a turn to half a turn
+          q (cond (> t quarter) (- (* 2.0 quarter) t) (< t (- 0.0 quarter)) (- (* -2.0 quarter) t) t)]
+      (near q (* q q))))
+  (sig near (Fn [Float64 Float64] Float64))
+  (defn near [x y]
+    (let [c (- (/ 1.0 362880.0) (* y (- (/ 1.0 39916800.0) (/ y 6227020800.0))))
+          b (- (/ 1.0 120.0) (* y (- (/ 1.0 5040.0) (* y c))))]
+      (* x (- 1.0 (* y (- (/ 1.0 6.0) (* y b)))))))
+  (sig sin (Fn [Float32] Float32))
+  (defn sin [x] (cast Float32 (wide-sine (cast Float64 x))))
+  (on-gpu sin "sin")
+  (sig cos (Fn [Float32] Float32))
+  (defn cos [x] (cast Float32 (wide-sine (+ (cast Float64 x) quarter))))
+  (on-gpu cos "cos")
+  (sig tan (Fn [Float32] Float32))
+  (defn tan [x] (let [y (cast Float64 x)] (cast Float32 (/ (wide-sine y) (wide-sine (+ y quarter))))))
+  (on-gpu tan "tan")
+
+  (sig small-arc (Fn [Float64] Float64))               ; for x from -1 to 1
+  (defn small-arc [x]
+    (let [half (fn [y] (/ y (+ 1.0 (wide-sqrt (+ 1.0 (* y y))))))   ; half the angle
+          t (half (half x)) y (* t t) sum 0.0 i 23]
+      (do (while (> i 0) (do (set! sum (- (/ 1.0 (cast Float64 i)) (* y sum))) (set! i (- i 2))))
+          (* 4.0 (* t sum)))))
+  (sig wide-arc (Fn [Float64 Float64] Float64))
+  (defn wide-arc [y x]
+    (let [size (fn [z] (if (< z 0.0) (- 0.0 z) z))
+          side (cond (= (size x) (size y)) (if (= y 0.0) 0.0 (* 0.5 quarter))
+                     (> (size y) (size x)) (- quarter (small-arc (/ (size x) (size y))))
+                     (small-arc (/ (size y) (size x))))
+          up (if (< x 0.0) (- (* 2.0 quarter) side) side)]
+      (if (< (Float64.bits-of y) 0) (- 0.0 up) up)))   ; also -0 is below 0
+  (sig atan2 (Fn [Float32 Float32] Float32))           ; the angle of (y x)
+  (defn atan2 [y x] (cast Float32 (wide-arc (cast Float64 y) (cast Float64 x))))
+  (on-gpu atan2 "atan2")
+  (sig atan (Fn [Float32] Float32))
+  (defn atan [x] (atan2 x 1f32))
+  (on-gpu atan "atan")
+  (sig asin (Fn [Float32] Float32))
+  (defn asin [x] (let [y (cast Float64 x)] (cast Float32 (wide-arc y (wide-sqrt (- 1.0 (* y y)))))))
+  (on-gpu asin "asin")
+  (sig acos (Fn [Float32] Float32))
+  (defn acos [x] (let [y (cast Float64 x)] (cast Float32 (wide-arc (wide-sqrt (- 1.0 (* y y))) y))))
+  (on-gpu acos "acos")
+
+  ; ---- powers
+
+  (def natural 0.6931471805599453)                     ; of 2
+  (sig wide-exp2 (Fn [Float64] Float64))
+  (defn wide-exp2 [x]
+    (cond (> x 1023.0) (/ 1.0 0.0)
+          (< x -1022.0) 0.0
+          (/= x x) x
+          (let [m (cast Int x) n (if (< x (cast Float64 m)) (- m 1) m) y (* (- x (cast Float64 n)) natural) sum 1.0 i 14]
+            (do (while (> i 0) (do (set! sum (+ 1.0 (/ (* sum y) (cast Float64 i)))) (set! i (- i 1))))
+                (* sum (Float64.of-bits (bit-shift-left (+ n 1023) 52)))))))
+  (sig wide-log2 (Fn [Float64] Float64))
+  (defn wide-log2 [x]
+    (cond (= x 0.0) (/ -1.0 0.0)
+          (not (> x 0.0)) (/ 0.0 0.0)
+          (> x 1e300) x
+          (let [bits (Float64.bits-of x) e (- (bit-and (bit-shift-right bits 52) 2047) 1023)
+                m (Float64.of-bits (bit-or (bit-and bits 0xfffffffffffff) 0x3ff0000000000000)) large (> m 1.4142135623730951)
+                part (if large (/ m 2.0) m) t (/ (- part 1.0) (+ part 1.0)) y (* t t) sum 0.0 i 21]
+            (do (while (> i 0) (do (set! sum (+ (* sum y) (/ 1.0 (cast Float64 i)))) (set! i (- i 2))))
+                (+ (cast Float64 (if large (+ e 1) e)) (* (* 2.885390081777927 t) sum))))))
+  (sig exp2 (Fn [Float32] Float32))
+  (defn exp2 [x] (cast Float32 (wide-exp2 (cast Float64 x))))
+  (on-gpu exp2 "exp2")
+  (sig exp (Fn [Float32] Float32))
+  (defn exp [x] (cast Float32 (wide-exp2 (/ (cast Float64 x) natural))))
+  (on-gpu exp "exp")
+  (sig log2 (Fn [Float32] Float32))
+  (defn log2 [x] (cast Float32 (wide-log2 (cast Float64 x))))
+  (on-gpu log2 "log2")
+  (sig log (Fn [Float32] Float32))                     ; the natural one, that takes exp back
+  (defn log [x] (cast Float32 (* (wide-log2 (cast Float64 x)) natural)))
+  (on-gpu log "log")
+  ; x to the power y. x is not below 0, and not 0 if y is.
+  (sig pow (Fn [Float32 Float32] Float32))
+  (defn pow [x y] (if (= x 0f32) (if (= y 0f32) 1f32 0f32) (cast Float32 (wide-exp2 (* (wide-log2 (cast Float64 x)) (cast Float64 y))))))
+  (on-gpu pow "pow")
+
+  ; ---- bits
+
+  (sig count-bits (Fn [UInt32] UInt32))                ; how many are 1
+  (defn count-bits [x] (let [n 0u32 y x] (do (while (/= y 0u32) (do (set! y (bit-and y (- y 1u32))) (set! n (+ n 1u32)))) n)))
+  (on-gpu count-bits "count-bits")
+  (sig reverse-bits (Fn [UInt32] UInt32))              ; the lowest one becomes the highest
+  (defn reverse-bits [x]
+    (let [y 0u32 i 0]
+      (do (while (< i 32) (do (set! y (bit-or (bit-shift-left y 1u32) (bit-and (bit-shift-right x (cast UInt32 i)) 1u32))) (set! i (+ i 1)))) y)))
+  (on-gpu reverse-bits "reverse-bits")
+
+  ; ---- made of the others, on both sides
+
+  ; A Float32 as the lowest 16 bits of a number, and back: what a texture with 8 bytes for each pixel has. What is too large becomes
+  ; infinite.
+  (sig to-half (Fn [Float32] UInt32))
+  (defn to-half [x]
+    (let [bits (cast UInt32 (Float32.bits-of x)) sign (bit-and (bit-shift-right bits 16u32) 32768u32) rest (bit-and bits 2147483647u32)
+          even (fn-half (abs x))]
+      (cond (> rest 2139095040u32) (bit-or sign 32256u32)               ; no number
+            (>= rest 1199566848u32) (bit-or sign 31744u32)              ; 65520 and more
+            (< rest 947912704u32) (bit-or sign even)                    ; below 2 to the power -14
+            (let [m (- rest 939524096u32) low (bit-and m 8191u32) n (bit-shift-right m 13u32)]
+              (bit-or sign (if (or (> low 4096u32) (and (= low 4096u32) (= (bit-and n 1u32) 1u32))) (+ n 1u32) n))))))
+  (private fn-half)
+  (sig fn-half (Fn [Float32] UInt32))                  ; how many steps of 2 to the power -24 a small one has
+  (defn fn-half [x] (if (< x 0.0001f32) (cast UInt32 (cast Int32 (round (* x 16777216f32)))) 0u32))
+  (sig of-half (Fn [UInt32] Float32))
+  (defn of-half [h]
+    (let [sign (bit-shift-left (bit-and h 32768u32) 16u32) e (bit-and (bit-shift-right h 10u32) 31u32) m (bit-and h 1023u32)
+          small (* (cast Float32 m) 0.000000059604645f32)]
+      (cond (= e 0u32) (Float32.of-bits (cast Int (bit-or sign (cast UInt32 (Float32.bits-of small)))))
+            (Float32.of-bits (cast Int (bit-or sign (bit-or (bit-shift-left (if (= e 31u32) 255u32 (+ e 112u32)) 23u32) (bit-shift-left m 13u32))))))))
+
+  (def pi 3.1415927f32)
+  (def tau 6.2831855f32)
+  (sig clamp (Fn [Float32 Float32 Float32] Float32))   ; x, but not below low or above high
+  (defn clamp [x low high] (min (max x low) high))
+  (sig saturate (Fn [Float32] Float32))                ; from 0 to 1
+  (defn saturate [x] (clamp x 0f32 1f32))
+  (sig mix (Fn [Float32 Float32 Float32] Float32))     ; from a to b, with t from 0 to 1
+  (defn mix [a b t] (+ a (* (- b a) t)))
+  (sig step (Fn [Float32 Float32] Float32))            ; 0 for x below the edge, and otherwise 1
+  (defn step [edge x] (if (< x edge) 0f32 1f32))
+  (sig smoothstep (Fn [Float32 Float32 Float32] Float32)) ; from 0 at low to 1 at high, without a corner
+  (defn smoothstep [low high x] (let [t (saturate (/ (- x low) (- high low)))] (* (* t t) (- 3f32 (* 2f32 t)))))
+  (sig sign (Fn [Float32] Float32))
+  (defn sign [x] (cond (> x 0f32) 1f32 (< x 0f32) -1f32 0f32))
+  (sig wrap (Fn [Float32 Float32] Float32))            ; what is left of x after steps of y, with the sign of y
+  (defn wrap [x y] (- x (* y (floor (/ x y))))))

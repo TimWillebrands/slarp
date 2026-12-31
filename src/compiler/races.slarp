@@ -1,0 +1,932 @@
+; Data races: two threads in the same memory at the same time, of which one writes. A program that can have one is refused.
+;
+; Threads begin in a few functions of the library, and (concurrent ...) says which. So this starts at main, follows every
+; call with what Gen.Reach noted, and keeps for each input of a function whether others can be in what it points to. Behind
+; the call that begins a thread that holds for all that the fn captured. There, what is written has to be the thread's own.
+; docs/concurrency.md says it from the outside, and formal/Slarp/Lanes.lean proves it for a small language.
+;
+; What a (concurrent name) says is believed, and the function is not looked into. That is the unsafe part, and all of it.
+(defmodule Races
+  (use Tables Output Source Diagnostics Broken Nodes Types Infer.Terms Expand.State Gen.Ownership Gen.Drops Gen.Closures
+       Gen.Helpers Gen.Instances Gen.Reach Facts Ask)
+  (private is-library find-place place-node emit-spot check-own check-crossing check-given-back die-crossing die-parts die-raw die-gives die-waits die-result fix-declare
+           lent-bits its-own not-inside to-read not-given given-code culprit-given intern-list is-new max-lists list-count list-at list-size list-deep max-items item-count items max-slots slot-of pile pile-count push
+           same-list item max-deep max-frames depth frame-event frame-visit frame-goes frame-caps
+           now-visit now-body now-shared now-tangled now-flags in-lane is-apart in-interrupt later nobody others maker-tangled maker-used grew remember is-held lent-tangle tangle-lent begin-again walk-all
+           max-makers maker-count maker-code maker-next type-maker is-believed is-named named-inst made-at add-maker global-set type-out find-makers find-set-by-address
+           resolve resolve-lambda captures-of all-shared shared-of touch apart-by-field inputs-of meets tangle-of
+           enter enter-lambda enter-any call-list call-function drop-seen drop-walk drop-in
+           use-declared run-given check-held die-hides is-given check-parts check-alloc cross-walk cross-seen cross-name find-uncrossed captures-uncrossed list-uncrossed uncrossed
+           walk-event walk-body from-outside walk-root body-walked
+           place-body race-begin note-start culprit culprit-body culprit-outside find-culprit
+           die-write global-race die-call)
+
+  ; ---------------------------------------------------------- lists of numbers, each only once
+
+  (def max-lists 200000)
+  (def list-count 1)
+  (def list-at (static Int 200000))
+  (def list-size (static Int 200000))
+  (def list-deep (static Int 200000)) ; of a function: how many functions captured one another
+  (def max-items 3000000)
+  (def item-count 0)
+  (def items (static Int 3000000))
+  (def max-slots 524288)
+  (def slot-of (static Int 524288))   ; a list, or 0
+  (def is-new false)                  ; the last one was not there yet
+
+  ; A list is put together here. One can need others for its items, so this is a stack.
+  (def pile (static Int 10000))
+  (def pile-count 0)
+  (sig push (Fn [Int] Unit))
+  (defn push [x] (do (check-room pile-count 10000) (Pointer.set! pile pile-count x) (set! pile-count (+ pile-count 1))))
+
+  (sig same-list (Fn [Int Int] Bool))
+  (defn same-list [l base]
+    (let [n (- pile-count base) i 0 at (Pointer.get list-at l)]
+      (if (/= (Pointer.get list-size l) n)
+        false
+        (do (while (and (< i n) (= (Pointer.get items (+ at i)) (Pointer.get pile (+ base i)))) (set! i (+ i 1)))
+            (= i n)))))
+
+  ; The list of what is on the pile from `base` on. That comes off.
+  (sig intern-list (Fn [Int] Int))
+  (defn intern-list [base]
+    (let [hash 17 i base l 0]
+      (do (while (< i pile-count)
+            (do (set! hash (bit-xor (* hash 1000003) (Pointer.get pile i)))
+                (set! hash (bit-xor hash (bit-and (bit-shift-right hash 29) 34359738367)))
+                (set! i (+ i 1))))
+          (set! hash (bit-and hash (- max-slots 1)))
+          (while (and (/= (Pointer.get slot-of hash) 0) (not (same-list (Pointer.get slot-of hash) base)))
+            (set! hash (bit-and (+ hash 1) (- max-slots 1))))
+          (set! l (Pointer.get slot-of hash))
+          (set! is-new (= l 0))
+          (when is-new
+            (do (set! l list-count)
+                (check-room l max-lists)
+                (check-room (+ item-count (- pile-count base)) max-items)
+                (set! list-count (+ l 1))
+                (Pointer.set! slot-of hash l)
+                (Pointer.set! list-at l item-count)
+                (Pointer.set! list-size l (- pile-count base))
+                (set! i base)
+                (while (< i pile-count)
+                  (do (Pointer.set! items item-count (Pointer.get pile i)) (set! item-count (+ item-count 1)) (set! i (+ i 1))))))
+          (set! pile-count base)
+          l)))
+  (sig item (Fn [Int Int] Int))
+  (defn item [l i] (Pointer.get items (+ (Pointer.get list-at l) i)))
+
+  ; ---------------------------------------------------------- where the walk is
+
+  ; A visit is a list: less the body, which bits others can be in, which inputs can be the same memory, the flags, and for
+  ; each input which function it is. A function is one too: its code, the first two for its captures, and the functions
+  ; among those. Instead of a function there can be `nobody`, which is any, or `later`: whoever calls this will say.
+  (def nobody 0)
+  (def later -1)
+  (def others -2)       ; any too, and others can be in all that it captured
+  (def max-deep 6)      ; functions in functions, before it is any
+  (def in-lane 1)       ; others run at the same time
+  (def is-apart 2)      ; also whoever started this
+  (def in-interrupt 4)  ; and that one was stopped halfway, whatever it was doing
+
+  (def now-visit 0)
+  (def now-body 0)
+  (def now-shared 0)
+  (def now-tangled 0)
+  (def now-flags 0)
+
+  ; The calls on the way here.
+  (def max-frames 20000)
+  (def depth 0)
+  (def frame-event (static Int 20000)) ; the call, or `later` for the first
+  (def frame-visit (static Int 20000)) ; the visit that it is in
+  (def frame-goes (static Int 20000))  ; what went into input 0, or `later` if that did not come from here
+  (def frame-caps (static Int 20000))  ; the inputs before this one were captured
+
+  (def body-walked (static Bool 60000))
+
+  ; ---------------------------------------------------------- all functions that are a value, by type
+
+  (def max-makers 100000)
+  (def maker-count 1)
+  (def maker-code (static Int 100000))
+  (def maker-next (static Int 100000))
+  (by-type type-maker Int)
+  (by-name is-named Bool)
+  (by-name named-inst Bool)
+  (def made-at (static Int 60000))     ; by lambda-name: the event
+  (by-name global-set Int)  ; by symbol: where that is set, or 0
+  (by-type type-out Bool)   ; a raw pointer or a C function gets hold of one of these, by its reference
+
+  ; Of a function that is only known by its type, nobody knows which one it is. But where each of them is made it is known which of what
+  ; it captured can be the same memory. This is all of that together, by lambda-name. Whoever calls such a function can come before the place
+  ; that makes it, so if this grew after somebody used it, the walk begins again.
+  (def maker-tangled (static Int 60000))
+  (def maker-used (static Bool 60000))
+  (def grew false)
+  (sig remember (Fn [Int Int] Unit))
+  (defn remember [k tangled]
+    (let [t (bit-or (Pointer.get maker-tangled k) tangled)]
+      (when (/= t (Pointer.get maker-tangled k))
+        (do (Pointer.set! maker-tangled k t) (when (Pointer.get maker-used k) (set! grew true))))))
+
+  (sig add-maker (Fn [Int Int] Unit))
+  (defn add-maker [code t]
+    (do (check-room maker-count max-makers)
+        (Pointer.set! maker-code maker-count code)
+        (Pointer.set! maker-next maker-count (Pointer.get type-maker t))
+        (Pointer.set! type-maker t maker-count)
+        (set! maker-count (+ maker-count 1))))
+
+  ; Is body b, or the function that it is in, one that is believed? What it does with its own functions is not looked at.
+  (sig is-believed (Fn [Int] Bool))
+  (defn is-believed [b]
+    (let [f (Pointer.get body-form b)]
+      (and (/= f 0) (/= (bit-and (Pointer.get ns-concurrent (value (next (value f)))) as-shared) 0))))
+
+  (sig find-makers (Fn [] Unit))
+  (defn find-makers []
+    (let [e 0 in 0 believed false]
+      (while (< e event-count)
+        (let [k (Pointer.get event-kind e) a (Pointer.get event-a e) b (Pointer.get event-b e)]
+          (do (while (>= e (Pointer.get body-event (+ in 1))) (do (set! in (+ in 1)) (set! believed (is-believed in))))
+              (cond (= k ev-made)
+                    (do (Pointer.set! made-at a e)
+                        (when (not believed) (add-maker (+ (* 4 a) is-lambda) (Pointer.get body-type (Pointer.get lambda-body a)))))
+                    (and (= k ev-named) (= b 0))
+                    (when (not (Pointer.get is-named a))
+                      (do (Pointer.set! is-named a true) (add-maker (+ (* 4 a) is-function) (Pointer.get sym-type a))))
+                    (= k ev-named)
+                    (when (not (Pointer.get named-inst b))
+                      (do (Pointer.set! named-inst b true) (add-maker (+ (* 4 b) is-instance) (Pointer.get inst-type b))))
+                    (= k ev-set) (when (= (Pointer.get global-set a) 0) (Pointer.set! global-set a (Pointer.get event-node e)))
+                    (= k ev-out) (Pointer.set! type-out a true)
+                    ())
+              (set! e (+ e 1)))))))
+
+  ; A def of which the address is taken counts as set there, if a raw pointer or C gets hold of such a thing anywhere.
+  (sig find-set-by-address (Fn [] Unit))
+  (defn find-set-by-address []
+    (let [e 0]
+      (while (< e event-count)
+        (let [a (Pointer.get event-a e)]
+          (do (when (and (= (Pointer.get event-kind e) ev-read) (= (Pointer.get event-b e) 1))
+                (when (and (Pointer.get type-out (Pointer.get sym-type a)) (= (Pointer.get global-set a) 0))
+                  (Pointer.set! global-set a (Pointer.get event-node e))))
+              (set! e (+ e 1)))))))
+
+  ; ---------------------------------------------------------- which function a value is
+
+  (sig captures-of (Fn [Int] Int))
+  (defn captures-of [l] (- (Pointer.get list-size l) 3))
+
+  ; The function with this code, for the visit at hand.
+  (sig resolve (Fn [Int] Int))
+  (defn resolve [code]
+    (let [k (/ code 4) kind (mod code 4) base pile-count]
+      (cond (= code 0) nobody
+            (= kind 0) (item now-visit (+ 3 k))
+            (= kind is-lambda) (resolve-lambda k code)
+            (do (push code) (push 0) (push 0) (intern-list base)))))
+
+  (sig resolve-lambda (Fn [Int Int] Int))
+  (defn resolve-lambda [k code]
+    (let [e (Pointer.get made-at k) first (Pointer.get event-goes e) n (Pointer.get event-goes-count e) base pile-count i 0 deep 0
+          tangled (tangle-of first n 0)]
+      (do (remember k tangled)
+          (push code)
+          (push (shared-of first n 0))
+          (push tangled)
+          (while (< i n)
+            (let [t (Pointer.get goes-type (+ first i)) l (if (is-given t) (resolve (Pointer.get goes-code (+ first i))) nobody)]
+              (do (when (and (> l 0) (>= (Pointer.get list-deep l) deep)) (set! deep (+ (Pointer.get list-deep l) 1)))
+                  (push l)
+                  (set! i (+ i 1)))))
+          (if (> deep max-deep)
+            (do (set! pile-count base) nobody)
+            (let [l (intern-list base)] (do (Pointer.set! list-deep l deep) l))))))
+
+  ; The same function, when others can be in all that it captured.
+  (sig all-shared (Fn [Int] Int))
+  (defn all-shared [l]
+    (if (<= l 0)
+      l
+      (let [n (captures-of l) i 0 base pile-count set 0]
+        (do (while (< i n)
+              (do (set! set (bit-or set (bit-or (input-bit i at-place) (bit-or (input-bit i at-target) (input-bit i at-inside)))))
+                  (set! i (+ i 1))))
+            (push (item l 0)) (push set) (push (item l 2))
+            (set! i 0)
+            (while (< i n) (let [c (all-shared (item l (+ i 3)))] (do (push c) (set! i (+ i 1)))))
+            (let [s (intern-list base)] (do (Pointer.set! list-deep s (Pointer.get list-deep l)) s))))))
+
+  ; ---------------------------------------------------------- what others can be in
+
+  ; `n` values from `first` on go into the inputs from `at` on. Of which of those can others be in what they point to?
+  (sig shared-of (Fn [Int Int Int] Int))
+  (defn shared-of [first n at]
+    (let [i 0 set 0]
+      (do (while (< i n)
+            (let [g (+ first i) to (bit-and (Pointer.get goes-reach g) now-shared) in (bit-and (Pointer.get goes-inside g) now-shared)
+                  one (not (is-pointing (Pointer.get goes-type g)))]
+              (do (when (/= to 0) (set! set (bit-or set (input-bit (+ at i) at-target))))
+                  (when (or (/= in 0) (and one (/= to 0))) (set! set (bit-or set (input-bit (+ at i) at-inside))))
+                  (set! i (+ i 1)))))
+          set)))
+
+  (sig touch (Fn [Int Int Int Int] Bool))
+  (defn touch [lo hi lo2 hi2] (and (and (<= lo hi) (<= lo2 hi2)) (and (<= lo hi2) (<= lo2 hi))))
+
+  ; Two different fields of the same struct, that has no other such struct in it.
+  (sig apart-by-field (Fn [Int Int] Bool))
+  (defn apart-by-field [a b]
+    (let [x (Pointer.get goes-part a) y (Pointer.get goes-part b) t (/ x part-of)]
+      (and (and (and (/= x 0) (/= y 0)) (and (/= x y) (= t (/ y part-of))))
+           (not (or (is-within t (Pointer.get field-type (- (mod x part-of) 1)))
+                    (is-within t (Pointer.get field-type (- (mod y part-of) 1))))))))
+
+  ; One bit for each input that has any in this set: bit 3 * i.
+  (sig inputs-of (Fn [Int] Int))
+  (defn inputs-of [set]
+    (let [s (bit-shift-right set 1)]
+      (bit-and (bit-or s (bit-or (bit-shift-right s 1) (bit-shift-right s 2))) 164703072086692425)))
+
+  ; Can what `a` points to be something that b leads to?
+  (sig meets (Fn [Int Int] Bool))
+  (defn meets [a b]
+    (let [lo (Pointer.get goes-lo a) hi (Pointer.get goes-hi a) to (Pointer.get goes-reach a)
+          to2 (Pointer.get goes-reach b) in2 (Pointer.get goes-inside b)]
+      (or (and (or (touch lo hi (Pointer.get goes-lo b) (Pointer.get goes-hi b)) (/= (bit-and to to2) 0)) (not (apart-by-field a b)))
+          (or (or (touch lo hi (Pointer.get goes-in-lo b) (Pointer.get goes-in-hi b)) (/= (bit-and to in2) 0))
+              (and (/= (bit-and (inputs-of to) now-tangled) 0) (/= (bit-and (inputs-of (bit-or to2 in2)) now-tangled) 0))))))
+
+  ; Which of the inputs from `at` on, where these values go, can be the same memory as another?
+  (sig tangle-of (Fn [Int Int Int] Int))
+  (defn tangle-of [first n at]
+    (let [i 0 set 0]
+      (do (while (< i n)
+            (let [j (+ i 1)]
+              (do (while (< j n)
+                    (do (when (or (meets (+ first i) (+ first j)) (meets (+ first j) (+ first i)))
+                          (set! set (bit-or set (inputs-of (bit-or (input-bit (+ at i) at-target) (input-bit (+ at j) at-target))))))
+                        (set! j (+ j 1))))
+                  (set! i (+ i 1)))))
+          set)))
+
+  ; Of `n` values that a function of trusted code gives, for the inputs from `at` on: which can others be in?
+  (def its-own 0)
+  (def not-inside 1) ; it can write to them, but not to what is in there
+  (def to-read 2)
+  (def not-given 3)  ; nobody called it yet: this only looks at a fn where it is made, and its call will say what goes in
+  (sig lent-bits (Fn [Int Int Int] Int))
+  (defn lent-bits [lent n at]
+    (let [i 0 set 0]
+      (do (while (< i n)
+            (do (when (or (= lent not-inside) (= lent to-read)) (set! set (bit-or set (input-bit (+ at i) at-inside))))
+                (when (= lent to-read) (set! set (bit-or set (input-bit (+ at i) at-target))))
+                (set! i (+ i 1))))
+          set)))
+
+  ; ---------------------------------------------------------- calls
+
+  (sig is-given (Fn [Int] Bool))
+  (defn is-given [t] (or (= (ty-kind t) ty-fn) (and (is-ref t) (= (ty-kind (ty-arg t)) ty-fn))))
+
+  ; Which function comes in, for input i of a call with values from `first` on. If trusted code calls, it can be any of that type:
+  ; one that was in a list, or in a lock.
+  (sig given-code (Fn [Int Int Int] Int))
+  (defn given-code [first i lent]
+    (cond (= first later) (if (= lent not-given) later nobody)
+          (is-given (Pointer.get goes-type (+ first i))) (resolve (Pointer.get goes-code (+ first i)))
+          nobody))
+
+  ; What is on the pile from `base` on is a visit, by event e. The first input that comes from there is number `caps`, and
+  ; got what is at `goes`.
+  (sig enter (Fn [Int Int Int Int] Unit))
+  (defn enter [base e goes caps]
+    (let [v (intern-list base)]
+      (when is-new
+        (do (check-room depth max-frames)
+            (Pointer.set! frame-event depth e)
+            (Pointer.set! frame-visit depth now-visit)
+            (Pointer.set! frame-goes depth goes)
+            (Pointer.set! frame-caps depth caps)
+            (set! depth (+ depth 1))
+            (walk-body v)
+            (set! depth (- depth 1))))))
+
+  ; Function l, which is a lambda, is called by e with `n` values from `first` on. If that is `later`, trusted code calls it,
+  ; and `lent` says with what.
+  (sig enter-lambda (Fn [Int Int Int Int Int Int] Unit))
+  (defn enter-lambda [l e first n lent flags]
+    (let [b (Pointer.get lambda-body (/ (item l 0) 4)) caps (captures-of l) base pile-count i 0 tangled (item l 2)
+          params (- (Pointer.get body-inputs b) caps) lent-here lent-tangle]
+      (when (/= b 0)
+        (do (when (/= lent-here 0)
+              (do (while (< i caps)
+                    (do (when (/= (bit-and lent-here (input-bit i at-target)) 0) (set! tangled (bit-or tangled (inputs-of (input-bit i at-target))))) (set! i (+ i 1))))
+                  (while (< i (+ caps params)) (do (set! tangled (bit-or tangled (inputs-of (input-bit i at-target)))) (set! i (+ i 1))))
+                  (set! lent-tangle 0)
+                  (set! i 0)))
+            (when (/= first later)
+              (do (set! tangled (bit-or tangled (tangle-of first n caps)))
+                  ; what is called comes right before what goes in
+                  (while (< i n)
+                    (do (when (or (meets (+ first i) (- first 1)) (meets (- first 1) (+ first i)))
+                          (do (set! tangled (bit-or tangled (inputs-of (input-bit (+ caps i) at-target))))
+                              (let [j 0] (while (< j caps) (do (set! tangled (bit-or tangled (inputs-of (input-bit j at-target)))) (set! j (+ j 1)))))))
+                        (set! i (+ i 1))))))
+            (push (- 0 b))
+            (push (bit-or (if (= (bit-and flags in-lane) 0) 0 of-program) (bit-or (item l 1) (if (= first later) (lent-bits lent params caps) (shared-of first n caps)))))
+            (push tangled)
+            (push flags)
+            (set! i 0)
+            (while (< i caps) (do (push (item l (+ i 3))) (set! i (+ i 1))))
+            (set! i 0)
+            (while (< i params)
+              (let [c (given-code first i lent)]
+                (do (push c) (set! i (+ i 1)))))
+            (enter base e (if (= first later) later (- first caps)) caps)))))
+
+  ; Any function of type t is called. `held` is that others can be in all that it captured: whoever has the function got it from memory
+  ; that is shared, or it holds a reference to that.
+  (sig enter-any (Fn [Int Int Int Int Int Int Bool] Unit))
+  (defn enter-any [t e first n lent flags held]
+    (let [m (Pointer.get type-maker t) tangle lent-tangle]
+      (while (/= m 0)
+        (let [code (Pointer.get maker-code m) kind (mod code 4) k (/ code 4) base pile-count]
+          (do (cond (= kind is-lambda)
+                    (let [caps (Pointer.get event-goes-count (Pointer.get made-at k)) i 0]
+                      (do (Pointer.set! maker-used k true)
+                          (set! lent-tangle tangle)
+                          (push code) (push 0) (push (Pointer.get maker-tangled k))
+                          (while (< i caps) (do (push nobody) (set! i (+ i 1))))
+                          (let [l (intern-list base)]
+                            (enter-lambda (if held (all-shared l) l) e first n lent flags))))
+                    (= kind is-function) (call-function k 0 e first n lent flags)
+                    (call-function (Pointer.get fn-sym (Pointer.get inst-fn k)) k e first n lent flags))
+              (set! m (Pointer.get maker-next m)))))))
+
+  ; Function l of type t is called.
+  (sig call-list (Fn [Int Int Int Int Int Int Int] Unit))
+  (defn call-list [l t e first n lent flags]
+    (cond (= l later) ()
+          (= l nobody) (enter-any t e first n lent flags false)
+          (= l others) (enter-any t e first n lent flags true)
+          (let [code (item l 0) k (/ code 4) kind (mod code 4)]
+            (cond (= kind is-lambda) (enter-lambda l e first n lent flags)
+                  (= kind is-function) (call-function k 0 e first n lent flags)
+                  (call-function (Pointer.get fn-sym (Pointer.get inst-fn k)) k e first n lent flags)))))
+
+  ; Function s, or instance k of it.
+  (sig call-function (Fn [Int Int Int Int Int Int Int] Unit))
+  (defn call-function [s k e first n lent flags]
+    (let [how (Pointer.get ns-concurrent s) b (Pointer.get (if (= k 0) sym-body inst-body) (if (= k 0) s k)) base pile-count i 0]
+      (cond (/= (bit-and how as-shared) 0) (use-declared s how e first n flags)
+            (= b 0)
+            (when (and (/= (Pointer.get sym-link s) 0) (and (= (Pointer.get sym-fn s) 0) (/= (bit-and flags in-lane) 0))) (die-call e s))
+            (do (push (- 0 b))
+                (push (bit-or (if (= (bit-and flags in-lane) 0) 0 of-program)
+                              (if (= first later) (lent-bits lent (Pointer.get body-inputs b) 0) (shared-of first n 0))))
+                (push (if (= first later) 0 (tangle-of first n 0)))
+                (push flags)
+                (while (< i (Pointer.get body-inputs b))
+                  (let [c (given-code first i lent)]
+                    (do (push c) (set! i (+ i 1)))))
+                (enter base e first 0)))))
+
+  ; ---------------------------------------------------------- functions that are concurrent
+
+  ; Function s is one that threads can share. What it does with what it gets, `how` says.
+  (sig use-declared (Fn [Int Int Int Int Int Int] Unit))
+  (defn use-declared [s how e first n flags]
+    (let [i 0 written -1 on-lanes (/= (bit-and how (+ as-lanes as-looks)) 0) starts (/= (bit-and how as-thread) 0)]
+      (do (when (and (/= (bit-and flags in-interrupt) 0) (= (bit-and how as-anywhere) 0)) (die-waits e s))
+          (when (/= first later)
+            (do (when (or on-lanes starts) (check-alloc e))
+                (while (< i n)
+                  (let [g (+ first i) t (Pointer.get goes-type g)]
+                    (do (when (and (= written -1) (and (is-pointing t) (not (is-given t)))) (set! written g))
+                        (when (and (/= (bit-and how as-lanes) 0) (and (is-ref t) (not (is-given t)))) (check-own e g s))
+                        (when (and (/= (bit-and flags in-interrupt) 0) (frees t)) (die-waits e -1)) ; it can be dropped there
+                        (when (or on-lanes (and (/= (bit-and how as-keeps) 0) (not (is-ref t)))) (check-crossing e g (if on-lanes for-lanes for-good)))
+                        (when (and (/= (bit-and how as-holds) 0) (not (is-ref t))) (check-held e g s))
+                        (set! i (+ i 1)))))
+                (when (and (/= (bit-and how as-writes) 0) (/= written -1)) (check-own e written s))
+                (when (/= (bit-and how as-lanes) 0) (check-parts e first n))
+                (set! i 0)
+                (while (< i n)
+                  (do (when (is-given (Pointer.get goes-type (+ first i))) (run-given s how e (+ first i) flags))
+                      (set! i (+ i 1)))))))))
+
+  ; Can others be in what the function in g captured?
+  (sig is-held (Fn [Int] Bool))
+  (defn is-held [g] (/= (bit-and (bit-or (Pointer.get goes-reach g) (Pointer.get goes-inside g)) now-shared) 0))
+
+  ; Trusted code lends the function in g something that comes out of the other values that go in at e. Which of what the function
+  ; captured can lead there too? All of it, if the function was not made right here.
+  (def lent-tangle 0) ; for the next call
+  (sig tangle-lent (Fn [Int Int] Int))
+  (defn tangle-lent [e g]
+    (let [a (Pointer.get event-goes e) end (+ a (Pointer.get event-goes-count e)) code (Pointer.get goes-code g) set 0]
+      (do (while (< a end)
+            (do (cond (is-given (Pointer.get goes-type a)) ()
+                      (= (mod code 4) is-lambda)
+                      (let [m (Pointer.get made-at (/ code 4)) c (Pointer.get event-goes m) i 0 n (Pointer.get event-goes-count m)]
+                        (while (< i n)
+                          (do (when (or (meets a (+ c i)) (meets (+ c i) a)) (set! set (bit-or set (input-bit i at-target)))) (set! i (+ i 1)))))
+                      (when (or (meets a g) (meets g a)) (set! set -1)))
+                (set! a (+ a 1))))
+          set)))
+
+  ; Function s, which is concurrent, calls the function in g.
+  (sig run-given (Fn [Int Int Int Int Int] Unit))
+  (defn run-given [s how e g flags]
+    (let [f (Pointer.get goes-type g) t (if (is-ref f) (ty-arg f) f) l (resolve (Pointer.get goes-code g)) n (params-of t) on-lanes (/= (bit-and how (+ as-lanes as-looks)) 0) starts (/= (bit-and how as-thread) 0)
+          lent (cond (/= (bit-and how (+ as-looks as-shows)) 0) to-read on-lanes not-inside its-own)]
+      (do (when (borrows (ty-arg t)) (die-result e s (ty-arg t)))
+          (when (or starts on-lanes) (check-given-back e (ty-arg t) (if starts for-good for-lanes)))
+          (set! lent-tangle (tangle-lent e g))
+          (call-list (cond (= l nobody) (if (or on-lanes (is-held g)) others nobody) on-lanes (all-shared l) l) t e later n lent
+                     (cond starts (+ in-lane is-apart) on-lanes (bit-or flags in-lane) flags))
+          (set! lent-tangle 0))))
+
+  ; What is split between lanes or written is for those only: nothing else that goes in may lead there.
+  (sig check-parts (Fn [Int Int Int] Unit))
+  (defn check-parts [e first n]
+    (let [i 0]
+      (while (< i n)
+        (let [a (+ first i) j 0]
+          (do (when (and (is-pointing (Pointer.get goes-type a)) (not (is-given (Pointer.get goes-type a))))
+                (while (< j n)
+                  (let [b (+ first j) code (Pointer.get goes-code b)]
+                    (do (cond (= i j) ()
+                              (= (mod code 4) is-lambda) ; made right here, so what it captured is known one by one
+                              (let [m (Pointer.get made-at (/ code 4)) c (Pointer.get event-goes m) end (+ c (Pointer.get event-goes-count m))]
+                                (while (< c end) (do (when (meets a c) (die-parts e a c true)) (set! c (+ c 1)))))
+                              (meets a b) (die-parts e a b false)
+                              ())
+                        (set! j (+ j 1))))))
+              (set! i (+ i 1)))))))
+
+  ; ---------------------------------------------------------- what can go to another thread
+
+  ; The first type in t that cannot, or -1. A reference can go to lanes, as whoever has the value waits for those. And `to-stay` is for what
+  ; stays on this thread, in raw memory: only references cannot go there.
+  (def for-lanes 0)
+  (def for-good 1)
+  (def to-stay 2)
+  (def cross-walk 0)
+  (by-type cross-seen Int)
+  (def cross-name -1) ; the capture that it was in
+  (sig find-uncrossed (Fn [Int Int] Int))
+  (defn find-uncrossed [t away]
+    (cond (= (Pointer.get cross-seen t) cross-walk) -1
+          (= (ty-kind t) ty-ptr) (if (= away to-stay) -1 t)
+          (is-ref t) (if (/= away for-lanes) t (do (Pointer.set! cross-seen t cross-walk) (find-uncrossed (ty-arg t) away)))
+          (= (ty-kind t) ty-array) (do (Pointer.set! cross-seen t cross-walk) (find-uncrossed (ty-arg t) away))
+          (= (ty-kind t) ty-fn)
+          (let [m (Pointer.get type-maker t) found -1]
+            (do (Pointer.set! cross-seen t cross-walk)
+                (while (and (/= m 0) (= found -1))
+                  (let [code (Pointer.get maker-code m)]
+                    (do (when (= (mod code 4) is-lambda) (set! found (captures-uncrossed (/ code 4) away)))
+                        (set! m (Pointer.get maker-next m)))))
+                found))
+          (is-data t)
+          (let [shared (/= (Pointer.get ns-concurrent (ty-arg t)) 0) i (Pointer.get (if shared type-param type-field) t)
+                end (+ i (Pointer.get (if shared type-params type-fields) t)) found -1]
+            (do (Pointer.set! cross-seen t cross-walk)
+                (if (and (and (not shared) (has-drop t)) (/= away to-stay))
+                  t
+                  (do (while (and (< i end) (= found -1))
+                        (do (set! found (find-uncrossed (Pointer.get (if shared param-type field-type) i) away)) (set! i (+ i 1))))
+                      found))))
+          -1))
+
+  (sig captures-uncrossed (Fn [Int Int] Int))
+  (defn captures-uncrossed [k away]
+    (let [e (Pointer.get made-at k) i (Pointer.get event-goes e) end (+ i (Pointer.get event-goes-count e)) found -1]
+      (do (while (and (< i end) (= found -1))
+            (let [code (Pointer.get goes-code i) t (Pointer.get goes-type i)]
+              (do (set! found (if (and (= (ty-kind t) ty-fn) (= (mod code 4) is-lambda)) (captures-uncrossed (/ code 4) away) (find-uncrossed t away)))
+                  (when (and (/= found -1) (= cross-name -1))
+                    (set! cross-name (Pointer.get input-sym (+ (Pointer.get body-input (Pointer.get lambda-body k)) (- i (Pointer.get event-goes e))))))
+                  (set! i (+ i 1)))))
+          found)))
+
+  ; The same of function l, of which this visit knows which functions it captured in its turn. So a function of the same type
+  ; somewhere else in the program does not count here.
+  (sig list-uncrossed (Fn [Int Int] Int))
+  (defn list-uncrossed [l away]
+    (let [k (/ (item l 0) 4) found -1 i 0]
+      (if (/= (mod (item l 0) 4) is-lambda) -1
+        (let [first (Pointer.get event-goes (Pointer.get made-at k)) n (captures-of l)]
+          (do (while (and (< i n) (= found -1))
+                (let [t (Pointer.get goes-type (+ first i)) c (item l (+ i 3))]
+                  (do (set! found (cond (or (not (is-given t)) (and (is-ref t) (/= away for-lanes))) (find-uncrossed t away)
+                                        (= c later) -1
+                                        (<= c 0) (find-uncrossed t away)
+                                        (list-uncrossed c away)))
+                      (when (and (/= found -1) (= cross-name -1))
+                        (set! cross-name (Pointer.get input-sym (+ (Pointer.get body-input (Pointer.get lambda-body k)) i))))
+                      (set! i (+ i 1)))))
+              found)))))
+
+  (sig uncrossed (Fn [Int Int] Int))
+  (defn uncrossed [g away]
+    (let [f (Pointer.get goes-type g) t (if (and (is-given f) (is-ref f)) (ty-arg f) f) l (if (is-given f) (resolve (Pointer.get goes-code g)) nobody)]
+      (do (set! cross-walk (+ cross-walk 1))
+          (set! cross-name -1)
+          (cond (= l later) -1
+                (= l nobody) (find-uncrossed t away)
+                (= l others) (find-uncrossed t away)
+                (list-uncrossed l away)))))
+
+  ; ---------------------------------------------------------- the walk
+
+  ; A value of type t is dropped, and so are the ones in it. What has a drop function of its own then runs that.
+  (def drop-walk 0)
+  (by-type drop-seen Int)
+  ; `lent` is not-inside if others can be in what it refers to. What a closure captured is no concern here: that was a local where the closure was
+  ; made, and counts as dropped there. No lane gets a closure that has such a thing, see check-crossing.
+  (sig drop-in (Fn [Int Int Int] Unit))
+  (defn drop-in [t e lent]
+    (cond (= (Pointer.get drop-seen t) drop-walk) ()
+          (= (ty-kind t) ty-array) (do (Pointer.set! drop-seen t drop-walk) (drop-in (ty-arg t) e lent))
+          (is-data t)
+          (let [i (Pointer.get type-field t) end (+ i (Pointer.get type-fields t))]
+            (do (Pointer.set! drop-seen t drop-walk)
+                (when (= (Pointer.get ns-concurrent (ty-arg t)) 0)
+                  (do (when (has-drop t)
+                        (let [s (drop-function (Pointer.get type-drop (def-of t))) f (Pointer.get sym-fn s) walk drop-walk]
+                          (do (call-function s (if (Pointer.get fn-generic f) (instance f (drop-type t) 0) 0) e later 1 lent now-flags)
+                              (set! drop-walk walk))))
+                      (while (< i end) (do (drop-in (Pointer.get field-type i) e lent) (set! i (+ i 1))))))))
+          ()))
+
+  (sig walk-event (Fn [Int] Unit))
+  (defn walk-event [e]
+    (let [k (Pointer.get event-kind e) a (Pointer.get event-a e) b (Pointer.get event-b e) first (Pointer.get event-goes e)
+          n (Pointer.get event-goes-count e) lane (/= (bit-and now-flags in-lane) 0) apart (/= (bit-and now-flags is-apart) 0)]
+      (cond (= k ev-write) (when (/= (bit-and a now-shared) 0) (die-write e (bit-and a now-shared) -1))
+            (= k ev-set) (when lane (global-race e a "written"))
+            (= k ev-read) (when (and apart (/= (Pointer.get global-set a) 0)) (global-race e a "read"))
+            (= k ev-static) (when (and apart (= (Pointer.get ns-concurrent a) 0)) (global-race e a "used"))
+            (= k ev-raw) (when (if (= a 1) apart lane) (die-raw e))
+            (= k ev-hides) (die-hides e a)
+            (= k ev-gives) (when lane (die-gives e))
+            (= k ev-alloc) (when (/= (bit-and now-flags in-interrupt) 0) (die-waits e -1))
+            (= k ev-drop)
+            (do (when (and (/= (bit-and now-flags in-interrupt) 0) (frees a)) (die-waits e -1))
+                (let [held (/= (bit-and b now-shared) 0)]
+                  (when (or lane held) (do (set! drop-walk (+ drop-walk 1)) (drop-in a e (if held not-inside its-own))))))
+            (= k ev-call) (call-function a b e first n its-own now-flags)
+            (= k ev-value)
+            (let [f (Pointer.get goes-type first) t (if (is-ref f) (ty-arg f) f) l (resolve (Pointer.get goes-code first))]
+              (call-list (if (and (= l nobody) (is-held first)) others l) t e (+ first 1) (- n 1) its-own now-flags))
+            (= k ev-made) (enter-lambda (resolve (+ (* 4 a) is-lambda)) e later 0 not-given now-flags)
+            ())))
+
+  (sig walk-body (Fn [Int] Unit))
+  (defn walk-body [v]
+    (let [visit now-visit body now-body shared now-shared tangled now-tangled flags now-flags b (- 0 (item v 0)) e (Pointer.get body-event b)]
+      (do (set! now-visit v)
+          (set! now-body b)
+          (set! now-shared (item v 1))
+          (set! now-tangled (item v 2))
+          (set! now-flags (item v 3))
+          (Pointer.set! body-walked b true)
+          (while (< e (Pointer.get body-event (+ b 1))) (do (walk-event e) (set! e (+ e 1))))
+          (set! now-visit visit)
+          (set! now-body body)
+          (set! now-shared shared)
+          (set! now-tangled tangled)
+          (set! now-flags flags))))
+
+  ; What an entry gets a reference to, whoever calls it can have given to another thread too. A raw pointer is what C says it is.
+  (sig from-outside (Fn [Int] Int))
+  (defn from-outside [b]
+    (let [i 0 set of-program]
+      (do (while (< i (Pointer.get body-inputs b))
+            (do (when (borrows (Pointer.get input-type (+ (Pointer.get body-input b) i)))
+                  (set! set (bit-or set (bit-or (input-bit i at-target) (input-bit i at-inside)))))
+                (set! i (+ i 1))))
+          set)))
+
+  ; Nobody in the program calls body b, as far as is known.
+  (sig walk-root (Fn [Int Int] Unit))
+  (defn walk-root [b flags]
+    (let [i 0 base pile-count]
+      (do (push (- 0 b))
+          (push (if (= flags 0) 0 (from-outside b)))
+          (push 0)
+          (push flags)
+          (while (< i (Pointer.get body-inputs b)) (do (push later) (set! i (+ i 1))))
+          (enter base later later 0))))
+
+  ; What nobody calls counts as called by main: it can be a library, or C calls it.
+  (sig walk-all (Fn [] Unit))
+  (defn walk-all []
+      (let [b 1]
+        (do (while (< b body-count)
+              (let [s (Pointer.get body-sym b) how (if (< s 0) 0 (Pointer.get ns-concurrent s))]
+                (do (when (/= (bit-and how (+ as-entry as-interrupt)) 0)
+                      (walk-root b (+ (+ in-lane is-apart) (if (= (bit-and how as-interrupt) 0) 0 in-interrupt))))
+                    (when (and (>= s 0) (is-main s)) (walk-root b 0))
+                    (set! b (+ b 1)))))
+            (set! b 1)
+            (while (< b body-count)
+              (do (when (and (>= (Pointer.get body-sym b) 0) (not (or (Pointer.get body-walked b) (is-believed b)))) (walk-root b 0))
+                  (set! b (+ b 1)))))))
+
+  ; No visit was made yet.
+  (sig begin-again (Fn [] Unit))
+  (defn begin-again []
+    (let [i 0]
+      (do (set! grew false)
+          (set! list-count 1)
+          (set! item-count 0)
+          (while (< i max-slots) (do (Pointer.set! slot-of i 0) (set! i (+ i 1))))
+          (set! i 0)
+          (while (< i body-count) (do (Pointer.set! body-walked i false) (set! i (+ i 1)))))))
+
+  ; The whole program. Each time that it begins again, more is known of what functions captured, so this ends.
+  (sig check-races (Fn [] Unit))
+  (defn check-races []
+    (when (and watching (= broken-count 0))
+      (do (Pointer.set! body-event body-count event-count)
+          (find-makers)
+          (find-set-by-address)
+          (walk-all)
+          (while (and grew (= broken-count 0)) (do (begin-again) (walk-all)))
+          (set! watching false))))
+
+  ; ---------------------------------------------------------- errors
+
+  ; The error is about node n, in body b. Is that in the library, then about the last call on the way that is not.
+  (def place-node 0)
+  (def place-body 0)
+  (sig is-library (Fn [Int] Bool))
+  (defn is-library [n] (/= (std-part (/ (line-of n) line-base)) 0))
+  (sig find-place (Fn [Int Int] Unit))
+  (defn find-place [n b]
+    (let [i (- depth 1) node (if (= n 0) (Pointer.get body-node b) n) body b]
+      (do (set! place-node node)
+          (set! place-body b)
+          (while (and (is-library node) (and (>= i 0) (/= (Pointer.get frame-event i) later)))
+            (do (set! node (Pointer.get event-node (Pointer.get frame-event i)))
+                (set! body (- 0 (item (Pointer.get frame-visit i) 0)))
+                (set! i (- i 1))))
+          (when (not (is-library node)) (do (set! place-node node) (set! place-body body))))))
+
+  (sig race-begin (Fn [Int] Unit))
+  (defn race-begin [n]
+    (do (find-place n now-body)
+        (set! at-form (Pointer.get body-form place-body))
+        (set! cur-inst (Pointer.get body-inst place-body))
+        (error-begin (line-of place-node))))
+
+  ; "LINE: FORM", and which function that is in.
+  (sig emit-spot (Fn [Int Int] Unit))
+  (defn emit-spot [n b]
+    (do (emit-place (line-of n))
+        (when (/= (kind n) k-sym) (do (emit ": ") (emit-form n part-room)))
+        (when (>= (Pointer.get body-sym b) 0) (do (emit ", in ") (emit-sym (Pointer.get body-sym b))))))
+
+  ; Where the threads begin that this runs on.
+  (sig note-start (Fn [] Unit))
+  (defn note-start []
+    (let [i (- depth 1) going (/= (bit-and now-flags in-lane) 0)]
+      (while (and going (>= i 0))
+        (let [e (Pointer.get frame-event i) v (Pointer.get frame-visit i)]
+          (do (cond (= e later)
+                    (do (set! going false)
+                        (fact (if (= (bit-and now-flags in-interrupt) 0) "any thread can call " "an interrupt can call "))
+                        (emit-sym (Pointer.get body-sym (- 0 (item (if (= i (- depth 1)) now-visit (Pointer.get frame-visit (+ i 1))) 0))))
+                        (emit ", as it says itself"))
+                    (= (bit-and (item v 3) in-lane) 0)
+                    (do (set! going false) (fact "threads begin at ") (emit-spot (Pointer.get event-node e) (- 0 (item v 0))))
+                    ())
+              (set! i (- i 1)))))))
+
+  ; Which name do the bits in `set` come from? What is a parameter got it from the call, and so on.
+  (def culprit -1)          ; its symbol, or -1 for memory of the program
+  (def culprit-body 0)      ; the fn that captured it, or that got it from trusted code
+  (def culprit-given false) ; that last one
+  (def culprit-outside false) ; or from outside of the program
+  (sig find-culprit (Fn [Int] Unit))
+  (defn find-culprit [bits]
+    (let [set bits i (- depth 1) v now-visit going true]
+      (do (set! culprit -1)
+          (set! culprit-given false)
+          (set! culprit-outside false)
+          (while (and going (= (bit-and set of-program) 0))
+            (let [bit 0 b (- 0 (item v 0))]
+              (do (while (= (bit-and (bit-shift-right set bit) 1) 0) (set! bit (+ bit 1)))
+                  (let [input (/ (- bit 1) 3) part (mod (- bit 1) 3) goes (Pointer.get frame-goes i)]
+                    (if (or (< input (Pointer.get body-caps b)) (= goes later))
+                      (do (set! culprit (Pointer.get input-sym (+ (Pointer.get body-input b) input)))
+                          (set! culprit-body b)
+                          (set! culprit-given (>= input (Pointer.get body-caps b)))
+                          (set! culprit-outside (= (Pointer.get frame-event i) later))
+                          (set! going false))
+                      (let [g (+ goes input)]
+                        (do (set! v (Pointer.get frame-visit i))
+                            (set! set (bit-and (Pointer.get (if (and (= part at-inside) (is-pointing (Pointer.get goes-type g))) goes-inside goes-reach) g)
+                                               (item v 1)))
+                            (set! i (- i 1)))))))))))) 
+
+  ; What is written at event e is in `set`, and there can others be. Function s writes it, if that is not -1.
+  (sig die-write (Fn [Int Int Int] Unit))
+  (defn die-write [e set s]
+    (let [n (Pointer.get event-node e)]
+      (do (find-culprit set)
+          (race-begin n)
+          (emit "data race: ")
+          (if (= culprit -1) (emit "others can use this memory, and it is written here") (do (emit-sym culprit) (emit " is shared, and written here")))
+          (note-form place-node)
+          (when (/= n place-node) (do (fact "written at ") (emit-spot n now-body)))
+          (when (>= s 0) (do (fact "") (emit-sym s) (emit " writes to it")))
+          (cond (= culprit -1) ()
+                culprit-outside (do (fact "whoever calls this can have given ") (emit-sym culprit) (emit " to another thread too"))
+                (do (fact "")
+                    (emit-sym culprit)
+                    (emit (if culprit-given " is only given to be read, to the fn at " " was captured by the fn at "))
+                    (emit-place (line-of (Pointer.get body-node culprit-body)))))
+          (note-start)
+          (cond culprit-outside (fact "fix: let it take a raw pointer, if each call gets another one. Or keep what they share in a Lock or an AtomicInt")
+                (= culprit -1) (fact "fix: give each thread memory of its own, or say (concurrent NAME) of the function if it takes care of this")
+                (= (bit-and now-flags in-lane) 0) (do (fact "fix: change a copy: @") (emit-sym culprit))
+                (fact "fix: Lanes.split! gives each lane a part of its own, and Lanes.sum a total. What all of them change goes in a Lock or an AtomicInt"))
+          (error-end))))
+
+  ; Global s is `what` at event e.
+  (sig global-race (Fn [Int Int (Ptr Byte)] Unit))
+  (defn global-race [e s what]
+    (let [n (Pointer.get event-node e) set (Pointer.get global-set s)]
+      (do (race-begin n)
+          (emit "data race: ") (emit-sym s) (emit " is shared by the whole program, and ") (emit what) (emit " here")
+          (note-form place-node)
+          (when (/= n place-node) (do (fact what) (emit " at ") (emit-spot n now-body)))
+          (when (and (= (Pointer.get event-kind e) ev-read) (/= set 0)) (do (fact "set at ") (emit-place (line-of set))))
+          (note-start)
+          (cond (= (Pointer.get event-kind e) ev-read) (fact "fix: read it before, and let the fn capture what it was. Or make it an AtomicInt")
+                (= (Pointer.get event-kind e) ev-static)
+                (do (fact "fix: say (concurrent ") (emit-sym s) (emit "), if all that is done with it is atomic or behind a lock"))
+                (fact "fix: put it in an AtomicInt or a Lock, or let the fn give what it found"))
+          (error-end))))
+
+  (sig fix-declare (Fn [(Ptr Byte)] Unit))
+  (defn fix-declare [if-so]
+    (let [s (Pointer.get body-sym now-body)]
+      (when (>= s 0) (do (fact "fix: say (concurrent ") (emit-sym s) (emit "), if ") (emit if-so)))))
+
+  ; C function s is called at event e.
+  (sig die-call (Fn [Int Int] Unit))
+  (defn die-call [e s]
+    (let [n (Pointer.get event-node e)]
+      (do (race-begin n)
+          (emit "not known to be safe on several threads: ") (emit-sym s)
+          (note-form place-node)
+          (when (/= n place-node) (do (fact "called at ") (emit-spot n now-body)))
+          (fact "it is a C function, which nobody can look into")
+          (note-start)
+          (fact "fix: say (concurrent ") (emit-sym s) (emit "), if what it does can happen on several threads at once")
+          (error-end))))
+
+  (sig die-raw (Fn [Int] Unit))
+  (defn die-raw [e]
+    (let [n (Pointer.get event-node e)]
+      (do (race-begin n)
+          (emit "not known to be safe on several threads: ") (emit-sym (value (value n)))
+          (note-form place-node)
+          (when (/= n place-node) (do (fact "at ") (emit-spot n now-body)))
+          (note-start)
+          (fix-declare "it can run on several threads at once")
+          (error-end))))
+
+  (sig die-gives (Fn [Int] Unit))
+  (defn die-gives [e]
+    (let [n (Pointer.get event-node e)]
+      (do (race-begin n)
+          (emit "data race: this gives a pointer to memory that others can use")
+          (note-form place-node)
+          (note-start)
+          (fix-declare "whoever calls it can do no harm with that")
+          (error-end))))
+
+  ; What event e does can wait for others, or it allocates if s is -1.
+  (sig die-waits (Fn [Int Int] Unit))
+  (defn die-waits [e s]
+    (let [n (Pointer.get event-node e)]
+      (do (race-begin n)
+          (emit "an interrupt cannot wait")
+          (when (>= s 0) (do (emit ": ") (emit-sym s)))
+          (note-form place-node)
+          (when (/= n place-node) (do (fact "at ") (emit-spot n now-body)))
+          (when (< s 0) (fact "memory is made or freed, and what was interrupted can be in the middle of that"))
+          (note-start)
+          (fact "fix: put what is to be done in a Ring or an AtomicInt, and do it elsewhere")
+          (error-end))))
+
+  ; Threads begin at event e, and they allocate.
+  (sig check-alloc (Fn [Int] Unit))
+  (defn check-alloc [e]
+    (let [bytes (make-type ty-ptr t-byte) alloc (find-hook "alloc" t-int bytes) dealloc (find-hook "dealloc" bytes t-unit)
+          s (cond (and (>= alloc 0) (= (Pointer.get ns-concurrent alloc) 0)) alloc
+                  (and (>= dealloc 0) (= (Pointer.get ns-concurrent dealloc) 0)) dealloc
+                  -1)]
+      (when (>= s 0)
+        (do (race-begin (Pointer.get event-node e))
+            (emit "not known to be safe on several threads: ") (emit-sym s)
+            (note-form place-node)
+            (fact "arrays and closures ask it for memory, on every thread")
+            (fact "fix: say (concurrent ") (emit-sym s) (emit "), if several threads can call it at once")
+            (error-end)))))
+
+  ; Function s, called at event e, writes to what it gets in g.
+  (sig check-own (Fn [Int Int Int] Unit))
+  (defn check-own [e g s]
+    (let [set (bit-and (Pointer.get goes-reach g) now-shared)] (when (/= set 0) (die-write e set s))))
+
+  ; What event e splits, a, is also in b.
+  (sig die-parts (Fn [Int Int Int Bool] Unit))
+  (defn die-parts [e a b captured]
+    (let [n (Pointer.get event-node e) x (Pointer.get goes-node b)]
+      (do (race-begin n)
+          (emit "data race: what is split here is used in another way too")
+          (note-form place-node)
+          (fact "split: ") (emit-form (Pointer.get goes-node a) part-room)
+          (fact (if captured "captured by the fn: " "used too: ")) (emit-form x part-room)
+          (fact "fix: let the fn use only the part that it gets. Of a struct, take the field that it reads out before: (let [ys (Name.ys &x)] ...)")
+          (error-end))))
+
+  ; What goes into g at event e holds something that no other thread can have. `away` is `for-good` if it does not come back.
+  (sig check-crossing (Fn [Int Int Int] Unit))
+  (defn check-crossing [e g away]
+    (let [t (uncrossed g away)]
+      (when (/= t -1) (die-crossing e t false))))
+
+  ; The same for what a fn gives back, of type t.
+  (sig check-given-back (Fn [Int Int Int] Unit))
+  (defn check-given-back [e t away]
+    (do (set! cross-walk (+ cross-walk 1))
+        (set! cross-name -1)
+        (let [u (find-uncrossed t away)] (when (/= u -1) (die-crossing e u true)))))
+
+  (sig die-crossing (Fn [Int Int Bool] Unit))
+  (defn die-crossing [e t back]
+    (do (race-begin (Pointer.get event-node e))
+        (emit "cannot go to another thread: ") (emit-term t)
+        (note-form place-node)
+        (cond (/= cross-name -1) (do (fact "it is in ") (emit-sym cross-name) (emit ", which the fn captured"))
+              back (fact "it is in what the fn gives")
+              ())
+        (cond (= (ty-kind t) ty-ptr)
+              (do (fact "nobody knows who else uses what it points to")
+                  (fact "fix: put it in a type of a sealed module that takes care of that, and say (concurrent NAME) of the type"))
+              (is-ref t)
+              (do (fact "what it refers to can end before that thread does")
+                  (fact "fix: move the value itself, or a copy: @. Or use lanes, that end before it"))
+              (do (fact "it has a drop function, and that can count on being on one thread")
+                  (fact "fix: say (concurrent ") (emit-sym (ty-arg t)) (emit "), if it does not")))
+        (error-end)))
+
+  ; Function s, called at event e, puts what is in g away, on this thread. A reference in a type is refused where that happens: Gen.check-moved. So
+  ; this is about what a function captured. If the value borrows from nothing, that is no reference.
+  (sig check-held (Fn [Int Int Int] Unit))
+  (defn check-held [e g s]
+    (let [free (and (> (Pointer.get goes-lo g) (Pointer.get goes-hi g)) (= (bit-or (Pointer.get goes-reach g) (Pointer.get goes-inside g)) 0))
+          t (if free -1 (uncrossed g to-stay))]
+      (when (/= t -1)
+        (do (race-begin (Pointer.get event-node e))
+            (emit "a function that captured a reference cannot stay here: ") (emit-term t)
+            (note-form place-node)
+            (when (/= cross-name -1) (do (fact "it is in ") (emit-sym cross-name) (emit ", which the fn captured")))
+            (fact "") (emit-sym s) (emit " keeps the fn, and what it refers to can end before that")
+            (fact "fix: capture the value itself, or a copy: @")
+            (error-end)))))
+
+  ; The function here gives a reference into its inputs in `set`, and nobody can tell from its type.
+  (sig die-hides (Fn [Int Int] Unit))
+  (defn die-hides [e set]
+    (let [n (Pointer.get event-node e) i 0 b now-body]
+      (do (while (= (bit-and set (bit-or (input-bit i at-place) (input-bit i at-target))) 0) (set! i (+ i 1)))
+          (race-begin n)
+          (emit "the type of this function hides that the result points into ") (emit-sym (Pointer.get input-sym (+ (Pointer.get body-input b) i)))
+          (note-form place-node)
+          (fact "whoever calls it would think that the two have nothing to do with each other")
+          (fact "fix: let it take a fn, and call that with the reference")
+          (error-end))))
+
+  (sig die-result (Fn [Int Int Int] Unit))
+  (defn die-result [e s t]
+    (do (race-begin (Pointer.get event-node e))
+        (emit "what this fn gives can hold a reference: ") (emit-term t)
+        (note-form place-node)
+        (fact "") (emit-sym s) (emit " lends the fn something, and that has to stay there")
+        (fact "fix: give a copy: @")
+        (error-end))))

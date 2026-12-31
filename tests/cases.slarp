@@ -39,6 +39,15 @@
 (defn deep-template []
   (join &[(str "(defndynamic f [] `") (repeat "&" 500) (str "%(f))\n(defmacro m [] (f))\n(defn main [] (m))")]))
 
+; What the back end says of a compute shader, that front of it is fine. The shader has groups of `size`, and is made for `format`.
+(sig shader-check (Fn [(Ptr Byte) (Ptr Byte) (Ptr Byte) (Ptr Byte) (Ptr Byte)] Check))
+(defn shader-check [name body size format expected]
+  (let [words (str "./slarp com % -o build/bad --gpu " format)]
+    (Check.init (str name) words
+                (str "(deftype All [n Int xs (Ptr Int)]) (def s (static Int 4096)) (def large (static Int 4097)) (sig f (Fn [(Ptr All)] Unit)) (defn f [a] " body
+                     ") (defn main [] (do (Shader.compute f " size ") 0))")
+                (if (cstr= expected "") (str "exit 0\n") (str "slarp: a shader cannot be made of f: " expected "\nexit 1\n")) both)))
+
 ; What does not fit in errors.md: too large, or about more than the program.
 (defn special-checks [checks]
   (let [large "x.slarp:1: error: type too large\nexit 1\n"
@@ -73,7 +82,13 @@
                (str "(defndynamic g [n x] (if (= n 0) x (g (- n 1) (list x x))))
 (defmacro m [] (if (= (g 64 0) (g 64 0)) 7 9))
 (defn main [] (m))")
-               "slarp: input too large, a compiler table is full\nexit 1\n")
+               "slarp: input too large, a compiler table is full, with room for 10000000\nexit 1\n")
+        ; Who made too many nodes: a macro that doubles what it gets, and not the one that only passes it on.
+        (check "too many nodes from a macro" "./slarp ir"
+               (join &[(str "(defmacro same [x] x)\n(defmacro twice [x] `(+ %x %x))\n(defn main [] (same ") (repeat "(twice " 24) (str "1") (repeat ")" 24) (str "))")])
+               "slarp: too many nodes in this program, the limit is 1500000: the source has 77, and macro twice made the most, 1499874\nexit 1\n")
+        (check "too many nodes in the source" "./slarp ir" (repeat "1 " 1500000)
+               "slarp: too many nodes in this program, the limit is 1500000: the source alone has more\nexit 1\n")
         ; Modules and macros are gone before any code is made: the same IR as
         ; the program without them.
         (Check.init (str "modules and macros cost nothing") (str "./slarp ir")
@@ -110,6 +125,31 @@ exit 0
         ; For another machine. That such a program works is for ./nob.slarp os-test.
         (check "a target that is not there" "./slarp com % --target toaster" (str "(defn main [] 0)")
                "slarp: the targets are macos, macos-x64, macos-universal, linux, linux-x64, windows-x64, slarpos, pi4 and wasm, not toaster\nexit 1\n")
+        (check "shaders that are not there" "./slarp com % --gpu toaster" (str "(defn main [] 0)")
+               "slarp: --gpu is spirv, metal, v3d or none, not toaster\nexit 1\n")
+        (check "a file of shaders without one" "./slarp shaders % --gpu spirv -o build" (str "(defn main [] 0)")
+               "slarp: there are no shaders in x.slarp\nexit 1\n")
+        (shader-check "a group with all the memory that it can have" "(Pointer.set! s (.n a) 1)" "1 1 1" "spirv" "")
+        (shader-check "a group with too much memory" "(Pointer.set! large (.n a) 1)" "1 1 1" "metal" "a group has at most 32768 bytes of memory")
+        (shader-check "a group that a V3D can have" "(Pointer.set! s 0 1)" "16 16 1" "v3d" "")
+        (shader-check "a group that is too large for a V3D" "(Pointer.set! s 0 1)" "16 16 2" "v3d" "a group on a V3D has at most 256 members")
+        (shader-check "a group that is too large for a V3D only" "(Pointer.set! s 0 1)" "16 16 2" "spirv" "")
+        (shader-check "a shader that changes its arguments" "(Pointer.set! (Pointer.at Int (Pointer.address a)) 0 1)" "1 1 1" "metal" "it writes to what it was given")
+        ; An address of its group is no number that anyone else understands.
+        (shader-check "an address of a static that goes in memory" "(Pointer.set! (Pointer.at (Ptr Int) (Pointer.address (.xs a))) 0 s)" "1 1 1" "spirv"
+                      "the address of a local or a static would go in memory")
+        (shader-check "an address of a static or of other memory" "(let [p (if (> (.n a) 0) (Pointer.add s 1) (.xs a))] (Pointer.set! p 0 1))" "1 1 1" "metal"
+                      "one address here is of a local or a static on one way, and of other memory on another")
+        (shader-check "an address of a static on both ways" "(let [p (if (> (.n a) 0) (Pointer.add s 1) s)] (Pointer.set! p 0 1))" "1 1 1" "metal" "")
+        (shader-check "an address of a static or of nothing" "(let [p (if (> (.n a) 0) s (Pointer.at Int 0))] (Pointer.set! p 0 1))" "1 1 1" "metal" "")
+        (shader-check "an address of a static beside another" "(when (= (Pointer.address s) (Pointer.address (.xs a))) (Pointer.set! s 0 1))" "1 1 1" "spirv"
+                      "it compares the address of a local or a static with something else")
+        (shader-check "two addresses of one static" "(when (= (Pointer.address (Pointer.add s (.n a))) (Pointer.address s)) (Pointer.set! s 0 1))" "1 1 1" "spirv" "")
+        (check "an instruction for shaders with other types" "./slarp com % -o build/bad"
+               (str "(sig half (Fn [Float64] Float64)) (defn half [x] x) (on-gpu half \"sqrt\") (sig f (Fn [(Ptr Int)] Unit)) (defn f [a] ()) (defn main [] (do (Shader.compute f 1 1 1) 0))")
+               "slarp: on-gpu names an instruction for shaders that is for other types: gpu @\"slarp.half\" \"sqrt\" -:-\nexit 1\n")
+        (check "an instruction for shaders with its types" "./slarp com % -o build/bad"
+               (str "(sig half (Fn [Float32] Float32)) (defn half [x] x) (on-gpu half \"sqrt\") (sig f (Fn [(Ptr Int)] Unit)) (defn f [a] ()) (defn main [] (do (Shader.compute f 1 1 1) 0))") "exit 0\n")
         (check "a library where there are none" "./slarp com % -o build/bad --library --target pi4" (str "(defn f [] 0) (export f)")
                "slarp: there are no shared libraries for pi4\nexit 1\n")
         (check "a library with nothing in it" "./slarp com % -o build/bad --library --target macos-universal" (str "(defn main [] 0)")
@@ -163,6 +203,9 @@ exit 0
         (check "names that nothing defines" "./slarp com % -o build/bad --target pi4"
                (str "(register a (Fn [] Int)) (register b (Fn [Int] Int)) (register c (Fn [] Int)) (asm \"b start\") (defn start [] (b (a))) (export start)")
                "slarp: nothing here defines this: a, b\nexit 1\n")
+        (check "a function that is too large" "./slarp com % -o build/bad"
+               (join &[(str "(def x 0) (defn long [] (do ") (repeat "(set! x (+ x 1))" 60000) (str ")) (defn main [] (do (long) x))")])
+               "slarp: this function is too large, split it in two: long\nexit 1\n")
         (check "a program without main" "./slarp com % -o build/bad" (str "(defn f [] 0)") "slarp: this program has no main\nexit 1\n")
         (check "assembler at the top level is for a script too" (if (is-x64) "./slarp tests/include/assembler-x64.slarp" "./slarp tests/include/assembler.slarp") (str "") "42\nexit 0\n")
         (Check.init (str "assembler at the top level") (str "./slarp ir")

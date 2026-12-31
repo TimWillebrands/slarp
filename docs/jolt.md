@@ -95,6 +95,16 @@ Take the name from `joltc.h`. `JPH_BodyInterface_GetPosition` is `Jolt.BodyInter
 A `BoxShape` is a `Shape`, but its pointer has another type. `(Jolt.as Jolt.Shape box)` is the cast.
 Nothing checks that the cast is right.
 
+## Operators
+
+| What | How |
+| --- | --- |
+| `Vec3`, `Vec4` | `+`, `-`, `*` and `/` of two, and of one and a `Float32` in either order: `(+ place (* speed step))` |
+| `Quat` | `(* a b)` turns by `b` first and then by `a`. `(* q v)` turns a `Vec3`, and `(* q k)` is for a `Float32` |
+| `Mat4` | `(* a b)` does `b` first. `(* m v)` moves a `Vec3` |
+
+Those of vectors do not call Jolt. To move 100,000 points a step took 0.2 ms on an M4 Pro, and 3.8 ms with functions such as `Vec3.Add`.
+
 ## Who frees what
 
 These are trusted bindings: Slarp frees nothing of Jolt, and does not notice if you use something after you destroyed it.
@@ -114,5 +124,6 @@ Give that to `ContactListener.SetProcs`, which copies it.
 Jolt has one such table for each type of listener or filter, and not one for each listener. A second `SetProcs` also changes the
 listeners that you have, so call it between steps. To tell listeners apart, give each `Create` a different pointer: every callback gets it as its first argument.
 
-A contact listener runs on the threads of the job system, more than one at a time. Avoid allocation and unsynchronised
-shared state there. `jolt/test.slarp` has a contact listener, a collector and a debug renderer.
+A contact listener runs on the threads of the job system, more than one at a time. Say `(concurrent (entry touched))`
+of such a function: then the compiler refuses [a data race](concurrency.md#what-the-compiler-believes) in it. What such a function writes to for one call, such as
+the `ContactSettings`, it takes as a `(Ptr ...)` and not as a `(Ref ...)`. Avoid allocation there. `jolt/test.slarp` has a contact listener, a collector and a debug renderer.

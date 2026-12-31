@@ -92,4 +92,7 @@ function then stopped halfway, and dropped nothing. So after a trap, or an `exit
 - [`asm`](memory.md#instructions) only knows `memory.grow`, with which `malloc` gets more memory.
 - A function has one type. If two parts of a program register it with different numbers of values, or with a float in one and an integer in the other,
   [that is an error](errors.md#without-a-line) here.
-- There are no threads. [Vectors](vectors.md) work, but a module that uses them needs an engine that supports them.
+- There is one thread. [Lanes](concurrency.md) work and give the same answers, one part after the other. `Thread.spawn` runs its `fn` before it returns, and
+  what has to wait for another thread stops the module. [Vectors](vectors.md) work, but a module that uses them needs an engine that supports them.
+- A [shader](gpu.md) runs on the processor, also in a browser with WebGPU. `Gpu.run!` starts one. `gpu.slarp` adds imports such as `env.dlopen`, but `Gpu.run!` calls none of them,
+  so any function will do.

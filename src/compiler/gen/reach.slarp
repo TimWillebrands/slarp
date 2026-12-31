@@ -1,0 +1,461 @@
+; What the check for data races has to know of every function and every fn: what it writes, what it calls, and which
+; of that comes from outside. It is noted while the code is made, and Races walks over it when the program has been read.
+;
+; Nothing is noted in a program that has no lanes and no threads.
+(defmodule Gen.Reach
+  (use Tables Output Diagnostics Nodes Types Infer.Terms Expand.State Broken Ownership Drops Lifetimes Closures Instances)
+  (private for-atomics settled inside-of note add-reach pointer-walk pointer-seen find-pointer can-have-pointer or-function find-naked is-naked unsaid max-bodies input-room)
+
+  ; A body has inputs: what an fn captured, and then the parameters. They are the first locals, so an input has the
+  ; number of its local. What a value can reach is a set of bits:
+  ;
+  ;   0            memory of the whole program, or memory that nobody knows
+  ;   1 + 3 * i    the place of input i itself. Only a capture has one that others can see
+  ;   2 + 3 * i    what input i points to
+  ;   3 + 3 * i    what is inside that, at whatever depth
+  ;
+  ; What this body made itself is in none of them. After 20 inputs the rest share the last bits.
+  (def of-program 1)
+  (def input-room 20)
+  (def at-place 0)
+  (def at-target 1)
+  (def at-inside 2)
+  (sig input-bit (Fn [Int Int] Int))
+  (defn input-bit [i part] (bit-shift-left 1 (+ (+ 1 part) (* 3 (if (< i input-room) i (- input-room 1))))))
+
+  ; One more bit is for a static that is (concurrent ...). In the body that names it, an atomic can write there. Everywhere else, and for every
+  ; other write, it is memory of the program: `settled` makes it that.
+  (sig for-atomics (Fn [] Int))
+  (defn for-atomics [] (bit-shift-left 1 61))
+  (sig settled (Fn [Int] Int))
+  (defn settled [set] (if (= (bit-and set (for-atomics)) 0) set (bit-or (bit-xor set (for-atomics)) of-program)))
+
+  ; Which function a value is, if that is known: 0 if not. Else 4 times a number, plus one of these.
+  (def is-lambda 1)   ; its lambda-name
+  (def is-function 2) ; its symbol
+  (def is-instance 3) ; its instance
+  (def is-input 4)    ; the input it came in with
+
+  (def noting false) ; in the body of a function, in a program with lanes or threads
+
+  ; ---------------------------------------------------------- what values can reach
+
+  ; Is there a raw pointer in a value of type t, not counting what that points to? Of a function that is not known, and
+  ; the answer is or-function.
+  (def pointer-walk 0)
+  (def or-function false)
+  (by-type pointer-seen Int)
+  (sig find-pointer (Fn [Int] Bool))
+  (defn find-pointer [t]
+    (cond (= (Pointer.get pointer-seen t) pointer-walk) false
+          (= (ty-kind t) ty-ptr) true
+          (= (ty-kind t) ty-fn) or-function
+          (or (= (ty-kind t) ty-array) (is-ref t))
+          (do (Pointer.set! pointer-seen t pointer-walk) (find-pointer (ty-arg t)))
+          (is-data t)
+          (let [f (Pointer.get type-field t) end (+ f (Pointer.get type-fields t))]
+            (do (Pointer.set! pointer-seen t pointer-walk)
+                (while (and (< f end) (not (find-pointer (Pointer.get field-type f)))) (set! f (+ f 1)))
+                (< f end)))
+          false))
+  (sig has-pointer (Fn [Int] Bool))
+  (defn has-pointer [t] (do (set! pointer-walk (+ pointer-walk 1)) (set! or-function false) (find-pointer t)))
+  (sig can-have-pointer (Fn [Int] Bool))
+  (defn can-have-pointer [t] (do (set! pointer-walk (+ pointer-walk 1)) (set! or-function true) (find-pointer t)))
+
+  ; Is there a reference, a raw pointer or a function in a value of type t? What is in a type for several threads, such as a
+  ; Channel, does not count: only its own module gets to that.
+  (sig find-naked (Fn [Int] Bool))
+  (defn find-naked [t]
+    (cond (= (Pointer.get pointer-seen t) pointer-walk) false
+          (or (is-pointing t) (= (ty-kind t) ty-fn)) true
+          (= (ty-kind t) ty-array) (do (Pointer.set! pointer-seen t pointer-walk) (find-naked (ty-arg t)))
+          (and (is-data t) (= (Pointer.get ns-concurrent (ty-arg t)) 0))
+          (let [f (Pointer.get type-field t) end (+ f (Pointer.get type-fields t))]
+            (do (Pointer.set! pointer-seen t pointer-walk)
+                (while (and (< f end) (not (find-naked (Pointer.get field-type f)))) (set! f (+ f 1)))
+                (< f end)))
+          false))
+  (sig is-naked (Fn [Int] Bool))
+  (defn is-naked [t] (do (set! pointer-walk (+ pointer-walk 1)) (find-naked t)))
+
+  ; Can a value of type t lead to memory that is not its own? 0: not looked up yet, 1: no, 2: yes.
+  (by-type type-leads Int)
+  (sig leads-away (Fn [Int] Bool))
+  (defn leads-away [t]
+    (do (when (= (Pointer.get type-leads t) 0)
+          (Pointer.set! type-leads t (if (or (borrows t) (has-pointer t)) 2 1)))
+        (= (Pointer.get type-leads t) 2)))
+
+  (sig is-pointing (Fn [Int] Bool))
+  (defn is-pointing [t] (or (is-ref t) (= (ty-kind t) ty-ptr)))
+
+  ; v can reach these too: what it points to, and what is inside that. A value that is no pointer has one set for both.
+  (sig add-reach (Fn [Int Int Int] Unit))
+  (defn add-reach [v to inside]
+    (if (is-pointing (type-of v))
+      (do (Pointer.set! val-reach v (bit-or (Pointer.get val-reach v) to))
+          (Pointer.set! val-inside v (bit-or (Pointer.get val-inside v) inside)))
+      (Pointer.set! val-reach v (bit-or (Pointer.get val-reach v) (bit-or to inside)))))
+  (sig widen-reach (Fn [Int Int Int] Unit))
+  (defn widen-reach [v to inside]
+    (when (and noting (leads-away (type-of v))) (add-reach v to inside)))
+
+  ; v points where `from` does, or into the same value.
+  (sig reach-as (Fn [Int Int] Unit))
+  (defn reach-as [v from]
+    (when noting
+      (do (widen-reach v (Pointer.get val-reach from) (Pointer.get val-inside from))
+          (Pointer.set! val-part v (Pointer.get val-part from)))))
+
+  ; v points to field f of what it pointed to until now. Two fields of one struct are never in the same place, unless
+  ; there is such a struct in one of them: see Races.apart-by-field. Only the first field on the way counts.
+  (def part-of 100000) ; a part is the type of the struct times this, plus the field, plus 1
+  (sig reach-field (Fn [Int Int Int] Unit))
+  (defn reach-field [v t f] (when (and noting (= (Pointer.get val-part v) 0)) (Pointer.set! val-part v (+ (* t part-of) (+ f 1)))))
+
+  ; What comes out of a type for several threads, by one of its own functions, points to nothing in there: no reference can go in,
+  ; and what a pointer in it is about does not come out. `coming-out` holds while such a result is noted.
+  (def coming-out false)
+  (sig comes-out (Fn [Int Int Int] Bool))
+  (defn comes-out [s ret x]
+    (let [t (if (is-ref x) (ty-arg x) x)]
+      (and (and noting (and (is-data t) (/= (Pointer.get ns-concurrent (ty-arg t)) 0)))
+           (and (/= (bit-and (Pointer.get ns-concurrent s) as-shared) 0) (not (or (has-pointer ret) (holds-reference ret)))))))
+
+  ; v came out of what x points to. Nobody knows what a raw pointer in there is about. The address in a pointer is only a number, also
+  ; where it goes straight into a call: (alloc (Pointer.address end)) gives memory of its own.
+  (sig reach-inside (Fn [Int Int] Unit))
+  (defn reach-inside [v x]
+    (when (and noting (and (not coming-out) (leads-away (type-of x))))
+      (let [t (type-of x) raw (and (has-pointer (type-of v)) (can-have-pointer (if (is-pointing t) (ty-arg t) t)))
+            in (bit-or (Pointer.get val-inside x) (if raw of-program 0))]
+        (widen-reach v in in))))
+
+  ; v may hold x, or a part of it.
+  (sig reach-value (Fn [Int Int] Unit))
+  (defn reach-value [v x]
+    (when (and noting (and (not coming-out) (leads-away (type-of x))))
+      (widen-reach v (Pointer.get val-reach x) (bit-or (Pointer.get val-reach x) (Pointer.get val-inside x)))))
+
+  ; v can be any address.
+  (sig reach-anything (Fn [Int] Unit))
+  (defn reach-anything [v] (widen-reach v of-program of-program))
+
+  ; v is the address of static s.
+  (sig reach-static (Fn [Int Int] Unit))
+  (defn reach-static [v s] (if (= (Pointer.get ns-concurrent s) 0) (reach-anything v) (widen-reach v (for-atomics) of-program)))
+
+  ; v is the address in p, for a Pointer.at around it. A number that goes anywhere else is only a number.
+  (sig reach-address (Fn [Int Int] Unit))
+  (defn reach-address [v p]
+    (when noting
+      (do (Pointer.set! val-reach v (Pointer.get val-reach p))
+          (Pointer.set! val-inside v (Pointer.get val-inside p))
+          (Pointer.set! val-part v (Pointer.get val-part p)))))
+
+  ; v is function `code`.
+  (sig is-code (Fn [Int Int] Unit))
+  (defn is-code [v code] (when noting (Pointer.set! val-code v code)))
+
+  ; v is x or y, whichever branch it was.
+  (sig is-either (Fn [Int Int Int] Unit))
+  (defn is-either [v x y]
+    (when noting
+      (do (is-code v (if (= (Pointer.get val-code x) (Pointer.get val-code y)) (Pointer.get val-code x) 0))
+          (Pointer.set! val-part v (if (= (Pointer.get val-part x) (Pointer.get val-part y)) (Pointer.get val-part x) 0)))))
+
+  ; ---------------------------------------------------------- locals
+
+  (def no-code -1) ; a local that has no value yet
+
+  (sig new-local (Fn [Int] Unit))
+  (defn new-local [e]
+    (do (Pointer.set! env-reach e 0) (Pointer.set! env-inside e 0) (Pointer.set! env-code e no-code) (Pointer.set! env-part e 0)))
+
+  ; Local e may now hold v, see widen-local.
+  (sig widen-local-reach (Fn [Int Int] Unit))
+  (defn widen-local-reach [e v]
+    (when noting
+      (let [first (= (Pointer.get env-code e) no-code)]
+        (do (Pointer.set! env-reach e (bit-or (Pointer.get env-reach e) (Pointer.get val-reach v)))
+            (Pointer.set! env-inside e (bit-or (Pointer.get env-inside e) (Pointer.get val-inside v)))
+            (cond first (do (Pointer.set! env-code e (Pointer.get val-code v)) (Pointer.set! env-part e (Pointer.get val-part v)))
+                  (do (when (/= (Pointer.get env-code e) (Pointer.get val-code v)) (Pointer.set! env-code e 0))
+                      (when (/= (Pointer.get env-part e) (Pointer.get val-part v)) (Pointer.set! env-part e 0))))))))
+
+  (sig code-of-local (Fn [Int] Int))
+  (defn code-of-local [e] (if (= (Pointer.get env-code e) no-code) 0 (Pointer.get env-code e)))
+
+  ; v is the value of local e.
+  (sig reach-local (Fn [Int Int] Unit))
+  (defn reach-local [v e]
+    (when noting
+      (do (widen-reach v (Pointer.get env-reach e) (Pointer.get env-inside e))
+          (Pointer.set! val-part v (Pointer.get env-part e))
+          (is-code v (code-of-local e)))))
+
+  ; v is a reference to local e.
+  (sig reach-place (Fn [Int Int] Unit))
+  (defn reach-place [v e]
+    (when noting
+      (do (add-reach v (if (< e capture-count) (input-bit e at-place) 0) (Pointer.get env-reach e))
+          (is-code v (code-of-local e)))))
+
+  ; What a loop can still change in the locals, as borrow-sum: it only grows.
+  (sig reach-sum (Fn [] Int))
+  (defn reach-sum []
+    (let [e 0 sum 0]
+      (do (when noting
+            (while (< e env-count)
+              (do (set! sum (+ sum (+ (+ (count-bits (Pointer.get env-reach e)) (count-bits (Pointer.get env-inside e)))
+                                      (+ (if (= (Pointer.get env-code e) 0) 1 0) (if (= (Pointer.get env-part e) 0) 1 0)))))
+                  (set! e (+ e 1)))))
+          sum)))
+  (sig count-bits (Fn [Int] Int))
+  (defn count-bits [bits]
+    (let [set bits n 0] (do (while (/= set 0) (do (set! set (bit-and set (- set 1))) (set! n (+ n 1)))) n)))
+
+  ; ---------------------------------------------------------- bodies
+
+  ; Body 0 is none.
+  (def max-bodies 60000)
+  (def body-count 1)
+  (def body-node (static Int 60000))    ; the defn, or the fn
+  (def body-sym (static Int 60000))     ; of a defn, or -1
+  (def body-form (static Int 60000))    ; at-form there
+  (def body-inst (static Int 60000))    ; cur-inst there
+  (def body-code (static Int 60000))    ; what a value that is this function has as its code
+  (def body-type (static Int 60000))
+  (def body-event (static Int 60000))   ; its events, from this one up to the first of the next body
+  (def body-input (static Int 60000))   ; its inputs, the same
+  (def body-caps (static Int 60000))    ; how many of those are captures
+  (def body-inputs (static Int 60000))
+  (by-name sym-body Int)     ; by symbol, instance and lambda-name
+  (by-name inst-body Int)
+  (def lambda-body (static Int 60000))
+  (def max-inputs 300000)
+  (def input-count 0)
+  (def input-sym (static Int 300000))
+  (def input-type (static Int 300000))
+
+  (sig begin-body (Fn [Int Int Int Int] Unit))
+  (defn begin-body [node s code t]
+    (when watching
+      (let [b body-count k (/ code 4) kind (mod code 4)]
+        (do (check-room (+ b 1) max-bodies)
+            (check-room k (cond (= kind is-lambda) max-bodies (= kind is-function) max-syms max-insts))
+            (set! body-count (+ b 1))
+            (set! noting true)
+            (Pointer.set! body-node b node)
+            (Pointer.set! body-sym b s)
+            (Pointer.set! body-form b at-form)
+            (Pointer.set! body-inst b cur-inst)
+            (Pointer.set! body-code b code)
+            (Pointer.set! body-type b t)
+            (Pointer.set! body-event b event-count)
+            (Pointer.set! body-input b input-count)
+            (Pointer.set! body-caps b 0)
+            (Pointer.set! body-inputs b 0)
+            (Pointer.set! (cond (= kind is-lambda) lambda-body (= kind is-function) sym-body inst-body) k b)))))
+
+  ; The next input is called s, and has type t. Its number.
+  (sig add-input (Fn [Int Int] Int))
+  (defn add-input [s t]
+    (let [b (- body-count 1) i (Pointer.get body-inputs b)]
+      (do (check-room input-count max-inputs)
+          (Pointer.set! input-sym input-count s)
+          (Pointer.set! input-type input-count t)
+          (set! input-count (+ input-count 1))
+          (Pointer.set! body-inputs b (+ i 1))
+          i)))
+
+  ; What is inside what input i of type t points to. That is nothing, if there is a reference to what leads nowhere.
+  (sig inside-of (Fn [Int Int] Int))
+  (defn inside-of [i t] (if (and (is-ref t) (not (leads-away (ty-arg t)))) 0 (input-bit i at-inside)))
+
+  ; Value v is the parameter s that comes next.
+  (sig note-param (Fn [Int Int] Unit))
+  (defn note-param [s v]
+    (when noting
+      (let [i (add-input s (type-of v))]
+        (do (widen-reach v (input-bit i at-target) (inside-of i (type-of v)))
+            (is-code v (* 4 (+ i 1)))))))
+
+  ; Local e is the capture that comes next.
+  (sig note-captured-local (Fn [Int] Unit))
+  (defn note-captured-local [e]
+    (when noting
+      (let [t (Pointer.get env-type e) i (add-input (Pointer.get env-sym e) t) to (input-bit i at-target) in (inside-of i t)]
+        (do (Pointer.set! body-caps (- body-count 1) (+ i 1))
+            (when (leads-away t)
+              (do (Pointer.set! env-reach e (if (is-pointing t) to (bit-or to in)))
+                  (when (is-pointing t) (Pointer.set! env-inside e in))))
+            (Pointer.set! env-code e (* 4 (+ i 1)))))))
+
+  ; Which inputs can v, which the body gives, point into while its type says that it cannot? Pointer.ref can do that. Whoever calls
+  ; this only looks at the types: see absorb-argument. What a closure owns never comes out at all. An address is only a number for whoever
+  ; gets it, so that hides nothing.
+  (sig unsaid (Fn [Int] Int))
+  (defn unsaid [v]
+    (let [t (type-of v) b (- body-count 1) all (bit-or (Pointer.get val-reach v) (Pointer.get val-inside v)) i 0 set 0]
+      (do (when (and (leads-away t) (not (has-pointer t)))
+            (while (< i (Pointer.get body-inputs b))
+              (let [x (Pointer.get input-type (+ (Pointer.get body-input b) i))
+                    bit (cond (< i (Pointer.get body-caps b)) (input-bit i at-place)
+                              (and (is-ref x) (not (points-into t (ty-arg x)))) (input-bit i at-target)
+                              0)]
+                (do (set! set (bit-or set (bit-and all bit))) (set! i (+ i 1))))))
+          set)))
+
+  ; The body is complete and gives v, or 0 for nothing.
+  (sig end-body (Fn [Int] Unit))
+  (defn end-body [v]
+    (when noting
+      (let [n (Pointer.get body-node (- body-count 1)) hidden (if (= v 0) 0 (unsaid v))]
+        (do (when (and (/= (bit-and (settled (bit-or (Pointer.get val-reach v) (Pointer.get val-inside v))) of-program) 0) (is-naked (type-of v)))
+              (note ev-gives n 0 0))
+            (when (/= hidden 0) (note ev-hides n hidden 0))
+            (set! noting false)))))
+
+  ; ---------------------------------------------------------- events
+
+  (def ev-write 1)  ; a: what is written to can be any of these
+  (def ev-set 2)    ; a: symbol of a def
+  (def ev-read 3)   ; the same
+  (def ev-static 4) ; a: symbol
+  (def ev-call 5)   ; a: symbol, b: instance or 0
+  (def ev-value 6)  ; the call of a value, which is the first of what goes in
+  (def ev-made 7)   ; a: lambda-name. What goes in are the captures
+  (def ev-raw 8)    ; asm or Pointer.call, or a pointer to an address that is only a number: then a is 1
+  (def ev-drop 9)   ; a: type, b: what values of that type can reach
+  (def ev-gives 10) ; the result can point to memory of the program, or to any
+  (def ev-named 11) ; a function as a value. a: symbol, b: instance or 0
+  (def ev-alloc 12)
+  (def ev-hides 14) ; the result can point to any of a, and its type does not say so
+  (def ev-out 13)   ; a: type. Memory from outside of this body, that has this in it, goes to a raw pointer or to C
+
+  (def max-events 400000)
+  (def event-count 0)
+  (def event-kind (static Int 400000))
+  (def event-node (static Int 400000))
+  (def event-a (static Int 400000))
+  (def event-b (static Int 400000))
+  (def event-goes (static Int 400000))  ; the first of what goes in, and how many
+  (def event-goes-count (static Int 400000))
+
+  (def max-goes 600000)
+  (def goes-count 0)
+  (def goes-reach (static Int 600000))
+  (def goes-inside (static Int 600000))
+  (def goes-code (static Int 600000))
+  (def goes-part (static Int 600000))
+  (def goes-type (static Int 600000))
+  (def goes-lo (static Int 600000))
+  (def goes-hi (static Int 600000))
+  (def goes-in-lo (static Int 600000))
+  (def goes-in-hi (static Int 600000))
+  (def goes-node (static Int 600000))
+
+  (sig note (Fn [Int Int Int Int] Unit))
+  (defn note [k n a b]
+    (when noting
+      (do (check-room event-count max-events)
+          (Pointer.set! event-kind event-count k)
+          (Pointer.set! event-node event-count n)
+          (Pointer.set! event-a event-count a)
+          (Pointer.set! event-b event-count b)
+          (Pointer.set! event-goes event-count goes-count)
+          (Pointer.set! event-goes-count event-count 0)
+          (set! event-count (+ event-count 1)))))
+
+  ; The waiting arguments from `base` on go into the last event.
+  (sig note-args (Fn [Int] Unit))
+  (defn note-args [base]
+    (when noting
+      (let [i base]
+        (do (check-room (+ goes-count (- arg-count base)) max-goes)
+            (Pointer.set! event-goes-count (- event-count 1) (- arg-count base))
+            (while (< i arg-count)
+              (let [v (Pointer.get arg-val i) g goes-count]
+                (do (Pointer.set! goes-reach g (settled (Pointer.get val-reach v)))
+                    (Pointer.set! goes-inside g (settled (Pointer.get val-inside v)))
+                    (Pointer.set! goes-code g (Pointer.get val-code v))
+                    (Pointer.set! goes-part g (Pointer.get val-part v))
+                    (Pointer.set! goes-type g (type-of v))
+                    (Pointer.set! goes-lo g (Pointer.get val-lo v))
+                    (Pointer.set! goes-hi g (Pointer.get val-hi v))
+                    (Pointer.set! goes-in-lo g (Pointer.get val-in-lo v))
+                    (Pointer.set! goes-in-hi g (Pointer.get val-in-hi v))
+                    (Pointer.set! goes-node g (Pointer.get arg-at i))
+                    (set! goes-count (+ g 1))
+                    (set! i (+ i 1)))))))))
+
+  ; Node n writes where p points.
+  (sig note-write (Fn [Int Int] Unit))
+  (defn note-write [n p]
+    (when (and noting (/= (Pointer.get val-reach p) 0)) (note ev-write n (settled (Pointer.get val-reach p)) 0)))
+  ; The same with an atomic.
+  (sig note-atomic (Fn [Int Int] Unit))
+  (defn note-atomic [n p]
+    (when (and noting (/= (Pointer.get val-reach p) (for-atomics))) (note-write n p)))
+
+  (sig note-global (Fn [Int Int Int] Unit))
+  (defn note-global [k n s] (note k n s 0))
+  (sig note-address (Fn [Int Int] Unit)) ; of a def
+  (defn note-address [n s] (note ev-read n s 1))
+
+  ; From reference r somebody can make a write that this does not see.
+  (sig note-out (Fn [Int Int] Unit))
+  (defn note-out [n r] (when (and noting (and (is-ref (type-of r)) (/= (Pointer.get val-reach r) 0))) (note ev-out n (ty-arg (type-of r)) 0)))
+
+  ; Node n calls function s of type t.
+  (sig note-call (Fn [Int Int Int Int] Unit))
+  (defn note-call [n s t base]
+    (when noting
+      (let [i (Pointer.get sym-fn s)]
+        (do (note ev-call n s (if (Pointer.get fn-generic i) (instance i t (line-of n)) 0))
+            (note-args base)
+            (when (= i 0) ; a C function
+              (let [k base] (while (< k arg-count) (do (note-out n (Pointer.get arg-val k)) (set! k (+ k 1))))))))))
+
+  (sig note-call-value (Fn [Int Int] Unit))
+  (defn note-call-value [n base] (when noting (do (note ev-value n 0 0) (note-args base))))
+
+  (sig note-made (Fn [Int Int Int] Unit))
+  (defn note-made [n name base] (when noting (do (note ev-made n name 0) (note-args base))))
+
+  (sig note-named (Fn [Int Int Int] Unit))
+  (defn note-named [n s k] (note ev-named n s k))
+
+  (sig note-raw (Fn [Int Int] Unit))
+  (defn note-raw [n a] (note ev-raw n a 0))
+
+  ; Once in every body is enough for these. Where that is, or -1.
+  (sig noted-at (Fn [Int Int] Int))
+  (defn noted-at [k a]
+    (let [i (- event-count 1) first (Pointer.get body-event (- body-count 1))]
+      (do (while (and (>= i first) (not (and (= (Pointer.get event-kind i) k) (= (Pointer.get event-a i) a)))) (set! i (- i 1)))
+          (if (>= i first) i -1))))
+
+  ; Does memory go back when a value of type t is dropped? Of a drop function that is believed, nobody knows.
+  (sig frees (Fn [Int] Bool))
+  (defn frees [t]
+    (if (is-data t)
+      (let [i (Pointer.get type-field t) end (+ i (Pointer.get type-fields t)) yes (and (has-drop t) (/= (Pointer.get ns-concurrent (ty-arg t)) 0))]
+        (do (while (and (not yes) (< i end)) (do (set! yes (frees (Pointer.get field-type i))) (set! i (+ i 1)))) yes))
+      (or (= (ty-kind t) ty-array) (= (ty-kind t) ty-fn))))
+
+  ; Whoever drops a value says here before that what it can reach.
+  (def drop-reach -1)
+  (sig note-drop (Fn [Int] Unit))
+  (defn note-drop [t]
+    (when noting
+      (do (when (or (or (/= (find-owned t a-drop) 0) (/= (find-owned t a-function) 0)) (and interrupting (frees t)))
+            (let [e (noted-at ev-drop t)]
+              (if (< e 0) (note ev-drop 0 t drop-reach) (Pointer.set! event-b e (bit-or (Pointer.get event-b e) drop-reach)))))
+          (set! drop-reach -1))))
+
+  (sig note-alloc (Fn [Int] Unit))
+  (defn note-alloc [n]
+    (when (and noting (< (noted-at ev-alloc 0) 0)) (note ev-alloc n 0 0))))

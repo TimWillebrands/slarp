@@ -1,18 +1,19 @@
-; Code for show: the text of a value, as the program would write it.
+; Code for show, the text of a value as the program would write it, and for str, that makes one text of several values.
 (defmodule Gen.Show
-  (use Tables Output Nodes Numbers Types Instructions Layout Expressions Vectors Helpers Expand.State Expand.Names Expand.Guard Ask)
+  (use Tables Output Nodes Numbers Types Instructions Layout Expressions Vectors Helpers Expand.State Expand.Names Expand.Guard Ask Reach)
   (private max-shows show-count show-type show-asked ask-show emit-show-byte is-closed
            emit-show-text emit-show-number emit-show-float emit-show-array emit-show-variant
-           emit-show-data emit-show-bool emit-show-vector emit-show-fn emit-show-names emit-show-support emit-float-support)
+           emit-show-data emit-show-bool emit-show-vector emit-show-fn emit-show-names emit-show-support emit-float-support
+           text-count gen-part gen-lent goes-on add-text)
 
   ; Every type t that is shown gets .show<t>, which takes a pointer to the value
   ; and one to an (Array Byte), and adds the text to that. It asks for those of
   ; the types inside t. None of it is there in a program that shows nothing.
 
-  (def max-shows 10000)
+  (def-most-types max-shows)
   (def show-count 0)
-  (def show-type (static Int 10000)) ; the types that are shown, in the order they were asked for
-  (def show-asked (static Bool 10000))
+  (by-type show-type Int) ; the types that are shown, in the order they were asked for
+  (by-type show-asked Bool)
 
   (sig ask-show (Fn [Int] Unit))
   (defn ask-show [t]
@@ -40,8 +41,95 @@
           (emit-store (emit-zero text) to)
           (cond (is-ref t) (emit-show v (ty-arg t) to)
                 (= t t-unit) (emit-show to t to) ; there is nothing to point at
-                (let [p (spill v)] (do (emit-show p t to) (emit-drop p t))))
+                (let [p (spill v)] (do (emit-show p t to) (set! drop-reach (bit-or (Pointer.get val-reach v) (Pointer.get val-inside v))) (emit-drop p t))))
           (emit-load to text))))
+
+  ; ------------------------------------------------------------ str
+
+  ; (str a b ...): the parts one after the other, in a new array. A C string, an (Array Byte) and a Byte are
+  ; text already. Any other part is as show writes it.
+
+  (def text-count 0)                         ; how many there are in the program
+  (by-node reads-text Bool)      ; by node: it is a part of one, and a C string
+
+  (sig gen-text (Fn [Int Int] Int))
+  (defn gen-text [n a]
+    (let [text (make-type ty-array t-byte) to (new-slot text) part a line (emit-const t-int (line-of n))]
+      (do (set! text-count (+ text-count 1))
+          (emit-store (emit-zero text) to)
+          (while (/= part 0) (do (gen-part n part to line) (set! part (next part))))
+          (emit-load to text))))
+
+  ; Add part a of n to the array at `to`. What owns memory is dropped after that, as nobody else has it. But not a
+  ; variable: that has to be lent, or it would be gone after this.
+  (sig gen-part (Fn [Int Int Int Int] Unit))
+  (defn gen-part [n a to line]
+    (let [v (gen a) t (type-of v)]
+      (if (not (managed t)) (gen-lent v a to line)
+        (let [p (spill v)]
+          (do (when (= (kind a) k-sym) (die-part n "str needs a reference, got " t a ty-ref))
+              (gen-lent (emit-retype p (make-type ty-ref t)) a to line)
+              (set! drop-reach (bit-or (Pointer.get val-reach v) (Pointer.get val-inside v)))
+              (emit-drop p t))))))
+
+  ; The same for v, which part a gave. There can be references to references.
+  (sig gen-lent (Fn [Int Int Int Int] Unit))
+  (defn gen-lent [given a to line]
+    (let [v given c-string (make-type ty-ptr t-byte) text (make-type ty-array t-byte)]
+      (do (while (and (is-ref (type-of v)) (goes-on (ty-arg (type-of v)))) (set! v (emit-load v (ty-arg (type-of v)))))
+          (let [t (type-of v)]
+            (cond (= t c-string)
+                  (do (Pointer.set! reads-text a true)
+                      (emit "  func.call @\".text.c\"(") (emit-val to) (emit ", ") (emit-val v) (emit ", ") (emit-val line)
+                      (emit ") : (ptr, ptr, i64) -> ()\n"))
+                  (= t t-byte) (add-text to (spill v) (emit-const t-int 1) line)
+                  (and (is-ref t) (= (ty-arg t) text))
+                  (let [array (emit-load v text)] (add-text to (emit-extract array 0 c-string) (emit-extract array 1 t-int) line))
+                  (is-ref t) (emit-show v (ty-arg t) to)
+                  (= t t-unit) (emit-show to t to)
+                  (emit-show (spill v) t to))))))
+
+  ; Is a t that something refers to looked at itself? Else the reference is enough.
+  (sig goes-on (Fn [Int] Bool))
+  (defn goes-on [t] (or (is-ref t) (or (= t t-byte) (= t (make-type ty-ptr t-byte)))))
+
+  (sig add-text (Fn [Int Int Int Int] Unit))
+  (defn add-text [to from len line]
+    (do (emit "  func.call @\".text\"(") (emit-val to) (emit ", ") (emit-val from) (emit ", ") (emit-val len) (emit ", ")
+        (emit-val line) (emit ") : (ptr, ptr, i64, i64) -> ()\n")))
+
+  ; These are only there in a program with a str.
+  (sig emit-text-functions (Fn [] Unit))
+  (defn emit-text-functions []
+    (when (> text-count 0)
+      (do (emit "func.func private @\".text\"(%to: ptr, %from: ptr, %len: i64, %line: i64)") (emit " {\n")
+          (emit "  %one = arith.constant 1 : i64
+  %a = load %to : ptr -> struct<(ptr, i64, i64)>
+  %b = func.call @\".append\"(%a, %from, %len, %one, %line) : (struct<(ptr, i64, i64)>, ptr, i64, i64, i64) -> struct<(ptr, i64, i64)>
+  store %b, %to : struct<(ptr, i64, i64)>, ptr
+  func.return
+}
+")
+          (emit "func.func private @\".text.c\"(%to: ptr, %from: ptr, %line: i64)") (emit " {\n")
+          (emit "  %zero = arith.constant 0 : i64
+  %one = arith.constant 1 : i64
+  %end = arith.constant 0 : i8
+  %len = scf.while (%i = %zero) : (i64) -> (i64) {
+    %p = getelementptr %from[%i] : (ptr, i64) -> ptr, i8
+    %c = load %p : ptr -> i8
+    %more = arith.cmpi ne, %c, %end : i8
+    scf.condition(%more) %i : i64
+  } do {
+  ^bb0(%i: i64):
+    %next = arith.addi %i, %one : i64
+    scf.yield %next : i64
+  }
+  func.call @\".text\"(%to, %from, %len, %line) : (ptr, ptr, i64, i64) -> ()
+  func.return
+}
+"))))
+
+  ; ------------------------------------------------------------ the functions of show
 
   ; The functions below write the body of a .show<t>: %v1 is the value, %v2 the text.
 

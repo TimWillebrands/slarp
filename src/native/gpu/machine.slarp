@@ -1,0 +1,509 @@
+; The instructions of one shader for a QPU, from a row that uses as many registers as it likes to the words that the chip reads.
+;
+; First each number gets one of the 64 registers of a thread, or an accumulator: one of four that an instruction can read for nothing,
+; but that is lost when the other thread gets its turn. What does not fit goes in memory. Then the instructions between two jumps are put in a new
+; order, with two of them in one word where that can be, and something useful in the places behind a jump or a switch that are always done.
+(defmodule Native.Machine
+  (use Text)
+  (use Graph)
+  (use Qpu)
+
+  (def most-instructions 60000)
+  ; An operand is a register to be, from 0 on, or a number of 32 bits: constant + those. Where something goes is a register, or -2 - one of
+  ; the places of Native.Qpu.
+  (def constant 0x10000000000)
+  (sig bits-of (Fn [Int] Int))
+  (defn bits-of [x] (bit-and x 0xffffffff))
+  (sig is-constant (Fn [Int] Bool))
+  (defn is-constant [x] (>= x constant))
+  (sig is-register (Fn [Int] Bool))
+  (defn is-register [x] (and (>= x 0) (< x constant)))
+
+  (column code Byte 120000)                  ; twice as many: the second half is for a new row, when something has to go in memory
+  (column to Int32 120000)
+  (column first Int 120000)
+  (column second Int 120000)
+  (column only-if Byte 120000)               ; 0 always, 1 for the lanes with flag A, 2 with B, 3 without A, 4 without B
+  (column flags Byte 120000)                 ; 1 A is whether it is 0, 2 below 0, 3 whether it did not fit. 4 and more: see `with-flag`
+  (column kind Byte 120000)                  ; of a number of the uniforms
+  (column about Int 120000)                  ; and which, or a place in the code
+  (column is-tight Byte 120000)              ; nothing can come before it: the one before it has to be there
+  (def start 0)
+  (def length 0)
+  (def registers 0)
+  (def places 0)
+  (def tight 0)                              ; more than 0 in something that has to stay together
+  (def is-first false)
+
+  ; ---- what the uniforms can be
+  (def a-number 0) (def an-argument 1) (def groups 2) (def scratch 3) (def shared 4) (def arguments 5) (def scratch-size 6) (def shared-size 7)
+
+  (sig new-register (Fn [] Int))
+  (defn new-register [] (do (check-function registers most-instructions) (set! registers (+ registers 1)) (- registers 1)))
+  (sig new-place (Fn [] Int))
+  (defn new-place [] (do (check-function places 30000) (set! places (+ places 1)) (- places 1)))
+
+  (sig append-one (Fn [Int Int Int Int Int Int Int Int] Unit))
+  (defn append-one [o t a b c f k x]
+    (let [i (+ start length)]
+      (do (check-function length most-instructions)
+          (set-code! i o) (set-to! i t) (set-first! i a) (set-second! i b) (set-only-if! i c) (set-flags! i f) (set-kind! i k) (set-about! i x)
+          (set-is-tight! i (if (and (> tight 0) (not is-first)) 1 0))
+          (set! is-first false)
+          (set! length (+ length 1)))))
+  (sig hold (Fn [] Unit))
+  (defn hold [] (do (when (= tight 0) (set! is-first true)) (set! tight (+ tight 1))))
+  (sig let-go (Fn [] Unit))
+  (defn let-go [] (set! tight (- tight 1)))
+
+  (sig from-uniform (Fn [Int Int Int] Unit))
+  (defn from-uniform [t k x] (append-one load-uniform t -1 -1 0 0 k x))
+  (sig in-register (Fn [Int] Int))           ; a number that goes in no instruction needs a register
+  (defn in-register [x] (let [t (new-register)] (do (from-uniform t a-number (bits-of x)) t)))
+  ; An instruction with a condition and flags. It can have one small number in it.
+  (sig put (Fn [Int Int Int Int Int Int] Unit))
+  (defn put [o t a b c f]
+    (let [n (operands o)
+          x (if (and (>= n 1) (all-of (is-constant a) (< (small (bits-of a)) 0))) (in-register a) a)
+          y (cond (< n 2) -1
+                  (and (is-constant b) (or (< (small (bits-of b)) 0) (all-of (is-constant x) (/= x b)))) (in-register b)
+                  b)]
+      (append-one o t (if (>= n 1) x -1) y c f 0 0)))
+  (sig move (Fn [Int Int] Unit))
+  (defn move [t a] (if (all-of (>= t 0) (is-constant a) (< (small (bits-of a)) 0)) (from-uniform t a-number (bits-of a)) (put mov t a -1 0 0)))
+  (sig into (Fn [Int Int Int] Int))          ; into a new register
+  (defn into [o a b] (let [t (new-register)] (do (put o t a b 0 0) t)))
+  (sig mark (Fn [Int] Unit))
+  (defn mark [l] (append-one label -1 -1 -1 0 0 0 l))
+  (sig jump-to (Fn [Int Int] Unit))
+  (defn jump-to [when-lanes l] (append-one branch -1 -1 -1 when-lanes 0 0 l))
+  (sig plain (Fn [Int] Unit))
+  (defn plain [o] (append-one o -1 -1 -1 0 0 0 0))
+
+  ; ---------------------------------------------------------------- registers
+
+  (column birth Int32 60000)                 ; the first and last instruction where register to be x has something
+  (column death Int32 60000)
+  (column home-of Int32 60000)               ; the one that it gets: 0 to 63, or 64 and more for an accumulator
+  (column slot-of Int32 60000)               ; or where it is in memory, from 0 on, or -1
+  (column stays Byte 60000)                  ; it cannot go in memory: it is only there to get something out of it
+  (column not-near Byte 60000)               ; it cannot be an accumulator
+  (column turns-before Int32 120000)         ; how many switches and places there are before an instruction
+  (column place-at Int32 30000)
+  (def spilled 0)                            ; how many slots of memory
+  (def scratch-base -1)                      ; the register with the address of slot 0 of this lane
+
+  (sig live (Fn [Int Int] Unit))
+  (defn live [x i]
+    (when (is-register x) (do (when (< (birth x) 0) (set-birth! x i)) (set-death! x i))))
+  (sig find-lives (Fn [] Unit))
+  (defn find-lives []
+    (let [x 0 i 0 n 0 more true]
+      (do (while (< x registers) (do (set-birth! x -1) (set-death! x -1) (set-not-near! x 0) (set! x (+ x 1))))
+          (set-birth! 0 0) (set-birth! 1 0)      ; they are there when it starts
+          (while (< i length)
+            (let [j (+ start i) o (code j)]
+              (do (when (any-of (= o label) (= o switch) (= o last-switch) (= o branch)) (set! n (+ n 1)))
+                  (set-turns-before! i n)
+                  (when (= o label) (set-place-at! (about j) i))
+                  (live (first j) i) (live (second j) i) (live (to j) i)
+                  (when (and (is-slow o) (>= (to j) 0)) (set-not-near! (to j) 1))
+                  (set! i (+ i 1)))))
+          (while more                          ; what is in a loop and also outside it stays there for the whole loop
+            (do (set! more false)
+                (set! i 0)
+                (while (< i length)
+                  (let [j (+ start i)]
+                    (do (when (and (= (code j) branch) (< (place-at (about j)) i))
+                          (let [from (place-at (about j))]
+                            (do (set! x 0)
+                                (while (< x registers)
+                                  (do (cond (and (< (birth x) from) (all-of (>= (birth x) 0) (>= (death x) from) (< (death x) i))) (do (set-death! x i) (set! more true))
+                                            (and (> (birth x) from) (all-of (< (birth x) i) (> (death x) i))) (do (set-birth! x from) (set! more true))
+                                            ())
+                                      (set! x (+ x 1)))))))
+                        (set! i (+ i 1))))))))))
+
+  (column next-born Int32 60000)             ; those that start at an instruction
+  (column born-at Int32 120000)
+  (def holder (static Int32 68))             ; who has each register now, or -1
+  (sig free-one (Fn [Int Int] Int))
+  (defn free-one [from end] (let [r from] (do (while (and (< r end) (>= (Pointer.get holder r) 0i32)) (set! r (+ r 1))) (if (< r end) r -1))))
+  ; Gives whether everything has a register. If not, what does not has a slot.
+  (sig allocate (Fn [] Bool))
+  (defn allocate []
+    (let [x 0 i 0 r 0 fits true]
+      (do (find-lives)
+          (while (< i length) (do (set-born-at! i -1) (set! i (+ i 1))))
+          (while (< r 68) (do (Pointer.set! holder r -1i32) (set! r (+ r 1))))
+          (set! x (- registers 1))
+          (while (>= x 0) (do (when (and (>= (birth x) 0) (< (slot-of x) 0)) (do (set-next-born! x (born-at (birth x))) (set-born-at! (birth x) x))) (set! x (- x 1))))
+          (set! i 0)
+          (while (< i length)
+            (do (set! x (born-at i))
+                (while (>= x 0)
+                  (let [after (next-born x)]
+                    (do (set! r 0)             ; what is read for the last time here makes room for what is written
+                        (while (< r 68) (do (let [y (cast Int (Pointer.get holder r))] (when (and (>= y 0) (<= (death y) i)) (Pointer.set! holder r -1i32))) (set! r (+ r 1))))
+                        (let [near (all-of (= (not-near x) 0) (= (turns-before (birth x)) (turns-before (death x))) (< (- (death x) (birth x)) 40))
+                              a (if near (free-one 64 68) -1)
+                              q (cond (= x 0) 0 (= x 1) 2 (>= a 0) a (free-one 0 64))]
+                          (if (>= q 0)
+                            (do (set-home-of! x q) (Pointer.set! holder q (cast Int32 x)))
+                            (let [worst x w -1]
+                              (do (set! fits false)
+                                  (set! r 0)
+                                  (while (< r 64)
+                                    (do (let [y (cast Int (Pointer.get holder r))] (when (and (= (stays y) 0) (or (= (stays worst) 1) (> (death y) (death worst)))) (do (set! worst y) (set! w r))))
+                                        (set! r (+ r 1))))
+                                  (when (= (stays worst) 1) (Spaces.refuse "one thing in it needs more registers than there are"))
+                                  (set-slot-of! worst spilled)
+                                  (set! spilled (+ spilled 1))
+                                  (when (>= w 0) (do (set-home-of! x w) (Pointer.set! holder w (cast Int32 x))))))))
+                        (set! x after))))
+                (set! i (+ i 1))))
+          fits)))
+
+  ; ---- out of memory and back
+
+  (column stand-in Int32 60000)              ; of a register in memory: the one that has it for a moment
+  (column stand-in-at Int32 60000)           ; and for which part that is
+  (column is-changed Byte 60000)
+  (def part 0)
+  (def group (static Int32 4096))            ; those of this part
+  (def group-size 0)
+  (sig stand (Fn [Int Bool Bool] Unit))      ; x is in this part. Does it need what is in memory? Does it change it?
+  (defn stand [x reads writes]
+    (when (all-of (is-register x) (>= (slot-of x) 0))
+      (do (when (/= (stand-in-at x) part)
+            (let [t (new-register)]
+              (do (set-slot-of! t -1) (set-stays! t 1)
+                  (set-stand-in-at! x part) (set-stand-in! x t) (set-is-changed! x 0)
+                  (check-function group-size 4096)
+                  (Pointer.set! group group-size (cast Int32 x))
+                  (set! group-size (+ group-size 1))
+                  (when reads
+                    (do (put add (- -2 at-memory) scratch-base (+ constant (* 64 (slot-of x))) 0 0)
+                        (plain switch)
+                        (append-one load-memory t -1 -1 0 0 0 0))))))
+          (when writes (set-is-changed! x 1)))))
+  (sig reads-first (Fn [Int Int Int] Bool))  ; does this part need what x has now?
+  (defn reads-first [x from end]
+    (let [i from answer false known false]
+      (do (while (and (not known) (< i end))
+            (do (cond (or (= (first i) x) (= (second i) x)) (do (set! known true) (set! answer true))
+                      (= (to i) x) (do (set! known true) (set! answer (/= (only-if i) 0)))
+                      ())
+                (set! i (+ i 1))))
+          answer)))
+  (sig in-stead (Fn [Int] Int))
+  (defn in-stead [x] (if (all-of (is-register x) (>= (slot-of x) 0)) (stand-in x) x))
+  (sig rewrite (Fn [] Unit))
+  (defn rewrite []
+    (let [from start n length i start end (+ start length) j 0]
+      (do (set! start (- most-instructions from))
+          (set! length 0)
+          (while (< i end)
+            (let [last (+ i 1)]
+              (do (while (and (< last end) (= (is-tight last) 1)) (set! last (+ last 1)))
+                  (set! part (+ part 1)) (set! group-size 0)
+                  (set! j i)
+                  (while (< j last)
+                    (do (let [look (fn [x w] (when (all-of (is-register x) (>= (slot-of x) 0)) (stand x (and (/= (stand-in-at x) part) (reads-first x i last)) w)))]
+                          (do (look (first j) false) (look (second j) false) (look (to j) true)))
+                        (set! j (+ j 1))))
+                  (set! j i)
+                  (while (< j last)
+                    (do (hold)
+                        (when (> j i) (set! is-first false))
+                        (append-one (code j) (in-stead (to j)) (in-stead (first j)) (in-stead (second j)) (only-if j) (flags j) (kind j) (about j))
+                        (let-go)
+                        (set! j (+ j 1))))
+                  (set! j 0)
+                  (while (< j group-size)
+                    (let [x (cast Int (Pointer.get group j))]
+                      (do (when (= (is-changed x) 1)
+                            (do (put mov (- -2 to-memory) (stand-in x) -1 0 0)
+                                (put add (- -2 at-memory) scratch-base (+ constant (* 64 (slot-of x))) 0 0)
+                                (plain switch)
+                                (plain tmuwt)))
+                          (set! j (+ j 1)))))
+                  (set! i last)))))))
+
+  ; ---------------------------------------------------------------- the order
+
+  ; A word: at most one for the add unit, one for the multiply unit and one signal. The numbers of instructions, or -1.
+  (column word-add Int32 60000)
+  (column word-mul Int32 60000)
+  (column word-load Int32 60000)
+  (column word-more Byte 60000)              ; 1 if it gives the other thread its turn, 2 for a jump
+  (column word-about Int32 60000)            ; the instruction of the jump
+  (def words 0)
+  (sig new-word (Fn [Int Int Int] Unit))
+  (defn new-word [a m l] (do (check-function words most-instructions) (set-word-add! words a) (set-word-mul! words m) (set-word-load! words l) (set-word-more! words 0) (set! words (+ words 1))))
+
+  ; What waits for what, in the part from one jump to the next.
+  (column edge-to Int32 400000)
+  (column edge-far Byte 400000)              ; so many words later at least
+  (column edge-next Int32 400000)
+  (def edges 0)
+  (column edges-of Int32 60000)
+  (column waits-for Int32 60000)
+  (column can-at Int32 60000)                ; the first word that it can be in
+  (column how-far Int32 60000)               ; from there to the end
+  (column is-done Byte 60000)
+  (sig edge (Fn [Int Int Int] Unit))
+  (defn edge [a b far]
+    (when (and (>= a 0) (/= a b))
+      (do (check-function edges 400000)
+          (set-edge-to! edges b) (set-edge-far! edges far) (set-edge-next! edges (edges-of a)) (set-edges-of! a edges)
+          (set-waits-for! b (+ (waits-for b) 1))
+          (set! edges (+ edges 1)))))
+  ; Resources: 0 to 67 are registers, 68 the flags, 69 what a long product keeps, and 70 memory, where everything has to stay in order.
+  (def writer (static Int32 71))
+  (def readers (static Int32 71))
+  (column reader-next Int32 180000)
+  (column reader Int32 180000)
+  (def reader-count 0)
+  (sig reads (Fn [Int Int] Unit))
+  (defn reads [i r]
+    (let [w (cast Int (Pointer.get writer r))]
+      (do (edge w i (if (and (>= w 0) (is-slow (code (+ start w)))) 2 1))
+          (set-reader! reader-count i) (set-reader-next! reader-count (cast Int (Pointer.get readers r))) (Pointer.set! readers r (cast Int32 reader-count))
+          (set! reader-count (+ reader-count 1)))))
+  (sig writes (Fn [Int Int] Unit))
+  (defn writes [i r]
+    (let [x (cast Int (Pointer.get readers r))]
+      (do (edge (cast Int (Pointer.get writer r)) i 1)
+          (while (>= x 0) (do (edge (reader x) i 0) (set! x (reader-next x))))
+          (Pointer.set! writer r (cast Int32 i)) (Pointer.set! readers r -1i32))))
+  (sig is-place (Fn [Int] Bool))
+  (defn is-place [t] (< t -1))
+  (sig depend (Fn [Int] Unit))
+  (defn depend [i]
+    (let [j (+ start i) o (code j)]
+      (do (when (is-register (first j)) (reads i (home-of (first j))))
+          (when (is-register (second j)) (reads i (home-of (second j))))
+          (when (or (/= (only-if j) 0) (>= (flags j) 4)) (reads i 68))
+          (when (any-of (= o multop) (= o umul24)) (writes i 69))
+          (when (any-of (is-place (to j)) (= o load-memory) (= o tmuwt)) (writes i 70))
+          (when (/= (only-if j) 0) (when (>= (to j) 0) (reads i (home-of (to j)))))
+          (when (/= (flags j) 0) (writes i 68))
+          (when (>= (to j) 0) (writes i (home-of (to j)))))))
+
+  ; ---- can instruction j go in the word that is being made?
+
+  (def in-add -1) (def in-mul -1) (def in-load -1)
+  (def ports 0) (def port-1 -1) (def port-2 -1) (def number-in -1)
+  (sig try-operand (Fn [Int] Bool))          ; also changes the ports
+  (defn try-operand [x]
+    (cond (is-constant x) (let [s (small (bits-of x))] (cond (= number-in s) true (or (>= number-in 0) (> ports 1)) false (do (set! number-in s) true)))
+          (or (not (is-register x)) (>= (home-of x) 64)) true
+          (let [r (home-of x)]
+            (cond (or (= r port-1) (= r port-2)) true
+                  (>= (+ ports (if (>= number-in 0) 1 0)) 2) false
+                  (do (if (= ports 0) (set! port-1 r) (set! port-2 r)) (set! ports (+ ports 1)) true)))))
+  (sig is-outside (Fn [Int] Bool))           ; one of those in a word can use what all lanes share
+  (defn is-outside [j] (and (>= j 0) (any-of (is-slow (code j)) (is-place (to j)) (= (code j) load-memory) (= (code j) tmuwt))))
+  (sig both-ways (Fn [Int] Bool))
+  (defn both-ways [j] (or (= (code j) mov) (and (any-of (= (code j) add) (= (code j) sub)) (= (flags j) 0))))
+  ; Conditions and flags of an add and a multiply instruction, as the word has them, or -1.
+  (sig conditions (Fn [Int Int] Int))
+  (defn conditions [a m]
+    (let [ac (if (>= a 0) (only-if a) 0) af (if (>= a 0) (flags a) 0) mc (if (>= m 0) (only-if m) 0) mf (if (>= m 0) (flags m) 0)]
+      (cond (and (/= ac 0) (/= af 0)) -1
+            (and (/= mc 0) (/= mf 0)) -1
+            (and (/= af 0) (/= mf 0)) -1
+            (all-of (= ac 0) (= mc 0) (= mf 0)) af
+            (all-of (= ac 0) (= mc 0)) (+ 16 mf)
+            (= mc 0) (if (>= mf 4) -1 (+ 32 (+ (* 4 (- ac 1)) mf)))
+            (and (= ac 0) (< af 4)) (+ 48 (+ (* 4 (- mc 1)) af))
+            (+ 64 (+ (* 16 (- mc 1)) (if (/= ac 0) (- ac 1) af))))))
+  (sig try-it (Fn [Int] Bool))
+  (defn try-it [j]
+    (let [o (code j) p ports p1 port-1 p2 port-2 n number-in
+          fine (cond (any-of (= o load-uniform) (= o load-memory))
+                     (all-of (< in-load 0) (or (< number-in 0) (= o load-memory)) (= (conditions in-add in-mul) 0)
+                             (or (= o load-uniform) (not (or (is-outside in-add) (is-outside in-mul))))
+                             (not (and (= o load-uniform) (any-of (and (>= in-add 0) (= (to in-add) (- -2 at-memory-how))) (and (>= in-mul 0) (= (to in-mul) (- -2 at-memory-how)))))))
+                     (let [as-add (and (< in-add 0) (or (not (is-multiply o)) (= o mov))) as-mul (and (< in-mul 0) (or (is-multiply o) (both-ways j)))
+                           m (and as-mul (or (is-multiply o) (not as-add)))] ; a move is for the multiply unit if that has nothing to do
+                       (all-of (or as-add as-mul)
+                               (try-operand (first j)) (try-operand (second j))
+                               (not (and (is-outside j) (any-of (is-outside in-add) (is-outside in-mul) (is-outside in-load))))
+                               (>= (if m (conditions in-add j) (conditions j in-mul)) 0)
+                               (or (< in-load 0)
+                                   (all-of (= (if m (conditions in-add j) (conditions j in-mul)) 0) (or (< number-in 0) (= (code in-load) load-memory))
+                                           (not (and (= (code in-load) load-uniform) (= (to j) (- -2 at-memory-how)))))))))]
+      (do (if fine
+            (cond (any-of (= o load-uniform) (= o load-memory)) (set! in-load j)
+                  (and (< in-mul 0) (or (is-multiply o) (and (both-ways j) (>= in-add 0)))) (set! in-mul j)
+                  (set! in-add j))
+            (do (set! ports p) (set! port-1 p1) (set! port-2 p2) (set! number-in n)))
+          fine)))
+
+  (sig later (Fn [Int Int] Int))
+  (defn later [a b] (if (> a b) a b))
+  ; The instructions from `from` up to `end` in words.
+  (sig order (Fn [Int Int] Unit))
+  (defn order [from end]
+    (let [i from left (- end from) now 0 base words r 0]
+      (do (set! edges 0) (set! reader-count 0)
+          (while (< r 71) (do (Pointer.set! writer r -1i32) (Pointer.set! readers r -1i32) (set! r (+ r 1))))
+          (while (< i end) (do (set-edges-of! i -1) (set-waits-for! i 0) (set-can-at! i 0) (set-is-done! i 0) (depend i) (set! i (+ i 1))))
+          (set! i (- end 1))
+          (while (>= i from)
+            (let [e (edges-of i) far 0]
+              (do (while (>= e 0) (do (set! far (later far (+ (edge-far e) (how-far (edge-to e))))) (set! e (edge-next e))))
+                  (set-how-far! i far)
+                  (set! i (- i 1)))))
+          (while (> left 0)
+            (let [more true]
+              (do (set! in-add -1) (set! in-mul -1) (set! in-load -1) (set! ports 0) (set! port-1 -1) (set! port-2 -1) (set! number-in -1)
+                  (while more
+                    (let [best -1]
+                      (do (set! i from)
+                          (while (< i end)
+                            (do (when (all-of (= (is-done i) 0) (= (waits-for i) 0) (<= (can-at i) now) (or (< best 0) (> (how-far i) (how-far best))))
+                                  (let [a in-add m in-mul l in-load p ports p1 port-1 p2 port-2 n number-in]
+                                    (when (try-it (+ start i))
+                                      (do (set! best i)
+                                          (set! in-add a) (set! in-mul m) (set! in-load l) (set! ports p) (set! port-1 p1) (set! port-2 p2) (set! number-in n)))))
+                                (set! i (+ i 1))))
+                          (if (< best 0)
+                            (set! more false)
+                            (let [e (edges-of best)]
+                              (do (try-it (+ start best))
+                                  (set-is-done! best 1)
+                                  (set! left (- left 1))
+                                  (while (>= e 0)
+                                    (let [b (edge-to e)]
+                                      (do (set-waits-for! b (- (waits-for b) 1)) (set-can-at! b (later (can-at b) (+ now (edge-far e)))) (set! e (edge-next e)))))))))))
+                  (new-word in-add in-mul in-load)
+                  (set! now (+ now 1)))))
+          ())))
+
+  ; ---- the places behind a jump or a switch
+
+  (def last-turn -10)                        ; the last word that gave the other thread its turn
+  (sig in-word (Fn [Int (Fn [Int] Bool)] Bool)) ; is this so for one of the instructions in word w?
+  (defn in-word [w f]
+    (or (and (>= (word-add w) 0) (f (word-add w))) (or (and (>= (word-mul w) 0) (f (word-mul w))) (and (>= (word-load w) 0) (f (word-load w))))))
+  (sig has-number (Fn [Int] Bool))           ; a small one: then there is no room for that signal
+  (defn has-number [w] (in-word w (fn [j] (or (is-constant (first j)) (is-constant (second j))))))
+  (sig empty-words (Fn [Int] Unit))
+  (defn empty-words [n] (let [i 0] (while (< i n) (do (new-word -1 -1 -1) (set! i (+ i 1))))))
+  (sig give-turn (Fn [Int] Unit))
+  (defn give-turn [from]                     ; `from` is the first word of this part
+    (let [w (- words 1) best -1 behind 0 going true]
+      (do (while (and (< words (+ last-turn 3)) (>= last-turn 0)) (empty-words 1))
+          (set! w (- words 1))
+          (while (all-of going (>= w from) (< behind 3) (>= w (+ last-turn 3)))
+            (do (when (not (has-number w)) (set! best w))
+                (set! behind (+ behind 1))
+                (when (in-word w (fn [j] (any-of (is-slow (code j)) (= (code j) tmuwt)))) (set! going false)) ; those cannot be behind it
+                (set! w (- w 1))))
+          (when (< best 0) (do (empty-words 1) (set! best (- words 1))))
+          (set-word-more! best 1)
+          (set! last-turn best)
+          (empty-words (- (+ best 3) words)))))
+  (sig jump-out (Fn [Int Int] Unit))
+  (defn jump-out [j from]
+    (let [n 0 k 0]
+      (do (while (and (>= last-turn 0) (< words (+ last-turn 3))) (empty-words 1))
+          (while (all-of (< n 3) (>= (- words (+ n 1)) from) (>= (- words (+ n 1)) (+ last-turn 3))
+                         (not (in-word (- words (+ n 1)) (fn [j] (any-of (/= (flags j) 0) (= (code j) load-uniform) (= (to j) (- -2 at-memory-how)))))))
+            (set! n (+ n 1)))
+          (empty-words 1)
+          (set! k (- words 1))
+          (while (> k (- (- words 1) n))
+            (do (set-word-add! k (word-add (- k 1))) (set-word-mul! k (word-mul (- k 1))) (set-word-load! k (word-load (- k 1))) (set! k (- k 1))))
+          (set-word-add! k -1) (set-word-mul! k -1) (set-word-load! k -1)
+          (set-word-more! k 2) (set-word-about! k j)
+          (empty-words (- 3 n)))))
+
+  ; ---------------------------------------------------------------- all together
+
+  (column label-word Int32 30000)
+  (column word-place Int32 300001)           ; how many uniforms there are before a word
+  (def uniforms 0)
+  (sig takes-uniform (Fn [Int] Bool))
+  (defn takes-uniform [w] (or (= (word-more w) 2) (in-word w (fn [j] (or (= (code j) load-uniform) (= (to j) (- -2 at-memory-how)))))))
+
+  (sig arrange (Fn [] Unit))
+  (defn arrange []
+    (let [i 0 from 0 first-word 0]
+      (do (set! words 0) (set! last-turn -10)
+          (while (< i length)
+            (let [j (+ start i) o (code j)]
+              (do (when (any-of (= o label) (= o branch) (= o switch) (= o last-switch) (= o the-end))
+                    (do (order from i)
+                        (set! from (+ i 1))
+                        (cond (= o switch) (give-turn first-word)
+                              (= o branch) (jump-out j first-word)
+                              (= o label) (do (while (and (>= last-turn 0) (< words (+ last-turn 3))) (empty-words 1)) (set-label-word! (about j) words))
+                              (= o last-switch)
+                              (do (while (and (>= last-turn 0) (< words (+ last-turn 3))) (empty-words 1))
+                                  (empty-words 3) (set-word-more! (- words 3) 1) (set-word-more! (- words 2) 1) (set! last-turn (- words 3)))
+                              (do (while (< words (+ last-turn 3)) (empty-words 1)) (empty-words 3) (set-word-more! (- words 3) 1)))
+                        (set! first-word words)))
+                  (set! i (+ i 1))))))))
+
+  ; ---- the bits
+
+  (sig where-to (Fn [Int] Int))
+  (defn where-to [j]
+    (let [t (to j)] (cond (= t -1) (+ 64 nowhere) (< t 0) (+ 64 (- -2 t)) (>= (home-of t) 64) (+ 64 (- (home-of t) 64)) (home-of t))))
+  (sig operand (Fn [Int] Int))
+  (defn operand [x]
+    (cond (= x -1) 0 (is-constant x) 7 (>= (home-of x) 64) (- (home-of x) 64) (= (home-of x) port-1) 6 7))
+  (sig bits (Fn [Int] Int))
+  (defn bits [w]
+    (let [a (word-add w) m (word-mul w) l (word-load w) turn (if (= (word-more w) 1) 1 0)]
+      (do (set! ports 0) (set! port-1 -1) (set! port-2 -1) (set! number-in -1)
+          (when (>= a 0) (do (try-operand (first a)) (try-operand (second a)) ()))
+          (when (>= m 0) (do (try-operand (first m)) (try-operand (second m)) ()))
+          (set! add-op nop) (set! add-to (+ 64 nowhere)) (set! mul-op mul-nop) (set! mul-to (+ 64 nowhere))
+          (when (>= a 0)
+            (do (set! add-op (code a)) (set! add-a (operand (first a))) (set! add-b (operand (second a))) (set! add-to (where-to a))
+                (when (= add-op mov) (do (set! add-op or-op) (set! add-b add-a)))))
+          (when (>= m 0)
+            (do (set! mul-op (cond (= (code m) add) mul-add (= (code m) sub) mul-sub (code m)))
+                (set! mul-a (operand (first m))) (set! mul-b (operand (second m))) (set! mul-to (where-to m))))
+          (set! condition (conditions a m))
+          (when (>= l 0) (set! condition (where-to l)))
+          (set! signal (cond (< l 0) (if (>= number-in 0) 15 turn)
+                             (= (code l) load-uniform) (+ 12 turn)
+                             (if (>= number-in 0) 31 (+ 4 turn))))
+          (set! port-a (if (>= port-1 0) port-1 0))
+          (set! port-b (cond (>= number-in 0) number-in (>= port-2 0) port-2 0))
+          (word))))
+
+  (sig whole (Fn [Int] Unit))
+  (defn whole [n] (do (File.half (bit-and n 0xffffffff)) (File.half (bit-and (bit-shift-right n 32) 0xffffffff))))
+  ; Eight numbers: how many words and uniforms there are, how many bytes of memory a thread needs for itself, and how many a group shares. The rest is 0. Then
+  ; the words, and then the uniforms, each with its kind in front.
+  (sig write (Fn [Int Int] Unit))
+  (defn write [own-bytes shared-bytes]
+    (let [w 0 l 0 before 0]
+      (do (set! uniforms 0)
+          (while (< w words) (do (set-word-place! w uniforms) (when (takes-uniform w) (set! uniforms (+ uniforms 1))) (set! w (+ w 1))))
+          (set-word-place! words uniforms)
+          (File.half words) (File.half uniforms) (File.half own-bytes) (File.half shared-bytes) (File.half 0) (File.half 0) (File.half 0) (File.half 0)
+          (set! w 0)
+          (while (< w words)
+            (do (if (= (word-more w) 2)
+                  (let [j (word-about w)] (whole (jump-word (only-if j) (* 8 (- (label-word (about j)) (+ w 4))))))
+                  (whole (bits w)))
+                (set! w (+ w 1))))
+          (set! w 0)
+          (while (< w words)
+            (do (cond (= (word-more w) 2)
+                      (let [j (word-about w)] (do (File.half a-number) (File.half (bit-and (* 4 (- (word-place (label-word (about j))) (+ (word-place w) 1))) 0xffffffff))))
+                      (takes-uniform w)
+                      (let [of (fn [j] (cond (< j 0) false (= (code j) load-uniform) true (= (to j) (- -2 at-memory-how))))
+                            j (cond (of (word-load w)) (word-load w) (of (word-add w)) (word-add w) (word-mul w))]
+                        (do (File.half (kind j))
+                            (File.half (bit-and (cond (= (kind j) scratch-size) own-bytes (= (kind j) shared-size) shared-bytes (about j)) 0xffffffff))))
+                      ())
+                (set! w (+ w 1))))))))

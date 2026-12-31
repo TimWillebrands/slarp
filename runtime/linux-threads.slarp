@@ -1,0 +1,44 @@
+; Threads of a program on Linux that has no C library: made of the calls of the kernel.
+(include "threads.slarp")
+(include "futex.slarp")
+
+(defmodule Runtime
+  (def alone true)                     ; was there never another thread? Then the heap needs no lock
+
+  ; The kernel gives a thread nothing but a place to run. At the bottom of its stack are 64 KB that nobody can use, so a program that goes
+  ; too deep stops there. In the record are the address of that, and the number that the kernel sets to 0 once the thread is gone.
+  (def stack-size 0x810000)
+  (sig first (Fn [(Ptr Int)] Unit))
+  (defn first [record] (do (Threads.run record) (while true (call Kernel.exit 0 0 0 0 0 0))))
+  (export first "os_first")
+  (sig thread (Fn [(Ptr Int)] Int))
+  (defn thread [record]
+    (let [stack (call Kernel.mmap 0 stack-size 3 0x4022 -1 0) id (Pointer.address (Pointer.add record 4))]
+      (if (and (< stack 0) (>= stack -4095)) -2
+        (do (set! alone false)
+            (call Kernel.mprotect stack 0x10000 0 0 0 0)
+            (Pointer.set! record 3 stack)
+            (Pointer.set! record 4 0)
+            ; It shares everything, is part of this process, and has its number at `id` as long as it runs.
+            (if (< (Kernel.thread 0x350F00 (+ stack stack-size) id (Pointer.address (Pointer.of first)) (Pointer.address record)) 0)
+              (do (call Kernel.munmap stack stack-size 0 0 0 0) -2)
+              0)))))
+  (export thread "os_thread")
+  (sig join (Fn [(Ptr Int)] Unit))
+  (defn join [record]
+    (let [id (Pointer.at UInt32 (Pointer.address (Pointer.add record 4))) now (Pointer.load-acquire id)]
+      (do (while (/= now 0u32) (do (wait id now) (set! now (Pointer.load-acquire id))))
+          (call Kernel.munmap (Pointer.get record 3) stack-size 0 0 0 0)
+          ())))
+  (export join "os_join")
+
+  ; The lock of the heap: 0 if it is free, 1 if a thread has it, and 2 if others may be waiting for it.
+  (def heap (static UInt32 1))
+  (sig lock (Fn [] Unit))
+  (defn lock []
+    (when (/= (Pointer.compare-swap-acquire! heap 0u32 1u32) 0u32)
+      (let [tries 0]
+        (do (while (and (< tries 100) (/= (Pointer.load-relaxed heap) 0u32)) (set! tries (+ tries 1)))
+            (while (/= (Pointer.swap-acquire! heap 2u32) 0u32) (wait heap 2u32))))))
+  (sig unlock (Fn [] Unit))
+  (defn unlock [] (when (= (Pointer.swap-release! heap 0u32) 2u32) (wake heap 0))))

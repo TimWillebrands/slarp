@@ -1,0 +1,453 @@
+; A shader in the language of Metal, as text: the driver of macOS makes the program for the processor of it. All whole
+; numbers go without a sign, as in the graph, and an instruction that looks at the sign says so. A value has the name v12.
+;
+; What the program gives is in buffer 0. Buffer 1 has the textures, 2 the samplers, 3 the images, 4 the volumes and 5 the
+; images of volumes, as handles.
+(defmodule Native.Metal
+  (use Text)
+  (use Graph)
+  (use Values)
+  (use Structure)
+
+  (sig words (Fn [(Ptr Byte)] Unit))
+  (defn words [s] (File.words s))
+  (sig digits (Fn [Int] Unit))
+  (defn digits [n] (do (when (>= n 10) (digits (/ n 10))) (File.byte (cast Byte (+ 48 (mod n 10))))))
+  (sig hex (Fn [Int] Unit))
+  (defn hex [n] ; the 32 lowest bits
+    (let [i 28] (while (>= i 0) (let [d (bit-and (bit-shift-right n i) 15)] (do (File.byte (cast Byte (+ d (if (< d 10) 48 87)))) (set! i (- i 4)))))))
+  (def depth 1)
+  (sig line (Fn [] Unit))
+  (defn line [] (let [i 0] (while (< i (if (< depth 20) depth 20)) (do (words "  ") (set! i (+ i 1))))))
+  (sig end-line (Fn [] Unit))
+  (defn end-line [] (words ";\n"))
+
+  (sig type-name (Fn [Int] (Ptr Byte)))
+  (defn type-name [k] (cond (= k bool) "bool" (= k i32) "uint" (= k i64) "ulong" (= k f32) "float" (= k i8) "uchar" "ushort"))
+  (sig name-of (Fn [Int] Unit))
+  (defn name-of [v] (do (words "v") (digits v)))
+
+  ; ---- values
+
+  (sig float-literal (Fn [Int] Unit))
+  (defn float-literal [n]
+    (do (words "as_type<float>(0x") (hex n) (words "u)")))
+
+  (sig literal (Fn [Int Int] Unit))
+  (defn literal [n k] (do (words "0x") (when (= k i64) (hex (bit-shift-right n 32))) (hex n) (words (if (= k i64) "ul" "u"))))
+
+  ; Value v as this kind.
+  (sig as (Fn [Int Int] Unit))
+  (defn as [v k]
+    (cond (is-number v)
+          (cond (= (type v) Type.f32) (float-literal (num v))
+                (= k bool) (words (if (= (num v) 0) "false" "true"))
+                (literal (num v) k))
+          (or (is v Op.slot) (is v Op.symbol)) (do (digits (Spaces.start-of v)) (words (if (= k i64) "ul" "u")))
+          (is v Op.parameter) (words (if (= k i64) "0ul" "0u"))
+          (= (kind v) k) (name-of v)
+          (= k bool) (do (words "(") (name-of v) (words " != 0)"))
+          (do (words (type-name k)) (words "(") (name-of v) (words ")"))))
+  ; As a number with a sign.
+  (sig signed (Fn [Int Int] Unit))
+  (defn signed [v k] (do (words (if (= k i64) "long(" "int(")) (as v k) (words ")")))
+
+  (sig three-of (Fn [Int (Ptr Byte) Int Int] Unit))
+  (defn three-of [v op k with-sign] ; ulong(long(a) / long(b))
+    (if (= with-sign 1)
+      (do (words (type-name k)) (words "(") (signed (one v) k) (words op) (signed (two v) k) (words ")"))
+      (do (as (one v) k) (words op) (as (two v) k))))
+  ; a / b and a % b. Apple's compiler (macOS 26) makes a wrong one if it knows a, and a has no sign and rounds up to 2 to the power 32 as a
+  ; Float32: 0xffffffff / 3 becomes 0x55555556. Then this is about a - rest, that is one: with q and r of that, and s = r + rest,
+  ; it is q + s / b and s % b.
+  (sig divide (Fn [Int Bool Int Int] Unit))
+  (defn divide [v whole k with-sign]
+    (let [op (if whole " / " " % ") n (if (is-number (one v)) (num (one v)) 0) below (and (= with-sign 1) (< n 0))
+          size (cond (= k i32) (if (= with-sign 1) 0 (bit-and n 0xffffffff)) below (- 0 n) n) rest (- size 0xffffff00) as-sign (fn [x] (if below (- 0 x) x))
+          part (fn [x] (if (= with-sign 1) (do (words "long(") (literal x k) (words ")")) (literal x k)))
+          by (fn [o] (do (words o) (if (= with-sign 1) (signed (two v) k) (as (two v) k))))]
+      (if (or (< size 0xffffff80) (> size 0xffffffff))
+        (three-of v op k with-sign)
+        (do (words (type-name k)) (words "(")
+            (when whole (do (part (as-sign 0xffffff00)) (by " / ") (words " + ")))
+            (words "(") (part (as-sign 0xffffff00)) (by " % ") (words " + ") (part (as-sign rest)) (words ")") (by op) (words ")")))))
+  (sig shift (Fn [Int (Ptr Byte) Int Int] Unit))
+  (defn shift [v op k with-sign]
+    (do (when (= with-sign 1) (do (words (type-name k)) (words "(")))
+        (if (= with-sign 1) (signed (one v) k) (as (one v) k))
+        (words op)
+        (if (is-number (two v)) (digits (bit-and (num (two v)) (if (= k i64) 63 31)))
+          (do (words "(") (as (two v) i32) (words (if (= k i64) " & 63u)" " & 31u)"))))
+        (when (= with-sign 1) (words ")"))))
+  (sig of-two (Fn [(Ptr Byte) Int Int] Unit))
+  (defn of-two [f v k] (do (words f) (words "(") (as (one v) k) (words ", ") (as (two v) k) (words ")")))
+  (sig most (Fn [Int (Ptr Byte) Int] Unit))
+  (defn most [v f k] (do (words (type-name k)) (words "(") (words f) (words "(") (signed (one v) k) (words ", ") (signed (two v) k) (words "))")))
+
+  (sig compare (Fn [Int] Unit))
+  (defn compare [v]
+    (let [c (num v) k (compares v) with-sign (>= c Code.ge)
+          op (cond (= c Code.eq) " == " (= c Code.ne) " != " (or (= c Code.lt) (= c Code.lo)) " < " (or (= c Code.le) (= c Code.ls)) " <= "
+                   (or (= c Code.gt) (= c Code.hi)) " > " " >= ")]
+      (if with-sign (do (signed (one v) k) (words op) (signed (two v) k)) (do (as (one v) k) (words op) (as (two v) k)))))
+  (sig float-compare (Fn [Int] Unit))
+  (defn float-compare [v]
+    (let [c (num v)]
+      (do (as (one v) f32)
+          (words (cond (= c Code.eq) " == " (= c Code.ne) " != " (= c Code.mi) " < " (= c Code.ls) " <= " (= c Code.gt) " > " " >= "))
+          (as (two v) f32))))
+
+  ; (precise x) has no name here, and gives (x). Each step is a statement of its own, and without its fast math Metal does no two of those at once.
+  (sig native-name (Fn [Int] (Ptr Byte)))
+  (defn native-name [i]
+    (cond (= i Gpu.sqrt) "sqrt" (= i Gpu.inverse-sqrt) "rsqrt" (= i Gpu.sin) "sin" (= i Gpu.cos) "cos" (= i Gpu.tan) "tan" (= i Gpu.asin) "asin"
+          (= i Gpu.acos) "acos" (= i Gpu.atan) "atan" (= i Gpu.exp) "exp" (= i Gpu.exp2) "exp2" (= i Gpu.log) "log" (= i Gpu.log2) "log2"
+          (= i Gpu.floor) "floor" (= i Gpu.ceil) "ceil" (= i Gpu.fract) "fract" (= i Gpu.trunc) "trunc" (= i Gpu.round) "rint" (= i Gpu.abs) "fabs"
+          (= i Gpu.pow) "pow" (= i Gpu.atan2) "atan2" (= i Gpu.least) "least" (= i Gpu.most) "most" (= i Gpu.fma) "fma"
+          (= i Gpu.count-bits) "popcount" (= i Gpu.reverse-bits) "reverse_bits" ""))
+  (sig given (Fn [Int] (Ptr Byte)))
+  (defn given [i]
+    (cond (= i Gpu.id-x) "id.x" (= i Gpu.id-y) "id.y" (= i Gpu.id-z) "id.z"
+          (= i Gpu.in-group-x) "in_group.x" (= i Gpu.in-group-y) "in_group.y" (= i Gpu.in-group-z) "in_group.z"
+          (= i Gpu.group-x) "group.x" (= i Gpu.group-y) "group.y" (= i Gpu.group-z) "group.z" (= i Gpu.index-in-group) "index_in_group"
+          (= i Gpu.groups-x) "groups.x" (= i Gpu.groups-y) "groups.y" (= i Gpu.groups-z) "groups.z"
+          (= i Gpu.vertex-index) "vertex_index" (= i Gpu.instance-index) "instance_index" (= i Gpu.primitive-index) "primitive_index" "is_front"))
+  (sig native (Fn [Int] Unit))
+  (defn native [v]
+    (let [i (num v)]
+      (cond (>= i Gpu.id-x) (do (words (type-name (kind v))) (words "(") (words (given i)) (words ")"))
+            (>= i Gpu.count-bits) (do (words (native-name i)) (words "(") (as (one v) i32) (words ")"))
+            (do (words (native-name i)) (words "(") (as (one v) f32)
+                (when (>= (two v) 0) (do (words ", ") (as (two v) f32)))
+                (when (>= (three v) 0) (do (words ", ") (as (three v) f32)))
+                (words ")")))))
+
+  (sig convert (Fn [Int] Unit))
+  (defn convert [v]
+    (let [o (op v) x (one v) t (type v) small (small-signed x)]
+      (cond (= o Op.from-signed) (if (>= small 0) (do (words "float(") (signed small i32) (words ")")) (do (words "float(") (signed x i64) (words ")")))
+            (= o Op.from-unsigned) (do (words "float(") (as x (if (= (kind x) i32) i32 i64)) (words ")"))
+            (= o Op.to-signed) (do (words (if (= t Type.i64) "ulong(long(" "uint(int(")) (as x f32) (words "))"))
+            (= o Op.to-unsigned) (do (words (if (= t Type.i64) "ulong(" "uint(")) (as x f32) (words ")"))
+            (= o Op.bits)
+            (cond (= t Type.f32) (if (= (kind x) f32) (as x f32) (do (words "as_type<float>(") (as x i32) (words ")")))
+                  (= (kind x) f32) (do (words "as_type<uint>(") (as x f32) (words ")"))
+                  (as x (kind v)))
+            (= o Op.sign)
+            (let [k (kind v) n (- (if (= k i64) 64 32) (num v))]
+              (if (= n 0) (as x k)
+                (do (words (if (= k i64) "ulong(long(" "uint(int(")) (as x k) (words " << ") (digits n) (words ") >> ") (digits n) (words ")"))))
+            (Spaces.refuse "it has a Float64"))))
+
+  (sig make (Fn [Int] Unit))
+  (defn make [v]
+    (let [o (op v) k (kind v)]
+      (cond (= o Op.add) (three-of v " + " k 0) (= o Op.sub) (three-of v " - " k 0) (= o Op.mul) (three-of v " * " k 0)
+            (= o Op.sdiv) (divide v true k 1) (= o Op.udiv) (divide v true k 0) (= o Op.srem) (divide v false k 1) (= o Op.urem) (divide v false k 0)
+            (= o Op.and-op) (three-of v " & " k 0) (= o Op.or-op) (three-of v " | " k 0) (= o Op.xor) (three-of v " ^ " k 0)
+            (= o Op.shl) (shift v " << " k 0) (= o Op.shr) (shift v " >> " k 0) (= o Op.sar) (shift v " >> " k 1)
+            (= o Op.smax) (most v "max" k) (= o Op.smin) (most v "min" k) (= o Op.umax) (of-two "max" v k) (= o Op.umin) (of-two "min" v k)
+            (= o Op.compare) (compare v)
+            (= o Op.fadd) (three-of v " + " f32 0) (= o Op.fsub) (three-of v " - " f32 0) (= o Op.fmul) (three-of v " * " f32 0) (= o Op.fdiv) (three-of v " / " f32 0)
+            (= o Op.fcompare) (float-compare v)
+            (= o Op.choose) (do (as (one v) bool) (words " ? ") (as (two v) k) (words " : ") (as (three v) k))
+            (= o Op.gpu) (native v)
+            (= o Op.lanes) (Spaces.refuse "it has a vector of 16 bytes")
+            (convert v))))
+
+  ; ---- memory
+
+  ; Of a load or store: the kind of what is there.
+  (sig in-memory (Fn [Int Int] Int))
+  (defn in-memory [size k] (cond (= size 1) i8 (= size 2) i16 (= size 8) i64 (= k f32) f32 i32))
+  (sig at-memory (Fn [Int Int Bool] Unit))
+  (defn at-memory [p k volatile]
+    (let [s (Spaces.of p)]
+      (do (words (if (= s Spaces.arguments) "*(constant " (if volatile "*(device volatile " "*(device ")))
+          (words (type-name k)) (words "*)(")
+          (if (= s Spaces.arguments) (do (words "arguments + ") (as p i64)) (as p i64))
+          (words ")"))))
+  ; In a row of words that belongs to the shader.
+  (sig word-at (Fn [Int Int] Unit))
+  (defn word-at [p more]
+    (do (words (if (= (Spaces.of p) Spaces.frame) "frame[(" "shared[(")) (as p i32) (words " >> 2)") (when (> more 0) (words " + 1")) (words "]")))
+
+  ; Number n of 32 bits that comes from the stage before, or goes to the one after.
+  (sig between (Fn [Int Int] Unit))
+  (defn between [s n]
+    (cond (and (= Spaces.stage Spaces.fragment) (= s Spaces.out)) (do (words "out.c") (digits (/ n 4)) (dot n))
+          (< n 4) (do (words (if (= s Spaces.out) "out.place" "in.place")) (dot n))
+          (do (words (if (= s Spaces.out) "out.a" "in.a")) (digits n))))
+  (sig dot (Fn [Int] Unit))
+  (defn dot [n] (let [i (mod n 4)] (words (cond (= i 0) ".x" (= i 1) ".y" (= i 2) ".z" ".w"))))
+  (sig is-whole (Fn [Int Int] Bool))
+  (defn is-whole [s n] (= (Pointer.get text (+ (if (= s Spaces.in) Shader.in-at Shader.out-at) n)) \i))
+
+  (sig load (Fn [Int] Unit))
+  (defn load [v]
+    (let [k (kind v) n (num v) p (one v) s (Spaces.target v) m (in-memory n k)]
+      (cond (or (= s Spaces.everywhere) (= s Spaces.arguments))
+            (if (= m k) (at-memory p m (is v Op.load-volatile)) (do (words (type-name k)) (words "(") (at-memory p m (is v Op.load-volatile)) (words ")")))
+            (or (= s Spaces.in) (= s Spaces.out))
+            (let [i (/ (Spaces.known-offset p) 4)]
+              (cond (= k f32) (if (is-whole s i) (do (words "as_type<float>(") (between s i) (words ")")) (between s i))
+                    (is-whole s i) (do (words (type-name k)) (words "(") (between s i) (words ")"))
+                    (do (words (type-name k)) (words "(as_type<uint>(") (between s i) (words "))"))))
+            (= n 8) (do (words "(ulong(") (word-at p 0) (words ") | ulong(") (word-at p 1) (words ") << 32)"))
+            (< n 4) (do (words (type-name k)) (words "((") (word-at p 0) (words " >> ((") (as p i32) (words " & 3u) * 8u)) & ") (words (if (= n 1) "255u)" "65535u)")))
+            (= k f32) (do (words "as_type<float>(") (word-at p 0) (words ")"))
+            (do (words (type-name k)) (words "(") (word-at p 0) (words ")")))))
+
+  (sig bits-of (Fn [Int] Unit))
+  (defn bits-of [x] (if (= (kind x) f32) (do (words "as_type<uint>(") (as x f32) (words ")")) (as x i32)))
+  (sig store (Fn [Int] Unit))
+  (defn store [v]
+    (let [x (two v) n (num v) p (one v) s (Spaces.target v) m (in-memory n (kind x))]
+      (do (line)
+          (cond (= s Spaces.everywhere)
+                (do (at-memory p m (is v Op.store-volatile)) (words " = ")
+                    (cond (= m f32) (as x f32) (= m i64) (as x i64) (= m i32) (as x i32) (do (words (type-name m)) (words "(") (as x i32) (words ")"))))
+                (= s Spaces.out)
+                (let [i (/ (Spaces.known-offset p) 4)]
+                  (do (between s i) (words " = ")
+                      (cond (is-whole s i) (bits-of x) (= (kind x) f32) (as x f32) (do (words "as_type<float>(") (as x i32) (words ")")))))
+                (= n 8) (do (word-at p 0) (words " = uint(") (as x i64) (words "); ") (word-at p 1) (words " = uint(") (as x i64) (words " >> 32)"))
+                (= n 4) (do (word-at p 0) (words " = ") (bits-of x))
+                ; another member can write to the rest of this word at the same time, so nobody puts back what it read of that
+                (= s Spaces.shared)
+                (let [part (fn [] (do (words (if (= n 1) "255u" "65535u")) (words " << ((") (as p i32) (words " & 3u) * 8u)")))
+                      begin (fn [how] (do (words "atomic_fetch_") (words how) (words "_explicit((threadgroup atomic_uint*)&") (word-at p 0) (words ", ")))]
+                  (do (begin "and") (words "~(") (part) (words "), memory_order_relaxed); ")
+                      (begin "or") (words "((") (as x i32) (words (if (= n 1) " & 255u" " & 65535u")) (words ") << ((") (as p i32) (words " & 3u) * 8u)), memory_order_relaxed)")))
+                (do (word-at p 0) (words " = (") (word-at p 0) (words " & ~(") (words (if (= n 1) "255u" "65535u")) (words " << ((") (as p i32)
+                    (words " & 3u) * 8u))) | ((") (as x i32) (words (if (= n 1) " & 255u" " & 65535u")) (words ") << ((") (as p i32) (words " & 3u) * 8u))")))
+          (end-line))))
+
+  ; ---- what does something
+
+  (sig atomic (Fn [Int Int] Unit))
+  (defn atomic [v i]
+    (let [p (nth v 0) s (Spaces.of p) with-sign (or (= i Gpu.atomic-min) (= i Gpu.atomic-max))]
+      (do (when with-sign (words "uint("))
+          (words (cond (= i Gpu.atomic-add) "atomic_fetch_add_explicit(" (or (= i Gpu.atomic-min) (= i Gpu.atomic-least)) "atomic_fetch_min_explicit("
+                       (or (= i Gpu.atomic-max) (= i Gpu.atomic-most)) "atomic_fetch_max_explicit(" (= i Gpu.atomic-and) "atomic_fetch_and_explicit("
+                       (= i Gpu.atomic-or) "atomic_fetch_or_explicit(" (= i Gpu.atomic-xor) "atomic_fetch_xor_explicit("
+                       (= i Gpu.atomic-exchange) "atomic_exchange_explicit(" "atomic_compare("))
+          (words (if (= s Spaces.shared) "(threadgroup " "(device ")) (words (if with-sign "atomic_int*)(" "atomic_uint*)("))
+          (cond (= s Spaces.shared) (do (words "&") (word-at p 0)) (= s Spaces.frame) (Spaces.refuse "an atomic of a local") (as p i64))
+          (words "), ")
+          (if with-sign (signed (nth v 1) i32) (as (nth v 1) i32))
+          (if (= i Gpu.atomic-compare) (do (words ", ") (as (nth v 2) i32) (words ")")) (words ", memory_order_relaxed)"))
+          (when with-sign (words ")")))))
+
+  (sig pair (Fn [Int Int] Unit)) ; float2(a, b)
+  (defn pair [v i] (do (words "float2(") (as (nth v i) f32) (words ", ") (as (nth v (+ i 1)) f32) (words ")")))
+  (sig triple (Fn [Int Int] Unit))
+  (defn triple [v i] (do (words "float3(") (as (nth v i) f32) (words ", ") (as (nth v (+ i 1)) f32) (words ", ") (as (nth v (+ i 2)) f32) (words ")")))
+  (sig cell (Fn [Int Int Int] Unit)) ; uint2(a, b)
+  (defn cell [v i n]
+    (do (words (if (= n 2) "uint2(" "uint3(")) (as (nth v i) i32) (words ", ") (as (nth v (+ i 1)) i32)
+        (when (= n 3) (do (words ", ") (as (nth v (+ i 2)) i32))) (words ")")))
+  (sig from-table (Fn [(Ptr Byte) Int] Unit))
+  (defn from-table [table x] (do (words table) (words "[") (as x i32) (words "].t")))
+  (sig sampled (Fn [Int] Unit))
+  (defn sampled [v] (do (words ".sample(") (from-table "samplers" (nth v 1)) (words ", ")))
+
+  (sig effect (Fn [Int Int] Unit))
+  (defn effect [v i]
+    (cond (= i Gpu.barrier) (words "threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device | mem_flags::mem_texture)")
+          (and (>= i Gpu.atomic-add) (<= i Gpu.atomic-compare)) (atomic v i)
+          (= i Gpu.across-x) (do (words "dfdx(") (as (nth v 0) f32) (words ")"))
+          (= i Gpu.across-y) (do (words "dfdy(") (as (nth v 0) f32) (words ")"))
+          (= i Gpu.across-both) (do (words "fwidth(") (as (nth v 0) f32) (words ")"))
+          (= i Gpu.discard) (words "discard_fragment()")
+          (= i Gpu.sample) (do (from-table "textures" (nth v 0)) (sampled v) (pair v 2) (words ")"))
+          (= i Gpu.sample-level) (do (from-table "textures" (nth v 0)) (sampled v) (pair v 2) (words ", level(") (as (nth v 4) f32) (words "))"))
+          (= i Gpu.sample-slopes)
+          (do (from-table "textures" (nth v 0)) (sampled v) (pair v 2) (words ", gradient2d(") (pair v 4) (words ", ") (pair v 6) (words "))"))
+          (= i Gpu.texel) (do (from-table "textures" (nth v 0)) (words ".read(") (cell v 1 2) (words ", ") (as (nth v 3) i32) (words ")"))
+          (= i Gpu.texel-whole) (do (from-table "((device const WholeTexture*)textures)" (nth v 0)) (words ".read(") (cell v 1 2) (words ", ") (as (nth v 3) i32) (words ")"))
+          (= i Gpu.texture-width) (do (from-table "textures" (nth v 0)) (words ".get_width(") (as (nth v 1) i32) (words ")"))
+          (= i Gpu.texture-height) (do (from-table "textures" (nth v 0)) (words ".get_height(") (as (nth v 1) i32) (words ")"))
+          (= i Gpu.sample-volume) (do (from-table "volumes" (nth v 0)) (sampled v) (triple v 2) (words ", level(") (as (nth v 5) f32) (words "))"))
+          (= i Gpu.volume-texel) (do (from-table "volumes" (nth v 0)) (words ".read(") (cell v 1 3) (words ", ") (as (nth v 4) i32) (words ")"))
+          (= i Gpu.image-load) (do (from-table "images" (nth v 0)) (words ".read(") (cell v 1 2) (words ")"))
+          (= i Gpu.volume-load) (do (from-table "volume_images" (nth v 0)) (words ".read(") (cell v 1 3) (words ")"))
+          (= i Gpu.image-store) (do (from-table "images" (nth v 0)) (words ".write(") (colour v 3) (words ", ") (cell v 1 2) (words ")"))
+          (= i Gpu.volume-store) (do (from-table "volume_images" (nth v 0)) (words ".write(") (colour v 4) (words ", ") (cell v 1 3) (words ")"))
+          (= i Gpu.load-four)
+          (do (Spaces.check-four (nth v 0))
+              (words "*(device const uint4*)(") (as (nth v 0) i64) (words ")"))
+          (= i Gpu.image-width) (do (from-table "images" (nth v 0)) (words ".get_width()"))
+          (= i Gpu.image-height) (do (from-table "images" (nth v 0)) (words ".get_height()"))
+          (ray v i)))
+  (sig colour (Fn [Int Int] Unit))
+  (defn colour [v i]
+    (do (words "float4(") (as (nth v i) f32) (words ", ") (as (nth v (+ i 1)) f32) (words ", ") (as (nth v (+ i 2)) f32) (words ", ") (as (nth v (+ i 3)) f32) (words ")")))
+
+  ; ray-start: scene, from, least distance, way, most distance, what it can hit, and 1 to stop at the first hit + 2 if all that is there
+  ; counts as solid + 4 if nothing does.
+  (sig ray (Fn [Int Int] Unit))
+  (defn ray [v i]
+    (cond (= i Gpu.ray-start)
+          (do (words "start_ray(query, *(device const raytracing::instance_acceleration_structure*)(") (as (nth v 0) i64) (words "), raytracing::ray(")
+              (triple v 1) (words ", ") (triple v 5) (words ", ") (as (nth v 4) f32) (words ", ") (as (nth v 8) f32) (words "), ")
+              (as (nth v 9) i32) (words ", ") (as (nth v 10) i32) (words ")"))
+          (= i Gpu.ray-next) (words "uint(query.next())")
+          (= i Gpu.ray-accept) (words "query.commit_triangle_intersection()")
+          (= i Gpu.hit-kind) (words "uint(query.get_committed_intersection_type() != raytracing::intersection_type::none)")
+          (let [done (nth v 0)
+                ask (fn [part] (do (as done bool) (words " ? query.get_committed_") (words part) (words "() : query.get_candidate_") (words part) (words "()")))]
+            (cond (= i Gpu.hit-distance) (do (as done bool) (words " ? query.get_committed_distance() : query.get_candidate_triangle_distance()"))
+                  (= i Gpu.hit-instance) (ask "user_instance_id")
+                  (= i Gpu.hit-geometry) (ask "geometry_id")
+                  (= i Gpu.hit-primitive) (ask "primitive_id")
+                  (= i Gpu.hit-u) (do (words "(") (ask "triangle_barycentric_coord") (words ").x"))
+                  (= i Gpu.hit-v) (do (words "(") (ask "triangle_barycentric_coord") (words ").y"))
+                  (do (words "uint(") (as done bool) (words " ? query.is_committed_triangle_front_facing() : query.is_candidate_triangle_front_facing())"))))))
+
+  ; The results that are used, of a call that gives more than one: x, y, z and w of a colour.
+  (sig call (Fn [Int] Unit))
+  (defn call [v]
+    (let [i (Gpu.instruction (num v)) r (next v) used (is-used v)]
+      (do (when (not (Gpu.is-one (num v))) (do (say "slarp: a shader cannot call ") (Spaces.say-function (num v)) (Spaces.refuse "a function is missing")))
+          (when (or used (Gpu.does-something i))
+            (do (line)
+                (when used (do (words "auto r") (digits v) (words " = ")))
+                (effect v i)
+                (end-line)))
+          (while (and (>= r 0) (is r Op.result))
+            (do (when (> (wanted r) 0)
+                  (do (begin r) (words "r") (digits v) (when (gives-four i) (dot (num r))) (end-line)))
+                (set! r (next r)))))))
+  (sig gives-four (Fn [Int] Bool))
+  (defn gives-four [i] (or (or (and (>= i Gpu.sample) (<= i Gpu.texel)) (and (>= i Gpu.sample-volume) (<= i Gpu.image-load))) (or (= i Gpu.volume-load) (= i Gpu.load-four))))
+
+  ; ---- steps
+
+  ; "const uint v12 = ", or "v12 = " if it has a variable.
+  (sig begin (Fn [Int] Unit))
+  (defn begin [v]
+    (do (line)
+        (when (not (needs-variable v)) (do (words "const ") (words (type-name (kind v))) (words " ")))
+        (name-of v) (words " = ")))
+
+  (sig instruction (Fn [Int] Unit))
+  (defn instruction [v]
+    (cond (or (is v Op.phi) (is v Op.result)) ()
+          (or (is v Op.store) (is v Op.store-volatile)) (store v)
+          (is v Op.call) (call v)
+          (is v Op.call-pointer) (Spaces.refuse "it calls a pointer")
+          (and (= (wanted v) 0) (not (is v Op.load-volatile))) ()
+          (or (is v Op.load) (is v Op.load-volatile)) (do (begin v) (load v) (end-line))
+          (do (begin v) (make v) (end-line))))
+
+  ; All at once: one of the values can be another of these phis.
+  (sig phi-moves (Fn [Int Int] Unit))
+  (defn phi-moves [b to]
+    (let [v (top to) n 0 x -1]
+      (do (while (and (>= v 0) (is v Op.phi)) (do (when (and (> (wanted v) 0) (/= (nth v (from-block v b)) v)) (do (set! n (+ n 1)) (set! x v))) (set! v (next v))))
+          (if (= n 1)
+            (do (line) (name-of x) (words " = ") (as (nth x (from-block x b)) (kind x)) (end-line))
+            (when (> n 0)
+              (do (line) (words "{")
+                  (each-phi b to (fn [v x] (do (words " const ") (words (type-name (kind v))) (words " n") (digits v) (words " = ") (as x (kind v)) (words ";"))))
+                  (each-phi b to (fn [v x] (do (words " ") (name-of v) (words " = n") (digits v) (words ";"))))
+                  (words " }\n")))))))
+  (sig each-phi (Fn [Int Int (Fn [Int Int] Unit)] Unit))
+  (defn each-phi [b to f]
+    (let [v (top to)]
+      (while (and (>= v 0) (is v Op.phi))
+        (do (let [x (nth v (from-block v b))] (when (and (> (wanted v) 0) (/= x v)) (f v x))) (set! v (next v))))))
+
+  (sig body (Fn [] Unit))
+  (defn body []
+    (let [i 0]
+      (while (< i steps)
+        (let [s (step i) x (about i)]
+          (do (cond (= s one-value) (instruction x)
+                    (= s moves) (phi-moves x (more i))
+                    (= s an-if) (do (line) (words "if (") (as x bool) (words ") {\n") (set! depth (+ depth 1)))
+                    (= s an-else) (do (set! depth (- depth 1)) (line) (words "} else {\n") (set! depth (+ depth 1)))
+                    (= s a-loop) (do (line) (words "while (true) {\n") (set! depth (+ depth 1)))
+                    (= s a-once) (do (line) (words "switch (0) { default: {\n") (set! depth (+ depth 1)))
+                    (or (= s end-if) (= s end-loop)) (do (set! depth (- depth 1)) (line) (words "}\n"))
+                    (= s end-once) (do (set! depth (- depth 1)) (line) (words "}}\n"))
+                    (= s a-break) (do (line) (words "break;\n"))
+                    (= s a-continue) (do (line) (words "continue;\n"))
+                    (= s set-way) (do (line) (words "way = ") (digits (+ x 1)) (end-line))
+                    (= s if-way) (do (line) (words "if (way == ") (digits (+ x 1)) (words ") { way = 0;\n") (set! depth (+ depth 1)))
+                    (= s the-end) (do (line) (words (if (= Spaces.stage Spaces.compute) "return;\n" "return out;\n")))
+                    ())
+              (set! i (+ i 1)))))))
+
+  ; ---- all of it
+
+  (sig stage-struct (Fn [(Ptr Byte) Int Int] Unit))
+  (defn stage-struct [name s n]
+    (let [i 4]
+      (do (words "struct ") (words name) (words " {\n  float4 place [[position]];\n")
+          (while (< i n)
+            (do (words (if (is-whole s i) "  uint a" "  float a")) (digits i) (words " [[user(a") (digits i) (words (if (is-whole s i) "), flat]];\n" ")]];\n"))
+                (set! i (+ i 1))))
+          (words "};\n"))))
+  (sig colours (Fn [Int] Unit))
+  (defn colours [n]
+    (let [i 0]
+      (do (words "struct Out {\n")
+          (while (< (* 4 i) n) (do (words (if (is-whole Spaces.out (* 4 i)) "  uint4 c" "  float4 c")) (digits i) (words " [[color(") (digits i) (words ")]];\n") (set! i (+ i 1))))
+          (words "};\n"))))
+
+  (sig variables (Fn [] Unit))
+  (defn variables []
+    (do (words "  uint way = 0;\n")
+        (when (> Spaces.frame-words 0) (do (words "  uint frame[") (digits Spaces.frame-words) (words "];\n")))
+        (each (fn [v b]
+          (when (needs-variable v) (do (words "  ") (words (type-name (kind v))) (words " ") (name-of v) (words (if (= (kind v) bool) " = false;\n" " = 0;\n"))))))))
+
+  (sig has-rays (Fn [] Bool))
+  (defn has-rays [] (uses-from Gpu.ray-start Gpu.hit-is-front))
+  (def uses-found false)
+  (sig uses-from (Fn [Int Int] Bool))
+  (defn uses-from [a b]
+    (do (set! uses-found false)
+        (each (fn [v at-block] (when (is v Op.call) (let [i (Gpu.instruction (num v))] (when (and (>= i a) (<= i b)) (set! uses-found true))))))
+        uses-found))
+
+  (sig uses-pure (Fn [Int] Bool))
+  (defn uses-pure [i] (do (set! uses-found false) (each (fn [v at-block] (when (and (is v Op.gpu) (= (num v) i)) (set! uses-found true)))) uses-found))
+
+  (sig function (Fn [] Unit))
+  (defn function []
+    (do (set! depth 1)
+        (words "#include <metal_stdlib>\nusing namespace metal;\n")
+        (words "struct Texture { texture2d<float> t; };\nstruct WholeTexture { texture2d<uint> t; };\nstruct Sampler { sampler t; };\nstruct Volume { texture3d<float> t; };\n")
+        ; Metal lets a shader write to more kinds of picture than it lets one read and write
+        (words "struct Image { texture2d<float, access::") (words (if (uses-from Gpu.image-load Gpu.image-load) "read_write" "write"))
+        (words "> t; };\nstruct VolumeImage { texture3d<float, access::") (words (if (uses-from Gpu.volume-load Gpu.volume-load) "read_write" "write")) (words "> t; };\n")
+        (words "[[maybe_unused]] static inline float least(float a, float b) { return b < a ? b : a; }\n[[maybe_unused]] static inline float most(float a, float b) { return a < b ? b : a; }\n")
+        (words "template <typename P> [[maybe_unused]] static inline uint atomic_compare(P p, uint old, uint n) {\n  uint was = old;\n")
+        (words "  while (!atomic_compare_exchange_weak_explicit(p, &was, n, memory_order_relaxed, memory_order_relaxed) && was == old) {}\n  return was;\n}\n")
+        (when (has-rays)
+          (do (words "using Query = raytracing::intersection_query<raytracing::triangle_data, raytracing::instancing>;\n")
+              (words "static inline void start_ray(thread Query& query, raytracing::instance_acceleration_structure scene, raytracing::ray ray, uint mask, uint how) {\n")
+              (words "  raytracing::intersection_params p;\n  p.accept_any_intersection((how & 1) != 0);\n")
+              (words "  p.force_opacity((how & 2) != 0 ? raytracing::forced_opacity::opaque : (how & 4) != 0 ? raytracing::forced_opacity::non_opaque : raytracing::forced_opacity::none);\n")
+              (words "  query.reset(ray, scene, mask, p);\n}\n")))
+        (when (= Spaces.stage Spaces.vertex) (stage-struct "Out" Spaces.out Shader.out-count))
+        (when (= Spaces.stage Spaces.fragment) (do (stage-struct "In" Spaces.in Shader.in-count) (colours Shader.out-count)))
+        (words (cond (= Spaces.stage Spaces.compute) "kernel void shader(" (= Spaces.stage Spaces.vertex) "vertex Out shader(" "fragment Out shader("))
+        (words "constant uchar* arguments [[buffer(0)]], device const Texture* textures [[buffer(1)]], device const Sampler* samplers [[buffer(2)]],\n")
+        (words "  device const Image* images [[buffer(3)]], device const Volume* volumes [[buffer(4)]], device const VolumeImage* volume_images [[buffer(5)]],\n")
+        (words (cond (= Spaces.stage Spaces.compute)
+                     "  uint3 id [[thread_position_in_grid]], uint3 in_group [[thread_position_in_threadgroup]], uint3 group [[threadgroup_position_in_grid]],\n  uint index_in_group [[thread_index_in_threadgroup]], uint3 groups [[threadgroups_per_grid]]) {\n"
+                     (= Spaces.stage Spaces.vertex) "  uint vertex_index [[vertex_id]], uint instance_index [[instance_id]]) {\n  Out out = {};\n"
+                     (do (words "  In in [[stage_in]], bool is_front [[front_facing]]")
+                         (when (uses-pure Gpu.primitive-index) (words ", uint primitive_index [[primitive_id]]"))
+                         ") {\n  Out out = {};\n")))
+        (when (> Spaces.shared-words 0) (do (words "  threadgroup uint shared[") (digits Spaces.shared-words) (words "];\n")))
+        (when (has-rays) (words "  Query query;\n"))
+        (variables)
+        (body)
+        (when (/= Spaces.stage Spaces.compute) (words "  return out;\n"))
+        (words "}\n"))))

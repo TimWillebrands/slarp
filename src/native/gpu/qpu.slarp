@@ -1,0 +1,90 @@
+; The instructions of a QPU, the processor in the V3D 4.2 of a Raspberry Pi 4, and how they are written down. It does 16 calls of the
+; shader at once: 16 lanes, each with its own number in every register.
+;
+; An instruction is 64 bits and does two things together: one of the add unit and one of the multiply unit. It can also have a signal,
+; that loads a number of the uniforms or of memory, or that gives the processor to the other thread. The numbers here are those of
+; src/broadcom/qpu/ in Mesa. tests/shaders.slarp has words with the text that Mesa gives for them.
+(defmodule Native.Qpu
+  ; ---- what the add unit does. In a column: the operation, how many operands it has, and what is in the place of those that it has not
+  (def nop 0) (def fadd 1) (def fsub 2) (def fmin 3) (def fmax 4) (def fcmp 5) (def add 6) (def sub 7) (def min 8) (def max 9)
+  (def umin 10) (def umax 11) (def shl 12) (def shr 13) (def asr 14) (def ror 15) (def and-op 16) (def or-op 17) (def xor 18)
+  (def not-op 19) (def neg 20) (def recip 21) (def rsqrt 22) (def exp 23) (def log 24) (def sin 25)
+  (def fround 26) (def ftrunc 27) (def ffloor 28) (def fceil 29) (def ftoin 30) (def ftoiz 31) (def ftouz 32) (def itof 33) (def utof 34)
+  (def clz 35) (def tidx 36) (def eidx 37) (def msf 38) (def barrierid 39) (def tmuwt 40)
+  ; ---- and the multiply unit
+  (def mul-add 64) (def mul-sub 65) (def umul24 66) (def smul24 67) (def multop 68) (def mov 69) (def fmul 70) (def mul-nop 71)
+  ; ---- what is a signal, or only there for the steps in between
+  (def load-uniform 80)                ; the next number of the uniforms, for all lanes
+  (def load-memory 81)                 ; the next number that comes back from memory
+  (def switch 82)                      ; to the other thread, after two more instructions
+  (def branch 83)
+  (def label 84)
+  (def last-switch 85)                 ; the one before the end has to say so, by being there twice
+  (def the-end 86)
+
+  (sig is-multiply (Fn [Int] Bool))
+  (defn is-multiply [o] (and (>= o 64) (< o 80)))
+  (sig is-slow (Fn [Int] Bool))        ; for a unit that all lanes share, one after the other
+  (defn is-slow [o] (and (>= o recip) (<= o sin)))
+  (sig operands (Fn [Int] Int))
+  (defn operands [o]
+    (cond (or (= o nop) (or (= o mul-nop) (or (>= o 80) (and (>= o tidx) (<= o tmuwt))))) 0
+          (or (= o mov) (and (>= o not-op) (<= o clz))) 1
+          2))
+
+  ; ---- places that are no register
+  (def nowhere 6)
+  (def to-memory 11)                   ; what to write
+  (def at-memory 12)                   ; where: that starts it
+  (def at-memory-how 13)               ; the same, and the next number of the uniforms says what to do
+  (def to-sync 18)
+
+  ; ---- numbers that an instruction can have in it
+  (sig small (Fn [Int] Int))           ; which one the 32 bits of n are, or -1
+  (defn small [n]
+    (cond (< n 16) n
+          (>= n 0xfffffff0) (- n 0xffffffe0)
+          (and (= (bit-and n 0x7fffff) 0) (and (>= n 0x3b800000) (<= n 0x43000000))) (+ 32 (/ (- n 0x3b800000) 0x800000))
+          -1))
+
+  ; ---- one word
+
+  (def add-op 0) (def add-to 0) (def add-a 0) (def add-b 0)   ; an operand: 0 to 5 is that accumulator, 6 is register A, and 7 is B
+  (def mul-op 0) (def mul-to 0) (def mul-a 0) (def mul-b 0)   ; where to: a register, or 64 more than one of the places above
+  (def signal 0) (def condition 0) (def port-a 0) (def port-b 0)
+
+  ; Each operation of the add unit: its number, and what is in the operands that it has not.
+  (sig add-code (Fn [Int] Int))
+  (defn add-code [o]
+    (cond (= o nop) 187 (= o fadd) 5 (= o fsub) 69 (= o fmin) 133 (= o fmax) 133 (= o fcmp) 197 (= o add) 56 (= o sub) 60 (= o min) 120 (= o max) 121
+          (= o umin) 122 (= o umax) 123 (= o shl) 124 (= o shr) 125 (= o asr) 126 (= o ror) 127 (= o and-op) 181 (= o or-op) 182 (= o xor) 183
+          (<= o recip) 186 (<= o sin) 188 (or (= o fround) (or (= o ftrunc) (or (= o ftoin) (= o ftoiz)))) 245
+          (or (= o ffloor) (or (= o fceil) (= o ftouz))) 246 (<= o clz) 252 187))
+  (sig add-second (Fn [Int] Int))
+  (defn add-second [o]
+    (cond (= o not-op) 0 (= o neg) 1 (= o recip) 5 (= o rsqrt) 3 (= o exp) 4 (= o log) 5 (= o sin) 6 (= o fround) 0 (= o ftrunc) 4 (= o ffloor) 0 (= o fceil) 4
+          (= o ftoin) 3 (= o ftoiz) 7 (= o ftouz) 3 (= o itof) 0 (= o clz) 3 (= o utof) 4 (>= o msf) 2 0))
+  (sig add-first (Fn [Int] Int))
+  (defn add-first [o] (cond (= o tidx) 1 (= o eidx) 2 (= o barrierid) 4 (= o tmuwt) 5 0))
+  (sig mul-code (Fn [Int] Int))
+  (defn mul-code [o] (cond (= o mul-add) 1 (= o mul-sub) 2 (= o umul24) 3 (= o smul24) 9 (= o multop) 10 (= o fmul) 21 15))
+
+  (sig at-bit (Fn [Int Int] Int))
+  (defn at-bit [n bit] (bit-shift-left n bit))
+  (sig word (Fn [] Int))
+  (defn word []
+    (let [a (if (>= (operands add-op) 1) add-a (add-first add-op)) b (if (= (operands add-op) 2) add-b (add-second add-op))
+          c (if (>= (operands mul-op) 1) mul-a 0) d (cond (= (operands mul-op) 2) mul-b (= mul-op mov) 7 4)
+          other-way (cond (or (= add-op fadd) (= add-op fmin)) (> a b) (= add-op fmax) (<= a b) false)] ; the order says which of two it is
+      (+ (at-bit (mul-code mul-op) 58) (+ (at-bit signal 53) (+ (at-bit condition 46) (+ (at-bit (bit-and mul-to 63) 38) (+ (at-bit (bit-and add-to 63) 32)
+      (+ (at-bit (/ add-to 64) 44) (+ (at-bit (/ mul-to 64) 45)
+      (+ (at-bit (add-code add-op) 24) (+ (at-bit d 21) (+ (at-bit c 18) (+ (at-bit (if other-way a b) 15) (+ (at-bit (if other-way b a) 12)
+      (+ (at-bit port-a 6) port-b)))))))))))))))
+
+  ; A jump over so many bytes from the fourth instruction behind it, if the lanes say so: 0 always, 4 all of them have flag A, 5 any has not, 6 any
+  ; has, 7 none has. It takes the next number of the uniforms, for how far those have to go.
+  (sig jump-word (Fn [Int Int] Int))
+  (defn jump-word [when-lanes bytes]
+    (+ (at-bit 1 57)
+       (+ (at-bit (/ (bit-and bytes 0xffffff) 8) 35)
+          (+ (at-bit when-lanes 32) (+ (at-bit (bit-and (bit-shift-right bytes 24) 255) 24) (+ (at-bit 1 15) (+ (at-bit 1 14) (at-bit 1 12)))))))))

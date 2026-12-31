@@ -48,26 +48,39 @@
 
   ; p branches to two ways that meet again at once, in s: then the phis there are a choice in p.
   ; What little they do on the way p does then in any case.
+  ;
+  ; In a shader that may be more, also with floats. A graphics processor does many calls at once: if they part, it does both ways one
+  ; after the other, and its own compiler only unrolls a loop with few ways through it. But a comparison of floats in a loop in a loop
+  ; stays behind its branch: there a ray goes through a hierarchy, and an early way out is worth more (7 % on an RTX 4070).
+  (def most-cheap 1) (def most-cheap-in-shader 10)
+  (def most-phis 2) (def most-phis-in-shader 8)
   (sig is-cheap (Fn [Int] Bool))
   (defn is-cheap [v]
     (let [o (op v)]
-      (any-of (= o Op.add) (= o Op.sub) (and (>= o Op.and-op) (<= o Op.sar)) (= o Op.compare) (= o Op.sign) (and (= o Op.choose) (not (is-float v))))))
+      (any-of (= o Op.add) (= o Op.sub) (and (>= o Op.and-op) (<= o Op.sar)) (= o Op.compare) (= o Op.sign) (and (= o Op.choose) (not (is-float v)))
+              (and Gpu.for-shader (is-cheap-in-shader v)))))
+  (sig is-cheap-in-shader (Fn [Int] Bool))
+  (defn is-cheap-in-shader [v]
+    (let [o (op v)]
+      (any-of (= o Op.mul) (and (>= o Op.smax) (<= o Op.umin)) (and (>= o Op.fadd) (<= o Op.fmul)) (and (= o Op.fcompare) (< (Shape.depth (home v)) 2)) (and (>= o Op.from-signed) (<= o Op.choose))
+              (and (= o Op.gpu) (any-of (and (>= (num v) Gpu.floor) (<= (num v) Gpu.precise)) (and (>= (num v) Gpu.least) (<= (num v) Gpu.fma)))))))
+  ; How much b does before it leaves, or 100 if that is too much.
   (sig cheap (Fn [Int] Int))
   (defn cheap [b]
-    (let [v (top b) n 0]
-      (do (while (and (>= v 0) (not (is v Op.jump))) (do (set! n (if (is-cheap v) (+ n 1) 100)) (set! v (if (> n 2) -1 (next v))))) (if (< v 0) 100 n))))
+    (let [v (top b) n 0 most (if Gpu.for-shader most-cheap-in-shader most-cheap)]
+      (do (while (and (>= v 0) (not (ends v))) (do (set! n (if (is-cheap v) (+ n 1) 100)) (set! v (if (> n most) -1 (next v))))) (if (< v 0) 100 n))))
   (sig side (Fn [Int Int] Int))
-  (defn side [p b] (if (and (= (Shape.comers b) 1) (<= (cheap b) 1)) (yes b) b))
+  (defn side [p b] (if (all-of (= (Shape.comers b) 1) (is (bottom b) Op.jump) (< (cheap b) 100)) (yes b) b))
   (sig before-end (Fn [Int Int] Unit))
   (defn before-end [p b]
-    (let [v (top b)] (while (not (is v Op.jump)) (let [after (next v)] (do (take-out v) (before (bottom p) v) (set! v after))))))
+    (let [v (top b)] (while (not (ends v)) (let [after (next v)] (do (take-out v) (before (bottom p) v) (set! v after))))))
   (sig choose (Fn [Int] Unit))
   (defn choose [p]
     (let [y (yes p) n (no p) sy (side p y) sn (side p n) s (cond (= sy sn) sy (= sy n) n (= sn y) y -1)]
       (when (all-of (>= s 0) (= (Shape.comers s) 2) (/= s p) (or (/= y s) (/= n s)))
         (let [from-y (if (= y s) p y) from-n (if (= n s) p n) v (top s) count 0 c (one (bottom p)) going true]
           (do (while (and (>= v 0) (is v Op.phi)) (do (set! count (+ count 1)) (set! v (next v))))
-              (when (and (<= count 2) (/= from-y from-n))
+              (when (and (<= count (if Gpu.for-shader most-phis-in-shader most-phis)) (/= from-y from-n))
                 (do (when (/= y s) (before-end p y))
                     (when (/= n s) (before-end p n))
                     (set! v (top s))
@@ -79,6 +92,47 @@
                     (set-op! (bottom p) Op.jump) (set-one! (bottom p) -1)
                     (set-yes! p s) (set-no! p -1)
                     (set! changed true))))))))
+
+  ; ---- in a shader: `and` and `or` of little things without a branch
+
+  ; Is it always 0 or 1?
+  (sig is-truth (Fn [Int Int] Bool))
+  (defn is-truth [v deep]
+    (cond (any-of (is v Op.compare) (is v Op.fcompare)) true
+          (is-number v) (or (= (num v) 0) (= (num v) 1))
+          (any-of (= deep 0) (not (any-of (is v Op.and-op) (is v Op.or-op) (is v Op.xor)))) false
+          (and (is-truth (one v) (- deep 1)) (is-truth (two v) (- deep 1)))))
+  ; p goes to b, and else to x. b does little, and then goes on to t or to x too: then p can say at once whether it is t or x.
+  (sig merge (Fn [Int] Bool))
+  (defn merge [p]
+    (if (not (is (bottom p) Op.branch)) false (or (merge-by p (yes p) (no p)) (merge-by p (no p) (yes p)))))
+  (sig merge-by (Fn [Int Int Int] Bool))
+  (defn merge-by [p b x]
+    (if (not (all-of (/= b x) (/= b p) (>= (bottom b) 0) (= (Shape.comers b) 1) (is (bottom b) Op.branch) (not (has-phis b)) (leads-to b x) (/= (yes b) (no b)) (not (leads-to b b))
+                     (is-truth (one (bottom p)) 8) (is-truth (one (bottom b)) 8) (< (cheap b) 100)))
+      false
+      (let [t (if (= (yes b) x) (no b) (yes b)) v (top x) count 0
+            in-p (fn [o a c] (let [y (value o Type.i32 a c -1 0)] (do (before (bottom p) y) y)))]
+        (do (while (and (>= v 0) (is v Op.phi)) (do (set! count (+ count 1)) (set! v (next v))))
+            (if (> count most-phis-in-shader)
+              false
+              (let [to-b (one (bottom p)) on (one (bottom b))]
+                (do (before-end p b)
+                    (when (= (no p) b) (set! to-b (in-p Op.xor to-b (number 1))))
+                    (when (= (no b) t) (set! on (in-p Op.xor on (number 1))))
+                    (set! v (top x))
+                    (while (and (>= v 0) (is v Op.phi))
+                      (let [i (from-block v p) from-p (real (nth v i)) from-b (real (nth v (from-block v b)))]
+                        (do (when (/= from-p from-b)
+                              (let [y (value Op.choose (type v) to-b from-b from-p 0)] (do (before (bottom p) y) (set-item! (+ (list v) i) y))))
+                            (drop-item v (from-block v b))
+                            (set! v (next v)))))
+                    (comes-from t b p)
+                    (set-one! (bottom p) (in-p Op.and-op to-b on))
+                    (set-yes! p t) (set-no! p x)
+                    (unlink (bottom b)) (set-yes! b -1) (set-no! b -1)
+                    (set! changed true)
+                    true)))))))
 
   ; ---- a branch on a phi, with a number for some of the ways in: those go straight to where it leads
 
@@ -181,6 +235,7 @@
           (while (and ever (< i 6))
             (do (set! ever false)
                 (round (fn [b] (when (is (bottom b) Op.branch) (choose b))))
+                (when Gpu.for-shader (round (fn [b] (while (merge b) ()))))
                 (count-uses)
                 (round thread)
                 (round (fn [b] (when (all-of (/= b 0) (is (top b) Op.jump)) (skip b))))

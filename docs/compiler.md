@@ -39,7 +39,8 @@ it.
    If it makes or follows a raw pointer, calls C, or skips a check, add it to `unsafe-form`, `unsafe-top` or
    `unsafe-function`, at the top of `Expand.Guard`, and to the table in [Safe code](safe-code.md). Do the same for
    a function in `std/` that does not check what its caller says about memory. You do not have to add a function that reaches the outside world: the compiler finds it
-   and refuses it in safe code. If safe code should be able to use it, `offer` it, and give the reason in
+   and refuses it in safe code. If it reads, writes or calls something in a new way, note that as an event in `Gen.Reach`, or [the check for data races](front-end.md#threads) does not
+   see it. If safe code should be able to use it, `offer` it, and give the reason in
    [`tests/authority.slarp`](../tests/authority.slarp).
 3. For a new rule, add to [`tests/errors.md`](../tests/errors.md) a program that is rejected and a
    similar one that is accepted. Add to [`tests/mutants.md`](../tests/mutants.md) a change that
@@ -59,6 +60,7 @@ it.
 | `./nob.slarp check-bootstrap` | Whether the bootstrap is what the one before it makes of the source |
 | `./nob.slarp native-test` | Whether programs do the same with and without the steps of the back end that only make them better |
 | `./nob.slarp wasm-test` | Whether programs, and the compiler itself, do the same as [WebAssembly](webassembly.md), and whether the source makes a good next bootstrap |
+| `./nob.slarp gpu-test` | Whether [shaders](gpu.md) do the same as the functions that they are made from, on this graphics processor and on a simulated V3D |
 | `./nob.slarp windows-test` | Whether `slarp.exe` does the same as `./slarp`, and makes itself again. It needs Wine. CI does it on Windows |
 | `./nob.slarp os-test` | Whether [SlarpOS](../slarpos) works, in the emulator. That also runs the compiler and most test programs on it |
 

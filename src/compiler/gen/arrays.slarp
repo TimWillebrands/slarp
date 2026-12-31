@@ -1,6 +1,6 @@
 ; Code for arrays.
 (defmodule Gen.Arrays
-  (use Tables Output Nodes Types Instructions Ownership Expressions)
+  (use Tables Output Nodes Types Instructions Scope Lifetimes Ownership Expressions Reach)
   (private check-array gen-array-ref emit-nth)
 
   (sig gen-array (Fn [Int Int] Int))
@@ -24,6 +24,7 @@
                   (do (emit-store (Pointer.get arg-val (+ base i))
                                   (emit-element data (emit-const t-int i) t (type-of data)))
                       (set! i (+ i 1))))
+                (note-alloc n)
                 (absorb-args
                   (emit-insert
                     (emit-insert (emit-insert (emit-zero (make-type ty-array t)) data 0) count 1)
@@ -58,7 +59,7 @@
   (sig gen-raw (Fn [Int Int] Int))
   (defn gen-raw [n a]
     (let [r (gen-array-ref n a) t (ty-arg (type-of r))]
-      (emit-load (emit-member r t 0 (type-of r)) (make-type ty-ptr (ty-arg t)))))
+      (let [v (emit-load (emit-member r t 0 (type-of r)) (make-type ty-ptr (ty-arg t)))] (do (reach-as v r) v))))
 
   (sig gen-nth (Fn [Int Int] Int))
   (defn gen-nth [n a]
@@ -67,6 +68,24 @@
           i (gen-as (next a) t-int n)
           v (emit-nth n r i (ty-arg (ty-arg (type-of r))))]
       (do (set! arg-count base) (borrow-from v r) v)))
+
+  ; Array.part: a = array, from, how many. A reference to an array of its own that has its elements in the other one.
+  ; That is in a slot of this scope, as a temporary that nobody drops.
+  (sig gen-part (Fn [Int Int] Int))
+  (defn gen-part [n a]
+    (let [base arg-count r (push-arg (gen-array-ref n a) a) t (ty-arg (type-of r))
+          from (gen-as (next a) t-int n) count (gen-as (next (next a)) t-int n)
+          size (emit-size (ty-arg t)) line (emit-const t-int (line-of n)) part (fresh t)]
+      (do (emit "func.call @\".part\"(") (emit-val r) (emit ", ") (emit-val from) (emit ", ") (emit-val count) (emit ", ")
+          (emit-val size) (emit ", ") (emit-val line) (emit ") : (ptr, i64, i64, i64, i64) -> ") (emit-type t) (put \newline)
+          (let [slot (spill part)]
+            (do (push-env -1 slot t-int true false)
+                (bound-at (- env-count 1) n)
+                (let [v (emit-retype slot (make-type ty-ref t))]
+                  (do (borrow-from v r)
+                      (widen-borrow v (- env-count 1) (- env-count 1))
+                      (set! arg-count base)
+                      v)))))))
 
   (sig gen-push-back (Fn [Int Int] Int))
   (defn gen-push-back [n a]
@@ -80,7 +99,8 @@
             (emit ") : (") (emit-type t) (emit ", i64, i64) -> ") (emit-type t) (put \newline)
             (let [data (emit-extract grown 0 (make-type ty-ptr (ty-arg t)))
                   len (emit-extract grown 1 t-int)]
-              (do (emit-store x (emit-element data len (ty-arg t) (type-of data)))
+              (do (note-alloc n)
+                  (emit-store x (emit-element data len (ty-arg t) (type-of data)))
                   (absorb-args
                     (emit-insert grown
                                  (emit-binary t-int "arith.addi" "" len (emit-const t-int 1))
@@ -101,6 +121,7 @@
             (emit "func.call @\".append\"(") (emit-val array) (emit ", ") (emit-val from) (emit ", ") (emit-val count) (emit ", ")
             (emit-val size) (emit ", ") (emit-val line)
             (emit ") : (") (emit-type t) (emit ", ptr, i64, i64, i64) -> ") (emit-type t) (put \newline)
+            (note-alloc n)
             (absorb-args longer base))))))
 
   ; Array.aset: owned array in, owned array out.
@@ -113,7 +134,8 @@
               x (push-arg (gen-as (next (next a)) (ty-arg t) n) (next (next a)))
               slot (spill array)
               p (emit-nth n slot i (ty-arg t))]
-          (do (emit-drop p (ty-arg t)) (emit-store x p) (absorb-args (emit-load slot t) base))))))
+          (do (set! drop-reach (bit-or (Pointer.get val-reach array) (Pointer.get val-inside array)))
+              (emit-drop p (ty-arg t)) (emit-store x p) (absorb-args (emit-load slot t) base))))))
 
   ; Values of type t are replaced through a reference. References are shared, so
   ; another one may point into the old value. That is only harmless if it owns
@@ -132,6 +154,6 @@
         (check-in-place n t)
         (let [i (gen-as (next a) t-int n)
               x (gen-as (next (next a)) t n)]
-          (emit-store x (emit-nth n r i t)))
+          (do (note-write n r) (emit-store x (emit-nth n r i t))))
         (set! arg-count base)
         0))))

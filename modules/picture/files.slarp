@@ -1,0 +1,120 @@
+; Pictures as files: part of picture.slarp. PNG both ways, and JPEG to read.
+(include "value.slarp")
+(include-safe "../png.slarp")
+(include-safe "flate.slarp")
+(include-safe "jpeg.slarp")
+
+(defmodule Picture
+  (private taken filtered unfiltered ahead)
+
+  ; What a filter takes off: of the pixel to the left, of the one above, and of the one left of that.
+  (sig ahead (Fn [Int Int Int Int] Int))
+  (defn ahead [filter a b c]
+    (cond (= filter 0) 0 (= filter 1) a (= filter 2) b (= filter 3) (/ (+ a b) 2)
+          (let [pa (Int.abs (- b c)) pb (Int.abs (- a c)) pc (Int.abs (- (+ a b) (* 2 c)))] (cond (and (<= pa pb) (<= pa pc)) a (<= pb pc) b c))))
+
+  ; Byte x of row y with this filter.
+  (sig taken (Fn [(Ref (Array Byte)) Int Int Int Int Int] Int))
+  (defn taken [s row step filter y x]
+    (let [i (+ (* y row) x) left (>= x step) up (> y 0)
+          a (if left (cast Int @(Array.nth s (- i step))) 0) b (if up (cast Int @(Array.nth s (- i row))) 0)
+          c (if (and left up) (cast Int @(Array.nth s (- (- i row) step))) 0)]
+      (bit-and (- (cast Int @(Array.nth s i)) (ahead filter a b c)) 255)))
+  ; Each row with its filter in front: the one that leaves the numbers closest to 0.
+  (sig filtered (Fn [(Ref (Array Byte)) Int Int] (Array Byte)))
+  (defn filtered [s row step]
+    (strips (/ (Array.length s) row) (* 5 (Array.length s))
+      (fn [from to]
+        (let [out (the (Array Byte) []) s s row row step step]
+          (do (for [y from to]
+                (let [best -1 which 0]
+                  (do (foreach [filter &[0 2 1 3 4]]
+                        (let [sum 0]
+                          (do (for [x 0 row] (let [v (taken s row step @filter y x)] (set! sum (+ sum (if (< v 128) v (- 256 v))))))
+                              (when (or (< best 0) (< sum best)) (do (set! best sum) (set! which @filter))))))
+                      (set! out (Array.push-back out (cast Byte which)))
+                      (for [x 0 row] (set! out (Array.push-back out (cast Byte (taken s row step which y x))))))))
+              out)))))
+
+  ; As a PNG.
+  (sig png (Fn [(Ref Picture)] (Array Byte)))
+  (defn png [p]
+    (let [n @(Picture.bands p) w @(Picture.width p) kind (cond (= n 1) 0u8 (= n 3) 2u8 6u8)
+          head (String.append (String.append (Png.word w) &(Png.word @(Picture.height p))) &[8u8 kind 0u8 0u8 0u8])]
+      (Png.chunk (Png.chunk (Png.chunk [137u8 80u8 78u8 71u8 13u8 10u8 26u8 10u8] "IHDR" &head)
+                                                                                  "IDAT" &(Flate.pack &(filtered (Picture.bytes p) (* w n) n) 4)) "IEND" &(the (Array Byte) []))))
+
+  ; Rows without their filters.
+  (sig unfiltered (Fn [(Ref (Array Byte)) Int Int] (Array Byte)))
+  (defn unfiltered [s row step]
+    (let [out (the (Array Byte) []) rows (/ (Array.length s) (+ row 1))]
+      (do (for [y 0 rows]
+            (let [at (* y (+ row 1)) filter (cast Int @(Array.nth s at)) to (* y row)]
+              (for [x 0 row]
+                (let [i (+ to x) a (if (>= x step) (cast Int @(Array.nth &out (- i step))) 0) b (if (> y 0) (cast Int @(Array.nth &out (- i row))) 0)
+                      c (if (and (>= x step) (> y 0)) (cast Int @(Array.nth &out (- (- i row) step))) 0)]
+                  (set! out (Array.push-back out (cast Byte (+ (cast Int @(Array.nth s (+ (+ at 1) x))) (ahead filter a b c)))))))))
+          out)))
+
+  ; From a PNG, with 1, 3 or 4 bands: 4 if it says how solid something is. Of numbers of 16 bits it keeps the highest 8. `Nothing` if it is
+  ; no PNG, if it is damaged, or if its rows are interlaced.
+  (sig read-png (Fn [(Ref (Array Byte))] (Maybe Picture)))
+  (defn read-png [s]
+    (let [at 8 n (Array.length s) data (the (Array Byte) []) palette (the (Array Byte) []) clear (the (Array Byte) []) going true
+          word (fn [i] (let [out 0] (do (for [k i (+ i 4)] (set! out (+ (* 256 out) (cast Int @(Array.nth s k))))) out)))]
+      (if (or (< n 45) (not (String.= &(String.slice s 0 8) &[137u8 80u8 78u8 71u8 13u8 10u8 26u8 10u8]))) (Maybe.Nothing)
+        (do (while (and going (<= (+ at 12) n))
+              (let [size (word at) name (String.slice s (+ at 4) (+ at 8)) from (+ at 8)]
+                (if (or (< size 0) (> (+ from (+ size 4)) n)) (set! going false)
+                  (do (cond (String.is &name "IDAT") (set! data (String.append data &(String.slice s from (+ from size))))
+                            (String.is &name "PLTE") (set! palette (String.slice s from (+ from size)))
+                            (String.is &name "tRNS") (set! clear (String.slice s from (+ from size)))
+                            (String.is &name "IEND") (set! going false)
+                            ())
+                      (set! at (+ from (+ size 4)))))))
+            (let [width (word 16) height (word 20) depth (cast Int @(Array.nth s 24)) kind (cast Int @(Array.nth s 25))
+                  bands (cond (= kind 0) 1 (= kind 2) 3 (= kind 3) 1 (= kind 4) 2 (= kind 6) 4 0) step (Int.max 1 (/ (* bands depth) 8)) row (/ (+ (* width (* bands depth)) 7) 8)
+                  sound (and (and (> bands 0) (and (> width 0) (> height 0)))
+                             (and (= @(Array.nth s 28) 0u8) (and (or (= depth 8) (or (= depth 16) (and (< depth 8) (= bands 1)))) (or (/= kind 3) (<= depth 8)))))]
+              (if (not sound) (Maybe.Nothing)
+                (match (Flate.unpack &data)
+                  (Maybe.Nothing) (Maybe.Nothing)
+                  (Maybe.Just rows)
+                    (if (/= (Array.length &rows) (* height (+ row 1))) (Maybe.Nothing)
+                      (let [all (unfiltered &rows row step) most (- (bit-shift-left 1 (Int.min depth 8)) 1) seen (> (Array.length &clear) 0)
+                            ; Number k of a row, of so many bits. `raw` is all of it, for a colour that is see-through.
+                            value (let [all &all] (fn [y k] (cond (= depth 8) (cast Int @(Array.nth all (+ (* y row) k))) (= depth 16) (cast Int @(Array.nth all (+ (* y row) (* 2 k))))
+                                                                  (bit-and (bit-shift-right (cast Int @(Array.nth all (+ (* y row) (/ (* k depth) 8))))
+                                                                           (- (- 8 depth) (mod (* k depth) 8))) most))))
+                            low (let [all &all] (fn [y k] (if (= depth 16) (cast Int @(Array.nth all (+ (* y row) (+ (* 2 k) 1)))) 0)))
+                            solid (let [clear &clear value &value low &low]
+                                    (fn [y x] (let [same true]
+                                                (do (for [b 0 bands]
+                                                      (when (< (+ (* 2 b) 1) (Array.length clear))
+                                                        (let [k (+ (* x bands) b) want (+ (* 256 (cast Int @(Array.nth clear (* 2 b)))) (cast Int @(Array.nth clear (+ (* 2 b) 1))))]
+                                                          (when (/= want (if (= depth 16) (+ (* 256 (value y k)) (low y k)) (value y k))) (set! same false)))))
+                                                    (if same 0u8 255u8)))))
+                            out (the (Array Byte) []) good true]
+                        (do (for [y 0 height]
+                              (for [x 0 width]
+                                (cond (= kind 3)
+                                        (let [i (value y x)]
+                                          (if (> (+ (* 3 i) 3) (Array.length &palette)) (set! good false)
+                                            (do (for [b 0 3] (set! out (Array.push-back out @(Array.nth &palette (+ (* 3 i) b)))))
+                                                (when seen (set! out (Array.push-back out (if (< i (Array.length &clear)) @(Array.nth &clear i) 255u8)))))))
+                                      (= kind 4) (do (for [_ 0 3] (set! out (Array.push-back out (cast Byte (value y (* 2 x))))))
+                                                     (set! out (Array.push-back out (cast Byte (value y (+ (* 2 x) 1))))))
+                                      (do (for [b 0 (if (and seen (= kind 0)) 3 bands)]
+                                            (let [v (value y (+ (* x bands) (if (= kind 0) 0 b)))] (set! out (Array.push-back out (cast Byte (if (< depth 8) (/ (* v 255) most) v))))))
+                                          (when (and seen (< bands 4)) (set! out (Array.push-back out (solid y x))))))))
+                            (if (not good) (Maybe.Nothing)
+                              (Maybe.Just (of-bytes width height (cond (= kind 4) 4 (= kind 3) (if seen 4 3) (and seen (< bands 4)) 4 bands) out)))))))))))))
+
+  (sig read-jpeg (Fn [(Ref (Array Byte))] (Maybe Picture)))
+  (defn read-jpeg [s]
+    (match (Jpeg.read s)
+      (Maybe.Just p) (let [q p] (Maybe.Just (of-bytes @(Jpeg.Read.width &q) @(Jpeg.Read.height &q) @(Jpeg.Read.bands &q) (replace! (Jpeg.Read.bytes &q) (the (Array Byte) [])))))
+      (Maybe.Nothing) (Maybe.Nothing)))
+  ; From either.
+  (sig read (Fn [(Ref (Array Byte))] (Maybe Picture)))
+  (defn read [s] (if (and (> (Array.length s) 0) (= @(Array.nth s 0) 255u8)) (read-jpeg s) (read-png s))))

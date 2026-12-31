@@ -6,20 +6,20 @@
 ; says so where a type was to be inferred.
 (defmodule Look
   (use Tables Output Diagnostics Nodes Reader Source Numbers Types Linker Expand.State Expand.Names Expand.Survey Expand.Walk Expand.Guard
-       Infer.Terms Infer.Expressions Gen.Drops Vectors Ask Sigs)
+       Infer.Terms Infer.Expressions Gen.Drops Vectors Atomics Operators Ask Sigs)
   (private built-in name-count names def-form sig-form is-library add-name note-forms note-macros note-built-in
            pattern pattern-end fits is-meant fitted is-wanted emit-node emit-nodes emit-written-def is-known emit-what
            text-of-file line-file line-number line-start start-of-line first-of-line comment-start emit-comment emit-place
            use-first use-end reach-seen reach-stamp reach-count reached reach-missing note-uses is-register add-reached
            outside-name reach-name reach all-raw max-given raw-use raw-fixed is-head let-value let-use note-heads
-           note-let note-changed read-before given-bit text-use local-use choice-use is-inside name-use find-raw brings-seen brings brings-field is-given emit-comma emit-reach emit-entry
+           note-let note-changed read-before given-bit text-use local-use choice-use is-inside name-use parts-use find-raw brings-seen brings brings-field is-given emit-comma emit-reach emit-entry
            max-word row lower-case least distance contains word word-len find-word score is-meant-vector emit-missing)
 
   (def here (static (Ptr Byte) 1)) ; the current directory: a path in there is written without it
 
   ; What the language has itself. Those that are no function, such as let, are not here.
   ; tests/commands.slarp compares it with what inference says.
-  (def built-in-count 21)
+  (def built-in-count 26) ; and behind those one number for all members of vectors, and one for all atomics
   (sig built-in (Fn [Int] (Ptr Byte)))
   (defn built-in [i]
     (cond (= i 0) "Array.length (Fn [(Ref (Array a))] Int)"
@@ -42,15 +42,20 @@
           (= i 17) "Pointer.call [type pointer argument ...]"
           (= i 18) "Pointer.to (Fn [(Ref a)] (Ptr a))"
           (= i 19) "Array.append-raw (Fn [(Array a) (Ptr a) Int] (Array a))"
+          (= i 20) "str [part ...]"
+          (= i 21) "Array.part (Fn [(Ref (Array a)) Int Int] (Ref (Array a)))"
+          (= i 22) "Pointer.ref (Fn [(Ptr a)] (Ref a))"
+          (= i 23) "Pointer.take (Fn [(Ptr a) Int] a)"
+          (= i 24) "Pointer.put! (Fn [(Ptr a) Int a] Unit)"
           "Pointer.at [type address]"))
 
   ; ---------------------------------------------------------- what there is
 
   ; All names, in the order of the program: what it defines, then macros, then what is built in.
   (def name-count 0)
-  (def names (static Int 20000))
-  (def def-form (static Int 20000)) ; by name: the form that defines it, or -1 less its number in built-in
-  (def sig-form (static Int 20000)) ; and its sig, or 0
+  (by-name names Int)
+  (by-name def-form Int) ; by name: the form that defines it, or -1 less its number in built-in
+  (by-name sig-form Int) ; and its sig, or 0
 
   ; Is this line in the library that only Ask.again brought?
   (sig is-library (Fn [Int] Bool))
@@ -96,7 +101,8 @@
                     (do (text-put (Pointer.get text n)) (set! n (+ n 1))))
                   (add-name (intern-text off) (- -1 i))
                   (set! i (+ i 1)))))
-          (each-member (fn [v off len] (add-name (intern-text off) (- -1 built-in-count)))))))
+          (each-member (fn [v off len] (add-name (intern-text off) (- -1 built-in-count))))
+          (each-atomic (fn [off len] (add-name (intern-text off) (- -2 built-in-count)))))))
 
   ; ---------------------------------------------------------- patterns
 
@@ -277,13 +283,13 @@
   ; the type says that it can be: see is-given.
 
   ; The uses of a name, from the first up to the end, in used-node. Those of a type are in its implement.
-  (def use-first (static Int 20000))
-  (def use-end (static Int 20000))
-  (def reach-seen (static Int 20000))
+  (by-name use-first Int)
+  (by-name use-end Int)
+  (by-name reach-seen Int)
   (def reach-stamp 0)
   (def reach-count 0)
-  (def reached (static Int 20000))    ; string nodes
-  (def reach-name (static Int 20000)) ; by name: such a node, or 0
+  (by-name reached Int)    ; string nodes
+  (by-name reach-name Int) ; by name: such a node, or 0
   (def reach-missing -1) ; a name that nothing defines, in a program with an error
 
   (sig note-uses (Fn [] Unit))
@@ -332,7 +338,8 @@
                     (let [s (value (Pointer.get used-node i))]
                       (do (when (not (and (Pointer.get raw-fixed r) (sym-is s "Pointer.at"))) (reach s)) (set! i (+ i 1))))))
                 (>= (ns-member-of r) 0) (reach (ns-member-of r))
-                (or (/= (ns-classify r) f-call) (sym-is r "show")) ()
+                (or (/= (ns-classify r) f-call) (or (sym-is r "show") (sym-is r "str")))
+                (let [i 0] (while (< i operator-count) (do (when (may-call r i) (reach (function-of i))) (set! i (+ i 1))))) ; what (+ a b) can call
                 (set! reach-missing r)))))
 
   ; ---------------------------------------------------------- raw memory
@@ -347,11 +354,11 @@
 
   (def all-raw 0x1000000000000000)     ; more than a C string that it was given
   (def max-given 60)                   ; the parameters that have a bit
-  (def raw-use (static Int 20000))     ; by name: that, and a bit for each parameter that it reads as a C string
-  (def raw-fixed (static Bool 20000))  ; by name: that was not worked out here
-  (def is-head (static Bool 500000))   ; by node: it is the first in a list, so what is next to it is what it gets
-  (def let-value (static Int 500000))  ; by node that binds a local in a let: the value
-  (def let-use (static Int 500000))    ; and the text-use of that plus one, or 0 if nobody asked yet
+  (by-name raw-use Int)     ; by name: that, and a bit for each parameter that it reads as a C string
+  (by-name raw-fixed Bool)  ; by name: that was not worked out here
+  (by-node is-head Bool)   ; by node: it is the first in a list, so what is next to it is what it gets
+  (by-node let-value Int)  ; by node that binds a local in a let: the value
+  (by-node let-use Int)    ; and the text-use of that plus one, or 0 if nobody asked yet
 
   ; What the forms do not say by themselves: which names are called, and what a local is.
   (sig note-heads (Fn [Int] Unit))
@@ -380,12 +387,12 @@
               (when (or (or (= k k-ref) (= k k-copy)) (or (= k k-list) (= k k-arr))) (note-changed (value n)))
               (set! n (next n)))))))
 
-  ; What someone has to read, as nothing here can follow it: functions of the library that stay in a static
+  ; What someone has to read, as nothing here can follow it: functions of the library that stay in memory
   ; of their own at any index, and those that read a C string up to the 0 at its end. A program can
   ; have functions with these names too, that are something else.
   (sig read-before (Fn [Int] Int))
   (defn read-before [q]
-    (cond (or (or (sym-is q "Int.format") (sym-is q "print-uint")) (or (sym-is q "print-float") (sym-is q "read-fd"))) 0
+    (cond (or (sym-is q "Int.write") (or (sym-is q "print-float") (sym-is q "read-fd"))) 0
           (or (or (sym-is q "String.append") (or (sym-is q "String.slice") (sym-is q "String.Words.word"))) ; in the strings that they are given
               (or (sym-is q "String.Words.same") (or (sym-is q "String.Words.next") (sym-is q "String.Words.find")))) 0
           (or (sym-is q "cstr-length") (or (sym-is q "cstr-len") (sym-is q "String.Words.until-0"))) 1
@@ -446,6 +453,7 @@
           use (if (< t 0) 0 (Pointer.get raw-use t)) a (next n) i 0 all 0]
       (cond (or (sym-is s "Pointer.get") (sym-is s "Pointer.set!")) (if (is-inside n) 0 all-raw)
             (sym-is s "Array.append-raw") all-raw
+            (or (sym-is s "str") (sym-is s "String.of")) (parts-use a params)
             (= use 0) 0
             (or (>= use all-raw) (not (Pointer.get is-head n))) all-raw
             (do (while (/= use 0)
@@ -453,6 +461,14 @@
                       (set! use (bit-shift-right use 1))
                       (set! a (next a))))
                 all))))
+
+  ; The same for the parts of a str. One that is no C string takes nothing: Gen.Show.gen-text knows which those are.
+  (sig parts-use (Fn [Int Int] Int))
+  (defn parts-use [first params]
+    (let [a first all 0]
+      (do (while (/= a 0)
+            (do (when (Pointer.get Gen.Show.reads-text a) (set! all (bit-or all (text-use a params)))) (set! a (next a))))
+          all)))
 
   ; Fill raw-use. What a function does can depend on itself, so until nothing changes.
   (sig find-raw (Fn [] Unit))
@@ -481,7 +497,7 @@
 
   ; Can a value of type x bring code along: a function, or a drop function? A type variable
   ; can stand for either. The ones of a deftype are filled in where it is used.
-  (def brings-seen (static Int 10000))
+  (by-type brings-seen Int)
   (sig brings (Fn [Int Bool] Bool))
   (defn brings [x inside]
     (let [t (tm-find x) k (tm-kind-of t) i 0 found false]
@@ -544,9 +560,9 @@
   (defn emit-entry [q]
     (let [f (Pointer.get def-form q)]
       (if (< f 0)
-        (do (if (= f (- -1 built-in-count))
-              (do (emit-sym q) (put \space) (emit-term (vector-fn (vector-member q))))
-              (emit (built-in (- -1 f))))
+        (do (cond (= f (- -1 built-in-count)) (do (emit-sym q) (put \space) (emit-term (vector-fn (vector-member q))))
+                  (< f (- -1 built-in-count)) (do (emit-sym q) (put \space) (emit (atomic-type (atomic-of q))))
+                  (emit (built-in (- -1 f))))
             (emit "\n  built in\n"))
         (do (emit-what q f)
             (emit "  ")

@@ -1,0 +1,124 @@
+; Another size, and blur: part of picture.slarp. Both add up in whole numbers and round as Pillow does (see picture.slarp).
+(include "../maths.slarp")
+(include "value.slarp")
+
+(defmodule Picture
+  (private weight weights Weights stretched-rows stretched turned-rows turned-over premultiplied divided box-blurred clip)
+
+  ; How to weigh the pixels around the place that a new one comes from.
+  (def box 0)          ; all in it count as much: to make something exactly some times smaller
+  (def cubic 1)        ; smooth, to make something larger
+  (def lanczos 2)      ; sharp, to make something smaller
+  (sig weight (Fn [Int Float64] Float64))
+  (defn weight [how at]
+    (let [x (Maths.abs at) wave (fn [x] (if (= x 0.0) 1.0 (/ (Maths.sin (* x Maths.pi)) (* x Maths.pi))))]
+      (cond (= how box) (if (and (> at -0.5) (<= at 0.5)) 1.0 0.0)
+            (= how cubic) (cond (< x 1.0) (+ (* (* (- (* 1.5 x) 2.5) x) x) 1.0) (< x 2.0) (* (- (* (+ (* (- x 5.0) x) 8.0) x) 4.0) -0.5) 0.0)
+            (if (and (<= -3.0 at) (< at 3.0)) (* (wave at) (wave (/ at 3.0))) 0.0))))
+
+  ; For each new place: the first old one, how many from there on, and `room` numbers that say how much each of those counts, with
+  ; 4194304 as 1.
+  (deftype Weights [room Int from (Array Int) count (Array Int) all (Array Int)])
+  (sig weights (Fn [Int Int Int] Weights))
+  (defn weights [old new how]
+    (let [step (/ (cast Float64 old) (cast Float64 new)) wide (Maths.max step 1.0) reach (* (cond (= how box) 0.5 (= how cubic) 2.0 3.0) wide)
+          room (+ (* 2 (Maths.up reach)) 1) from (the (Array Int) []) count (the (Array Int) []) all (the (Array Int) []) inverse (/ 1.0 wide)]
+      (do (for [i 0 new]
+            (let [middle (* (+ (cast Float64 i) 0.5) step) first (Int.max 0 (cast Int (+ (- middle reach) 0.5))) n (- (Int.min old (cast Int (+ (+ middle reach) 0.5))) first)
+                  some (Array.map &(Array.range 0 n) (fn [k] (weight how (* (+ (- (cast Float64 (+ @k first)) middle) 0.5) inverse)))) sum (Array.reduce &some 0.0 (fn [a b] (+ a @b)))]
+              (do (set! from (Array.push-back from first)) (set! count (Array.push-back count n))
+                  (for [k 0 room]
+                    (let [w (* (if (< k n) (/ @(Array.nth &some k) sum) 0.0) 4194304.0)] (set! all (Array.push-back all (cast Int (if (< w 0.0) (- w 0.5) (+ w 0.5))))))))))
+          (Weights.init room from count all))))
+
+  (sig clip (Fn [Int] Byte))
+  (defn clip [sum] (let [x (bit-shift-right sum 22)] (cast Byte (cond (< x 0) 0 (> x 255) 255 x))))
+  ; With another width: the rows from `from` to `to` of that. The weights are its own, as what a function owns is read quicker.
+  (sig stretched-rows (Fn [(Ref Picture) Weights Int Int Int] (Array Byte)))
+  (defn stretched-rows [p w width from to]
+    (let [room @(Weights.room &w) bands @(Picture.bands p) old (Picture.bytes p) out (the (Array Byte) []) k (Weights.all &w)]
+      (do (for [y from to]
+            (let [row (* y (* @(Picture.width p) bands))]
+              (for [x 0 width]
+                (let [first (+ row (* bands @(Array.nth (Weights.from &w) x))) n @(Array.nth (Weights.count &w) x) at (* x room)]
+                  (for [b 0 bands]
+                    (let [sum 2097152 i 0 from (+ first b)]
+                      (do (while (< i n) (do (set! sum (+ sum (* (cast Int @(Array.nth old (+ from (* i bands)))) @(Array.nth k (+ at i))))) (set! i (+ i 1))))
+                          (set! out (Array.push-back out (clip sum))))))))))
+          out)))
+  (sig stretched (Fn [(Ref Picture) Int Int] Picture))
+  (defn stretched [p width how]
+    (let [w (weights @(Picture.width p) width how) rows @(Picture.height p) w &w]
+      (of-bytes width rows @(Picture.bands p) (strips rows (Array.length (Picture.bytes p)) (fn [from to] (stretched-rows p @w width from to))))))
+  ; With rows for columns: the columns from `from` to `to`.
+  (sig turned-rows (Fn [(Ref Picture) Int Int] (Array Byte)))
+  (defn turned-rows [p from to]
+    (let [w @(Picture.width p) h @(Picture.height p) n @(Picture.bands p) old (Picture.bytes p) out (the (Array Byte) [])]
+      (do (for [x from to] (for [y 0 h] (for [b 0 n] (set! out (Array.push-back out @(Array.nth old (+ (* (+ (* y w) x) n) b)))))))
+          out)))
+  (sig turned-over (Fn [(Ref Picture)] Picture))
+  (defn turned-over [p]
+    (let [w @(Picture.width p)] (of-bytes @(Picture.height p) w @(Picture.bands p) (strips w (Array.length (Picture.bytes p)) (fn [from to] (turned-rows p from to))))))
+
+  ; Colours that count as much as they are solid, so that what nobody sees does not bleed into the edge, and back.
+  (sig premultiplied (Fn [(Ref Picture)] Picture))
+  (defn premultiplied [p]
+    (spread @(Picture.width p) @(Picture.height p) 4
+      (fn [i] (let [b (mod i 4) v (cast Int @(Array.nth (Picture.bytes p) i))]
+                (if (= b 3) v (let [x (+ (* v (cast Int @(Array.nth (Picture.bytes p) (+ (- i b) 3)))) 128)] (bit-shift-right (+ (bit-shift-right x 8) x) 8)))))))
+  (sig divided (Fn [(Ref Picture)] Picture))
+  (defn divided [p]
+    (spread @(Picture.width p) @(Picture.height p) 4
+      (fn [i] (let [b (mod i 4) v (cast Int @(Array.nth (Picture.bytes p) i)) solid (cast Int @(Array.nth (Picture.bytes p) (+ (- i b) 3)))]
+                (if (or (= b 3) (= solid 0)) v (Int.min 255 (/ (* 255 v) solid)))))))
+
+  (sig scaled (Fn [(Ref Picture) Int Int Int] Picture))
+  (defn scaled [p width height how]
+    (cond (and (= width @(Picture.width p)) (= height @(Picture.height p))) @p
+          (= @(Picture.bands p) 4) (divided &(both-ways &(premultiplied p) width height how))
+          (both-ways p width height how)))
+  (private both-ways of-height of-width)
+  (sig of-width (Fn [(Ref Picture) Int Int] Picture))
+  (defn of-width [p width how] (if (= width @(Picture.width p)) @p (stretched p width how)))
+  (sig of-height (Fn [(Ref Picture) Int Int] Picture))
+  (defn of-height [p height how] (if (= height @(Picture.height p)) @p (turned-over &(stretched &(turned-over p) height how))))
+  ; The direction that shrinks far more goes first, which leaves less to do for the other. Between the two all is rounded to bytes, so
+  ; the order can be seen in the result: it is that of Pillow.
+  (sig both-ways (Fn [(Ref Picture) Int Int Int] Picture))
+  (defn both-ways [p width height how]
+    (if (height-first @(Picture.width p) @(Picture.height p) width height)
+      (of-width &(of-height p height how) width how)
+      (of-height &(of-width p width how) height how)))
+  (sig height-first (Fn [Int Int Int Int] Bool))       ; from a size to another one
+  (defn height-first [w h width height] (let [less (- h height)] (and (> less 0) (> less (* 2 (- w width))))))
+
+  ; Each row the mean of what lies up to `radius` away. Of the last pixel on both sides only a part counts.
+  (sig box-blurred (Fn [(Ref Picture) Float32] Picture))
+  (defn box-blurred [p radius]
+    (let [r (cast Int radius) all (cast Int (/ 16777216f32 (+ (* radius 2f32) 1f32))) part (/ (- 16777216 (* (+ (* r 2) 1) all)) 2)
+          n @(Picture.bands p) w @(Picture.width p) h @(Picture.height p) old (Picture.bytes p) new @old]
+      (do (Lanes.split-on! (lanes-for (Array.length old)) &new (* w n)
+            (fn [line y]
+              (let [n n w w r r all all part part]
+                (for [b 0 n]
+                  (let [row (+ (* y (* w n)) b) value (fn [x] (cast Int @(Array.nth old (+ row (* n (Int.max 0 (Int.min (- w 1) x))))))) sum 0]
+                    (do (for [x (- -1 r) r] (set! sum (+ sum (value x))))
+                        (for [x 0 w]
+                          (do (set! sum (+ sum (- (value (+ x r)) (value (- (- x r) 1)))))
+                              (Array.aset! line (+ b (* n x)) (cast Byte (bit-shift-right (+ (+ (* sum all) (* (+ (value (- (- x r) 1)) (value (+ (+ x r) 1)))
+                                                                                                part)) 8388608) 24)))))))))))
+          (of-bytes w h n new))))
+  ; Out of focus, with a bell curve that is `radius` wide: three times the mean of a box comes so close to it that nobody sees it.
+  (sig blurred (Fn [(Ref Picture) Float64] Picture))
+  (defn blurred [p radius]
+    (let [box (box-for radius) out @p]
+      (if (<= radius 0.0) out
+        (do (for [_ 0 2]
+              (do (for [_ 0 3] (set! out (box-blurred &out box))) (set! out (turned-over &out))))
+            out))))
+  ; The radius of that box.
+  (sig box-for (Fn [Float64] Float32))
+  (defn box-for [radius]
+    (let [s (/ (* (cast Float32 radius) (cast Float32 radius)) 3f32) long (cast Float32 (Maths.sqrt (+ (* 12.0 (cast Float64 s)) 1.0)))
+          l (cast Float32 (Maths.floor (/ (- (cast Float64 long) 1.0) 2.0)))]
+      (+ l (/ (* (+ (* 2f32 l) 1f32) (- (* l (+ l 1f32)) (* 3f32 s))) (* 6f32 (- s (* (+ l 1f32) (+ l 1f32)))))))))

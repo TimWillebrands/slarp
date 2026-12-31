@@ -35,6 +35,40 @@ only the setter without `!` can change that field.
 
 These functions are not values. To pass one to another function, wrap it: `(fn [p] @(Point.x p))`.
 
+### A field by its name
+
+`(.x p)` is a copy of field `x`, of a struct or through a reference to one. So it does what `@(Point.x &p)` does, and it can take what a
+call returns: `(.x (middle a b))`.
+
+- The type of `p` has to be known at that place. A parameter needs a `sig` for that.
+- A field that owns memory cannot be copied like this, and a struct that owns memory has to be lent: `(.count &pile)`.
+- It is a form, and no function: it cannot be passed on, and there is none to change a field.
+
+A struct of a few numbers of one type can also give several of them at once. Say which function makes a value of them, with
+`(implement swizzle Vec2 Vec2.of)`. Then the letters `x`, `y`, `z` and `w` go together in any order, and `r`, `g`, `b` and `a` are other names
+for the same four:
+
+```clojure
+(include "std.slarp")
+
+(deftype Vec2 [x Float32 y Float32])
+(sig Vec2.of (Fn [Float32 Float32] Vec2))
+(defn Vec2.of [x y] (Vec2.init x y))
+(implement swizzle Vec2 Vec2.of)
+
+(defn main []
+  (let [v (Vec2.of 1f32 2f32)]
+    (do (println-show (.y v)) (println-show (.yx v)) (println-show (.rr v)) 0)))
+```
+
+```text
+2.0
+(Vec2 2.0 1.0)
+(Vec2 1.0 1.0)
+```
+
+The number of letters decides which function makes the result. So with a `Vec3` that has its own, `(.xyx v)` makes a `Vec3` of a `Vec2`.
+
 ## Sum types
 
 A value of a sum type is one of several variants. A variant without fields is only a name. A
@@ -152,6 +186,59 @@ Limits:
   `Maybe` of a struct that holds a reference does.
 - The compiler rejects a type whose fields need ever new instances of it.
 
+## Operators
+
+`+`, `-`, `*`, `/` and `mod` are for numbers. To use one for a type of yours, say which function it calls:
+
+```clojure
+(include "std.slarp")
+
+(deftype Vec2 [x Float32 y Float32])
+
+(sig Vec2.add (Fn [Vec2 Vec2] Vec2))
+(defn Vec2.add [a b] (Vec2.init (+ (.x a) (.x b)) (+ (.y a) (.y b))))
+(sig Vec2.scale (Fn [Float32 Vec2] Vec2))
+(defn Vec2.scale [k a] (Vec2.init (* k (.x a)) (* k (.y a))))
+
+(implement + Vec2 Vec2.add)
+(implement * Vec2 Vec2.scale)
+
+(defn main []
+  (let [a (Vec2.init 1f32 2f32) b (Vec2.init 10f32 20f32)]
+    (do (println-show (+ a (* 2f32 b))) 0)))
+```
+
+```text
+(Vec2 21.0 42.0)
+```
+
+- The function takes two values, at least one of them of the type, and needs a `sig` without type variables. What it returns can be any type.
+- An operator can have several functions: one for `(* vec vec)` and one for `(* number vec)`. The types of both values decide. If only one of
+  them is known, the other is taken to be of the same type, or else what the only function for that type takes.
+- Put the `implement` next to the `deftype`: in its module, or in the same file. A generic type cannot have an operator.
+- It is a call like any other. A value that owns memory moves into it.
+- Comparing is for numbers only.
+
+If each operator only does the same for every field, [`parts.slarp`](../modules/README.md) writes them for you:
+
+```clojure
+(include "std.slarp")
+(include "parts.slarp")
+
+(deftype Point [x Float64 y Float64])
+(defparts Point Float64 [x y])
+
+(defn main []
+  (let [a (Point.init 1.0 2.0) b (Point.init 10.0 20.0)]
+    (do (println-show (/ (+ a (* 2.0 b)) 2.0)) 0)))
+```
+
+```text
+(Point 10.5 21.0)
+```
+
+That gives `+`, `-`, `*` and `/` for two points, and for a point and a number in either order. `(Point.splat 1.0)` has the number in every field.
+
 ## Match
 
 | | `match` | `match-ref` |
@@ -234,6 +321,29 @@ leaves `x` as it was. `(println-show &x)`, from the library, prints that text an
 - A program can define its own `show`: a function, a macro, one in a module or a local. The name
   then means that one wherever it is in scope. One at the top level also counts for the files that the
   program includes, so `println-show` uses it as well.
+
+## Str
+
+`(str "carp " n &names)` puts the text of any number of values together, in a new `(Array Byte)`.
+
+```clojure
+(include "std.slarp")
+
+(defn main []
+  (let [name (str "ca" "rp") kilos 7.5 others ["eel" "bream"]]
+    (do (String.print &(str &name \space kilos " kg, " (Array.length &others) " more: " (Array.nth &others 0) "\n"))
+        0)))
+```
+
+```text
+carp 7.5 kg, 2 more: eel
+```
+
+- A C string, an `(Array Byte)` and a `Byte` are text already. They are put in as they are. Any other value is as `show` writes it, also what is in it: `(str [\a])` is
+  `[97]`.
+- Lend it a variable that owns memory, as in `&name`. What a call makes, such as `(Path.name &p)`, can go in as it is.
+- It needs an [allocator](memory.md#your-own-allocator), and nothing else.
+- A program can define its own `str`, as it can `show`. `(String.of ...)` is the same as the built-in `str`, and always means that. The library uses that name.
 
 ## Layout
 

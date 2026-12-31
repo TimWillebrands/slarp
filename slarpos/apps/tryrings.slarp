@@ -1,0 +1,246 @@
+; Try the memory that two apps share, and a ring in it: for slarpos/tests/rings.session. Each line says what it saw. The other app is this program
+; too, from the folder that this one works in, as the sender or the receiver, or as one that writes what it wants. `tryrings time` compares a ring with a channel.
+(include "std.slarp")
+(include "../lib/os.slarp")
+(use OS)
+
+; For what the library never asks.
+(register ask-kernel (Fn [Int Int Int Int Int Int Int] Int) "os_call")
+(defn ask-only [call a b c d] (ask-kernel call a b c d 0 0))
+
+(defn str [c] (String.from-cstr c))
+(sig say (Fn [(Ptr Byte) Bool] Unit))
+(defn say [what ok] (do (print (if ok "ok     " "WRONG  ")) (println what)))
+(defn soon [ms] (+ (Clock.now) (* ms 1000)))
+(sig sure (Fn [(Result a Problem)] a))
+(defn sure [r] (match r (Result.Ok x) x (Result.Err why) (do (println (because &why)) (exit 3) (sure (Result.Err (Problem.Wrong))))))
+(sig drop-it (Fn [a] Unit))
+(defn drop-it [x] ())
+
+; What item i is: so many bytes, and which.
+(def most 100)
+(sig length-of (Fn [Int] Int))
+(defn length-of [i] (mod (* i 37) (+ most 1)))
+(sig item (Fn [Int] (Array Byte)))
+(defn item [i] (Array.map &(Array.range 0 (length-of i)) (fn [j] (Int.to-byte (bit-and (+ (* i 7) @j) 255)))))
+(sig is-item (Fn [(Ref (Array Byte)) Int] Bool))
+(defn is-item [x i]
+  (let [good (= (Array.length x) (length-of i)) j 0]
+    (do (while (and good (< j (Array.length x))) (do (set! good (= (Byte.to-int @(Array.nth x j)) (bit-and (+ (* i 7) j) 255))) (set! j (+ j 1))))
+        good)))
+
+(sig is-late (Fn [(Ref Problem)] Bool))
+(defn is-late [p] (match-ref p (Problem.Late) true _ false))
+(sig is-closed (Fn [(Ref Problem)] Bool))
+(defn is-closed [p] (match-ref p (Problem.Closed) true _ false))
+(sig is-wrong (Fn [(Ref Problem)] Bool))
+(defn is-wrong [p] (match-ref p (Problem.Wrong) true _ false))
+(sig is-broken (Fn [(Ref Problem)] Bool))
+(defn is-broken [p] (match-ref p (Problem.Broken) true _ false))
+(sig fails (Fn [(Result a Problem) (Fn [(Ref Problem)] Bool)] Bool))
+(defn fails [r as] (match r (Result.Ok _) false (Result.Err why) (as &why)))
+
+; ------------------------------------------------------------ the other app
+
+(def count 20000)
+(sig send-all (Fn [Memory.Memory Int Int] Int))
+(defn send-all [m many n]
+  (let [out (sure (Ring.sender m most many)) i 0 good true]
+    (do (while (and good (< i n)) (do (set! good (not (fails (Ring.push &out &(item i) 0) (fn [_] true)))) (set! i (+ i 1))))
+        (if good 7 1))))
+
+; Take all, and be slow once in a while, so that the ring is full then.
+(sig take-all (Fn [Memory.Memory Int Int] Int))
+(defn take-all [m many n]
+  (let [in (sure (Ring.receiver m most many)) i 0 good true]
+    (do (while (and good (< i n))
+          (do (when (= (mod i 5000) 4999) (Clock.sleep (soon 2)))
+              (set! good (match (Ring.pop &in 0) (Result.Ok x) (is-item &x i) (Result.Err _) false))
+              (set! i (+ i 1))))
+        (if good 7 1))))
+
+; Write this number there, and keep the memory for a while.
+(sig spoil (Fn [Memory.Memory Int Int] Int))
+(defn spoil [m place n]
+  (do (Pointer.store-seq! (Pointer.at Int (+ (Memory.address &m) place)) n) (Memory.tell &m) (Clock.sleep (soon 50)) 7))
+
+; Say that there is always an item, and change its length and its bytes all the time.
+(sig flicker (Fn [Memory.Memory] Int))
+(defn flicker [m]
+  (let [at (Memory.address &m) i 0]
+    (do (while true
+          (do (Pointer.store-relaxed! (Pointer.at Int at) (+ (Pointer.load-relaxed (Pointer.at Int (+ at 64))) 1))
+              (Pointer.store-relaxed! (Pointer.at Int (+ at 256)) (if (= (mod i 64) 0) (bit-shift-left 1 40) (mod i 101)))
+              (Pointer.store-relaxed! (Pointer.at Int (+ at 264)) i)
+              (set! i (+ i 1))))
+        0)))
+
+; Without a moment at which the kernel has to look at something.
+(sig stay-busy (Fn [Int] Unit))
+(defn stay-busy [until] (while (< (Clock.now) until) ()))
+
+; Send one when the other side sleeps already, and go on without a word to the kernel.
+(sig one-and-on (Fn [Memory.Memory] Int))
+(defn one-and-on [m]
+  (let [out (sure (Ring.sender m most 8))] (do (Clock.sleep (soon 20)) (sure (Ring.push &out &(item 0) 0)) (while true ()) 0)))
+
+(sig child (Fn [(Ref (Array Byte))] Int))
+(defn child [what]
+  (let [m (sure (Memory.mine 4))]
+    (cond (String.= what &(str "send")) (send-all m 8 count)
+          (String.= what &(str "take")) (take-all m 8 count)
+          (String.= what &(str "three")) (send-all m 8 3)
+          (String.= what &(str "early")) (spoil m 0 9)                                ; more items than fit
+          (String.= what &(str "less")) (spoil m 0 -1)
+          (String.= what &(str "took")) (spoil m 64 1)                                ; taken before it was there
+          (String.= what &(str "long")) (do (Pointer.store-seq! (Pointer.at Int (+ (Memory.address &m) 256)) (+ most 1)) (spoil m 0 1))
+          (String.= what &(str "negative")) (do (Pointer.store-seq! (Pointer.at Int (+ (Memory.address &m) 256)) -5) (spoil m 0 1))
+          (String.= what &(str "flicker")) (flicker m)
+          (String.= what &(str "job")) (do (start-one "loop" &m) (stay-busy (soon 30)) 7)
+          (String.= what &(str "one")) (one-and-on m)
+          (String.= what &(str "fast")) (let [out (sure (Ring.sender m most 1000)) x (item 1)] (do (for [i 0 50000] (sure (Ring.push &out &x 0))) 7))
+          (do (while true ()) 0))))                                                    ; "loop"
+
+(sig start-as (Fn [(Fn [(Ref Folder.Folder) (Ref (Array (Array Byte))) (Ref (Array Gift.Gift)) Int] (Result App.App Problem))
+                   (Ptr Byte) (Ref Memory.Memory)] App.App))
+(defn start-as [start what m]
+  (sure (start &(Folder.mine) &[(str "bin/tryrings") (str what)]
+                   &[(Gift.none) (Gift.none) (Text.gift &(Text.mine)) (Folder.gift &(Folder.mine)) (Memory.gift m)] 3)))
+(sig start-one (Fn [(Ptr Byte) (Ref Memory.Memory)] App.App))
+(defn start-one [what m] (start-as App.start what m))
+(sig code-of (Fn [(Ref App.App)] Int))
+(defn code-of [app] (sure (App.wait app 0)))
+
+; ------------------------------------------------------------ the tests
+
+; A receiver whose other side is this child.
+(deftype From (Both [App.App Ring.Receiver]))
+(sig from-child (Fn [(Ptr Byte)] From))
+(defn from-child [what] (let [m (sure (Memory.make)) app (start-one what &m)] (From.Both app (sure (Ring.receiver m most 8)))))
+
+(sig try-items (Fn [] Unit))
+(defn try-items []
+  (do (let [m (sure (Memory.make)) app (start-one "send" &m) good (= (take-all m 8 count) 7)]
+        (say "20000 items come in order, 8 at a time" (and good (= (code-of &app) 7))))
+      (let [m (sure (Memory.make)) app (start-one "take" &m) good (= (send-all m 8 count) 7)]
+        (say "and the other way" (and good (= (code-of &app) 7))))))
+
+(sig gives-items (Fn [(Ref Ring.Receiver) Int] Bool))
+(defn gives-items [in n]
+  (let [good true] (do (for [i 0 n] (when (not (match (Ring.pop in 0) (Result.Ok x) (is-item &x i) (Result.Err _) false)) (set! good false))) good)))
+
+(sig try-ends (Fn [] Unit))
+(defn try-ends []
+  (do (let [m (sure (Memory.make)) app (start-one "loop" &m) out (sure (Ring.sender m most 2))]
+        (do (say "there is room for two" (not (or (fails (Ring.push &out &(item 1) 1) (fn [_] true)) (fails (Ring.push &out &(item 2) 1) (fn [_] true)))))
+            (say "and then it is full" (fails (Ring.push &out &(item 3) 1) is-late))
+            (say "also a bit later" (fails (Ring.push &out &(item 3) (soon 5)) is-late))
+            (say "what is too large does not go in" (fails (Ring.push &out &(Array.map &(Array.range 0 (+ most 1)) (fn [_] 0u8)) 1) is-wrong))
+            (App.stop &app)
+            (say "nobody can make room any more" (fails (Ring.push &out &(item 3) 0) is-closed))))
+      (match (from-child "three")
+        (From.Both app in)
+        (do (code-of &app)
+            (say "what was sent before the end comes" (gives-items &in 3))
+            (say "and then the end" (fails (Ring.pop &in 0) is-closed))))
+      (match (from-child "loop")
+        (From.Both app in)
+        (do (say "nothing came yet" (fails (Ring.pop &in (soon 5)) is-late))
+            (App.stop &app)
+            (say "one that is stopped is an end too" (fails (Ring.pop &in 0) is-closed))))
+      (say "a ring has to fit" (and (fails (Ring.sender (sure (Memory.make)) 0x200000 1) is-wrong) (fails (Ring.receiver (sure (Memory.make)) 8 0) is-wrong)))))
+
+; The kernel looks again every few seconds at all that wait. So here it has to be quicker than that.
+(sig quick (Fn [(Fn [] Bool)] Bool))
+(defn quick [f] (let [from (Clock.now) good (f)] (and good (< (- (Clock.now) from) 1000000))))
+(sig try-wakes (Fn [] Unit))
+(defn try-wakes []
+  (let [good true]
+    (do (for [i 0 5]
+          (match (from-child "one")
+            (From.Both app in) (do (when (not (quick (fn [] (gives-items &in 1)))) (set! good false)) (App.stop &app))))
+        (say "who sleeps hears of an item at once" good)
+        (set! good true)
+        ; That one ends because its job does, while this app waits already and while another core runs it.
+        (for [i 0 5]
+          (let [m (sure (Memory.make)) app (start-as App.start-job "job" &m) in (sure (Ring.receiver m most 8))]
+            (do (when (not (and (quick (fn [] (fails (Ring.pop &in 0) is-closed))) (= (code-of &app) 7))) (set! good false)))))
+        (say "and of the end" good))))
+
+(sig try-broken (Fn [(Ptr Byte) (Ptr Byte)] Unit))
+(defn try-broken [what text]
+  (match (from-child what)
+    (From.Both app in) (let [first (fails (Ring.pop &in 0) is-broken)] (say text (and (and first (fails (Ring.pop &in 0) is-broken)) (= (code-of &app) 7))))))
+
+(sig try-lies (Fn [] Unit))
+(defn try-lies []
+  (do (try-broken "early" "more items than there is room for")
+      (try-broken "less" "less than nothing")
+      (try-broken "long" "an item that is too long")
+      (try-broken "negative" "or shorter than nothing")
+      (let [m (sure (Memory.make)) app (start-one "took" &m) out (sure (Ring.sender m most 2))]
+        (do (code-of &app) (say "one that was taken before it came" (fails (Ring.push &out &(item 1) 1) is-broken))))
+      ; Here an item changes while it comes out. What comes out has a length that can be, and after that it does not change.
+      (let [good true i 0 items 0]
+        (do (while (and good (< i 40))
+              (match (from-child "flicker")
+                (From.Both app in)
+                (let [going true until (soon 20)]
+                  (do (while (and going (< (Clock.now) until))
+                        (match (Ring.pop &in (soon 1))
+                          (Result.Ok x) (let [copy @&x] (do (set! items (+ items 1)) (when (or (> (Array.length &x) most) (not (String.= &x &copy))) (do (set! good false) (set! going false)))))
+                          (Result.Err why) (cond (is-broken &why) (set! going false) (not (is-late &why)) (do (set! going false) (set! good false)) ())))
+                      (App.stop &app)
+                      (set! i (+ i 1))))))
+            (say "an item that changes all the time" (and good (> items 0)))))))
+
+(def own (static Int 1))
+(sig try-memory (Fn [] Unit))
+(defn try-memory []
+  (let [good true]
+    (do (for [i 0 1200] (match (Memory.make) (Result.Ok _) () (Result.Err _) (set! good false)))
+        (say "what nobody has is free again" good)
+        ; The kernel counts who has it in its tables too, and not only who has a thing for it.
+        (let [h (ask-only Call.memory 0 0 0 0) at (ask-only Call.map h 0 0 0) again (ask-only Call.map h 0 0 0)]
+          (do (Pointer.set! (Pointer.at Int at) 3 41)
+              (ask-only Call.close h 0 0 0)
+              (say "it can be at two addresses" (and (/= at again) (= (Pointer.get-volatile (Pointer.at Int again) 3) 41)))
+              (say "it can go away once" (and (= (ask-only Call.unmap at 0 0 0) 0) (= (ask-only Call.unmap at 0 0 0) Call.wrong)))
+              (say "the other address still has it" (= (Pointer.get-volatile (Pointer.at Int again) 3) 41))
+              (ask-only Call.unmap again 0 0 0)))
+        (let [m (sure (Memory.make)) h (ask-only Call.memory 0 0 0 0)]
+          (do (say "other memory does not go away" (and (= (ask-only Call.unmap (Pointer.address own) 0 0 0) Call.wrong) (= (ask-only Call.unmap -8 0 0 0) Call.wrong)))
+              (say "there is nothing outside of it" (and (= (ask-only Call.changed h 0x200000 0 1) Call.wrong) (and (= (ask-only Call.changed h -8 0 1) Call.wrong) (= (ask-only Call.changed h 4 0 1) Call.wrong))))
+              (say "who waits alone hears that" (= (ask-only Call.changed h 0 0 0) Call.closed))
+              (say "a folder is no memory" (and (= (ask-only Call.map 3 0 0 0) Call.not-yours) (= (ask-only Call.tell 3 0 0 0) Call.not-yours)))
+              (ask-only Call.close h 0 0 0)))
+        ; More than fits in the addresses for it.
+        (let [h (ask-only Call.memory 0 0 0 0) n 0]
+          (do (while (> (ask-only Call.map h 0 0 0) 0) (set! n (+ n 1)))
+              (say "there is an end to the addresses" (= n 64)))))))
+
+; Not in the `let` below, as the gift would be there for as long as that: then the channel has no end.
+(sig start-sender (Fn [(Ref End.End)] App.App))
+(defn start-sender [out] (sure (App.start &(Folder.mine) &[(str "bin/tryrings") (str "channel")] &[(Gift.none) (End.gift out)] 3)))
+(sig time-it (Fn [] Unit))
+(defn time-it []
+  (let [m (sure (Memory.make)) app (start-one "fast" &m) in (sure (Ring.receiver m most 1000)) from (Clock.now) n 0]
+    (do (while (< n 50000) (do (sure (Ring.pop &in 0)) (set! n (+ n 1))))
+        (print "a ring: ") (print-int (/ (* 1000 (- (Clock.now) from)) n)) (println " ns for an item")
+        (match (sure (End.channel))
+          (End.Ends.Both in out)
+          (let [app (start-sender &out)]
+            (do (drop-it out)
+                (set! from (Clock.now)) (set! n 0)
+                (while (not (fails (End.receive &in 0) (fn [_] true))) (set! n (+ n 1)))
+                (print "a channel: ") (print-int (/ (* 1000 (- (Clock.now) from)) (Int.max n 1))) (println " ns for a message")))))))
+(sig send-messages (Fn [] Int))
+(defn send-messages [] (let [out (End.mine 1)] (do (let [x (item 1)] (for [i 0 5000] (End.send &out &x (Gift.none)))) 7)))
+
+(sig main (Fn [Int (Ptr (Ptr Byte))] Int))
+(defn main [argc argv]
+  (let [word (str (if (> argc 1) (Pointer.get argv 1) ""))]
+    (cond (String.= &word &(str "time")) (do (time-it) 0)
+          (String.= &word &(str "channel")) (send-messages)
+          (> argc 1) (child &word)
+          (do (try-items) (try-ends) (try-wakes) (try-lies) (try-memory) 0))))

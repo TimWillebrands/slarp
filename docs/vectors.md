@@ -1,7 +1,8 @@
 # Vectors
 
 A vector is a value of 16 bytes that holds a few numbers, its lanes. One instruction works on all lanes at
-once. Use vectors in a loop over many numbers, such as samples, pixels or the bytes of a text.
+once. Use vectors in a loop over many numbers, such as samples, pixels or the bytes of a text. The [lanes that use all processors](concurrency.md) are something else, with the same
+name. The two go together, and [this comparison](concurrency.md#vectors-lanes-or-a-shader) says when to use which.
 
 ```clojure
 (include "std.slarp")

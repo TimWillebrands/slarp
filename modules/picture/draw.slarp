@@ -1,0 +1,356 @@
+; Shapes on a picture: part of picture.slarp. Hard edges: draw four times as large and make that smaller with `scaled` for smooth ones.
+; They cover exactly the pixels that they do in Pillow (see picture.slarp).
+;
+;   (Picture.line! &p &[1.0 1.0 9.0 4.0 12.0 4.0] &[43 33 24] 2)      ; x y x y ..., colour, how wide
+;   (Picture.ellipse! &p &[2.0 2.0 12.0 8.0] &[200 55 45])             ; left top right bottom, all of them part of it
+;
+; Places are cut off to whole pixels. An angle is in degrees: 0 is to the right, 90 is down. What falls outside of the picture is lost.
+(include "../maths.slarp")
+(include "value.slarp")
+
+(defmodule Picture
+  (private Edge up32 down32 up64 down64 round32 cut x-of y-of box-of outwards hline! dots! edge along poly! wide! corner Quarter quarter off next! rows Side clipped turned-side
+           arc-side degrees32 shape! whole-circle)
+
+  ; Rounded, with a half away from 0 and with a half towards it.
+  (sig up64 (Fn [Float64] Int))
+  (defn up64 [f] (if (>= f 0.0) (cast Int (Maths.floor (+ f 0.5))) (- 0 (cast Int (Maths.floor (+ (Maths.abs f) 0.5))))))
+  (sig down64 (Fn [Float64] Int))
+  (defn down64 [f] (if (>= f 0.0) (cast Int (Maths.ceil (- f 0.5))) (- 0 (cast Int (Maths.ceil (- (Maths.abs f) 0.5))))))
+  (sig up32 (Fn [Float32] Int))
+  (defn up32 [f] (if (>= f 0f32) (cast Int (Maths.floor (cast Float64 (+ f 0.5f32)))) (up64 (cast Float64 f))))
+  (sig down32 (Fn [Float32] Int))
+  (defn down32 [f] (if (>= f 0f32) (cast Int (Maths.ceil (cast Float64 (- f 0.5f32)))) (down64 (cast Float64 f))))
+  (sig round32 (Fn [Float32] Float32))
+  (defn round32 [f] (cast Float32 (up64 (cast Float64 f))))
+  (sig cut (Fn [(Ref (Array Float64))] (Array Int)))
+  (defn cut [points] (Array.map points (fn [v] (cast Int @v))))
+  ; Of point i.
+  (sig x-of (Fn [(Ref (Array Int)) Int] Int))
+  (defn x-of [v i] @(Array.nth v (* 2 i)))
+  (sig y-of (Fn [(Ref (Array Int)) Int] Int))
+  (defn y-of [v i] @(Array.nth v (+ (* 2 i) 1)))
+
+  ; Pixels x0 to x1 of row y.
+  (sig hline! (Fn [(Ref Picture) Int Int Int (Ref (Array Byte))] Unit))
+  (defn hline! [p x0 y x1 ink]
+    (when (and (>= y 0) (< y @(Picture.height p)))
+      (let [w @(Picture.width p) n @(Picture.bands p) to (Picture.bytes p) i (* (+ (* y w) (Int.max 0 x0)) n) end (* (+ (+ (* y w) (Int.min (- w 1) x1)) 1) n)]
+        (while (< i end) (do (for [b 0 n] (Array.aset! to (+ i b) @(Array.nth ink b))) (set! i (+ i n)))))))
+  ; A line of one pixel wide, without its last pixel.
+  (sig dots! (Fn [(Ref Picture) Int Int Int Int (Ref (Array Byte))] Unit))
+  (defn dots! [p x0 y0 x1 y1 ink]
+    (let [dx (Int.abs (- x1 x0)) dy (Int.abs (- y1 y0)) xs (if (< x1 x0) -1 1) ys (if (< y1 y0) -1 1) x x0 y y0]
+      (cond (= dy 0) (cond (> x1 x0) (hline! p x0 y0 (- x1 1) ink) (> x0 x1) (hline! p (+ x1 1) y0 x0 ink) ())
+            (> dx dy) (let [e (- (* 2 dy) dx)]
+                        (for [_ 0 dx] (do (hline! p x y x ink) (when (>= e 0) (do (set! y (+ y ys)) (set! e (- e (* 2 dx))))) (set! e (+ e (* 2 dy))) (set! x (+ x xs)))))
+            (let [e (- (* 2 dx) dy)]
+              (for [_ 0 dy] (do (hline! p x y x ink) (when (>= e 0) (do (set! x (+ x xs)) (set! e (- e (* 2 dy))))) (set! e (+ e (* 2 dx))) (set! y (+ y ys))))))))
+
+  ; --- What has straight sides
+
+  (deftype Edge [x Int y Int left Int right Int top Int bottom Int slope Float32])
+  (sig edge (Fn [Int Int Int Int] Edge))
+  (defn edge [x0 y0 x1 y1]
+    (Edge.init x0 y0 (Int.min x0 x1) (Int.max x0 x1) (Int.min y0 y1) (Int.max y0 y1) (if (= y0 y1) 0f32 (/ (cast Float32 (- x1 x0)) (cast Float32 (- y1 y0))))))
+  ; Where this edge is in row y.
+  (sig along (Fn [(Ref Edge) Int] Float32))
+  (defn along [e y] (cast Float32 (+ (* (cast Float64 (- y @(Edge.y e))) (cast Float64 @(Edge.slope e))) (cast Float64 @(Edge.x e)))))
+
+  ; Where an edge ends on the end of an earlier one, and both go on to the same side, the corner would lie loose from the next row.
+  ; This gives a place for it that touches that row.
+  (sig corner (Fn [(Ref (Array Edge)) Int Int Float32] Float32))
+  (defn corner [edges i y at]
+    (let [e (Array.nth edges i) k 0 out at]
+      (do (while (< k i)
+            (let [other (Array.nth edges k) next (+ y (if (= y @(Edge.bottom e)) -1 1))]
+              (if (and (and (or (= y @(Edge.top other)) (= y @(Edge.bottom other))) (/= @(Edge.slope other) 0f32))
+                       (and (= (round32 at) (round32 (along other y))) (and (>= next @(Edge.top other)) (<= next @(Edge.bottom other)))))
+                (let [a (along e next) b (along other next)]
+                  (do (cond (and (> at (+ a 1f32)) (> at (+ b 1f32))) (set! out (+ (round32 (if (> a b) a b)) 1f32))
+                            (and (< at (- a 1f32)) (< at (- b 1f32))) (set! out (- (round32 (if (< a b) a b)) 1f32))
+                            ())
+                      (set! k i)))
+                (set! k (+ k 1)))))
+          out)))
+
+  ; Fills between the first and the second edge in each row, between the third and the fourth, and so on.
+  (sig poly! (Fn [(Ref Picture) (Ref (Array Edge)) (Ref (Array Byte))] Unit))
+  (defn poly! [p all ink]
+    (let [edges (Array.filter all (fn [e] (/= @(Edge.top e) @(Edge.bottom e)))) n (Array.length &edges) xs (Array.map &(Array.range 0 (* 2 n)) (fn [_] 0f32))
+          top (Array.reduce all (- @(Picture.height p) 1) (fn [y e] (Int.min y @(Edge.top e)))) bottom (Array.reduce all 0 (fn [y e] (Int.max y @(Edge.bottom e))))]
+      (do (foreach [e all] (when (= @(Edge.top e) @(Edge.bottom e)) (hline! p @(Edge.left e) @(Edge.top e) @(Edge.right e) ink)))
+          (for [y (Int.max 0 top) (+ (Int.min bottom @(Picture.height p)) 1)]
+            (let [m 0]
+              (do (for [i 0 n]
+                    (let [e (Array.nth &edges i)]
+                      (when (and (>= y @(Edge.top e)) (<= y @(Edge.bottom e)))
+                        (let [at (along e y) twice (and (= y @(Edge.bottom e)) (< y bottom))
+                              x (if (and (not twice) (and (or (= y @(Edge.top e)) (= y @(Edge.bottom e))) (/= @(Edge.slope e) 0f32))) (corner &edges i y at) at)]
+                          (for [_ 0 (if twice 2 1)]
+                            (let [j m] ; in its place from left to right
+                              (do (while (and (> j 0) (> @(Array.nth &xs (- j 1)) x)) (do (Array.aset! &xs j @(Array.nth &xs (- j 1))) (set! j (- j 1))))
+                                  (Array.aset! &xs j x) (set! m (+ m 1)))))))))
+                  (let [i 1] (while (< i m) (do (hline! p (up32 @(Array.nth &xs (- i 1))) y (down32 @(Array.nth &xs i)) ink) (set! i (+ i 2)))))))))))
+
+  ; The points are the corners, and the last one goes back to the first.
+  (sig polygon! (Fn [(Ref Picture) (Ref (Array Float64)) (Ref (Array Int))] Unit))
+  (defn polygon! [p points colour]
+    (let [v (cut points) n (/ (Array.length &v) 2) edges (the (Array Edge) [])]
+      (when (> n 0)
+        (do (for [i 0 (- n 1)]
+              (let [x0 (x-of &v i) y0 (y-of &v i) x1 (x-of &v (+ i 1)) y1 (y-of &v (+ i 1))
+                    last (- (Array.length &edges) 1) level (and (= y0 y1) (and (> i 0) (= y0 (y-of &v (- i 1)))))]
+                (cond ; one more piece of a level line belongs to the piece before it
+                      (and level (and (> x1 x0) (> x0 (x-of &v (- i 1))))) (Edge.set-right! (Array.nth &edges last) x1)
+                      (and level (and (< x1 x0) (< x0 (x-of &v (- i 1))))) (Edge.set-left! (Array.nth &edges last) x1)
+                      (set! edges (Array.push-back edges (edge x0 y0 x1 y1))))))
+            (when (or (/= (x-of &v (- n 1)) (x-of &v 0)) (/= (y-of &v (- n 1)) (y-of &v 0)))
+              (set! edges (Array.push-back edges (edge (x-of &v (- n 1)) (y-of &v (- n 1)) (x-of &v 0) (y-of &v 0)))))
+            (poly! p &edges &(ink colour @(Picture.bands p)))))))
+  ; The same, but only its edge, one pixel wide.
+  (sig outline! (Fn [(Ref Picture) (Ref (Array Float64)) (Ref (Array Int))] Unit))
+  (defn outline! [p points colour]
+    (let [v (cut points) n (/ (Array.length &v) 2) ink (ink colour @(Picture.bands p))]
+      (for [i 0 n] (let [j (mod (+ i 1) n)] (dots! p (x-of &v i) (y-of &v i) (x-of &v j) (y-of &v j) &ink)))))
+
+  (sig wide! (Fn [(Ref Picture) Int Int Int Int (Ref (Array Byte)) Int] Unit))
+  (defn wide! [p x0 y0 x1 y1 ink width]
+    (let [dx (cast Float64 (- x1 x0)) dy (cast Float64 (- y1 y0))]
+      (if (and (= x0 x1) (= y0 y1)) (hline! p x0 y0 x0 ink)
+        (let [long (Maths.hypot dx dy) half (/ (cast Float64 (- width 1)) 2.0) most (/ (cast Float64 (up64 half)) long) least (/ (cast Float64 (down64 half)) long)
+              ax (- x0 (down64 (* least dy))) ay (+ y0 (down64 (* most dx))) bx (- x1 (down64 (* least dy))) by (+ y1 (down64 (* most dx)))
+              cx (+ x1 (down64 (* most dy))) cy (- y1 (down64 (* least dx))) ex (+ x0 (down64 (* most dy))) ey (- y0 (down64 (* least dx)))]
+          (poly! p &[(edge ax ay bx by) (edge bx by cx cy) (edge cx cy ex ey) (edge ex ey ax ay)] ink)))))
+  ; From each point to the next.
+  (sig line! (Fn [(Ref Picture) (Ref (Array Float64)) (Ref (Array Int)) Int] Unit))
+  (defn line! [p points colour width]
+    (let [v (cut points) n (/ (Array.length &v) 2) ink (ink colour @(Picture.bands p))]
+      (do (for [i 0 (- n 1)]
+            (if (= width 1) (dots! p (x-of &v i) (y-of &v i) (x-of &v (+ i 1)) (y-of &v (+ i 1)) &ink)
+              (wide! p (x-of &v i) (y-of &v i) (x-of &v (+ i 1)) (y-of &v (+ i 1)) &ink width)))
+          (when (and (= width 1) (> n 1)) (hline! p (x-of &v (- n 1)) (y-of &v (- n 1)) (x-of &v (- n 1)) &ink)))))
+  (sig outwards (Fn [Float64] Float64))
+  (defn outwards [d] (if (> d 0.0) (Maths.floor d) (Maths.ceil d)))
+  ; The same, with round corners. Only a line that is wider than 4 has those.
+  (sig curve! (Fn [(Ref Picture) (Ref (Array Float64)) (Ref (Array Int)) Int] Unit))
+  (defn curve! [p points colour width]
+    (do (line! p points colour width)
+        (when (> width 4)
+          (for [i 1 (- (/ (Array.length points) 2) 1)]
+            (let [at (fn [k] @(Array.nth points k)) x (at (* 2 i)) y (at (+ (* 2 i) 1)) half (/ (cast Float64 width) 2.0) far (- half 1.0)
+                  way (fn [x0 y0 x1 y1] (Maths.wrap (Maths.degrees (Maths.atan2 (- x1 x0) (- y0 y1))) 360.0))
+                  a (way (at (- (* 2 i) 2)) (at (- (* 2 i) 1)) x y) b (way x y (at (+ (* 2 i) 2)) (at (+ (* 2 i) 3)))
+                  left (or (and (> b a) (> (- b 180.0) a)) (and (< b a) (> (+ b 180.0) a)))
+                  side (if left 90.0 -90.0)
+                  beside-x (fn [angle] (+ x (outwards (* far (Maths.cos (Maths.radians (- angle 90.0)))))))
+                  beside-y (fn [angle] (+ y (outwards (* far (Maths.sin (Maths.radians (- angle 90.0)))))))]
+              (unless (= a b)
+                (do (pie! p &[(+ (- x half) 1.0) (+ (- y half) 1.0) (- (+ x half) 1.0) (- (+ y half) 1.0)] (if left b (- a 180.0)) (if left a (- b 180.0)) colour)
+                    (when (> width 8) ; what stays open between the line and the corner
+                      (line! p &[(beside-x (+ a side)) (beside-y (+ a side)) x y (beside-x (+ b side)) (beside-y (+ b side))] colour 3)))))))))
+
+  (sig rectangle! (Fn [(Ref Picture) (Ref (Array Float64)) (Ref (Array Int))] Unit))
+  (defn rectangle! [p box colour]
+    (let [v (cut box) ink (ink colour @(Picture.bands p)) at (fn [i] @(Array.nth &v i)) a (at 0) b (at 1) c (at 2) d (at 3)]
+      (for [y (Int.max 0 (Int.min b d)) (+ (Int.min (Int.max b d) (- @(Picture.height p) 1)) 1)] (hline! p a y c &ink))))
+  ; Its edge, that goes inwards.
+  (sig frame! (Fn [(Ref Picture) (Ref (Array Float64)) (Ref (Array Int)) Int] Unit))
+  (defn frame! [p box colour width]
+    (let [v (cut box) ink (ink colour @(Picture.bands p)) at (fn [i] @(Array.nth &v i)) a (at 0) c (at 2) b (Int.min (at 1) (at 3)) d (Int.max (at 1) (at 3))]
+      (for [i 0 width]
+        (do (hline! p a (+ b i) c &ink) (hline! p a (- d i) c &ink)
+            (dots! p (- c i) (+ b width) (- c i) (+ (- d width) 1) &ink) (dots! p (+ a i) (+ b width) (+ a i) (+ (- d width) 1) &ink)))))
+
+  ; --- What is round
+
+  ; A quarter of an ellipse, a wide and b high, as steps from the side to the top. Two is one pixel here, so that a middle between two
+  ; pixels is a whole number too.
+  (deftype Quarter [a Int b Int x Int y Int end-x Int end-y Int done Bool got-x Int got-y Int])
+  (sig quarter (Fn [Int Int] Quarter))
+  (defn quarter [a b] (Quarter.init a b a (mod b 2) (mod a 2) b (or (< a 0) (< b 0)) 0 0))
+  (sig off (Fn [(Ref Quarter) Int Int] Int))
+  (defn off [q x y]
+    (let [a (* @(Quarter.a q) @(Quarter.a q)) b (* @(Quarter.b q) @(Quarter.b q))] (Int.abs (- (+ (* a (* y y)) (* b (* x x))) (* a b)))))
+  (sig next! (Fn [(Ref Quarter)] Bool))
+  (defn next! [q]
+    (if @(Quarter.done q) false
+      (let [x @(Quarter.x q) y @(Quarter.y q)]
+        (do (Quarter.set-got-x! q x) (Quarter.set-got-y! q y)
+            (if (and (= x @(Quarter.end-x q)) (= y @(Quarter.end-y q))) (Quarter.set-done! q true)
+              (let [to-x x to-y (+ y 2) far (off q x (+ y 2))]
+                (do (when (> x 1)
+                      (let [both (off q (- x 2) (+ y 2)) side (off q (- x 2) y)]
+                        (do (when (> far both) (do (set! to-x (- x 2)) (set! far both)))
+                            (when (> far side) (do (set! to-x (- x 2)) (set! to-y y))))))
+                    (Quarter.set-x! q to-x) (Quarter.set-y! q to-y))))
+            true))))
+
+  ; The pieces of rows in an ellipse of which the edge is `width` wide, as x y x in the same steps from its middle.
+  (sig rows (Fn [Int Int Int] (Array Int)))
+  (defn rows [a b width]
+    (let [outer (quarter a b) inner (quarter (- a (* 2 (- width 1))) (- b (* 2 (- width 1)))) middle (mod a 2) out (the (Array Int) []) more (and (>= width 1) (next! &outer))
+          right @(Quarter.got-x &outer) y @(Quarter.got-y &outer) left middle]
+      (do (while more
+            (let [l left r right row y going true]
+              (do (while (and going (next! &outer)) (when (> @(Quarter.got-y &outer) row) (set! going false)))
+                  (if going (set! more false) (do (set! right @(Quarter.got-x &outer)) (set! y @(Quarter.got-y &outer))))
+                  (set! going true)
+                  (while (and going (next! &inner)) (if (> @(Quarter.got-y &inner) row) (set! going false) (set! l @(Quarter.got-x &inner))))
+                  (set! left (if going middle @(Quarter.got-x &inner)))
+                  (let [two (or (> l 0) (< l r)) from (if (= l 0) 2 l) none (the (Array Int) [])]
+                    (foreach [piece &[[(- 0 r) (- 0 row) (- 0 l)] (if two [from (- 0 row) r] @&none)
+                                      (if (> row 0) [(- 0 r) row (- 0 l)] @&none) (if (and two (> row 0)) [from row r] @&none)]]
+                      (set! out (Array.append out piece)))))))
+          out)))
+
+  ; Which part of a row counts: all of it, what is on one side of a line (a x + b y + c is not below 0), or what is in both or in one of two such parts.
+  (deftype Side All (Half [Float64 Float64 Float64]) (Both [(Array Side)]) (Either [(Array Side)]))
+  ; Each piece as an x where it begins, 1, an x where it ends and -1.
+  (sig clipped (Fn [(Ref Side) Int Int Int] (Array Int)))
+  (defn clipped [side x0 y x1]
+    (match-ref side
+      (Side.All) [x0 1 x1 -1]
+      (Side.Half a b c)
+        (let [level (+ (* @b (cast Float64 y)) @c) small 0.000000001 from x0 to x1]
+          (do (if (< (Maths.abs @a) small) (when (< level (- 0.0 small)) (do (set! from 1) (set! to 0)))
+                (let [cross (/ (- 0.0 level) @a) in (fn [x] (>= (+ (* @a (cast Float64 x)) level) small))]
+                  (do (unless (in from) (set! from (up64 (Maths.max (cast Float64 from) cross))))
+                      (unless (in to) (set! to (up64 (Maths.min (cast Float64 to) cross)))))))
+              (if (<= from to) [from 1 to -1] [])))
+      (Side.Both two) (joined (clipped (Array.nth two 0) x0 y x1) (clipped (Array.nth two 1) x0 y x1) true)
+      (Side.Either two) (joined (clipped (Array.nth two 0) x0 y x1) (clipped (Array.nth two 1) x0 y x1) false)))
+  (private joined)
+  (sig joined (Fn [(Array Int) (Array Int) Bool] (Array Int)))
+  (defn joined [one two both]
+    (let [i 0 j 0 in-one 0 in-two 0 n (Array.length &one) m (Array.length &two) out (the (Array Int) []) open false]
+      (do (while (or (< i n) (< j m))
+            (let [first (and (< i n) (or (>= j m) (or (< @(Array.nth &one i) @(Array.nth &two j))
+                                                      (and (= @(Array.nth &one i) @(Array.nth &two j)) (> @(Array.nth &one (+ i 1)) @(Array.nth &two (+ j 1)))))))
+                  x (if first @(Array.nth &one i) @(Array.nth &two j)) kind (if first @(Array.nth &one (+ i 1)) @(Array.nth &two (+ j 1)))]
+              (do (if first (do (set! in-one (+ in-one kind)) (set! i (+ i 2))) (do (set! in-two (+ in-two kind)) (set! j (+ j 2))))
+                  (let [in (if both (and (> in-one 0) (> in-two 0)) (or (> in-one 0) (> in-two 0)))]
+                    (when (if (= kind 1) (and in (not open)) (and open (not in)))
+                      (do (set! out (Array.push-back (Array.push-back out x) kind)) (set! open (= kind 1))))))))
+          out)))
+  ; With x and y changed over.
+  (sig turned-side (Fn [Side] Side))
+  (defn turned-side [side]
+    (match side
+      (Side.All) (Side.All)
+      (Side.Half a b c) (Side.Half b a c)
+      (Side.Both two) (Side.Both (Array.map &two (fn [s] (turned-side @s))))
+      (Side.Either two) (Side.Either (Array.map &two (fn [s] (turned-side @s))))))
+
+  ; Two angles, so that the first is from 0 up to 360 and the second at most a circle further.
+  (sig degrees32 (Fn [Float32 Float32] (Array Float32)))
+  (defn degrees32 [from to]
+    (let [rest (fn [x] (- x (* 360.0 (cast Float64 (cast Int (/ x 360.0))))))]
+      (if (>= (- to from) 360f32) [0f32 360f32]
+        (let [a (cast Float32 (if (< from 0f32) (rest (- 360.0 (rest (cast Float64 (- 0f32 from))))) (rest (cast Float64 from))))]
+          [a (cast Float32 (+ (cast Float64 a) (rest (if (< to a) (- 360.0 (rest (cast Float64 (- a to)))) (cast Float64 (- to a))))))]))))
+  (sig whole-circle (Fn [(Ref (Array Float32))] Bool))
+  (defn whole-circle [angles] (= (+ @(Array.nth angles 0) 360f32) @(Array.nth angles 1)))
+
+  ; The part of an ellipse between two angles, where its edge ends square to itself.
+  (sig arc-side (Fn [Int Int Float32 Float32] Side))
+  (defn arc-side [a b from to]
+    (if (< a b) (turned-side (arc-side b a (- 90f32 to) (- 90f32 from)))
+      (let [angles (degrees32 from to) l @(Array.nth &angles 0) r @(Array.nth &angles 1) fa (cast Float64 a) fb (cast Float64 b)
+            turn (fn [angle by] (/ (* (cast Float64 angle) Maths.pi) by)) far (cast Float64 (- (* a a) (* b b)))
+            one (Side.Half (* (- 0.0 fa) (Maths.sin (turn l 180.0))) (* fb (Maths.cos (turn l 180.0))) (/ (* far (Maths.sin (turn l 90.0))) 2.0))
+            two (Side.Half (* fa (Maths.sin (turn r 180.0))) (* (- 0.0 fb) (Maths.cos (turn r 180.0))) (/ (* (- 0.0 far) (Maths.sin (turn r 90.0))) 2.0))
+            halves (fn [x] (cast Int (/ x 180f32))) flat (fn [x] (= x (* 180f32 (cast Float32 (cast Int (/ x 180f32)))))) small (< (- r l) 180f32)
+            below (fn [yes] (Side.Half 0.0 (if yes 1.0 -1.0) 0.0))]
+        (cond (whole-circle &angles) (Side.All)
+              (or (flat l) (flat r)) (if small (Side.Both [one two]) (Side.Either [one two]))
+              (= (mod (+ (halves l) (halves r)) 2) 1)
+                (Side.Either [(Side.Both [(below (= (mod (halves l) 2) 0)) one]) (Side.Both [(below (= (mod (halves r) 2) 0)) two])])
+              (let [last (below (or (< r 180f32) (> r 540f32)))]
+                (if small (Side.Both [(Side.Both [one two]) last]) (Side.Either [(Side.Either [one two]) last])))))))
+
+  ; An ellipse in this box with an edge of so many pixels, and of that only one part.
+  (sig shape! (Fn [(Ref Picture) (Ref (Array Int)) Int (Ref Side) (Ref (Array Int))] Unit))
+  (defn shape! [p box width side colour]
+    (let [x @(Array.nth box 0) y @(Array.nth box 1) a (- @(Array.nth box 2) x) b (- @(Array.nth box 3) y) ink (ink colour @(Picture.bands p))]
+      (when (and (>= a 0) (>= b 0))
+        (let [all (rows a b width) i 0]
+          (while (< i (Array.length &all))
+            (let [row @(Array.nth &all (+ i 1)) parts (clipped side @(Array.nth &all i) row @(Array.nth &all (+ i 2))) k 0]
+              (do (while (< k (Array.length &parts))
+                    (do (hline! p (+ x (/ (+ @(Array.nth &parts k) a) 2)) (+ y (/ (+ row b) 2)) (+ x (/ (+ @(Array.nth &parts (+ k 2)) a) 2)) &ink) (set! k (+ k 4))))
+                  (set! i (+ i 3)))))))))
+  (private size-of)
+  (sig size-of (Fn [(Ref (Array Int))] Int))
+  (defn size-of [box] (+ (- @(Array.nth box 2) @(Array.nth box 0)) (- @(Array.nth box 3) @(Array.nth box 1))))
+
+  (sig ellipse! (Fn [(Ref Picture) (Ref (Array Float64)) (Ref (Array Int))] Unit))
+  (defn ellipse! [p box colour] (let [v (cut box)] (shape! p &v (size-of &v) &(Side.All) colour)))
+  ; Its edge, that goes inwards.
+  (sig ring! (Fn [(Ref Picture) (Ref (Array Float64)) (Ref (Array Int)) Int] Unit))
+  (defn ring! [p box colour width] (shape! p &(cut box) width &(Side.All) colour))
+  ; A part of its edge, from one angle clockwise to the other.
+  (sig arc! (Fn [(Ref Picture) (Ref (Array Float64)) Float64 Float64 (Ref (Array Int)) Int] Unit))
+  (defn arc! [p box from to colour width]
+    (let [v (cut box) angles (degrees32 (cast Float32 from) (cast Float32 to)) l @(Array.nth &angles 0) r @(Array.nth &angles 1)]
+      (cond (whole-circle &angles) (shape! p &v width &(Side.All) colour)
+            (= l r) ()
+            (shape! p &v width &(arc-side (- @(Array.nth &v 2) @(Array.nth &v 0)) (- @(Array.nth &v 3) @(Array.nth &v 1)) l r) colour))))
+  ; What the straight line between two angles cuts off.
+  (sig chord! (Fn [(Ref Picture) (Ref (Array Float64)) Float64 Float64 (Ref (Array Int))] Unit))
+  (defn chord! [p box from to colour]
+    (let [v (cut box) angles (degrees32 (cast Float32 from) (cast Float32 to)) l @(Array.nth &angles 0) r @(Array.nth &angles 1)
+          a (cast Float64 (- @(Array.nth &v 2) @(Array.nth &v 0))) b (cast Float64 (- @(Array.nth &v 3) @(Array.nth &v 1))) turn (fn [x] (/ (* (cast Float64 x) Maths.pi) 180.0))
+          xl (* a (Maths.cos (turn l))) xr (* a (Maths.cos (turn r))) yl (* b (Maths.sin (turn l))) yr (* b (Maths.sin (turn r))) sa (- yr yl) sb (- xl xr)]
+      (cond (whole-circle &angles) (ellipse! p box colour)
+            (= l r) ()
+            (shape! p &v (+ (size-of &v) 1) &(Side.Half sa sb (- 0.0 (+ (* sa xl) (* sb yl)))) colour))))
+  ; A slice, from the middle.
+  (sig pie! (Fn [(Ref Picture) (Ref (Array Float64)) Float64 Float64 (Ref (Array Int))] Unit))
+  (defn pie! [p box from to colour]
+    (let [v (cut box) angles (degrees32 (cast Float32 from) (cast Float32 to)) l @(Array.nth &angles 0) r @(Array.nth &angles 1)
+          a (cast Float64 (- @(Array.nth &v 2) @(Array.nth &v 0))) b (cast Float64 (- @(Array.nth &v 3) @(Array.nth &v 1))) turn (fn [x] (/ (* (cast Float64 x) Maths.pi) 180.0))
+          xl (* a (Maths.cos (turn l))) xr (* a (Maths.cos (turn r))) yl (* b (Maths.sin (turn l))) yr (* b (Maths.sin (turn r)))
+          one (Side.Half (- 0.0 yl) xl 0.0) two (Side.Half yr (- 0.0 xr) 0.0) wide (- r l)
+          both (if (< wide 180f32) (Side.Both [one two]) (Side.Either [one two]))]
+      (cond (whole-circle &angles) (ellipse! p box colour)
+            (= l r) ()
+            ; a thin one would have a spike on the other side of the middle
+            (shape! p &v (size-of &v) &(if (< wide 90f32) (Side.Both [both (Side.Half (/ (+ xl xr) 2.0) (/ (+ yl yr) 2.0) 0.0)]) both) colour))))
+
+  ; A rectangle with round corners, and its edge.
+  (private corners rounded-parts!)
+  (sig box-of (Fn [Int Int Int Int] (Array Float64)))
+  (defn box-of [a b c d] [(cast Float64 a) (cast Float64 b) (cast Float64 c) (cast Float64 d)])
+  (deftype Rounded [box (Array Int) across Float64 joined-x Bool joined-y Bool])
+  (sig corners (Fn [(Ref (Array Float64)) Float64] Rounded))
+  (defn corners [box radius]
+    (let [at (fn [i] @(Array.nth box i)) v (Array.map box (fn [x] (Maths.round @x))) w (- @(Array.nth &v 2) @(Array.nth &v 0)) h (- @(Array.nth &v 3) @(Array.nth &v 1))
+          d (Maths.min (Maths.min (- (at 2) (at 0)) (- (at 3) (at 1))) (* radius 2.0)) wide (>= d (cast Float64 (- w 1)))
+          d2 (if wide (cast Float64 w) d) high (>= d2 (cast Float64 (- h 1)))]
+      (Rounded.init v (if high (cast Float64 h) d2) wide high)))
+  (sig rounded! (Fn [(Ref Picture) (Ref (Array Float64)) Float64 (Ref (Array Int))] Unit))
+  (defn rounded! [p box radius colour] (rounded-parts! p box radius colour 0))
+  (sig rounded-frame! (Fn [(Ref Picture) (Ref (Array Float64)) Float64 (Ref (Array Int)) Int] Unit))
+  (defn rounded-frame! [p box radius colour width] (rounded-parts! p box radius colour width))
+  ; Without a width it fills.
+  (sig rounded-parts! (Fn [(Ref Picture) (Ref (Array Float64)) Float64 (Ref (Array Int)) Int] Unit))
+  (defn rounded-parts! [p box radius colour width]
+    (let [c (corners box radius) d @(Rounded.across &c) r (Maths.down (/ d 2.0)) fx @(Rounded.joined-x &c) fy @(Rounded.joined-y &c)
+          at (fn [i] @(Array.nth (Rounded.box &c) i)) x0 (at 0) y0 (at 1) x1 (at 2) y1 (at 3)
+          fill (= width 0)
+          part (fn [x y from to] (let [b [x y (+ x d) (+ y d)]] (if fill (pie! p &b from to colour) (arc! p &b from to colour width))))
+          block (fn [a b c d] (rectangle! p &(box-of a b c d) colour))]
+      (cond (and fx fy) (if fill (ellipse! p box colour) (ring! p box colour width))
+            (= d 0.0) (if fill (rectangle! p box colour) (frame! p box colour width))
+            (do (let [left (cast Float64 x0) top (cast Float64 y0) right (- (cast Float64 x1) d) low (- (cast Float64 y1) d)]
+                  (cond fx (do (part left top 180.0 360.0) (part left low 0.0 180.0))
+                        fy (do (part left top 90.0 270.0) (part right top 270.0 90.0))
+                        (do (part left top 180.0 270.0) (part right top 270.0 360.0) (part right low 0.0 90.0) (part left low 90.0 180.0))))
+                (if fill
+                  (do (cond fx (block x0 (+ (+ y0 r) 1) x1 (- (- y1 r) 1))
+                            (>= (- (- x1 r) 1) (+ (+ x0 r) 1)) (block (+ (+ x0 r) 1) y0 (- (- x1 r) 1) y1)
+                            ())
+                      (unless (or fx fy) (do (block x0 (+ (+ y0 r) 1) (+ x0 r) (- (- y1 r) 1)) (block (- x1 r) (+ (+ y0 r) 1) x1 (- (- y1 r) 1)))))
+                  (do (unless fx (do (block (+ (+ x0 r) 1) y0 (- (- x1 r) 1) (- (+ y0 width) 1)) (block (+ (+ x0 r) 1) (+ (- y1 width) 1) (- (- x1 r) 1) y1)))
+                      (unless fy (do (block x0 (+ (+ y0 r) 1) (- (+ x0 width) 1) (- (- y1 r) 1)) (block (+ (- x1 width) 1) (+ (+ y0 r) 1) x1 (- (- y1 r) 1)))))))))))

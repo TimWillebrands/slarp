@@ -1,0 +1,90 @@
+; Functions that take turns: each has a stack of its own, so it can stop in the middle and go on later. The C library of a Mac and of
+; Linux has that as contexts, and Windows as fibers. Trusted. (Turns.all 64 f) is for the members of a group of a compute shader,
+; which wait for each other at a barrier.
+(include "../native.slarp")
+
+(defmodule Turns
+  (private Job job which count done symbols ready room main-room c-calloc context-size stack-size enter work prepare start go main-fiber fibers)
+  (deftype Job [f (Fn [Int] Unit)])
+  (register c-calloc (Fn [Int Int] (Ptr Byte)) "calloc")
+  (def job (static Int 1))                             ; where the Job is
+  (def which 0)
+  (def count 0)
+  (def done (static Bool 1024))
+  (def symbols (static Int 3))                         ; getcontext, makecontext and swapcontext, or those of fibers
+  (def ready false)
+  (def context-size 16384)
+  (def stack-size 262144)
+  (def room (static (Ptr Byte) 1))                     ; the contexts of all members, and then their stacks
+  (def main-room (static Byte 16384 16))
+  (def fibers (static Int 1024))
+  (def main-fiber 0)
+
+  (sig prepare (Fn [] Unit))
+  (defn prepare []
+    (when (not ready)
+      (do (when (not (Native.load symbols (Native.choose "/usr/lib/libSystem.B.dylib" "libc.so.6" "kernel32.dll")
+                                  (if (Native.is-windows) " ConvertThreadToFiber CreateFiber SwitchToFiber" " getcontext makecontext swapcontext")))
+            (panic "this system has no stacks for the members of a group"))
+          (when (Native.is-windows) (set! main-fiber (Pointer.call (Fn [Int] Int) (Pointer.at Byte (Pointer.get symbols 0)) 0)))
+          (when (not (Native.is-windows)) (Pointer.set! room 0 (c-calloc 1024 (+ context-size stack-size)))) ; only what is used takes memory
+          (set! ready true))))
+
+  ; The first thing on a new stack. Closures have no address, so this goes through a reference to what has it.
+  (sig work (Fn [(Ref Job)] Unit))
+  (defn work [j] (@(Job.f j) which))
+  (export work "slarp_turns_work")
+  (sig enter (Fn [] Unit))
+  (defn enter []
+    (while true                                        ; a fiber cannot return, and gets the next piece of work
+      (do (Pointer.call (Fn [Int] Unit) (Pointer.of work) (Pointer.get job 0))
+          (Pointer.set! done which true)
+          (go which -1))))
+  (export enter "slarp_turns_enter")
+
+  ; Member i gets a stack.
+  (sig start (Fn [Int] Unit))
+  (defn start [i]
+    (if (Native.is-windows)
+      (when (= (Pointer.get fibers i) 0)
+        (Pointer.set! fibers i (Pointer.call (Fn [Int (Ptr Byte) Int] Int) (Pointer.at Byte (Pointer.get symbols 1)) stack-size (Pointer.of enter) 0)))
+      (let [c (Pointer.add (Pointer.get room 0) (* i context-size)) word (Pointer.at Int (Pointer.address c)) stack (+ (Pointer.address (Pointer.get room 0)) (+ (* 1024 context-size) (* i stack-size)))
+            at (if (Native.is-darwin) 1 2)]            ; uc_stack: its address, and then its size, on Linux behind a flag
+        (do (Pointer.call (Fn [(Ptr Byte)] Int32) (Pointer.at Byte (Pointer.get symbols 0)) c)
+            (Pointer.set! word at stack)
+            (Pointer.set! word (+ at (if (Native.is-darwin) 1 2)) stack-size)
+            (Pointer.set! word (if (Native.is-darwin) 4 1) 0) ; what comes after it: nothing
+            (Pointer.call (Fn [(Ptr Byte) (Ptr Byte) Int32] Unit) (Pointer.at Byte (Pointer.get symbols 1)) c (Pointer.of enter) 0i32)))))
+
+  ; From one to another: -1 is the one that called `all`.
+  (sig go (Fn [Int Int] Unit))
+  (defn go [from to]
+    (if (Native.is-windows)
+      (Pointer.call (Fn [Int] Unit) (Pointer.at Byte (Pointer.get symbols 2)) (if (< to 0) main-fiber (Pointer.get fibers to)))
+      (let [place (fn [i] (if (< i 0) main-room (Pointer.add (Pointer.get room 0) (* i context-size))))]
+        (do (Pointer.call (Fn [(Ptr Byte) (Ptr Byte)] Int32) (Pointer.at Byte (Pointer.get symbols 2)) (place from) (place to)) ()))))
+
+  ; f gets 0, 1 and so on, up to n. All of them run until they `pause`, one after the other, and then all go on. `before` hears whose
+  ; turn it is. If some are finished when the others pause, those would wait forever on a graphics processor: that is a panic.
+  (sig all (Fn [Int (Fn [Int] Unit) (Fn [Int] Unit)] Unit))
+  (defn all [n f before]
+    (let [j (Job.init f) left n i 0]
+      (do (prepare)
+          (when (> n 1024) (panic "at most 1024 members take turns"))
+          (set! count n)
+          (Pointer.set! job 0 (Pointer.address (Pointer.to &j)))
+          (for [k 0 n] (do (Pointer.set! done k false) (start k)))
+          (while (> left 0)
+            (do (set! i 0)
+                (while (< i n)
+                  (do (when (not (Pointer.get done i))
+                        (do (set! which i) (before i) (go -1 i) (when (Pointer.get done i) (set! left (- left 1)))))
+                      (set! i (+ i 1))))
+                (when (and (> left 0) (< left n)) (panic "some members of a group are at a barrier, and others have finished"))))
+          (set! count 0))))
+
+  ; Of the member whose turn it is: the others go first.
+  (sig pause (Fn [] Unit))
+  (defn pause [] (go which -1))
+  (sig is-on (Fn [] Bool))                             ; is there a group now?
+  (defn is-on [] (> count 0)))

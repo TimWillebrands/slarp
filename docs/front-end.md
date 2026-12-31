@@ -49,6 +49,8 @@ Each part is a [module](modules.md) with its own file in `src/compiler/`.
 | `Brackets` | [`brackets.slarp`](../src/compiler/brackets.slarp) | Which lines need other brackets to agree with the indentation, for the hint below an error about a bracket |
 | `Numbers` | [`numbers.slarp`](../src/compiler/numbers.slarp) | Numeric types and literals |
 | `Source` | [`source.slarp`](../src/compiler/source.slarp) | The files of a program: the one on stdin, and what it includes |
+| `Operators` | [`operators.slarp`](../src/compiler/operators.slarp) | [Operators](data-types.md#operators) for the types of a program, and [fields by their name](data-types.md#a-field-by-its-name) |
+| `Shaders` | [`shaders.slarp`](../src/compiler/shaders.slarp) | [Shaders](back-end.md#shaders): which functions one needs, and what those cannot do. `gen` notes for each function what it uses, and a walk from each shader finds what is wrong |
 | `Vectors` | [`vectors.slarp`](../src/compiler/vectors.slarp) | [Vectors](back-end.md#vectors): what there is for them besides the operators, and the code for it |
 | `Types` | [`types.slarp`](../src/compiler/types.slarp) | Types: what they are made of, how they are written, in Slarp and in the IR |
 | `Expand.State` | [`expand/state.slarp`](../src/compiler/expand/state.slarp) | The tables of modules and macros |
@@ -75,6 +77,7 @@ Each part is a [module](modules.md) with its own file in `src/compiler/`.
 | `Gen.Arrays` | [`gen/arrays.slarp`](../src/compiler/gen/arrays.slarp) | Code for arrays |
 | `Gen.Layout` | [`gen/layout.slarp`](../src/compiler/gen/layout.slarp) | How a sum type lies in memory |
 | `Gen.Data` | [`gen/data.slarp`](../src/compiler/gen/data.slarp) | Code for structs, sums and match |
+| `Atomics` | [`atomics.slarp`](../src/compiler/atomics.slarp) | The [atomics](memory.md#atomics): their names, types and code. They go to the back end as an `asm` |
 | `Gen.Asm` | [`gen/asm.slarp`](../src/compiler/gen/asm.slarp) | Code for `asm`: instructions that the language has no word for |
 | `Gen.Forms` | [`gen/forms.slarp`](../src/compiler/gen/forms.slarp) | Code for a call, and for every list: which built-in form it is |
 | `Gen.Closures` | [`gen/closures.slarp`](../src/compiler/gen/closures.slarp) | Code for lambdas and function values |
@@ -82,6 +85,8 @@ Each part is a [module](modules.md) with its own file in `src/compiler/`.
 | `Gen.Helpers` | [`gen/helpers.slarp`](../src/compiler/gen/helpers.slarp) | The functions that the compiler writes itself: drop, copy, and the strings |
 | `Gen.Show` | [`gen/show.slarp`](../src/compiler/gen/show.slarp) | The same for `show`: what a value of each type looks like |
 | `Gen.Verdict` | [`gen/verdict.slarp`](../src/compiler/gen/verdict.slarp) | What a test that fails says about its comparison |
+| `Gen.Reach` | [`gen/reach.slarp`](../src/compiler/gen/reach.slarp) | What each function reads, writes and calls, and where a pointer in it can lead. For `Races` |
+| `Races` | [`races.slarp`](../src/compiler/races.slarp) | Once all functions are there: [no data race](concurrency.md), from every place where threads begin |
 | `Declare` | [`declare.slarp`](../src/compiler/declare.slarp) | The top-level forms: types, globals and signatures |
 | `Settle` | [`settle.slarp`](../src/compiler/settle.slarp) | Give every type that is used its fields and layout, and generate each function |
 | `Linker` | [`linker.slarp`](../src/compiler/linker.slarp) | The names that the linker sees: what is registered, and what is exported |
@@ -139,6 +144,8 @@ until there are no new ones. A program without `show` has none of this in its IR
   another one. If types could ever define their own `show`, that would go here.
 - `show` is not a reserved name, unlike the other built-in forms. `classify` only sees it in a program that
   defines no `show`, `ns-classify` treats it as any other name, and a local comes first.
+- `(str a b ...)` is a form of its own, `f-text`, in the same file. It adds text as it is, and calls `.show<t>` for the rest. `String.of` is the same
+  form under a name that is reserved, for the library. `(String.word "ls" ls)` is what `sh` makes of a name: its text, and an error if that is a local.
 - `show` works out the digits of a float exactly, in integers of 1152 bits, without a table of
   powers or a C function. The code for this is only in programs that show a float.
 
@@ -207,22 +214,55 @@ counts as called. The check does not mistake a local for a function.
 definition can end up in, and tries to use it from safe code. Every definition that safe code may use has to be in the list in that file, with the reason and
 the C functions that it calls.
 
+## Threads
+
+The check for [data races](concurrency.md) runs last, on the functions as they are in the program, each instance of a generic one apart. It is skipped if
+nothing in the program is `concurrent` in a way that begins a thread, lends something to an `fn` or holds one. It has two parts:
+
+- **What a function does.** While the code is made, `Gen.Reach` notes for every function and every `fn` what it writes, which globals it uses and what it calls. For
+  every value it knows what that can *reach*: the place of an input, what that input points to, what is inside that, or memory of the whole program. An input is a capture or a
+  parameter. What the function made itself is in none of these.
+- **Who else is there.** `Races` starts at `main`, and at each function that is an `entry` or an `interrupt`. It follows every call, and keeps for each input whether others
+  can be in what it points to. Behind a call that begins lanes or a thread, that is so for all that the `fn` captured. A write there is an error. So is a global, a `static` or a C
+  function that did not say that it is `concurrent`. A function is looked at once for each combination of what is shared and which functions it got.
+
+What goes to a thread is also checked by its type, in `find-uncrossed`: a raw pointer, a reference that would live on, and a type with a drop function cannot go, unless the type says
+that it is `concurrent`. The type of a function does not show what a closure captured, so `Races` looks at which closures the program makes, and what each of them captured.
+It finds more of those while it walks, so it walks again until nothing is added.
+
+Three things are easy to forget there, and have their own events in `Gen.Reach`:
+
+- **A drop runs code.** At the end of a scope, and at each `set!`, the drop function of the value can use what that value refers to. So what the dropped values can reach is noted as well.
+- **A raw pointer hides where it came from.** What is read through one counts as memory that others can have. `Pointer.at` of a number is noted apart, for threads and interrupts.
+- **A type can hide a reference.** The rules for [borrows](ownership.md) read types. If a function gives something that points into an input, and its type does not say so, that is an error, but only in a program that this
+  check runs for.
+
+`Expand.Survey` reads `(concurrent ...)`, and keeps it with the name: `as-lanes` and the others in `Expand.State`. `Races` believes it and does not look into such a function, except for `entry` and
+`interrupt`. [`tests/orders.slarp`](../tests/orders.slarp) tests the functions of the library that are believed.
+
 ## Limits
 
 The compiler allocates no memory while it runs. All its tables have a fixed size, and
 `check-room` stops the compiler when one is full. A limit is a `def` whose name starts with `max-`, right above its tables.
-To raise it, change both that number and the size of each table below it. The back end has its own tables, in `src/native/`. If one of those is full, the message is
-`too much of something in this program`.
+To raise it, change both that number and the size of each table below it. For nodes there is one number, `most-nodes` in `Tables`: a table with something
+for every node is a `by-node`, which gets its size from there. If there are too many, the message says how many the source has, and which macro
+made the most. The back end has its own tables, in `src/native/`. If one of those is full, the message is
+`too much of something in this program`. A table that is empty again at every
+function has `check-function` instead: `this function is too large, split it in two:` with the name of the function.
+
+All tables of the front end together have to stay below 1 GB, with room for a heap, and so do those of the back end. On SlarpOS each of the two is an
+app of its own, and [an app](os.md) has no more addresses for them. `./nob.slarp os-test itself` stops with `an address that is not its own` if it is too much.
 
 These are the main ones. The source has the others.
 
 | What | At most |
 | --- | --- |
 | Source, all files together | 4 MB |
-| Output | 16 MB |
-| Different names | 20,000 |
+| Output | 64 MB |
+| Different names | 60,000 |
+| Different types: each struct and sum, each instance of a generic one, each reference, pointer, array and function | 40,000 |
 | Included files | 1,000 |
-| Nodes: names, numbers, strings and lists, in the source and made by macros | 500,000 |
+| Nodes: names, numbers, strings and lists, in the source and made by macros | 1,500,000 |
 | Brackets inside each other | 1,000 |
 | Modules, counting each file and each `defmodule` | 10,000 |
 | Times a macro call makes another macro call | 1,000 |

@@ -19,6 +19,7 @@ with a comment about what it does:
 | Choose instructions and registers | `chain`, `select`, `registers` |
 | Write them as numbers | `emit`, `code`. For an x86-64 `emit-x64`, with `x64` for how each instruction is written |
 | Take the text of `asm`, also as numbers | `assembler`, with `assembler-x64` for the instructions of an x86-64 |
+| Write the text for an [atomic](memory.md#atomics), that comes in as an `asm` with a name such as `atomic.add.seq.8` | `atomic` |
 | Give everything an address, and make the file | `parts`, `image`, `elf` for Linux, SlarpOS and the Pi, `macho` and `sha` for macOS, `pe` for Windows, `file` |
 | Or write it as text | `listing` |
 | Or write it as [WebAssembly](webassembly.md), right after `chain`: there are no registers to choose | `wasm` for a function, `module` for what is around them |
@@ -59,6 +60,35 @@ at an address that is a multiple of 16. And on ARM no register keeps a vector ov
 
 `tests/vectors.slarp` compares each operation, on many numbers and in all lanes, with the same operation done lane by lane. Run it for each processor after a change.
 
+## Shaders
+
+`(Shader.compute f 64 1 1)` becomes the address of a symbol such as `.shader.0`, and the IR says with a line `shader` which function it is, its stage, the size of a group, and what goes in and out. A
+line `gpu` says which functions a shader has an instruction for, and with a letter for each number what these take and give. `Native.Shader` makes the code when the program itself is done, and puts it in the
+constants. For a program without shaders it does nothing.
+
+For a shader, the back end reads its function again and puts every function that it calls inside it, because not every graphics processor has calls. After that it is one graph, and these
+files in `src/native/gpu/` take over:
+
+| Step | Files |
+| --- | --- |
+| Which functions are instructions, and what a device needs for them | `builtins` |
+| Turn the blocks with jumps into `if`, `loop` and `break` | `structure` |
+| Find out for each address which memory it is in: of the call, of the group, the arguments, or what everybody shares. A `static` with `(on-gpu x "own")` is of the call | `spaces` |
+| Choose which values need a variable | `values` |
+| Write it | `metal` as text, `spirv` as words, `v3d` as instructions |
+| For `v3d`: registers, spills, two instructions in one word, and the places behind a jump | `machine`, with `qpu` for how an instruction is written |
+
+`tidy` turns a small `if` into a choice between two values, and does more of that in a shader than in a program. A graphics processor does many calls
+at once, and where they part it does both ways after each other. Also, its driver only unrolls a loop with few ways through it. So up to 10 operations, also with floats,
+come before the choice, and an `and` or `or` of comparisons has no branch. There is one exception, that measurements found: a comparison of floats in a loop inside a
+loop stays behind its branch. Shaders that search a tree for what a ray hits are like that, and there an early way out saves more.
+
+At the symbol are 8 numbers of 8 bytes, then 64 letters, and then the code: what it is (1 SPIR-V, 2 Metal, 3 V3D, 0 nothing), its size, the three sizes of a group, the size of the
+arguments, the stage, and what it needs from a device. The letters are `f` or `i` for each number that goes from a vertex shader to a fragment shader.
+[`modules/gpu.slarp`](../modules/gpu.slarp) reads them.
+
+`./nob.slarp gpu-test` compares shaders with the same functions on the processor, also random ones. Run it after a change here, on a Mac and on Linux.
+
 ## A check that stops the program
 
 `emit-trap` in `Gen.Instructions` writes two instructions: a call of `.trap<why>` with two numbers and the line, and the trap itself. `Native.Reader`
@@ -86,11 +116,19 @@ handler has to find the numbers in the registers, which are laid out differently
 | `windows-start`, `windows-files` | How a program starts another one there, and how it opens one name in a directory without following a link |
 | `windows.names` | No code: which functions the libraries of Windows have. See [below](#windows) |
 | `start` | How a program starts another one on macOS and Linux |
-| `library` | For a [shared library](c.md#make-a-shared-library) on Linux and macOS: nothing but `wide` and `stopped`, as the C library is there already |
+| `library-linux`, `library-linux-x64`, `library-macos` | For a [shared library](c.md#make-a-shared-library), and for the output of `slarp asm`: nothing but `wide`, `stopped` and threads, as the C library is there already |
 | `slarpos` | The same C functions as `linux`, written with calls of SlarpOS |
 | `wasm` | An allocator that lets the memory grow. The host supplies the rest |
-| `pi4` | Nothing but `wide` |
+| `pi4` | Nothing but `wide`, and `no-threads` |
+| `threads` | What the threads of every system share: the name of each one, and which one may end the program |
+| `linux-threads`, `unix-threads`, `windows-threads` | Starting a thread: with a call of the kernel, with the C library of Linux and macOS, and on Windows. The first also has the lock of the heap |
+| `futex`, `macos-threads` | Waiting and waking on Linux and on macOS, and how many processors there are |
+| `no-threads` | The same functions for WebAssembly, SlarpOS and a program without a system. Every `os_thread` fails there |
 | `stopped` | For macOS, Linux and Windows: the message when a check stops the program |
+| `kernel`, `kernel-x64` | How a program calls the kernel of Linux, on each processor, with the numbers of the calls |
+| `linux-files`, `macos-files`, `windows-folders` | `os_list` and `os_about` |
+| `entries` | What those of Linux and macOS share: adding names to a list |
+| `libc-calls` | For `libc` and `libc-x64`: `atexit`. In C the linker puts that function in the program itself, as `libc.so.6` has it only as `__cxa_atexit` |
 | `unix-calls` | The calls that `stopped` and `start` need, for programs that use the C library of macOS or Linux |
 | `c`, `memory`, `wide` | What the others share: C functions that need no system, an allocator, and the large numbers that `show` of a float counts in |
 
@@ -107,6 +145,16 @@ on which system they run:
 | `os_start` | Starts another program with the given words, files and time limit. Use `waitpid` to see how it ended |
 | `os_again` | Starts another process of this program, for a test or the warnings of `check`: see [Diagnostics](diagnostics.md#eval-and-test) |
 | `os_run` | Replaces this process by the program in an open file, for a script |
+| `os_list` | The names in a folder, each with a 0 behind it, in memory of a given size. How many bytes that takes, or -1 |
+| `os_about` | Of a path: what it is (0 nothing, 1 a file, 2 a folder, 3 a link, 4 something else), its size, when it was written and its mode |
+| `os_processors` | How many processors the program may use |
+| `os_thread` | Starts a thread. It gets a record of 8 numbers that has to stay in place: a function, its one argument and [its name](../runtime/threads.slarp). 0 if it runs, else -1 |
+| `os_join` | Waits for the thread of a record, and gives its stack back |
+| `os_wait`, `os_wake` | Sleep while a `UInt32` in memory still has this value, and wake one thread or all that do. It can also wake up for no reason |
+| `os_called` | Gives the thread another name, that a check says when it stops the program. The answer is the name before that |
+
+The heap of `linux` takes its lock only once the program has started a thread. `exit` and a check that fails go through `Threads.alone`: the first
+thread ends the program, and any other one that comes there sleeps until it is gone.
 
 ## Windows
 

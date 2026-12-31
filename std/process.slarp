@@ -71,7 +71,7 @@
             (do (when (not last)
                   (do (pipe-open) (set! to pipe-in) (set! next pipe-out)))
                 (let [texts (Command.texts (Array.nth stages i)) argv (Command.argv &texts)
-                      pid (os-start (Array.unsafe-raw &argv) from to 2 cmd-timeout)]
+                      pid (cmd-launch (Array.unsafe-raw &argv) from to 2)]
                   (do (when (< pid 0) (panic "cannot start another program"))
                       (set! pids (Array.push-back pids pid))))
                 (when (> i 0) (Command.close from))
@@ -101,6 +101,21 @@
               (do (os-close read)
                   (Capture.init (Command.wait &pids) text)))))))
 
+; The same, with what it wrote to stderr in between.
+(sig Command.capture-all (Fn [Command] Capture))
+(defn Command.capture-all [c]
+  (let [kept (cmd-above 2)]
+    (do (pipe-open)
+        (let [read pipe-out write pipe-in]
+          (do (os-dup2 write 2)
+              (let [pids (Command.start &c 0 write)]
+                (do (if (< kept 0) (os-close 2) (os-dup2 kept 2))
+                    (Command.close kept)
+                    (os-close write)
+                    (let [text (read-fd read)]
+                      (do (os-close read)
+                          (Capture.init (Command.wait &pids) text))))))))))
+
 ; What it wrote to stdout if it ended with 0, or else how it ended: for `try`.
 (sig Command.output (Fn [Command] (Result (Array Byte) Int)))
 (defn Command.output [c]
@@ -112,24 +127,44 @@
 ; ------------------------------------------------------------ as you would type it
 
 ; One word of a command, from how it is written. A name is its own text and a
-; "string" is what it says. A whole number is its value in decimal: 007 and 0x7
-; are both 7, so write "007" to keep the zeroes. Anything else is Slarp that gives a
-; String, which becomes one word: (Int.to-string n), or @&s to keep s.
+; "string" is what it says. A number is as you write it: 007, -0 and 1.50 stay that. The compiler
+; refuses a name that is a variable there too, as you may have meant that. Anything else is Slarp, and
+; its value becomes one word, as `str` writes it: &name, or (+ n 1). And [&folder "/x"] is one word
+; of several parts.
 (defndynamic sh-word [word]
   (cond (string? word) `(String.from-cstr %word)
-        (or (symbol? word) (int? word)) `(String.from-cstr %(str word))
-        word))
+        (symbol? word) `(String.word %(str word) %word)
+        (number? word) `(String.from-cstr %(str word))
+        (array? word) `(String.of %@word)
+        `(String.of %word)))
 
+; Is this %@words, for all words in an array?
+(defndynamic is-words [word] (if (list? word) (if (empty? word) false (= (car word) 'unquote-splicing)) false))
+
+; The words up to the first of those, and from there on.
 (defndynamic sh-words [words]
-  (if (empty? words)
+  (if (or (empty? words) (is-words (car words)))
     '()
     (cons (sh-word (car words)) (sh-words (cdr words)))))
+(defndynamic sh-rest [words]
+  (if (or (empty? words) (is-words (car words))) words (sh-rest (cdr words))))
 
-; (sh ls -l src): the Command for that.
-(defmacro sh [:rest words]
-  (if (empty? words)
-    (macro-error "sh needs a program")
-    `(Command.of [%@(sh-words words)])))
+; Code for all words: `before` is code for those that are in front of these.
+(defndynamic sh-from [before words]
+  (cond (empty? words) before
+        (is-words (car words)) (sh-from `(Array.append %before %(nth (car words) 1)) (cdr words))
+        (sh-from `(Array.append %before &[%@(sh-words words)]) (sh-rest words))))
+
+; (arguments -O2 -o &out): those words in an array, to use later, or in more than one command: (sh cc %@&options a.c). They are
+; written as in a command.
+(defmacro arguments [:rest words]
+  (cond (empty? words) '(the (Array (Array Byte)) [])
+        (is-words (car words)) (sh-from '(the (Array (Array Byte)) []) words)
+        (sh-from `[%@(sh-words words)] (sh-rest words))))
+
+; (sh ls -l src): the Command for that. (sh cc %@options -o &out) takes all words that are in the array which the reference
+; `options` is to.
+(defmacro sh [:rest words] (if (empty? words) (macro-error "sh needs a program") `(Command.of (arguments %@words))))
 
 ; (run ls -l src): run it, for its exit code.
 (defmacro run [:rest words] `(Command.run (sh %@words)))

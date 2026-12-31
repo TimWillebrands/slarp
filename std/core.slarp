@@ -10,6 +10,7 @@
 (register c-creat (Fn [(Ptr Byte) Int] Int) "creat")
 (register c-close (Fn [Int] Int) "close")
 (register exit (Fn [Int] Unit))
+(concurrent c-write c-open c-creat c-close exit (writes c-read)) ; several threads can call these at once: docs/concurrency.md
 
 ; ------------------------------------------------------------ Int & Byte
 
@@ -32,20 +33,6 @@
 (sig Byte.is-space (Fn [Byte] Bool))
 (defn Byte.is-space [c]
   (or (or (= c \space) (= c \newline)) (or (= c \tab) (= c \return))))
-
-(def Int.buffer (static Byte 20)) ; the longest Int has a sign and 19 digits
-
-; Write n in decimal at the end of Int.buffer. Returns where it starts.
-(sig Int.format (Fn [Int] Int))
-(defn Int.format [n]
-  (let [i 20 m (if (< n 0) n (- 0 n))] ; negative: that has room for every Int
-    (do (while (or (= i 20) (/= m 0))
-          (do (set! i (- i 1))
-              (Pointer.set! Int.buffer i (Int.to-byte (- 48 (mod m 10))))
-              (set! m (/ m 10))))
-        (when (< n 0)
-          (do (set! i (- i 1)) (Pointer.set! Int.buffer i \-)))
-        i)))
 
 ; ------------------------------------------------------------ Pointer
 
@@ -84,26 +71,34 @@
 (sig eprint (Fn [(Ptr Byte)] Unit))
 (defn eprint [s] (do (write-bytes 2 s (cstr-length s)) ()))
 
-(sig print-int (Fn [Int] Unit))
-(defn print-int [n]
-  (let [i (Int.format n)]
-    (do (write-bytes 1 (Pointer.add Int.buffer i) (- 20 i)) ())))
+; Room for the text of a number, in the function that writes it: a static would be the same one for all threads. It is 32
+; bytes from the first on.
+(deftype Int.Room [first Byte a Int b Int c Int])
 
-(sig print-uint (Fn [UInt64] Unit))
-(defn print-uint [n]
-  (let [i 20 m n]
-    (do (while (or (= i 20) (/= m 0u64))
+; Write size in decimal to a file descriptor, with a minus in front of it if it is of something negative.
+(sig Int.write (Fn [Int UInt64 Bool] Unit))
+(defn Int.write [fd size negative]
+  (let [room (Int.Room.init 0u8 0 0 0) p (Pointer.to (Int.Room.first &room)) i 32 m size]
+    (do (while (or (= i 32) (/= m 0u64))
           (do (set! i (- i 1))
-              (Pointer.set! Int.buffer i (cast Byte (+ 48u64 (mod m 10u64))))
+              (Pointer.set! p i (cast Byte (+ 48u64 (mod m 10u64))))
               (set! m (/ m 10u64))))
-        (write-bytes 1 (Pointer.add Int.buffer i) (- 20 i))
+        (when negative (do (set! i (- i 1)) (Pointer.set! p i \-)))
+        (write-bytes fd (Pointer.add p i) (- 32 i))
         ())))
 
-(register c-gcvt (Fn [Float64 Int32 (Ptr Byte)] (Ptr Byte)) "gcvt")
-(def Float64.buffer (static Byte 64))
+(sig print-int (Fn [Int] Unit))
+(defn print-int [n] (Int.write 1 (cast UInt64 (if (< n 0) (- 0 n) n)) (< n 0)))
 
+(sig print-uint (Fn [UInt64] Unit))
+(defn print-uint [n] (Int.write 1 n false))
+
+(register c-gcvt (Fn [Float64 Int32 (Ptr Byte)] (Ptr Byte)) "gcvt")
+(concurrent (writes c-gcvt))
+
+; 15 digits, a sign, a point and an exponent are 22 bytes, and there is a 0 after it.
 (sig print-float (Fn [Float64] Unit))
-(defn print-float [x] (print (c-gcvt x 15i32 Float64.buffer)))
+(defn print-float [x] (let [room (Int.Room.init 0u8 0 0 0)] (print (c-gcvt x 15i32 (Pointer.to (Int.Room.first &room))))))
 
 ; Say why on stderr and stop the program with exit code 1.
 (sig panic (Fn [(Ptr Byte)] Unit))
@@ -199,6 +194,31 @@
               (set! i (+ i 1))))
         ys)))
 
+; The first, with copies of the elements of the second behind it.
+(sig Array.append (Fn [(Array a) (Ref (Array a))] (Array a)))
+(defn Array.append [xs more]
+  (let [all xs i 0]
+    (do (while (< i (Array.length more)) (do (set! all (Array.push-back all @(Array.nth more i))) (set! i (+ i 1)))) all)))
+
+; Copies of the elements from index low up to, not including, high.
+(sig Array.slice (Fn [(Ref (Array a)) Int Int] (Array a)))
+(defn Array.slice [xs low high]
+  (let [ys [] i low] (do (while (< i high) (do (set! ys (Array.push-back ys @(Array.nth xs i))) (set! i (+ i 1)))) ys)))
+
+; A copy of the first or last element, if there is one.
+(sig Array.first (Fn [(Ref (Array a))] (Maybe a)))
+(defn Array.first [xs] (if (> (Array.length xs) 0) (Maybe.Just @(Array.nth xs 0)) (Maybe.Nothing)))
+(sig Array.last (Fn [(Ref (Array a))] (Maybe a)))
+(defn Array.last [xs] (if (> (Array.length xs) 0) (Maybe.Just @(Array.nth xs (- (Array.length xs) 1))) (Maybe.Nothing)))
+
+; Does f say true to one of them, or to all? It stops at the first that decides that.
+(sig Array.any (Fn [(Ref (Array a)) (Fn [(Ref a)] Bool)] Bool))
+(defn Array.any [xs f]
+  (let [i 0] (do (while (and (< i (Array.length xs)) (not (f (Array.nth xs i)))) (set! i (+ i 1))) (< i (Array.length xs)))))
+(sig Array.all (Fn [(Ref (Array a)) (Fn [(Ref a)] Bool)] Bool))
+(defn Array.all [xs f]
+  (let [i 0] (do (while (and (< i (Array.length xs)) (f (Array.nth xs i))) (set! i (+ i 1))) (= i (Array.length xs)))))
+
 ; (f (f (f start x0) x1) x2)
 (sig Array.reduce (Fn [(Ref (Array a)) b (Fn [b (Ref a)] b)] b))
 (defn Array.reduce [xs start f]
@@ -236,6 +256,11 @@
                   (do (set! order (Array.push-back order @(Array.nth &b j))) (set! j (+ j 1)))))
               order))))
 
+; So many copies of x.
+(sig Array.repeat (Fn [Int a] (Array a)))
+(defn Array.repeat [n x]
+  (let [xs [] i 0] (do (while (< i n) (do (set! xs (Array.push-back xs @&x)) (set! i (+ i 1)))) xs)))
+
 ; ------------------------------------------------------------ String
 
 (sig String.append-cstr (Fn [(Array Byte) (Ptr Byte)] (Array Byte)))
@@ -253,6 +278,7 @@
 ; from in front of the string or from behind it. Those are always in memory that is there, and do not count.
 (defmodule String.Words
   (private word zeros first-zero in-all)
+  (concurrent (anywhere word)) ; every thread can read the text that it has
 
   (sig word (Fn [Int] Int))
   (defn word [address] (Pointer.get (Pointer.at Int address) 0))
@@ -374,9 +400,105 @@
                 (do (set! r (String.append r new)) (set! i (+ at (Array.length old)))))))
         r)))
 
+; The parts one after the other, with the separator between them.
+(sig String.join (Fn [(Ref (Array (Array Byte))) (Ptr Byte)] (Array Byte)))
+(defn String.join [parts separator]
+  (let [all (the (Array Byte) []) i 0]
+    (do (while (< i (Array.length parts))
+          (do (when (> i 0) (set! all (String.append-cstr all separator)))
+              (set! all (String.append all (Array.nth parts i)))
+              (set! i (+ i 1))))
+        all)))
+
+; The lines, without what ends them: \n, or \r and \n. A text that ends in a newline has no empty line behind it.
+(sig String.lines (Fn [(Ref (Array Byte))] (Array (Array Byte))))
+(defn String.lines [s]
+  (let [lines [] low 0 len (Array.length s)]
+    (do (while (< low len)
+          (let [end (String.Words.next s \newline low)
+                before (if (and (> end low) (= @(Array.nth s (- end 1)) \return)) (- end 1) end)]
+            (do (set! lines (Array.push-back lines (String.slice s low before))) (set! low (+ end 1)))))
+        lines)))
+
+; The words: what is between spaces, tabs and newlines. None of them is empty.
+(sig String.words (Fn [(Ref (Array Byte))] (Array (Array Byte))))
+(defn String.words [s]
+  (let [words [] i 0 len (Array.length s)]
+    (do (while (< i len)
+          (if (Byte.is-space @(Array.nth s i)) (set! i (+ i 1))
+            (let [low i]
+              (do (while (and (< i len) (not (Byte.is-space @(Array.nth s i)))) (set! i (+ i 1)))
+                  (set! words (Array.push-back words (String.slice s low i)))))))
+        words)))
+
+; Without the spaces, tabs and newlines at both ends.
+(sig String.trim (Fn [(Ref (Array Byte))] (Array Byte)))
+(defn String.trim [s]
+  (let [low 0 high (Array.length s)]
+    (do (while (and (< low high) (Byte.is-space @(Array.nth s low))) (set! low (+ low 1)))
+        (while (and (< low high) (Byte.is-space @(Array.nth s (- high 1)))) (set! high (- high 1)))
+        (String.slice s low high))))
+
+; The last index of c in s, or -1.
+(sig String.last (Fn [(Ref (Array Byte)) Byte] Int))
+(defn String.last [s c]
+  (let [i (- (Array.length s) 1)] (do (while (and (>= i 0) (/= @(Array.nth s i) c)) (set! i (- i 1))) i)))
+
+; Is this one of them?
+(sig String.is-in (Fn [(Ref (Array Byte)) (Ref (Array (Array Byte)))] Bool))
+(defn String.is-in [s all]
+  (let [i 0] (do (while (and (< i (Array.length all)) (not (String.= s (Array.nth all i)))) (set! i (+ i 1))) (< i (Array.length all)))))
+
+; Only a to z and A to Z change: a letter of more than one byte stays as it is.
+(sig Byte.lower (Fn [Byte] Byte))
+(defn Byte.lower [c] (if (and (>= c \A) (<= c \Z)) (+ c 32u8) c))
+(sig Byte.upper (Fn [Byte] Byte))
+(defn Byte.upper [c] (if (and (>= c \a) (<= c \z)) (- c 32u8) c))
+(sig Byte.is-letter (Fn [Byte] Bool))
+(defn Byte.is-letter [c] (let [l (Byte.lower c)] (and (>= l \a) (<= l \z))))
+(sig String.lower (Fn [(Ref (Array Byte))] (Array Byte)))
+(defn String.lower [s] (Array.map s (fn [c] (Byte.lower @c))))
+(sig String.upper (Fn [(Ref (Array Byte))] (Array Byte)))
+(defn String.upper [s] (Array.map s (fn [c] (Byte.upper @c))))
+
+; Does a come before b? By their bytes, so capitals come first, and a word comes before one that begins with it. This is the
+; order that Array.sort wants.
+(sig String.< (Fn [(Ref (Array Byte)) (Ref (Array Byte))] Bool))
+(defn String.< [a b]
+  (let [i 0 n (Int.min (Array.length a) (Array.length b))]
+    (do (while (and (< i n) (= @(Array.nth a i) @(Array.nth b i))) (set! i (+ i 1)))
+        (if (< i n) (< @(Array.nth a i) @(Array.nth b i)) (< (Array.length a) (Array.length b))))))
+
+; Filled up with spaces to this many bytes, behind it or in front of it. A longer text stays as it is.
+(sig String.pad (Fn [(Array Byte) Int] (Array Byte)))
+(defn String.pad [s width] (let [all s] (do (while (< (Array.length &all) width) (set! all (Array.push-back all \space))) all)))
+(sig String.pad-left (Fn [(Array Byte) Int] (Array Byte)))
+(defn String.pad-left [s width]
+  (let [before (String.pad (the (Array Byte) []) (- width (Array.length &s)))] (String.append before &s)))
+; What is left of n when it goes around at `size`: from 0 up to it, also below 0, where `mod` gives something below 0.
+(sig Int.wrap (Fn [Int Int] Int))
+(defn Int.wrap [n size] (let [left (mod n size)] (if (< left 0) (+ left size) left)))
+; A number with zeroes in front of it, up to this many digits: 7 is 007.
+(sig Int.with-zeros (Fn [Int Int] (Array Byte)))
+(defn Int.with-zeros [n digits]
+  (let [text (Int.to-string n) below (< n 0) size (Array.length &text) out (the (Array Byte) (if below [\-] []))]
+    (do (for [_ (if below (- size 1) size) digits] (set! out (Array.push-back out \0)))
+        (String.append out &(String.slice &text (if below 1 0) size)))))
+
+; (String.has &s "eel"), (String.starts &s "eel"), (String.ends &s "eel"), (String.is &s "eel"): is that in s, at its start,
+; at its end, or all of it? What to look for is a "literal", &text, \c or the [&folder "/"] parts of it.
+(defndynamic str-ref [part] (if (array? part) `&(String.of %@part) `&(String.of %part)))
+(defmacro String.has [s part] `(>= (String.find %s %(str-ref part) 0) 0))
+(defmacro String.starts [s part] `(String.at %s 0 %(str-ref part)))
+(defmacro String.ends [s part] `(let [end %(str-ref part) all %s] (String.at all (- (Array.length all) (Array.length end)) end)))
+(defmacro String.is [s text] `(String.= %s %(str-ref text)))
+
 (sig String.print (Fn [(Ref (Array Byte))] Unit))
 (defn String.print [s]
   (do (write-bytes 1 (Array.unsafe-raw s) (Array.length s)) ()))
+; The same to stderr.
+(sig String.eprint (Fn [(Ref (Array Byte))] Unit))
+(defn String.eprint [s] (do (write-bytes 2 (Array.unsafe-raw s) (Array.length s)) ()))
 
 ; (println-show x): the text of (show x) and a newline, in one write. A macro, as
 ; a program can have a show of its own, which a function here would then call.
@@ -384,7 +506,6 @@
 
 (sig Int.to-string (Fn [Int] (Array Byte)))
 (defn Int.to-string [n]
-  ; Not by Int.format: alloc runs in between, and may print a number itself.
   (let [s (if (< n 0) [\-] []) m (if (< n 0) n (- 0 n)) unit 1]
     (do (while (<= (/ m unit) -10) (set! unit (* unit 10)))
         (while (> unit 0)
@@ -392,32 +513,30 @@
               (set! unit (/ unit 10))))
         s)))
 
-; An optional minus and 1 to 18 digits, nothing else.
+; An optional minus and digits, nothing else, and no more than fit in an Int. It counts down from 0, as there is one more below it.
 (sig String.to-int (Fn [(Ref (Array Byte))] (Maybe Int)))
 (defn String.to-int [s]
-  (let [len (Array.length s)
-        negative (and (> len 0) (= @(Array.nth s 0) \-))
-        i (if negative 1 0)
-        digits (- len i)
-        n 0]
-    (do (while (and (< i len) (Byte.is-digit @(Array.nth s i)))
-          (do (set! n (+ (* n 10) (- (Byte.to-int @(Array.nth s i)) 48)))
-              (set! i (+ i 1))))
-        (if (or (< i len) (or (< digits 1) (> digits 18)))
-          (Maybe.Nothing)
-          (Maybe.Just (if negative (- 0 n) n))))))
+  (let [len (Array.length s) negative (and (> len 0) (= @(Array.nth s 0) \-)) start (if negative 1 0) i start n 0 fits true]
+    (do (while (and fits (and (< i len) (Byte.is-digit @(Array.nth s i))))
+          (let [digit (- (Byte.to-int @(Array.nth s i)) 48) rest (+ n 922337203685477580)]
+            (if (or (< rest 0) (and (= rest 0) (> digit 8))) (set! fits false)
+              (do (set! n (- (* n 10) digit)) (set! i (+ i 1))))))
+        (cond (or (< i len) (= len start)) (Maybe.Nothing)
+              negative (Maybe.Just n)
+              (< (- 0 n) 0) (Maybe.Nothing)
+              (Maybe.Just (- 0 n))))))
 
 ; ------------------------------------------------------------ input & files
 
-(def IO.buffer (static Byte 65536))
-
-; Everything there is to read from a file descriptor. A read error ends it early.
+; Everything there is to read from a file descriptor. A read error ends it early. In small steps, as the allocator of a
+; kernel may have no more than that.
 (sig read-fd (Fn [Int] (Array Byte)))
 (defn read-fd [fd]
-  (let [s (the (Array Byte) []) n 1]
+  (let [s (the (Array Byte) []) room (alloc 4000) n 1]
     (do (while (> n 0)
-          (do (set! n (c-read fd IO.buffer 65536))
-              (set! s (Array.append-raw s IO.buffer n)))) ; nothing at the end, or after an error
+          (do (set! n (c-read fd room 4000))
+              (set! s (Array.append-raw s room n)))) ; nothing at the end, or after an error
+        (dealloc room)
         s)))
 
 (sig read-stdin (Fn [] (Array Byte)))

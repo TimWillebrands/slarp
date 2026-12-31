@@ -95,6 +95,7 @@ The design is in [`docs/os.md`](../docs/os.md). That page also says where SlarpO
 | `core/` | The code that uses the hardware: the first instructions, the table of vectors, page tables, serial port, clock, screen, the sound of HDMI. In sealed modules | Yes |
 | `kernel/` | The rest of the kernel: the loop, apps and permissions, messages, files, the console, reading a program | No. It is [safe code](../docs/safe-code.md) |
 | `lib/os.slarp` | The requests that an app can make to the system, with permissions as values | Only by its own app |
+| `lib/ring.slarp` | A ring in memory that two apps share, below `Ring` in `lib/os.slarp`. In a sealed module | Only by its own app |
 | `lib/view.slarp`, `lib/front.slarp` | The format of a view on the desktop, and the functions with which an app shows one | No |
 | `lib/path.slarp`, `lib/gives.slarp` | Paths, and starting a program with the permissions in `etc/gives`. The shell and the session of an agent both use these | No |
 | `remote/`, `lib/door.slarp` | The protocol between the agent and a session on the machine, and the one between that session and the desktop | No |
@@ -139,6 +140,8 @@ Any Slarp program is an app. `examples/fizzbuzz.slarp` runs on SlarpOS unchanged
 [`apps/muziekkamer/`](apps/muziekkamer/README.md) is a larger example. Everything except its keys, screen and sound output is safe code, and the tests
 run that part without a machine.
 
+For many small items, two apps can share memory with [a ring](../docs/os.md#streams) in it. `apps/ring.slarp` is a small example.
+
 To connect the machine to your Tailscale network when it starts, see [`apps/tailnet/`](../apps/tailnet/README.md).
 
 To add a program to the image, put it in `apps/`. If it needs more than keys, text and a folder, give that in `etc/gives`. Try it with
@@ -146,12 +149,16 @@ To add a program to the image, put it in `apps/`. If it needs more than keys, te
 
 ## The kernel
 
-The kernel is one loop. It runs the app with the highest rank that can go on, and then handles the reason why that app stopped running: the timer, a
-call, a key or a mistake. Nothing interrupts the kernel, and one value owns all its data.
+The kernel is a loop on each core. It runs the app with the highest rank that can go on, and then handles the reason why that app stopped running: the timer, a
+call, a key or a mistake. Nothing interrupts the kernel, and one value owns all its data. [Only one core has that value at a time](../docs/os.md#more-cores).
 
+- The machine uses all four cores, or as many as `etc/cores` says: `echo 1 > etc/cores` and `restart`. A core that does not start is left out. `trycores`
+  shows whether apps run at the same time, and keep their registers when they move to another core.
 - Each app has its own page tables. An app gets memory when it first uses it, until the machine has none left.
 - If a call has to wait, the kernel keeps it with its app, and tries it again when something changed.
 - The kernel passes on a message when both sides are ready. If there is a permission in it, the receiver gets that and the sender no longer has it.
+- Two apps can share memory, 2 MB at a time. `tryrings` tries a ring in it with another side that does everything wrong, and `tryrings time`
+  compares a ring with a channel.
 - Files are in memory. They come from the image at the start, and your changes are gone when the machine stops.
   There is room for 46 MB, in at most 4096 files and folders. The kernel stores them in pieces of 4 KB. So if an app writes too much, the kernel can answer that
   there is no room, and go on.
@@ -176,20 +183,21 @@ Add a word to play only the files with that word in their name. The top of `test
 
 The emulator has no sound over HDMI, so there the clock takes the place of the chip that would play it. The rest is the same. `@sound 440` in a session stops the
 machine, reads the sound for the screen from its memory, and checks that it is a tone of 440 Hz without a gap. `tests/sound-test.slarp` runs the driver with
-simulated registers, and compares what it writes there with what Linux writes.
+simulated registers, and compares what it writes there with what Linux writes. `tests/ring-test.slarp` has a ring between two threads of your computer. `tests/rules-test.slarp` has programs that the compiler has to refuse, such as one that
+uses the kernel after giving it back.
 
 If you change the picture on the screen on purpose, look at `build/slarpos/screen.ppm`, and put the number from the message in the session.
 
 ## What is missing
 
 - Tests on a real Raspberry Pi. We tried SlarpOS on one by hand, with a kernel that LLVM made: the network, compiling, `cube` and `diag`. We did not
-  try [sound](../docs/os.md#sound), the watchdog, or the restart after a kernel that stops. The kernel that Slarp makes now
+  try [sound](../docs/os.md#sound), more than one core, the watchdog, or the restart after a kernel that stops. The kernel that Slarp makes now
   [has not run there yet](../docs/os.md#on-a-real-raspberry-pi-4).
 - A disk and USB. So keys only come over the serial port or the network.
 - Sound of two apps at the same time, and sound of the headphone jack. One app plays, and the next one gets the answer that the sound is busy.
 - MCP on the machine itself. The server is a program on your computer.
 - The contents of a program that draws by itself, such as `cube`, in the picture that an agent or a terminal gets. They only see its window.
-- More than one core, rings, and lists of what to draw in shared memory. The kernel copies each picture that an app makes.
+- A driver that uses a ring, and lists of what to draw in shared memory. The kernel copies each picture that an app makes.
 - Protection of `bin` and `etc`. A program can write in the folder where you start it, so also in those if you start it in `/`.
 - A way to go on when the memory is full. If an app asks for more than there is, the app ends. If the kernel had none left, the machine would stop, so there is a
   limit on the memory that an app can make the kernel use.

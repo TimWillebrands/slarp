@@ -7,7 +7,6 @@
 (register os-fork (Fn [] Int) "fork")
 (register c-getpid (Fn [] Int32) "getpid")
 
-(defn str [c] (String.from-cstr c))
 (defn join [a b] (String.append-cstr @a b))
 (defn terminated [s] (Array.push-back @s (Int.to-byte 0)))
 
@@ -21,7 +20,7 @@
 
 ; Run this in the directory, with what it says on stderr as well.
 (defn shell [directory script]
-  (Command.capture (sh sh -c (join &(str "cd \"$1\" && PATH=\"$2:$PATH\" && { ") (Array.unsafe-raw &(terminated &(join &(str script) "\n} 2>&1"))))
+  (Command.capture (sh sh -c (join &(str "cd \"$1\" && PATH=\"$2:$PATH\" && export LC_ALL=C && { ") (Array.unsafe-raw &(terminated &(join &(str script) "\n} 2>&1"))))
                        sh @directory (root))))
 
 (defn show-run [directory script]
@@ -270,7 +269,19 @@ cat shop.slarp >> with.slarp; slarp sigs shop.slarp > one; slarp sigs with.slarp
     (show-run in "slarp test good.slarp >&-")
     (show-run in "slarp test exits.slarp")
     (show-run in "slarp check host.slarp; slarp test host.slarp; slarp eval host.slarp '(Guest.go)'")
-    (show-run in "slarp test host2.slarp; slarp eval host2.slarp '(Guest.go)'; slarp eval good.slarp '(.fork)'")))
+    (show-run in "slarp test host2.slarp; slarp eval host2.slarp '(Guest.go)'; slarp eval good.slarp '(.fork)'")
+    ; Only the code of the shaders: a file for each, that has the name of its function.
+    (file in "shade.slarp" "(deftype All [xs (Ptr Float32) by Float32])
+(defmodule Part (sig scale.entry (Fn [(Ptr All)] Unit)) (defn scale.entry [a] (Pointer.set! (.xs a) 0 (* (.by a) (Pointer.get (.xs a) 0)))))
+(deftype Four [x Float32 y Float32 z Float32 w Float32]) (sig paint (Fn [(Ptr All) (Ptr Four) (Ptr Four)] Unit))
+(defn paint [a in out] (Pointer.set! out 0 (Four.init (* (.by a) (.x in)) 0f32 0f32 1f32)))
+(defn main [] (do (Shader.compute Part.scale.entry 64 1 1) (Shader.fragment paint) 0))
+")
+    (show-run in "mkdir made; for kind in spirv metal v3d; do slarp shaders shade.slarp --gpu $kind -o made; done; ls made")
+    (show-run in "for f in made/*.spv; do od -An -tx4 -N4 $f | grep -o '[0-9a-f]*'; done; grep -c '^kernel void' made/*.metal; test $(($(wc -c < made/Part.scale.comp.v3d) % 8)) = 0")
+    (show-run in "slarp shaders shade.slarp --gpu none")
+    (show-run in "slarp shaders shade.slarp --gpu metal -o nowhere")
+    (show-run in "slarp shaders 2>&1 | head -1")))
 
 ; Where the library and the modules are differs, and so do their lines.
 (defn look-there [directory arguments]
@@ -325,6 +336,12 @@ cat shop.slarp >> with.slarp; slarp sigs shop.slarp > one; slarp sigs with.slarp
 (defn loops [n] (if (= n 0) (says) (loops (- n 1))))
 ")
     (show-run in "slarp look reach.slarp pure says twice opens makes takes calls handles mentions any device nothing stops jumps loops sync | grep -v '^  [^ ]*:'")
+    ; The function of an operator has no name where it is called.
+    (file in "sums.slarp" "(register say (Fn [Int] Int) \"putchar\") (deftype V [n Int m Int])
+(sig loud (Fn [V V] V)) (defn loud [a b] (do (say 1) a)) (implement + V loud) (sig pair (Fn [Int Int] V)) (defn pair [a b] (do (say 1) (V.init a b))) (implement swizzle V pair)
+(sig adds (Fn [V] V)) (defn adds [v] (+ v v)) (sig turns (Fn [V] V)) (defn turns [v] (.mn v)) (defn less [a] (- a 1))
+")
+    (show-run in "slarp look sums.slarp adds turns less | grep -v '^  [^ ]*:'")
     ; Raw memory: whatever the pointer comes from. Not a number that is an index in a static, nor a literal.
     (file in "raw.slarp" "(include \"std.slarp\")
 (def uart (static (Ptr UInt32) 1))\n(def table (static Int 4))
@@ -420,9 +437,19 @@ cat part.slarp | slarp sigs /dev/stdin; echo $?; test -n \"$(slarp sigs /dev/std
 (defn g4 [p i] (Pointer.get-volatile p i))\n(defn g5 [p i x] (Pointer.set-volatile! p i x))
 (defn g6 [r x] (replace! r x))\n(defn g7 [x] (show x))\n(defn g8 [r] (Pointer.to r))
 (defn g9 [a p n] (Array.append-raw a p n))
+(defn h [a i n] (Array.part a i n))\n(defn h2 [p] (Pointer.ref p))\n(defn h3 [p i] (Pointer.take p i))\n(defn h4 [p i x] (Pointer.put! p i x))
 ")
     (show-run in "slarp sigs built.slarp | sed 's/^[^ ]* //' > types
-slarp look built.slarp 'Array.*' 'Byte.*' 'Int.*' 'Pointer.*' replace! show | grep '(Fn ' | sed 's/^[^ ]* //' | cmp - types; wc -l < types | tr -d ' '")))
+slarp look built.slarp 'Array.*' 'Byte.*' 'Int.*' 'Pointer.*' replace! show | grep '(Fn ' | grep -v -e -relaxed -e -acq -e -release -e -seq | sed 's/^[^ ]* //' | cmp - types; wc -l < types | tr -d ' '")
+    ; Every atomic is in there too, with the type that one of its kind gets.
+    (file in "atoms.slarp" "(defn load [p] (Pointer.load-acquire p))\n(defn store [p x] (Pointer.store-release! p x))
+(defn swap [p x] (Pointer.swap-acq-rel! p x))\n(defn add [p x] (Pointer.add-relaxed! p x))\n(defn all [p x] (Pointer.and-seq! p x))
+(defn any [p x] (Pointer.or-acquire! p x))\n(defn other [p x] (Pointer.xor-release! p x))
+(defn put [p old new] (Pointer.compare-swap-seq! p old new))\n(defn fence [] (Pointer.fence-acq-rel))
+")
+    (show-run in "slarp sigs atoms.slarp | sed 's/^[^ ]* //' > types
+slarp look atoms.slarp Pointer.load-acquire Pointer.store-release! Pointer.swap-acq-rel! Pointer.add-relaxed! Pointer.and-seq! Pointer.or-acquire! Pointer.xor-release! Pointer.compare-swap-seq! Pointer.fence-acq-rel | grep '(Fn ' | sed 's/^[^ ]* //' | cmp - types; wc -l < types | tr -d ' '
+slarp look atoms.slarp 'Pointer.*-*' | grep -c '(Fn '")))
 
 ; Each part writes to a file, so that they can run at once.
 (defn main []

@@ -24,7 +24,7 @@ firmware of the Pi is then Slarp.
 | The highest rank that can run goes first | A frame is on time, whatever else runs |
 | A frame is one list of what to draw, and one message | The kernel has work once a frame, and not for each triangle |
 | Small drivers in the kernel, large ones as an app | A large driver breaks more often, and an app can be started again |
-| One core first, then a loop on each | Apps run at the same time, but the kernel still runs on one core at a time |
+| A loop on each core, and one kernel that they pass on | Apps run at the same time, but the kernel still runs on one core at a time |
 
 ## The parts
 
@@ -110,16 +110,17 @@ The three apps in this picture have the same rank.
 - **The kernel is never interrupted.** An interrupt that comes while the kernel runs waits until the kernel enters an app. So no code in the
   kernel has to expect that something else changes its data.
 - **No interrupt handler works on kernel data.** A global [cannot own anything](syntax.md#top-level), so a handler
-  could not even reach the array of apps.
-- **Waiting costs nothing.** The kernel skips an app that waits for a key, a message or a moment. It sets the timer to
+  could not even reach the array of apps. The one handler that SlarpOS has says `(concurrent (interrupt arrive))`, and the compiler refuses it if it
+  touches more than atomics.
+- **The kernel skips an app that waits** for a key, a message or a moment. It sets the timer to
   the first moment that an app waits for. When all apps wait, the processor sleeps.
 - **The kernel uses no floats and no vectors.** So it only has to save those registers of an app when another app goes on, and not at each syscall.
   `core.slarp` and `runtime/memory.slarp` are in the kernel too, so they use none either: they work on eight bytes at a time. `slarpos/build.slarp` checks each
   instruction of the kernel, and stops if one uses such a register.
 
-The price is that long work in the kernel holds up everything. So long work has to be cut into steps, or done by an app.
+Long work in the kernel holds up everything, so it has to be cut into steps, or done by an app.
 
-An app has one thread at first. The kernel could give it more, but the compiler cannot check threads that share data.
+An app has one thread. For more work at the same time you start another app, which the kernel can run on [another core](#more-cores).
 
 ## Who goes first
 
@@ -153,7 +154,7 @@ An app has its own state, shares nothing unless both sides agreed to it, and tal
 
 - **An app starts another one with what it has itself, or less.** `Files` in [`std/system.slarp`](../std/system.slarp) already
   works like that: you can make a narrower one from it, never a wider one.
-- **Privilege is a set, not a ladder.** `usb` is not above or below `game`. It has other permissions.
+- **Permissions have no levels.** `usb` is not above or below `game`. It has other permissions.
 - **The kernel is not the highest actor.** It only delivers messages and checks permissions.
 - **When an app ends, the kernel tells the app that started it**, which can start it again.
 
@@ -180,7 +181,7 @@ One message for each item is slow if there are many small items. For those, two 
 
 ![The usb driver pushes two keys into a ring in shared memory and raises a flag if the shell sleeps. The kernel wakes the shell, which takes all there is, decides who is in front, and sends the key to the game as a message.](os-streams.png)
 
-Each side has its own mark in the ring. The marks show how far each side is, so neither has to confirm anything.
+Each side counts what it put in or took out, and writes that count where the other side can see it. So neither has to confirm anything.
 What happens when the ring is full depends on the stream:
 
 | Stream | When the ring is full |
@@ -193,10 +194,21 @@ What happens when the ring is full depends on the stream:
 - The compiler cannot check two apps that write in the same memory. So the ring is in the trusted core, and safe code only
   has `push` and `pop`.
 - `pop` copies an item before the app uses it, because the other side could still change it in the ring.
+- Neither side believes the other one. Each keeps its own count, and never reads that back from the shared memory. A count or a length of the other
+  side that cannot be right gives the error `Broken`. So a mistake in one app cannot break the memory of the other one.
 - Keys go through `shell`, which gives them to the app in front. Otherwise each app with that stream could
   read what you type in another.
 
-We build messages first. Rings can wait until a disk or a network needs them: messages can handle a few thousand events a second.
+In SlarpOS, `Memory.make` asks the kernel for 2 MB that more than one app can have, and `Memory.gift` gives it to another one. `Ring.sender` and
+`Ring.receiver` make the two sides of a ring in it. [`apps/ring.slarp`](../slarpos/apps/ring.slarp) is an example.
+
+- **The kernel only hears of it when a side sleeps.** That side first says so in the shared memory, and the other side then wakes it. A sender that waits for room
+  is woken when half of the ring is free.
+- **The end of an app ends the ring.** `pop` gives what is still in there, and then `Closed`.
+- **The memory is free again when no app has it.** The kernel counts that, so no app can keep it from the others by mistake.
+
+In the emulator with four cores an item takes 0.4 microseconds, and a message over a channel 150. With one core the ring is no faster, if the receiver has a higher rank and
+so gets each item at once. No driver or app uses a ring yet. The keys, the network and the sound still go through calls to the kernel.
 
 ## Frames
 
@@ -215,9 +227,8 @@ moving large blocks of memory. So a game writes a list of what to draw, in memor
 
 An app that makes its own pixels does the same with pictures instead of lists.
 
-One message for a frame costs nearly nothing. seL4 [needs about 850 cycles](https://sel4.systems/performance.html) for a message and its answer,
-on a similar processor. Three of those for each frame are 0.01% of a core. One for each of 10,000 triangles
-would be a third of a core.
+seL4 [needs about 850 cycles](https://sel4.systems/performance.html) for a message and its answer, on a similar processor. Three of
+those for each frame are 0.01% of a core. One for each of 10,000 triangles would be a third of a core.
 
 ## Drivers
 
@@ -250,7 +261,8 @@ right, and hears how many fitted:
   Ctrl-C or an error stopped the player.
 - **The driver does not use the firmware for sound.** It sets the registers itself, as Linux does. The firmware has already set up the picture, and
   the driver works out from the registers how fast the pixels go: a screen needs that to find the speed of the sound.
-- **The channel reads memory by itself**, so the trusted core decides where the ring is, as with [Ethernet](#over-the-network).
+- **The channel reads memory by itself**, so the trusted core decides where the ring is, as with [Ethernet](#over-the-network). But it never gives a part of the ring back: it
+  goes on reading all of it. So there is no value for that, and only the clock keeps the kernel ahead of the channel.
 
 [No real Pi has played this yet](#on-a-real-raspberry-pi-4).
 
@@ -268,6 +280,8 @@ connects to it, puts files there, compiles and runs them, and replaces the kerne
 
 - **The driver is in the trusted core, and only passes frames on.** An Ethernet port reads and writes memory by itself, and no page table stops that.
   So only the core knows where that memory is. Everything above the driver, from ARP to TCP, is safe code in an app.
+- **Who has the place of a frame, has a value.** `Outgoing.go` takes the value, and from then on the chip reads that place. The driver cannot write there any more, as that is
+  `used after move`. For a frame that came in, dropping the value gives the place back to the chip.
 - **The app that reads the network has almost no permissions.** `net` parses data from strangers. If somebody takes it over through a mistake, they
   only have a wire and a channel.
 - **A session is a program with a stream in and a stream out**, like every other. The programs that it starts are a job: when the connection is gone, they all end.
@@ -309,7 +323,7 @@ for the desktop, and gets one more channel.
   a person, and describes it to an agent. So an agent can use everything that a person can use, without looking at pixels.
 - **Everybody has a seat.** A seat is a cursor, a mode and a place among the windows. An agent works in its own seat, so it never moves the cursor of the person.
 - **A question waits.** It does not open by itself, because the next key of the person would answer it.
-- **The person is in charge on the desktop**: they see what an agent did, and can pause it. This is no protection: whoever has the key can do everything, as above.
+- **The person is in charge on the desktop**: they see what an agent did, and can pause it. This is no protection: [whoever has the key](#over-the-network) can do everything.
 
 For how to use it, see [Agents](../slarpos/README.md#agents).
 
@@ -404,7 +418,8 @@ The way there:
 2. **The renderer as an app**, with the lists and pictures of [frames](#frames).
 3. **The console**: games that start, stop and get keys. There is [sound](#sound) for them.
 4. **A renderer for each core**, each with its own strip of the picture and the same list to read. No app needs a second thread for that.
-5. **The graphics chip.** It has [page tables of its own](https://docs.kernel.org/gpu/v3d.html), and the trusted core has to set those. This needs a real Pi.
+5. **The graphics chip.** It has [page tables of its own](https://docs.kernel.org/gpu/v3d.html), and the trusted core has to set those. This needs a real Pi. Slarp
+   already makes [the instructions of the chip](gpu.md#raspberry-pi-4) for a compute shader.
 
 The firmware of the Pi gives a piece of memory that is the screen, so nothing before the last step needs a driver for the graphics chip.
 Keys come over the serial port at first. The USB ports of a real Pi 4 are behind a separate chip, which needs a large driver. The emulator
@@ -412,9 +427,22 @@ can have a chip of that kind too.
 
 ## More cores
 
-One core comes first. After that each core gets a loop of its own, with one lock around the kernel. A core takes the lock when something
+Each core has a loop of its own, and there is one lock around the kernel. A core takes the lock when something
 happened, and gives it back when it enters an app. So apps run at the same time, but two cores never run the kernel at the same time. The code of the kernel stays
 the same, and still nothing else changes its data.
+
+**The lock holds the kernel, which is a value.** `State.take` waits and gives a `Kernel`, and `State.give` takes it back. Code that uses the kernel after
+that gets the error `used after move`. All functions of the kernel take that value or a reference to it, so none of them can run without the lock. Only the trusted core can call `State.take`. This does not cover globals, such as the last text of
+the serial port. For those there is the check for data races: the loop of a core is a `(concurrent (entry ...))`, and may only touch atomics outside of the one function
+that has the kernel. [`slarpos/tests/rules-test.slarp`](../slarpos/tests/rules-test.slarp) has a program for each of these errors.
+
+- **The first core starts the others**, with an address in the word of memory that each of them waits for. A core that does not answer within 0.1 seconds is left out,
+  and the machine goes on without it. One core is enough.
+- **A core that runs an app holds its memory.** When another core ends that app, the memory is only freed after the first one came back.
+- **A core with nothing to do sleeps.** Who makes an app ready wakes a sleeping core for it, or interrupts the one whose app has the lowest rank.
+- **The first core gets all interrupts of devices.** The others only have their own timer, and the signal from another core.
+- **An app stays on its core while it can.** Its registers for floats are saved each time it stops, so any core can go on with it.
+- **A new kernel starts with one core.** The others first go back to the place where the firmware let them wait.
 
 A renderer gains the most from more cores. The lock costs little as long as apps seldom need the kernel, which is what [frames](#frames) are for.
 
@@ -423,18 +451,20 @@ A renderer gains the most from more cores. The lock costs little as long as apps
 [SlarpOS](../slarpos) boots in the emulator, and [its tests](../slarpos/README.md#tests) run in CI. Of this design it has:
 
 - The loop, with nothing that interrupts the kernel, turns of 20 ms and [ranks](#who-goes-first). The kernel is safe code around a trusted core in sealed modules.
+- [Four cores](#more-cores), each with that loop. A number in the file `etc/cores` limits how many the next kernel uses, as after `restart`.
 - Page tables for each app, and [apps as files](#apps-are-actors). A mistake ends one app, and the kernel says which mistake.
 - Permissions in a table for each app, and messages where the sender waits. The sender no longer has what it sends along with a message.
 - For an app, a permission is a value of an [opaque type](modules.md#opaque-types). So the ownership rules hold for it: lend it, or give it away.
 - [Sound over HDMI](#sound), which no real Pi has played yet.
 - Files in memory, which the image starts with, a console with colours, and a shell with pipes, all of it safe code.
+- [Rings](#streams) in memory that two apps share.
 - The compiler. It compiles programs on SlarpOS, also itself.
 
 SlarpOS differs from the design above in this:
 
 | Here | In SlarpOS now | Because |
 | --- | --- | --- |
-| A game sends a list, and a renderer draws it | An app makes its own picture, and the kernel copies that to the screen | It works without shared memory. The copy is work in the kernel for each frame, so this should change |
+| A game sends a list, and a renderer draws it | An app makes its own picture, and the kernel copies that to the screen | It came before shared memory. The copy is work in the kernel for each frame, so this should change |
 | Flags wake the apps that wait | The kernel tries a waiting call again when something changed | Less to keep track of. It costs more with many apps that wait |
 | Uxn comes before page tables | There is no Uxn | With page tables an app can be any program, and the compiler could already make those |
 | It does not mention files | Files are in the kernel, in memory | The compiler and the shell needed some. With a disk they could be an app |
@@ -468,8 +498,9 @@ Not tried yet, also not in SlarpOS:
 
 - **Times on a real Raspberry Pi.** The emulator counts instructions, and not the time that they take. It also does not show most mistakes with caches and
   the order of memory, and [on a real one](#on-a-real-raspberry-pi-4) not much was tried.
-- **Shared memory**: rings, and the lists and pictures of [frames](#frames).
-- **More than one core.**
+- **The lists and pictures of [frames](#frames) in shared memory.**
+- **More than one core on a real Pi.** The emulator does not show a mistake with the caches of a core, or with an old entry of a page table that a core still knows.
+  A test with a mistake of that last kind in the kernel passed.
 
 ## What it needs from Slarp
 
@@ -506,8 +537,8 @@ It only has the steps of LLVM that help Slarp. We timed six programs with each s
 | Fewer jumps | 1.04 to 1.1 times |
 | Load a value that does not change in a loop only once, before the loop | 1.0 to 1.05 times |
 
-LLVM did more. Without its tail calls, vectors, unrolled loops or its order of the instructions, the same programs took at most 5% longer. So Slarp does not have
-those. [Vectors](vectors.md) came later, as values that a program uses itself. The back end still does not turn a loop into vectors.
+Slarp does not have the tail calls, vectors, unrolled loops and order of the instructions of LLVM: without those, the same programs took at most 5% longer.
+[Vectors](vectors.md) came later, as values that a program uses itself. The back end still does not turn a loop into vectors.
 
 These were the times on an Apple M4 Pro when we removed LLVM:
 
@@ -530,7 +561,6 @@ and by a list of instructions with the numbers that LLVM gave them.
 
 - **Other processors.** The back end makes code for the processor of the Pi and for an x86-64, but the kernel only knows the machine of the Pi. A
   computer with an Intel or AMD processor needs its own start, page tables and drivers.
-- **The state of the kernel with more cores.** It has one owner. How does it get from core to core, in a way that the compiler can check?
 - **The format of a game.** Machine code behind page tables is the fastest. WebAssembly in an interpreter runs on any processor and isolates a game
   without page tables, but it is slower. [WASM-4](https://wasm4.org/docs/) would be a small way to try that: 160 by 160 pixels and four colours.
 - **An app with a high rank that never waits.** It could get a limit for the time that it may use, but who sets that?
@@ -568,14 +598,14 @@ and by a list of instructions with the numbers that LLVM gave them.
 8. The SD card, and a keyboard over USB. Then you need no other computer. Done: [a desktop](#people-and-agents) with an editor, for people and agents
 9. The renderer as an app, with shared memory, and the first game of the console
 10. Uxn, if the console wants games that are not compiled
-11. More cores
-12. Rings
+11. Done: [more cores](#more-cores). Not yet on a real Pi
+12. Done: [rings](#streams). Next, a driver that uses one
 13. [Sound over HDMI](#sound), once a real Pi has played it
-14. The graphics chip
+14. The graphics chip. Its instructions come [from Slarp](gpu.md#raspberry-pi-4), but nothing starts them yet
 
 The last two need a real Raspberry Pi 4. The emulator has no sound over HDMI and no graphics chip, and also
-[no PWM](https://www.qemu.org/docs/master/system/arm/raspi.html), which makes the sound of the headphone jack. But the whole system is meant for a
-real Pi, and trying it there earlier finds mistakes earlier.
+[no PWM](https://www.qemu.org/docs/master/system/arm/raspi.html), which makes the sound of the headphone jack. Trying the
+other steps on a real Pi too finds mistakes earlier.
 
 ## Where this comes from
 

@@ -1,11 +1,11 @@
 ; What the kernel knows: the apps, the files, the screen, and what waits to be read or shown. All of it is one
-; value with one owner, the loop at the end of loop.slarp.
+; value with one owner: the core that is in loop.slarp now, see core/turns.slarp.
 
 ; A thing that an app may use, in its table. The app only knows its number there. `full` says
 ; whether it is all of it, or the part that Call describes.
-(deftype Kind Nothing Keys Text Folder File End App Ended Screen Apps Machine Wire Sound)
+(deftype Kind Nothing Keys Text Folder File End App Ended Screen Apps Machine Wire Sound Shared)
 (deftype Thing [kind Kind
-                what Int        ; the place of a file, the number of a channel or an app, or a code. Of a part of the screen
+                what Int        ; the place of a file or of shared memory, the number of a channel or an app, or a code. Of a part of the screen
                                 ; its left + 65536 times its top
                 side Int        ; the number of a file or of a part of the screen, or which end of the channel: 0 or 1
                 place Int       ; in a file: where the next read or write is. Of a part of the screen its width + 65536
@@ -31,21 +31,36 @@
       (Kind.Apps) Call.apps
       (Kind.Machine) Call.machine
       (Kind.Wire) Call.wire
-      (Kind.Sound) Call.sound)))
+      (Kind.Sound) Call.sound
+      (Kind.Shared) Call.shared)))
 
 (deftype App [id Int                  ; never used again
               root Int                ; the id of the app that it ends with, or 0
               job Bool                ; what is started for it ends with it
               name (Array Byte)
               rank Int                ; the highest that can run goes first
-              space Space.Space           ; its memory and registers. Dropped with the app, and then free
               things (Array Thing)
               waits Int               ; the call that it waits in, or -1 if it can run
-              ran Int])               ; for how long, in microseconds
+              ran Int                 ; for how long, in microseconds
+              on Int                  ; the core that it runs on now, or -1
+              since Int               ; and since when
+              pieces Int])            ; how much memory it had then
 (deftype Slot Free (Busy [App]))
 
+; The memory and the registers of an app. While a core runs the app that core has them, and then nobody else can get at them. They are
+; dropped when the app ends, and then free.
+(deftype Room Away (Here [Space.Space]))
+
+; Memory that apps share. It is here as long as an app has a thing for it. An app that has it in its tables keeps it after that too.
+(deftype Cell Empty (Has [Space.Piece]))
+
 (deftype Kernel [slots (Array Slot)
+                 rooms (Array Room)   ; for each slot
+                 cores (Array Int)    ; what each core does: the slot of the app that it runs, or one of the numbers below
+                 last Int             ; the slot of the app that got a turn last
+                 ask Bool             ; the first core has to look at what waits: only that one can do it
                  files (Array File)
+                 cells (Array Cell)
                  console Console.Console
                  keys Queue.Queue
                  out Queue.Queue            ; text for the serial port
@@ -56,6 +71,10 @@
 
 (defmodule Kernel
   (def never 0x7FFFFFFFFFFFFFFF)
+  ; Of a core: it is not there, it sleeps, or it is on its way to the kernel.
+  (def absent -3)
+  (def sleeps -2)
+  (def comes -1)
   (def most-things 64)
   (def last-id 0)
 
@@ -70,7 +89,12 @@
       (Slot.Busy a) a
       (Slot.Free) (do (panic "there is no such app") (app k who)))) ; panic does not return
 
-  (defn space [k who] (App.space (app k who)))
+  ; Its memory and registers. Who waits has them here, and so has the app whose call this is.
+  (sig space (Fn [(Ref Kernel) Int] (Ref Space.Space)))
+  (defn space [k who]
+    (match-ref (Array.nth (Kernel.rooms k) who)
+      (Room.Here s) s
+      (Room.Away) (do (panic "that app runs on another core") (space k who)))) ; panic does not return
   (defn things [k who] (App.things (app k who)))
 
   ; Argument n of the call that the app does.
@@ -116,6 +140,20 @@
                                                          (and (= @(Thing.what t) channel) (= @(Thing.side t) side))))))))
                 (set! who (+ who 1))))
           found)))
+
+  ; Drop all shared memory that no app has a thing for any more. After something went out of a table.
+  (sig sweep (Fn [Kernel] Kernel))
+  (defn sweep [k0]
+    (let [k k0 had (Array.map (Kernel.cells &k) (fn [_] false)) i 0
+          some (Array.reduce (Kernel.cells &k) false (fn [yes c] (or yes (match-ref c (Cell.Has _) true (Cell.Empty) false))))]
+      (do (when some
+            (each-app &k
+              (let [had &had all &k]
+                (fn [who] (Array.each (things all who) (fn [t] (when (is-kind t Call.shared false) (Array.aset! had @(Thing.what t) true))))))))
+          (while (and some (< i (Array.length &had)))
+            (do (when (not @(Array.nth &had i)) (replace! (Array.nth (Kernel.cells &k) i) (Cell.Empty)))
+                (set! i (+ i 1))))
+          k)))
 
   ; The slot of the app with this id, or -1.
   (sig find (Fn [(Ref Kernel) Int] Int))

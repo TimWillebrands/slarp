@@ -17,24 +17,27 @@ A new worktree has no `./slarp` yet: make one with `node bootstrap/slarp.mjs`.
 | 7 | `./nob.slarp native-test 1 2000` (25 s) | `ok: N programs, 2000 random ones and itself, 0 failed` |
 | 8 | `./nob.slarp wasm-test` (10 s, `node`) | `ok: N programs, 1000 random ones and the compiler as WebAssembly, 0 failed` |
 | 9 | `./nob.slarp windows-test` (1 min, `wine`) | `ok: N checks, 0 failed` |
-| 10 | `./slarp x.slarp; echo $?` | The output and exit code you expect from a program that uses your change |
+| 10 | `./nob.slarp gpu-test` (15 s) | `the same on` your graphics processor, and `ok: 400 random shaders and those of tests/shaders/, 0 failed` |
+| 11 | `./slarp x.slarp; echo $?` | The output and exit code you expect from a program that uses your change |
 
 Step 6 compiles and runs programs in the emulator, so it takes much longer on a laptop that runs on its battery, and stops while the laptop sleeps. Plug it in
 and keep it awake, on macOS with `caffeinate -i ./nob.slarp os-test`. While you work, play one session with `./nob.slarp os-test shell`.
 
-CI runs `./nob.slarp` with `test`, `mutants`, `lean`, `docs-test`, `check-bootstrap`, `os-test`, `native-test` and `wasm-test` on arm64 Linux, and
-`test`, `docs-test` and `native-test` on x86-64 Linux too. On Windows it runs `slarp.exe tests/windows.slarp`, with a `slarp.exe` that it made on
+CI runs `./nob.slarp` with `test`, `mutants`, `lean`, `docs-test`, `check-bootstrap`, `os-test`, `native-test`, `wasm-test` and `gpu-test` on arm64 Linux, and
+`test`, `docs-test`, `native-test` and `gpu-test` on x86-64 Linux too. On Windows it runs `slarp.exe tests/windows.slarp`, with a `slarp.exe` that it made on
 Linux. That runs the checks of step 9 and those that Wine cannot do. Wine loads programs that Windows refuses, so after a change to
 `src/native/pe.slarp` or `runtime/windows-*.slarp` only that job shows that it works. Steps 6, 7, 8 and 9 are for changes to `slarpos/`, `runtime/`,
 `src/native/`, to the code that the compiler generates, and to `std/`. The back end in `src/native/` reads that code as text. If the compiler
 generates an instruction that it did not generate before, add it in `reader.slarp`. After a change to `src/native/` or `runtime/`, try both processors
 and all systems: `./slarp com x.slarp --target linux-x64` works anywhere, and so does every other target. A program for the other processor runs in
-QEMU (`qemu-aarch64`, `qemu-x86_64`), and one for Windows in Wine. Steps 3 and 4 are for changes to types, moves, borrows, scopes, drops, their tests
+QEMU (`qemu-aarch64`, `qemu-x86_64`), and one for Windows in Wine. Step 10 is for changes to
+`src/native/gpu/`, `src/compiler/shaders.slarp` and `modules/gpu/`, and to the steps of the back end that make a function smaller. CI does it with a driver that uses the processor, and has
+no Mac: run it on one yourself, because only that tests the shaders for Metal. Steps 3 and 4 are for changes to types, moves, borrows, scopes, drops, their tests
 or `formal/`.
 
 ## Run a part
 
-While you work on one thing, run only the checks for it. Run all ten steps before you say it works.
+While you work on one thing, run only the checks for it. Run all steps before you say it works.
 
 | Run | Runs only |
 | --- | --- |
@@ -78,6 +81,9 @@ The tests are programs in `tests/`, and what they check is mostly data.
   `tests/commands.slarp`, whose output has to be `tests/commands.out`.
 - A function of a vector: `tests/vectors.slarp`, which compares each one, in all lanes, with the same operation done one by one. Run it for each
   target. A new type or operation also goes in `tests/random.slarp`: every second random program has vectors.
+- Something in a shader: a kernel in `tests/shaders/compute.slarp`, or a picture in `tests/shaders/pictures.slarp`. Both sides have to say the same, so the
+  test needs no answers. A new kind of step or memory also goes in `tests/random-shaders.slarp`. What the compiler says about a shader is in
+  `tests/errors.md`, and what the back end says in `special-checks`. An instruction of the V3D goes in `tests/shaders/words.txt`, with the text that Mesa gives for it.
 - Something in `std/` or `runtime/` that works on eight bytes at a time: `tests/bytes.slarp`, which compares it with the same operation done one by
   one, for every length and every distance from a multiple of 8. No vectors there: the kernel uses these files, and `slarpos/build.slarp` stops if it
   has an instruction with such a register.
@@ -89,6 +95,9 @@ The tests are programs in `tests/`, and what they check is mostly data.
   in `tests/assembler-x64.txt`, with its bytes.
 - The contents of the file of a shared library: `tests/libraries.slarp`, which reads the one for each system. `tests/outside.slarp` loads the one for this system.
 - An example in `docs/` with `asm` in it: start it with `; on aarch64` or `; on x86-64`, and give one for each. Only the one for this processor runs.
+- Something in `std/threads.slarp`: a small program with two or three threads in `tests/orders/runs.slarp`, that `tests/orders.slarp` runs in every
+  order of its steps, and a way to break the library in `all-broken` of that file, that the program has to notice. `./slarp tests/orders.slarp loud WORD`
+  runs one, and says what each thread did if something is wrong. What it does with real threads goes in `tests/threads.slarp` or `tests/lanes.slarp`.
 - Something about SlarpOS: a session in `slarpos/tests/`, exactly as you would see it. The top of `slarpos/test.slarp` says how.
 
 A new checker rule also needs an entry in `tests/mutants.md` that removes the rule. If the model covers that part of the language, change `check` in
@@ -110,6 +119,8 @@ A new checker rule also needs an entry in `tests/mutants.md` that removes the ru
 - A failure in `./nob.slarp docs-test`. The page and the compiler disagree. Find out which one is right before you change the page.
 - A random program that `./nob.slarp native-test` says is wrong. Run that one alone with the command that it gives. The program is in `build/run-native/`, with its
   output in the `.txt` files. Make it smaller by hand, or with a script that replaces an expression by one of its parts, as long as the two outputs still differ.
+- `./nob.slarp gpu-test` says that a random shader is wrong. The program is in `build/run-shaders/`: run it again, or compile it with another `--gpu`.
+  `./slarp shaders x.slarp -o folder` writes the code. `v3d` in the name of a file is the simulated chip, which also stops at an instruction that breaks a rule of the real one.
 - `./nob.slarp wasm-test` says that a program is wrong. If `CompileError` is in its text, the module is not valid: Node.js says at which byte. The files are
   in `build/run-wasm/`: `node build/run-wasm/host.js build/run-wasm/NAME.wasm` runs one again. Those with `-plain` went through `Wasm.dispatch`.
 - `slarp:` with a line of IR. The back end does not accept the IR of the front end. One of the two is wrong, never the program.
@@ -118,8 +129,10 @@ A new checker rule also needs an entry in `tests/mutants.md` that removes the ru
 ## Know what is covered
 
 `formal/Slarp/Sound.lean` proves `program_safe` about the model, not about the compiler. `tests/conformance.slarp` compares the two on random programs. That is testing.
+`formal/Slarp/Lanes.lean` proves `no_data_race` and `same_answer` about another model, with threads. No random programs compare that one with
+`src/compiler/races.slarp`. When you change a rule there, change `check` in that file too, and its examples. `docs/ownership.md#is-it-true` says what it leaves out.
 
-The model has `Int`, `Bool`, `(Array Int)`, `Intx2`, references to them, locals, temporaries, `let`, `do`, `if`, `while`, `set!`, `@`, `&`, `+`, `<`,
+The model of `Sound.lean` has `Int`, `Bool`, `(Array Int)`, `Intx2`, references to them, locals, temporaries, `let`, `do`, `if`, `while`, `set!`, `@`, `&`, `+`, `<`,
 `Array.length`, `Array.nth`, `Array.push-back`, `Intx2.splat`, `Intx2.load` and `Intx2.sum`.
 
 It does not have the rest, so `./nob.slarp lean` says nothing about numeric types other than `Int`, all other vectors and their operations, such as
@@ -138,11 +151,13 @@ Nothing covers these:
 
 - the message of a place that is never reached (`trap-never`)
 - a full disk, or a system without room for a process, for `Files.write` and `Programs.output`
-- the compiler's table limits in `check-room`
+- the compiler's table limits in `check-room`. The one for nodes has cases in `tests/cases.slarp`
 - the example of a kernel in `docs/freestanding.md` is only compiled. Boot it by hand after a change to it
 - the smallest integer divided by -1 in trusted code. In safe code it stops the program, and `tests/safe.slarp` covers that
 - a real Raspberry Pi 4. The tests run in the emulator, which shows no mistakes with caches and no late errors of devices. The kernel from Slarp's own
   back end never ran on one. `docs/os.md#on-a-real-raspberry-pi-4` says how to try that
+- the V3D of a real Raspberry Pi 4. `gpu-test` runs its code in a program that stands in for it, and nothing starts it on a Pi
+- a graphics card of AMD, Intel or NVIDIA. Vulkan is tested with the driver of Mesa that uses the processor, and Metal on Apple silicon
 - `asm` for another processor than aarch64 and x86-64. The assembler knows no other
 - a program that is too large for the tables of `src/native/`. The back end stops with a message
 - 64-bit overflow

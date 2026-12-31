@@ -1,0 +1,97 @@
+; The instructions of an atomic, that the front end writes as an asm with the text atomic.add.acq-rel.8: what happens, in which order
+; others see it, and how many bytes it is about. src/compiler/atomics.slarp has the list. Here each gets the text that Assembler
+; reads next, as the order of memory is another one on each processor.
+(defmodule Native.Atomic
+  (use Text)
+
+  (def load 0) (def store 1) (def swap 2) (def add 3) (def and-bits 4) (def or-bits 5) (def xor-bits 6) (def compare-swap 7) (def fence 8)
+  (def relaxed 0) (def acquire 1) (def release 2) (def acq-rel 3) (def seq 4)
+  (def operation 0)
+  (def order 0)
+  (def half false)                     ; 4 bytes, not 8
+
+  ; Is what starts at `at` one of these? Then it is in the three above.
+  (sig read (Fn [] Bool))
+  (defn read []
+    (if (take "atomic.")
+      (do (set! operation (cond (take "load") load (take "store") store (take "swap") swap (take "add") add (take "and") and-bits
+                                (take "or") or-bits (take "xor") xor-bits (take "compare-swap") compare-swap fence))
+          (when (= operation fence) (take "fence"))
+          (take ".")
+          (set! order (cond (take "relaxed") relaxed (take "acquire") acquire (take "release") release (take "acq-rel") acq-rel (do (take "seq") seq)))
+          (take ".")
+          (set! half (take "4"))
+          (when (not half) (take "8"))
+          true)
+      false))
+
+  ; ---- registers next to the operands: those that Assembler.choose-places took last
+  (def answer 0)                       ; what was there, or a register that nobody looks at
+  (def first 0)
+  (def second 0)
+
+  ; An x86-64 compares with rax, whatever the text says, so no operand can be in there.
+  (sig reserve (Fn [] Unit))
+  (defn reserve [] (when (Image.is-x64) (Pointer.set! Assembler.lost X64.rax true)))
+  (sig choose (Fn [] Unit))
+  (defn choose [] (do (set! first (Assembler.one-left)) (when (not (Image.is-x64)) (set! second (Assembler.one-left)))))
+
+  ; ---- text: $ is the pointer, and %a to %d are the answer, the operand behind the pointer, the one after that and `first`. An &
+  ; is `second`, always half. How large the others are depends on the atomic.
+  (sig register (Fn [Int Bool] Unit))
+  (defn register [r small]
+    (if (Image.is-x64)
+      (AssemblerX64.keep-name r (if small 4 8))
+      (do (Assembler.keep (if small \w \x)) (when (>= r 10) (Assembler.keep \1)) (Assembler.keep (cast Byte (+ 48 (mod r 10)))))))
+  (sig text-of (Fn [(Ptr Byte)] Unit))
+  (defn text-of [s]
+    (let [i 0 out (if Assembler.with-output 1 0)]
+      (while (/= (Pointer.get s i) 0u8)
+        (let [c (Pointer.get s i)]
+          (do (cond (= c \$) (register (Assembler.place out) false)
+                    (= c \&) (register second true)
+                    (= c \%) (let [which (Pointer.get s (+ i 1))]
+                               (do (set! i (+ i 1))
+                                   (register (cond (= which \a) (Assembler.place 0) (= which \b) (Assembler.place (+ out 1)) (= which \c) (Assembler.place (+ out 2)) first) half)))
+                    (Assembler.keep c))
+              (set! i (+ i 1)))))))
+
+  (sig acquires (Fn [] Bool))
+  (defn acquires [] (or (= order acquire) (>= order acq-rel)))
+  (sig releases (Fn [] Bool))
+  (defn releases [] (>= order release))
+
+  ; An ARM without its newer instructions for this, which a Raspberry Pi 4 does not have: read, and write only if nobody
+  ; else did in between. Two that are `seq` stay in order with ldaxr and stlxr, as every load and store of that order is ldar and stlr.
+  (sig arm (Fn [] Unit))
+  (defn arm []
+    (let [read (if (acquires) "ldaxr %a, [$];" "ldxr %a, [$];")]
+      (cond (= operation fence) (text-of (if (= order acquire) "dmb ishld" "dmb ish"))
+            (= operation load) (text-of (if (acquires) "ldar %a, [$]" "ldr %a, [$]"))
+            (= operation store) (text-of (if (releases) "stlr %b, [$]" "str %b, [$]"))
+            (= operation compare-swap)
+            (do (text-of "1:") (text-of read) (text-of "cmp %a, %b; b.ne 2f;")
+                (text-of (if (releases) "stlxr &, %c, [$];" "stxr &, %c, [$];")) (text-of "cbnz &, 1b; b 3f; 2: clrex; 3:"))
+            (do (text-of "1:") (text-of read)
+                (text-of (cond (= operation swap) "mov %d, %b;" (= operation add) "add %d, %a, %b;" (= operation and-bits) "and %d, %a, %b;"
+                               (= operation or-bits) "orr %d, %a, %b;" "eor %d, %a, %b;"))
+                (text-of (if (releases) "stlxr &, %d, [$];" "stxr &, %d, [$];")) (text-of "cbnz &, 1b")))))
+
+  ; An x86-64 only lets a load go before a store that is above it. So all orders but seq are the same, and there a store waits.
+  (sig x64 (Fn [] Unit))
+  (defn x64 []
+    (cond (= operation fence) (when (= order seq) (text-of "mfence"))
+          (= operation load) (text-of "mov %a, [$]")
+          (= operation store) (text-of (if (= order seq) "mov %d, %b; xchg [$], %d" "mov [$], %b"))
+          (= operation swap) (text-of "mov %a, %b; xchg [$], %a")
+          (= operation add) (text-of "mov %a, %b; lock xadd [$], %a")
+          (= operation compare-swap)
+          (do (text-of (if half "mov eax, %b;" "mov rax, %b;")) (text-of "lock cmpxchg [$], %c;") (text-of (if half "mov %a, eax" "mov %a, rax")))
+          (do (text-of (if half "mov eax, [$]; 1: mov %d, eax;" "mov rax, [$]; 1: mov %d, rax;"))
+              (text-of (cond (= operation and-bits) "and %d, %b;" (= operation or-bits) "or %d, %b;" "xor %d, %b;"))
+              (text-of "lock cmpxchg [$], %d; jne 1b;")
+              (text-of (if half "mov %a, eax" "mov %a, rax")))))
+
+  ; Put its text where Assembler.lines looks for it.
+  (sig write (Fn [] Unit))
+  (defn write [] (do (set! Assembler.start tail) (if (Image.is-x64) (x64) (arm)) (Assembler.keep \newline))))

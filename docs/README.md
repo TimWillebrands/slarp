@@ -21,6 +21,7 @@ Language
 - [Ownership](ownership.md): who frees what, moves, borrows, copies
 - [Data types](data-types.md): structs, sum types, generic types, `match`, memory layout
 - [Functions](functions.md): inference, generics, closures
+- [Threads and lanes](concurrency.md): all processors of the machine, locks, channels, atomics, and no data races. Also when to use vectors, lanes or a shader
 - [Modules](modules.md): `defmodule`, `use`, `private`, `sealed`, and what a name means
 - [Macros](macros.md): code that writes code, in the compiler
 - [Safe code](safe-code.md): run code that you do not trust, such as a plugin
@@ -34,6 +35,7 @@ C and systems
 
 Graphics, audio and physics
 
+- [Shaders](gpu.md): functions that run on the graphics processor, for compute, triangles and rays
 - [Raylib](raylib.md): open a window, draw at the mouse and play a sound
 - [R3D](r3d.md): light a mesh and draw text over the scene
 - [Binding reference](raylib-api.md): look up a call, pass pointers and manage resources
@@ -44,6 +46,7 @@ Look up
 
 - [Commands](commands.md): every command of `slarp`, exit codes, targets
 - [Library](library.md): every function in `std/`
+- [Scripts](scripts.md): files, folders and other programs, instead of `sh`
 - [Errors](errors.md): every compiler message, its cause and the fix
 
 Change Slarp

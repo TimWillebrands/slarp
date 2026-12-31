@@ -29,7 +29,7 @@ Before the compiler looks at types or ownership, it turns `(swap! low high)` int
 `tmp` belongs to the macro. So `(swap! tmp other)` works too, with a `tmp` of the caller:
 see [where a name comes from](#where-a-name-comes-from).
 
-The [library](library.md#macros) has `for`, `foreach`, `unless` and `->`.
+The [library](library.md#macros) has `for`, `foreach`, `each-row`, `unless` and `->`.
 
 ## Templates
 
@@ -114,16 +114,42 @@ any function.
 | `(car xs)` `(cdr xs)` | The first element, and the list or array without it |
 | `(cons x xs)` `(append xs ys)` | With `x` in front, and one after the other |
 | `(nth xs 2)` `(length xs)` `(empty? xs)` | |
-| `(list? x)` `(array? x)` `(symbol? x)` `(int? x)` `(string? x)` | What kind of form `x` is |
+| `(list? x)` `(array? x)` `(symbol? x)` `(int? x)` `(number? x)` `(string? x)` | What kind of form `x` is |
 | `(= a b)` `(/= a b)` | Whether two forms are written the same |
 | `(+ a b)` `-` `*` `/` `mod` `<` `<=` `>` `>=` | On numbers, in the compiler. A result has at most 18 digits, as a number you write |
-| `(str x)` | A string with `x` as you would write it, on one line and without comments. `'y` comes out as `(quote y)`, `1.5f64` as `1.5` |
+| `(str x)` | A string with `x` as it is written, on one line and without comments: `007` stays `007`. `'y` comes out as `(quote y)`, `1.5f64` as `1.5` |
 | `(Symbol.concat a b ...)` | One name out of names, numbers and strings |
 | `(gensym)` | A name that the program does not have |
 | `(macro-error "text")` | Rejects the program, with this text and the line of the call |
 | `&x` `@x` | The form `&x` or `@x`, around the value of `x` |
 
 A number, a character or a string stands for itself. A name is a parameter, or a local of `let`.
+
+## Names with a value
+
+A macro with `:rest more` can have names with a value behind them. The library has two functions to take those apart:
+`(value-named 'turned more 0)` is what stands behind `turned`, or `0` if it is not there, and `(values-not-named more '(turned colour))`
+has the pairs with another name.
+
+```clojure
+(include "std.slarp")
+
+(defn plank [long turned colour] (str long " m, " turned " degrees, " colour "\n"))
+(defmacro board [long :rest more]
+  (if (empty? (values-not-named more '(turned colour)))
+    `(plank %long %(value-named 'turned more 0) %(value-named 'colour more "brown"))
+    (macro-error "a board has: turned, colour")))
+
+(defn main []
+  (do (String.print &(board 2 colour "red"))
+      (String.print &(board 3 turned 15))
+      0))
+```
+
+```text
+2 m, 0 degrees, red
+3 m, 15 degrees, brown
+```
 
 ## At the top level
 
@@ -267,7 +293,7 @@ In a message, a name like `total~7` is the local `total` of a macro.
 
 A number with a decimal point or a suffix, such as `1.5` or `2u8`, is a form that a macro
 can pass on, compare with `=` and write with `str`. A macro cannot calculate with it, and
-`int?` is false for it.
+`int?` is false for it. `number?` is true for both kinds.
 
 Limits:
 

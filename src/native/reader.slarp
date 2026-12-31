@@ -31,8 +31,8 @@
   (sig new-thing (Fn [Int] Int))
   (defn new-thing [t]
     (let [n (count-of t)]
-      (do (check-room things most-things)
-          (check-room (+ pieces n) most-pieces)
+      (do (check-function things most-things)
+          (check-function (+ pieces n) most-pieces)
           (set-kind! things t)
           (set-first! things pieces)
           (set! pieces (+ pieces n))
@@ -62,7 +62,7 @@
   (sig load (Fn [Int Int Bool] Int))
   (defn load [p t volatile]
     (if (Type.is-large t)
-      (let [s (slot-of (new-slot (Pointer.get Type.size t)))] (do (copy s p (Pointer.get Type.size t)) (one-of t s)))
+      (let [s (slot-of (new-slot (Pointer.get Type.size t)))] (do (copy s p t) (one-of t s)))
       (let [x (new-thing t) i 0 n (count-of t)]
         (do (while (< i n)
               (do (set-part! x i (make (if volatile Op.load-volatile Op.load) (piece-type t i) (plus p (piece-place t i)) -1 (piece-size t i)))
@@ -73,7 +73,7 @@
   (defn store [p x volatile]
     (let [t (kind x) i 0 n (count-of t)]
       (if (Type.is-large t)
-        (copy p (part x 0) (Pointer.get Type.size t))
+        (copy p (part x 0) t)
         (while (< i n)
           (do (make (if volatile Op.store-volatile Op.store) (piece-type t i) (plus p (piece-place t i)) (part x i) (piece-size t i))
               (set! i (+ i 1)))))))
@@ -90,9 +90,20 @@
   (sig end-call (Fn [] Unit))
   (defn end-call [] (do (set! items (+ (list call) (size call))) (append here call)))
 
+  ; A value of type t.
   (sig copy (Fn [Int Int Int] Unit))
-  (defn copy [to from bytes]
-    (do (start-call Op.call -1 (Symbol.named "memcpy")) (argument to) (argument from) (argument (number bytes)) (end-call)))
+  (defn copy [to from t]
+    (let [bytes (Pointer.get Type.size t)]
+      (if Gpu.for-shader (copy-words to from bytes (Pointer.get Type.align t))
+        (do (start-call Op.call -1 (Symbol.named "memcpy")) (argument to) (argument from) (argument (number bytes)) (end-call)))))
+  ; A shader calls nothing: at most 4 bytes at a time, in here, and no more than the addresses are a multiple of.
+  (sig copy-words (Fn [Int Int Int Int] Unit))
+  (defn copy-words [to from bytes align]
+    (let [i 0]
+      (do (when (> bytes 4096) (stop "a shader cannot copy more than 4096 bytes at once: use pointers"))
+          (while (< i bytes)
+            (let [n (cond (and (>= align 4) (>= (- bytes i) 4)) 4 (and (>= align 2) (>= (- bytes i) 2)) 2 1)]
+              (do (make Op.store Type.i32 (plus to i) (make Op.load Type.i32 (plus from i) -1 n) n) (set! i (+ i n))))))))
 
   ; A type goes in registers if it has at most 8 pieces, whole or float. Else it is a pointer.
   (sig fits (Fn [Int] Bool))
@@ -148,7 +159,7 @@
                   (let [x (+ first-one i) t (kind x)]
                     (do (when (and (>= s 0) (= (bit-and (bit-shift-right (Symbol.signs s) i) 1) 1))
                           (let [v (make Op.sign Type.i32 (part x 0) -1 (Type.bits-of t))]
-                            (do (check-room pieces most-pieces) (set-piece! pieces v) (set-first! x pieces) (set! pieces (+ pieces 1)))))
+                            (do (check-function pieces most-pieces) (set-piece! pieces v) (set-first! x pieces) (set! pieces (+ pieces 1)))))
                         (set! i (+ i 1)))))
                 (start-call (if (>= s 0) Op.call Op.call-pointer) p (if (>= s 0) s (if (>= back 0) 0 (what-comes-back t))))
                 (when (>= back 0) (argument back))
@@ -229,7 +240,7 @@
                         (do (when (= i 0) (set! from things))
                             (let [y (if (Type.is-large t) (new-thing t) (phis t header))]
                               (do (if (Type.is-large t)                ; a place of its own, that each round writes to
-                                    (do (set-part! y 0 (slot-of (new-slot (Pointer.get Type.size t)))) (copy (part y 0) (part x 0) (Pointer.get Type.size t)))
+                                    (do (set-part! y 0 (slot-of (new-slot (Pointer.get Type.size t)))) (copy (part y 0) (part x 0) t))
                                     (comes-here y x))
                                   (set! name-at as) (set! name-len size)
                                   (Names.bind y)))))
@@ -273,11 +284,11 @@
               (while (< i n)                                           ; all of them move at the same time
                 (let [x (+ from i) t (kind x) large (Type.is-large t) s (if large (slot-of (new-slot (Pointer.get Type.size t))) -1)]
                   (do (push spare s)
-                      (if large (copy s (part x 0) (Pointer.get Type.size t)) (comes-here (+ (inputs b) i) x))
+                      (if large (copy s (part x 0) t) (comes-here (+ (inputs b) i) x))
                       (set! i (+ i 1)))))
               (set! i 0)
               (while (< i n)
-                (do (when (>= (nth spare i) 0) (copy (part (+ (inputs b) i) 0) (nth spare i) (Pointer.get Type.size (kind (+ from i)))))
+                (do (when (>= (nth spare i) 0) (copy (part (+ (inputs b) i) 0) (nth spare i) (kind (+ from i))))
                     (set! i (+ i 1)))))))))
 
   (sig end-block (Fn [] Unit))
@@ -425,9 +436,12 @@
           (take "zero")
           (let [t (last-type)]
             (if (Type.is-large t)
-              (let [s (slot-of (new-slot (Pointer.get Type.size t)))]
+              (let [s (slot-of (new-slot (Pointer.get Type.size t))) i 0]
+                (if Gpu.for-shader
+                (do (while (< i (Pointer.get Type.size t)) (do (make Op.store Type.i32 (plus s i) (number 0) (if (>= (- (Pointer.get Type.size t) i) 4) 4 1)) (set! i (+ i (if (>= (- (Pointer.get Type.size t) i) 4) 4 1)))))
+                    (one-of t s))
                 (do (start-call Op.call -1 (Symbol.named "memset")) (argument s) (argument (number 0)) (argument (number (Pointer.get Type.size t))) (end-call)
-                    (one-of t s)))
+                    (one-of t s))))
               (let [x (new-thing t) i 0]
                 (do (while (< i (count-of t))
                       (let [m (piece-type t i)] (do (set-part! x i (if (>= m Type.f32) (float-number m 0) (number 0))) (set! i (+ i 1)))))
@@ -441,7 +455,7 @@
           (let [v (Names.read) a (do (must ",") (Names.read)) i (do (must "[") (integer)) t (kind a)]
             (if (Type.is-large t)
               (let [s (slot-of (new-slot (Pointer.get Type.size t)))]
-                (do (copy s (part a 0) (Pointer.get Type.size t)) (store (plus s (Type.part-place t i)) v false) (one-of t s)))
+                (do (copy s (part a 0) t) (store (plus s (Type.part-place t i)) v false) (one-of t s)))
               (let [x (new-thing t) j 0 from (Type.pieces-before t i) n (count-of (kind v))]
                 (do (while (< j (count-of t))
                       (do (set-part! x j (if (and (>= j from) (< j (+ from n))) (part v (- j from)) (part a j))) (set! j (+ j 1))))
@@ -463,7 +477,7 @@
       (do (spaces)
           (while (= (now) \%)
             (let [v (read)]
-              (do (check-room pieces most-pieces) (set-piece! pieces v) (set! pieces (+ pieces 1)) (set! n (+ n 1)) (take ",") (spaces))))
+              (do (check-function pieces most-pieces) (set-piece! pieces v) (set! pieces (+ pieces 1)) (set! n (+ n 1)) (take ",") (spaces))))
           (start-call Op.call -1 s)
           (let [i 0] (while (< i n) (do (argument (piece (+ from i))) (set! i (+ i 1)))))
           (end-call)
@@ -482,12 +496,13 @@
       (do (must "(")
           (new-list v 3)
           (while (not (take ")")) (do (push v (read)) (take ",") (spaces)))
-          (when (Image.says-why) (set! said v)))))
+          (when (and (Image.says-why) (not Gpu.for-shader)) (set! said v)))))
 
   (sig builtin (Fn [] Int))
   (defn builtin []
     (cond (sees "func.call @\".trap") (do (reason) -1)
-          (take "func.call ") (let [s (Symbol.read) t (call-type)] (read-call s -1 t))
+          (take "func.call ")
+          (let [s (Symbol.read) t (call-type)] (if (and (Gpu.is-one s) (<= (Gpu.instruction s) Gpu.last-pure)) (Gpu.read-pure s t) (read-call s -1 t)))
           (take "func.constant ") (one-of Type.ptr (symbol-of (Symbol.read)))
           (take "builtin.unrealized_conversion_cast ") (one-of Type.ptr (read))
           (take "\"trap\"")
@@ -500,7 +515,8 @@
                 -1))
           (take "\"memcpy\"")
           (let [to (do (must "(") (read)) from (do (must ",") (read)) bytes (do (must ",") (read))]
-            (do (start-call Op.call -1 (Symbol.named "memcpy")) (argument to) (argument from) (argument bytes) (end-call) -1))
+            (if (and Gpu.for-shader (is-number bytes)) (do (copy-words to from (num bytes) 1) -1)
+            (do (start-call Op.call -1 (Symbol.named "memcpy")) (argument to) (argument from) (argument bytes) (end-call) -1)))
           (do (stop "this cannot be compiled here") -1)))
 
   (sig scf (Fn [Int Int] Unit))

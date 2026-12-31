@@ -1,0 +1,79 @@
+; Many things of one kind, with an array for each field: a struct of arrays. A loop over one field then reads only that field, vectors can
+; load it, and lanes can each write another part or another field.
+;
+;   (defcolumns Bodies [x Float32 speed Float32 alive Bool])
+;
+; That defines a module Bodies:
+;
+;   (Bodies.Bodies ...)              the type, with (Bodies.x &bodies) for the array of a field
+;   (Bodies.new) (Bodies.length &b)  without rows, and how many there are
+;   (Bodies.add b x speed alive)     b with a row more. It takes b and gives it back, as Array.push-back does
+;   (Bodies.remove b i)              b without row i. The last row comes in its place
+;   (Bodies.split! &b size f)        (f part i) on all cores, for parts of `size` rows. A part is a (Ref Bodies.Bodies) too, so what works on all
+;                                    of them works on a part. split-on! takes the number of lanes first
+;
+; The fields have to be plain data, such as numbers. Include threads.slarp before this.
+(defmodule Columns
+  (private words alias! forget! fold! names fields-of of getters empties pushes folds checks aliases forgets)
+  (sig words (Fn [(Ref (Array a))] (Ptr Int)))
+  (defn words [xs] (Pointer.at Int (Pointer.address (Pointer.to xs))))
+  ; What the macro needs, for arrays that it knows are its own: `to` is the same array as `from`, until it is forgotten.
+  (sig alias! (Fn [(Ref (Array a)) (Ref (Array a))] Unit))
+  (defn alias! [to from] (let [p (words to) q (words from)] (for [i 0 3] (Pointer.set! p i (Pointer.get q i)))))
+  (sig forget! (Fn [(Ref (Array a))] Unit))
+  (defn forget! [xs] (let [p (words xs)] (for [i 0 3] (Pointer.set! p i 0))))
+  ; The last element goes to place i, and the array is one shorter.
+  (sig fold! (Fn [(Ref (Array a)) Int] Unit))
+  (defn fold! [xs i]
+    (let [last (- (Array.length xs) 1)] (do (Array.aset! xs i @(Array.nth xs last)) (Pointer.set! (words xs) 1 last))))
+
+  ; The macro makes these pieces for each field. The type has its full name, Bodies.Bodies, as Bodies means what it does for the caller. `all`, `part` and so on are the names of locals.
+  (defndynamic names [fields] (if (empty? fields) '() (cons (car fields) (names (cdr (cdr fields))))))
+  (defndynamic fields-of [fields] (if (empty? fields) '() (cons (car fields) (cons (list 'Array (nth fields 1)) (fields-of (cdr (cdr fields)))))))
+  (defndynamic of [type field] (Symbol.concat type '. field))
+  (defndynamic getters [type fields]
+    (if (empty? fields) '() (cons `(defn %(car fields) [columns] (%(of type (car fields)) columns)) (getters type (cdr fields)))))
+  (defndynamic empties [fields] (if (empty? fields) '() (cons '[] (empties (cdr fields)))))
+  (defndynamic pushes [type fields all]
+    (if (empty? fields) '()
+      (let [xs (of type (car fields))]
+        (cons `(let [old (replace! (%xs &%all) [])] (replace! (%xs &%all) (Array.push-back old %(car fields)))) (pushes type (cdr fields) all)))))
+  (defndynamic folds [type fields all i]
+    (if (empty? fields) '() (cons `(fold! (%(of type (car fields)) &%all) %i) (folds type (cdr fields) all i))))
+  (defndynamic checks [type fields columns n]
+    (if (empty? fields) '()
+      (cons `(assert (= (Array.length (%(of type (car fields)) %columns)) %n) "split!: the columns differ in length") (checks type (cdr fields) columns n))))
+  (defndynamic aliases [type fields part columns from count]
+    (if (empty? fields) '()
+      (let [xs (of type (car fields))]
+        (cons `(alias! (%xs &%part) (Array.part (%xs %columns) %from %count)) (aliases type (cdr fields) part columns from count)))))
+  (defndynamic forgets [type fields part]
+    (if (empty? fields) '() (cons `(forget! (%(of type (car fields)) &%part)) (forgets type (cdr fields) part))))
+
+  (defmacro define [name fields]
+    (let [all-names (names fields) type (of name name) all (gensym) i (gensym) n (gensym) part (gensym) from (gensym) count (gensym)]
+      `(defmodule %name
+         (concurrent (lanes split! split-on!))
+         (deftype %name [%@(fields-of fields)])
+         %@(getters type all-names)
+         (sig new (Fn [] %type))
+         (defn new [] (%(of type 'init) %@(empties all-names)))
+         (sig length (Fn [(Ref %type)] Int))
+         (defn length [%all] (Array.length (%(of type (car all-names)) %all)))
+         (defn add [columns %@all-names] (let [%all columns] (do %@(pushes type all-names all) %all)))
+         (sig remove (Fn [%type Int] %type))
+         (defn remove [columns %i] (let [%all columns] (do %@(folds type all-names all i) %all)))
+         (sig split-on! (Fn [Int (Ref %type) Int (Fn [(Ref %type) Int] Unit)] Unit))
+         (defn split-on! [lanes %all size f]
+           (let [%n (length %all) g &f]
+             (do %@(checks type all-names all n)
+                 (Lanes.ranges-on lanes %n size
+                   (fn [%from to]
+                     (let [%part (new) %count (- to %from)]
+                       (do %@(aliases type all-names part all from count)
+                           (g &%part (/ %from size))
+                           %@(forgets type all-names part))))))))
+         (sig split! (Fn [(Ref %type) Int (Fn [(Ref %type) Int] Unit)] Unit))
+         (defn split! [%all size f] (split-on! (Lanes.all) %all size f))))))
+
+(defmacro defcolumns [name fields] `(Columns.define %name %fields))
