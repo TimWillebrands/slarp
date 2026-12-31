@@ -99,6 +99,7 @@ handler has to find the numbers in the registers, which are laid out differently
 | `kernel`, `kernel-x64` | How a program calls the kernel of Linux, on each processor, with the numbers of the calls |
 | `linux-files`, `macos-files`, `windows-folders` | `os_list` and `os_about` |
 | `entries` | What those of Linux and macOS share: adding names to a list |
+| `libc-calls` | For `libc` and `libc-x64`: `atexit`. In C the linker puts that function in the program itself, as `libc.so.6` has it only as `__cxa_atexit` |
 | `unix-calls` | The calls that `stopped` and `start` need, for programs that use the C library of macOS or Linux |
 | `c`, `memory`, `wide` | What the others share: C functions that need no system, an allocator, and the large numbers that `show` of a float counts in |
 
