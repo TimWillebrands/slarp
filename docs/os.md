@@ -112,13 +112,13 @@ The three apps in this picture have the same rank.
 - **No interrupt handler works on kernel data.** A global [cannot own anything](syntax.md#top-level), so a handler
   could not even reach the array of apps. The one handler that SlarpOS has says `(concurrent (interrupt arrive))`, and the compiler refuses it if it
   touches more than atomics.
-- **Waiting costs nothing.** The kernel skips an app that waits for a key, a message or a moment. It sets the timer to
+- **The kernel skips an app that waits** for a key, a message or a moment. It sets the timer to
   the first moment that an app waits for. When all apps wait, the processor sleeps.
 - **The kernel uses no floats and no vectors.** So it only has to save those registers of an app when another app goes on, and not at each syscall.
   `core.slarp` and `runtime/memory.slarp` are in the kernel too, so they use none either: they work on eight bytes at a time. `slarpos/build.slarp` checks each
   instruction of the kernel, and stops if one uses such a register.
 
-The price is that long work in the kernel holds up everything. So long work has to be cut into steps, or done by an app.
+Long work in the kernel holds up everything, so it has to be cut into steps, or done by an app.
 
 An app has one thread. For more work at the same time you start another app, which the kernel can run on [another core](#more-cores).
 
@@ -154,7 +154,7 @@ An app has its own state, shares nothing unless both sides agreed to it, and tal
 
 - **An app starts another one with what it has itself, or less.** `Files` in [`std/system.slarp`](../std/system.slarp) already
   works like that: you can make a narrower one from it, never a wider one.
-- **Privilege is a set, not a ladder.** `usb` is not above or below `game`. It has other permissions.
+- **Permissions have no levels.** `usb` is not above or below `game`. It has other permissions.
 - **The kernel is not the highest actor.** It only delivers messages and checks permissions.
 - **When an app ends, the kernel tells the app that started it**, which can start it again.
 
@@ -227,9 +227,8 @@ moving large blocks of memory. So a game writes a list of what to draw, in memor
 
 An app that makes its own pixels does the same with pictures instead of lists.
 
-One message for a frame costs nearly nothing. seL4 [needs about 850 cycles](https://sel4.systems/performance.html) for a message and its answer,
-on a similar processor. Three of those for each frame are 0.01% of a core. One for each of 10,000 triangles
-would be a third of a core.
+seL4 [needs about 850 cycles](https://sel4.systems/performance.html) for a message and its answer, on a similar processor. Three of
+those for each frame are 0.01% of a core. One for each of 10,000 triangles would be a third of a core.
 
 ## Drivers
 
@@ -324,7 +323,7 @@ for the desktop, and gets one more channel.
   a person, and describes it to an agent. So an agent can use everything that a person can use, without looking at pixels.
 - **Everybody has a seat.** A seat is a cursor, a mode and a place among the windows. An agent works in its own seat, so it never moves the cursor of the person.
 - **A question waits.** It does not open by itself, because the next key of the person would answer it.
-- **The person is in charge on the desktop**: they see what an agent did, and can pause it. This is no protection: whoever has the key can do everything, as above.
+- **The person is in charge on the desktop**: they see what an agent did, and can pause it. This is no protection: [whoever has the key](#over-the-network) can do everything.
 
 For how to use it, see [Agents](../slarpos/README.md#agents).
 
@@ -432,14 +431,13 @@ Each core has a loop of its own, and there is one lock around the kernel. A core
 happened, and gives it back when it enters an app. So apps run at the same time, but two cores never run the kernel at the same time. The code of the kernel stays
 the same, and still nothing else changes its data.
 
-**The kernel is a value, and that is what the lock holds.** `State.take` waits and gives a `Kernel`, and `State.give` takes it back. So a core that gave
-it back does not have it any more, and `used after move` is the error for who tries. All functions of the kernel take that value or a reference to it, so
-none of them can run without the lock. Only the trusted core can call `State.take`. This does not cover globals, such as the last text of
+**The lock holds the kernel, which is a value.** `State.take` waits and gives a `Kernel`, and `State.give` takes it back. Code that uses the kernel after
+that gets the error `used after move`. All functions of the kernel take that value or a reference to it, so none of them can run without the lock. Only the trusted core can call `State.take`. This does not cover globals, such as the last text of
 the serial port. For those there is the check for data races: the loop of a core is a `(concurrent (entry ...))`, and may only touch atomics outside of the one function
 that has the kernel. [`slarpos/tests/rules-test.slarp`](../slarpos/tests/rules-test.slarp) has a program for each of these errors.
 
 - **The first core starts the others**, with an address in the word of memory that each of them waits for. A core that does not answer within 0.1 seconds is left out,
-  and the machine goes on without it. With only one core, everything works as before.
+  and the machine goes on without it. One core is enough.
 - **A core that runs an app holds its memory.** When another core ends that app, the memory is only freed after the first one came back.
 - **A core with nothing to do sleeps.** Who makes an app ready wakes a sleeping core for it, or interrupts the one whose app has the lowest rank.
 - **The first core gets all interrupts of devices.** The others only have their own timer, and the signal from another core.
@@ -539,8 +537,8 @@ It only has the steps of LLVM that help Slarp. We timed six programs with each s
 | Fewer jumps | 1.04 to 1.1 times |
 | Load a value that does not change in a loop only once, before the loop | 1.0 to 1.05 times |
 
-LLVM did more. Without its tail calls, vectors, unrolled loops or its order of the instructions, the same programs took at most 5% longer. So Slarp does not have
-those. [Vectors](vectors.md) came later, as values that a program uses itself. The back end still does not turn a loop into vectors.
+Slarp does not have the tail calls, vectors, unrolled loops and order of the instructions of LLVM: without those, the same programs took at most 5% longer.
+[Vectors](vectors.md) came later, as values that a program uses itself. The back end still does not turn a loop into vectors.
 
 These were the times on an Apple M4 Pro when we removed LLVM:
 
@@ -606,8 +604,8 @@ and by a list of instructions with the numbers that LLVM gave them.
 14. The graphics chip. Its instructions come [from Slarp](gpu.md#raspberry-pi-4), but nothing starts them yet
 
 The last two need a real Raspberry Pi 4. The emulator has no sound over HDMI and no graphics chip, and also
-[no PWM](https://www.qemu.org/docs/master/system/arm/raspi.html), which makes the sound of the headphone jack. But the whole system is meant for a
-real Pi, and trying it there earlier finds mistakes earlier.
+[no PWM](https://www.qemu.org/docs/master/system/arm/raspi.html), which makes the sound of the headphone jack. Trying the
+other steps on a real Pi too finds mistakes earlier.
 
 ## Where this comes from
 

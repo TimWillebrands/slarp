@@ -64,7 +64,7 @@ at an address that is a multiple of 16. And on ARM no register keeps a vector ov
 
 `(Shader.compute f 64 1 1)` becomes the address of a symbol such as `.shader.0`, and the IR says with a line `shader` which function it is, its stage, the size of a group, and what goes in and out. A
 line `gpu` says which functions a shader has an instruction for, and with a letter for each number what these take and give. `Native.Shader` makes the code when the program itself is done, and puts it in the
-constants. A program without shaders costs nothing.
+constants. For a program without shaders it does nothing.
 
 For a shader, the back end reads its function again and puts every function that it calls inside it, because not every graphics processor has calls. After that it is one graph, and these
 files in `src/native/gpu/` take over:

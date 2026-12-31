@@ -437,5 +437,5 @@ This proof does not cover:
 - the memory order. In the model every thread sees each write at once.
 - `Lanes.split2!`, `Lanes.map`, fields of data types, raw pointers, C functions, and when memory is freed.
 
-Nothing compares the compiler to this second model on random programs. The file only has the same small examples as `tests/errors.md`. So a mistake in how the
-compiler follows these rules is for the tests to find.
+Nothing compares the compiler to this second model on random programs. The file only has the same small examples as `tests/errors.md`. So only the
+tests can find a mistake in how the compiler follows these rules.

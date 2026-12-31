@@ -17,7 +17,7 @@ time while one of them writes there. The compiler refuses such a program. It say
 x.slarp:5: error: data race: t is shared, and written here
 ```
 
-Everything on this page is in `(include "threads.slarp")`. A program without it has one thread, and pays nothing for any of this.
+Everything on this page is in `(include "threads.slarp")`. A program without it has one thread.
 
 | You have | Use |
 | --- | --- |
@@ -110,7 +110,7 @@ in milliseconds, on an M4 Pro with 14 processors, of which 4 are slow. The shade
 | Write half a megapixel as a PNG | 490 | 56 | Not made |
 | Filter a minute of sound | 112 | 112 | It needs `Float64` |
 
-- **The filter gains nothing**: each number needs the one before it. No number of processors helps with that.
+- **The filter gains nothing**: each number needs the one before it, so the parts cannot run at the same time.
 - **Grey is slower as a shader**, as the copies take longer than the work. [Do such a step](gpu.md#large-pictures) between two others that are there already.
 - **Leave a pause between two measurements.** After about 0.1 seconds of work on all processors, that Mac took twice as long for the same blur. A program that never pauses gets that
   speed.
@@ -382,8 +382,7 @@ x.slarp:4: error: an interrupt cannot wait: c-write
 Say `entry` for each function that a library gives to C or [exports](c.md), if the other side calls it from a thread of its own. Without that word,
 such a function is for one thread at a time, and only the host can take care of that.
 
-This is what makes [`std/threads.slarp`](../std/threads.slarp) small enough to read: the compiler believes about 20 lines there, and
-checks everything that is built on it.
+In [`std/threads.slarp`](../std/threads.slarp) the compiler believes about 20 lines, few enough to read. It checks everything that is built on those.
 
 Trusted code that uses raw pointers in a lane is checked as well. It can write through a pointer to memory of its own, and not to memory that others can have.
 A `Pointer.at` of a number is not followed, since nobody knows what is there. So a thread, an `entry` and an `interrupt` cannot do that, unless the function around it says that it is `concurrent`.

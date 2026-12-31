@@ -44,7 +44,7 @@ This page uses [modules](../modules/README.md): `gpu/device.slarp` has everythin
 4. `dispatch!` starts 16 groups of 64 calls. It checks the arguments by their types, as a call does.
 5. `finish!` waits until everything since `start!` is done.
 
-Is a shader what you need? [Vectors, lanes or a shader](concurrency.md#vectors-lanes-or-a-shader) compares the three, with measurements.
+[Vectors, lanes or a shader](concurrency.md#vectors-lanes-or-a-shader) helps you choose between the three, with measurements.
 
 [`examples/path-tracer.slarp`](../examples/path-tracer.slarp) is a longer program, that makes a picture on the graphics processor or without it.
 
@@ -311,7 +311,7 @@ says whether something solid is in between.
 the same
 ```
 
-It shows when a shader is worth it. These are milliseconds on an M4 Pro, where `Picture` uses all 14 processors with [lanes](concurrency.md#lanes). The numbers of the
+These are milliseconds on an M4 Pro, where `Picture` uses all 14 processors with [lanes](concurrency.md#lanes). The numbers of the
 graphics processor count the copy there and back, and those between brackets are for a picture that is there already:
 
 | Job | 600 x 400 | 3000 x 2000 | 6000 x 4000 |

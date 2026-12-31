@@ -81,7 +81,7 @@ Put it on the Windows computer in a directory with the `src/`, `std/`, `runtime/
 
 ## The tour
 
-Types are inferred, functions are values, and nothing here leaks.
+This program keeps the fish that are worth more than 50, and adds up what they are worth:
 
 ```clojure
 (include "std.slarp")

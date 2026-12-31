@@ -1,7 +1,7 @@
 # Scripts
 
-A script copies files, starts other programs and looks at what they say. Slarp has `std/script.slarp` for that, so that you need no
-`sh`, make or Python next to it: the types are checked before anything runs, and nothing has to be installed but `slarp`.
+A script copies files, starts other programs and looks at what they say. Slarp has `std/script.slarp` for that. The types are
+checked before anything runs, and you only have to install `slarp`: no `sh`, make or Python.
 
 ```clojure
 (include "std.slarp")
@@ -21,7 +21,7 @@ a: 2 lines
 b: 1 lines
 ```
 
-A script stops at the first thing that goes wrong, says what, and gives an exit code that is not 0. There is no `set -e` to forget.
+A script stops at the first thing that goes wrong, says what, and gives an exit code that is not 0. You do not need a `set -e`.
 
 ## Begin
 

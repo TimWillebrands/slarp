@@ -115,8 +115,8 @@ The compiler refuses these in safe code, directly or through any number of calls
 The function of [an operator](data-types.md#operators) has no name where it is called. So if the program has safe code, and that function does one of these,
 its `implement` is an error, unless you offer the function.
 
-So nobody has to keep a list of dangerous functions. The compiler refuses a function of yours that opens a file without any work
-from you, and a new one in the library too:
+The compiler finds these functions itself. So a new one that opens a file is refused without an entry in a list, whether it is yours or one of
+the library:
 
 ```clojure
 (include-safe "tests/safe/reader.slarp")
