@@ -76,8 +76,8 @@ A lane is a thread that helps with one job. The function that starts the lanes r
 There is a lane for every processor. A version of each function with `-on` in its name, such as `(Lanes.each-on 4 n f)`, gets the
 number of lanes first. With 1 it starts no threads. `(Lanes.all)` is how many processors there are.
 
-Starting a lane takes some microseconds, for every call: there is no pool of threads that waits for work. So give lanes a job that
-takes longer than that, such as one part of a frame, and no single addition.
+Every call starts its threads and ends them: there is no pool of threads that waits for work. With 8 lanes that took about 0.1 ms on a Mac with
+Apple silicon. So give lanes a job that takes longer than that, such as one part of a frame.
 
 ## What can go to another thread
 

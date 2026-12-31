@@ -38,7 +38,8 @@ there is no garbage collector.
 ```
 
 Slarp also has generic functions and data types, references in data without lifetime
-annotations, compact sum types, modules, macros, bit operators, [vectors](docs/vectors.md) and raw addresses. Its small
+annotations, compact sum types, modules, macros, bit operators, [vectors](docs/vectors.md) and raw addresses. A program can [use all
+processors](docs/concurrency.md), and one with a data race does not compile. Its small
 standard library [runs other programs](docs/library.md#running-programs) without a shell.
 
 ## Get started
