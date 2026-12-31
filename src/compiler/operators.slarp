@@ -10,7 +10,7 @@
   (use Tables Output Diagnostics Broken Nodes Types Facts Near Infer.Terms Infer.Errors Infer.Syntax Infer.Functions Expand.State Expand.Names
        Expand.Guard Gen.Instructions Gen.Ownership Gen.Expressions Gen.Data Gen.Drops Gen.Instances Gen.Reach)
   (private infer-operator infer-field max-operators operator-form operator-of param same-params no-operator emit-operator-call
-           letter-field part-field swizzle-for not-a-field check-visible field-name gen-part)
+           letter-field part-field swizzle-for not-a-field check-visible field-name gen-part is-behind)
 
   (def max-operators 1000)
   (def operator-count 0)
@@ -191,7 +191,7 @@
   ; (..name a), form n, with an a of type `of`
   (sig infer-field (Fn [Int Int Int] Int))
   (defn infer-field [n s of]
-    (let [x (tm-find of) t (if (= (tm-kind-of x) ty-ref) (tm-find (tm-arg x)) x)]
+    (let [x (tm-find of) t (if (or (= (tm-kind-of x) ty-ref) (= (tm-kind-of x) ty-ptr)) (tm-find (tm-arg x)) x)]
       (cond (is-var t) (do (when (not unsure) (ifail-use n "the type of this is not known here, add a sig")) (new-var))
             (/= (tm-kind-of t) ty-struct) (do (ifail-term n "expected a struct, got " t) (new-var))
             (let [d (def-of t) f (part-field d s) len (- (Pointer.get sym-len s) 2) off (+ (Pointer.get sym-off s) 2) i 0 e -1 fine true]
@@ -215,20 +215,24 @@
   (sig infer-own (Fn [Int Int Int Int Int] Int))
   (defn infer-own [n a s x y] (if (is-field-form s) (infer-field n s x) (infer-operator n a s x y)))
 
-  ; Field f of x, which is a t or a reference to one.
+  ; Is it somewhere else, and this only says where?
+  (sig is-behind (Fn [Int] Bool))
+  (defn is-behind [t] (or (is-ref t) (= (ty-kind t) ty-ptr)))
+  ; Field f of x, which is a t, or a reference or a pointer to one.
   (sig gen-part (Fn [Int Int Int Int] Int))
   (defn gen-part [n x t f]
     (let [ft (Pointer.get field-type f) i (- f (Pointer.get type-field t))]
       (do (when (managed ft) (die-type-in n "a field that owns memory cannot be copied like this: " ft))
-          (if (is-ref (type-of x))
+          (if (is-behind (type-of x))
             (let [v (emit-load (emit-member x t i (make-type ty-ref ft)) ft)] (do (absorb-inner v x) v))
             (let [v (emit-extract x i ft)] (do (absorb-value v x) v))))))
 
   (sig gen-field-form (Fn [Int Int Int] Int))
   (defn gen-field-form [n s a]
-    (let [x (gen a) t (if (is-ref (type-of x)) (ty-arg (type-of x)) (type-of x))]
+    (let [x (gen a) t (if (is-behind (type-of x)) (ty-arg (type-of x)) (type-of x))]
       (do (when (/= (ty-kind t) ty-struct) (die-type-in n "expected a struct, got " t))
-          (when (and (managed t) (not (is-ref (type-of x)))) (die-type-in n "this would use it up, lend it with &: " t))
+          (when (and (= (ty-kind (type-of x)) ty-ptr) (Pointer.get node-safe (value n))) (not-safe (line-of n) s))
+          (when (and (managed t) (not (is-behind (type-of x)))) (die-type-in n "this would use it up, lend it with &: " t))
           (let [f (part-field t s) len (- (Pointer.get sym-len s) 2) off (+ (Pointer.get sym-off s) 2) i 0 base arg-count e -1]
             (if (>= f 0)
               (gen-part n x t f)

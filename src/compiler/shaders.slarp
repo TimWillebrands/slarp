@@ -1,0 +1,312 @@
+; Code for the graphics processor: (Shader.compute f 64 1 1), (Shader.vertex f) and (Shader.fragment f) give a pointer to
+; what the back end makes of function f for that. Here is which functions those need, and what a function there cannot do.
+;
+; While a function is generated, its `uses` are written down: the functions that it calls, and what a shader cannot have. A
+; walk from each shader then finds what is wrong, and the way there. (on-gpu f "sqrt") says that a shader does f with an
+; instruction of its own: the walk goes no further, and the body of f is only for the processor of the computer.
+(defmodule Shaders
+  (use Tables Output Diagnostics Broken Nodes Numbers Types Infer.Terms Infer.Errors Gen.Instructions Gen.Instances Gen.Data Gen.Drops Gen.Layout)
+  (private max-uses uses use-what use-of use-line first-use last-use max-shaders shader-count shader-form find-shader is-same scalars
+           max-native native-count native-form native-function is-native changed state max-chain chain chain-line chain-count
+           compute-shader visit forbid blame function-at check-scalars check-shape is-pointer-to)
+
+  ; ---- the forms
+
+  (def as-compute 1)
+  (def as-vertex 2)
+  (def as-fragment 3)
+  ; Which of the three has s as its head, or 0.
+  (sig stage-of (Fn [Int] Int))
+  (defn stage-of [s]
+    (cond (sym-is s "Shader.compute") as-compute (sym-is s "Shader.vertex") as-vertex (sym-is s "Shader.fragment") as-fragment 0))
+
+  ; Does the program have one? The walk of the expander sees it before anything is generated.
+  (def has-shaders false)
+  (sig note-shaders (Fn [] Unit))
+  (defn note-shaders [] (set! has-shaders true))
+
+  ; ---- what a function uses
+
+  (def max-uses 1000000)
+  (def uses 0)
+  (def use-what (static Byte 1000000))
+  (def use-of (static Int32 1000000))
+  (def use-line (static Int32 1000000))
+  (def a-call 1)       ; of a function: its symbol, or less than 0 for an instance
+  (def a-value 2)      ; of a type that a shader does not have
+  (def a-read 3)       ; of a global
+  (def a-room 4)       ; memory of its own, from (static T n)
+  (def a-write 5)      ; to a global
+  (def some-text 6)
+  (def some-asm 7)
+  (def a-pointer 8)    ; to code
+  (def some-atomic 9)  ; of Pointer
+
+  ; By function: a symbol, or max-syms and the number of the instance.
+  (def first-use (static Int32 40000))
+  (def last-use (static Int32 40000))
+  (sig function-at (Fn [Int] Int))
+  (defn function-at [f] (if (< f 0) (- max-syms f) f))
+
+  (sig start-uses (Fn [Int] Unit))
+  (defn start-uses [s]
+    (when has-shaders (Pointer.set! first-use (function-at (if (= cur-inst 0) s (- 0 cur-inst))) (cast Int32 uses))))
+  (sig end-uses (Fn [Int] Unit))
+  (defn end-uses [s]
+    (when has-shaders (Pointer.set! last-use (function-at (if (= cur-inst 0) s (- 0 cur-inst))) (cast Int32 uses))))
+
+  (sig note (Fn [Int Int Int] Unit))
+  (defn note [what of line]
+    (when has-shaders
+      (do (check-room uses max-uses)
+          (Pointer.set! use-what uses (cast Byte what))
+          (Pointer.set! use-of uses (cast Int32 of))
+          (Pointer.set! use-line uses (cast Int32 line))
+          (set! uses (+ uses 1)))))
+
+  ; The line of what is generated now, for what is noted in the middle of an expression.
+  (def use-now 0)
+  (sig now-at (Fn [Int] Unit))
+  (defn now-at [n] (set! use-now (line-of n)))
+  ; The same as `note`, there.
+  (sig note-here (Fn [Int Int] Unit))
+  (defn note-here [what of] (note what of use-now))
+
+  ; A value of type t was made. A shader has none with an owner, as it has no memory of its own to give away.
+  (sig note-value (Fn [Int] Unit))
+  (defn note-value [t]
+    (when has-shaders
+      (let [k (ty-kind t)]
+        (when (or (or (= t t-f64) (managed t)) (or (or (= k ty-array) (= k ty-fn)) (is-vector t))) (note a-value t use-now)))))
+
+  ; ---- functions that a shader has an instruction for
+
+  (def max-native 1000)
+  (def native-count 0)
+  (def native-form (static Int 1000)) ; its form: (on-gpu f "text")
+  (sig native-function (Fn [Int] Int))
+  (defn native-function [i] (value (next (value (Pointer.get native-form i)))))
+  (sig declare-native (Fn [Int] Unit))
+  (defn declare-native [f]
+    (do (check-room native-count max-native) (Pointer.set! native-form native-count f) (set! native-count (+ native-count 1))))
+  (sig is-native (Fn [Int] Bool))
+  (defn is-native [s]
+    (let [i 0] (do (while (and (< i native-count) (/= (native-function i) s)) (set! i (+ i 1))) (< i native-count))))
+  ; Once the types of all functions with a sig are known.
+  (sig check-native (Fn [] Unit))
+  (defn check-native []
+    (let [i 0]
+      (while (< i native-count)
+        (let [f (Pointer.get native-form i) s (native-function i)]
+          (do (set! at-form f)
+              (when (/= (Pointer.get sym-kind s) g-fn) (die-sym (line-of f) "unknown function" s))
+              (when (or (not (Pointer.get fn-sigged (Pointer.get sym-fn s))) (Pointer.get fn-generic (Pointer.get sym-fn s)))
+                (die-sym (line-of f) "on-gpu needs a function with a sig and no type variables" s))
+              (set! at-form 0)
+              (set! i (+ i 1)))))))
+
+  ; ---- the shaders
+
+  (def max-shaders 10000)
+  (def shader-count 0)
+  (def shader-form (static Int 10000))
+
+  (sig is-pointer-to (Fn [Int Int] Bool))
+  (defn is-pointer-to [t i] (= (ty-kind (param-of t i)) ty-ptr))
+
+  ; Is n = (Shader.compute f 64 1 1) and such as it should be? Inference asks, so what is wrong here is told once.
+  (sig infer-shader (Fn [Int Int Int] Int))
+  (defn infer-shader [n s a]
+    (let [stage (stage-of s) size 1 i (next a)]
+      (do (if (/= (chain-len a) (if (= stage as-compute) 4 1))
+            (iarity n (if (= stage as-compute) 4 1) 0)
+            (do (while (/= i 0)
+                  (do (when (or (/= (kind i) k-int) (or (< (value i) 1) (> (value i) 1024)))
+                        (do (ifail n "a group of a compute shader needs three numbers, that are written out") (set! i 0) (set! size 0)))
+                      (when (/= i 0) (do (set! size (* size (value i))) (set! i (next i))))))
+                (when (> size 1024) (ifail n "a group of a compute shader has at most 1024 members"))
+                true))
+          (tm-make ty-ptr t-byte))))
+
+  ; The scalars in type t, that has to be made of numbers of 4 bytes only. -1 if it is not.
+  (sig scalars (Fn [Int] Int))
+  (defn scalars [t]
+    (cond (and (numeric t) (= (Pointer.get num-bits t) 32)) 1
+          (/= (ty-kind t) ty-struct) -1
+          (let [f (Pointer.get type-field t) end (+ f (Pointer.get type-fields t)) n 0]
+            (do (while (and (< f end) (>= n 0))
+                  (let [m (scalars (Pointer.get field-type f))] (do (set! n (if (< m 0) -1 (+ n m))) (set! f (+ f 1)))))
+                n))))
+  ; A letter for each, or - for no type.
+  (sig emit-scalars (Fn [Int] Unit))
+  (defn emit-scalars [t]
+    (cond (= t 0) (put \-)
+          (= (ty-kind t) ty-struct)
+          (let [f (Pointer.get type-field t) end (+ f (Pointer.get type-fields t))] (while (< f end) (do (emit-scalars (Pointer.get field-type f)) (set! f (+ f 1)))))
+          (put (if (= (Pointer.get (Pointer.get num-suffix t) 0) \f) \f \i))))
+  ; Is scalar k of t a Float32?
+  (sig is-float-at (Fn [Int Int] Bool))
+  (defn is-float-at [t k]
+    (if (/= (ty-kind t) ty-struct) (floating t)
+      (let [f (Pointer.get type-field t) at k]
+        (do (while (>= at (scalars (Pointer.get field-type f))) (do (set! at (- at (scalars (Pointer.get field-type f)))) (set! f (+ f 1))))
+            (is-float-at (Pointer.get field-type f) at)))))
+  ; Between the stages come first the four numbers of the place. What a fragment shader gives has four numbers for each picture.
+  (sig check-scalars (Fn [Int Int Int] Unit))
+  (defn check-scalars [n t most]
+    (let [m (scalars t) i 0 fine true]
+      (do (when (or (< m 0) (> m most))
+            (die-type-in n (if (= most 64) "between the stages of a shader go at most 64 numbers of 32 bits, got " "a fragment shader gives at most 32 numbers of 32 bits, got ") t))
+          (if (= most 64)
+            (do (when (< m 4) (set! fine false))
+                (while (and fine (< i 4)) (do (set! fine (is-float-at t i)) (set! i (+ i 1))))
+                (when (not fine) (die-type-in n "what goes between the stages of a shader starts with a Vec4 for the place, got " t)))
+            (do (when (/= (mod m 4) 0) (set! fine false))
+                (while (and fine (< i m)) (do (set! fine (= (is-float-at t i) (is-float-at t (- i (mod i 4))))) (set! i (+ i 1))))
+                (when (not fine) (die-type-in n "a fragment shader gives four numbers of one type for each picture, got " t)))))))
+
+  ; What the arguments of f can be. In all cases the first is a pointer to those of the shader.
+  (sig check-shape (Fn [Int Int Int] Unit))
+  (defn check-shape [n stage s]
+    (let [t (Pointer.get sym-type s) count (cond (= stage as-compute) 1 (= stage as-vertex) 2 3) i 0 fine (and (= (params-of t) count) (= (ty-arg t) t-unit))]
+      (do (while (and fine (< i count)) (do (set! fine (is-pointer-to t i)) (set! i (+ i 1))))
+          (when (not fine)
+            (die-type-in n (cond (= stage as-compute) "a compute shader needs a (Fn [(Ptr arguments)] Unit), got "
+                                 (= stage as-vertex) "a vertex shader needs a (Fn [(Ptr arguments) (Ptr out)] Unit), got "
+                                 "a fragment shader needs a (Fn [(Ptr arguments) (Ptr in) (Ptr out)] Unit), got ") t))
+          (when (> (size-of (ty-arg (param-of t 0))) (cond (= stage as-compute) 128 (= stage as-vertex) 80 48))
+            (die-type-in n (cond (= stage as-compute) "the arguments of a compute shader take at most 128 bytes, put them in memory: "
+                                 (= stage as-vertex) "the arguments of a vertex shader take at most 80 bytes, put them in memory: "
+                                 "the arguments of a fragment shader take at most 48 bytes, put them in memory: ") (ty-arg (param-of t 0))))
+          (when (>= stage as-vertex)
+            (do (check-scalars n (ty-arg (param-of t 1)) 64)
+                (when (= stage as-fragment) (check-scalars n (ty-arg (param-of t 2)) 32)))))))
+
+  ; The same shader has one place in the program, however often it is named.
+  (sig is-same (Fn [Int Int] Bool))
+  (defn is-same [n m]
+    (let [a (value n) b (value m) equal true]
+      (do (while (and equal (and (/= a 0) (/= b 0))) (do (set! equal (= (value a) (value b))) (set! a (next a)) (set! b (next b))))
+          (and equal (= a b)))))
+  (sig find-shader (Fn [Int] Int))
+  (defn find-shader [n]
+    (let [i 0]
+      (do (while (and (< i shader-count) (not (is-same n (Pointer.get shader-form i)))) (set! i (+ i 1)))
+          (when (= i shader-count)
+            (do (check-room i max-shaders) (Pointer.set! shader-form i n) (set! shader-count (+ i 1))))
+          i)))
+
+  (sig gen-shader (Fn [Int Int Int] Int))
+  (defn gen-shader [n s a]
+    (do (when (or (/= (kind a) k-sym) (/= (Pointer.get sym-kind (value a)) g-fn)) (die-in n "a shader needs the name of a function"))
+        (when (or (not (Pointer.get fn-sigged (Pointer.get sym-fn (value a)))) (Pointer.get fn-generic (Pointer.get sym-fn (value a))))
+          (die-sym-in n "a shader needs a function with a sig and no type variables" (value a)))
+        (check-shape n (stage-of s) (value a))
+        (let [i (find-shader n) v (fresh (make-type ty-ptr t-byte))]
+          (do (emit "addressof @\".shader.") (emit-int i) (emit "\" : ptr\n") v))))
+
+  ; A letter for each operand, a colon, and those of what comes out: the back end knows what an instruction takes.
+  (sig emit-kind (Fn [Int] Unit))
+  (defn emit-kind [t]
+    (let [k (ty-kind t)]
+      (cond (= t t-unit) ()
+            (= t t-bool) (put \b)
+            (= k ty-ptr) (do (put \p) (when (numeric (ty-arg t)) (emit-kind (ty-arg t))))
+            (numeric t) (let [suffix (Pointer.get (Pointer.get num-suffix t) 0) bits (Pointer.get num-bits t)]
+                          (put (cond (and (= suffix \f) (= bits 32)) \f (and (= suffix \u) (= bits 32)) \u (and (= suffix \i) (= bits 32)) \s (= t t-int) \i \-)))
+            (= k ty-struct) (let [f (Pointer.get type-field t) end (+ f (Pointer.get type-fields t))] (while (< f end) (do (emit-kind (Pointer.get field-type f)) (set! f (+ f 1)))))
+            (put \-))))
+  (sig emit-kinds (Fn [Int] Unit))
+  (defn emit-kinds [t] (let [i 0] (do (while (< i (params-of t)) (do (emit-kind (param-of t i)) (set! i (+ i 1)))) (put \:) (emit-kind (ty-arg t)))))
+
+  ; For the back end: each shader, and what it has instructions for.
+  (sig emit-shaders (Fn [] Unit))
+  (defn emit-shaders []
+    (when (> shader-count 0)
+      (let [i 0]
+        (do (while (< i native-count)
+              (let [text (next (next (value (Pointer.get native-form i))))]
+                (do (emit "gpu ") (emit-link (native-function i)) (emit " \"") (emit-source (value text) (Pointer.get node-len text)) (emit "\" ") (emit-kinds (Pointer.get sym-type (native-function i))) (emit "\n")
+                    (set! i (+ i 1)))))
+            (set! i 0)
+            (while (< i shader-count)
+              (let [n (Pointer.get shader-form i) stage (stage-of (value (value n))) a (next (value n)) size (next a) j 0]
+                (do (emit "shader @\".shader.") (emit-int i) (emit "\" ") (emit-link (value a))
+                    (emit (cond (= stage as-compute) " compute" (= stage as-vertex) " vertex" " fragment"))
+                    (while (< j 3) (do (put \space) (emit-int (if (= size 0) 1 (value size))) (when (/= size 0) (set! size (next size))) (set! j (+ j 1))))
+                    (let [t (Pointer.get sym-type (value a))]
+                      (do (put \space) (emit-int (size-of (ty-arg (param-of t 0))))
+                          (put \space) (emit-scalars (if (= stage as-fragment) (ty-arg (param-of t 1)) 0))
+                          (put \space) (emit-scalars (cond (= stage as-vertex) (ty-arg (param-of t 1)) (= stage as-fragment) (ty-arg (param-of t 2)) 0))))
+                    (put \newline)
+                    (set! i (+ i 1)))))))))
+
+  ; ---- what is wrong
+
+  (def changed (static Bool 20000)) ; some function writes to this global
+  (def state (static Byte 40000))   ; of a function: 1 while the walk is in it, 2 when it is fine for any shader, 3 for a compute shader only
+  (def max-chain 1000)
+  (def chain (static Int 1000))       ; the functions on the way
+  (def chain-line (static Int 1000))  ; and where each was called
+  (def chain-count 0)
+  (def compute-shader false)          ; the one that is looked at now
+
+  (sig blame (Fn [Int] Unit))
+  (defn blame [line]
+    (let [i (- chain-count 1)]
+      (do (while (>= i 0)
+            (let [f (Pointer.get chain i)]
+              (do (emit ", in ") (emit-sym (if (< f 0) (Pointer.get fn-sym (Pointer.get inst-fn (- 0 f))) f))
+                  (emit " from ") (emit-line (Pointer.get chain-line i))
+                  (set! i (- i 1)))))
+          (error-end))))
+  (sig forbid (Fn [Int (Ptr Byte)] Unit))
+  (defn forbid [line what] (do (error-begin line) (emit what)))
+
+  (sig visit (Fn [Int Int] Unit))
+  (defn visit [f line]
+    (let [k (function-at f) s (if (< f 0) (Pointer.get fn-sym (Pointer.get inst-fn (- 0 f))) f) known (cast Int (Pointer.get state k))]
+      (cond (and (>= f 0) (is-native f)) ()
+            (= known 1) (do (forbid line "a shader cannot call a function that calls itself: ") (emit-sym s) (blame line))
+            (or (= known 2) (and (= known 3) compute-shader)) ()
+            (= (Pointer.get sym-fn s) 0) (do (forbid line "a shader cannot call C: ") (emit-sym s) (blame line))
+            (let [i (cast Int (Pointer.get first-use k)) end (cast Int (Pointer.get last-use k)) own-room false]
+              (do (check-room chain-count max-chain)
+                  (Pointer.set! chain chain-count f)
+                  (Pointer.set! chain-line chain-count line)
+                  (set! chain-count (+ chain-count 1))
+                  (Pointer.set! state k 1u8)
+                  (while (< i end)
+                    (let [what (cast Int (Pointer.get use-what i)) of (cast Int (Pointer.get use-of i)) at (cast Int (Pointer.get use-line i))]
+                      (do (cond (= what a-call) (do (visit of at)
+                                                    (when (= (Pointer.get state (function-at of)) 3u8) (set! own-room true)))
+                                (= what a-value) (do (forbid at "a shader has no values of type ") (emit-term of) (blame at))
+                                (= what a-write) (do (forbid at "a shader cannot change a global: ") (emit-sym of) (blame at))
+                                (= what some-text) (do (forbid at "a shader has no text") (blame at))
+                                (= what some-asm) (do (forbid at "a shader cannot use asm") (blame at))
+                                (= what some-atomic) (do (forbid at "a shader has atomics of its own, such as Gpu.atomic-add!") (blame at))
+                                (= what a-pointer) (do (forbid at "a shader has no pointers to code") (blame at))
+                                (and (= what a-read) (Pointer.get changed of))
+                                (do (forbid at "a shader cannot read a global that something changes: ") (emit-sym of) (blame at))
+                                (= what a-room)
+                                (do (when (not compute-shader) (do (forbid at "only a compute shader has memory of its group: ") (emit-sym of) (blame at)))
+                                    (set! own-room true))
+                                ())
+                          (set! i (+ i 1)))))
+                  (Pointer.set! state k (if own-room 3u8 2u8))
+                  (set! chain-count (- chain-count 1)))))))
+
+  ; When every function is generated, with the instances.
+  (sig check-shaders (Fn [] Unit))
+  (defn check-shaders []
+    (let [i 0]
+      (when has-shaders
+        (do (while (< i uses)
+              (do (when (= (cast Int (Pointer.get use-what i)) a-write) (Pointer.set! changed (cast Int (Pointer.get use-of i)) true)) (set! i (+ i 1))))
+            (set! i 0)
+            (while (< i shader-count)
+              (let [n (Pointer.get shader-form i)]
+                (do (set! compute-shader (= (stage-of (value (value n))) as-compute))
+                    (set! chain-count 0)
+                    (visit (value (next (value n))) (line-of n))
+                    (set! i (+ i 1))))))))))

@@ -7901,6 +7901,7 @@ refused there, however far down it is and whoever wrote the name. Trusted code c
 (defmacro slurp [path] `(read-file %path)) (defmacro direct [path] `(c-unlink %path))
 (defn log [path] (erase path)) (offer log) (defn log-twice [path] (do (log path) (log path))) (defmacro log-it [path] `(log %path))
 (register c-abs (Fn [Int32] Int32) "abs") (offer c-abs) (defn distance [n] (c-abs n)) (defn clock [] (asm "mrs $0, cntvct_el0" "=r")) (defn poke [] (Pointer.get-volatile (Pointer.at Int 8) 0))
+(sig paint (Fn [(Ptr Int)] Unit)) (defn paint [p] ()) (defn code [] (do (Shader.compute paint 1 1 1) ())) (defn start [] (code)) (defn frame [] (code)) (offer frame) (defmacro shade [] '(Shader.compute paint 1 1 1))
 (deftype Lock [n Int]) (defn Lock.release [l] (erase "lock")) (implement drop Lock Lock.release) (defn lock [n] (do (Lock.init n) ()))
 (deftype Note [n Int]) (defn Note.done [n] ()) (implement drop Note Note.done) (defn note [n] (do (Note.init n) ()))
 (defmodule Till (sealed) (private Till Coin) (deftype Till [n Int]) (deftype Coin Penny (Pound [Int]))
@@ -7946,6 +7947,9 @@ ___
 | `(defn f [] (c-abs -1i32))` | `not allowed in safe code: c-abs` |
 | `(defn f [] (clock))` | `not allowed in safe code: clock` |
 | `(defn f [] (poke))` | `not allowed in safe code: poke` |
+| `(defn f [] (start))` | `not allowed in safe code: start` |
+| `(defn f [] (do (shade) ()))` | `not allowed in safe code: Shader.compute` |
+| `(defn f [] (frame))` | accepted |
 | `(defn f [] (lock 1))` | `not allowed in safe code: lock` |
 | `(defn f [] (Lock.init 1))` | `not allowed in safe code: Lock.init` |
 | `(defn f [] (note 1))` | accepted |
@@ -10235,3 +10239,185 @@ A macro can define a function and export it.
 ```text
 x.slarp:4: error: already exported: tock
 ```
+
+Nor can it look behind a raw pointer, which has the same form.
+
+```clojure
+(deftype V [n Int]) (def room (static V 1)) (sig here (Fn [] (Ptr V))) (defn here [] room) (offer here)
+(include-safe "plugin.slarp")
+(defn main [] (.n (here)))
+; plugin.slarp
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn use-it [] (.n (V.init 1)))` | accepted |
+| `(defn use-it [] (.n (here)))` | `not allowed in safe code: .n` |
+
+## Shaders
+
+What the function of a shader can be. The numbers behind it are the members of a group.
+
+```clojure
+(deftype All [xs (Ptr Float32) n Int]) (deftype V [x Float32 y Float32 z Float32 w Float32]) (deftype Long [n Int]) (deftype V8 [a V b V c V d V e V f V g V h V]) (deftype V9 [a V8 b V])
+(deftype V16 [a V8 b V8]) (deftype V17 [a V16 b Float32]) (deftype B48 [a V b V c V]) (deftype B56 [a B48 b Int]) (deftype B80 [a B48 b V c V]) (deftype B88 [a B80 b Int]) (deftype B136 [a V8 b Int])
+(sig f (Fn [(Ptr All)] Unit)) (defn f [a] ()) (sig g (Fn [(Ptr a)] Unit)) (defn g [a] ()) (sig h (Fn [Int] Unit)) (defn h [a] ()) (sig gives (Fn [(Ptr All)] Int)) (defn gives [a] 1) (defn guess [a] (f a))
+(sig v (Fn [(Ptr All) (Ptr V)] Unit)) (defn v [a out] ()) (sig p (Fn [(Ptr All) (Ptr V) (Ptr V)] Unit)) (defn p [a in out] ())
+(sig f128 (Fn [(Ptr V8)] Unit)) (defn f128 [a] ()) (sig f136 (Fn [(Ptr B136)] Unit)) (defn f136 [a] ())
+(sig v80 (Fn [(Ptr B80) (Ptr V)] Unit)) (defn v80 [a out] ()) (sig v88 (Fn [(Ptr B88) (Ptr V)] Unit)) (defn v88 [a out] ())
+(sig p48 (Fn [(Ptr B48) (Ptr V) (Ptr V)] Unit)) (defn p48 [a in out] ()) (sig p56 (Fn [(Ptr B56) (Ptr V) (Ptr V)] Unit)) (defn p56 [a in out] ())
+(sig v64 (Fn [(Ptr All) (Ptr V16)] Unit)) (defn v64 [a out] ()) (sig v65 (Fn [(Ptr All) (Ptr V17)] Unit)) (defn v65 [a out] ()) (sig wide (Fn [(Ptr All) (Ptr Long)] Unit)) (defn wide [a out] ())
+(deftype Late [n Int32 place V]) (deftype Few [x Float32 y Float32 z Float32]) (deftype Mark [place V n Int32]) (deftype Whole [x Int32 y Int32 z Int32 w Int32]) (deftype Mixed [x Float32 y Int32 z Float32 w Float32]) (deftype Both [a V b Whole])
+(sig late (Fn [(Ptr All) (Ptr Late)] Unit)) (defn late [a out] ()) (sig few (Fn [(Ptr All) (Ptr Few)] Unit)) (defn few [a out] ()) (sig mark (Fn [(Ptr All) (Ptr Mark)] Unit)) (defn mark [a out] ()) (sig from-late (Fn [(Ptr All) (Ptr Late) (Ptr V)] Unit)) (defn from-late [a in out] ())
+(sig three (Fn [(Ptr All) (Ptr V) (Ptr Few)] Unit)) (defn three [a in out] ()) (sig mixed (Fn [(Ptr All) (Ptr V) (Ptr Mixed)] Unit)) (defn mixed [a in out] ()) (sig both (Fn [(Ptr All) (Ptr Mark) (Ptr Both)] Unit)) (defn both [a in out] ())
+(sig p32 (Fn [(Ptr All) (Ptr V) (Ptr V8)] Unit)) (defn p32 [a in out] ()) (sig p36 (Fn [(Ptr All) (Ptr V) (Ptr V9)] Unit)) (defn p36 [a in out] ()) (sig p65 (Fn [(Ptr All) (Ptr V17) (Ptr V)] Unit)) (defn p65 [a in out] ())
+(def size 4)
+(defn main [] (do ___ 0))
+```
+
+| Program | Error |
+| --- | --- |
+| `(Shader.compute f 1 1 1)` | accepted |
+| `(Shader.compute f 64 16 1)` | accepted |
+| `(Shader.compute f 64 17 1)` | `a group of a compute shader has at most 1024 members` |
+| `(Shader.compute f 64)` | `wrong number of arguments: Shader.compute` |
+| `(Shader.vertex v 1 1 1)` | `wrong number of arguments: Shader.vertex` |
+| `(Shader.compute f size 1 1)` | `a group of a compute shader needs three numbers, that are written out` |
+| `(Shader.compute f 0 1 1)` | `a group of a compute shader needs three numbers, that are written out` |
+| `(Shader.compute 3 1 1 1)` | `a shader needs the name of a function` |
+| `(let [k f] (Shader.compute k 1 1 1))` | `a shader needs the name of a function` |
+| `(Shader.compute g 1 1 1)` | `a shader needs a function with a sig and no type variables: g` |
+| `(Shader.compute guess 1 1 1)` | `a shader needs a function with a sig and no type variables: guess` |
+| `(Shader.compute h 1 1 1)` | `a compute shader needs a (Fn [(Ptr arguments)] Unit), got (Fn [Int] Unit)` |
+| `(Shader.compute gives 1 1 1)` | `a compute shader needs a (Fn [(Ptr arguments)] Unit), got (Fn [(Ptr All)] Int)` |
+| `(Shader.vertex v)` | accepted |
+| `(Shader.vertex f)` | `a vertex shader needs a (Fn [(Ptr arguments) (Ptr out)] Unit), got (Fn [(Ptr All)] Unit)` |
+| `(Shader.fragment p)` | accepted |
+| `(Shader.fragment v)` | `a fragment shader needs a (Fn [(Ptr arguments) (Ptr in) (Ptr out)] Unit), got (Fn [(Ptr All) (Ptr V)] Unit)` |
+| `(Shader.compute f128 1 1 1)` | accepted |
+| `(Shader.compute f136 1 1 1)` | `the arguments of a compute shader take at most 128 bytes, put them in memory: B136` |
+| `(Shader.vertex v80)` | accepted |
+| `(Shader.vertex v88)` | `the arguments of a vertex shader take at most 80 bytes, put them in memory: B88` |
+| `(Shader.fragment p48)` | accepted |
+| `(Shader.fragment p56)` | `the arguments of a fragment shader take at most 48 bytes, put them in memory: B56` |
+| `(Shader.vertex v64)` | accepted |
+| `(Shader.vertex v65)` | `between the stages of a shader go at most 64 numbers of 32 bits, got V17` |
+| `(Shader.vertex wide)` | `between the stages of a shader go at most 64 numbers of 32 bits, got Long` |
+| `(Shader.fragment p65)` | `between the stages of a shader go at most 64 numbers of 32 bits, got V17` |
+| `(Shader.fragment p32)` | accepted |
+| `(Shader.fragment p36)` | `a fragment shader gives at most 32 numbers of 32 bits, got V9` |
+| `(Shader.vertex mark)` | accepted |
+| `(Shader.vertex late)` | `what goes between the stages of a shader starts with a Vec4 for the place, got Late` |
+| `(Shader.fragment from-late)` | `what goes between the stages of a shader starts with a Vec4 for the place, got Late` |
+| `(Shader.vertex few)` | `what goes between the stages of a shader starts with a Vec4 for the place, got Few` |
+| `(Shader.fragment both)` | accepted |
+| `(Shader.fragment three)` | `a fragment shader gives four numbers of one type for each picture, got Few` |
+| `(Shader.fragment mixed)` | `a fragment shader gives four numbers of one type for each picture, got Mixed` |
+
+What a shader cannot do, and neither can what it calls. The error is where that happens, with the way there.
+
+```clojure
+(deftype All [xs (Ptr Float32) n Int ns (Ptr Int)]) (def steps 0) (def fixed 3) (def heap (static Int32 16)) (register c-abs (Fn [Int] Int) "llabs")
+(sig around (Fn [Int] Int)) (defn around [n] (if (= n 0) 0 (around (- n 1)))) (sig twice (Fn [Int] Int)) (defn twice [n] (* n 2)) (export twice "c_twice") (sig same (Fn [a] a)) (defn same [x] x)
+(sig near-root (Fn [Float32] Float32)) (defn near-root [x] (do (c-abs 1) x)) (on-gpu near-root "sqrt")
+(deftype V [x Float32 y Float32 z Float32 w Float32]) (sig f (Fn [(Ptr All)] Unit)) (sig p (Fn [(Ptr All) (Ptr V) (Ptr V)] Unit)) (defn p [a in out] ())
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte n)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(defn f [a] ___)
+(defn main [] (do (Shader.compute f 16 1 1) (Shader.fragment p) (set! steps 2) 0))
+```
+
+| Program | Error |
+| --- | --- |
+| `(Pointer.set! (.xs a) 0 (if (> (twice (.n a)) fixed) 1f32 (near-root 2f32)))` | accepted |
+| `(Pointer.set! heap 0 (same 1i32))` | accepted |
+| `(Pointer.set! (.xs a) steps 0f32)` | `a shader cannot read a global that something changes: steps, in f from x.slarp:7` |
+| `(set! steps 1)` | `a shader cannot change a global: steps, in f from x.slarp:7` |
+| `(do (c-abs (.n a)) ())` | `a shader cannot call C: c-abs, in f from x.slarp:7` |
+| `(do (same "x") ())` | `a shader has no text, in f from x.slarp:7` |
+| `(asm "nop")` | `a shader cannot use asm, in f from x.slarp:7` |
+| `(do (Pointer.of twice) ())` | `a shader has no pointers to code, in f from x.slarp:7` |
+| `(do (Pointer.add-relaxed! heap 1i32) ())` | `a shader has atomics of its own, such as Gpu.atomic-add!, in f from x.slarp:7` |
+| `(do (Pointer.load-seq (.ns a)) ())` | `a shader has atomics of its own, such as Gpu.atomic-add!, in f from x.slarp:7` |
+| `(Pointer.set! (.xs a) 0 (cast Float32 (same 1.5)))` | `a shader has no values of type Float64, in f from x.slarp:7` |
+| `(let [xs [1 2]] ())` | `a shader has no values of type (Array Int), in f from x.slarp:7` |
+| `(let [g (fn [x] (+ x 1))] (Pointer.set! (.xs a) (g 1) 0f32))` | `a shader has no values of type (Fn [Int] Int), in f from x.slarp:7` |
+
+The way there goes through each function, also a generic one.
+
+```clojure
+(deftype All [n Int]) (def steps 0)
+(sig deep (Fn [a] a))
+(defn deep [x]
+  (do (set! steps 1) x))
+(sig between (Fn [Int] Int))
+(defn between [n] (+ n (deep n)))
+(sig f (Fn [(Ptr All)] Unit))
+(defn f [a]
+  (do (between (.n a)) ()))
+(defn main [] (do (Shader.compute f 1 1 1) 0))
+```
+
+```text
+x.slarp:4: error: a shader cannot change a global: steps, in deep from x.slarp:6, in between from x.slarp:9, in f from x.slarp:10
+```
+
+```clojure
+(deftype All [n Int])
+(sig around (Fn [Int] Int)) (defn around [n] (if (= n 0) 0 (around (- n 1))))
+(sig f (Fn [(Ptr All)] Unit))
+(defn f [a] (do (around (.n a)) ()))
+(defn main [] (do (Shader.compute f 1 1 1) 0))
+```
+
+```text
+x.slarp:2: error: a shader cannot call a function that calls itself: around, in around from x.slarp:4, in f from x.slarp:5
+```
+
+Only a compute shader has groups. A function that one of those may call can still be wrong for another shader.
+
+```clojure
+(deftype All [n Int]) (deftype V [x Float32 y Float32 z Float32 w Float32]) (def heap (static Int32 16))
+(sig share (Fn [Int] Int32)) (defn share [i] (Pointer.get heap i))
+(sig between (Fn [Int] Int32)) (defn between [i] (share (+ i 1)))
+(sig f (Fn [(Ptr All)] Unit)) (defn f [a] (do (between 1) ()))
+(sig p (Fn [(Ptr All) (Ptr V) (Ptr V)] Unit)) (defn p [a in out] (do (between 1) ()))
+(defn main [] (do (Shader.compute f 1 1 1) (Shader.fragment p) 0))
+```
+
+```text
+x.slarp:2: error: only a compute shader has memory of its group: heap, in share from x.slarp:3, in between from x.slarp:5, in p from x.slarp:6
+```
+
+A function that a shader has an instruction for:
+
+```clojure
+(sig half (Fn [Float32] Float32)) (defn half [x] (* x 0.5f32)) (sig any (Fn [a] a)) (defn any [x] x) (defn guess [x] (+ x 1.5f32))
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(on-gpu half "fract")` | accepted |
+| `(on-gpu half)` | `wrong number of arguments: on-gpu` |
+| `(defmacro on-gpu [a b] 1)` | `already defined: on-gpu` |
+| `(on-gpu half fract)` | `on-gpu needs the name of an instruction in quotes` |
+| `(on-gpu none "fract")` | `unknown function: none` |
+| `(on-gpu any "fract")` | `on-gpu needs a function with a sig and no type variables: any` |
+| `(on-gpu guess "fract")` | `on-gpu needs a function with a sig and no type variables: guess` |
+
+Safe code has no shaders of its own: nothing checks where the pointers in one point.
+
+```clojure
+(deftype All [n Int]) (sig f (Fn [(Ptr All)] Unit)) (defn f [a] ())
+(include-safe "plugin.slarp")
+(defn main [] 0)
+; plugin.slarp
+___
+```
+
+| Program | Error |
+| --- | --- |
+| `(defn use-it [] 1)` | accepted |
+| `(defn use-it [] (Shader.compute f 1 1 1))` | `not allowed in safe code: Shader.compute` |
+| `(sig g (Fn [Int] Int)) (defn g [x] x) (on-gpu g "sqrt")` | `not allowed in safe code: on-gpu` |

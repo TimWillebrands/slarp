@@ -106,6 +106,7 @@ The compiler refuses these in safe code, directly or through any number of calls
 
 - C functions, except `alloc` and `dealloc` behind an array.
 - `asm`, `Pointer.call`, `Pointer.get-volatile` and `Pointer.set-volatile!`.
+- `Shader.compute`, `Shader.vertex` and `Shader.fragment`, which give the code of a [shader](gpu.md).
 - Making a value of a type that is private in a [sealed](modules.md#sealed) module: with `init`, a variant, or a
   setter such as `set-level`, which makes one out of another.
 - Every function that calls one of these, and every function that calls that one. A type counts as calling its
@@ -168,6 +169,7 @@ Safe code cannot use the forms in this table. It can use all others.
 | `Pointer.get-volatile`, `Pointer.set-volatile!`, `asm`, also outside a function | They reach a device or the processor itself: any instruction, any register |
 | The [atomics](memory.md#atomics), such as `Pointer.add-seq!` | They follow a pointer too |
 | `Pointer.call` | It runs whatever is at an address |
+| `Shader.compute`, `Shader.vertex`, `Shader.fragment`, `on-gpu` | On the graphics processor nothing checks an address |
 | `Pointer.of` | It gives a raw pointer |
 | `Pointer.to` | That pointer stays when the value it points to is gone |
 | `export` | It gives a function a name for the linker, which may be one that C or your code already calls |

@@ -21,6 +21,7 @@ come before the types that contain them.
 | `(implement + Name function)` | Lets [an operator](data-types.md#operators) work on that type. Also `-`, `*`, `/` and `mod`, and `swizzle` for [several fields at once](data-types.md#a-field-by-its-name) |
 | `(register name (Fn [Int] Int) "c_name")` | [C function](c.md). Without a string it has the same name, [without the module](modules.md#c-functions) |
 | `(asm "text")` | [Assembler outside any function](memory.md#outside-a-function) |
+| `(on-gpu name "sqrt")` | A [shader](gpu.md#without-the-modules) has an instruction for this function |
 | `(export name "c_name")` | [Lets C call](c.md#export-a-function) the function. Without a string by the same name, without the module |
 | `(include "file.slarp")` | Reads that file here |
 | `(include-safe "file.slarp")` | The same, for a file you do not trust: [it cannot reach memory, files or programs](safe-code.md) |

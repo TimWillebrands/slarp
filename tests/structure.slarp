@@ -1,0 +1,163 @@
+; Usage: structure [FIRST [COUNT]]. Random blocks that jump out of several loops at once, back to the start of one, or over what comes
+; next: src/native/gpu/structure.slarp makes `if`, `loop` and `break` of them for a shader. The language itself has no `break`, so
+; tests/random-shaders.slarp gets there only after the back end moved some jumps. This walks through the blocks, and then through the
+; steps that came out, and both have to do the same things in the same order. A branch takes the same way both times.
+(include "../std/std.slarp") ; tests/std.slarp is something else
+(include "../src/native.slarp")
+
+(defmodule Blocks
+(use Native Native.Graph)
+
+(def seed 1)
+(sig random (Fn [Int] Int))
+(defn random [n]
+  (do (set! seed (bit-and (+ (* seed 1103515245) 12345) 0x7fffffffffff))
+      (mod (bit-shift-right seed 16) n)))
+
+; ---- the blocks
+
+(def targets (static Int 100))             ; where a jump can go to: the starts of loops, and what comes behind something
+(def target-count 0)
+(sig target (Fn [Int] Unit))
+(defn target [b] (do (Pointer.set! targets target-count b) (set! target-count (+ target-count 1))))
+(def here 0)                               ; what comes next goes in this block
+(sig effect (Fn [] Unit))
+(defn effect [] (append here (value Op.store 0 -1 -1 -1 0)))
+(sig condition (Fn [] Int))
+(defn condition [] (let [v (value Op.load Type.i32 -1 -1 -1 0)] (do (append here v) v)))
+(sig meeting (Fn [] Int))                  ; a block, sometimes with a phi
+(defn meeting [] (let [b (new-block)] (do (when (= (random 3) 0) (do (new-phi b Type.i32 0) ())) b)))
+(sig sometimes (Fn [] Int))
+(defn sometimes [] (Pointer.get targets (random target-count)))
+
+(sig some (Fn [Int] Unit))
+(defn some [d] (let [i 0 n (+ 1 (random 4))] (while (< i n) (do (one-thing d) (set! i (+ i 1))))))
+(sig one-thing (Fn [Int] Unit))
+(defn one-thing [d]
+  (let [k (random (if (or (= d 0) (> blocks 300)) 3 10)) e (- d 1) open target-count]
+    (cond (or (= k 0) (and (= k 1) (= target-count 0))) (effect)
+          (= k 1) (let [on (new-block) c (condition) to (sometimes)] (do (if (= (random 2) 0) (fork here c to on) (fork here c on to)) (set! here on))) ; perhaps out
+          (= k 2) (let [on (new-block) c (condition) away (new-block)] ; perhaps the end, as a check that fails or a return
+                    (do (fork here c on away) (append away (value (if (= (random 2) 0) Op.stop Op.return) 0 -1 -1 -1 0)) (set! here on)))
+          (< k 6) (let [c (condition) a (new-block) b (new-block) on (meeting) both (random 4)]
+                    (do (fork here c a (if (= both 0) on b))
+                        (set! here a) (some e) (when (and (= (random 5) 0) (> target-count 0)) (do (go here (sometimes)) (set! here (new-block)))) (go here on)
+                        (when (/= both 0) (do (set! here b) (some e) (go here on)))
+                        (set! here on)))
+          (< k 8) (let [start (meeting) on (meeting)]
+                    (do (go here start) (target start) (target on)
+                        (set! here start) (some e)
+                        (cond (= (random 2) 0) (go here start) (let [c (condition)] (fork here c start on)))
+                        (set! target-count open) (set! here on)))
+          (let [on (meeting)] (do (target on) (some e) (go here on) (set! target-count open) (set! here on))))))
+
+(sig make (Fn [] Unit))
+(defn make []
+  (do (Graph.empty)
+      (set! here (new-block)) (set! target-count 0)
+      (effect)
+      (some 5)
+      (append here (value Op.return 0 -1 -1 -1 0))))
+
+; ---- the two walks. What happens is written down
+
+(def most 400)
+(def happened (static Int 1000))
+(def times 0)
+(sig happens (Fn [Int] Unit))
+(defn happens [x] (do (when (< times most) (Pointer.set! happened times x)) (set! times (+ times 1))))
+(sig yes-or-no (Fn [Int] Bool))
+(defn yes-or-no [round] (/= (bit-and (bit-shift-right (* (+ times (* 7919 round)) 0x5bd1e995) 13) 3) 0))
+
+(sig walk-blocks (Fn [Int] Unit))
+(defn walk-blocks [round]
+  (let [b 0 to 0]
+    (do (set! times 0)
+        (while (and (>= b 0) (< times most))
+          (let [v (top b)]
+            (do (set! to -1)
+                (while (>= v 0)
+                  (do (cond (is v Op.phi) ()
+                            (or (is v Op.return) (is v Op.stop)) (happens (- 0 v))
+                            (is v Op.jump) (set! to (yes b))
+                            (is v Op.branch) (set! to (if (yes-or-no round) (yes b) (no b)))
+                            (happens v))
+                      (set! v (next v))))
+                (when (and (>= to 0) (and (>= (top to) 0) (is (top to) Op.phi))) (happens (+ 1000000 (+ (* 1000 b) to))))
+                (set! b to)))))))
+
+(def ending (static Int 400000))           ; of what starts in a step: where that ends, or its `else`
+(sig find-ends (Fn [] Unit))
+(defn find-ends []
+  (let [i 0 open 0 stack (Pointer.add ending 300000)]
+    (while (< i Structure.steps)
+      (let [s (Structure.step i)]
+        (do (cond (any-of (= s Structure.an-if) (= s Structure.if-way) (= s Structure.a-loop) (= s Structure.a-once))
+                  (do (Pointer.set! stack open i) (set! open (+ open 1)))
+                  (= s Structure.an-else) (do (Pointer.set! ending (Pointer.get stack (- open 1)) i) (Pointer.set! stack (- open 1) i))
+                  (any-of (= s Structure.end-if) (= s Structure.end-loop) (= s Structure.end-once))
+                  (do (set! open (- open 1)) (Pointer.set! ending (Pointer.get stack open) i) (Pointer.set! ending i (Pointer.get stack open)))
+                  ())
+            (set! i (+ i 1)))))))
+; The step where the loop, or the loop or `once`, starts that is around step i.
+(sig around (Fn [Int Bool] Int))
+(defn around [i only-loop]
+  (let [j (- i 1) deep 0]
+    (do (while (not (and (= deep 0) (or (= (Structure.step j) Structure.a-loop) (and (not only-loop) (= (Structure.step j) Structure.a-once)))))
+          (let [s (Structure.step j)]
+            (do (cond (any-of (= s Structure.end-loop) (= s Structure.end-once)) (set! deep (+ deep 1))
+                      (any-of (= s Structure.a-loop) (= s Structure.a-once)) (when (> deep 0) (set! deep (- deep 1)))
+                      ())
+                (set! j (- j 1)))))
+        j)))
+(sig walk-steps (Fn [Int] Unit))
+(defn walk-steps [round]
+  (let [i 0 way 0]
+    (do (find-ends)
+        (set! times 0)
+        (while (and (< i Structure.steps) (< times most))
+          (let [s (Structure.step i) x (Structure.about i)]
+            (cond (= s Structure.one-value) (do (when (not (is x Op.phi)) (happens x)) (set! i (+ i 1)))
+                  (= s Structure.moves) (do (happens (+ 1000000 (+ (* 1000 x) (Structure.more i)))) (set! i (+ i 1)))
+                  (= s Structure.an-if) (set! i (if (yes-or-no round) (+ i 1) (+ (Pointer.get ending i) 1)))
+                  (= s Structure.an-else) (set! i (+ (Pointer.get ending i) 1))
+                  (= s Structure.set-way) (do (set! way (+ x 1)) (set! i (+ i 1)))
+                  (= s Structure.if-way) (if (= way (+ x 1)) (do (set! way 0) (set! i (+ i 1))) (set! i (+ (Pointer.get ending i) 1)))
+                  (= s Structure.end-loop) (set! i (+ (Pointer.get ending i) 1))
+                  (= s Structure.a-break) (set! i (+ (Pointer.get ending (around i false)) 1))
+                  (= s Structure.a-continue) (set! i (+ (around i true) 1))
+                  (= s Structure.the-end) (do (happens (- 0 x)) (set! i Structure.steps))
+                  (set! i (+ i 1))))))))
+
+(def expected (static Int 1000))
+(sig same (Fn [Int] Bool))
+(defn same [round]
+  (let [i 0 n 0 fine true]
+    (do (walk-blocks round)
+        (set! n times)
+        (while (< i (Int.min n most)) (do (Pointer.set! expected i (Pointer.get happened i)) (set! i (+ i 1))))
+        (walk-steps round)
+        (set! i 0)
+        (while (< i (Int.min n most)) (do (when (/= (Pointer.get expected i) (Pointer.get happened i)) (set! fine false)) (set! i (+ i 1))))
+        (and fine (= (Int.min n most) (Int.min times most))))))
+
+(sig number-at (Fn [Int (Ptr (Ptr Byte)) Int Int] Int))
+(defn number-at [argc argv i otherwise] (if (< i argc) (Maybe.or (String.to-int &(String.from-cstr (Pointer.get argv i))) otherwise) otherwise))
+(sig compare (Fn [Int (Ptr (Ptr Byte))] Int))
+(defn compare [argc argv]
+  (let [first (number-at argc argv 1 1) count (number-at argc argv 2 2000) bad 0 far 0 once 0]
+    (do (for [k first (+ first count)]
+          (do (set! seed (+ (* k 7919) 17))
+              (make)
+              (Shape.look)
+              (Structure.all)
+              (for [i 0 Structure.steps] (do (when (= (Structure.step i) Structure.set-way) (set! far (+ far 1))) (when (= (Structure.step i) Structure.a-once) (set! once (+ once 1)))))
+              (let [fine true]
+                (do (for [round 0 20] (when (not (same round)) (set! fine false)))
+                    (when (not fine) (do (print "blocks ") (print-int k) (println " do something else as steps") (set! bad (+ bad 1))))))))
+        (assert (or (< count 100) (and (> far 0) (> once 0))) "no jump out of more than one thing")
+        (println (if (= bad 0) "the steps do what the blocks do" "WRONG"))
+        (if (= bad 0) 0 1)))))
+
+(sig main (Fn [Int (Ptr (Ptr Byte))] Int))
+(defn main [argc argv] (Blocks.compare argc argv))

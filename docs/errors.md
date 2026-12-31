@@ -238,6 +238,36 @@ These are about [operators](data-types.md#operators) and [fields by their name](
 | `this would use it up, lend it with &` | `(.x v)` of a struct that owns memory | `(.x &v)` |
 | `a field that owns memory cannot be copied like this` | `(.xs &v)` of an array, for example | `(T.xs &v)` for a reference to it, and `@` of that for a copy |
 
+## Shaders
+
+A [shader](gpu.md) can do less than another function. If the mistake is in a function that the shader calls, the error ends with the way there:
+`in f from x.slarp:7` is the function with the mistake, and the line that calls it.
+
+| Message | Cause | Fix |
+| --- | --- | --- |
+| `a shader has no values of type` | An array, a function, a `Float64`, a vector of 16 bytes, or a type that owns memory | [What to use instead](gpu.md#what-a-shader-can-do) |
+| `a shader has no text` | A `"text"`, also for `panic` or `assert` | |
+| `a shader cannot change a global` | Many calls of the shader run at once, and the graphics processor cannot reach the globals of the program | Write to memory that is an argument |
+| `a shader cannot read a global that something changes` | The shader gets the value that the global has in the source | Make it an argument |
+| `a shader cannot call C` | A function from `register` | [The functions of `Gpu`](gpu.md#numbers) |
+| `a shader cannot call a function that calls itself` | A graphics processor has no stack | A loop |
+| `a shader cannot use asm`, `a shader has no pointers to code` | Those are for the processor of the computer | |
+| `a shader has atomics of its own, such as Gpu.atomic-add!` | [An atomic of `Pointer`](memory.md#atomics) is for the processor of the computer | [Those of `Gpu`](gpu.md#groups) |
+| `only a compute shader has memory of its group` | A `static` in what a vertex or fragment shader does | |
+| `a shader needs the name of a function` | `(Shader.compute f 64 1 1)` with something else than a function that is defined with `defn` | |
+| `a shader needs a function with a sig and no type variables` | The function has no `sig`, or is generic | Write its `sig` |
+| `a compute shader needs a (Fn [(Ptr arguments)] Unit), got`, `a vertex shader needs a (Fn [(Ptr arguments) (Ptr out)] Unit), got`, `a fragment shader needs a (Fn [(Ptr arguments) (Ptr in) (Ptr out)] Unit), got` | [The type](gpu.md#without-the-modules) that this kind of shader has | |
+| `a group of a compute shader needs three numbers, that are written out` | The size of a group is a part of the code, so it has to be three literals from 1 to 1024 | |
+| `a group of a compute shader has at most 1024 members` | The three numbers multiplied | Start more groups |
+| `the arguments of a compute shader take at most 128 bytes, put them in memory`, `the arguments of a vertex shader take at most 80 bytes`, `the arguments of a fragment shader take at most 48 bytes` | More does not fit in what a graphics processor gets with the command | A struct in memory, and its pointer as the argument |
+| `what goes between the stages of a shader starts with a Vec4 for the place, got` | The first four numbers of what a vertex shader gives say [where the corner is](gpu.md#triangles) | Put a `Vec4` first |
+| `a fragment shader gives four numbers of one type for each picture, got` | A colour is four `Float32`, `Int32` or `UInt32` | `(vec4 x 0f32 0f32 1f32)` for one number |
+| `between the stages of a shader go at most 64 numbers of 32 bits, got`, `a fragment shader gives at most 32 numbers of 32 bits, got` | The type is too large, or has something else in it than `Float32`, `Int32` and `UInt32` | |
+| `on-gpu needs a function with a sig and no type variables` | The same as for a shader | Write its `sig` |
+| `on-gpu needs the name of an instruction in quotes` | `(on-gpu f "sqrt")` | |
+
+Some mistakes only show when the code for the graphics processor is made. Those [have no line](#without-a-line).
+
 ## Threads and lanes
 
 [Threads and lanes](concurrency.md) explains the rules. An error in a function that a lane or a thread calls has the place where it is written in
@@ -382,6 +412,15 @@ A message from [`macro-error`](macros.md#deciding) has the text that the macro g
 | `asm outside a function cannot go in assembler text` | It is assembler already. For `slarp asm`, put it in a separate file |
 | `an address that is not aligned` | An `asm` takes `:lo12:` of a name for a load or store that is wider than the name is aligned. Put `.balign` in front of it |
 | `too much of something in this program` | See [limits](front-end.md#limits) |
+| `--gpu is spirv, metal, v3d or none, not` with a name | See [the kinds of shaders](commands.md#shaders) |
+| `there are no shaders in` with a file | `slarp shaders` only writes the code of [shaders](gpu.md) that `main` uses |
+| `which kind of shaders? Use --gpu spirv, metal or v3d` | The target has none of its own, or you said `none` |
+| `on-gpu names an instruction for shaders that is for other types` with a line | The `sig` of the function differs from what [the instruction](gpu.md#without-the-modules) takes and gives. The line ends with both, a letter for each: `f` is a `Float32`, `u` a `UInt32`, `s` an `Int32`, `i` an `Int`, `b` a `Bool`, `p` a pointer and `-` something that no instruction has |
+| `an instruction for shaders that is not known` with a line | [`on-gpu`](gpu.md#without-the-modules) has another name than the instructions that there are |
+| `a shader cannot be made of` with a function and `a group has at most 32768 bytes of memory` | The `static`s that this shader uses are too large together |
+| The same with `the address of a local or a static would go in memory`, `one address here is of a local or a static on one way, and of other memory on another`, or `it compares the address of a local or a static with something else` | In a shader, the memory of a group and the memory of a call are apart from all other memory. An address there says nothing elsewhere. Give a function the memory that it needs as an argument, and do not choose between two kinds with an `if` |
+| The same with `it writes to what it was given` | The arguments themselves cannot change. A pointer in them can point at memory that does |
+| The same with `a group on a V3D has at most 256 members`, `a V3D has only compute shaders here so far` or `a V3D has nothing for rays` | [What there is for a Raspberry Pi 4](gpu.md#raspberry-pi-4) |
 | `this function is too large, split it in two:` with a function | See [limits](front-end.md#limits). It is often one whose macros write a lot |
 | `this is IR, only Slarp can be asked about` with a file | `slarp check`, `sigs`, `look`, `eval` and `test` read the source |
 | `nothing here is called` with a pattern | [`slarp look`](commands.md#look) needs the full name, or `*` for a part of it. It searches the file and the files that it includes |

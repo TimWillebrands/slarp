@@ -41,6 +41,10 @@
                                    wasm     a WebAssembly module with what it exports
                                    With --library it is a shared library with what it exports,
                                    for another program to load. Not for the last three
+                                   With --gpu it has shaders of another kind than its target uses:
+                                   spirv (Linux, Windows), metal (a Mac), v3d (a Raspberry Pi 4) or none
+       slarp shaders FILE [--gpu spirv|metal|v3d] [-o FOLDER]
+                                   only the code of its shaders, a file for each
        slarp asm FILE              print it as assembler of this computer, to use in a program in C
        slarp ir [FILE]             print the IR it compiles to, FILE or stdin
        slarp check FILE            only look for errors, with the cause and the fix. Warns about a generic
@@ -202,15 +206,16 @@ SLARP_STD=/directory picks a standard library.
     (do (copy-file runtime-ir units)
         (sys-close runtime-ir)
         (sys-lseek units 0 0)
-        (cmd-self) (cmd-arg "--link") (cmd-arg name) (cmd-number size)
+        (cmd-self) (cmd-arg "--link") (cmd-arg name) (cmd-number size) (cmd-number Native.Shader.wanted-format)
         (when Native.Program.is-library (cmd-arg (Pointer.get Native.Image.library-name 0)))
         (check-step (cmd-wait (cmd-start units program 2)) "the back end")
         (sys-close units)
         program)))
 (sig be-back-end (Fn [Int (Ptr (Ptr Byte))] Unit))
 (defn be-back-end [argc argv]
-  (do (when (> argc 4)
-        (do (set! Native.Program.is-library true) (Pointer.set! Native.Image.library-name 0 (Pointer.get argv 4))))
+  (do (when (> argc 5)
+        (do (set! Native.Program.is-library true) (Pointer.set! Native.Image.library-name 0 (Pointer.get argv 5))))
+      (set! Native.Shader.wanted-format (number-of (Pointer.get argv 4)))
       (know-target (Pointer.get argv 2))
       (Native.Program.read-first-unit 0 (number-of (Pointer.get argv 3)))
       (Native.Program.read-unit 0)
@@ -352,6 +357,8 @@ SLARP_STD=/directory picks a standard library.
                   (do (set! out (with-slashes (Pointer.get argv (+ i 1)))) (set! i (+ i 2)))
                   (and more (cstr= word "--target"))
                   (do (set! system (Pointer.get argv (+ i 1))) (set! i (+ i 2)))
+                  (and more (cstr= word "--gpu"))
+                  (do (pick-format (Pointer.get argv (+ i 1))) (set! i (+ i 2)))
                   (cstr= word "--library")
                   (do (set! Native.Program.is-library true) (set! i (+ i 1)))
                   (is-empty path)
@@ -362,6 +369,38 @@ SLARP_STD=/directory picks a standard library.
         (when (is-empty out) (set! out (default-out path system)))
         (Pointer.set! Native.Image.library-name 0 (Pointer.add out (+ (last-index out \/) 1)))
         (compile-program system path out))))
+
+; After --gpu: what the shaders of the program are made for, if that is something else than its target uses.
+(sig pick-format (Fn [(Ptr Byte)] Unit))
+(defn pick-format [name]
+  (do (set! Native.Shader.wanted-format (Native.Shader.format-named name))
+      (when (< Native.Shader.wanted-format 0) (fatal-name "slarp: --gpu is spirv, metal, v3d or none, not " name))))
+
+; slarp shaders FILE [--gpu FORMAT] [-o FOLDER]: only the code of the shaders, each in a file of its own.
+(sig write-shaders (Fn [Int (Ptr (Ptr Byte))] Unit))
+(defn write-shaders [argc argv]
+  (let [path "" folder "." i 2]
+    (do (while (< i argc)
+          (let [word (Pointer.get argv i) more (< (+ i 1) argc)]
+            (cond (and more (cstr= word "-o")) (do (set! folder (with-slashes (Pointer.get argv (+ i 1)))) (set! i (+ i 2)))
+                  (and more (cstr= word "--gpu")) (do (pick-format (Pointer.get argv (+ i 1))) (set! i (+ i 2)))
+                  (is-empty path) (do (set! path word) (set! i (+ i 1)))
+                  (usage))))
+        (when (is-empty path) (usage))
+        (know-target (sys-name))
+        (Native.Program.read-unit (to-ir path))
+        (let [format (Native.Shader.format-of) end (cond (= format 1) ".spv" (= format 2) ".metal" ".v3d") n (str-len folder)]
+          (do (when (= Native.Shader.shaders 0) (fatal-name "slarp: there are no shaders in " path))
+              (when (= format 0) (fatal "slarp: which kind of shaders? Use --gpu spirv, metal or v3d\n"))
+              (set! i 0)
+              (while (< i Native.Shader.shaders)
+                (do (Native.Shader.alone i format)
+                    (copy-text out-path (Native.Shader.file-name i out-path (copy-text out-path (copy-text out-path 0 folder n) "/" 1)) end (str-len end))
+                    (let [fd (file-create out-path)]
+                      (do (when (< fd 0) (fatal-name "slarp: cannot write to " out-path))
+                          (when (not (Native.File.write fd)) (fatal-name "slarp: cannot write to " out-path))
+                          (sys-close fd)))
+                    (set! i (+ i 1)))))))))
 
 ; slarp asm FILE: only the program and what `show` of a float needs. The rest comes from what it is linked with.
 (sig print-asm (Fn [(Ptr Byte)] Unit))
@@ -535,6 +574,8 @@ SLARP_STD=/directory picks a standard library.
               (usage)
               (cstr= command "com")
               (com argc argv)
+              (cstr= command "shaders")
+              (write-shaders argc argv)
               (cstr= command "asm")
               (do (when (/= argc 3) (usage)) (print-asm (Pointer.get argv 2)))
               (cstr= command "ir")

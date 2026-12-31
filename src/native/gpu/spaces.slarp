@@ -1,0 +1,149 @@
+; A shader has more than one memory, and an instruction for each. Which one does an address go to? A slot of the frame and
+; the memory of a group are only known here, and an address there is how far it is from the start of that memory. What comes
+; out of memory, or was a number, is an address that everybody has.
+;
+; An address in the frame cannot go in memory: nobody could say what it is when it comes back.
+(defmodule Native.Spaces
+  (use Text)
+  (use Graph)
+  (def none 0)                         ; a number
+  (def everywhere 1)
+  (def frame 2)                        ; of this call of the shader
+  (def shared 3)                       ; of its group
+  (def arguments 4)                    ; what the program gave to the shader
+  (def in 5)                           ; from the stage before it
+  (def out 6)                          ; for the stage after it
+  (def mixed 7)
+  (column space Byte 200000)
+
+  (def stage 0)
+  (def compute 1) (def vertex 2) (def fragment 3)
+  (def shader-name 0)                  ; symbol, for what it says
+  (sig refuse (Fn [(Ptr Byte)] Unit))
+  (defn refuse [why]
+    (do (say "slarp: a shader cannot be made of ") (say-function shader-name) (say ": ") (say why) (say "\n") (out-exit 1)))
+  ; Without the part in front that the compiler gives it.
+  (sig say-function (Fn [Int] Unit))
+  (defn say-function [s]
+    (let [back at own (do (set! at (Pointer.get Symbol.from s)) (take "slarp.")) from (if own 6 0)]
+      (do (set! at back)
+          (out-write 2 (Pointer.add text (+ (Pointer.get Symbol.from s) from)) (- (Pointer.get Symbol.size s) from))
+          ())))
+
+  (sig both (Fn [Int Int] Int))
+  (defn both [a b] (cond (= a none) b (or (= b none) (= a b)) a mixed))
+  (sig of (Fn [Int] Int))
+  (defn of [v]
+    (cond (< v 0) none
+          (is v Op.slot) frame
+          (is v Op.symbol) shared
+          (is v Op.parameter) (cond (= (num v) 0) arguments (= stage vertex) out (= (num v) 1) in out)
+          (cast Int (Pointer.get space-column v))))
+
+  ; Where a value can come from more than one place, x counts as an address that everybody has if it is one. That can only be told once
+  ; the others are known: an address of a group and a number that is no address look the same as long as nobody says so.
+  (def sure false)
+  (sig coming (Fn [Int Int] Int))
+  (defn coming [x all] (if (and sure (and (= (of x) none) (and (/= all none) (not (and (is-number x) (= (num x) 0)))))) everywhere (of x)))
+
+  ; What instruction v gives, by what goes in.
+  (sig gives (Fn [Int] Int))
+  (defn gives [v]
+    (let [o (op v)]
+      (cond (is-float v) none
+            (and (>= o Op.add) (<= o Op.umin)) (both (of (one v)) (of (two v)))
+            (= o Op.choose) (let [all (space v)] (both (coming (two v) all) (coming (three v) all)))
+            (= o Op.phi) (let [i 0 all none] (do (while (< i (size v)) (do (set! all (both all (coming (nth v i) (space v)))) (set! i (+ i 2)))) all))
+            none)))
+
+  (sig find (Fn [] Unit))
+  (defn find []
+    (let [i 0]
+      (do (while (< i values) (do (set-space! i none) (set! i (+ i 1))))
+          (set! sure false)
+          (settle)
+          (set! sure true)
+          (settle)
+          (set! i 0)
+          (while (< i Shape.reached)
+            (let [v (top (Shape.order i))] (do (while (>= v 0) (do (check v) (set! v (next v)))) (set! i (+ i 1))))))))
+  (sig settle (Fn [] Unit))
+  (defn settle []
+    (let [i 0 more true]
+          (while more
+            (do (set! more false)
+                (set! i 0)
+                (while (< i Shape.reached)
+                  (let [v (top (Shape.order i))]
+                    (do (while (>= v 0)
+                          (do (let [s (gives v)] (when (/= s (space v)) (do (set-space! v s) (set! more true))))
+                              (set! v (next v))))
+                        (set! i (+ i 1)))))))))
+
+  ; An address of a local or a static is a number of its own, that says nothing beside one of other memory.
+  (sig is-near (Fn [Int] Bool))
+  (defn is-near [x] (any-of (= (of x) frame) (= (of x) shared) (= (of x) mixed)))
+  (sig check-one (Fn [Int] Unit))
+  (defn check-one [x] (when (= (of x) mixed) (refuse "one address here is of a local or a static on one way, and of other memory on another")))
+  (sig check (Fn [Int] Unit))
+  (defn check [v]
+    (do (when (any-of (is v Op.load) (is v Op.store) (is v Op.load-volatile) (is v Op.store-volatile)) (check-one (one v)))
+        (when (is v Op.call) (let [i 0] (while (< i (size v)) (do (check-one (nth v i)) (set! i (+ i 1))))))
+        (when (and (is v Op.compare) (and (/= (of (one v)) (of (two v))) (or (is-near (one v)) (is-near (two v)))))
+          (refuse "it compares the address of a local or a static with something else"))
+        (when (or (is v Op.store) (is v Op.store-volatile))
+          (do (when (not (or (= (of (two v)) none) (= (of (two v)) everywhere))) (refuse "the address of a local or a static would go in memory"))
+              (when (any-of (= (of (one v)) arguments) (= (of (one v)) in)) (refuse "it writes to what it was given"))))))
+  ; Where a load or store goes.
+  (sig target (Fn [Int] Int))
+  (defn target [v] (let [s (of (one v))] (if (= s none) everywhere s)))
+
+  ; ---- where each slot of the frame is, and each static of the group. In words of 4 bytes.
+  (column slot-at Int32 30000)
+  (def frame-words 0)
+  (column static-at Int32 65536)      ; or -1
+  (def shared-words 0)
+  (sig lay-out (Fn [] Unit))
+  (defn lay-out []
+    (let [i 0]
+      (do (set! frame-words 0) (set! shared-words 0)
+          (while (< i slots) (do (set-slot-at! i -1) (set! i (+ i 1))))
+          (set! i 0)
+          (while (< i 65536) (do (set-static-at! i -1) (set! i (+ i 1))))
+          (set! i 0)
+          (while (< i Shape.reached)
+            (let [v (top (Shape.order i)) j 0]
+              (do (while (>= v 0)
+                    (do (place (one v)) (place (two v)) (place (three v))
+                        (set! j 0)
+                        (while (< j (size v)) (do (when (not (and (is v Op.phi) (= (bit-and j 1) 1))) (place (nth v j))) (set! j (+ j 1))))
+                        (set! v (next v))))
+                  (set! i (+ i 1)))))
+          (when (> shared-words 8192) (refuse "a group has at most 32768 bytes of memory"))
+          (when (and (> shared-words 0) (/= stage compute)) (refuse "only a compute shader has memory of its group")))))
+  (sig place (Fn [Int] Unit))
+  (defn place [x]
+    (cond (< x 0) ()
+          (is x Op.slot)
+          (when (< (slot-at (num x)) 0)
+            (do (set-slot-at! (num x) (* 4 frame-words)) (set! frame-words (+ frame-words (* 2 (/ (+ (slot-size (num x)) 7) 8))))))
+          (is x Op.symbol)
+          (let [s (num x) i 0]
+            (when (< (static-at s) 0)
+              (do (when (/= (Pointer.get Symbol.part s) Symbol.in-zeroes) (refuse "it uses the address of something that is no static"))
+                  (while (and (< i Parts.zero-parts) (/= (Parts.zero-start i) (Pointer.get Symbol.place s))) (set! i (+ i 1)))
+                  (when (= i Parts.zero-parts) (refuse "a static that is not there"))
+                  (set-static-at! s (* 4 shared-words))
+                  (set! shared-words (+ shared-words (* 2 (/ (+ (Parts.zero-size i) 7) 8)))))))
+          ()))
+  ; What an address counts from: how far slot or static x is from the start of its memory.
+  (sig start-of (Fn [Int] Int))
+  (defn start-of [x] (cond (is x Op.slot) (slot-at (num x)) (is x Op.symbol) (static-at (num x)) 0))
+
+  ; How far address p is from the start of what the shader was given. It has to be a number that is known: the parts of that are
+  ; in registers.
+  (sig known-offset (Fn [Int] Int))
+  (defn known-offset [p]
+    (do (Slots.look-at p)
+        (when (not (is Slots.base Op.parameter)) (refuse "what goes from one stage to the next has no address that changes"))
+        Slots.offset)))

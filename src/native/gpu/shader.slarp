@@ -1,0 +1,169 @@
+; The shaders of a program: for each one a function with all that it calls in it, as code for a graphics processor. That
+; goes with the constants of the program, behind a few numbers that say what it is.
+;
+; They are made before anything else, by the same steps as every function. But a shader has one function, no stack and no
+; heap, so everything goes in the place of its call, however large it gets.
+(defmodule Native.Shader
+  (use Text)
+  (use Graph)
+
+  (def most-shaders 10000)
+  (def shaders 0)
+  (column place Int32 10000)          ; the symbol of its code
+  (column entry Int32 10000)
+  (column kind Byte 10000)
+  (column group-x Int32 10000) (column group-y Int32 10000) (column group-z Int32 10000)
+  (column argument-bytes Int32 10000)
+  (column ins Int32 10000)            ; the text with a letter for each number of 32 bits from the stage before
+  (column outs Int32 10000)
+  (column in-counts Int32 10000)
+  (column out-counts Int32 10000)
+
+  ; Of the one that is made now.
+  (def in-at 0) (def in-count 0) (def out-at 0) (def out-count 0)
+  (def size-x 1) (def size-y 1) (def size-z 1) (def bytes 0)
+
+  ; What the code is: see `format-of`.
+  (def no-format 0) (def spirv 1) (def metal 2) (def v3d 3)
+  (def wanted-format -1)               ; what the user asked for, or -1
+  (sig format-named (Fn [(Ptr Byte)] Int))
+  (defn format-named [name]
+    (let [is (fn [s] (let [i 0] (do (while (and (/= (Pointer.get s i) 0u8) (= (Pointer.get s i) (Pointer.get name i))) (set! i (+ i 1))) (= (Pointer.get s i) (Pointer.get name i)))))]
+      (cond (is "none") no-format (is "spirv") spirv (is "metal") metal (is "v3d") v3d -1)))
+  ; The one that programs for this target use, unless the user says something else.
+  (sig format-of (Fn [] Int))
+  (defn format-of []
+    (cond (>= wanted-format 0) wanted-format
+          (Image.is-macos) metal
+          (or (Image.is-linux) (Image.is-windows)) spirv
+          no-format))
+
+  ; shader @".shader.0" @"slarp.f" compute 64 1 1 16 fff ff
+  (sig line (Fn [] Unit))
+  (defn line []
+    (let [i shaders s (Symbol.read)]
+      (do (check-room i most-shaders)
+          (spaces)
+          (set-place! i s)
+          (set-entry! i (Symbol.read))
+          (spaces)
+          (set-kind! i (cond (take "compute") Spaces.compute (take "vertex") Spaces.vertex (do (must "fragment") Spaces.fragment)))
+          (let [number (fn [] (do (spaces) (integer)))]
+            (do (set-group-x! i (number)) (set-group-y! i (number)) (set-group-z! i (number)) (set-argument-bytes! i (number))))
+          (let [letters (fn [] (let [from (do (spaces) at)] (do (while (and (/= (now) \space) (/= (now) \newline)) (set! at (+ at 1))) from)))]
+            (do (set-ins! i (letters)) (set-in-counts! i (- at (ins i)))
+                (set-outs! i (letters)) (set-out-counts! i (- at (outs i)))))
+          (set! shaders (+ i 1))
+          (next-line))))
+
+  ; As Program.improve, for a function that a shader needs.
+  (sig improve (Fn [Int] Unit))
+  (defn improve [s]
+    (let [rounds 0 going true]
+      (do (Program.enter s)
+          (Reader.function s)
+          (Shape.look)
+          (while (and going (< rounds 8))
+            (do (Slots.to-registers)
+                (Sweep.all)
+                (Simplify.all)
+                (Tidy.all)
+                (Shape.look)
+                (Loads.all)
+                (Simplify.all)
+                (Shape.look)
+                (Sweep.all)
+                (set! going (Inline.all))
+                (set! rounds (+ rounds 1))
+                (Shape.look)))
+          (Sweep.all)
+          (Library.keep s))))
+
+  (sig write (Fn [Int] Unit))
+  (defn write [format]
+    (do (Values.plan)
+        (Structure.all)
+        (cond (= format metal) (Metal.function) (= format spirv) (Spirv.function) (= format v3d) (V3d.function) ())))
+
+  ; What it calls, and what a device has to have for that: see `needs` in modules/gpu.slarp.
+  (def needs 0)
+  (sig look (Fn [Int] Unit))
+  (defn look [s]
+    (let [j 0]
+      (do (Program.visit s)
+          (set! needs 0)
+          (while (< j Program.ordered) (do (set! needs (bit-or needs (Gpu.need (Gpu.instruction (Program.in-order j))))) (set! j (+ j 1)))))))
+
+  ; Shader i, as this format. Its code is in File then.
+  (sig make (Fn [Int Int] Unit))
+  (defn make [i format]
+    (let [s (entry i) j 0]
+      (do (set! Spaces.shader-name s)
+          (set! Spaces.stage (kind i))
+          (set! in-at (ins i)) (set! in-count (in-counts i)) (set! out-at (outs i)) (set! out-count (out-counts i))
+          (set! size-x (group-x i)) (set! size-y (group-y i)) (set! size-z (group-z i)) (set! bytes (argument-bytes i))
+          (look s)
+          (while (< j Program.ordered) (do (when (= (Gpu.instruction (Program.in-order j)) 0) (improve (Program.in-order j))) (set! j (+ j 1))))
+          (Program.enter s)
+          (Library.get s)
+          (Shape.look)
+          (Spaces.find)
+          (Spaces.lay-out)
+          (write format)
+          (forget))))
+
+  ; Nothing of a shader stays for the program itself, that has other rules.
+  (sig forget (Fn [] Unit))
+  (defn forget []
+    (let [s 0]
+      (do (while (< s Symbol.table-size)
+            (do (Program.set-is-visited! s 0) (Symbol.set-calls! s 0) (Symbol.set-is-taken! s 0) (Library.set-is-kept! s 0) (set! s (+ s 1))))
+          (set! Program.ordered 0)
+          (set! Library.kept 0) (set! Library.kept-items 0) (set! Library.kept-blocks 0) (set! Library.kept-slots 0) (set! Library.kept-parameters 0))))
+
+  ; Only shader i, for a file.
+  (sig alone (Fn [Int Int] Unit))
+  (defn alone [i format]
+    (do (set! Gpu.for-shader true)
+        (when (= i 0) (Library.open))
+        (set! File.len 0)
+        (make i format)))
+  ; The name of its function at `to` from n on, without what the compiler puts in front, and the stage behind it. A `defkernel` calls
+  ; the function NAME.entry. Gives where that ends.
+  (sig file-name (Fn [Int (Ptr Byte) Int] Int))
+  (defn file-name [i to n]
+    (let [s (entry i) from (+ (Pointer.get Symbol.from s) 6) end (+ (Pointer.get Symbol.from s) (Pointer.get Symbol.size s)) k n j from
+          stage-name (cond (= (kind i) Spaces.compute) ".comp" (= (kind i) Spaces.vertex) ".vert" ".frag")]
+      (do (when (> (- end from) 6) (when (do (set! at (- end 6)) (sees ".entry")) (set! end (- end 6))))
+          (while (< j end) (do (Pointer.set! to k (Pointer.get text j)) (set! k (+ k 1)) (set! j (+ j 1))))
+          (set! j 0)
+          (while (< j 5) (do (Pointer.set! to k (Pointer.get stage-name j)) (set! k (+ k 1)) (set! j (+ j 1))))
+          k)))
+
+  ; All of them, each behind 8 numbers of 8 bytes and 64 letters: the format, how many bytes the code has, the size of a group, how many
+  ; bytes of arguments it has, the stage, and what it needs.
+  (sig all (Fn [] Unit))
+  (defn all []
+    (let [i 0 target Image.target format (format-of)]
+      (when (> shaders 0)
+        (do (set! Gpu.for-shader true)
+            (Library.open)
+            (while (< i shaders)
+              (do (set! File.len 0)
+                  (if (/= format no-format) (make i format) (do (look (entry i)) (forget)))
+                  (while (/= (mod Parts.constants-len 16) 0) (Parts.put-constant 0u8))
+                  (Symbol.define (place i) Symbol.in-constants Parts.constants-len)
+                  (put format) (put File.len) (put (group-x i)) (put (group-y i)) (put (group-z i)) (put (argument-bytes i)) (put (kind i)) (put needs)
+                  (letters i)
+                  (let [j 0] (while (< j File.len) (do (Parts.put-constant (Pointer.get File.bytes j)) (set! j (+ j 1)))))
+                  (Parts.put-constant 0u8)
+                  (set! i (+ i 1))))
+            (set! File.len 0)
+            (set! Gpu.for-shader false)))))
+  ; 64 letters: what goes from a vertex shader to a fragment shader, f or i for each number.
+  (sig letters (Fn [Int] Unit))
+  (defn letters [i]
+    (let [from (if (= (kind i) Spaces.vertex) (outs i) (ins i)) n (if (= (kind i) Spaces.vertex) (out-counts i) (in-counts i)) j 0]
+      (while (< j 64) (do (Parts.put-constant (if (< j n) (Pointer.get text (+ from j)) 0u8)) (set! j (+ j 1))))))
+  (sig put (Fn [Int] Unit))
+  (defn put [n] (Table.constant n 8)))

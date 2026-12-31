@@ -1,0 +1,792 @@
+; A compute shader for the V3D of a Raspberry Pi 4: from the graph to instructions of a QPU, that Native.Machine then puts in registers.
+;
+; A register has 32 bits, so a number of 64 bits is in two, and the high one is only made if something needs it. An address has 32 bits here,
+; so most sums with an index need only the low one. The answer is the same as everywhere: an Int does not become smaller.
+;
+; Sixteen calls of the shader go through the code together, so both ways of an `if` are done, by those lanes that go there. `resting` says for
+; each lane where it goes on: 0 if it is awake. What a lane that rests may still need is only written for the lanes that are awake.
+(defmodule Native.V3d
+  (use Text)
+  (use Graph)
+  (use Values)
+  (use Structure)
+  (use Qpu)
+  (use Machine)
+
+  ; ---------------------------------------------------------------- which numbers need their high half
+
+  (column needs-high Byte 200000)
+  (column needs-bool Byte 200000)      ; a comparison that is more than the condition of the next step
+  (column stays-behind Byte 200000)    ; somebody uses it after the loop where it is made
+
+  ; What is above the low half: 0 zeroes, 1 its sign, 2 something else.
+  (sig above (Fn [Int] Int))
+  (defn above [v] (above-in v 6))
+  (sig above-in (Fn [Int Int] Int))
+  (defn above-in [v deep]
+    (cond (is v Op.number) (let [n (num v)] (cond (and (>= n 0) (< n 0x100000000)) 0 (and (< n 0) (>= n -2147483648)) 1 2))
+          (/= (Values.kind v) i64) 0
+          (is v Op.sign) (if (<= (num v) 32) 1 2)
+          (is v Op.gpu) 0
+          (any-of (is v Op.load) (is v Op.load-volatile)) (if (< (num v) 8) 0 2)
+          (= deep 0) 2
+          (is v Op.and-op) (if (any-of (= (above-in (one v) (- deep 1)) 0) (= (above-in (two v) (- deep 1)) 0)) 0 2)
+          (is v Op.shr) (if (or (= (above-in (one v) (- deep 1)) 0) (all-of (is (two v) Op.number) (>= (num (two v)) 32))) 0 2)
+          (is v Op.urem) (if (any-of (= (above-in (one v) (- deep 1)) 0) (= (above-in (two v) (- deep 1)) 0)) 0 2)
+          (is v Op.udiv) (if (= (above-in (one v) (- deep 1)) 0) 0 2)
+          (is v Op.choose) (let [a (above-in (two v) (- deep 1)) b (above-in (three v) (- deep 1))] (if (= a b) a 2))
+          2))
+  (sig is-below-sign (Fn [Int] Bool))  ; a number from 0 up to 2 to the 31st: then it does not matter which of the two is above it
+  (defn is-below-sign [v] (and (is v Op.number) (and (>= (num v) 0) (< (num v) 0x80000000))))
+  ; Can the low halves say how a and b compare?
+  (sig is-narrow (Fn [Int Int] Bool))
+  (defn is-narrow [a b] (let [x (above a) y (above b)] (or (and (< x 2) (or (= x y) (is-below-sign b))) (and (< y 2) (is-below-sign a)))))
+
+  (def more-high false)
+  (sig high-too (Fn [Int] Unit))
+  (defn high-too [x]
+    (when (all-of (>= x 0) (= (needs-high x) 0) (= (Values.kind x) i64)) (do (set-needs-high! x 1) (set! more-high true))))
+  (sig find-high (Fn [] Unit))
+  (defn find-high []
+    (let [i 0]
+      (do (while (< i values) (do (set-needs-high! i 0) (set-needs-bool! i 0) (set-stays-behind! i 0) (set! i (+ i 1))))
+          (set! more-high true)
+          (while more-high
+            (do (set! more-high false)
+                (each (fn [v b]
+                  (let [o (op v) wide (= (needs-high v) 1) j 0]
+                    (cond (any-of (= o Op.sdiv) (= o Op.udiv) (= o Op.srem) (= o Op.urem) (= o Op.shr) (= o Op.sar) (= o Op.smax) (= o Op.smin) (= o Op.umax) (= o Op.umin))
+                          (when (= (Values.kind v) i64) (do (high-too (one v)) (when (not (or (= o Op.shr) (= o Op.sar))) (high-too (two v)))))
+                          (= o Op.compare) (when (and (= (compares v) i64) (not (is-narrow (one v) (two v)))) (do (high-too (one v)) (high-too (two v))))
+                          (any-of (= o Op.from-signed) (= o Op.from-unsigned)) (when (= (above (one v)) 2) (high-too (one v)))
+                          (any-of (= o Op.store) (= o Op.store-volatile)) (when (= (num v) 8) (high-too (two v)))
+                          (= o Op.sign) (when (> (num v) 32) (high-too (one v)))
+                          (not wide) ()
+                          (= o Op.phi) (while (< j (size v)) (do (high-too (nth v j)) (set! j (+ j 2))))
+                          (= o Op.choose) (do (high-too (two v)) (high-too (three v)))
+                          (= o Op.shl) (high-too (one v))
+                          (and (>= o Op.add) (<= o Op.xor)) (do (high-too (one v)) (high-too (two v)))
+                          ())))))))))
+
+  (sig bool-too (Fn [Int] Unit))
+  (defn bool-too [x] (when (>= x 0) (set-needs-bool! x 1)))
+  ; Is block b in the loop that x is made in? If not, x has to be there when the others go round again.
+  (sig used-in (Fn [Int Int] Unit))
+  (defn used-in [x b]
+    (when (all-of (>= x 0) (not (in-no-block x)))
+      (let [h (Shape.loop-start (home x))] (when (and (>= h 0) (not (contains h b))) (set-stays-behind! x 1)))))
+  (sig find-uses (Fn [] Unit))
+  (defn find-uses []
+    (each (fn [v b]
+      (let [o (op v) j 0]
+        (do (used-in (one v) b) (used-in (two v) b) (used-in (three v) b)
+            (when (not (any-of (= o Op.choose) (= o Op.branch))) (bool-too (one v)))
+            (bool-too (two v)) (bool-too (three v))
+            (when (= (crosses v) 1) (set-needs-bool! v 1))
+            (if (= o Op.phi)
+              (while (< j (size v)) (do (bool-too (nth v j)) (used-in (nth v j) (nth v (+ j 1))) (set! j (+ j 2))))
+              (while (< j (size v)) (do (bool-too (nth v j)) (used-in (nth v j) b) (set! j (+ j 1))))))))))
+
+  ; ---------------------------------------------------------------- where each number is
+
+  (column low-of Int 200000)
+  (column high-of Int 200000)
+  (def resting 0) (def way 0) (def frame-base 0) (def shared-base 0) (def group-xy 0) (def group-z 1) ; registers. The last two are how a shader starts
+  (def careful false)                  ; one load after the other, so that something can go in memory between them
+
+  (sig number-of (Fn [Int] Int))
+  (defn number-of [n] (+ constant (bit-and n 0xffffffff)))
+  (sig ask (Fn [Int Int] Int))         ; one of what the program gives
+  (defn ask [k x] (let [t (new-register)] (do (from-uniform t k x) t)))
+
+  ; ---- what is on its way from memory
+
+  (def coming (static Int32 64))       ; the registers for it, in order
+  (def coming-count 0)
+  (def writing false)                  ; something is still on its way to memory
+  (sig arrive (Fn [] Unit))            ; wait for it
+  (defn arrive []
+    (when (> coming-count 0)
+      (let [i 0]
+        (do (plain switch)
+            (while (< i coming-count) (do (append-one load-memory (cast Int (Pointer.get coming i)) -1 -1 0 0 0 0) (set! i (+ i 1))))
+            (set! coming-count 0)
+            (let-go)))))
+  (sig settle (Fn [] Unit))            ; and for what goes there
+  (defn settle [] (do (arrive) (when writing (do (plain switch) (plain tmuwt) (set! writing false)))))
+  (sig is-coming (Fn [Int] Bool))
+  (defn is-coming [x] (let [i 0] (do (while (and (< i coming-count) (/= (cast Int (Pointer.get coming i)) x)) (set! i (+ i 1))) (< i coming-count))))
+  (sig there (Fn [Int] Int))
+  (defn there [x] (do (when (and (is-register x) (is-coming x)) (arrive)) x))
+
+  (sig low (Fn [Int] Int))
+  (defn low [v]
+    (cond (is v Op.number) (number-of (num v))
+          (is v Op.slot) (two-of Qpu.add frame-base (number-of (Spaces.slot-at (num v))))
+          (is v Op.symbol) (two-of Qpu.add shared-base (number-of (Spaces.static-at (num v))))
+          (is v Op.parameter) (ask arguments 0)
+          (there (low-of v))))
+  (sig high (Fn [Int] Int))
+  (defn high [v]
+    (cond (is v Op.number) (number-of (bit-shift-right (num v) 32))
+          (or (/= (Values.kind v) i64) (in-no-block v)) (number-of 0)
+          (= (above v) 0) (number-of 0)
+          (= (above v) 1) (two-of asr (low v) (number-of 31))
+          (there (high-of v))))
+
+  ; ---- instructions, where those that have only numbers are done here
+
+  (sig two-of (Fn [Int Int Int] Int))
+  (defn two-of [o a b]
+    (let [x (is-constant a) y (is-constant b) m (bits-of a) n (bits-of b)]
+      (cond (and x y)
+            (let [s (- (bit-xor m 0x80000000) 0x80000000)]
+              (cond (= o Qpu.add) (number-of (+ m n)) (= o sub) (number-of (- m n)) (= o and-op) (number-of (bit-and m n)) (= o or-op) (number-of (bit-or m n))
+                    (= o xor) (number-of (bit-xor m n)) (= o shl) (number-of (bit-shift-left m (bit-and n 31))) (= o shr) (number-of (bit-shift-right m (bit-and n 31)))
+                    (= o asr) (number-of (/ (- s (bit-and s (- (bit-shift-left 1 (bit-and n 31)) 1))) (bit-shift-left 1 (bit-and n 31))))
+                    (into o a b)))
+            (and y (= n 0)) (cond (any-of (= o Qpu.add) (= o sub) (= o or-op) (= o xor) (= o shl) (= o shr) (= o asr)) a (= o and-op) b (into o a b))
+            (and x (= m 0)) (cond (any-of (= o Qpu.add) (= o or-op) (= o xor)) b (any-of (= o and-op) (= o shl) (= o shr) (= o asr)) a (into o a b))
+            (and y (all-of (= o and-op) (= n 0xffffffff))) a
+            (into o a b))))
+  (sig one-of (Fn [Int Int] Int))
+  (defn one-of [o a] (into o a -1))
+  ; The low 32 bits of a product.
+  (sig product (Fn [Int Int] Int))
+  (defn product [a b]
+    (let [a-power (fn [x] (let [n (bits-of x) i 0] (if (not (and (is-constant x) (and (/= n 0) (= (bit-and n (- n 1)) 0)))) -1 (do (while (/= (bit-shift-left 1 i) n) (set! i (+ i 1))) i))))
+          i (a-power a) j (a-power b)]
+      (cond (and (is-constant a) (is-constant b)) (number-of (* (bits-of a) (bits-of b)))
+            (or (= a constant) (= b constant)) constant
+            (>= j 0) (two-of shl a (number-of j))
+            (>= i 0) (two-of shl b (number-of i))
+            (let [x (if (is-constant a) (in-register a) a) y (if (is-constant b) (in-register b) b) t (new-register)]
+              (do (hold) (put multop -1 x y 0 0) (put umul24 t x y 0 0) (let-go) t)))))
+  (sig small-product (Fn [Int Int] Int)) ; of two numbers of 16 bits
+  (defn small-product [a b] (if (or (= a constant) (= b constant)) constant (into umul24 a b)))
+  ; The high 32 bits of a product, without a sign.
+  (sig high-product (Fn [Int Int] Int))
+  (defn high-product [a b]
+    (let [half (number-of 0xffff) by (number-of 16)
+          a0 (two-of and-op a half) a1 (two-of shr a by) b0 (two-of and-op b half) b1 (two-of shr b by)
+          low-part (two-of shr (small-product a0 b0) by) m1 (small-product a0 b1) m2 (small-product a1 b0) top-part (small-product a1 b1)
+          sum (two-of Qpu.add (two-of Qpu.add (two-of and-op m1 half) (two-of and-op m2 half)) low-part)]
+      (two-of Qpu.add (two-of Qpu.add top-part (two-of shr sum by)) (two-of Qpu.add (two-of shr m1 by) (two-of shr m2 by)))))
+
+  ; ---- conditions. Gives which lanes: 1 with flag A, and 3 those without it. What uses it comes right behind it.
+
+  (def true-lanes 1) (def false-lanes 3)
+  (sig check (Fn [Int Int Int Int Int] Int)) ; what the add unit says about a and b in flag f
+  (defn check [o a b f lanes] (do (put o -1 a b 0 f) lanes))
+  (sig other (Fn [Int] Int))
+  (defn other [lanes] (if (= lanes true-lanes) false-lanes true-lanes))
+  (sig is-zero (Fn [Int] Unit))
+  (defn is-zero [x] (put mov -1 x -1 0 1))
+  (sig awake (Fn [] Unit))             ; flag A for the lanes that are
+  (defn awake [] (is-zero resting))
+
+  (sig compare-low (Fn [Int Int Int] Int))
+  (defn compare-low [c a b]
+    (cond (= c Code.eq) (check xor a b 1 true-lanes)
+          (= c Code.ne) (check xor a b 1 false-lanes)
+          (= c Code.lt) (check min b a 3 true-lanes)
+          (= c Code.ge) (check min b a 3 false-lanes)
+          (= c Code.gt) (check min a b 3 true-lanes)
+          (= c Code.le) (check min a b 3 false-lanes)
+          (= c Code.lo) (check sub a b 3 true-lanes)
+          (= c Code.hi) (check sub b a 3 true-lanes)
+          (= c Code.ls) (check sub b a 3 false-lanes)
+          (check sub a b 3 false-lanes)))
+  (sig yes-no (Fn [Int] Int))          ; 1 for these lanes, and 0 for the others. The flags are already there
+  (defn yes-no [lanes] (let [t (new-register)] (do (move t (number-of 0)) (put mov t (number-of 1) -1 lanes 0) t)))
+  (defmacro held [x] (let [t (gensym)] `(do (hold) (let [%t %x] (do (let-go) %t)))))
+  (defmacro together [:rest forms] `(do (hold) %@forms (let-go)))
+  ; Of two numbers of 64 bits: are they the same, or is a below b? The rest is the opposite, or with the two in the other order.
+  (sig below (Fn [Bool Int Int Int Int] Int))
+  (defn below [signed a0 a1 b0 b1]
+    (let [low-says (held (yes-no (check sub a0 b0 3 true-lanes)))
+          high-says (held (yes-no (if signed (check min b1 a1 3 true-lanes) (check sub a1 b1 3 true-lanes))))]
+      (held (do (check xor a1 b1 1 true-lanes) (put mov high-says low-says -1 true-lanes 0) high-says))))
+  (sig compare-wide (Fn [Int Int Int Int Int] Int)) ; gives a register with 0 or 1, or 0 or not 0
+  (defn compare-wide [c a0 a1 b0 b1]
+    (cond (any-of (= c Code.eq) (= c Code.ne))
+          (let [x (two-of or-op (two-of xor a0 b0) (two-of xor a1 b1))] (held (yes-no (do (is-zero x) (if (= c Code.eq) true-lanes false-lanes)))))
+          (= c Code.lt) (below true a0 a1 b0 b1)
+          (= c Code.lo) (below false a0 a1 b0 b1)
+          (= c Code.gt) (below true b0 b1 a0 a1)
+          (= c Code.hi) (below false b0 b1 a0 a1)
+          (= c Code.ge) (two-of xor (below true a0 a1 b0 b1) (number-of 1))
+          (= c Code.le) (two-of xor (below true b0 b1 a0 a1) (number-of 1))
+          (= c Code.ls) (two-of xor (below false b0 b1 a0 a1) (number-of 1))
+          (two-of xor (below false a0 a1 b0 b1) (number-of 1))))
+  (sig compare-floats (Fn [Int Int Int] Int))
+  (defn compare-floats [c a b]
+    (cond (= c Code.eq) (check fcmp a b 1 true-lanes)
+          (= c Code.ne) (check fcmp a b 1 false-lanes)
+          (= c Code.mi) (check fcmp a b 2 true-lanes)
+          (= c Code.gt) (check fcmp b a 2 true-lanes)
+          (= c Code.ls) (check fcmp a b 3 true-lanes)
+          (check fcmp b a 3 true-lanes)))
+  ; Can the flags say it at once?
+  (sig is-quick (Fn [Int] Bool))
+  (defn is-quick [v] (or (is v Op.fcompare) (and (is v Op.compare) (or (= (compares v) i32) (is-narrow (one v) (two v))))))
+  ; The low halves of two numbers with nothing above them have no sign, also if the numbers have.
+  (sig low-condition (Fn [Int] Int))
+  (defn low-condition [v]
+    (let [c (num v)]
+      (if (or (= (compares v) i32) (any-of (/= (above (one v)) 0) (/= (above (two v)) 0))) c
+        (cond (= c Code.lt) Code.lo (= c Code.ge) Code.hs (= c Code.gt) Code.hi (= c Code.le) Code.ls c))))
+  ; Everything that condition v needs is there after this, so that nothing comes between the flags and what uses them.
+  (sig ready (Fn [Int] Unit))
+  (defn ready [v] (if (and (is-quick v) (= (needs-bool v) 0)) (do (low (one v)) (low (two v)) ()) (do (low v) ())))
+  (sig lanes-of (Fn [Int] Int))
+  (defn lanes-of [v]
+    (cond (or (= (needs-bool v) 1) (not (is-quick v))) (do (is-zero (low v)) false-lanes)
+          (is v Op.fcompare) (compare-floats (num v) (low (one v)) (low (two v)))
+          (compare-low (low-condition v) (low (one v)) (low (two v)))))
+  (sig pick (Fn [Int Int Int] Int))    ; a for these lanes, or else b. The flags are there
+  (defn pick [lanes a b] (let [t (new-register)] (do (move t b) (put mov t a -1 lanes 0) t)))
+  (sig in-hand (Fn [Int] Int))         ; a number that is no small one, in a register before the flags are set
+  (defn in-hand [x] (if (and (is-constant x) (< (small (bits-of x)) 0)) (in-register x) x))
+
+  ; ---------------------------------------------------------------- division
+
+  ; Without a sign, and 32 bits. Gives what goes in, or what is left. An estimate with floats, and then twice what the estimate missed: as Mesa does.
+  (sig divide (Fn [Int Int Bool] Int))
+  (defn divide [a b left-over]
+    (let [close (one-of ftouz (into fmul (one-of recip (one-of utof b)) (number-of 0x4f7ffffe)))
+          better (two-of Qpu.add close (high-product close (product close (one-of neg b))))
+          q (high-product a better) r (two-of sub a (product q b))
+          again (fn [q r last]
+                  (together (check sub r b 3 false-lanes)
+                            (if left-over (put sub r r b false-lanes 0) (do (put Qpu.add q q (number-of 1) false-lanes 0) (when (not last) (put sub r r b false-lanes 0))))))
+          q1 (new-register) r1 (new-register)]
+      (do (move q1 q) (move r1 r)
+          (again q1 r1 false) (again q1 r1 true)
+          (if left-over r1 q1))))
+  (sig size-of (Fn [Int Int] Int))     ; without its sign, where s is 0 or all ones
+  (defn size-of [a s] (two-of sub (two-of xor a s) s))
+  (sig divide-signed (Fn [Int Int Bool] Int))
+  (defn divide-signed [a b left-over]
+    (let [s (two-of asr a (number-of 31)) t (two-of asr b (number-of 31)) x (divide (size-of a s) (size-of b t) left-over)]
+      (size-of x (if left-over s (two-of xor s t)))))
+
+  ; Of 64 bits: one bit after the other, but in the quick way if everything fits in 32 for all lanes.
+  (def wide-low 0) (def wide-high 0)
+  (sig plus (Fn [Int Int Int Int Bool] Unit)) ; the sum, or the difference
+  (defn plus [a0 a1 b0 b1 minus]
+    (let [o (if minus sub Qpu.add)]
+      (if (or (= b0 constant) (and (not minus) (= a0 constant)))
+        (do (set! wide-low (two-of o a0 b0)) (set! wide-high (two-of o a1 b1)))
+        (let [l (new-register) h (new-register) x (in-hand a0) y (in-hand b0)]
+          (do (hold)
+              (put o h (in-hand a1) (in-hand b1) 0 0)
+              (put o l x y 0 3)
+              (put o h h (number-of 1) true-lanes 0)
+              (let-go)
+              (set! wide-low l) (set! wide-high h))))))
+  (sig negate-if (Fn [Int Int Int] Unit)) ; if s is all ones
+  (defn negate-if [a0 a1 s] (plus (two-of xor a0 s) (two-of xor a1 s) s s true))
+  (sig divide-wide (Fn [Int Int Int Int Bool Bool] Unit))
+  (defn divide-wide [a0 a1 b0 b1 signed left-over]
+    (let [s (if signed (two-of asr a1 (number-of 31)) constant) t (if signed (two-of asr b1 (number-of 31)) constant)
+          q0 (new-register) q1 (new-register) r0 (new-register) r1 (new-register) d0 (new-register) d1 (new-register) i (new-register)
+          long-way (new-place) round (new-place) done (new-place)]
+      (do (negate-if a0 a1 s) (move q0 wide-low) (move q1 wide-high)
+          (negate-if b0 b1 t) (move d0 wide-low) (move d1 wide-high)
+          (move r0 constant) (move r1 constant) (move i constant)
+          (hold) (put or-op -1 q1 d1 0 1) (jump-to 5 long-way) (let-go)   ; some lane needs more than 32
+          (let [x (new-register) y (new-register)]
+            (do (move x (divide q0 d0 false)) (move y (two-of sub q0 (product x d0)))
+                (move q0 x) (move r0 y)))
+          (jump-to 0 done)
+          (mark long-way)
+          (mark round)
+          (let [top-bit (two-of shr q1 (number-of 31)) next-bit (two-of shr q0 (number-of 31)) up (two-of shr r0 (number-of 31)) out (two-of shr r1 (number-of 31))]
+            (do (put or-op r1 (two-of shl r1 (number-of 1)) up 0 0)
+                (put or-op r0 (two-of shl r0 (number-of 1)) top-bit 0 0)
+                (put or-op q1 (two-of shl q1 (number-of 1)) next-bit 0 0)
+                (put shl q0 q0 (number-of 1) 0 0)
+                (let [less (below false r0 r1 d0 d1) no (two-of and-op less (two-of xor out (number-of 1)))]
+                  (do (plus r0 r1 d0 d1 true)
+                      (let [l wide-low h wide-high]
+                        (together (is-zero no) (put mov r0 l -1 true-lanes 0) (put mov r1 h -1 true-lanes 0) (put or-op q0 q0 (number-of 1) true-lanes 0)))))))
+          (put Qpu.add i i (number-of 1) 0 0)
+          (let [limit (in-register (number-of 64))] (do (hold) (put xor -1 i limit 0 1) (jump-to 5 round) (let-go)))
+          (mark done)
+          (if left-over (negate-if r0 r1 s) (negate-if q0 q1 (two-of xor s t))))))
+
+  ; ---------------------------------------------------------------- numbers with a point
+
+  (sig float-of (Fn [Int] Int))        ; its bits, for one of 32
+  (defn float-of [bits] (number-of bits))
+  (def one-f 0x3f800000) (def half-f 0x3f000000)
+  (sig bigger (Fn [Int Int] Int))
+  (defn bigger [a b] (into fmax a b))
+  ; Of 64 bits to a float: all bits in 32, where the last one says whether there was more, and then back to its size.
+  (sig from-wide (Fn [Int Int] Int))
+  (defn from-wide [a0 a1]
+    (let [high-zeroes (one-of clz a1) low-zeroes (one-of clz a0) n (new-register)]
+      (do (together (is-zero a1) (move n high-zeroes) (put Qpu.add n low-zeroes (number-of 32) true-lanes 0))
+          (let [short (two-of and-op n (number-of 31)) l (two-of shl a0 short)
+                over (two-of shr (two-of shr a0 (number-of 1)) (two-of xor short (number-of 31)))
+                h (two-of or-op (two-of shl a1 short) over)
+                top-half (held (do (put and-op -1 n (number-of 32) 0 1) (pick true-lanes h l)))        ; where the highest one is
+                low-half (held (do (put and-op -1 n (number-of 32) 0 1) (pick true-lanes l constant)))
+                rest (held (do (is-zero low-half) (pick true-lanes constant (number-of 1))))
+                f (one-of utof (two-of or-op top-half rest))
+                by (two-of shl (two-of sub (number-of (+ 127 32)) n) (number-of 23))]                   ; 2 to the power 32 - n
+            (into fmul f by)))))
+  ; A float without its sign, to 64 bits.
+  (sig to-wide (Fn [Int] Unit))
+  (defn to-wide [f]
+    (let [h (one-of ffloor (into fmul f (float-of 0x2f800000))) l (into fsub f (into fmul h (float-of 0x4f800000)))]
+      (do (set! wide-low (one-of ftouz l)) (set! wide-high (one-of ftouz h)))))
+
+  (sig without-sign (Fn [Int] Int))
+  (defn without-sign [a] (two-of and-op a (number-of 0x7fffffff)))
+  (sig sine (Fn [Int Bool] Int))
+  (defn sine [a more]
+    (let [turns (into fmul a (float-of 0x3ea2f983)) x (if more (into fadd turns (float-of half-f)) turns) n (one-of fround x)]
+      (two-of xor (one-of sin (into fsub x n)) (two-of shl (one-of ftoin n) (number-of 31)))))
+  ; The angle of (y x). With t = the smaller by the larger one there is a sum of odd powers for it.
+  (sig angle (Fn [Int Int] Int))
+  (defn angle [y x]
+    (let [ay (without-sign y) ax (without-sign x) small-one (into fmin ay ax) large-one (into fmax ay ax)
+          t (held (do (is-zero large-one) (pick true-lanes constant (into fmul small-one (one-of recip large-one)))))
+          z (into fmul t t)
+          sum (fn [s c] (into fadd (into fmul s z) (float-of c)))
+          p (sum (sum (sum (sum (sum (sum (sum (float-of 0x3b295b98) 0xbc75575b) 0x3d2755be) 0xbd966126) 0x3dd84f2a) 0xbe113b17) 0x3e4cb276) 0xbeaaaa2f)
+          r (into fadd t (into fmul (into fmul p z) t))
+          turned (held (do (check fcmp ax ay 2 true-lanes) (let [u (new-register)] (do (move u r) (put fsub u (in-hand (float-of 0x3fc90fdb)) r true-lanes 0) u))))
+          back (let [pi (in-register (float-of 0x40490fdb)) u (new-register)] (do (move u turned) (held (do (check fcmp x (number-of 0) 2 true-lanes) (put fsub u pi turned true-lanes 0) u))))]
+      (two-of or-op back (two-of and-op y (number-of 0x80000000)))))
+  (sig root (Fn [Int] Int))
+  (defn root [a] (one-of recip (one-of rsqrt a)))
+  (sig beside-it (Fn [Int] Int))         ; the root of 1 - a * a
+  (defn beside-it [a] (root (into fsub (float-of one-f) (into fmul a a))))
+
+  (sig count-ones (Fn [Int] Int))
+  (defn count-ones [a]
+    (let [x (two-of sub a (two-of and-op (two-of shr a (number-of 1)) (number-of 0x55555555)))
+          y (two-of Qpu.add (two-of and-op x (number-of 0x33333333)) (two-of and-op (two-of shr x (number-of 2)) (number-of 0x33333333)))
+          z (two-of and-op (two-of Qpu.add y (two-of shr y (number-of 4))) (number-of 0x0f0f0f0f))]
+      (two-of shr (product z (number-of 0x01010101)) (number-of 24))))
+  (sig other-way (Fn [Int] Int))
+  (defn other-way [a]
+    (let [swap (fn [x by mask] (two-of or-op (two-of and-op (two-of shr x (number-of by)) (number-of mask)) (two-of shl (two-of and-op x (number-of mask)) (number-of by))))]
+      (into ror (swap (swap (swap (swap a 1 0x55555555) 2 0x33333333) 4 0x0f0f0f0f) 8 0x00ff00ff) (number-of 16))))
+
+  ; Which member of its group a lane is, along x, y or z, or which group that is.
+  (sig index (Fn [] Int))
+  (defn index [] (two-of shr group-z (number-of (- 32 (index-bits)))))
+  (sig index-bits (Fn [] Int))
+  (defn index-bits [] (let [n (* Shader.size-x (* Shader.size-y Shader.size-z))] (cond (<= n 64) 6 (<= n 128) 7 8)))
+  (sig in-group (Fn [Int] Int))
+  (defn in-group [axis]
+    (let [x Shader.size-x y Shader.size-y
+          by (fn [a n left-over]
+               (let [i 0]
+                 (do (while (< (bit-shift-left 1 i) n) (set! i (+ i 1)))
+                     (cond (= n 1) (if left-over constant a)
+                           (= (bit-shift-left 1 i) n) (if left-over (two-of and-op a (number-of (- n 1))) (two-of shr a (number-of i)))
+                           (divide a (number-of n) left-over)))))]
+      (cond (= axis 0) (if (= x 1) constant (by (index) x true))
+            (= axis 1) (if (= y 1) constant (by (by (index) x false) y true))
+            (if (= Shader.size-z 1) constant (by (index) (* x y) false)))))
+  (sig of-group (Fn [Int] Int))
+  (defn of-group [axis] (cond (= axis 0) (two-of and-op group-xy (number-of 0xffff)) (= axis 1) (two-of shr group-xy (number-of 16)) (two-of and-op group-z (number-of 0xffff))))
+  (sig group-size (Fn [Int] Int))
+  (defn group-size [axis] (cond (= axis 0) Shader.size-x (= axis 1) Shader.size-y Shader.size-z))
+
+  (sig native (Fn [Int] Int))
+  (defn native [v]
+    (let [i (num v)]
+      (cond (and (>= i Gpu.id-x) (<= i Gpu.id-z)) (let [a (- i Gpu.id-x)] (two-of Qpu.add (product (of-group a) (number-of (group-size a))) (in-group a)))
+            (and (>= i Gpu.in-group-x) (<= i Gpu.in-group-z)) (in-group (- i Gpu.in-group-x))
+            (and (>= i Gpu.group-x) (<= i Gpu.group-z)) (of-group (- i Gpu.group-x))
+            (= i Gpu.index-in-group) (index)
+            (and (>= i Gpu.groups-x) (<= i Gpu.groups-z)) (ask groups (- i Gpu.groups-x))
+            (>= i Gpu.id-x) (do (Spaces.refuse "a V3D has only compute shaders here so far") 0)
+            (= i Gpu.count-bits) (count-ones (low (one v)))
+            (= i Gpu.reverse-bits) (other-way (low (one v)))
+            (let [a (low (one v)) b (if (>= (two v) 0) (low (two v)) -1) log-by (fn [x n] (into fmul (one-of log x) (float-of n)))]
+              (cond (= i Gpu.sqrt) (root a) (= i Gpu.inverse-sqrt) (one-of rsqrt a)
+                    (= i Gpu.sin) (sine a false) (= i Gpu.cos) (sine a true) (= i Gpu.tan) (into fmul (sine a false) (one-of recip (sine a true)))
+                    (= i Gpu.asin) (angle a (beside-it a)) (= i Gpu.acos) (angle (beside-it a) a) (= i Gpu.atan) (angle a (float-of one-f)) (= i Gpu.atan2) (angle a b)
+                    (= i Gpu.exp) (one-of exp (into fmul a (float-of 0x3fb8aa3b))) (= i Gpu.exp2) (one-of exp a)
+                    (= i Gpu.log) (log-by a 0x3f317218) (= i Gpu.log2) (one-of log a)
+                    (= i Gpu.pow) (let [p (one-of exp (into fmul (one-of log a) b))] (held (do (is-zero b) (pick true-lanes (float-of one-f) p))))
+                    (= i Gpu.floor) (one-of ffloor a) (= i Gpu.ceil) (one-of fceil a) (= i Gpu.trunc) (one-of ftrunc a) (= i Gpu.round) (one-of fround a)
+                    (= i Gpu.fract) (into fsub a (one-of ffloor a))
+                    (= i Gpu.abs) (without-sign a) (= i Gpu.least) (held (do (check fcmp b a 2 true-lanes) (pick true-lanes b a)))
+                    (= i Gpu.most) (held (do (check fcmp a b 2 true-lanes) (pick true-lanes b a)))
+                    (into fadd (into fmul a b) (low (three v))))))))
+
+  ; ---------------------------------------------------------------- memory
+
+  ; What it does there and with how many bytes, or that it is a whole number of 32 bits as always: then nobody has to say so.
+  (sig how-to (Fn [Int Int] Int))
+  (defn how-to [what form] (bit-or 0xffffff80 (bit-or (bit-shift-left what 3) form)))
+  (def usual 0xffffffff)
+  ; Starts it, for the lanes that are awake. What to write is on its way already.
+  (sig reach (Fn [Int Int] Unit))
+  (defn reach [p how]
+    (do (awake)
+        (if (= how usual)
+          (put mov (- -2 at-memory) p -1 true-lanes 0)
+          (append-one mov (- -2 at-memory-how) p -1 true-lanes 0 a-number how))))
+  (sig in-a-register (Fn [Int] Int))
+  (defn in-a-register [p] (if (is-constant p) (in-register p) p))
+
+  (sig fetch (Fn [Int Int Bool] Int))    ; the low one. The high one is in wide-high, if it wants two
+  (defn fetch [p how pair]
+    (let [a (new-register) b (if pair (new-register) -1) q (in-a-register p)]
+      (do (when (> (+ coming-count (if pair 2 1)) 8) (arrive))
+          (when (= coming-count 0) (hold))
+          (reach q how)
+          (Pointer.set! coming coming-count (cast Int32 a)) (set! coming-count (+ coming-count 1))
+          (when pair (do (Pointer.set! coming coming-count (cast Int32 b)) (set! coming-count (+ coming-count 1))))
+          (set! wide-high b)
+          (when careful (arrive))
+          a)))
+  (sig load (Fn [Int] Unit))             ; gives wide-low and wide-high
+  (defn load [v]
+    (let [n (num v) p (one v)]
+      (if (= (Spaces.target v) Spaces.arguments)
+        (let [i (Spaces.known-offset p) x (ask an-argument (/ i 4))]
+          (do (when (> (+ (mod i 4) n) 4) (when (< n 8) (Spaces.refuse "an argument is not in one place")))
+              (set! wide-low (cond (>= n 4) x (two-of and-op (two-of shr x (number-of (* 8 (mod i 4)))) (number-of (- (bit-shift-left 1 (* 8 n)) 1)))))
+              (set! wide-high (if (and (= n 8) (= (needs-high v) 1)) (ask an-argument (+ (/ i 4) 1)) constant))))
+        (let [pair (and (= n 8) (= (needs-high v) 1)) at (low p)]
+          (if (and pair (not (is-together p)))
+            (let [q (two-of Qpu.add at (number-of 4)) x (fetch at usual false)] (do (set! wide-low x) (set! wide-high (fetch q usual false))))
+            (let [x (fetch at (cond pair (how-to 15 2) (>= n 4) usual (= n 2) (how-to 15 6) (how-to 15 5)) pair)]
+              (do (set! wide-low x) (when (not pair) (set! wide-high constant)))))))))
+  ; Are the 8 bytes at p in one part of 16? If not, a V3D does not get them at once. Only of what this puts in a place itself is that known:
+  ; two numbers of 32 bits that go together have an address that is a multiple of 4.
+  (sig is-together (Fn [Int] Bool))
+  (defn is-together [p]
+    (do (Slots.look-at p) (all-of (or (is Slots.base Op.slot) (is Slots.base Op.symbol)) (= (bit-and Slots.offset 7) 0))))
+  (sig store (Fn [Int] Unit))
+  (defn store [v]
+    (let [n (num v) wide (= n 8) together (and wide (is-together (one v))) p (low (one v)) x (low (two v)) y (if wide (high (two v)) constant)]
+      (do (arrive)
+          (put-there p x (if together y -1) (cond together (how-to 15 2) (>= n 4) usual (= n 2) (how-to 15 6) (how-to 15 5)))
+          (when (and wide (not together)) (put-there (two-of Qpu.add p (number-of 4)) y -1 usual)))))
+  (sig put-there (Fn [Int Int Int Int] Unit))
+  (defn put-there [p x y how]
+    (let [q (in-a-register p) a (in-hand x) b (in-hand y)]
+      (do (hold)
+          (put mov (- -2 to-memory) a -1 0 0)
+          (when (/= b -1) (put mov (- -2 to-memory) b -1 0 0))
+          (reach q how)
+          (let-go)
+          (set! writing true))))
+  (sig atomic (Fn [Int Int] Int))
+  (defn atomic [v i]
+    (let [p (in-a-register (low (nth v 0))) x (in-hand (low (nth v 1))) y (if (= i Gpu.atomic-compare) (in-hand (low (nth v 2))) -1) a (new-register)
+          what (cond (= i Gpu.atomic-add) 0 (= i Gpu.atomic-min) 6 (= i Gpu.atomic-max) 7 (= i Gpu.atomic-least) 4 (= i Gpu.atomic-most) 5 (= i Gpu.atomic-and) 8
+                     (= i Gpu.atomic-or) 9 (= i Gpu.atomic-xor) 10 (= i Gpu.atomic-exchange) 2 3)]
+      (do (arrive)
+          (hold)
+          (put mov (- -2 to-memory) x -1 0 0)
+          (when (>= y 0) (put mov (- -2 to-memory) y -1 0 0))
+          (reach p (how-to what (if (>= y 0) 2 7)))
+          (Pointer.set! coming 0 (cast Int32 a)) (set! coming-count 1)
+          (arrive)
+          a)))
+
+  ; ---------------------------------------------------------------- values
+
+  ; Value v is this now. What lanes that rest still need of it stays as it is for them.
+  (sig keep (Fn [Int Int Int] Unit))
+  (defn keep [v l h]
+    (if (= (stays-behind v) 0)
+      (do (set-low-of! v l) (set-high-of! v h))
+      (let [x (there l) y (if (= (needs-high v) 1) (there h) constant) a (new-register) b (if (is-constant y) y (new-register))]
+        (do (set-low-of! v a) (set-high-of! v b)
+            (let [z (in-hand x)] (do (hold) (awake) (put mov a z -1 true-lanes 0) (when (not (is-constant y)) (put mov b y -1 true-lanes 0)) (let-go)))))))
+
+  (sig shift (Fn [Int] Unit))
+  (defn shift [v]
+    (let [o (op v) a (low (one v)) q (cond (= o Op.shl) shl (= o Op.shr) shr asr) known (is-number (two v)) n (if known (bit-and (num (two v)) 63) 0)]
+      (if (/= (Values.kind v) i64)
+        (do (set! wide-low (two-of q a (if known (number-of (bit-and n 31)) (low (two v))))) (set! wide-high constant))
+        (let [wide (or (/= o Op.shl) (= (needs-high v) 1)) h (if wide (high (one v)) constant) by (if known (number-of (bit-and n 31)) (low (two v)))
+              far (if (= o Op.sar) (two-of asr h (number-of 31)) constant)
+              ; for less than 32: what goes from one half to the other
+              across (cond (and known (= (bit-and n 31) 0)) constant
+                           (not wide) constant
+                           known (if (= o Op.shl) (two-of shr a (number-of (- 32 (bit-and n 31)))) (two-of shl h (number-of (- 32 (bit-and n 31)))))
+                           (= o Op.shl) (two-of shr (two-of shr a (number-of 1)) (two-of xor by (number-of 31)))
+                           (two-of shl (two-of shl h (number-of 1)) (two-of xor by (number-of 31))))]
+          (if (= o Op.shl)
+            (let [l (if (and known (>= n 32)) constant (two-of shl a by)) m (if (and known (>= n 32)) (two-of shl a by) (if wide (two-of or-op (two-of shl h by) across) constant))]
+              (if known
+                (do (set! wide-low l) (set! wide-high m))
+                (let [s (low (two v))]
+                  (do (set! wide-high (if wide (held (do (put and-op -1 s (number-of 32) 0 1) (pick false-lanes l m))) constant))
+                      (set! wide-low (held (do (put and-op -1 s (number-of 32) 0 1) (pick true-lanes l constant))))))))
+            (let [m (two-of q h by) l (if (and known (>= n 32)) m (two-of or-op (two-of shr a by) across))]
+              (if known
+                (do (set! wide-low l) (set! wide-high (if (>= n 32) far m)))
+                (let [s (low (two v))]
+                  (do (set! wide-low (held (do (put and-op -1 s (number-of 32) 0 1) (pick true-lanes l m))))
+                      (set! wide-high (held (do (put and-op -1 s (number-of 32) 0 1) (pick true-lanes m (in-hand far))))))))))))))
+
+  ; Whole numbers of 64 bits. The other ones are of 32.
+  (sig wide-sum (Fn [Int] Unit))
+  (defn wide-sum [v]
+    (let [o (op v) a (one v) b (two v) more (= (needs-high v) 1)]
+      (cond (any-of (= o Op.sdiv) (= o Op.udiv) (= o Op.srem) (= o Op.urem))
+            (let [signed (or (= o Op.sdiv) (= o Op.srem)) left-over (or (= o Op.srem) (= o Op.urem)) s (above a) t (above b)]
+              (cond (all-of (not signed) (= s 0) (= t 0)) (do (set! wide-low (divide (low a) (low b) left-over)) (set! wide-high constant))
+                    (all-of (= s 0) (= t 0)) (do (set! wide-low (divide (low a) (low b) left-over)) (set! wide-high constant))
+                    (do (settle) (divide-wide (low a) (high a) (low b) (high b) signed left-over))))
+            (any-of (= o Op.smax) (= o Op.smin) (= o Op.umax) (= o Op.umin))
+            (let [a0 (low a) a1 (high a) b0 (low b) b1 (high b) less (below (or (= o Op.smax) (= o Op.smin)) a0 a1 b0 b1)
+                  first-one (or (= o Op.smin) (= o Op.umin))
+                  x (held (do (is-zero less) (pick (if first-one false-lanes true-lanes) (in-hand a0) (in-hand b0))))
+                  y (held (do (is-zero less) (pick (if first-one false-lanes true-lanes) (in-hand a1) (in-hand b1))))]
+              (do (set! wide-low x) (set! wide-high y)))
+            (not more)
+            (do (set! wide-low (cond (= o Op.mul) (product (low a) (low b)) (two-of (cond (= o Op.add) Qpu.add (= o Op.sub) sub (= o Op.and-op) and-op (= o Op.or-op) or-op xor) (low a) (low b))))
+                (set! wide-high constant))
+            (= o Op.add) (plus (low a) (high a) (low b) (high b) false)
+            (= o Op.sub) (plus (low a) (high a) (low b) (high b) true)
+            (= o Op.mul)
+            (let [a0 (low a) a1 (high a) b0 (low b) b1 (high b) l (product a0 b0) h (high-product (in-hand a0) (in-hand b0))]
+              (do (set! wide-high (two-of Qpu.add h (two-of Qpu.add (product a0 b1) (product a1 b0)))) (set! wide-low l)))
+            (let [q (cond (= o Op.and-op) and-op (= o Op.or-op) or-op xor)] (do (set! wide-low (two-of q (low a) (low b))) (set! wide-high (two-of q (high a) (high b))))))))
+
+  (sig narrow-sum (Fn [Int] Int))
+  (defn narrow-sum [v]
+    (let [o (op v) a (low (one v)) b (low (two v))]
+      (cond (= o Op.mul) (product a b)
+            (= o Op.udiv) (divide a b false) (= o Op.urem) (divide a b true)
+            (= o Op.sdiv) (divide-signed a b false) (= o Op.srem) (divide-signed a b true)
+            (two-of (cond (= o Op.add) Qpu.add (= o Op.sub) sub (= o Op.and-op) and-op (= o Op.or-op) or-op (= o Op.xor) xor
+                          (= o Op.smax) max (= o Op.smin) min (= o Op.umax) umax umin)
+                    a b))))
+
+  (sig convert (Fn [Int] Unit))
+  (defn convert [v]
+    (let [o (op v) x (one v)]
+      (do (set! wide-high constant)
+          (cond (= o Op.from-signed) (set! wide-low (cond (= (above x) 1) (one-of itof (low x)) (= (above x) 0) (one-of utof (low x))
+                                                          (let [s (two-of asr (high x) (number-of 31))]
+                                                            (do (negate-if (low x) (high x) s)
+                                                                (two-of or-op (from-wide wide-low wide-high) (two-of and-op s (number-of 0x80000000)))))))
+                (= o Op.from-unsigned) (set! wide-low (if (= (above x) 0) (one-of utof (low x)) (from-wide (low x) (high x))))
+                (and (= o Op.to-signed) (/= (Values.kind v) i64)) (set! wide-low (one-of ftoiz (low x)))
+                (and (= o Op.to-unsigned) (/= (Values.kind v) i64)) (set! wide-low (one-of ftouz (low x)))
+                (= o Op.to-signed) (let [f (low x)] (do (to-wide (without-sign f)) (negate-if wide-low wide-high (two-of asr f (number-of 31)))))
+                (= o Op.to-unsigned) (to-wide (low x))
+                (= o Op.bits) (do (set! wide-low (low x)) (set! wide-high (high x)))
+                (= o Op.sign)
+                (let [n (num v)]
+                  (cond (= n 32) (set! wide-low (low x))
+                        (< n 32) (set! wide-low (two-of asr (two-of shl (low x) (number-of (- 32 n))) (number-of (- 32 n))))
+                        (do (set! wide-low (low x)) (set! wide-high (if (= n 64) (high x) (two-of asr (two-of shl (high x) (number-of (- 64 n))) (number-of (- 64 n))))))))
+                (Spaces.refuse "it has a Float64")))))
+
+  (sig make (Fn [Int] Unit))             ; gives wide-low and wide-high
+  (defn make [v]
+    (let [o (op v)]
+      (cond (any-of (= o Op.shl) (= o Op.shr) (= o Op.sar)) (shift v)
+            (and (>= o Op.add) (<= o Op.umin)) (if (= (Values.kind v) i64) (wide-sum v) (do (set! wide-low (narrow-sum v)) (set! wide-high constant)))
+            (= o Op.compare)
+            (do (set! wide-low (if (is-quick v) (let [a (in-hand (low (one v))) b (in-hand (low (two v)))] (held (yes-no (compare-low (low-condition v) a b))))
+                                 (compare-wide (num v) (low (one v)) (high (one v)) (low (two v)) (high (two v)))))
+                (set! wide-high constant))
+            (= o Op.fcompare) (let [a (in-hand (low (one v))) b (in-hand (low (two v)))] (do (set! wide-low (held (yes-no (compare-floats (num v) a b)))) (set! wide-high constant)))
+            (and (>= o Op.fadd) (<= o Op.fdiv))
+            (let [a (low (one v)) b (low (two v))]
+              (do (set! wide-high constant)
+                  (set! wide-low (cond (= o Op.fadd) (into fadd a b) (= o Op.fsub) (into fsub a b) (= o Op.fmul) (into fmul a b) (into fmul a (one-of recip b))))))
+            (= o Op.choose)
+            (let [a (in-hand (low (two v))) b (low (three v)) more (= (needs-high v) 1) c (if more (in-hand (high (two v))) constant) d (if more (high (three v)) constant)]
+              (do (ready (one v))
+                  (set! wide-low (held (let [lanes (lanes-of (one v))] (pick lanes a b))))
+                  (set! wide-high (if (and more (= (above v) 2)) (held (let [lanes (lanes-of (one v))] (pick lanes c d))) constant))))
+            (= o Op.gpu) (do (set! wide-low (native v)) (set! wide-high constant))
+            (= o Op.lanes) (Spaces.refuse "it has a vector of 16 bytes")
+            (convert v))))
+
+  (sig call (Fn [Int] Unit))
+  (defn call [v]
+    (do (when (not (Gpu.is-one (num v))) (do (say "slarp: a shader cannot call ") (Spaces.say-function (num v)) (Spaces.refuse "a function is missing")))
+        (let [i (Gpu.instruction (num v)) r (next v)]
+          (cond (= i Gpu.barrier) (do (settle) (put barrierid (- -2 to-sync) -1 -1 0 0) (plain switch))
+                (and (>= i Gpu.atomic-add) (<= i Gpu.atomic-compare))
+                (let [x (atomic v i)] (while (and (>= r 0) (is r Op.result)) (do (keep r x constant) (set! r (next r)))))
+                (and (>= i Gpu.ray-start) (<= i Gpu.hit-is-front)) (Spaces.refuse "a V3D has nothing for rays")
+                (Spaces.refuse "a V3D has only compute shaders here so far, without textures")))))
+
+  (sig instruction (Fn [Int] Unit))
+  (defn instruction [v]
+    (cond (or (is v Op.phi) (is v Op.result)) ()
+          (or (is v Op.store) (is v Op.store-volatile)) (store v)
+          (is v Op.call) (call v)
+          (is v Op.call-pointer) (Spaces.refuse "it calls a pointer")
+          (and (= (wanted v) 0) (not (is v Op.load-volatile))) ()
+          (all-of (or (is v Op.compare) (is v Op.fcompare)) (= (needs-bool v) 0) (is-quick v)) ()
+          (or (is v Op.load) (is v Op.load-volatile)) (do (load v) (keep v wide-low wide-high))
+          (do (make v) (keep v wide-low wide-high))))
+
+  ; ---------------------------------------------------------------- steps
+
+  ; Lanes that go another way have to be told so. `nest` is what is open here, and each open thing has two numbers: where its `else` or the next
+  ; round is, and where it ends.
+  (def nest 0)
+  (column nest-kind Byte 100000)
+  (column nest-place Int32 100000)       ; where the `else` is, or the start of the loop
+  (column nest-end Int32 100000)
+  (sig more-of (Fn [Int] Int))
+  (defn more-of [i] (number-of (+ 1 (* 2 i))))
+  (sig end-of (Fn [Int] Int))
+  (defn end-of [i] (number-of (+ 2 (* 2 i))))
+  (def gone 0x100ffffffff)
+  (sig rest-until (Fn [Int] Unit))       ; the lanes that are awake go there
+  (defn rest-until [x] (do (settle) (let [y (in-hand x)] (together (awake) (put mov resting y -1 true-lanes 0)))))
+  (sig wake (Fn [Int] Unit))
+  (defn wake [x] (let [y (in-hand x)] (together (put xor -1 resting y 0 1) (put mov resting (number-of 0) -1 true-lanes 0))))
+  (sig jump-if-none (Fn [Int] Unit))
+  (defn jump-if-none [l] (do (hold) (awake) (jump-to 7 l) (let-go)))
+
+  (sig enter (Fn [Int] Unit))
+  (defn enter [k] (do (check-function nest 100000) (set-nest-kind! nest k) (set-nest-place! nest (new-place)) (set-nest-end! nest (new-place)) (set! nest (+ nest 1))))
+  ; The flags are there: these lanes go on, and the other ones that are awake go to the `else`.
+  (sig start-if (Fn [Int Int] Unit))
+  (defn start-if [lanes x]
+    (do (put mov -1 resting -1 0 (if (= lanes true-lanes) 6 4))   ; awake, and not one of them
+        (put mov resting x -1 true-lanes 0)))
+  (sig out-of (Fn [Bool] Unit))
+  (defn out-of [on]
+    (let [i (- nest 1)]
+      (do (while (or (= (nest-kind i) an-if) (and on (= (nest-kind i) a-once))) (set! i (- i 1)))
+          (rest-until (if on (more-of i) (end-of i))))))
+
+  (column moving-low Int 200000)
+  (column moving-high Int 200000)
+  (sig phi-moves (Fn [Int Int] Unit))
+  (defn phi-moves [b to]
+    (let [n 0 v (top to) going (fn [v] (let [x (nth v (from-block v b))] (and (> (wanted v) 0) (/= x v)))) clash false]
+      (do (while (and (>= v 0) (is v Op.phi))
+            (do (when (going v)
+                  (let [x (nth v (from-block v b))]
+                    (do (set-moving-low! n (low x)) (set-moving-high! n (if (= (needs-high v) 1) (high x) constant)) (set! n (+ n 1)))))
+                (set! v (next v))))
+          (set! v (top to))
+          (while (and (>= v 0) (is v Op.phi))      ; does one of them need what another one has now?
+            (do (let [i 0] (while (< i n) (do (when (and (going v) (any-of (= (moving-low i) (low-of v)) (= (moving-low i) (high-of v)) (= (moving-high i) (low-of v)) (= (moving-high i) (high-of v)))) (set! clash true)) (set! i (+ i 1)))))
+                (set! v (next v))))
+          (let [i 0]
+            (while (< i n)
+              (do (let [l (there (moving-low i)) h (there (moving-high i)) copy (fn [x] (if (and clash (is-register x)) (one-of mov x) (in-hand x)))]
+                    (do (set-moving-low! i (copy l)) (set-moving-high! i (copy h))))
+                  (set! i (+ i 1)))))
+          (when (> n 0)
+            (do (arrive)
+                (hold)
+                (awake)
+                (set! v (top to)) (set! n 0)
+                (while (and (>= v 0) (is v Op.phi))
+                  (do (when (going v)
+                        (do (when (all-of (> n 0) (= (mod n 8) 0)) (do (let-go) (hold) (awake))) ; all that is together has a register at the same time
+                            (put mov (low-of v) (moving-low n) -1 true-lanes 0)
+                            (when (all-of (= (needs-high v) 1) (is-register (high-of v))) (put mov (high-of v) (moving-high n) -1 true-lanes 0))
+                            (set! n (+ n 1))))
+                      (set! v (next v))))
+                (let-go))))))
+
+  (sig body (Fn [] Unit))
+  (defn body []
+    (let [i 0]
+      (while (< i steps)
+        (let [s (step i) x (Structure.about i) n (- nest 1)]
+          (do (cond (= s one-value) (instruction x)
+                    (= s moves) (phi-moves x (more i))
+                    (= s an-if)
+                    (do (ready x) (settle)
+                        (enter an-if)
+                        (let [y (in-hand (more-of (- nest 1)))] (do (hold) (start-if (lanes-of x) y) (let-go)))
+                        (jump-if-none (nest-place (- nest 1))))
+                    (= s an-else)
+                    (do (rest-until (end-of n)) (mark (nest-place n)) (set-nest-place! n -1) (wake (more-of n)) (jump-if-none (nest-end n)))
+                    (= s end-if)
+                    (do (settle)
+                        (when (>= (nest-place n) 0) (do (mark (nest-place n)) (wake (more-of n))))
+                        (mark (nest-end n)) (wake (end-of n))
+                        (set! nest n))
+                    (= s a-loop) (do (settle) (enter a-loop) (mark (nest-place (- nest 1))))
+                    (= s end-loop) (do (settle) (wake (more-of n)) (hold) (awake) (jump-to 6 (nest-place n)) (let-go) (wake (end-of n)) (set! nest n))
+                    (= s a-once) (enter a-once)
+                    (= s end-once) (do (settle) (wake (end-of n)) (set! nest n))
+                    (= s a-break) (out-of false)
+                    (= s a-continue) (out-of true)
+                    (= s set-way) (let [y (in-hand (number-of (+ x 1)))] (do (hold) (awake) (put mov way y -1 true-lanes 0) (let-go)))
+                    (= s if-way)
+                    (do (settle)
+                        (enter an-if)
+                        (let [y (in-hand (more-of (- nest 1))) z (in-hand (number-of (+ x 1)))] (do (hold) (put xor -1 way z 0 1) (start-if true-lanes y) (let-go)))
+                        (jump-if-none (nest-place (- nest 1)))
+                        (hold) (awake) (put mov way (number-of 0) -1 true-lanes 0) (let-go))
+                    (= s Structure.the-end) (rest-until gone)
+                    ())
+              (set! i (+ i 1)))))))
+
+  ; ---------------------------------------------------------------- all of it
+
+  (sig begin (Fn [] Unit))
+  (defn begin []
+    (let [i 0]
+      (do (set! Machine.start 0) (set! length 0) (set! registers 0) (set! places 0) (set! tight 0) (set! spilled 0) (set! nest 0) (set! coming-count 0) (set! writing false)
+          (while (< i most-instructions) (do (set-slot-of! i -1) (set-stays! i 0) (set-stand-in-at! i 0) (set! i (+ i 1))))
+          (set! part 0)
+          (new-register) (new-register)
+          (set-stays! 0 1) (set-stays! 1 1)
+          (set! resting (new-register)) (set-stays! resting 1)
+          (hold)                                 ; a lane that the program gave no work rests for ever
+          (move resting (number-of 0))
+          (put msf -1 -1 -1 0 1)
+          (put mov resting gone -1 true-lanes 0)
+          (let-go)
+          ; What is on the way to this address cannot go to memory itself.
+          (when (or careful (> Spaces.frame-words 0))
+            (let [own (two-of Qpu.add (ask scratch 0) (product (one-of-none tidx) (ask scratch-size 0))) lane (one-of-none eidx)]
+              (do (when careful (set! scratch-base (two-of Qpu.add (two-of Qpu.add own (two-of shl lane (number-of 2))) (number-of (* 64 Spaces.frame-words)))))
+                  (set! frame-base (two-of Qpu.add own (product lane (number-of (* 4 Spaces.frame-words))))))))
+          (when careful (let [x 0] (while (< x registers) (do (set-stays! x 1) (set! x (+ x 1))))))
+          (set! way (new-register))
+          (move way (number-of 0))
+          (when (> Spaces.shared-words 0)
+            (set! shared-base (two-of Qpu.add (ask shared 0)
+                                          (product (two-of and-op (two-of shr group-z (number-of 16)) (number-of (- (bit-shift-left 1 (- 16 (index-bits))) 1))) (ask shared-size 0)))))
+          (each (fn [v b] (when (and (is v Op.phi) (> (wanted v) 0))
+            (do (set-low-of! v (new-register)) (set-high-of! v (if (and (= (needs-high v) 1) (= (above v) 2)) (new-register) constant)))))))))
+  (sig one-of-none (Fn [Int] Int))
+  (defn one-of-none [o] (into o -1 -1))
+
+  (sig function (Fn [] Unit))
+  (defn function []
+    (do (when (/= Spaces.stage Spaces.compute) (Spaces.refuse "a V3D has only compute shaders here so far"))
+        (when (> (* Shader.size-x (* Shader.size-y Shader.size-z)) 256) (Spaces.refuse "a group on a V3D has at most 256 members"))
+        (find-high)
+        (find-uses)
+        (set! careful false)
+        (once)
+        (when (not (allocate))
+          (do (set! careful true) (once)
+              (let [rounds 0]
+                (while (not (allocate)) (do (set! rounds (+ rounds 1)) (check-function rounds 100) (rewrite))))))
+        (arrange)
+        (write (* 64 (+ Spaces.frame-words spilled)) (* 4 Spaces.shared-words))))
+  (sig once (Fn [] Unit))
+  (defn once []
+    (do (begin)
+        (body)
+        (settle)
+        (plain last-switch)
+        (plain Qpu.the-end))))
