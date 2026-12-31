@@ -89,6 +89,9 @@ The tests are programs in `tests/`, and what they check is mostly data.
   in `tests/assembler-x64.txt`, with its bytes.
 - The contents of the file of a shared library: `tests/libraries.slarp`, which reads the one for each system. `tests/outside.slarp` loads the one for this system.
 - An example in `docs/` with `asm` in it: start it with `; on aarch64` or `; on x86-64`, and give one for each. Only the one for this processor runs.
+- Something in `std/threads.slarp`: a small program with two or three threads in `tests/orders/runs.slarp`, that `tests/orders.slarp` runs in every
+  order of its steps, and a way to break the library in `all-broken` of that file, that the program has to notice. `./slarp tests/orders.slarp loud WORD`
+  runs one, and says what each thread did if something is wrong. What it does with real threads goes in `tests/threads.slarp` or `tests/lanes.slarp`.
 - Something about SlarpOS: a session in `slarpos/tests/`, exactly as you would see it. The top of `slarpos/test.slarp` says how.
 
 A new checker rule also needs an entry in `tests/mutants.md` that removes the rule. If the model covers that part of the language, change `check` in
