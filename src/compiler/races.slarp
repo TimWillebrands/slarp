@@ -10,10 +10,10 @@
   (use Tables Output Source Diagnostics Broken Nodes Types Infer.Terms Expand.State Gen.Ownership Gen.Drops Gen.Closures
        Gen.Helpers Gen.Instances Gen.Reach Facts Ask)
   (private is-library find-place place-node emit-spot check-own check-crossing check-given-back die-crossing die-parts die-raw die-gives die-waits die-result fix-declare
-           lent-bits its-own not-inside to-read culprit-given intern-list is-new max-lists list-count list-at list-size list-deep max-items item-count items max-slots slot-of pile pile-count push
+           lent-bits its-own not-inside to-read not-given given-code culprit-given intern-list is-new max-lists list-count list-at list-size list-deep max-items item-count items max-slots slot-of pile pile-count push
            same-list item max-deep max-frames depth frame-event frame-visit frame-goes frame-caps
            now-visit now-body now-shared now-tangled now-flags in-lane is-apart in-interrupt later nobody
-           max-makers maker-count maker-code maker-next type-maker is-believed is-named named-inst made-at add-maker global-set find-makers
+           max-makers maker-count maker-code maker-next type-maker is-believed is-named named-inst made-at add-maker global-set type-out find-makers find-set-by-address
            resolve resolve-lambda captures-of all-shared shared-of touch apart-by-field inputs-of meets tangle-of
            enter enter-lambda enter-any call-list call-function drop-seen drop-walk drop-in
            use-declared run-given is-given check-parts check-alloc cross-walk cross-seen cross-name find-uncrossed captures-uncrossed uncrossed
@@ -117,6 +117,7 @@
   (def named-inst (static Bool 20000))
   (def made-at (static Int 60000))     ; by lambda-name: the event
   (def global-set (static Int 20000))  ; by symbol: where that is set, or 0
+  (def type-out (static Bool 10000))   ; a raw pointer or a C function gets hold of one of these, by its reference
 
   (sig add-maker (Fn [Int Int] Unit))
   (defn add-maker [code t]
@@ -148,7 +149,19 @@
                     (when (not (Pointer.get named-inst b))
                       (do (Pointer.set! named-inst b true) (add-maker (+ (* 4 b) is-instance) (Pointer.get inst-type b))))
                     (= k ev-set) (when (= (Pointer.get global-set a) 0) (Pointer.set! global-set a (Pointer.get event-node e)))
+                    (= k ev-out) (Pointer.set! type-out a true)
                     ())
+              (set! e (+ e 1)))))))
+
+  ; A def of which the address is taken counts as set there, if a raw pointer or C gets hold of such a thing anywhere.
+  (sig find-set-by-address (Fn [] Unit))
+  (defn find-set-by-address []
+    (let [e 0]
+      (while (< e event-count)
+        (let [a (Pointer.get event-a e)]
+          (do (when (and (= (Pointer.get event-kind e) ev-read) (= (Pointer.get event-b e) 1))
+                (when (and (Pointer.get type-out (Pointer.get sym-type a)) (= (Pointer.get global-set a) 0))
+                  (Pointer.set! global-set a (Pointer.get event-node e))))
               (set! e (+ e 1)))))))
 
   ; ---------------------------------------------------------- which function a value is
@@ -251,11 +264,12 @@
   (def its-own 0)
   (def not-inside 1) ; it can write to them, but not to what is in there
   (def to-read 2)
+  (def not-given 3)  ; nobody called it yet: this only looks at a fn where it is made, and its call will say what goes in
   (sig lent-bits (Fn [Int Int Int] Int))
   (defn lent-bits [lent n at]
     (let [i 0 set 0]
       (do (while (< i n)
-            (do (when (/= lent its-own) (set! set (bit-or set (input-bit (+ at i) at-inside))))
+            (do (when (or (= lent not-inside) (= lent to-read)) (set! set (bit-or set (input-bit (+ at i) at-inside))))
                 (when (= lent to-read) (set! set (bit-or set (input-bit (+ at i) at-target))))
                 (set! i (+ i 1))))
           set)))
@@ -264,6 +278,14 @@
 
   (sig is-given (Fn [Int] Bool))
   (defn is-given [t] (or (= (ty-kind t) ty-fn) (and (is-ref t) (= (ty-kind (ty-arg t)) ty-fn))))
+
+  ; Which function comes in, for input i of a call with values from `first` on. If trusted code calls, it can be any of that type:
+  ; one that was in a list, or in a lock.
+  (sig given-code (Fn [Int Int Int] Int))
+  (defn given-code [first i lent]
+    (cond (= first later) (if (= lent not-given) later nobody)
+          (is-given (Pointer.get goes-type (+ first i))) (resolve (Pointer.get goes-code (+ first i)))
+          nobody))
 
   ; What is on the pile from `base` on is a visit, by event e. The first input that comes from there is number `caps`, and
   ; got what is at `goes`.
@@ -303,7 +325,7 @@
             (while (< i caps) (do (push (item l (+ i 3))) (set! i (+ i 1))))
             (set! i 0)
             (while (< i params)
-              (let [c (cond (= first later) later (is-given (Pointer.get goes-type (+ first i))) (resolve (Pointer.get goes-code (+ first i))) nobody)]
+              (let [c (given-code first i lent)]
                 (do (push c) (set! i (+ i 1)))))
             (enter base e (if (= first later) later (- first caps)) caps)))))
 
@@ -346,7 +368,7 @@
                 (push (if (= first later) 0 (tangle-of first n 0)))
                 (push flags)
                 (while (< i (Pointer.get body-inputs b))
-                  (let [c (cond (= first later) later (is-given (Pointer.get goes-type (+ first i))) (resolve (Pointer.get goes-code (+ first i))) nobody)]
+                  (let [c (given-code first i lent)]
                     (do (push c) (set! i (+ i 1)))))
                 (enter base e first 0)))))
 
@@ -491,7 +513,7 @@
             (= k ev-value)
             (let [f (Pointer.get goes-type first) t (if (is-ref f) (ty-arg f) f)]
               (call-list (resolve (Pointer.get goes-code first)) t e (+ first 1) (- n 1) its-own now-flags))
-            (= k ev-made) (enter-lambda (resolve (+ (* 4 a) is-lambda)) e later 0 its-own now-flags)
+            (= k ev-made) (enter-lambda (resolve (+ (* 4 a) is-lambda)) e later 0 not-given now-flags)
             ())))
 
   (sig walk-body (Fn [Int] Unit))
@@ -528,6 +550,7 @@
       (let [b 1]
         (do (Pointer.set! body-event body-count event-count)
             (find-makers)
+            (find-set-by-address)
             (while (< b body-count)
               (let [s (Pointer.get body-sym b) how (if (< s 0) 0 (Pointer.get ns-concurrent s))]
                 (do (when (/= (bit-and how (+ as-entry as-interrupt)) 0)

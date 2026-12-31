@@ -6441,3 +6441,59 @@ Also without inference.
 -(when (and (= written -1) (and (is-pointing t) (not (is-given t))))
 +(when (and true (and (is-pointing t) (not (is-given t))))
 ```
+
+## race: trusted code can give any fn
+
+```diff
+-(if (= lent not-given) later nobody)
++later
+```
+
+## race: a fn is looked at where it is made, too
+
+```diff
+-(enter-lambda (resolve (+ (* 4 a) is-lambda)) e later 0 not-given now-flags)
++(enter-lambda (resolve (+ (* 4 a) is-lambda)) e later 0 its-own now-flags)
+```
+
+## race: a pointer to a def can set it
+
+```diff
+-(do (note-out n r) (reach-as v r)
++(do (reach-as v r)
+```
+
+## race: C can set a def
+
+```diff
+-(while (< k arg-count) (do (note-out n (Pointer.get arg-val k)) (set! k (+ k 1))))
++()
+```
+
+## race: a pointer to a local sets no def
+
+```diff
+-(when (and noting (and (is-ref (type-of r)) (/= (Pointer.get val-reach r) 0)))
++(when (and noting (is-ref (type-of r)))
+```
+
+## race: a def that nobody points to is not set
+
+```diff
+-(when (and (Pointer.get type-out (Pointer.get sym-type a)) (= (Pointer.get global-set a) 0))
++(when (= (Pointer.get global-set a) 0)
+```
+
+## race: an atomic writes too
+
+```diff
+-(when (writes (operation m)) (note-write n p))
++()
+```
+
+## race: an atomic load writes nothing
+
+```diff
+-(when (writes (operation m)) (note-write n p))
++(note-write n p)
+```

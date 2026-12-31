@@ -7921,6 +7921,14 @@ atomic. [Lanes](../docs/concurrency.md) only read what they share.
 | `(let [f (if (= (Array.length xs) 0) (fn [i] (print-int i)) (fn [i] ()))] (Lanes.each 3 f))` | accepted |
 | `(Lanes.each 3 (fn [i] (lend xs)))` | `data race: xs is shared, and written here` |
 | `(lend xs)` | accepted |
+| `(do (Lanes.map &[tick tick] (fn [f] (let [g @f] (do (g) 1)))) ())` | `data race: count is shared by the whole program, and written here` |
+| `(do (Lanes.map &[now now] (fn [f] (let [g @f] (g)))) ())` | accepted |
+| `(let [f (fn [] (Array.aset! xs 0 1))] (do (Lanes.map &[f] (fn [h] (let [g @h] (do (g) 1)))) ()))` | `data race: xs is shared, and written here` |
+| `(let [f (fn [] (Array.length xs))] (do (Lanes.map &[f] (fn [h] (let [g @h] (g)))) ()))` | accepted |
+| `(let [f (fn [] (Array.length xs))] (do (Lanes.map &[f] (fn [h] (let [g @h] (Thread.join (Thread.spawn g))))) ()))` | `cannot go to another thread: (Ref (Array Int))` |
+| `(let [n 5 f (fn [] n)] (do (Lanes.map &[f] (fn [h] (let [g @h] (Thread.join (Thread.spawn g))))) ()))` | accepted |
+| `(do (Array.each &[tick] (fn [f] (let [g @f] (g)))) (Lanes.each 3 (fn [i] (let [run (fn [g] (g))] (run (fn [] ()))))))` | accepted |
+| `(do (Array.each &[tick] (fn [f] (let [g @f] (g)))) (Lanes.each 3 (fn [i] (let [run (fn [g] (g))] (run tick)))))` | `data race: count is shared by the whole program, and written here` |
 
 What a function can reach is known by where a pointer came from: a parameter, a capture, the memory of the program, or the function itself.
 
@@ -7949,8 +7957,8 @@ What a function can reach is known by where a pointer came from: a parameter, a 
 | `(Lanes.each 3 (fn [i] (let [own [0] mine [1] xs (if (= i 0) &own &mine)] (Array.aset! xs 0 i))))` | accepted |
 | `(Lanes.each 3 (fn [i] (let [c (Cell.init 0 0)] (do (c-fill i (Pointer.at Byte (Pointer.address (Pointer.to &c)))) ()))))` | accepted |
 | `(Lanes.each 3 (fn [i] (do (c-fill i line) ())))` | `data race: others can use this memory, and it is written here` |
-| `(Lanes.each 3 (fn [i] (Pointer.store-relaxed! room i)))` | accepted |
-| `(Lanes.each 3 (fn [i] (do (Pointer.add-relaxed! room i) ())))` | accepted |
+| `(Lanes.each 3 (fn [i] (Pointer.store-relaxed! room i)))` | `data race: others can use this memory, and it is written here` |
+| `(Lanes.each 3 (fn [i] (do (Pointer.add-relaxed! room i) ())))` | `data race: others can use this memory, and it is written here` |
 | `(Lanes.each 3 (fn [i] (let [n 0 p (Pointer.to &n)] (while (= (Pointer.get p 0) 0) (do (Pointer.set! p 0 1) (set! p room))))))` | `data race: others can use this memory, and it is written here` |
 | `(Lanes.each 3 (fn [i] (let [n 0 m 1 p (Pointer.to &n)] (while (= (Pointer.get p 0) 0) (do (Pointer.set! p 0 1) (set! p (Pointer.to &m)))))))` | accepted |
 | `(Lanes.each 3 (fn [i] (let [p (the (Ptr Int) (Raw.new 1))] (do (Pointer.set! p 0 i) (Raw.free p)))))` | accepted |
@@ -7959,6 +7967,9 @@ What a function can reach is known by where a pointer came from: a parameter, a 
 | `(Lanes.each 3 (fn [i] (let [p (the (Ptr (Ptr Int)) (Raw.new 1))] (do (Pointer.set! p 0 room) (print-int (Pointer.get (Pointer.get p 0) 0))))))` | accepted |
 | `(Lanes.each 3 (fn [i] (let [n 0] (do (c-copy (Pointer.to &n) room) ()))))` | accepted |
 | `(Lanes.each 3 (fn [i] (let [n 0] (do (c-copy room (Pointer.to &n)) ()))))` | `data race: others can use this memory, and it is written here` |
+| `(Lanes.each 3 (fn [i] (do (Pointer.add-seq! room i) ())))` | `data race: others can use this memory, and it is written here` |
+| `(Lanes.each 3 (fn [i] (do (Pointer.load-relaxed room) ())))` | accepted |
+| `(Lanes.each 3 (fn [i] (let [n 0] (Pointer.store-relaxed! (Pointer.to &n) i))))` | accepted |
 
 What is split is for the lane that gets it, so nothing else that goes in may lead there. Two fields of one struct are two places.
 
@@ -8019,7 +8030,7 @@ A thread lives on, so it gets what is moved to it, and nothing that others can s
 ```clojure
 (include "std.slarp") (include "threads.slarp")
 (deftype File [fd Int]) (defn close [f] (print-int @(File.fd f))) (implement drop File close) (deftype Sent [fd Int]) (defn end [f] (print-int @(Sent.fd f))) (implement drop Sent end) (concurrent Sent) (deftype Raw-box [p (Ptr Int)]) (deftype Link [word (Ptr Byte)]) (concurrent Link)
-(deftype Mine [lock (Lock.Lock Int) xs (Array Int)]) (deftype Noisy [n Int]) (def count 0) (def fixed 5) (def table (static Int 8)) (sig go (Fn [(Ref (Array Int))] Int)) (defn tick [] (set! count (+ count 1))) (defn hush [f] (tick)) (implement drop Noisy hush) (defn go [xs] (do ___ 0))
+(deftype Mine [lock (Lock.Lock Int) xs (Array Int)]) (deftype Noisy [n Int]) (def count 0) (def fixed 5) (register c-take (Fn [(Ref Int)] Unit) "take") (defn at-least [r] (Int.max @r 1)) (def table (static Int 8)) (sig go (Fn [(Ref (Array Int))] Int)) (defn tick [] (set! count (+ count 1))) (defn hush [f] (tick)) (implement drop Noisy hush) (defn go [xs] (do ___ 0))
 (defn main [] (go &[1 2 3]))
 ```
 
@@ -8076,6 +8087,11 @@ A thread lives on, so it gets what is moved to it, and nothing that others can s
 | `(Lanes.each 3 (fn [i] (let [f (File.init i) g (fn [] @(File.fd &f))] (print-int (g)))))` | accepted |
 | `(let [lock (Lock.new 1) c &lock] (Lanes.each 3 (fn [i] (let [mine (Mine.init (Lock.share c) [1])] (print-int (Thread.join (Thread.spawn (fn [] (do (Array.aset! (Mine.xs &mine) 0 1) 1)))))))))` | accepted |
 | `(let [lock (Lock.new 1) c &lock] (Lanes.each 3 (fn [i] (let [mine (Mine.init (Lock.share c) [1])] (Lock.with! (Mine.lock &mine) (fn [n] ()))))))` | accepted |
+| `(do (Pointer.set! (Pointer.to &fixed) 0 1) (Thread.join (Thread.spawn (fn [] fixed))) ())` | `data race: fixed is shared by the whole program, and read here` |
+| `(do (at-least &fixed) (Thread.join (Thread.spawn (fn [] fixed))) ())` | accepted |
+| `(do (at-least &fixed) (let [n 1] (Pointer.set! (Pointer.to &n) 0 1)) (Thread.join (Thread.spawn (fn [] fixed))) ())` | accepted |
+| `(do (c-take &fixed) (Thread.join (Thread.spawn (fn [] fixed))) ())` | `data race: fixed is shared by the whole program, and read here` |
+| `(do (c-take &1) (Thread.join (Thread.spawn (fn [] fixed))) ())` | accepted |
 
 The compiler believes what trusted code says of its own functions with `concurrent`, except for the entries, which it checks.
 
@@ -8320,11 +8336,10 @@ An interrupt comes in the middle of anything, also of a lock that someone has.
 ```
 
 ```text
-x.slarp:4: error: an interrupt cannot wait: c-write
-  in: (println "tick")
-  at std/core.slarp:58: (c-write fd (Pointer.add ...) (- ...)), in write-bytes
+x.slarp:5: error: data race: others can use this memory, and it is written here
+  in: (Pointer.add-relaxed! ticks 1)
   an interrupt can call tick, as it says itself
-  fix: put what is to be done in a Ring or an AtomicInt, and do it elsewhere
+  fix: give each thread memory of its own, or say (concurrent NAME) of the function if it takes care of this
 ```
 
 The compiler does not know a function of C, or what an instruction does.
