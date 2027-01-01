@@ -76,7 +76,7 @@ shows without that. So the entries that say "Also without inference." get this c
 ## branch swap
 
 ```diff
--              (Pointer.set! env-moved i saved)
+-(Pointer.set! env-moved i          saved)
 ```
 
 ## branch merge
@@ -96,7 +96,7 @@ shows without that. So the entries that say "Also without inference." get this c
 
 ```diff
 -(do (emit-store (emit-zero t) slot)
--                      (Pointer.set! env-moved e true)
+-                      (Pointer.set! env-moved e    true)
 +(do (Pointer.set! env-moved e true)
 ```
 
@@ -202,7 +202,7 @@ shows without that. So the entries that say "Also without inference." get this c
 ## while: slots once
 
 ```diff
--                (set! out-len out-mark)
+-(set! out-len      out-mark)
 ```
 
 ## set!: drop old
@@ -339,14 +339,14 @@ Also without inference.
 ## set-field: pending
 
 ```diff
--v (push-arg (gen-as a t n) a)
+-v    (push-arg (gen-as a t n) a)
 +v (gen-as a t n)
 ```
 
 ## match: field borrows
 
 ```diff
--                        (absorb-value v r)
+-(absorb-value v r)
 ```
 
 ## nth: result borrows
@@ -359,7 +359,7 @@ Also without inference.
 ## nth: pending array
 
 ```diff
--r (push-arg (gen-array-ref n a) a)
+-r    (push-arg (gen-array-ref n a) a)
 -          i
 +r (gen-array-ref n a)
 +          i
@@ -418,7 +418,7 @@ Also without inference.
 ## set-field!: pending
 
 ```diff
--r (push-arg (gen-as a (make-type ty-ref t) n) a)
+-r    (push-arg (gen-as a (make-type ty-ref t) n) a)
 +r (gen-as a (make-type ty-ref t) n)
 ```
 
@@ -1728,7 +1728,7 @@ Also without inference.
 ## macro: defndynamic sees its own
 
 ```diff
--              (set! dy-base saved-count)
+-(set! dy-base     saved-count)
 ```
 
 ## macro: division by zero
@@ -1995,7 +1995,7 @@ Also without inference.
 ## names: where the maker defined it
 
 ```diff
--                  (set! at (Pointer.get node-ctx form))
+-(set! at   (Pointer.get node-ctx form))
 ```
 
 ## names: a function that is called has its own maker
@@ -2121,9 +2121,9 @@ Also without inference.
 ## defmodule: has a name
 
 ```diff
--      (do (when (/= (kind name) k-sym) (die (line-of f) "bad top-level form"))
--          (let [q (ns-qualify c
-+      (do
+-(do (when (/= (kind name) k-sym) (die (line-of f) "bad top-level form"))
+-          (let [q     (ns-qualify c
++(do
 +          (let [q (ns-qualify c
 ```
 
@@ -2341,9 +2341,9 @@ Also without inference.
 ## macro: a decimal without its suffix
 
 ```diff
--                (when (not (and (= (Pointer.get node-type v) t-f64)
--                                (dy-is-decimal (value v) (Pointer.get node-len v))))
-+                (when true
+-(when (not (and (= (Pointer.get node-type v) t-f64)
+-                                    (dy-is-decimal (value v) (Pointer.get node-len v))))
++(when true
 ```
 
 ## names: a form keeps its name
@@ -2944,15 +2944,15 @@ Also without inference.
 ## drop function: match does not take apart
 
 ```diff
--                        (when (and (managed ft) (has-drop t))
-+                        (when false
+-(when (and (managed ft) (has-drop t))
++(when false
 ```
 
 ## drop function: match may copy what is plain
 
 ```diff
--                        (when (and (managed ft) (has-drop t))
-+                        (when (has-drop t)
+-(when (and (managed ft) (has-drop t))
++(when (has-drop t)
 ```
 
 ## drop function: not to C
@@ -3007,13 +3007,13 @@ Also without inference.
 ## kept: the second branch starts again
 
 ```diff
--              (Pointer.set! env-kept i kept)
+-(Pointer.set! env-kept i           kept)
 ```
 
 ## kept: not after set!
 
 ```diff
--                    (Pointer.set! env-kept e false)
+-(Pointer.set! env-kept e  false)
 ```
 
 ## kept: the next round of a loop
@@ -3257,7 +3257,7 @@ Also without inference.
 
 ```diff
 -(or (or (sym-is s "Pointer.get") (sym-is s "Pointer.set!"))
--                (or (sym-is
+-                    (or (sym-is
 +(or (sym-is s "Pointer.set!")
 +                (or (sym-is
 ```
@@ -3266,7 +3266,7 @@ Also without inference.
 
 ```diff
 -(or (or (sym-is s "Pointer.get") (sym-is s "Pointer.set!"))
--                (or (sym-is
+-                    (or (sym-is
 +(or (sym-is s "Pointer.get")
 +                (or (sym-is
 ```
@@ -3584,7 +3584,7 @@ Also without inference.
 ## safe: no look from inside trusted code
 
 ```diff
--c (if (and (Pointer.get node-safe n) (not (Pointer.get ctx-safe (ctx-at n)))) 0 (ctx-at n))
+-c   (if (and (Pointer.get node-safe n) (not (Pointer.get ctx-safe (ctx-at n)))) 0 (ctx-at n))
 +c (ctx-at n)
 ```
 
@@ -3633,7 +3633,7 @@ Also without inference.
 ## safe: a macro with a part of it
 
 ```diff
--(Pointer.set! node-safe f (any-safe f))
+-(Pointer.set! node-safe f  (any-safe f))
 +()
 ```
 
@@ -4117,7 +4117,7 @@ Also without inference.
 
 ```diff
 -(or (/= (kind (next (next (value (Pointer.get ns-typeform t))))) k-arr)
--             (sym-is (ns-word r) "init"))
+-                 (sym-is (ns-word r) "init"))
 +true
 ```
 
@@ -4125,7 +4125,7 @@ Also without inference.
 
 ```diff
 -(or (/= (kind (next (next (value (Pointer.get ns-typeform t))))) k-arr)
--             (sym-is (ns-word r) "init"))
+-                 (sym-is (ns-word r) "init"))
 +(sym-is (ns-word r) "init")
 ```
 
@@ -4852,19 +4852,15 @@ Also without inference.
 ## blame: the form of a copied closure
 
 ```diff
--(set! at-form (Pointer.get copy-form t))
--
+-(set! at-form  (Pointer.get copy-form t))
 +()
-+
 ```
 
 ## blame: the line of a copied closure
 
 ```diff
--(set! at-line (Pointer.get copy-line t))
--
+-(set! at-line  (Pointer.get copy-line t))
 +()
-+
 ```
 
 ## blame: the type of a drop function
@@ -4942,9 +4938,9 @@ Also without inference.
 ## more errors: one that ends it before the functions
 
 ```diff
--                          looking ends
--                          ends-apart
-+                          ends
+-looking ends
+-                        ends-apart
++ends
 ```
 
 ## more errors: while functions are looked at
@@ -5244,7 +5240,7 @@ Also without inference.
 ## brackets: a bracket that closes a module
 
 ```diff
--(set! one-line (or module (closes (Pointer.get src at))))
+-(set! one-line     (or module (closes (Pointer.get src at))))
 +(set! one-line module)
 ```
 
@@ -5704,7 +5700,7 @@ Also without inference.
 
 ```diff
 -(cond (not (by-hand n)) ()
--        (and (< (Pointer.get variant-fields i) 27)
+-            (and (< (Pointer.get variant-fields i) 27)
 +(cond false ()
 +        (and (< (Pointer.get variant-fields i) 27)
 ```
@@ -6035,7 +6031,8 @@ Also without inference.
 ## operators: one that reaches outside needs an offer
 
 ```diff
--(when (and Source.safe-code (reaches-outside s)) (die-sym (line-of f) "safe code can use this operator, so its function needs an offer" s))
+-(when (and Source.safe-code (reaches-outside s))
+-                (die-sym (line-of f) "safe code can use this operator, so its function needs an offer" s))
 +()
 ```
 
@@ -6198,7 +6195,8 @@ Also without inference.
 ## shaders: a group is for a compute shader
 
 ```diff
--(when (not compute-shader) (do (forbid at
+-(when (not compute-shader)
+-                                      (do (forbid at
 +(when false (do (forbid at
 ```
 
@@ -6341,7 +6339,8 @@ Also without inference.
 ## on-gpu: what is its own is a static
 
 ```diff
--(when (and (is-own f) (/= (Pointer.get sym-kind s) g-static)) (die-sym (line-of f) "each call of a shader can only have its own static" s))
+-(when (and (is-own f) (/= (Pointer.get sym-kind s) g-static))
+-                (die-sym (line-of f) "each call of a shader can only have its own static" s))
 +()
 ```
 
@@ -6602,14 +6601,16 @@ Also without inference.
 ## race: what crosses to lanes
 
 ```diff
--(when (or on-lanes (and (/= (bit-and how as-keeps) 0) (not (is-ref t)))) (check-crossing
+-(when (or on-lanes (and (/= (bit-and how as-keeps) 0) (not (is-ref t))))
+-                          (check-crossing
 +(when (and (/= (bit-and how as-keeps) 0) (not (is-ref t))) (check-crossing
 ```
 
 ## race: what crosses to a thread
 
 ```diff
--(when (or on-lanes (and (/= (bit-and how as-keeps) 0) (not (is-ref t)))) (check-crossing
+-(when (or on-lanes (and (/= (bit-and how as-keeps) 0) (not (is-ref t))))
+-                          (check-crossing
 +(when on-lanes (check-crossing
 ```
 
@@ -7139,7 +7140,7 @@ Also without inference.
 ## race: what borrows nothing can stay
 
 ```diff
--t (if free -1 (uncrossed g to-stay))]
+-t    (if free -1 (uncrossed g to-stay))]
 +t (uncrossed g to-stay)]
 ```
 
@@ -7204,7 +7205,7 @@ Also without inference.
 ## race: a static for threads that goes to a function
 
 ```diff
--(Pointer.set! goes-reach g (settled (Pointer.get val-reach v)))
+-(Pointer.set! goes-reach g  (settled (Pointer.get val-reach v)))
 +(Pointer.set! goes-reach g (Pointer.get val-reach v))
 ```
 

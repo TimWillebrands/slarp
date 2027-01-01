@@ -37,7 +37,8 @@
       (do (copy (.here (GpuPicture.memory &q)) (Array.unsafe-raw bytes) (Array.length bytes)) q)))
   (sig picture (Fn [(Ref GpuPicture)] Picture))
   (defn picture [p]
-    (Picture.of-bytes (.width p) (.height p) (.bands p) (Array.append-raw (the (Array Byte) []) (.here (GpuPicture.memory p)) (* (.width p) (* (.height p) (.bands p))))))
+    (Picture.of-bytes (.width p) (.height p) (.bands p)
+                      (Array.append-raw (the (Array Byte) []) (.here (GpuPicture.memory p)) (* (.width p) (* (.height p) (.bands p))))))
 
   ; ---- shaders. `step` is how many bytes one pixel lies behind the other along the way that a shader goes, and `line` that of the other way.
 
@@ -50,34 +51,41 @@
   (defn within [x last] (cond (< x 0i32) 0i32 (> x last) last x))
 
   ; Each pixel as a sum of old ones, that lie in a row, or in a column if not `across`.
-  (Gpu.defkernel stretch! [8 8 1] [old (Ptr Byte) new (Ptr Byte) weights (Ptr Int32) width Int32 height Int32 bands Int32 step Int32 line Int32 across Bool]
+  (Gpu.defkernel stretch! [8 8 1]
+    [old (Ptr Byte) new (Ptr Byte) weights (Ptr Int32) width Int32 height Int32 bands Int32 step Int32 line Int32 across Bool]
     (let [x (cast Int32 (Gpu.id-x)) y (cast Int32 (Gpu.id-y))]
       (when (and (< x width) (< y height))
         (let [i (cast Int (if across x y)) size (cast Int (if across width height)) room (cast Int (Pointer.get weights 0))
               first (Pointer.get weights (+ 1 i)) n (Pointer.get weights (+ 1 (+ size i))) weigh (Pointer.add weights (+ 1 (+ (* 2 size) (* i room))))
               from (+ (* first step) (* (if across y x) line)) to (* (+ (* y width) x) bands)]
           (upto [b 0i32 bands]
-            (let [sum 2097152i32]
-              (do (upto [j 0i32 n] (set! sum (+ sum (* (byte old (+ (+ from b) (* j step))) (Pointer.get weigh (cast Int j))))))
-                  (Pointer.set! new (cast Int (+ to b)) (cast Byte (within (bit-shift-right sum 22i32) 255i32))))))))))
+                (let [sum 2097152i32]
+                  (do (upto [j 0i32 n] (set! sum (+ sum (* (byte old (+ (+ from b) (* j step))) (Pointer.get weigh (cast Int j))))))
+                      (Pointer.set! new (cast Int (+ to b)) (cast Byte (within (bit-shift-right sum 22i32) 255i32))))))))))
 
   ; Each number the mean of those up to r away along its line, and a part of the two behind those. One call does a whole line, and takes the
   ; sum along: so a large radius takes as long as a small one.
-  (Gpu.defkernel blur! [32 1 1] [old (Ptr Byte) new (Ptr Byte) lines Int32 long Int32 bands Int32 step Int32 line Int32 r Int32 all UInt32 part UInt32]
+  (Gpu.defkernel blur! [32 1 1]
+    [old (Ptr Byte) new (Ptr Byte) lines Int32 long Int32 bands Int32 step Int32 line Int32 r Int32 all UInt32 part UInt32]
     (let [i (cast Int32 (Gpu.id-x))]
       (when (< i lines)
         (let [from (+ (* (/ i bands) line) (mod i bands)) last (- long 1i32) sum 0i32]
           (do (upto [x (- -1i32 r) r] (set! sum (+ sum (byte old (+ from (* step (within x last)))))))
               (upto [x 0i32 long]
-                (let [before (byte old (+ from (* step (within (- (- x r) 1i32) last)))) after (byte old (+ from (* step (within (+ (+ x r) 1i32) last))))]
-                  (do (set! sum (+ sum (- (byte old (+ from (* step (within (+ x r) last)))) before)))
-                      (Pointer.set! new (cast Int (+ from (* step x)))
-                        (cast Byte (bit-shift-right (+ (+ (* (cast UInt32 sum) all) (* (cast UInt32 (+ before after)) part)) 8388608u32) 24u32)))))))))))
+                    (let [before (byte old (+ from (* step (within (- (- x r) 1i32) last))))
+                          after  (byte old (+ from (* step (within (+ (+ x r) 1i32) last))))]
+                      (do (set! sum (+ sum (- (byte old (+ from (* step (within (+ x r) last)))) before)))
+                          (Pointer.set! new (cast Int (+ from (* step x)))
+                                        (cast Byte (bit-shift-right (+ (+ (* (cast UInt32 sum) all) (* (cast UInt32 (+ before after)) part))
+                                                                       8388608u32)
+                                                                    24u32)))))))))))
 
   (Gpu.defkernel grey! [64 1 1] [old (Ptr Byte) new (Ptr Byte) count Int32 bands Int32]
     (let [i (cast Int32 (Gpu.id-x)) k (* i bands)]
       (when (< i count)
-        (Pointer.set! new (cast Int i) (cast Byte (bit-shift-right (+ (* (byte old k) 19595i32) (+ (* (byte old (+ k 1i32)) 38470i32) (+ (* (byte old (+ k 2i32)) 7471i32) 32768i32))) 16i32))))))
+        (Pointer.set! new (cast Int i) (cast Byte (bit-shift-right (+ (* (byte old k) 19595i32) (+ (* (byte old (+ k 1i32)) 38470i32)
+                                                                                                   (+ (* (byte old (+ k 2i32)) 7471i32) 32768i32)))
+                                                                   16i32))))))
 
   ; Colours that count as much as they are solid, and back.
   (Gpu.defkernel solid! [64 1 1] [old (Ptr Byte) new (Ptr Byte) count Int32 bands Int32]
@@ -85,14 +93,16 @@
       (when (< i count)
         (let [solid (byte old (+ k 3i32))]
           (do (upto [b 0i32 3i32]
-                (let [x (+ (* (byte old (+ k b)) solid) 128i32)] (Pointer.set! new (cast Int (+ k b)) (cast Byte (bit-shift-right (+ (bit-shift-right x 8i32) x) 8i32)))))
+                    (let [x (+ (* (byte old (+ k b)) solid) 128i32)]
+                      (Pointer.set! new (cast Int (+ k b)) (cast Byte (bit-shift-right (+ (bit-shift-right x 8i32) x) 8i32)))))
               (Pointer.set! new (cast Int (+ k 3i32)) (cast Byte solid)))))))
   (Gpu.defkernel unsolid! [64 1 1] [old (Ptr Byte) new (Ptr Byte) count Int32 bands Int32]
     (let [i (cast Int32 (Gpu.id-x)) k (* i 4i32)]
       (when (< i count)
         (let [solid (byte old (+ k 3i32))]
           (do (upto [b 0i32 3i32]
-                (let [v (byte old (+ k b))] (Pointer.set! new (cast Int (+ k b)) (cast Byte (if (= solid 0i32) v (within (/ (* 255i32 v) solid) 255i32))))))
+                    (let [v (byte old (+ k b))]
+                      (Pointer.set! new (cast Int (+ k b)) (cast Byte (if (= solid 0i32) v (within (/ (* 255i32 v) solid) 255i32))))))
               (Pointer.set! new (cast Int (+ k 3i32)) (cast Byte solid)))))))
 
   ; ---- the same functions as in Picture
@@ -122,7 +132,7 @@
   (defn stretched [p width height how]
     (let [d (.device p) n (.bands p) row (* n (.width p)) across (/= width (.width p)) out (new d width height n)
           weights (if across (Picture.weights-for (.width p) width how) (Picture.weights-for (.height p) height how))
-          memory (Gpu.memory! d Int32 (Array.length &weights))]
+          memory  (Gpu.memory! d Int32 (Array.length &weights))]
       (do (for [i 0 (Array.length &weights)] (Pointer.set! (.here &memory) i @(Array.nth &weights i)))
           (Gpu.start! d)
           (Gpu.dispatch! d stretch! [(groups width 8) (groups height 8) 1] (at p) (at &out) (.there &memory) (small width) (small height) (small n)
@@ -151,8 +161,10 @@
         (do (Gpu.start! d)
             (for [k 0 6]                               ; three times along the rows, and then along the columns
               (let [rows (< k 3) lines (* n (if rows h w))]
-                (do (Gpu.dispatch! d blur! [(groups lines 32) 1 1] (cond (= k 0) (at p) (= (mod k 2) 0) (at &two) (at &one)) (if (= (mod k 2) 0) (at &one) (at &two))
-                      (small lines) (small (if rows w h)) (small n) (small (if rows n (* n w))) (small (if rows (* n w) n)) (small r) (cast UInt32 all) (cast UInt32 part))
+                (do (Gpu.dispatch! d blur! [(groups lines 32) 1 1] (cond (= k 0) (at p) (= (mod k 2) 0) (at &two) (at &one))
+                                   (if (= (mod k 2) 0) (at &one) (at &two))
+                                   (small lines) (small (if rows w h)) (small n) (small (if rows n (* n w))) (small (if rows (* n w) n)) (small r)
+                                   (cast UInt32 all) (cast UInt32 part))
                     (Gpu.wait! d))))
             (Gpu.finish! d)
             two)))))

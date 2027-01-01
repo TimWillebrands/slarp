@@ -6928,7 +6928,7 @@ tests/include/unclosed.slarp:3: error: unclosed bracket
 ```
 
 ```text
-tests/include/lonely.slarp:2: error: sig without defn: lonely
+tests/include/lonely.slarp:1: error: sig without defn: lonely
 ```
 
 ```clojure
@@ -6936,7 +6936,7 @@ tests/include/lonely.slarp:2: error: sig without defn: lonely
 ```
 
 ```text
-tests/include/lonely.slarp:2: error: Array needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)
+tests/include/lonely.slarp:1: error: Array needs alloc (Fn [Int] (Ptr Byte)) and dealloc (Fn [(Ptr Byte)] Unit)
 ```
 ## Modules
 
