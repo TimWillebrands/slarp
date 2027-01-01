@@ -45,6 +45,7 @@ Graphics, audio and physics
 Look up
 
 - [Commands](commands.md): every command of `slarp`, exit codes, targets
+- [Style](style.md): the layout of `slarp fmt`, what `slarp lint` finds, and colours for Neovim, Vim and VS Code
 - [Library](library.md): every function in `std/`
 - [Scripts](scripts.md): files, folders and other programs, instead of `sh`
 - [Errors](errors.md): every compiler message, its cause and the fix
@@ -53,7 +54,7 @@ Change Slarp
 
 - [Compiler](compiler.md): its parts, how to add something, what to run after a change, bootstrapping
 - [Front end](front-end.md): from source to the IR: types, ownership, macros, limits
-- [Diagnostics](diagnostics.md): how `check`, `sigs`, `look`, `eval` and `test` know what they say
+- [Diagnostics](diagnostics.md): how `check`, `sigs`, `look`, `eval`, `test`, `fmt` and `lint` know what they say
 - [Back end](back-end.md): from the IR to a program: registers, instructions, files, the runtime
 
 Plans

@@ -1,0 +1,171 @@
+; The commands about how a program is written: slarp fmt and slarp lint. Format and Lint know what that means. This finds the
+; files, and gives each one a process of its own, because the tables of the reader are for one file and a mistake in
+; its brackets ends it.
+;
+; For slarp.slarp, that has std/cmd.slarp and Rounds in front of it.
+(defmodule Style
+  (use Tables Output Source Rounds)
+  (private os-list os-about os-self max-names names names-len about each-in each-name add-name sort-names name-after is-before
+           same differs failed checked each-file one-file self is-stdin report read-file write-file)
+
+  (register os-list (Fn [(Ptr Byte) (Ptr Byte) Int] Int) "os_list")
+  (register os-about (Fn [(Ptr Byte) Bool (Ptr Int)] Int) "os_about")
+
+  ; What a process says with its exit code. 1 is for an error, as everywhere.
+  (def same    0)
+  (def differs 3)
+
+  ; ---------------------------------------------------------- the files
+
+  ; The paths of what is in the folders that this is in now, one behind the other, each with a 0 at its end.
+  (def max-names 4000000)
+  (def names     (static Byte 4000000))
+  (def names-len 0)
+  (def about     (static Int 4))
+
+  ; Call f for this file, or for each Slarp file in this folder and the folders in it, in the order of their names. What
+  ; starts with a dot is left out, and a link too, as it can lead back here.
+  (sig each-file (Fn [(Ptr Byte) (Ref (Fn [(Ptr Byte)] Unit))] Unit))
+  (defn each-file [path f]
+    (if (and (= (cmd-int (os-about path true about)) 0) (= (Pointer.get about 0) 2)) (each-in path f) (f path)))
+
+  (sig each-in (Fn [(Ptr Byte) (Ref (Fn [(Ptr Byte)] Unit))] Unit))
+  (defn each-in [folder f]
+    (let [from names-len room (- max-names from) size (os-list folder (Pointer.add names from) room) end 0]
+      (do (when (< size 0) (fatal-name "slarp: cannot read " folder))
+          (check-room size room)
+          ; behind the names, the path of each
+          (set! end       (+ from size))
+          (set! names-len end)
+          (sort-names from end)
+          (let [i from]
+            (while (< i end)
+              (do (when (/= (Pointer.get names i) \.) (each-name folder (Pointer.add names i) f))
+                  (set! i (name-after i)))))
+          (set! names-len from))))
+
+  (sig each-name (Fn [(Ptr Byte) (Ptr Byte) (Ref (Fn [(Ptr Byte)] Unit))] Unit))
+  (defn each-name [folder name f]
+    (let [start names-len path (Pointer.add names start) n (str-len folder)]
+      (do (add-name folder)
+          (when (and (> n 0) (/= (Pointer.get folder (- n 1)) \/)) (add-name "/"))
+          (add-name name)
+          (set! names-len (+ names-len 1))
+          (when (= (cmd-int (os-about path false about)) 0)
+            (cond (= (Pointer.get about 0) 2) (each-in path f)
+                  (and (= (Pointer.get about 0) 1) (ends-in path ".slarp")) (f path)
+                  ()))
+          (set! names-len start))))
+
+  ; Add text to the path at the end of `names`, with a 0 behind it that the next part overwrites.
+  (sig add-name (Fn [(Ptr Byte)] Unit))
+  (defn add-name [text]
+    (let [n (str-len text)]
+      (do (check-room (+ names-len n) max-names)
+          (sys-copy (Pointer.add names names-len) text (+ n 1))
+          (set! names-len (+ names-len n)))))
+
+  (sig name-after (Fn [Int] Int))
+  (defn name-after [i] (+ (+ i (str-len (Pointer.add names i))) 1))
+
+  ; The smallest one goes first, and so on. The names have a length of their own, so those in between move up.
+  (sig sort-names (Fn [Int Int] Unit))
+  (defn sort-names [from end]
+    (let [at from]
+      (while (< at end)
+        (let [best at i (name-after at)]
+          (do (while (< i end) (do (when (is-before i best) (set! best i)) (set! i (name-after i))))
+              (let [n (- (name-after best) best) spare (Pointer.add names end) j best]
+                (do (check-room (+ end n) max-names)
+                    (sys-copy spare (Pointer.add names best) n)
+                    (while (> j at) (do (set! j (- j 1)) (Pointer.set! names (+ j n) (Pointer.get names j))))
+                    (sys-copy (Pointer.add names at) spare n)
+                    (set! at (+ at n)))))))))
+
+  (sig is-before (Fn [Int Int] Bool))
+  (defn is-before [a b]
+    (let [i 0]
+      (do (while (and (= (Pointer.get names (+ a i)) (Pointer.get names (+ b i))) (/= (Pointer.get names (+ a i)) (Int.to-byte 0)))
+            (set! i (+ i 1)))
+          (< (Pointer.get names (+ a i)) (Pointer.get names (+ b i))))))
+
+  ; ---------------------------------------------------------- the commands
+
+  (def failed  false) ; there was a file with an error, or with a finding
+  (def checked false) ; only say what differs
+
+  ; Be `slarp --fmt HOW FILE` or `slarp --lint - FILE`, and do what that says. Returns its exit code.
+  (sig one-file (Fn [(Ptr Byte) (Ptr Byte) (Ptr Byte)] Int))
+  (defn one-file [what how path]
+    (do (when (< (os-self self 5000) 0) (fatal "slarp: cannot find itself\n"))
+        (cmd-arg self) (cmd-arg what) (cmd-arg how) (cmd-arg path)
+        (cmd-wait (cmd-start 0 1 2))))
+
+  (def self (static Byte 5000))
+  (register os-self (Fn [(Ptr Byte) Int] Int) "os_self")
+
+  (sig is-stdin (Fn [(Ptr Byte)] Bool))
+  (defn is-stdin [path] (cstr= path "-"))
+
+  ; slarp fmt [--check] FILE ... Prints the path of each file that it changed, or with --check has to change.
+  (sig fmt (Fn [Int (Ptr (Ptr Byte))] Unit))
+  (defn fmt [argc argv]
+    (let [first (if (cstr= (Pointer.get argv 2) "--check") 3 2) i first]
+      (do (set! checked (= first 3))
+          (while (< i argc)
+            (do (each-file (Pointer.get argv i)
+                           &(fn [path]
+                              (let [code (one-file "--fmt" (if checked "check" "write") path)]
+                                (cond (= code same) ()
+                                      (= code differs) (do (when (not (and (is-stdin path) (not checked))) (report path))
+                                                           (when checked (set! failed true)))
+                                      (set! failed true)))))
+                (set! i (+ i 1))))
+          (sys-exit (if failed 1 0)))))
+
+  (sig report (Fn [(Ptr Byte)] Unit))
+  (defn report [path] (do (sys-write 1 path (str-len path)) (sys-write 1 "\n" 1) ()))
+
+  ; slarp lint FILE ...
+  (sig lint (Fn [Int (Ptr (Ptr Byte))] Unit))
+  (defn lint [argc argv]
+    (let [i 2]
+      (do (while (< i argc)
+            (do (each-file (Pointer.get argv i) &(fn [path] (when (/= (one-file "--lint" "-" path) 0) (set! failed true))))
+                (set! i (+ i 1))))
+          (sys-exit (if failed 1 0)))))
+
+  (sig read-file (Fn [(Ptr Byte)] Unit))
+  (defn read-file [path]
+    (do (when (not (is-stdin path)) (do (os-dup2 (open-source path) 0) (os-setenv "SLARP_FILE" path 1) ()))
+        (read-source)))
+
+  ; The process for one file.
+  (sig be-fmt (Fn [(Ptr Byte) (Ptr Byte)] Unit))
+  (defn be-fmt [how path]
+    (do (read-file path)
+        (let [as-it-was (Format.format)]
+          (do (when (cstr= how "write")
+                (cond (is-stdin path) (write-all 1 out out-len)
+                      as-it-was ()
+                      (write-file path)))
+              (sys-exit (if as-it-was same differs))))))
+
+  (sig be-lint (Fn [(Ptr Byte)] Unit))
+  (defn be-lint [path] (do (read-file path) (sys-exit (if (= (Lint.lint) 0) same differs))))
+
+  ; Over the old one, so it stays the same file, with the same rights. If there is no room for it, what was there goes back.
+  (sig write-file (Fn [(Ptr Byte)] Unit))
+  (defn write-file [path]
+    (let [fd (file-create path)]
+      (when (or (< fd 0) (not (write-whole fd out out-len)))
+        (do (when (>= fd 0) (write-whole (file-create path) src src-end))
+            (fatal-name "slarp: cannot write to " path)))))
+
+  ; Write it and close the file. Returns whether all of it is there.
+  (sig write-whole (Fn [Int (Ptr Byte) Int] Bool))
+  (defn write-whole [fd text len]
+    (let [done 0 n 1]
+      (do (while (and (> n 0) (< done len)) (do (set! n (sys-write fd (Pointer.add text done) (- len done))) (set! done (+ done n))))
+          (sys-close fd)
+          (= done len)))))

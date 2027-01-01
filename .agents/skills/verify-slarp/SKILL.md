@@ -77,8 +77,10 @@ The tests are programs in `tests/`, and what they check is mostly data.
 - A function in `std/` that calls C: add nothing if it is not for safe code. `tests/authority.slarp` finds it, and fails if safe code can use it. If
   safe code should be able to use it, `(offer ...)` it and add it to `exceptions` in that file, with a reason and all C functions that it reaches.
 - What safe code can do with a `Files` or `Programs`: `tests/safe/agent.slarp`, which `tests/capabilities.slarp` runs.
-- Something about the `slarp` command: `special-checks` in `tests/cases.slarp`. About `check`, `sigs`, `look`, `eval` or `test`:
+- Something about the `slarp` command: `special-checks` in `tests/cases.slarp`. About `check`, `sigs`, `look`, `eval`, `test`, `fmt`, `lint` or `editor`:
   `tests/commands.slarp`, whose output has to be `tests/commands.out`.
+- A rule of `slarp fmt`: `tests/style/rough.slarp`, which has to become `tests/style/smooth.slarp`. A rule of `slarp lint`: what it finds in
+  `tests/style/findings.slarp`, and what is close to that and fine in `tests/style/fine.slarp`. Mutants do not change these two commands.
 - A function of a vector: `tests/vectors.slarp`, which compares each one, in all lanes, with the same operation done one by one. Run it for each
   target. A new type or operation also goes in `tests/random.slarp`: every second random program has vectors.
 - Something in a shader: a kernel in `tests/shaders/compute.slarp`, or a picture in `tests/shaders/pictures.slarp`. Both sides have to say the same, so the
@@ -150,6 +152,8 @@ C compiler, `cc`.
 Nothing covers these:
 
 - the message of a place that is never reached (`trap-never`)
+- the colours and the indentation of `slarp editor` in an editor. `docs-test` only checks that each form has a colour. After a change to `src/editor.slarp`, open
+  a file in Neovim, Vim and VS Code. `gg=G` in Vim has to change nothing in a file that `slarp fmt` made
 - a full disk, or a system without room for a process, for `Files.write` and `Programs.output`
 - the compiler's table limits in `check-room`. The one for nodes has cases in `tests/cases.slarp`
 - the example of a kernel in `docs/freestanding.md` is only compiled. Boot it by hand after a change to it

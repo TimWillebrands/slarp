@@ -134,3 +134,20 @@ known and flat.
   there `os_again` gives -2 for the tests before that one, which are left out, and then 0. The number is in the variable `SLARP_AGAIN`.
 - Two forms exist only in this code. `(.show x)` is a `show` that takes `x`, whatever its type. `(.test ...)`
   becomes its argument if inference finds that the test gives a `Bool`, and nothing otherwise: see `settle-test`.
+
+## fmt, lint and editor
+
+These use the reader of the compiler and nothing behind it. [`src/style.slarp`](../src/style.slarp) finds the files. It starts `slarp --fmt` or `slarp --lint` for each, because the tables of
+the reader are for one file, and a mistake in its brackets ends the process.
+
+- [`src/format.slarp`](../src/format.slarp) first has `Reader` read the file, which finds the mistakes. Then it reads the text again into its own forms, that keep the
+  comments and the number of lines that end in front of each form. It prints those at once, and `place-of` says how far a line goes in.
+- Before a list is printed, `align` gives the values in it their column, from the widths that `width-of` counts. In a module it only counts a value that is on one line: the forms of a module are
+  printed one by one, and a later one can still get more lines.
+- If a line is too wide, `mend` ends one more line somewhere, in `form-ends`, and prints that form of the file again. So what it prints only depends on
+  the words and on where lines end, and a second run changes nothing.
+- `same-words` compares what was printed with the source, before `Style` writes it.
+- [`src/lint.slarp`](../src/lint.slarp) looks at the nodes of the reader, before any macro runs. For a new rule, add a line to `look-at`. It needs no types, and may never be wrong:
+  there is no way to make an exception. Put what it finds in `tests/style/findings.slarp`, what is close to that and fine in `tests/style/fine.slarp`, and a row in [Style](style.md#what-lint-finds).
+- [`src/editor.slarp`](../src/editor.slarp) makes the files for the editors. A new form goes in one of its lists of words, and `./nob.slarp docs-test` says so if it is in a table of
+  [Syntax](syntax.md) and not there. A new form with a body goes in `Format.body-forms`, which the editors use too.

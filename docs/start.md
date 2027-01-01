@@ -123,7 +123,7 @@ More programs are in [`examples/`](../examples). The tests run them.
 
 ## The loop
 
-Write, check, look things up, try a function, test, run: each step is one command. To try them, save this as
+Write, check, look things up, try a function, test, run, tidy up: each step is one command. To try them, save this as
 `shop.slarp`. One of its tests is wrong on purpose:
 
 ```clojure
@@ -182,6 +182,8 @@ $ echo $?
 1
 $ slarp shop.slarp
 open
+$ slarp fmt shop.slarp
+$ slarp lint shop.slarp
 ```
 
 - **`check`** only looks for errors. It takes a few milliseconds, so run it after every change. No output and exit code 0 mean that there is no error.
@@ -189,6 +191,8 @@ open
 - **`look`** finds a definition by its name, wherever it is: in the file, in what it includes, or in the language. Use it instead of `grep`.
 - **`eval`** prints the value of each expression. It does not run `main`, and the file does not need one.
 - **`test`** runs every function whose name starts with `test-`, that has no parameters and gives a `Bool`.
+- **`fmt`** gives the file [the layout](style.md) that all Slarp has. This one had it already.
+- **`lint`** says what compiles and can be simpler. `slarp editor neovim` gives you [colours](style.md#editors), and works for `vim` and `vscode` too.
 
 An error comes with [what the compiler knows](errors.md#what-the-compiler-knows) about it, and you get [the first of each function](errors.md#more-than-one).
 Write a `?` for what you do not know yet, and `check` says [what fits there](errors.md#holes).

@@ -1581,10 +1581,10 @@ Also without inference.
 ## names: symbols without macros
 
 ```diff
--        (text-end)
+-(do (name-source)
 -        (read-top)
 -        (read-safe-files)
-+        (text-end)
++(do (name-source)
 +        (Expand.Names.intern-keywords)
 +        (read-top)
 +        (read-safe-files)

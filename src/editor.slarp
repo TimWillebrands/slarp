@@ -1,0 +1,498 @@
+; `slarp editor NAME [FOLDER]`: teach an editor the colours of Slarp. docs/style.md#editors says what it writes where.
+;
+; The files are made here, so they fit the compiler that they come with. All of them get the words from the same lists.
+; tests/style.slarp checks that what docs/syntax.md has in its tables is in those.
+;
+; For slarp.slarp, that has std/cmd.slarp and Rounds in front of it.
+(defmodule Editor
+  (use Tables Output Nodes Source Rounds)
+  (private make-folder definitions type-definitions top-level control library operators mark path path-len folder start-of-file
+           add-to-path make-folders is-mine begin end save home-folder vim-folder neovim-folder install on-a-mac
+           vim-words syntax-file detect-file plugin-file indent-file vim-files
+           quoted rule begin-words rule-words rule-names package-file configuration-file grammar-file
+           extension-file part-count part-from part-start put-number put-kind begin-part end-part sum-of end-parts)
+
+  (register make-folder (Fn [(Ptr Byte) Int] Int) "mkdir")
+
+  ; ---------------------------------------------------------- words
+
+  ; These have a name behind them, that the form defines or says something about.
+  (sig definitions (Fn [] (Ptr Byte)))
+  (defn definitions [] "defn defmacro defndynamic def sig register export on-gpu defkernel")
+  (sig type-definitions (Fn [] (Ptr Byte)))
+  (defn type-definitions [] "deftype defmodule defparts")
+
+  (sig top-level (Fn [] (Ptr Byte)))
+  (defn top-level [] "include include-safe use private opaque sealed offer concurrent implement asm")
+  (sig control (Fn [] (Ptr Byte)))
+  (defn control [] "do let if cond when while match match-ref set! replace! fn the cast show str static")
+  ; Macros of the library that are like those.
+  (sig library (Fn [] (Ptr Byte)))
+  (defn library [] "for foreach each-row unless try ->")
+  (sig operators (Fn [] (Ptr Byte)))
+  (defn operators []
+    "+ - * / mod = /= < <= > >= and or not bit-and bit-or bit-xor bit-not bit-shift-left bit-shift-right")
+
+  ; The words with `between` in between. For a pattern, those that mean something in there get a \ in front.
+  (sig add-words (Fn [(Ptr Byte) (Ptr Byte) Bool] Unit))
+  (defn add-words [words between pattern]
+    (let [i 0]
+      (while (/= (Pointer.get words i) (Int.to-byte 0))
+        (let [c (Pointer.get words i)]
+          (do (if (= c \space)
+                (emit between)
+                (do (when (and pattern (or (= c \+) (= c \*))) (emit "\\\\")) (put c)))
+              (set! i (+ i 1)))))))
+
+  ; ---------------------------------------------------------- files
+
+  ; A file with this in its first lines was made here, and may be replaced.
+  (sig mark (Fn [] (Ptr Byte)))
+  (defn mark [] "Written by slarp editor")
+
+  (def path     (static Byte 5000))
+  (def path-len 0)
+  (def folder   0) ; how much of the path is the folder that everything goes in
+
+  (sig add-to-path (Fn [(Ptr Byte)] Unit))
+  (defn add-to-path [part]
+    (let [n (str-len part)]
+      (do (check-room (+ path-len n) 4999)
+          (sys-copy (Pointer.add path path-len) part (+ n 1))
+          (set! path-len (+ path-len n)))))
+
+  (sig make-folders (Fn [] Unit))
+  (defn make-folders []
+    (let [i 1]
+      (while (< i path-len)
+        (do (when (= (Pointer.get path i) \/)
+              (do (Pointer.set! path i (Int.to-byte 0))
+                  (make-folder path 511) ; it can be there already. If it did not work, neither does what comes next
+                  (Pointer.set! path i \/)))
+            (set! i (+ i 1))))))
+
+  (def start-of-file (static Byte 500))
+
+  ; Is there no file at the path, or one that was made here?
+  (sig is-mine (Fn [] Bool))
+  (defn is-mine []
+    (let [fd (file-open path) start start-of-file n 0 i 0 found false len (str-len (mark))]
+      (if (< fd 0)
+        true
+        (do (set! n (sys-read fd start 500))
+            (sys-close fd)
+            (while (and (not found) (<= (+ i len) n))
+              (do (set! found (same-bytes (Pointer.add start i) (mark) len)) (set! i (+ i 1))))
+            found))))
+
+  ; What comes after this is for the file with this name in the folder, up to `end`.
+  (sig begin (Fn [(Ptr Byte)] Unit))
+  (defn begin [name] (do (set! path-len folder) (add-to-path name) (set! out-len 0)))
+
+  (sig end (Fn [] Unit))
+  (defn end []
+    (do (make-folders)
+        (when (not (is-mine)) (fatal-name "slarp: this file is not from slarp editor, so it stays as it is: " path))
+        (save)
+        (sys-write 1 path path-len)
+        (sys-write 1 "\n" 1)
+        ()))
+
+  (sig save (Fn [] Unit))
+  (defn save []
+    (let [fd (file-create path)]
+      (when (or (< fd 0) (not (Style.write-whole fd out out-len))) (fatal-name "slarp: cannot write to " path))))
+
+  ; ---------------------------------------------------------- where
+
+  ; The folder of the person who runs this, with a / behind it, goes in the path.
+  (sig home-folder (Fn [] Unit))
+  (defn home-folder []
+    (let [home (env-get (if (is-windows) "USERPROFILE" "HOME"))]
+      (do (when (is-empty home) (fatal "slarp: there is no home folder, so give the folder of the editor\n"))
+          (add-to-path home)
+          (add-to-path "/"))))
+
+  (sig vim-folder (Fn [] Unit))
+  (defn vim-folder [] (do (home-folder) (add-to-path (if (is-windows) "vimfiles" ".vim"))))
+
+  ; site/ is for what was installed. Package managers leave it alone, and it does not mix with what the person wrote.
+  (sig neovim-folder (Fn [] Unit))
+  (defn neovim-folder []
+    (let [data (env-get "XDG_DATA_HOME") local (if (is-windows) (env-get "LOCALAPPDATA") "") name (env-get "NVIM_APPNAME")]
+      (do (cond (not (is-empty data)) (add-to-path data)
+                (not (is-empty local)) (add-to-path local)
+                (do (home-folder) (add-to-path (if (is-windows) "AppData/Local" ".local/share"))))
+          (add-to-path "/")
+          (add-to-path (if (is-empty name) "nvim" name))
+          (add-to-path (if (is-windows) "-data/site" "/site")))))
+
+  ; Returns whether there is an editor with this name. The folder is empty if it was not given.
+  (sig teach (Fn [(Ptr Byte) (Ptr Byte)] Bool))
+  (defn teach [editor given]
+    (let [is-neovim (cstr= editor "neovim") is-vim (cstr= editor "vim") is-vscode (cstr= editor "vscode")]
+      (do (cond (and is-vscode (is-empty given)) (install)
+                (or is-neovim (or is-vim is-vscode))
+                (do (cond (not (is-empty given)) (add-to-path given) is-neovim (neovim-folder) (vim-folder))
+                    (with-slashes path)
+                    (when (/= (Pointer.get path (- path-len 1)) \/) (add-to-path "/"))
+                    (set! folder path-len)
+                    (if is-vscode (do (begin "slarp.vsix") (extension-file) (end)) (vim-files)))
+                ())
+          (or is-neovim (or is-vim is-vscode)))))
+
+  ; ---------------------------------------------------------- Vim and Neovim
+
+  ; What is a word for Vim while it looks for these: all that a name can have in it, but no signs in front of it.
+  (sig vim-words (Fn [] (Ptr Byte)))
+  (defn vim-words [] "@,33,35,36,42,43,45-47,48-57,58,60-63,94,95,124,126")
+
+  (sig vim-files (Fn [] Unit))
+  (defn vim-files []
+    (do (begin "ftdetect/slarp.vim") (detect-file) (end)
+        (begin "ftplugin/slarp.vim") (plugin-file) (end)
+        (begin "indent/slarp.vim") (indent-file) (end)
+        (begin "syntax/slarp.vim") (syntax-file) (end)))
+
+  (sig detect-file (Fn [] Unit))
+  (defn detect-file []
+    (do (emit "\" ") (emit (mark))
+        (emit ": which files are Slarp.
+autocmd BufRead,BufNewFile *.slarp setfiletype slarp
+autocmd BufRead * if getline(1) =~# '^#!.*\\<slarp\\>' | setfiletype slarp | endif
+")))
+
+  (sig plugin-file (Fn [] Unit))
+  (defn plugin-file []
+    (do (emit "\" ") (emit (mark))
+        (emit ": comments and words.
+if exists('b:did_ftplugin')
+  finish
+endif
+let b:did_ftplugin = 1
+
+setlocal comments=:; commentstring=;\\ %s formatoptions-=t expandtab shiftwidth=2 softtabstop=2
+setlocal iskeyword=") (emit (vim-words)) (emit "
+
+let b:undo_ftplugin = 'setlocal comments< commentstring< formatoptions< expandtab< shiftwidth< softtabstop< iskeyword<'
+")))
+
+  ; The rules of Format.place-of, for a line that is being written.
+  (sig indent-file (Fn [] Unit))
+  (defn indent-file []
+    (do (emit "\" ") (emit (mark))
+        (emit ": how far a line goes in, as slarp fmt has it.
+if exists('b:did_indent')
+  finish
+endif
+let b:did_indent = 1
+
+setlocal nolisp autoindent indentexpr=SlarpIndent() indentkeys=!^F,o,O
+let b:undo_indent = 'setlocal lisp< autoindent< indentexpr< indentkeys<'
+
+let s:body = split('") (emit (Format.body-forms)) (emit "')
+
+function! s:IsText(line, column) abort
+  return synIDattr(synID(a:line, a:column, 1), 'name') =~# 'String\\|Escape\\|Comment\\|Character\\|Todo'
+endfunction
+
+function! SlarpIndent() abort
+  \" A line in a string stays where it is.
+  let above = synstack(v:lnum - 1, len(getline(v:lnum - 1)) + 1)
+  if !empty(above) && synIDattr(above[0], 'name') ==# 'slarpString'
+    return -1
+  endif
+  \" A comment that goes on below one behind code stays there too.
+  let here = match(getline(v:lnum), '^\\s*\\zs;')
+  if here > 0 && getline(v:lnum - 1)[here] ==# ';' && synIDattr(synID(v:lnum - 1, here + 1, 1), 'name') =~# 'Comment'
+    return -1
+  endif
+  call cursor(v:lnum, 1)
+  let [line, column] = searchpairpos('[[(]', '', '[])]', 'bnW', 's:IsText(line(\".\"), col(\".\"))')
+  if line == 0
+    return 0
+  endif
+  let open = strdisplaywidth(strpart(getline(line), 0, column - 1))
+  let inside = strpart(getline(line), column)
+  if getline(v:lnum) =~# '^\\s*[])]'
+    return open
+  endif
+  let head = matchstr(inside, '^[^][()\"; \\t\\\\]\\+')
+  if getline(line)[column - 1] ==# '[' || head ==# '' || head =~# '^-\\=\\d'
+    return open + 1
+  endif
+  let first = matchstr(inside, '^[^][()\"; \\t]\\+\\s\\+\\ze[^; \\t]')
+  let word = substitute(head, '^.*\\.', '', '')
+  if first ==# '' || index(s:body, word) >= 0 || word =~# '^def' || getline(v:lnum) =~# '^\\s*(fn[^-a-z]'
+    return open + 2
+  endif
+  return open + 1 + strdisplaywidth(first)
+endfunction
+")))
+
+  ; Most words only mean something right behind a bracket, so what starts with one says what can come next.
+  (sig syntax-file (Fn [] Unit))
+  (defn syntax-file []
+    (do (emit "\" ") (emit (mark))
+        (emit ": the colours of Slarp.
+if exists('b:current_syntax')
+  finish
+endif
+
+syntax case match
+syntax iskeyword ") (emit (vim-words)) (emit "
+
+syntax match slarpOpen /(/ nextgroup=slarpDefine,slarpDefineType,slarpStatement,slarpMacro,slarpOperator,slarpField skipwhite
+syntax keyword slarpDefine contained nextgroup=slarpFunction skipwhite ") (add-words (definitions) " " false) (emit "
+syntax keyword slarpDefineType contained nextgroup=slarpTypeName skipwhite ") (add-words (type-definitions) " " false) (emit "
+syntax keyword slarpStatement contained ") (add-words (top-level) " " false) (emit "
+syntax keyword slarpStatement contained ") (add-words (control) " " false) (emit "
+syntax keyword slarpMacro contained ") (add-words (library) " " false) (emit "
+syntax keyword slarpOperator contained ") (add-words (operators) " " false) (emit "
+syntax match slarpField contained /\\.\\k\\+/
+syntax match slarpFunction contained /[^][()\"; \\t]\\+/
+syntax match slarpTypeName contained /[^][()\"; \\t]\\+/
+
+\" The last one that fits wins.
+syntax match slarpType /\\%(\\k\\&[^.]\\)\\@1<!\\u[^][()\"; \\t.]*/
+syntax match slarpModule /\\k\\@1<!\\%(\\u[^][()\"; \\t.]*\\.\\)\\+/ nextgroup=slarpType
+syntax match slarpSign /\\k\\@1<!\\%(%@\\|[&@%'`]\\)/
+syntax match slarpHole /\\k\\@1<!?\\k*/
+syntax match slarpNumber /\\k\\@1<!-\\=\\d\\+\\%(\\.\\d\\+\\)\\=\\%([eE][-+]\\=\\d\\+\\)\\=\\%([iuf]\\d\\+\\)\\=\\k\\@!/
+syntax match slarpNumber /\\k\\@1<!0x\\x\\+\\k\\@!/
+syntax keyword slarpBoolean true false
+syntax match slarpUnit /()/
+syntax match slarpCharacter /\\\\\\%(\\a\\+\\|\\A\\)/
+syntax region slarpString start=/\"/ skip=/\\\\./ end=/\"/ contains=slarpBadEscape,slarpEscape,@Spell
+syntax match slarpBadEscape contained /\\\\./
+syntax match slarpEscape contained /\\\\[nrte\"\\\\]/
+syntax keyword slarpTodo contained TODO FIXME XXX NOTE
+syntax match slarpComment /;.*/ contains=slarpTodo,@Spell
+syntax match slarpShebang /\\%^#!.*/
+
+\" A string can have any number of lines.
+syntax sync fromstart
+
+highlight default link slarpDefine Keyword
+highlight default link slarpDefineType Keyword
+highlight default link slarpStatement Statement
+highlight default link slarpMacro Macro
+highlight default link slarpOperator Operator
+highlight default link slarpField Identifier
+highlight default link slarpFunction Function
+highlight default link slarpTypeName Type
+highlight default link slarpType Type
+highlight default link slarpModule Include
+highlight default link slarpSign Special
+highlight default link slarpHole Todo
+highlight default link slarpNumber Number
+highlight default link slarpBoolean Boolean
+highlight default link slarpUnit Constant
+highlight default link slarpCharacter Character
+highlight default link slarpString String
+highlight default link slarpEscape SpecialChar
+highlight default link slarpBadEscape Error
+highlight default link slarpTodo Todo
+highlight default link slarpComment Comment
+highlight default link slarpShebang PreProc
+
+let b:current_syntax = 'slarp'
+")))
+
+  ; ---------------------------------------------------------- VS Code
+
+  ; VS Code keeps a list of its extensions, so it does not see a folder that somebody puts there. It has to install this itself.
+  (sig install (Fn [] Unit))
+  (defn install []
+    (do (sys-close (make-temp)) ; for a name that nobody has
+        (add-to-path temp-path)
+        (add-to-path ".vsix")
+        (extension-file)
+        (save)
+        (cmd-arg (if (= (cmd-int (sys-access (on-a-mac) 0)) 0) (on-a-mac) (if (is-windows) "code.cmd" "code")))
+        (cmd-arg "--install-extension")
+        (cmd-arg path)
+        (let [code (cmd-wait (cmd-start 0 1 2))]
+          (do (sys-unlink path)
+              (sys-unlink temp-path)
+              (when (/= code 0)
+                (fatal "slarp: cannot start VS Code to install this. Run slarp editor vscode FOLDER, and give VS Code the file that this makes\n"))))))
+
+  ; There, `code` is only in the PATH of who asked for that.
+  (sig on-a-mac (Fn [] (Ptr Byte)))
+  (defn on-a-mac [] "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code")
+
+  ; An extension is a zip. Nothing in this one is compressed.
+  (sig extension-file (Fn [] Unit))
+  (defn extension-file []
+    (do (set! out-len    0)
+        (set! part-count 0)
+        (begin-part "extension/package.json") (package-file) (end-part)
+        (begin-part "extension/language-configuration.json") (configuration-file) (end-part)
+        (begin-part "extension/slarp.tmLanguage.json") (grammar-file) (end-part)
+        (end-parts)))
+
+  (def part-count 0)
+  (def part-from  (static Int 3)) ; where its header is in `out`
+  (def part-start 0)              ; and where the last one starts itself
+
+  ; A number as `size` bytes, the lowest one first.
+  (sig put-number (Fn [Int Int] Unit))
+  (defn put-number [n size] (do (put (Int.to-byte (mod n 256))) (when (> size 1) (put-number (/ n 256) (- size 1)))))
+
+  ; The version of the format, no flags, not compressed, and made on the first day that it knows: then a file stays the same.
+  (sig put-kind (Fn [] Unit))
+  (defn put-kind [] (do (put-number 20 2) (put-number 0 4) (put-number 0 2) (put-number 33 2)))
+
+  (sig begin-part (Fn [(Ptr Byte)] Unit))
+  (defn begin-part [name]
+    (do (Pointer.set! part-from part-count out-len)
+        (set! part-count (+ part-count 1))
+        (emit "PK") (put-number 0x0403 2) (put-kind)
+        (put-number 0 4) (put-number 0 4) (put-number 0 4) ; for end-part
+        (put-number (str-len name) 2) (put-number 0 2)
+        (emit name)
+        (set! part-start out-len)))
+
+  (sig end-part (Fn [] Unit))
+  (defn end-part []
+    (let [end out-len size (- out-len part-start)]
+      (do (set! out-len (+ (Pointer.get part-from (- part-count 1)) 14))
+          (put-number (sum-of part-start end) 4) (put-number size 4) (put-number size 4)
+          (set! out-len end))))
+
+  ; The CRC-32 of a part of `out`.
+  (sig sum-of (Fn [Int Int] Int))
+  (defn sum-of [from to]
+    (let [sum 0xFFFFFFFF i from bit 0]
+      (do (while (< i to)
+            (do (set! sum (bit-xor sum (Byte.to-int (Pointer.get out i))))
+                (set! bit 0)
+                (while (< bit 8)
+                  (do (set! sum (bit-xor (/ sum 2) (* (mod sum 2) 0xEDB88320))) (set! bit (+ bit 1))))
+                (set! i (+ i 1))))
+          (bit-xor sum 0xFFFFFFFF))))
+
+  ; The list of all parts, that repeats what their headers say.
+  (sig end-parts (Fn [] Unit))
+  (defn end-parts []
+    (let [start out-len i 0]
+      (do (while (< i part-count)
+            (let [from (Pointer.get part-from i) name-len (Byte.to-int (Pointer.get out (+ from 26))) j 4]
+              (do (emit "PK") (put-number 0x0201 2) (put-number 20 2)
+                  (while (< j 30) (do (put (Pointer.get out (+ from j))) (set! j (+ j 1))))
+                  (put-number 0 6) (put-number 0 4) (put-number from 4)
+                  (while (< j (+ 30 name-len)) (do (put (Pointer.get out (+ from j))) (set! j (+ j 1))))
+                  (set! i (+ i 1)))))
+          (let [size (- out-len start)]
+            (do (emit "PK") (put-number 0x0605 2) (put-number 0 4) (put-number part-count 2) (put-number part-count 2)
+                (put-number size 4) (put-number start 4) (put-number 0 2))))))
+
+  (sig package-file (Fn [] Unit))
+  (defn package-file []
+    (do (emit "{
+  \"description\": \"The colours of Slarp. ") (emit (mark)) (emit "\",
+  \"name\": \"slarp\",
+  \"displayName\": \"Slarp\",
+  \"publisher\": \"slarp\",
+  \"version\": \"1.0.0\",
+  \"engines\": { \"vscode\": \"^1.60.0\" },
+  \"categories\": [\"Programming Languages\"],
+  \"contributes\": {
+    \"languages\": [{
+      \"id\": \"slarp\",
+      \"aliases\": [\"Slarp\"],
+      \"extensions\": [\".slarp\"],
+      \"firstLine\": \"^#!.*\\\\bslarp\\\\b\",
+      \"configuration\": \"./language-configuration.json\"
+    }],
+    \"grammars\": [{ \"language\": \"slarp\", \"scopeName\": \"source.slarp\", \"path\": \"./slarp.tmLanguage.json\" }],
+    \"configurationDefaults\": { \"[slarp]\": { \"editor.tabSize\": 2, \"editor.insertSpaces\": true } }
+  }
+}
+")))
+
+  (sig configuration-file (Fn [] Unit))
+  (defn configuration-file []
+    (do (emit "// ") (emit (mark)) (emit "
+{
+  \"comments\": { \"lineComment\": \";\" },
+  \"brackets\": [[\"(\", \")\"], [\"[\", \"]\"]],
+  \"autoClosingPairs\": [
+    { \"open\": \"(\", \"close\": \")\", \"notIn\": [\"string\", \"comment\"] },
+    { \"open\": \"[\", \"close\": \"]\", \"notIn\": [\"string\", \"comment\"] },
+    { \"open\": \"\\\"\", \"close\": \"\\\"\", \"notIn\": [\"string\", \"comment\"] }
+  ],
+  \"surroundingPairs\": [[\"(\", \")\"], [\"[\", \"]\"], [\"\\\"\", \"\\\"\"]],
+  \"wordPattern\": ") (quoted "[^\\s()\\[\\]\";&@%'`]+") (emit "
+}
+")))
+
+  ; A pattern as a string of JSON.
+  (sig quoted (Fn [(Ptr Byte)] Unit))
+  (defn quoted [text] (do (put \") (escaped text) (put \")))
+
+  (sig escaped (Fn [(Ptr Byte)] Unit))
+  (defn escaped [text]
+    (let [i 0]
+      (while (/= (Pointer.get text i) (Int.to-byte 0))
+        (let [c (Pointer.get text i)]
+          (do (when (or (= c \") (= c \\)) (put \\)) (put c) (set! i (+ i 1)))))))
+
+  ; What fits this pattern has this colour.
+  (sig rule (Fn [(Ptr Byte) (Ptr Byte)] Unit))
+  (defn rule [colour pattern]
+    (do (emit "    { \"name\": \"") (emit colour) (emit ".slarp\", \"match\": ") (quoted pattern) (emit " },\n")))
+
+  ; The pattern for one of these words right behind a bracket.
+  (sig begin-words (Fn [(Ptr Byte)] Unit))
+  (defn begin-words [words]
+    (do (emit "\"") (escaped "(?<=\\()\\s*(") (add-words words "|" true) (escaped ")(?![^\\s()\\[\\]\";])")))
+
+  (sig rule-words (Fn [(Ptr Byte) (Ptr Byte)] Unit))
+  (defn rule-words [colour words]
+    (do (emit "    { \"name\": \"") (emit colour) (emit ".slarp\", \"match\": ") (begin-words words) (emit "\" },\n")))
+
+  ; The same, with a colour for the name that comes after it.
+  (sig rule-names (Fn [(Ptr Byte) (Ptr Byte)] Unit))
+  (defn rule-names [colour words]
+    (do (emit "    { \"match\": ") (begin-words words) (escaped "(?:\\s+([^\\s()\\[\\]\";]+))?")
+        (emit "\", \"captures\": { \"1\": { \"name\": \"keyword.other.definition.slarp\" }, \"2\": { \"name\": \"") (emit colour)
+        (emit ".slarp\" } } },\n")))
+
+  ; The first one that fits wins, at the first place where one does.
+  (sig grammar-file (Fn [] Unit))
+  (defn grammar-file []
+    (do (emit "{
+  \"information_for_contributors\": [\"") (emit (mark)) (emit "\"],
+  \"name\": \"Slarp\",
+  \"scopeName\": \"source.slarp\",
+  \"patterns\": [
+")
+        (rule "comment.line.shebang" "\\A#!.*$")
+        (rule "comment.line.semicolon" ";.*$")
+        (emit "    { \"name\": \"string.quoted.double.slarp\", \"begin\": \"\\\"\", \"end\": \"\\\"\", \"patterns\": [
+  ")
+        (rule "constant.character.escape" "\\\\[nrte\"\\\\]")
+        (emit "      { \"name\": \"invalid.illegal.escape.slarp\", \"match\": ") (quoted "\\\\.") (emit " }
+    ] },
+")
+        (rule "constant.character" "\\\\(?:[A-Za-z]+|[^A-Za-z])")
+        (rule "constant.language.unit" "\\(\\)")
+        (rule-names "entity.name.function" (definitions))
+        (rule-names "entity.name.type" (type-definitions))
+        (rule-words "keyword.control" (top-level))
+        (rule-words "keyword.control" (control))
+        (rule-words "keyword.control.macro" (library))
+        (rule-words "keyword.operator" (operators))
+        (rule "variable.other.member" "(?<=\\()\\s*\\.[^\\s()\\[\\]\";]+")
+        (rule "constant.numeric"
+              "(?<![^\\s()\\[\\]\";&@%'`])(?:0x[0-9A-Fa-f]+|-?\\d+(?:\\.\\d+)?(?:[eE][-+]?\\d+)?(?:[iuf]\\d+)?)(?![^\\s()\\[\\]\";])")
+        (rule "constant.language" "(?<![^\\s()\\[\\]\";&@%'`])(?:true|false)(?![^\\s()\\[\\]\";])")
+        (rule "invalid.unimplemented.hole" "(?<![^\\s()\\[\\]\";&@%'`])\\?[^\\s()\\[\\]\";]*")
+        (rule "entity.name.namespace" "(?<![^\\s()\\[\\]\";&@%'`])(?:[A-Z][^\\s()\\[\\]\";.]*\\.)+")
+        (rule "entity.name.type" "(?<![^\\s()\\[\\]\";&@%'`.])[A-Z][^\\s()\\[\\]\";.]*")
+        (emit "    { \"name\": \"keyword.operator.sign.slarp\", \"match\": ") (quoted "(?<![^\\s()\\[\\]\";&@%'`])(?:%@|[&@%'`])") (emit " }
+  ]
+}
+"))))

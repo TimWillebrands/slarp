@@ -1,0 +1,285 @@
+; What compiles and still says less or more than it means, for `slarp lint`. docs/style.md has a table of it.
+;
+; This reads how a program is written and nothing else: it knows no types, and does not read what the program includes. There is
+; no way to make an exception, so a rule belongs here only if what it finds is always better without it. If that depends on
+; what a function does or on a type, leave it alone.
+(defmodule Lint
+  (use Tables Output Diagnostics Nodes Reader Numbers Source Facts Infer.Terms Expand.Names)
+  (private in-code in-macro in-template arg is-form is-unit is-true is-false is-same is-made-of is-pure is-steady
+           is-plain-operator mentions has-splice begin-finding end-finding emit-opposite finding walk walk-all look-at look-at-do look-at-if
+           look-at-cond
+           look-at-not look-at-equal look-at-same look-at-let look-at-match look-at-names never-used always)
+
+  (def found 0) ; how many
+
+  ; Where a form is: in the program itself, in the code of a macro, or in a template of that.
+  (def in-code     0)
+  (def in-macro    1)
+  (def in-template 2)
+
+  ; ---------------------------------------------------------- forms
+
+  ; What is at place k in list n, where its first word has place 0. 0 if there is nothing.
+  (sig arg (Fn [Int Int] Int))
+  (defn arg [n k]
+    (let [c (value n) i 0]
+      (do (while (and (/= c 0) (< i k)) (do (set! c (next c)) (set! i (+ i 1))))
+          c)))
+
+  (sig is-form (Fn [Int (Ptr Byte)] Bool))
+  (defn is-form [n text] (and (/= n 0) (and (= (kind n) k-list) (and (/= (value n) 0) (node-is (value n) text)))))
+
+  (sig is-unit (Fn [Int] Bool))
+  (defn is-unit [n] (and (= (kind n) k-list) (= (value n) 0)))
+  (sig is-true (Fn [Int] Bool))
+  (defn is-true [n] (node-is n "true"))
+  (sig is-false (Fn [Int] Bool))
+  (defn is-false [n] (node-is n "false"))
+
+  ; Are a and b written the same?
+  (sig is-same (Fn [Int Int] Bool))
+  (defn is-same [a b]
+    (let [k (kind a) c (value a) d (value b)]
+      (cond (/= k (kind b)) false
+            (or (= k k-ref) (= k k-copy)) (is-same c d)
+            (or (= k k-list) (= k k-arr))
+            (do (while (and (and (/= c 0) (/= d 0)) (is-same c d)) (do (set! c (next c)) (set! d (next d))))
+                (and (= c 0) (= d 0)))
+            (or (= k k-str) (= k k-number))
+            (and (and (= (Pointer.get node-len a) (Pointer.get node-len b)) (= (Pointer.get node-type a) (Pointer.get node-type b)))
+                 (same-bytes (Pointer.add src c) (Pointer.add src d) (Pointer.get node-len a)))
+            (= c d))))
+
+  ; Are there only names, literals and these operators in n? No function can have such a name, as they are built in.
+  (sig is-made-of (Fn [Int (Ref (Fn [Int] Bool))] Bool))
+  (defn is-made-of [n operator]
+    (let [k (kind n) c (value n) same true]
+      (cond (or (= k k-ref) (= k k-copy)) (is-made-of c operator)
+            (= k k-arr) false
+            (/= k k-list) true
+            (= c 0) true
+            (not (operator c)) false
+            (do (set! c (next c))
+                (while (and same (/= c 0)) (do (set! same (is-made-of c operator)) (set! c (next c))))
+                same))))
+
+  ; Does n only work something out? A division can stop the program.
+  (sig is-pure (Fn [Int] Bool))
+  (defn is-pure [n] (is-made-of n &(fn [f] (is-plain-operator f))))
+
+  ; Does n give the same each time, as long as nothing else runs in between?
+  (sig is-steady (Fn [Int] Bool))
+  (defn is-steady [n] (is-made-of n &(fn [f] (or (is-plain-operator f) (or (node-is f "/") (node-is f "mod"))))))
+
+  (sig is-plain-operator (Fn [Int] Bool))
+  (defn is-plain-operator [f]
+    (and (= (kind f) k-sym)
+         (Format.is-among (Pointer.get sym-off (value f)) (Pointer.get sym-len (value f))
+                          "+ - * = /= < <= > >= and or not bit-and bit-or bit-xor bit-not bit-shift-left bit-shift-right")))
+
+  ; Is name s somewhere in n?
+  (sig mentions (Fn [Int Int] Bool))
+  (defn mentions [n s]
+    (let [k (kind n) c (value n) found false]
+      (cond (= k k-sym) (= c s)
+            (or (= k k-ref) (= k k-copy)) (mentions c s)
+            (or (= k k-list) (= k k-arr))
+            (do (while (and (not found) (/= c 0)) (do (set! found (mentions c s)) (set! c (next c))))
+                found)
+            false)))
+
+  ; Is there something in n that a template fills in with any number of forms?
+  (sig has-splice (Fn [Int] Bool))
+  (defn has-splice [n]
+    (let [c (value n) found false]
+      (do (while (and (not found) (/= c 0)) (do (set! found (is-form c "unquote-splicing")) (set! c (next c))))
+          found)))
+
+  ; ---------------------------------------------------------- what to say
+
+  ; A finding has the lines of an error: where and what, the form, and what to write instead.
+  (sig begin-finding (Fn [Int] Unit))
+  (defn begin-finding [at]
+    (do (set! to-body true) (set! body-len 0) (emit-line (line-of at)) (emit ": lint: ")))
+
+  (sig end-finding (Fn [Int (Ptr Byte) Int Int Int] Unit))
+  (defn end-finding [n text a b c]
+    (let [i 0 k 0]
+      (do (emit "\n  in: ") (emit-form n form-room)
+          (emit "\n  fix: ")
+          (while (/= (Pointer.get text i) (Int.to-byte 0))
+            (let [here (Pointer.get text i) form (cond (= k 0) a (= k 1) b c)]
+              (do (cond (= here \%) (emit-form form form-room) (= here \!) (emit-opposite form) (put here))
+                  (when (or (= here \%) (= here \!)) (set! k (+ k 1)))
+                  (set! i (+ i 1)))))
+          (put \newline)
+          (set! to-body false)
+          (write-all 2 body body-len)
+          (set! found (+ found 1)))))
+
+  ; The test that is true when n is not.
+  (sig emit-opposite (Fn [Int] Unit))
+  (defn emit-opposite [n]
+    (let [equal (is-form n "=") differs (is-form n "/=")]
+      (cond (and (is-form n "not") (= (chain-len (value n)) 2)) (emit-form (arg n 1) form-room)
+            (and (or equal differs) (= (chain-len (value n)) 3))
+            (do (emit (if equal "(/= " "(= ")) (emit-form (arg n 1) form-room) (put \space) (emit-form (arg n 2) form-room) (put \)))
+            (do (emit "(not ") (emit-form n form-room) (put \))))))
+
+  ; Say this about n, which is at the line of `at`. In `text` the first % is form a, the second is b, and the
+  ; third is c. A ! is such a form too, but the opposite of it.
+  (sig finding (Fn [Int Int (Ptr Byte) (Ptr Byte) Int Int Int] Unit))
+  (defn finding [at n message text a b c] (do (begin-finding at) (emit message) (end-finding n text a b c)))
+
+  ; ---------------------------------------------------------- the forms
+
+  (sig walk (Fn [Int Int] Unit))
+  (defn walk [n where]
+    (let [k (kind n)]
+      (cond (or (= k k-ref) (= k k-copy)) (walk (value n) where)
+            (= k k-arr) (walk-all (value n) where)
+            (or (/= k k-list) (is-form n "quote")) ()
+            (is-form n "quasiquote") (walk-all (arg n 1) in-template)
+            (or (is-form n "unquote") (is-form n "unquote-splicing")) (walk-all (arg n 1) in-macro)
+            (let [inside (if (or (is-form n "defmacro") (is-form n "defndynamic")) in-macro where)]
+              (do (when (not (has-splice n)) (look-at n inside (chain-len (value n))))
+                  (walk-all (value n) inside))))))
+
+  (sig walk-all (Fn [Int Int] Unit))
+  (defn walk-all [first where]
+    (let [c first] (while (/= c 0) (do (walk c where) (set! c (next c))))))
+
+  (sig look-at (Fn [Int Int Int] Unit))
+  (defn look-at [n where len]
+    (let [a (arg n 1) b (arg n 2)]
+      (cond (is-form n "do") (look-at-do n len)
+            (and (is-form n "if") (= len 4)) (look-at-if n a b (arg n 3) where)
+            (and (is-form n "cond") (and (> len 3) (= (mod len 2) 0))) (look-at-cond n len)
+            (and (is-form n "not") (= len 2)) (look-at-not n a)
+            (and (is-form n "set!") (= len 3))
+            (when (and (= (kind a) k-sym) (is-same a b)) (finding n n "this does nothing" "leave it out" 0 0 0))
+            (and (or (is-form n "=") (is-form n "/=")) (= len 3)) (when (/= where in-macro) (look-at-equal n a b))
+            (and (or (or (is-form n "and") (is-form n "or")) (or (is-form n "<") (is-form n ">"))) (= len 3)) (look-at-same n a b)
+            (and (is-form n "let") (= len 3)) (look-at-let n a b)
+            (and (is-form n "fn") (= len 3)) (look-at-names n a b)
+            (and (or (is-form n "defn") (or (is-form n "defmacro") (is-form n "defndynamic"))) (= len 4))
+            (look-at-names n b (arg n 3))
+            (or (is-form n "match") (is-form n "match-ref")) (look-at-match b)
+            ())))
+
+  (sig look-at-do (Fn [Int Int] Unit))
+  (defn look-at-do [n len]
+    (let [c (arg n 1)]
+      (if (= len 2)
+        (finding n n "a do around one form" "%" c 0 0)
+        (while (/= c 0)
+          (do (when (and (is-form c "do") (> (chain-len (value c)) 2))
+                (finding c n "a do in a do" "put what is in it in the outer one" 0 0 0))
+              (when (and (/= (next c) 0) (and (/= (kind c) k-sym) (and (/= (kind c) k-ref) (and (/= (kind c) k-copy) (is-pure c)))))
+                (finding c n "this does nothing" "leave it out" 0 0 0))
+              (set! c (next c)))))))
+
+  (sig look-at-if (Fn [Int Int Int Int Int] Unit))
+  (defn look-at-if [n test a b where]
+    (cond (always n test "%" (if (is-true test) a b)) ()
+          (is-same a b) (finding n n "both sides of this if are the same" "%" a 0 0)
+          (and (is-true a) (is-false b)) (finding n n "this if gives what its test gives" "%" test 0 0)
+          (and (is-false a) (is-true b)) (finding n n "this if gives the opposite of its test" "!" test 0 0)
+          (= where in-macro) () ; there, () is a form like any other
+          (is-unit b) (finding n n "an if with one side" "(when % %)" test a 0)
+          (is-unit a) (finding n n "an if with one side" "(when ! %)" test b 0)
+          ()))
+
+  ; Say it if the test is written out. Returns whether it was.
+  (sig always (Fn [Int Int (Ptr Byte) Int] Bool))
+  (defn always [n test text a]
+    (do (cond (is-true test) (finding test n "this test is always true" text a 0 0)
+              (is-false test) (finding test n "this test is always false" text a 0 0)
+              ())
+        (or (is-true test) (is-false test))))
+
+  (sig look-at-cond (Fn [Int Int] Unit))
+  (defn look-at-cond [n len]
+    (let [test (arg n 1)]
+      (do (when (= len 4) (finding n n "a cond with one test" "(if % % %)" test (next test) (arg n 3)))
+          (while (/= (next test) 0)
+            (do (when (not (always n test (if (is-true test) "% as the default, without what comes after it" "leave it out, with its value")
+                                   (next test)))
+                  (let [later (next (next test)) going (is-steady test)]
+                    (while (and going (/= (next later) 0))
+                      (cond (is-same test later)
+                            (do (finding later n "this test is in the cond already" "leave it out, with its value" 0 0 0) (set! going false))
+                            (is-steady later) (set! later (next (next later)))
+                            (set! going false)))))
+                (set! test (next (next test))))))))
+
+  (sig look-at-not (Fn [Int Int] Unit))
+  (defn look-at-not [n a]
+    (cond (is-form a "not") (finding n n "a not around a not" "!" a 0 0)
+          (and (is-form a "=") (= (chain-len (value a)) 3)) (finding n n "a not around a =" "!" a 0 0)
+          (and (is-form a "/=") (= (chain-len (value a)) 3)) (finding n n "a not around a /=" "!" a 0 0)
+          ()))
+
+  (sig look-at-equal (Fn [Int Int Int] Unit))
+  (defn look-at-equal [n a b]
+    (let [literal (if (or (is-true a) (is-false a)) a b) other (if (= literal a) b a)]
+      (when (or (is-true literal) (is-false literal))
+        (finding n n "a Bool needs no comparison" (if (= (is-true literal) (is-form n "=")) "%" "!") other 0 0))))
+
+  ; Not for = and the like: (= x x) asks whether x is a number, and not NaN.
+  (sig look-at-same (Fn [Int Int Int] Unit))
+  (defn look-at-same [n a b]
+    (when (and (is-same a b) (is-steady a))
+      (finding n n "both sides are the same" (if (or (is-form n "and") (is-form n "or")) "%" "false") a 0 0)))
+
+  ; ---------------------------------------------------------- names that are never used
+
+  ; What starts with _ is there on purpose, and what starts with a colon is no name, as :rest.
+  (sig never-used (Fn [Int Int] Unit))
+  (defn never-used [n name]
+    (let [first (Pointer.get src (Pointer.get sym-off (value name)))]
+      (when (not (or (= first \_) (= first \:)))
+        (do (begin-finding name)
+            (emit-sym (value name))
+            (emit " is never used")
+            (end-finding n "leave it out, or call it _%" name 0 0)))))
+
+  (sig look-at-names (Fn [Int Int Int] Unit))
+  (defn look-at-names [n names body]
+    (let [c (if (= (kind names) k-arr) (value names) 0)]
+      (while (/= c 0)
+        (do (when (and (= (kind c) k-sym) (not (mentions body (value c)))) (never-used n c))
+            (set! c (next c))))))
+
+  ; A name is there for the values behind its own and for the body, up to where the same name is made again.
+  (sig look-at-let (Fn [Int Int Int] Unit))
+  (defn look-at-let [n names body]
+    (let [c (if (= (kind names) k-arr) (value names) 0)]
+      (do (when (and (= (kind names) k-arr) (= c 0)) (finding n n "a let without names" "%" body 0 0))
+          (while (and (/= c 0) (/= (next c) 0))
+            (let [later (next (next c)) used false going true]
+              (do (when (= (kind c) k-sym)
+                    (do (while (and (and going (not used)) (and (/= later 0) (/= (next later) 0)))
+                          (do (set! used  (mentions (next later) (value c)))
+                              (set! going (not (is-same later c)))
+                              (set! later (next (next later)))))
+                        (when (not (or used (and going (mentions body (value c))))) (never-used n c))))
+                  (set! c (next (next c)))))))))
+
+  (sig look-at-match (Fn [Int] Unit))
+  (defn look-at-match [first]
+    (let [pattern first]
+      (while (and (/= pattern 0) (/= (next pattern) 0))
+        (do (when (and (= (kind pattern) k-list) (/= (value pattern) 0))
+              (let [c (next (value pattern))]
+                (while (/= c 0)
+                  (do (when (and (= (kind c) k-sym) (not (mentions (next pattern) (value c)))) (never-used pattern c))
+                      (set! c (next c))))))
+            (set! pattern (next (next pattern)))))))
+
+  ; ----------------------------------------------------------
+
+  ; Look at the file in src. Returns how much there is to say about it.
+  (sig lint (Fn [] Int))
+  (defn lint []
+    (do (name-source) (init-numbers) (read-forms (fn [n] (walk n in-code))) found)))

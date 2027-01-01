@@ -16,6 +16,9 @@ Every command of `slarp`, what it prints and how it exits. To try most of them o
 | `slarp look x.slarp 'Array.*'` | [Finds definitions](#look), with their type, place and comment, and what they reach outside the program |
 | `slarp eval x.slarp '(f 1)'` | [Prints the value](#eval) of an expression |
 | `slarp test x.slarp` | [Runs the tests](#test) in the file |
+| `slarp fmt x.slarp` | [Lays the file out](#fmt) as all Slarp is |
+| `slarp lint x.slarp` | [Finds what says less or more than it means](#lint) |
+| `slarp editor neovim` | [Teaches an editor](#editor) the colours of Slarp |
 
 `slarp ./check` runs a file that is called `check`.
 
@@ -121,6 +124,24 @@ a test failed, and also if there are no tests.
   `wait4`, `socketpair` and `readv`. For a program without `alloc`, `eval` adds `malloc` and `free` too. Neither command works
   for a program that registers one of these with another type. `eval` does not work either if the `alloc` of the program gives no memory.
 - If a function has a name that starts with `test-` and no parameters, but does not give a `Bool`, stderr says that it is not run.
+
+## fmt
+
+`slarp fmt FILE ...` gives each file [the one layout](style.md#layout), and prints the paths of those that it changed.
+
+- A folder stands for all `.slarp` files in it and in the folders in it, without what starts with a dot and without links. `-` stands for stdin, and then the result goes to stdout.
+- `slarp fmt --check FILE ...` changes nothing. It prints the paths of the files that are not laid out like that, and the exit code is 1 if there are any. Use it in CI.
+- If a file has an error in its brackets or its words, stderr says where, the file stays as it was, and the exit code is 1. `fmt` still does the others.
+
+## lint
+
+`slarp lint FILE ...` prints [what it finds](style.md#what-lint-finds) to stderr, with the line, the form and what to write instead. The exit code is 1 if it found something. It takes folders
+and `-` as `fmt` does, and changes nothing.
+
+## editor
+
+`slarp editor neovim`, `vim` or `vscode` [writes the files](style.md#editors) that give Slarp its colours there, and prints their paths. With a folder behind it, they go in that folder. If there is a file in
+the way that `slarp editor` did not write, it stays, and the exit code is 1.
 
 ## Targets
 

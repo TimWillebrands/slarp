@@ -167,6 +167,7 @@ your `PATH`. [Start](docs/start.md) goes through this step by step.
 | Draw on the desktop or play sound | [Raylib](docs/raylib.md), [R3D](docs/r3d.md), [Binding reference](docs/raylib-api.md) |
 | Draw a 3D scene, or let things fall and collide | [Filament](docs/filament.md), [Jolt](docs/jolt.md) |
 | See where Slarp is going | [An operating system](docs/os.md) |
+| Format a file, find what can be simpler, or get colours in an editor | [Style](docs/style.md) |
 | Look something up | [Commands](docs/commands.md), [Library](docs/library.md), [Errors](docs/errors.md) |
 | Change the language | [Compiler](docs/compiler.md), which says what is in [Front end](docs/front-end.md), [Diagnostics](docs/diagnostics.md) and [Back end](docs/back-end.md) |
 

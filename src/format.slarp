@@ -1,0 +1,707 @@
+; The one way to lay out Slarp, for `slarp fmt`. docs/style.md has the rules, and there is nothing to set.
+;
+; Who writes a program says where a line ends. All else comes from here: how far a line goes in, one space between two forms,
+; and brackets right behind what they close. Only a line that is wider than `widest` gets more ends, from the outside in.
+;
+; The reader has read the file before, so the brackets fit and every word is one. But it throws comments away, so this reads
+; the text again, into forms of its own. It prints those to `out`, and compares the words of that with the source: a mistake in
+; here may never change a program.
+(defmodule Format
+  (use Tables Output Nodes Reader Numbers Linker Source)
+  (private max-forms count form-kind form-from form-open form-to form-next form-first form-ends form-column
+           at-line at-column at-open end-line end-column
+           new-form is-tail column-of pass-space read-comment sign-length read-item read-whole read-items
+           is-comment skip-comments first-form next-form is-name head-is is-body is-fn place-of
+           row column code waits beside-column beside-from long long-end done
+           form-pad broke width-of sign-width head-ends value-in value-at is-alone goes-on align close-group
+           note-count note-block block note-from note-column note-source note-comment align-comments max-of same-heads max-notes
+           say say-byte say-sign say-comment say-waiting pad note-length to-line go-to print-comment print-form print-list
+           print-units print-unit print-module is-module mend relax relax-part is-over split apart-from in-pairs starts-pair fits
+           last-of cut worth word-end find-word same-word same-words)
+
+  (def widest 150)
+
+  ; ---------------------------------------------------------- forms, with the comments between them
+
+  (def atom   0)
+  (def list   1)
+  (def array  2)
+  (def beside 3) ; a comment behind code
+  (def alone  4) ; a comment that starts its line
+
+  (def max-forms   600000)
+  (def count       1)                   ; 0 is no form
+  (def form-kind   (static Int 600000))
+  (def form-from   (static Int 600000)) ; where it is in src, with the signs in front of it, such as &
+  (def form-open   (static Int 600000)) ; and without those
+  (def form-to     (static Int 600000))
+  (def form-next   (static Int 600000))
+  (def form-first  (static Int 600000)) ; what is in a list
+  (def form-ends   (static Int 600000)) ; how many lines end in front of it. 2 is an empty line, and more than that too
+  (def form-column (static Int 600000)) ; of a comment, in the source
+
+  (def form-pad (static Int 600000))   ; how many more spaces go in front of it, to be in a column with others: see align
+
+  ; Where it was printed last.
+  (def at-line    (static Int 600000))
+  (def at-column  (static Int 600000))
+  (def at-open    (static Int 600000)) ; the column behind its signs
+  (def end-line   (static Int 600000))
+  (def end-column (static Int 600000))
+
+  (sig new-form (Fn [Int Int Int] Int))
+  (defn new-form [k from ends]
+    (let [n count]
+      (do (check-room n max-forms)
+          (Pointer.set! form-kind n  k)
+          (Pointer.set! form-from n  from)
+          (Pointer.set! form-open n  from)
+          (Pointer.set! form-next n  0)
+          (Pointer.set! form-first n 0)
+          (Pointer.set! form-ends n  ends)
+          (Pointer.set! form-pad n   0)
+          (set! count (+ n 1))
+          n)))
+
+  ; A character takes one column, also if it has more bytes. All of those but the first start with the bits 10.
+  (sig is-tail (Fn [Byte] Bool))
+  (defn is-tail [c] (= (/ (Byte.to-int c) 64) 2))
+
+  (sig column-of (Fn [Int] Int))
+  (defn column-of [at]
+    (let [i (- at 1) n 0]
+      (do (while (and (>= i 0) (/= (Pointer.get src i) \newline))
+            (do (when (not (is-tail (Pointer.get src i))) (set! n (+ n 1))) (set! i (- i 1))))
+          n)))
+
+  ; Go to what comes next. Returns how many lines end before that: 0, 1, or 2 for more.
+  (sig pass-space (Fn [] Int))
+  (defn pass-space []
+    (let [n 0]
+      (do (while (is-space (peek))
+            (do (when (and (= (peek) \newline) (< n 2)) (set! n (+ n 1))) (advance)))
+          n)))
+
+  (sig read-comment (Fn [Int Int] Int))
+  (defn read-comment [k ends]
+    (let [n (new-form k pos ends)]
+      (do (Pointer.set! form-column n (column-of pos))
+          (while (and (not (at-end)) (/= (peek) \newline)) (advance))
+          (let [end pos]
+            (do (while (is-space (Pointer.get src (- end 1))) (set! end (- end 1)))
+                (Pointer.set! form-to n end)))
+          n)))
+
+  ; How long the sign here is, that belongs to the form behind it, as Reader.read-form has them. 0 if there is none.
+  (sig sign-length (Fn [] Int))
+  (defn sign-length []
+    (let [c (peek) after (Pointer.get src (+ pos 1))]
+      (cond (or (= c \&) (= c \@)) 1
+            (and (= c \%) (= after \@)) 2
+            (and (or (= c \%) (or (= c \') (= c \`))) (begins-form after)) 1
+            0)))
+
+  ; The next form or comment, or 0 before a bracket that closes and at the end. A comment between a sign and its form comes
+  ; in front of both. `starts`: nothing of this file is on the line yet.
+  (sig read-item (Fn [Bool] Int))
+  (defn read-item [starts]
+    (let [ends (pass-space) from pos c (peek) first 0 last 0]
+      (cond (or (at-end) (or (= c \)) (= c \]))) 0
+            (= c \;) (read-comment (if (or starts (> ends 0)) alone beside) ends)
+            (do (while (> (sign-length) 0)
+                  (do (set! pos (+ pos (sign-length)))
+                      (pass-space)
+                      (while (= (peek) \;)
+                        (let [m (read-comment alone (if (= last 0) ends 1))]
+                          (do (if (= last 0) (set! first m) (Pointer.set! form-next last m))
+                              (set! last m)
+                              (pass-space))))))
+                (let [n (read-whole from (if (= last 0) ends 1))]
+                  (if (= last 0) n (do (Pointer.set! form-next last n) first)))))))
+
+  ; The form that starts here, with its signs from `from` on.
+  (sig read-whole (Fn [Int Int] Int))
+  (defn read-whole [from ends]
+    (let [c (peek) n (new-form (cond (= c \() list (= c \[) array atom) from ends)]
+      (do (Pointer.set! form-open n pos)
+          (if (or (= c \() (= c \[))
+            (do (advance) (Pointer.set! form-first n (read-items false)) (advance))
+            (set! pos (word-end src pos)))
+          (Pointer.set! form-to n pos)
+          n)))
+
+  (sig read-items (Fn [Bool] Int))
+  (defn read-items [starts]
+    (let [first (read-item starts) last first n first]
+      (do (while (/= n 0)
+            (do (while (/= (Pointer.get form-next last) 0) (set! last (Pointer.get form-next last)))
+                (set! n (read-item false))
+                (Pointer.set! form-next last n)))
+          first)))
+
+  (sig is-comment (Fn [Int] Bool))
+  (defn is-comment [n] (>= (Pointer.get form-kind n) beside))
+  (sig skip-comments (Fn [Int] Int))
+  (defn skip-comments [n]
+    (let [c n]
+      (do (while (and (/= c 0) (is-comment c)) (set! c (Pointer.get form-next c)))
+          c)))
+  (sig first-form (Fn [Int] Int))
+  (defn first-form [n] (skip-comments (Pointer.get form-first n)))
+  (sig next-form (Fn [Int] Int))
+  (defn next-form [n] (skip-comments (Pointer.get form-next n)))
+
+  ; ---------------------------------------------------------- how far a line goes in
+
+  ; Is form n a name, and not a literal?
+  (sig is-name (Fn [Int] Bool))
+  (defn is-name [n]
+    (let [c (Pointer.get src (Pointer.get form-open n))]
+      (and (= (Pointer.get form-kind n) atom) (not (or (is-digit c) (or (= c \") (= c \\)))))))
+
+  ; Is the text one of these words, with a space between them?
+  (sig is-among (Fn [Int Int (Ptr Byte)] Bool))
+  (defn is-among [off len words]
+    (let [i 0 found false]
+      (do (while (and (not found) (/= (Pointer.get words i) (Int.to-byte 0)))
+            (let [start i]
+              (do (while (and (/= (Pointer.get words i) \space) (/= (Pointer.get words i) (Int.to-byte 0))) (set! i (+ i 1)))
+                  (set! found (and (= (- i start) len) (same-bytes (Pointer.add src off) (Pointer.add words start) len)))
+                  (when (= (Pointer.get words i) \space) (set! i (+ i 1))))))
+          found)))
+
+  ; Does list n start with one of these names?
+  (sig head-is (Fn [Int (Ptr Byte)] Bool))
+  (defn head-is [n words]
+    (let [head (if (= (Pointer.get form-kind n) list) (first-form n) 0)]
+      (and (/= head 0) (is-among (Pointer.get form-open head) (- (Pointer.get form-to head) (Pointer.get form-open head)) words))))
+
+  ; What is in these goes in two columns. So does what is in the macros of a program that define something: defkernel.
+  (sig body-forms (Fn [] (Ptr Byte)))
+  (defn body-forms []
+    "defmodule defn defmacro defndynamic deftype def let fn if when while match match-ref the for foreach each-row unless try")
+  (sig is-body (Fn [Int] Bool))
+  (defn is-body [n]
+    (let [head (first-form n) from (Pointer.get form-open head) i from to (Pointer.get form-to head)]
+      (do (while (< i to) (do (when (= (Pointer.get src i) \.) (set! from (+ i 1))) (set! i (+ i 1))))
+          (or (head-is n (body-forms)) (source-starts from (- to from) "def")))))
+
+  (sig is-fn (Fn [Int] Bool))
+  (defn is-fn [n] (and (head-is n "fn") (= (Pointer.get form-from n) (Pointer.get form-open n))))
+
+  ; The column of form c if it starts a line. It is number k in list n, counted from 0. The ones before it have been printed.
+  (sig place-of (Fn [Int Int Int] Int))
+  (defn place-of [n c k]
+    (let [open (Pointer.get at-open n) head (first-form n) one (if (= head 0) 0 (next-form head))]
+      (cond (or (= (Pointer.get form-kind n) array) (or (= k 0) (not (is-name head)))) (+ open 1)
+            (or (or (= k 1) (is-body n)) (or (is-fn c) (/= (Pointer.get at-line one) (Pointer.get at-line head)))) (+ open 2)
+            (Pointer.get at-column one))))
+
+  ; ---------------------------------------------------------- values in a column
+  ;
+  ; Names that get a value on lines right below each other have those values in one column: the pairs of a let, a try or a
+  ; deftype, and the forms def and set!, with every set! that is in a module, such as Pointer.set!.
+
+  (def broke false) ; a line ended in what width-of saw
+
+  ; How wide n is on one line, or up to where its first line ends.
+  (sig width-of (Fn [Int] Int))
+  (defn width-of [n]
+    (let [wide (sign-width n) i (Pointer.get form-open n) c (Pointer.get form-first n) k 0]
+      (if (= (Pointer.get form-kind n) atom)
+        (do (while (and (not broke) (< i (Pointer.get form-to n)))
+              (do (cond (= (Pointer.get src i) \newline) (set! broke true)
+                        (is-tail (Pointer.get src i)) ()
+                        (set! wide (+ wide 1)))
+                  (set! i (+ i 1))))
+            wide)
+        (do (set! wide (+ wide 1))
+            (while (and (not broke) (/= c 0))
+              (if (or (is-comment c) (and (> k 0) (> (Pointer.get form-ends c) 0)))
+                (set! broke true)
+                (do (set! wide (+ (+ wide (if (> k 0) 1 0)) (width-of c))) (set! k (+ k 1)) (set! c (Pointer.get form-next c)))))
+            (if broke wide (+ wide 1))))))
+
+  (sig sign-width (Fn [Int] Int))
+  (defn sign-width [n]
+    (let [i (Pointer.get form-from n) wide 0]
+      (do (while (< i (Pointer.get form-open n))
+            (if (= (Pointer.get src i) \;)
+              (while (/= (Pointer.get src i) \newline) (set! i (+ i 1)))
+              (do (when (not (is-space (Pointer.get src i))) (set! wide (+ wide 1))) (set! i (+ i 1)))))
+          wide)))
+
+  ; Is the last part of the name that list n starts with one of these?
+  (sig head-ends (Fn [Int (Ptr Byte)] Bool))
+  (defn head-ends [n words]
+    (let [head (first-form n) i 0 from 0]
+      (and (/= head 0)
+           (do (set! i    (Pointer.get form-open head))
+               (set! from i)
+               (while (< i (Pointer.get form-to head)) (do (when (= (Pointer.get src i) \.) (set! from (+ i 1))) (set! i (+ i 1))))
+               (is-among from (- i from) words)))))
+
+  ; The value that c has: what comes behind it if that goes by pairs, or the last thing in it. 0 if it has none.
+  (sig value-in (Fn [Int Bool] Int))
+  (defn value-in [c pairs]
+    (if pairs (next-form c)
+      (let [v (if (and (= (Pointer.get form-kind c) list)
+                       (and (= (Pointer.get form-from c) (Pointer.get form-open c)) (head-ends c "def set!")))
+                (next-form (first-form c))
+                0)]
+        (if (or (= v 0) (= (next-form v) 0)) 0
+          (do (while (/= (next-form v) 0) (set! v (next-form v))) v)))))
+
+  ; How far the value v is from where c starts, with one space in between. -1 if it is on another line.
+  (sig value-at (Fn [Int Int Bool] Int))
+  (defn value-at [c v pairs]
+    (let [at (if pairs 0 1) i (if pairs c (Pointer.get form-first c))]
+      (do (set! broke false)
+          (while (and (not broke) (/= i v))
+            (do (set! at (+ (+ at (width-of i)) 1))
+                (set! i  (Pointer.get form-next i))
+                (when (or (is-comment i) (> (Pointer.get form-ends i) 0)) (set! broke true))))
+          (if broke -1 at))))
+
+  ; Is there nothing else on the lines of what starts with c and ends with e? `starts`: c is the first that can be there.
+  (sig is-alone (Fn [Int Int Bool] Bool))
+  (defn is-alone [c e starts]
+    (and (or starts (> (Pointer.get form-ends c) 0)) (or (= (next-form e) 0) (> (Pointer.get form-ends (next-form e)) 0))))
+
+  ; Is c on the line below e, with nothing in between but a comment behind e, and what goes on below that one?
+  (sig goes-on (Fn [Int Int] Bool))
+  (defn goes-on [e c]
+    (let [i (Pointer.get form-next e) column (if (is-comment i) (Pointer.get form-column i) 0)]
+      (do (while (and (/= i c) (or (= (Pointer.get form-kind i) beside)
+                                   (and (= (Pointer.get form-column i) column) (= (Pointer.get form-ends i) 1))))
+            (set! i (Pointer.get form-next i)))
+          (and (= i c) (and (= (Pointer.get form-ends c) 1) (/= (Pointer.get form-kind (Pointer.get form-next e)) alone))))))
+
+  ; Give the values of `first` and what comes after it their columns. All of it starts at `place`. `whole`: only what is on one
+  ; line counts, because what comes later was not broken into lines yet.
+  (sig align (Fn [Int Int Bool Bool] Unit))
+  (defn align [first place pairs whole]
+    (let [c first from 0 n 0 at 0 wide 0 before 0]
+      (do (while (and (/= c 0) (or (not pairs) (/= (next-form c) 0)))
+            (let [v (value-in c pairs) e (if pairs v c) far (if (= v 0) -1 (value-at c v pairs))
+                  width  (if (< far 0) 0 (width-of v))
+                  counts (and (>= far 0) (and (is-alone c e (= c first))
+                                              (and (not (and whole broke)) (<= (+ (+ place far) width) widest))))]
+              (do (when (and (> n 0) (not (and counts (and (goes-on before c) (or pairs (same-heads before c))))))
+                    (do (close-group from n at wide place pairs) (set! n 0)))
+                  (when (/= v 0) (Pointer.set! form-pad v 0))
+                  (when counts
+                    (do (when (= n 0) (do (set! from c) (set! at 0) (set! wide 0)))
+                        (Pointer.set! form-pad v far)
+                        (set! at   (max-of at far))
+                        (set! wide (max-of wide width))
+                        (set! n    (+ n 1))))
+                  (set! before e)
+                  (set! c      (next-form e)))))
+          (when (> n 0) (close-group from n at wide place pairs)))))
+
+  (sig max-of (Fn [Int Int] Int))
+  (defn max-of [a b] (if (> a b) a b))
+
+  ; Do lists a and b start with the same name?
+  (sig same-heads (Fn [Int Int] Bool))
+  (defn same-heads [a b]
+    (let [i (first-form a) j (first-form b) len (- (Pointer.get form-to i) (Pointer.get form-from i))]
+      (and (= len (- (Pointer.get form-to j) (Pointer.get form-from j)))
+           (same-bytes (Pointer.add src (Pointer.get form-from i)) (Pointer.add src (Pointer.get form-from j)) len))))
+
+  ; These n values go in column `at`, if the widest of them has room there. Their form-pad has where they would be.
+  (sig close-group (Fn [Int Int Int Int Int Bool] Unit))
+  (defn close-group [from n at wide place pairs]
+    (let [c from i 0 fits-there (<= (+ (+ place at) (+ wide 2)) widest)]
+      (while (< i n)
+        (let [v (value-in c pairs)]
+          (do (Pointer.set! form-pad v (if fits-there (- at (Pointer.get form-pad v)) 0))
+              (set! c (next-form (if pairs v c)))
+              (set! i (+ i 1)))))))
+
+  ; ---------------------------------------------------------- printing
+
+  (def row           0)
+  (def column        0)
+  (def code          0)  ; how wide the code on this line is, without the comment behind it
+  (def waits         0)  ; the comment that comes at the end of this line, behind the brackets that close
+  (def beside-column -1) ; where the last comment behind code came, until there is code again
+  (def beside-from   0)  ; and where that was in the source
+
+  (def done     -1)      ; up to this line nothing can be done about the width
+  (def long     -1)      ; the first line after that that is too wide, and how wide that is
+  (def long-end 0)
+
+  (sig say-byte (Fn [Byte] Unit))
+  (defn say-byte [c] (do (put c) (set! column (+ column 1))))
+
+  ; A part of the source as it is. In a text of more lines only the first one counts for the width.
+  (sig say (Fn [Int Int] Unit))
+  (defn say [from to]
+    (let [i from start row]
+      (while (< i to)
+        (let [c (Pointer.get src i)]
+          (do (put c)
+              (cond (= c \newline)
+                    (do (when (= row start) (do (set! code column) (note-length))) (set! row (+ row 1)) (set! column 0))
+                    (is-tail c) ()
+                    (set! column (+ column 1)))
+              (set! i (+ i 1)))))))
+
+  (sig pad (Fn [Int] Unit))
+  (defn pad [to] (while (< column to) (say-byte \space)))
+
+  (sig note-length (Fn [] Unit))
+  (defn note-length []
+    (when (and (> code widest) (and (< long 0) (> row done))) (do (set! long row) (set! long-end code))))
+
+  (sig say-sign (Fn [Int] Unit))
+  (defn say-sign [n]
+    (let [i (Pointer.get form-from n)]
+      (while (< i (Pointer.get form-open n))
+        (do (if (= (Pointer.get src i) \;)
+              (while (/= (Pointer.get src i) \newline) (set! i (+ i 1)))
+              (when (not (is-space (Pointer.get src i))) (say i (+ i 1))))
+            (set! i (+ i 1))))))
+
+  ; With a space behind the semicolons.
+  (sig say-comment (Fn [Int] Unit))
+  (defn say-comment [n]
+    (let [from (Pointer.get form-from n) to (Pointer.get form-to n) i from]
+      (do (while (and (< i to) (= (Pointer.get src i) \;)) (set! i (+ i 1)))
+          (say from i)
+          (when (and (< i to) (not (is-space (Pointer.get src i)))) (say-byte \space))
+          (say i to))))
+
+  ; The comments in `out` that are behind code, or that go on below one: see align-comments.
+  (def max-notes   200000)
+  (def note-count  0)
+  (def block       0)                   ; how many empty lines there were
+  (def note-block  (static Int 200000))
+  (def note-from   (static Int 200000)) ; where it starts in `out`
+  (def note-column (static Int 200000))
+  (def note-source (static Int 200000)) ; its column in the source
+
+  (sig note-comment (Fn [Int] Unit))
+  (defn note-comment [source]
+    (do (check-room note-count max-notes)
+        (Pointer.set! note-block note-count  block)
+        (Pointer.set! note-from note-count   out-len)
+        (Pointer.set! note-column note-count column)
+        (Pointer.set! note-source note-count source)
+        (set! note-count (+ note-count 1))))
+
+  ; Comments that were in one column stay in one, up to an empty line. So if the code pushed one of them to the right, the others
+  ; go along.
+  (sig align-comments (Fn [] Unit))
+  (defn align-comments []
+    (let [i note-count end out-len more 0 k 0]
+      (do ; first how far each one goes, in note-column, and then the text moves from the back to the front
+        (while (> i 0)
+          (let [high i to 0]
+            (do (set! i  (- i 1))
+                (set! to (Pointer.get note-column i))
+                (while (and (> i 0) (and (= (Pointer.get note-block (- i 1)) (Pointer.get note-block i))
+                                         (= (Pointer.get note-source (- i 1)) (Pointer.get note-source i))))
+                  (do (set! i (- i 1)) (set! to (max-of to (Pointer.get note-column i)))))
+                (set! k i)
+                (while (< k high)
+                  (do (Pointer.set! note-column k (- to (Pointer.get note-column k)))
+                      (set! more (+ more (Pointer.get note-column k)))
+                      (set! k    (+ k 1)))))))
+        (check-room (+ out-len more) max-out)
+        (set! out-len (+ out-len more))
+        (set! k       note-count)
+        (while (and (> more 0) (> k 0))
+          (do (set! k (- k 1))
+              (while (> end (Pointer.get note-from k))
+                (do (set! end (- end 1)) (Pointer.set! out (+ end more) (Pointer.get out end))))
+              (set! i (Pointer.get note-column k))
+              (while (> i 0) (do (set! i (- i 1)) (set! more (- more 1)) (Pointer.set! out (+ end more) \space))))))))
+
+  ; A comment behind code stays in its column, if the code leaves room for that. If that is further than code can go, it was
+  ; behind a line that is no longer there.
+  (sig say-waiting (Fn [] Unit))
+  (defn say-waiting []
+    (when (/= waits 0)
+      (do (say-byte \space)
+          (when (<= (Pointer.get form-column waits) widest) (pad (Pointer.get form-column waits)))
+          (set! beside-column column)
+          (set! beside-from   (Pointer.get form-column waits))
+          (note-comment beside-from)
+          (say-comment waits)
+          (set! waits 0))))
+
+  (sig to-line (Fn [Int Int] Unit))
+  (defn to-line [ends place]
+    (do (say-waiting)
+        (note-length)
+        (when (> out-len 0)
+          (do (put \newline)
+              (when (> ends 1) (do (put \newline) (set! block (+ block 1))))
+              (set! row (+ row (if (> ends 1) 2 1)))))
+        (set! column 0)
+        (set! code   0)
+        (pad place)))
+
+  ; Go to where form c starts, number k of what it is in. `after`: behind a comment that has a line of its own.
+  (sig go-to (Fn [Int Int Bool Int] Unit))
+  (defn go-to [c k after place]
+    (cond (or (/= waits 0) (or after (and (> k 0) (> (Pointer.get form-ends c) 0)))) (to-line (Pointer.get form-ends c) place)
+          (> k 0) (do (say-byte \space) (pad (+ column (Pointer.get form-pad c))))
+          ()))
+
+  ; Returns whether the comment has a line of its own. One right below a comment behind code, in the same column, goes on with
+  ; that one and stays below it.
+  (sig print-comment (Fn [Int Int] Bool))
+  (defn print-comment [c place]
+    (if (and (= (Pointer.get form-kind c) beside) (= waits 0))
+      (do (set! waits c) false)
+      (do (say-waiting)
+          (when (not (and (= (Pointer.get form-ends c) 1) (= (Pointer.get form-column c) beside-from))) (set! beside-column -1))
+          (to-line (Pointer.get form-ends c) (if (>= beside-column 0) beside-column place))
+          (when (>= beside-column 0) (note-comment beside-from))
+          (say-comment c)
+          true)))
+
+  ; `around` is the form that n is in, or 0.
+  (sig print-form (Fn [Int Int] Unit))
+  (defn print-form [n around]
+    (do (set! beside-column -1)
+        (Pointer.set! at-line n   row)
+        (Pointer.set! at-column n column)
+        (say-sign n)
+        (Pointer.set! at-open n column)
+        (if (= (Pointer.get form-kind n) atom)
+          (say (Pointer.get form-open n) (Pointer.get form-to n))
+          (print-list n around))
+        (set! code column)
+        (Pointer.set! end-line n   row)
+        (Pointer.set! end-column n column)))
+
+  (sig print-list (Fn [Int Int] Unit))
+  (defn print-list [n around]
+    (let [c (Pointer.get form-first n) k 0 after false is-list (= (Pointer.get form-kind n) list)]
+      (do (when (head-is n "do")
+            (let [inside (next-form (first-form n))]
+              (align inside (+ (Pointer.get at-open n) (if (and (/= inside 0) (> (Pointer.get form-ends inside) 0)) 2 4)) false false)))
+          (when (and (not is-list) (in-pairs n around)) (align (first-form n) (+ (Pointer.get at-open n) 1) true false))
+          (say-byte (if is-list \( \[))
+          (while (/= c 0)
+            (do (if (is-comment c)
+                  (set! after (print-comment c (place-of n c k)))
+                  (do (go-to c k after (place-of n c k))
+                      (print-form c n)
+                      (set! after false)
+                      (set! k     (+ k 1))))
+                (set! c (Pointer.get form-next c))))
+          (when after (to-line 1 (Pointer.get at-open n)))
+          (say-byte (if is-list \) \])))))
+
+  ; ---------------------------------------------------------- one form of a file or a module at a time
+
+  (sig is-module (Fn [Int] Bool))
+  (defn is-module [n] (and (head-is n "defmodule") (= (Pointer.get form-from n) (Pointer.get form-open n))))
+
+  ; The forms from `first` on, which is number `k`. Those that start a line do that at `place`, and behind the last one come
+  ; `tail` brackets. Returns whether a comment with a line of its own was the last.
+  (sig print-units (Fn [Int Int Int Int] Bool))
+  (defn print-units [first k place tail]
+    (let [c first i k after false]
+      (do (align first place false true)
+          (while (/= c 0)
+            (do (if (is-comment c)
+                  (set! after (print-comment c place))
+                  (do (print-unit c i after place (if (= (Pointer.get form-next c) 0) tail 0))
+                      (set! after false)
+                      (set! i     (+ i 1))))
+                (set! c (Pointer.get form-next c))))
+          after)))
+
+  ; Print it, and again with one more end of a line in it, as long as that helps.
+  (sig print-unit (Fn [Int Int Bool Int Int] Unit))
+  (defn print-unit [c k after place tail]
+    (let [out-len-before out-len row-before row column-before column code-before code waits-before waits
+          beside-before beside-column notes-before note-count block-before block going true]
+      (do (set! done -1)
+          (while going
+            (do (set! out-len out-len-before) (set! row row-before) (set! column column-before) (set! code code-before)
+                (set! waits waits-before) (set! beside-column beside-before)
+                (set! note-count notes-before) (set! block block-before)
+                (go-to c k after place)
+                (set! long -1)
+                (if (is-module c)
+                  (do (print-module c tail) (set! going false))
+                  (do (print-form c 0) (set! going (mend c k tail)))))))))
+
+  (sig print-module (Fn [Int Int] Unit))
+  (defn print-module [n tail]
+    (let [open column]
+      (do (say-byte \()
+          (when (print-units (Pointer.get form-first n) 0 (+ open 2) (+ tail 1)) (to-line 1 open))
+          (say-byte \))
+          (set! code column))))
+
+  ; Is there a line that is too wide, and is it worth another try?
+  (sig mend (Fn [Int Int Int] Bool))
+  (defn mend [c k tail]
+    (do (set! code (+ column tail))
+        (note-length)
+        (set! code column)
+        (cond (< long 0) false
+              (and (> k 0) (and (= long (Pointer.get at-line c)) (= (Pointer.get form-ends c) 0))) (do (cut c) true)
+              (do (when (not (relax c 0 true)) (set! done long)) true))))
+
+  (sig cut (Fn [Int] Unit))
+  (defn cut [c] (Pointer.set! form-ends c 1))
+
+  ; ---------------------------------------------------------- a line that is too wide
+
+  ; End the long line somewhere in form n, that is in `around`. False if there is no place for that. `over`: what comes
+  ; right behind n is too far to the right.
+  (sig relax (Fn [Int Int Bool] Bool))
+  (defn relax [n around over]
+    (and (/= (Pointer.get form-kind n) atom)
+         (or (split n around over false) (or (relax-part n over) (split n around over true)))))
+
+  (sig relax-part (Fn [Int Bool] Bool))
+  (defn relax-part [n over]
+    (let [c (first-form n) found false]
+      (do (while (and (/= c 0) (not found))
+            (do (when (and (and (<= (Pointer.get at-line c) long) (>= (Pointer.get end-line c) long)) (is-over n c over))
+                  (set! found (relax c n (is-over n c over))))
+                (set! c (next-form c))))
+          found)))
+
+  ; Does form c of n end too far to the right, or after the long line?
+  (sig is-over (Fn [Int Int Bool] Bool))
+  (defn is-over [n c over]
+    (or (or (> (Pointer.get end-line c) long) (> (Pointer.get end-column c) widest))
+        (and (= (next-form c) 0) (or over (> (Pointer.get end-column n) widest)))))
+
+  ; From which form on everything gets a line if one thing does not fit. 0 for a call, which gets as few lines as it can.
+  (sig apart-from (Fn [Int] Int))
+  (defn apart-from [n]
+    (cond (head-is n "do and or cond if when while let fn match match-ref the for foreach each-row unless try") 2
+          (head-is n "defn defmacro defndynamic") 3
+          0))
+
+  ; Do the forms in n belong together by two: a test and its value, a name and its value or type?
+  (sig in-pairs (Fn [Int Int] Bool))
+  (defn in-pairs [n around]
+    (if (= (Pointer.get form-kind n) array)
+      (and (/= around 0) (head-is around "let try deftype"))
+      (head-is n "cond match match-ref")))
+
+  (sig starts-pair (Fn [Int Int] Bool))
+  (defn starts-pair [n k] (= (mod k 2) (if (head-is n "cond") 1 0)))
+
+  ; The last form of what starts with c, number k of n.
+  (sig last-of (Fn [Int Bool] Int))
+  (defn last-of [c pairs] (if (and pairs (/= (next-form c) 0)) (next-form c) c))
+
+  ; Would what is from c up to e fit on a line of its own?
+  (sig fits (Fn [Int Int Int Int] Bool))
+  (defn fits [n c k e]
+    (and (= (Pointer.get end-line e) long)
+         (<= (+ (place-of n c k) (- (if (= (next-form e) 0) long-end (Pointer.get end-column e)) (Pointer.get at-column c))) widest)))
+
+  ; Let a form of n that is on the long line start a line, or more of them: see apart-from. In a call that is the first one
+  ; that is too far to the right, if it fits on a line then. If not, it is better to look inside it first. If that did not
+  ; help, `anyway`, it has to move at least this far to the left. A pair always gets its line.
+  (def worth 8)
+  (sig split (Fn [Int Int Bool Bool] Bool))
+  (defn split [n around over anyway]
+    (let [from (apart-from n) pairs (in-pairs n around) is-list (= (Pointer.get form-kind n) list)
+          c (first-form n) before 0 k 0 found false value 0 going true]
+      (do (while (and going (/= c 0))
+            (let [e    (last-of c (and pairs (starts-pair n k)))
+                  here (and (and (/= before 0) (= (Pointer.get form-ends c) 0))
+                            (and (= (Pointer.get at-line c) long) (= (Pointer.get end-line before) long)))]
+              (do (cond (not here) ()
+                        (and (> from 0) (< k from)) ()
+                        (and pairs (not (starts-pair n k)))
+                        (when (and is-list (and (= value 0) (is-over n c over))) (set! value c))
+                        (> from 0) (do (cut c) (set! found true))
+                        (and (is-over n e over) (or (not is-list) (> k 1)))
+                        (do (when (or (or pairs (fits n c k e))
+                                      (and anyway (>= (- (Pointer.get at-column c) (place-of n c k)) worth)))
+                              (do (cut c) (set! found true)))
+                            (set! going false))
+                        ())
+                  (set! before c)
+                  (set! k      (+ k 1))
+                  (set! c      (next-form c)))))
+          (when (and (not found) (/= value 0)) (do (cut value) (set! found true)))
+          found)))
+
+  ; ---------------------------------------------------------- is it still the same program?
+
+  ; Where the word ends that starts at i: a bracket, a sign, a string, a character, a name or a comment.
+  (sig word-end (Fn [(Ptr Byte) Int] Int))
+  (defn word-end [text i]
+    (let [c (Pointer.get text i) j (+ i 1)]
+      (do (cond (= c \;) (while (and (/= (Pointer.get text j) \newline) (/= (Pointer.get text j) (Int.to-byte 0))) (set! j (+ j 1)))
+                (= c \")
+                (do (while (/= (Pointer.get text j) \") (set! j (+ j (if (= (Pointer.get text j) \\) 2 1))))
+                    (set! j (+ j 1)))
+                (= c \\)
+                (let [alpha (is-alpha (Pointer.get text j))]
+                  (do (set! j (+ j 1)) (while (and alpha (is-alpha (Pointer.get text j))) (set! j (+ j 1)))))
+                (or (is-delimiter c) (or (= c \&) (= c \@))) ()
+                (and (= c \%) (= (Pointer.get text j) \@)) (set! j (+ j 1))
+                (while (not (is-delimiter (Pointer.get text j))) (set! j (+ j 1))))
+          j)))
+
+  ; The next word from i on that is a comment, or that is none. `end` if there is no such word.
+  (sig find-word (Fn [(Ptr Byte) Int Int Bool] Int))
+  (defn find-word [text from end comments]
+    (let [i from]
+      (do (while (and (< i end) (or (is-space (Pointer.get text i)) (/= (= (Pointer.get text i) \;) comments)))
+            (set! i (if (is-space (Pointer.get text i)) (+ i 1) (word-end text i))))
+          (if (< i end) i end))))
+
+  ; Is the word of src from i up to i-end the one of out from j up to j-end? In a comment, spaces do not count.
+  (sig same-word (Fn [Int Int Int Int Bool] Bool))
+  (defn same-word [i i-end j j-end comments]
+    (let [a i b j same true]
+      (do (while (and same (or (< a i-end) (< b j-end)))
+            (cond (and comments (and (< a i-end) (is-space (Pointer.get src a)))) (set! a (+ a 1))
+                  (and comments (and (< b j-end) (is-space (Pointer.get out b)))) (set! b (+ b 1))
+                  (and (and (< a i-end) (< b j-end)) (= (Pointer.get src a) (Pointer.get out b)))
+                  (do (set! a (+ a 1)) (set! b (+ b 1)))
+                  (set! same false)))
+          same)))
+
+  (sig same-words (Fn [Int Bool] Bool))
+  (defn same-words [from comments]
+    (let [i (find-word src from src-end comments) j (find-word out from out-len comments) same true]
+      (do (while (and same (and (< i src-end) (< j out-len)))
+            (let [i-end (word-end src i) j-end (word-end out j)]
+              (do (set! same (same-word i i-end j j-end comments))
+                  (set! i    (find-word src i-end src-end comments))
+                  (set! j    (find-word out j-end out-len comments)))))
+          (and same (and (= i src-end) (= j out-len))))))
+
+  ; ----------------------------------------------------------
+
+  ; Lay out the file in src, and put it in `out`. Returns whether it was like that already.
+  (sig format (Fn [] Bool))
+  (defn format []
+    (let [start 0]
+      (do (name-source)
+          (init-numbers)
+          (read-forms (fn [_] ()))
+          (set! pos 0)
+          (skip-first)
+          (set! start pos)
+          (say 0 start) ; the lines for the system stay as they are
+          (set! code 0)
+          (when (print-units (read-items (= start 0)) (if (= start 0) 0 1) 0 0) ())
+          (say-waiting)
+          (align-comments)
+          (when (> out-len 0) (put \newline))
+          (when (not (and (same-words start false) (same-words start true)))
+            (fatal "slarp: this would change the program, so fmt leaves it alone. That is a mistake in slarp\n"))
+          (and (= out-len src-end) (same-bytes src out src-end))))))

@@ -390,7 +390,11 @@ A message from [`macro-error`](macros.md#deciding) has the text that the macro g
 | `too many nodes in this program` with the limit | [A node](front-end.md#limits) is a name, a number, a string or a list. If macros made most of them, look at the macro in the message: one that calls itself with the rest of its arguments copies them each time |
 | `cannot read input` | The compiler could not read stdin, or it was given a directory |
 | `cannot read` with a file | The file does not exist, or you may not read it |
-| `cannot write to` with a directory | Slarp needs to write a temporary file in `TMPDIR` or `/tmp` |
+| `cannot write to` with a path | You may not write there, or there is no room. Slarp needs to write temporary files in `TMPDIR` or `/tmp` |
+| `this would change the program, so fmt leaves it alone. That is a mistake in slarp` | What [`slarp fmt`](style.md#layout) made has other words than the source. Please report the file |
+| `this file is not from slarp editor, so it stays as it is` with a path | You or somebody else wrote it. Move it, or give [`slarp editor`](style.md#editors) another folder |
+| `there is no home folder, so give the folder of the editor` | `HOME` is not set, or `USERPROFILE` on Windows |
+| `cannot start VS Code to install this. Run slarp editor vscode FOLDER, and give VS Code the file that this makes` | The command `code` is not in your `PATH`. In VS Code, `Extensions: Install from VSIX...` takes the file |
 | `cannot find itself` | `slarp` starts itself for each part of the work. On Linux it needs `/proc` for that |
 | `use -o, this is not a .slarp or .ir file` | The executable gets the name of the file without its extension. Without a known extension it would replace the source |
 | `the targets are macos, macos-x64, macos-universal, linux, linux-x64, windows-x64, slarpos, pi4 and wasm, not` with a name | See [`slarp com --target`](commands.md#targets) |

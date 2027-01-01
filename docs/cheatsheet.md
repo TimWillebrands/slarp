@@ -280,6 +280,7 @@ For the rules, see [C](c.md) and [Raw memory and instructions](memory.md). For a
   functions called `test-...`. A test that ends in `(= (f 1) 8)` says `got 7, wanted 8` with its line when it fails.
 - Then run it: `./slarp x.slarp; echo $?`. If you make an executable, keep the `&&` in
   `./slarp com x.slarp -o build/x && build/x`, or a failed compile runs the previous one.
+- When it works, `./slarp fmt x.slarp` lays it out and `./slarp lint x.slarp` says [what can be simpler](style.md#what-lint-finds). Do not line anything up by hand.
 - One run gives the first error of [each function](errors.md#more-than-one). Fix all of them, then run it again. [The lines below
   an error](errors.md#what-the-compiler-knows) say which form is wrong, what was wanted there, and which names are like yours.
 - Write `?` for an expression that you do not know yet, as in `(discount ? 10)`. `./slarp check` then gives its type, your
