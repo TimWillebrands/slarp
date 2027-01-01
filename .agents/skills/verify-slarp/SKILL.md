@@ -81,6 +81,8 @@ The tests are programs in `tests/`, and what they check is mostly data.
   `tests/commands.slarp`, whose output has to be `tests/commands.out`.
 - A rule of `slarp fmt`: `tests/style/rough.slarp`, which has to become `tests/style/smooth.slarp`. A rule of `slarp lint`: what it finds in
   `tests/style/findings.slarp`, and what is close to that and fine in `tests/style/fine.slarp`. Mutants do not change these two commands.
+  After a change to the layout, run `git ls-files '*.slarp' | xargs ./slarp fmt` and put `tests/style/rough.slarp` back: step 2 fails if a file here has
+  another layout. Then look for stale entries in `tests/mutants.md`, and in `all-broken` of `tests/orders.slarp`.
 - A function of a vector: `tests/vectors.slarp`, which compares each one, in all lanes, with the same operation done one by one. Run it for each
   target. A new type or operation also goes in `tests/random.slarp`: every second random program has vectors.
 - Something in a shader: a kernel in `tests/shaders/compute.slarp`, or a picture in `tests/shaders/pictures.slarp`. Both sides have to say the same, so the
