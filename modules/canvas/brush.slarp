@@ -1,0 +1,162 @@
+; Draws the shapes of canvas.slarp without a graphics processor: for a test, a picture in a file, and a system without a driver. The shapes come
+; from the same functions as on a graphics processor (lantern/shaders/shapes.slarp), so the picture is the same but for the last digit of a
+; colour. It takes its time: every pixel of every shape is worked out by itself.
+;
+;   (Brush.open!)
+;   (Canvas.begin!) ... (Canvas.send!)
+;   (Brush.draw! 800 600 0xFF004E98)
+;   (write-file "out.png" &(Picture.png &(Picture.of-bytes 800 600 4 (Brush.bytes))))
+(include "sink.slarp")
+(include "picture.slarp")
+(include "lantern/shaders/shapes.slarp")
+
+(defmodule Shade
+  (use Gpu Blocks)
+  (private over-pixel)
+  (sig over-pixel (Fn [Float32 Vec4 Float32] Float32))
+  (defn over-pixel [was c part] (min 1f32 (max 0f32 (+ (* was (- 1f32 (.w c))) part))))
+  ; Draws one shape over a picture of `wide` pixels a row, four numbers for each, in the pixels from x0 y0 up to x1 y1.
+  (sig draw-one! (Fn [(Ptr Frame) (Ptr Shapes.Sheet) (Ptr Shapes.Shape) (Ptr Float32) Int Int Int Int Int] Unit))
+  (defn draw-one! [f sheet s picture wide x0 y0 x1 y1]
+    (let [b (.bounds s)]
+      (for [y y0 y1]
+        (for [x x0 x1]
+          (let [at (vec2 (+ 0.5f32 (cast Float32 x)) (+ 0.5f32 (cast Float32 y)))]
+            (unless (or (or (< (.x at) (.x b)) (< (.y at) (.y b))) (or (> (.x at) (.z b)) (> (.y at) (.w b))))
+              (let [c (drawn f sheet s at) p (Pointer.add picture (* 4 (+ x (* y wide))))]
+                (do (Pointer.set! p 0 (over-pixel (Pointer.get p 0) c (.x c))) (Pointer.set! p 1 (over-pixel (Pointer.get p 1) c (.y c)))
+                    (Pointer.set! p 2 (over-pixel (Pointer.get p 2) c (.z c))) (Pointer.set! p 3 (over-pixel (Pointer.get p 3) c (.w c))))))))))))
+
+(defmodule Brush
+  (use Basis)
+  (private frame sheet shapes points shape-count picture-at! new-size! copy! half! textures keep! wide high pixels at-float zeroed)
+  (def frame 0) (def sheet 0)                  ; the blocks that the functions of the shader read
+  (def shapes 0) (def shape-count 0) (def points 0)
+  (def wide 0) (def high 0) (def pixels 0)
+  (def FINAL 1) (def LEVEL 2)                  ; the numbers of our pictures: the one that we draw, and seven of what lies behind glass
+  (def FIRST    16)                            ; those of others come from here on
+  (def textures 16)
+
+  (sig zeroed (Fn [Int] Int))
+  (defn zeroed [size]
+    (let [p (Pointer.at Int (Pointer.address (buffer Byte (+ 8 size))))] (do (for [i 0 (/ (+ size 7) 8)] (Pointer.set! p i 0)) (Pointer.address p))))
+  ; Gives a picture its number, as a texture and as an image. What had that number before is gone.
+  (sig picture-at! (Fn [Int Int Int] Int))
+  (defn picture-at! [n w h]
+    (let [p (zeroed (* 16 (* w h)))]
+      (do (when (not (Pointer.null? (Pointer.get Pictures.pixels n))) (release (Pointer.get Pictures.pixels n)))
+          (Pictures.set-picture! Pictures.textures n (Pointer.at Float32 p) 16 w h 1 1)
+          (Pictures.set-picture! Pictures.images n (Pointer.at Float32 p) 16 w h 1 1)
+          p)))
+
+  (sig keep! (Fn [Int Int Int] Int))
+  (defn keep! [old from size]
+    (let [p (zeroed (Int.max 16 size))]
+      (do (when (/= old 0) (release (Pointer.at Byte old)))
+          (when (> size 0) (do (memcpy (Pointer.at Byte p) (Pointer.at Byte from) size) ()))
+          p)))
+  ; The commands of lantern/shapes.slarp, for `Sink.to!`.
+  (sig command! (Fn [Int (Ptr Int) Int (Ptr Int) Int] Int))
+  (defn command! [what ints count blobs blob-count]
+    (let [n (fn [i] (Pointer.get ints i))]
+      (cond (= what Shapes.SHEET)
+            (do (set! shapes      (keep! shapes (Pointer.get blobs 0) (Pointer.get blobs 1)))
+                (set! shape-count (/ (Pointer.get blobs 1) Shapes.Shape.size))
+                (set! points      (keep! points (Pointer.get blobs 2) (Pointer.get blobs 3)))
+                0)
+            (= what Shapes.TEXTURE)
+            (let [which (if (>= (n 0) 0) (n 0) textures) size (* 4 (* (n 1) (n 2))) to (Pointer.at Float32 (picture-at! which (n 1) (n 2)))
+                  from (Pointer.at Byte (Pointer.get blobs 0))]
+              (do (when (= which textures) (set! textures (+ textures 1)))
+                  (for [i 0 size] (Pointer.set! to i (/ (cast Float32 (Pointer.get from i)) 255f32)))
+                  which))
+            (= what Shapes.FREE-TEXTURE) (do (picture-at! (n 0) 1 1) 0)
+            0)))
+  (export command! "canvas_brush_command")
+
+  ; From now on the canvas draws here.
+  (sig open! (Fn [] Unit))
+  (defn open! []
+    (do (when (= frame 0)
+          (do (set! frame (zeroed Blocks.Frame.size)) (set! sheet (zeroed Shapes.Sheet.size))
+              (Pictures.set-sampler! 0 false false)
+              (Pictures.set-sampler! 1 true false)
+              (Pictures.set-sampler! 2 true true)
+              (Pictures.set-sampler! 3 false true)))
+        (Sink.to! (Pointer.of command!))))
+  (sig new-size! (Fn [Int Int] Unit))
+  (defn new-size! [w h]
+    (when (or (/= w wide) (/= h high))
+      (do (set! pixels (picture-at! FINAL w h))
+          (for [i 0 Shapes.LEVELS]
+            (do (picture-at! (+ LEVEL i) (Int.max 1 (bit-shift-right w i)) (Int.max 1 (bit-shift-right h i)))
+                (Pointer.set! (Pointer.at UInt32 (+ sheet (Shapes.Sheet.offset level0))) i (cast UInt32 (+ LEVEL i)))))
+          (Blocks.Frame.put! frame output_size w h) (Blocks.Frame.put! frame final_image FINAL)
+          (set! wide w) (set! high h))))
+  ; What is there now, in all sizes, for the glass that comes next: each picture half as large as the one before and softly blurred. It gives the
+  ; same as `blur-behind!` of the shader, but not in groups, which a processor is slow at.
+  (sig copy! (Fn [] Unit))
+  (defn copy! []
+    (let [from (Pointer.at Float32 pixels) from-w wide from-h high]
+      (for [k 0 Shapes.LEVELS]
+        (let [w (Int.max 1 (bit-shift-right wide k)) h (Int.max 1 (bit-shift-right high k))
+              to (Pointer.at Float32 (Pointer.address (Pointer.get Pictures.pixels (+ LEVEL k))))]
+          (do (if (= k 0)
+                (do (memcpy (Pointer.at Byte (Pointer.address to)) (Pointer.at Byte (Pointer.address from)) (* 16 (* w h))) ())
+                (half! from from-w from-h to w h))
+              (set! from to) (set! from-w w) (set! from-h h))))))
+  (sig half! (Fn [(Ptr Float32) Int Int (Ptr Float32) Int Int] Unit))
+  (defn half! [from from-w from-h to w h]
+    (let [small (buffer Float32 (* 3 (* w h))) row (buffer Float32 (* 3 (* w h)))
+          in-row (fn [x y c] (+ c (* 3 (+ (Int.max 0 (Int.min x (- w 1))) (* w (Int.max 0 (Int.min y (- h 1))))))))
+          near (fn [i n most] (let [f (- (/ (* (+ (cast Float32 i) 0.5f32) (cast Float32 most)) (cast Float32 n)) 0.5f32)] (if (< f 0f32) 0f32 f)))
+          weigh &(fn [i] (cond (= i 0) 0.174938f32 (= i 1) 0.165569f32 (= i 2) 0.140367f32 0.106595f32))]
+      (do (for [y 0 h]
+            (let [fy (near y h from-h) y0 (Int.min (- from-h 1) (cast Int fy)) y1 (Int.min (- from-h 1) (+ y0 1)) ty (- fy (cast Float32 y0))]
+              (for [x 0 w]
+                (let [fx (near x w from-w) x0 (Int.min (- from-w 1) (cast Int fx)) x1 (Int.min (- from-w 1) (+ x0 1)) tx (- fx (cast Float32 x0))]
+                  (for [c 0 3]
+                    (let [at (fn [x y] (Pointer.get from (+ c (* 4 (+ x (* y from-w)))))) up (+ (* (at x0 y0) (- 1f32 tx)) (* (at x1 y0) tx))
+                          low (+ (* (at x0 y1) (- 1f32 tx)) (* (at x1 y1) tx))]
+                      (Pointer.set! small (+ c (* 3 (+ x (* y w)))) (+ (* up (- 1f32 ty)) (* low ty)))))))))
+          (for [y 0 h] (for [x 0 w] (for [c 0 3]
+                                      (let [total 0f32]
+                                        (do (for [i -3 4]
+                                              (set! total (+ total (* (weigh (Int.max i (- 0 i))) (Pointer.get small (in-row (+ x i) y c))))))
+                                            (Pointer.set! row (in-row x y c) total))))))
+          (for [y 0 h] (for [x 0 w]
+                         (do (for [c 0 3]
+                               (let [total 0f32]
+                                 (do (for [i -3 4] (set! total (+ total (* (weigh (Int.max i (- 0 i))) (Pointer.get row (in-row x (+ y i) c))))))
+                                     (Pointer.set! to (+ c (* 4 (+ x (* y w)))) total))))
+                             (Pointer.set! to (+ 3 (* 4 (+ x (* y w)))) 1f32))))
+          (release small) (release row))))
+  (sig at-float (Fn [Int] Float64))
+  (defn at-float [at] (cast Float64 (Pointer.get (Pointer.at Float32 at) 0)))
+  ; Draws one picture of w by h pixels over a colour, 0xAARRGGBB.
+  (sig draw! (Fn [Int Int Int] Unit))
+  (defn draw! [w h colour]
+    (do (new-size! w h)
+        (Shapes.Sheet.put! sheet shapes shapes) (Shapes.Sheet.put! sheet points points)
+        (let [part (fn [far] (/ (cast Float32 (bit-and (bit-shift-right colour far) 255)) 255f32)) a (part 24) to (Pointer.at Float32 pixels)
+              copied false]
+          (do (for [i 0 (* w h)]
+                (do (Pointer.set! to (* 4 i)       (* a (part 16)))
+                    (Pointer.set! to (+ 1 (* 4 i)) (* a (part 8)))
+                    (Pointer.set! to (+ 2 (* 4 i)) (* a (part 0)))
+                    (Pointer.set! to (+ 3 (* 4 i)) a)))
+              (for [i 0 shape-count]
+                (let [at (+ shapes (* i Shapes.Shape.size)) side (fn [k] (at-float (+ (+ at (Shapes.Shape.offset bounds)) (* 4 k))))
+                      number (fn [o] (cast Int (Pointer.get (Pointer.at UInt32 (+ at o)) 0)))
+                      within (fn [x most] (Int.max 0 (Int.min most (cast Int (clamp x -1.0 65536.0)))))]
+                  (do (when (and (= (number (Shapes.Shape.offset kind)) Shapes.GLASS)
+                                 (or (not copied) (/= (bit-and (number (Shapes.Shape.offset flags)) Shapes.FRESH) 0)))
+                        (do (copy!) (set! copied true)))
+                      (Shade.draw-one! (Pointer.at Blocks.Frame frame) (Pointer.at Shapes.Sheet sheet) (Pointer.at Shapes.Shape at) to w
+                                       (within (floor (side 0)) w) (within (floor (side 1)) h) (within (ceil (side 2)) w)
+                                       (within (ceil (side 3)) h)))))))))
+  ; What it drew: red, green, blue and how solid, a byte for each.
+  (sig bytes (Fn [] (Array Byte)))
+  (defn bytes []
+    (let [from (Pointer.at Float32 pixels) out (Array.repeat (* 4 (* wide high)) 0u8)]
+      (do (for [i 0 (* 4 (* wide high))] (Array.aset! &out i (cast Byte (cast Int (+ 0.5 (* 255.0 (cast Float64 (Pointer.get from i)))))))) out))))

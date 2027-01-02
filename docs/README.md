@@ -36,6 +36,7 @@ C and systems
 Graphics and physics
 
 - [Shaders](gpu.md): functions that run on the graphics processor, for compute, triangles and rays
+- [The lantern](lantern.md): draw flat shapes, text and glass, or a 3D scene with light that bounces
 - [Jolt](jolt.md): let things fall, collide and come to rest
 
 Look up

@@ -1,0 +1,45 @@
+; Arrays that the CPU fills and shaders read, and the blobs of a command: an address and a size in bytes for each.
+(include "basis.slarp")
+(include "device.slarp")
+
+(defmodule Arrays
+  (use Basis)
+  ; An array of elements of `stride` bytes, on the CPU and on the GPU. `upload!` copies it
+  ; when it is dirty.
+  (deftype GpuArray [data Int count Int capacity Int stride Int dirty Bool buffer Device.Buffer])
+  (defn gpu-array [stride capacity]
+    (let [p (buffer Byte (* stride capacity))]
+      (do (Vk.memset p 0i32 (* stride capacity)) (GpuArray.init (Pointer.address p) 0 capacity stride true (Device.nothing)))))
+  (sig element (Fn [(Ref GpuArray) Int] Int))
+  (defn element [r i] (+ @(GpuArray.data r) (* i @(GpuArray.stride r))))
+  ; Resizes it to `count` elements. New elements are zero.
+  (sig resize! (Fn [(Ref GpuArray) Int] Unit))
+  (defn resize! [r count]
+    (do (when (> count @(GpuArray.capacity r))
+          (let [capacity (* 2 count) stride @(GpuArray.stride r) p (buffer Byte (* stride capacity)) old (Pointer.at Byte @(GpuArray.data r))]
+            (do (Vk.memset p 0i32 (* stride capacity))
+                (Device.memcpy p old (* stride @(GpuArray.count r)))
+                (release old)
+                (GpuArray.set-data! r (Pointer.address p)) (GpuArray.set-capacity! r capacity))))
+        (GpuArray.set-count! r count) (GpuArray.set-dirty! r true)))
+  (sig upload! (Fn [Int (Ref GpuArray)] Int))
+  (defn upload! [c r]
+    (let [size (Int.max 16 (* @(GpuArray.stride r) @(GpuArray.count r)))]
+      (do (when (< @(Device.Buffer.size (GpuArray.buffer r)) size)
+            (do (Device.wait-idle!)
+                (Device.destroy-buffer! @(GpuArray.buffer r))
+                (GpuArray.set-buffer! r (Device.create-buffer! (* 2 size) Device.GPU-ONLY))
+                (GpuArray.set-dirty! r true)))
+          (when @(GpuArray.dirty r)
+            (let [at (Device.ring-allocate! size)]
+              (do (Device.memcpy (Pointer.at Byte (+ Device.ring at)) (Pointer.at Byte @(GpuArray.data r))
+                                 (* @(GpuArray.stride r) @(GpuArray.count r)))
+                  (Device.copy-from-ring! c at (GpuArray.buffer r) 0 size)
+                  (GpuArray.set-dirty! r false))))
+          @(Device.Buffer.address (GpuArray.buffer r)))))
+
+  ; Blob i: its address and its size, or 0 and 0.
+  (sig blob-at (Fn [(Ref (Array Int)) Int] Int))
+  (defn blob-at [xs i] (if (< (* 2 i) (Array.length xs)) @(Array.nth xs (* 2 i)) 0))
+  (sig blob-size (Fn [(Ref (Array Int)) Int] Int))
+  (defn blob-size [xs i] (if (< (* 2 i) (Array.length xs)) @(Array.nth xs (+ 1 (* 2 i))) 0)))

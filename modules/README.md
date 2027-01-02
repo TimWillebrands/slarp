@@ -44,6 +44,8 @@ Comments in the file explain its functions. `./slarp look modules/json.slarp 'Js
 | `vec.slarp` | `Vec2` `Vec3` `Vec4` `Mat3` `Mat4` | **Trusted.** Vectors and matrices of `Float32` for graphics, with operators. They work the same in a [shader](../docs/gpu.md) |
 | `gpu.slarp` | `Gpu` | **Trusted.** [Shaders](../docs/gpu.md): `defkernel`, `defvertex`, `deffragment`, the functions that a shader can use, and a way to run them without a graphics processor |
 | `gpu/device.slarp` | `Gpu` | **Trusted.** The same, and the graphics processor: memory, textures, triangles and rays, through Metal or Vulkan. The other files of `gpu/` are parts of it. Not for SlarpOS |
+| `canvas.slarp` | `Canvas` | **Trusted.** [Flat drawing](../docs/lantern.md#draw-flat-shapes): boxes, lines, pictures, glass and text from a TrueType font. `canvas/brush.slarp` draws it with the processor, and `lantern/board.slarp` with the graphics processor |
+| `lantern/lantern.slarp` | `Lantern` | **Trusted.** [The lantern](../docs/lantern.md): a renderer of 3D scenes, with rays for shadows, bounced light and reflections, and flat drawing over it. Not for SlarpOS |
 | `gpu/v3d.slarp` | `V3d` | **Trusted.** A simulated V3D 4.2, the graphics processor of a Raspberry Pi 4, for tests |
 | `crypto/sha.slarp` | `Sha` `Hmac` | SHA-256, and HMAC with it |
 | `crypto/chacha.slarp` | `Chacha` `Poly` `Aead` | ChaCha20-Poly1305 |

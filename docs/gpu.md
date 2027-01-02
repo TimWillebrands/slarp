@@ -459,7 +459,7 @@ functions of [`gpu.slarp`](../modules/gpu.slarp) read it, for a program that has
 - Buffers of indices or corners for triangles, lines and points, stencils, several samples for a pixel, and other shaders than these three.
 - Work that a shader starts itself, more than one queue, and choosing between two graphics processors.
 - A device in [a lane or another thread](concurrency.md#vectors-lanes-or-a-shader). The first thread of the program has it, and waits in `finish!`.
-- Showing a picture in a window.
+- Showing a picture in a window. [The lantern](lantern.md) does that, with a device of its own.
 - WebGPU: in a [WebAssembly module](webassembly.md) shaders run on the processor.
 - Mesa's driver that uses the processor (`llvmpipe`) crashes in `new-mesh` if it has vectors of 128 bits, as on every ARM processor, since Mesa 25.2 or earlier.
   Set `LP_NATIVE_VECTOR_WIDTH=256` for it.
