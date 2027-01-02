@@ -1,0 +1,196 @@
+; A program with a window. It is a state, a view that says what there is to see for that state, and an update that gives the next state for what
+; somebody did. `App.run!` does the rest: the window, the keys and the pointer, the clipboard, and a picture when something changed. It waits when
+; nothing does, so a program that nobody touches takes no time at all.
+;
+;   (deftype Counter [count Int])
+;
+;   (defn view [s u]
+;     (Viskom.column u [pad 12 gap 8]
+;       (Viskom.text u &(str "Pressed " @(Counter.count s) " times"))
+;       (Viskom.button u "more" "Once more" main true)))
+;   (defn update [s e]
+;     (Viskom.on e "more" (let [n @(Counter.count &s)] (Counter.set-count s (+ n 1))) s))
+;
+;   (defn main [] (App.run! "Counter" 300 120 (Counter.init 0) view update))
+(include "sdl.slarp")
+(include "luna.slarp")
+(include "lantern/board.slarp")
+
+(defmodule App
+  (use Basis)
+  (private wide high dense leaving changed scheme-now scheme-wanted every every-id last-tick cursor-now types-now key-of with-of feed! follow!
+           measure! open! staying own-fonts fonts)
+  (def window 0)
+  (def wide 0) (def high 0) (def dense 1.0)    ; pixels, and how many of them there are for a point
+  (def leaving false)
+  (def changed true)                           ; there is something else to see than what stands there
+  (def scheme-now -1) (def scheme-wanted 0)
+  (def every 0.0) (def every-id 0) (def last-tick 0.0)
+  (def shows true)                             ; a test makes this false: all the same happens, but nobody sees a window
+  (def cursor-now -1) (def types-now false)
+
+  ; --- what an update can ask for ------------------------------------------------------------
+
+  ; Ends the program after this event.
+  (sig quit! (Fn [] Unit))
+  (defn quit! [] (set! leaving true))
+  ; The colours from now on: 0 Luna Blue, 1 Olive Green, 2 Silver, 3 Noir.
+  (sig scheme! (Fn [Int] Unit))
+  (defn scheme! [which] (do (set! scheme-wanted which) (set! changed true)))
+  (sig title! (Fn [(Ptr Byte)] Unit))
+  (defn title! [text] (when (/= window 0) (Sdl.title! window text)))
+  ; Sends this id every so many seconds, for a clock or what is going on. 0 stops it.
+  (sig tick! (Fn [Float64 (Ptr Byte)] Unit))
+  (defn tick! [seconds id] (do (set! every seconds) (set! every-id (Pointer.address id))))
+  ; Shows the state again though nobody did anything. Another thread can do this, when it has something new.
+  (sig refresh! (Fn [] Unit))
+  (defn refresh! [] (when (/= window 0) (Sdl.wake!)))
+
+  ; A font of the program itself, before `run!`, for Viskom.NORMAL, Viskom.BOLD, Viskom.TITLE-FONT or Viskom.MONO: the path of a TrueType file. Without this the program
+  ; has the fonts of the system. False if it cannot be read.
+  (sig font! (Fn [Int (Ptr Byte)] Bool))
+  (defn font! [which path] (let [face (Font.open path)] (do (when (>= face 0) (Pointer.set! own-fonts which (+ face 1))) (>= face 0))))
+  (def own-fonts (static Int 4))
+  (sig fonts (Fn [] (Array Int)))
+  (defn fonts []
+    (let [all-of-them (Viskom.Luna.system-fonts)]
+      (do (for [i 0 4] (when (> (Pointer.get own-fonts i) 0) (Array.aset! &all-of-them i (- (Pointer.get own-fonts i) 1)))) all-of-them)))
+
+  ; --- the window -------------------------------------------------------------------------------
+
+  (sig measure! (Fn [] Unit))
+  (defn measure! []
+    (let [s (Sdl.sizes window) points @(Array.nth &s 2)]
+      (do (set! wide    @(Array.nth &s 0))
+          (set! high    @(Array.nth &s 1))
+          (set! dense   (if (> points 0) (/ (cast Float64 wide) (cast Float64 points)) 1.0))
+          (set! changed true))))
+  ; Opens a window of this size in points, with the lantern in it. An empty text means that it worked, and another one says what is missing.
+  (sig open! (Fn [(Ptr Byte) Int Int] (Array Byte)))
+  (defn open! [title w h]
+    (let [mac (Native.is-darwin) count [0i32] no (fn [why] (String.from-cstr why))]
+      (do (Sdl.introduce! title)
+          (if (not (Sdl.open!)) (no (Sdl.why))
+            (do (set! window (Sdl.window! title w h
+                                          (sum (if mac Sdl.WINDOW-METAL Sdl.WINDOW-VULKAN) Sdl.WINDOW-RESIZABLE Sdl.WINDOW-DENSE Sdl.WINDOW-HIDDEN)))
+                (if (= window 0) (no (Sdl.why))
+                  (do (unless mac
+                        (let [names (Sdl.vulkan-extensions (Array.unsafe-raw &count))]
+                          (do (set! Device.window-extensions names) (set! Device.window-extension-count (cast Int @(Array.nth &count 0))))))
+                      (if (not (Board.open!)) (no (Device.why))
+                        (let [surface (if mac (Sdl.metal-layer! window) (Sdl.surface! window Vulkan.instance))]
+                          (cond (= surface 0) (no (Sdl.why))
+                                (not (Device.open-window! surface)) (no (Device.why))
+                                (do (Sink.to! (Pointer.of Flat.take!)) (measure!) [])))))))))))
+
+  ; --- what the hand did ------------------------------------------------------------------------
+
+  (sig key-of (Fn [Int] Int))
+  (defn key-of [sign]
+    (let [place (if (/= (bit-and sign 0x40000000) 0) (bit-and sign 0xFFFF) 0)]
+      (cond (= place 0) sign
+            (= place 80) Viskom.LEFT-KEY
+            (= place 79) Viskom.RIGHT-KEY
+            (= place 82) Viskom.UP-KEY
+            (= place 81) Viskom.DOWN-KEY
+            (= place 74) Viskom.HOME-KEY
+            (= place 77) Viskom.END-KEY
+            (= place 75) Viskom.PAGE-UP
+            (= place 78) Viskom.PAGE-DOWN
+            (= place 88) Viskom.ENTER-KEY
+            (and (>= place 58) (<= place 69)) (+ Viskom.F1-KEY (- place 58))
+            0)))
+  (sig with-of (Fn [Int] Int))
+  (defn with-of [mods]
+    (let [has (fn [bits flag] (if (/= (bit-and mods bits) 0) flag 0)) mac (Native.is-darwin)]
+      (sum (has 3 Viskom.SHIFT) (has 0xC0 (if mac Viskom.CONTROL Viskom.COMMAND)) (has 0x300 Viskom.ALT) (if mac (has 0xC00 Viskom.COMMAND) 0))))
+  ; Gives the event that SDL has now to the interface.
+  (sig feed! (Fn [(Ref Viskom)] Unit))
+  (defn feed! [u]
+    (let [kind (Sdl.kind) x (Sdl.mouse-x) y (Sdl.mouse-y)]
+      (do (set! changed true)
+          (cond (or (= kind Sdl.QUIT) (= kind Sdl.CLOSED)) (Viskom.tell! u "quit" 0 true 0.0 0.0 [])
+                (any (= kind Sdl.RESIZED) (= kind Sdl.PIXELS-CHANGED) (= kind Sdl.DENSITY-CHANGED)) (measure!)
+                (= kind Sdl.MOUSE-MOVED)
+                (let [was @(Viskom.hover u) down @(Viskom.down u)]
+                  (do (Viskom.move! u x y) (set! changed (or (/= down 0) (/= was @(Viskom.hover u))))))
+                (= kind Sdl.MOUSE-LEFT) (Viskom.away! u)
+                (= kind Sdl.MOUSE-DOWN) (do (Sdl.hold! true) (Viskom.down! u x y (Sdl.button) 0 (Sdl.presses)))
+                (= kind Sdl.MOUSE-UP) (do (Sdl.hold! false) (Viskom.up! u x y (Sdl.button)))
+                (= kind Sdl.WHEEL) (Viskom.wheel! u (* -24.0 (Sdl.wheel-y)))
+                (= kind Sdl.TEXT) (Viskom.write! u &(String.from-cstr (Sdl.typed)))
+                (= kind Sdl.KEY-DOWN) (do (Viskom.key! u (key-of (Sdl.key-sign)) (with-of (Sdl.key-with))) ())
+                (any (= kind Sdl.EXPOSED) (= kind Sdl.USER)) ()
+                (set! changed false))
+          (let [wish (Viskom.wish! u)]
+            (cond (= wish Viskom.COPY) (let [text (Array.push-back @(Viskom.copied u) 0u8)] (Sdl.copy! (Array.unsafe-raw &text)))
+                  (= wish Viskom.PASTE) (Viskom.write! u &(Sdl.clipboard))
+                  ())))))
+  ; The look of the pointer, and whether keys come as text.
+  (sig follow! (Fn [(Ref Viskom)] Unit))
+  (defn follow! [u]
+    (let [c (Viskom.cursor u) i (Viskom.index-of u @(Viskom.focus u)) types (and (>= i 0) (Viskom.is? (Viskom.node u (Int.max 0 i)) Viskom.TYPES))]
+      (do (when (/= c cursor-now)
+            (do (set! cursor-now c)
+                (Sdl.cursor! (cond (= c Viskom.TEXT-BAR) 1
+                                   (= c Viskom.HAND) 11
+                                   (= c Viskom.SIDES) 7
+                                   (= c Viskom.UP-DOWN) 8
+                                   (= c Viskom.FALLS) 5
+                                   (= c Viskom.RISES) 6
+                                   0))))
+          (when (/= types types-now) (do (set! types-now types) (Sdl.type! window types)))
+          (when types
+            (let [n (Viskom.node u i) p (Viskom.caret-place u i @(Viskom.Typing.caret (Viskom.typing u)))]
+              (Sdl.type-at! window (cast Int (- (+ @(Viskom.Node.x n) @(Array.nth &p 0)) @(Viskom.Node.slid n)))
+                            (cast Int (+ @(Viskom.Node.y n) @(Array.nth &p 1))) 1 18))))))
+
+  ; --- a program ------------------------------------------------------------------------------------
+
+  ; Runs a program until it asks for its end, and gives the exit code for `main`: 1 if there is no window. Closing the window sends the id "quit", and
+  ; ends the program too, unless the update calls `stay!`. Before the first picture, and when the window gets another size, `resized` has that as x and y. The state is of any type but a function, and that is why there is no `sig`:
+  ;   title (Ptr Byte), w h Int in points, state s, view (Fn [(Ref s) (Ref Viskom)] Unit), update (Fn [s (Ref Viskom.Event)] s)
+  (defn run! [title w h state view update] (run-drawn! title w h state view update (fn [_s _id _item _x _y _w _h] ())))
+  (def staying false)
+  (sig stay! (Fn [] Unit))
+  (defn stay! [] (set! staying true))
+  ; The same for a program that draws something itself: `draw` gets the state, the id and the number of a `Viskom.drawn` part, and the box where it is.
+  ;   draw (Fn [(Ref s) (Ptr Byte) Int Float64 Float64 Float64 Float64] Unit), with Canvas
+  (defn run-drawn! [title w h state view update draw]
+    (let [s state ui (Viskom.make) u &ui by &draw why (open! title w h)]
+      (if (> (Array.length &why) 0)
+        (do (eprint title) (eprint ": no window. ") (let [text (Array.push-back why 0u8)] (eprint (Array.unsafe-raw &text))) (eprint "\n") 1)
+        (let [faces (fonts) skin (Viskom.Luna.skin &(Viskom.Theme.scheme 0) @&faces dense) last (Sdl.now) shown false told 0]
+          (if (< @(Array.nth &faces 0) 0) (do (eprint title) (eprint ": no font here that it can use\n") 1)
+            (do (Viskom.set-mac! u (Native.is-darwin)) (Viskom.Luna.tell-widths! &skin u)
+                (while (not leaving)
+                  (do (let [rest (Viskom.rest u) tick (if (> every 0.0) (max 0.0 (- every (- @(Viskom.time u) last-tick))) -1.0)
+                            wait (cond changed 0.0 (< rest 0.0) tick (< tick 0.0) rest (min rest tick))]
+                        (when (and (/= wait 0.0) (Sdl.wait! (if (< wait 0.0) -1 (Int.max 1 (cast Int (ceil (* 1000.0 wait))))))) (feed! u)))
+                      (while (Sdl.poll!) (let [was changed] (do (feed! u) (when was (set! changed true)))))
+                      (let [now (Sdl.now) seconds (/ (cast Float64 (- now last)) 1.0e9)]
+                        (do (set! last now) (when (Viskom.step! u (min seconds 10.0)) (set! changed true))))
+                      (when (and (> every 0.0) (>= (- @(Viskom.time u) last-tick) every))
+                        (do (set! last-tick @(Viskom.time u)) (Viskom.tell! u (Pointer.at Byte every-id) 0 true @(Viskom.time u) 0.0 [])))
+                      (when (/= told (+ (* 65536 wide) high))
+                        (do (set! told (+ (* 65536 wide) high))
+                            (Viskom.tell! u "resized" 0 true (/ (cast Float64 wide) dense) (/ (cast Float64 high) dense) [])))
+                      (let [going true]
+                        (while going
+                          (match (Viskom.next! u)
+                            (Maybe.Just e)
+                            (do (set! s       (update s &e))
+                                (set! changed true)
+                                (when (Viskom.is-event? &e "quit") (do (unless staying (set! leaving true)) (set! staying false))))
+                            (Maybe.Nothing) (set! going false))))
+                      (when (and changed (not leaving))
+                        (do (set! changed false)
+                            (when (or (/= scheme-now scheme-wanted) (/= @(Viskom.Luna.Skin.dense &skin) dense))
+                              (do (set! scheme-now scheme-wanted) (set! skin (Viskom.Luna.skin &(Viskom.Theme.scheme scheme-now) @&faces dense))))
+                            (Viskom.begin! u (/ (cast Float64 wide) dense) (/ (cast Float64 high) dense)) (view &s u) (Viskom.finish! u) (follow! u)
+                            (let [r &s]
+                              (do (Canvas.begin!) (Viskom.Luna.paint! &skin u &(fn [id item x y w h] (by r id item x y w h))) (Canvas.send!)))
+                            (Board.draw! wide high 0xFF000000)
+                            (unless shown (do (set! shown true) (when shows (Sdl.show! window))))))))
+                (Device.wait-idle!) (Device.close-window!) (Sdl.close!)
+                0)))))))

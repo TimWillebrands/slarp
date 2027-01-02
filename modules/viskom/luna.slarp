@@ -1,0 +1,702 @@
+; How the parts look: Luna with a glass finish, drawn with Canvas. What floats is glass, and what stands in a window is not. `paint!` draws what is in
+; a Viskom after `Viskom.finish!`; the look of a part is a function of its node, and only the hand and the clock of the Viskom make it move.
+(include "parts.slarp")
+(include "theme.slarp")
+(include "icons.slarp")
+
+(defmodule Viskom
+  (defmodule Luna
+    (use Basis)
+    (private c r s edged! ring! base words! shown-words off? glow label! field-words! bar! paint-node! window! shade-of tone-of hot! chevron! glass!
+             area-back! button! check! combo! slider! progress! tab! choice! caption! task! start! desk-icon! item-ink row-on title!)
+    ; A theme, the fonts for text, bold, titles and letters of one width, and how many pixels there are for a point.
+    (deftype Skin [theme Theme faces (Array Int) dense Float64])
+
+    ; --- fonts ------------------------------------------------------------------------------
+
+    ; The fonts of this system for the interface: each the first of these files that is there, and -1 if none is.
+    (sig first-font (Fn [(Ref (Array (Ptr Byte)))] Int))
+    (defn first-font [paths] (Array.reduce paths -1 (fn [found path] (if (>= found 0) found (Font.open @path)))))
+    (sig system-fonts (Fn [] (Array Int)))
+    (defn system-fonts []
+      (let [text  (first-font &["/System/Library/Fonts/Supplemental/Tahoma.ttf" "C:/Windows/Fonts/tahoma.ttf"
+                                "/usr/share/fonts/truetype/msttcorefonts/Tahoma.ttf" "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+                                "/usr/share/fonts/TTF/DejaVuSans.ttf" "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf"])
+            bold  (first-font &["/System/Library/Fonts/Supplemental/Tahoma Bold.ttf" "C:/Windows/Fonts/tahomabd.ttf"
+                                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf"
+                                "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf"])
+            title (first-font &["/System/Library/Fonts/Supplemental/Trebuchet MS Bold.ttf" "C:/Windows/Fonts/trebucbd.ttf"])
+            mono  (first-font &["/System/Library/Fonts/Supplemental/Courier New.ttf" "C:/Windows/Fonts/lucon.ttf"
+                                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf" "/usr/share/fonts/TTF/DejaVuSansMono.ttf"
+                                "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf"])]
+        [text (if (>= bold 0) bold text) (if (>= title 0) title (if (>= bold 0) bold text)) (if (>= mono 0) mono text)]))
+    (sig skin (Fn [(Ref Theme.Scheme) (Array Int) Float64] Skin))
+    (defn skin [scheme faces dense] (Skin.init (Theme.of scheme) faces dense))
+    ; Tells the interface how wide every letter of these fonts is, so that it can measure by itself.
+    (sig tell-widths! (Fn [(Ref Skin) (Ref Viskom)] Unit))
+    (defn tell-widths! [k u]
+      (let [row [0.0 0.0]]
+        (for [f 0 Letters.FONTS]
+          (let [face @(Array.nth (Skin.faces k) f)]
+            (when (>= face 0)
+              (for [code 32 65536]
+                (when (>= (Letters.place-of code) 0)
+                  (let [who (Words.face-for face code) sign (Font.sign who code)]
+                    (when (or (/= sign 0) (= code 63))
+                      (do (Array.aset! &row 0 (cast Float64 code))
+                          (Array.aset! &row 1 (/ (cast Float64 (Font.wide who sign)) (cast Float64 (Font.em who))))
+                          (Letters.tell! (Tree.widths (Viskom.tree u)) f (Array.unsafe-raw &row) 2)
+                          ()))))))))))
+
+    ; --- small things ---------------------------------------------------------------------------
+
+    (sig c (Fn [(Ref Skin) Int] (Ref Canvas.Ink)))
+    (defn c [k which] (Theme.ink (Skin.theme k) which))
+    (sig r (Fn [(Ref Skin) Int] (Ref (Array Canvas.Stop))))
+    (defn r [k which] (Theme.ramp (Skin.theme k) which))
+    (sig s (Fn [(Ref Skin) Int Float64] Words.Style))
+    (defn s [k font size] (Words.Style.init @(Array.nth (Skin.faces k) font) (rounded size) 0.0 0 true))
+    (sig off? (Fn [(Ref Node)] Bool))
+    (defn off? [n] (is? n OFF))
+    ; 0 to 1 for how much something is the case now, number `which` of this node.
+    (sig glow (Fn [(Ref Viskom) (Ref Node) Int Bool] Float64))
+    (defn glow [u n which on] (Motion.glow! (Viskom.springs u) (+ (* 8 @(Node.key n)) which) on))
+    ; An edge inside a box.
+    (sig edged! (Fn [Float64 Float64 Float64 Float64 Float64 Float64 (Ref Canvas.Ink)] Unit))
+    (defn edged! [x y w h corner thick ink] (Canvas.frame! x y w h corner thick ink))
+    ; The line around what has the keys, when somebody uses those.
+    (sig ring! (Fn [(Ref Skin) (Ref Viskom) (Ref Node) Float64] Unit))
+    (defn ring! [k u n corner]
+      (when (and (Viskom.focused? u n) @(Viskom.ring u))
+        (Canvas.frame! (- @(Node.x n) 2.0) (- @(Node.y n) 2.0) (+ 4.0 @(Node.w n)) (+ 4.0 @(Node.h n)) (+ corner 2.0) 2.0 (c k Theme.FOCUS))))
+    ; The colour of a tone, and of words with that tone.
+    (sig shade-of (Fn [(Ref Skin) Int] (Ref Canvas.Ink)))
+    (defn shade-of [k tone]
+      (c k (cond (= tone Viskom.GO) Theme.GO (= tone Viskom.CAUTION) Theme.CAUTION (= tone Viskom.DANGER) Theme.DANGER Theme.NEUTRAL)))
+    (sig tone-of (Fn [(Ref Skin) (Ref Node)] (Ref Canvas.Ink)))
+    (defn tone-of [k n]
+      (let [t @(Node.tone n)]
+        (c k (cond (off? n) Theme.DISABLED
+                   (= t Viskom.NEUTRAL) Theme.NEUTRAL-INK
+                   (= t Viskom.GO) Theme.GO-INK
+                   (= t Viskom.CAUTION) Theme.CAUTION-INK
+                   (= t Viskom.DANGER) Theme.DANGER-INK
+                   (= t Viskom.MUTED) Theme.MUTED
+                   Theme.TEXT))))
+
+    ; --- words --------------------------------------------------------------------------------------
+
+    ; The base line for letters of this font and size in a line of `lead` points that begins at y, on a whole pixel.
+    (sig base (Fn [(Ref Skin) Int Float64 Float64 Float64] Float64))
+    (defn base [k font size lead y]
+      (let [face @(Array.nth (Skin.faces k) font) em (cast Float64 (Font.em face)) up (/ (* size (cast Float64 (Font.ascent face))) em)
+            down (/ (* size (cast Float64 (Font.descent face))) em) dense @(Skin.dense k)]
+        (/ (floor (+ 0.5 (* dense (+ y (+ up (/ (- lead (+ up down)) 2.0)))))) dense)))
+    ; As much of a text as fits in this room, with three dots behind it if that is not all.
+    (sig shown-words (Fn [(Ref Viskom) (Ref Node) (Ref (Array Byte)) Float64] (Array Byte)))
+    (defn shown-words [u n text room]
+      (let [t (Viskom.tree u) size @(Node.size n) widths (Tree.widths t) font @(Node.font n)]
+        (if (<= (Viskom.words-wide t n text) (+ room 0.6)) @text
+          (let [dots (* 3.0 (* size (Letters.width-of widths font 46)))
+                end  (Letters.fits widths font text 0 (Array.length text) (/ (max 0.0 (- room dots)) size))]
+            (String.append-cstr (Array.slice text 0 end) "...")))))
+    ; One line of a text, in the letters of this node.
+    (sig words! (Fn [(Ref Skin) (Ref Viskom) (Ref Node) (Ref (Array Byte)) Float64 Float64 Float64 (Ref Canvas.Ink)] Unit))
+    (defn words! [k u n text x y room ink]
+      (when (> (Array.length text) 0)
+        (do (Canvas.text! &(s k @(Node.font n) @(Node.size n)) x (base k @(Node.font n) @(Node.size n) @(Node.lead n) y)
+                          &(if (is? n CUTS) (shown-words u n text room) @text) ink)
+            ())))
+    ; The words of a node in the middle of its height: from its left side on, or in the middle with `how` 1.
+    (sig label! (Fn [(Ref Skin) (Ref Viskom) (Ref Node) Int (Ref Canvas.Ink)] Unit))
+    (defn label! [k u n how ink]
+      (let [room (- @(Node.w n) (+ @(Node.left n) @(Node.right n))) text (Node.text n)
+            wide (if (= how 1) (min room (Viskom.words-wide (Viskom.tree u) n text)) 0.0) dense @(Skin.dense k)]
+        (words! k u n text (+ (+ @(Node.x n) @(Node.left n)) (if (= how 1) (/ (floor (* dense (/ (- room wide) 2.0))) dense) 0.0))
+                (+ @(Node.y n) (/ (- @(Node.h n) @(Node.lead n)) 2.0)) room ink)))
+
+    ; The text that somebody changes, with what is selected and the caret.
+    (sig field-words! (Fn [(Ref Skin) (Ref Viskom) Int] Unit))
+    (defn field-words! [k u i]
+      (let [n (Viskom.node u i) has (Viskom.focused? u n) writing (= @(Node.kind n) Viskom.WRITING) text (if writing (Node.text n) (Node.more n))
+            t (Viskom.typing u)
+            size @(Node.size n) font @(Node.font n) lead @(Node.lead n) ink (c k (if (off? n) Theme.DISABLED Theme.TEXT))
+            secret (is? n SECRET) x (- (+ @(Node.x n) @(Node.left n)) (if writing 0.0 @(Node.slid n)))
+            lines (if writing (Viskom.lines (Viskom.tree u) n) [(Letters.Span.init 0 (Array.length text))])
+            dot   (* size (Letters.width-of (Tree.widths (Viskom.tree u)) font 0x25CF))
+            wide  &(fn [from to]
+                     (if secret (* dot (cast Float64 (- to from))) (* size (Letters.width (Tree.widths (Viskom.tree u)) font text from to))))
+            first (Typing.first t) last (Typing.last t) style (s k font size)]
+        (do (when (and (= (Array.length text) 0) (and (not writing) (> (Array.length (Node.name n)) 0))) ())
+            (for [j 0 (Array.length &lines)]
+              (let [span (Array.nth &lines j) from @(Letters.Span.from span) to @(Letters.Span.to span)
+                    y (+ (+ @(Node.y n) @(Node.top n)) (* lead (cast Float64 j)))]
+                (when (and (< y @(Node.under-y n)) (> (+ y lead) @(Node.left-y n)))
+                  (do (when (all has (< first last) (<= first to) (>= last from))
+                        (let [a (Int.max first from) b (Int.min last to)]
+                          (Canvas.box! (+ x (wide from a)) y (+ (wide a b) (if (> last to) 4.0 0.0)) lead (c k Theme.SELECT))))
+                      (if secret (for [q from to] (Canvas.circle! (+ x (* dot (+ 0.5 (cast Float64 q)))) (+ y (/ lead 2.0)) (* 0.3 dot) ink))
+                        (let [line (base k font size lead y)
+                              put! (fn [a b ink] (when (< a b) (do (Canvas.write! &style (+ x (wide from a)) line text a b 0.0 ink) ())))]
+                          (if (all has (< first last) (< first to) (> last from))
+                            (do (put! from (Int.max first from) ink)
+                                (put! (Int.max first from) (Int.min last to) (c k Theme.SELECT-TEXT))
+                                (put! (Int.min last to) to ink))
+                            (put! from to ink))))))))
+            (when (all has (not (off? n)) (Viskom.caret-on? u))
+              (let [p (Viskom.caret-place u i @(Typing.caret t))]
+                (Canvas.box! (- (+ @(Node.x n) @(Array.nth &p 0)) (if writing 0.0 @(Node.slid n))) (+ @(Node.y n) @(Array.nth &p 1)) 1.0 lead
+                             (c k Theme.TEXT)))))))
+
+    ; --- what more parts have ---------------------------------------------------------------------------
+
+    ; A pane of glass over what is there, with an edge and a shadow.
+    (sig glass! (Fn [(Ref Skin) Float64 Float64 Float64 Float64 Float64 Float64] Unit))
+    (defn glass! [k x y w h corner there]
+      (let [dark @(Theme.dark (Skin.theme k))]
+        (do (Canvas.glass! x y w h corner &(Canvas.Pane.init 1.0 0.0 0.0 26.0 there true (not dark)) (c k Theme.GLASS))
+            (Canvas.frame! (+ x 1.0) (+ y 1.0) (- w 2.0) (- h 2.0) (- corner 1.0) 1.0 &(Canvas.faint (c k Theme.RIM) there))
+            (Canvas.frame! x y w h corner 1.0 &(Canvas.faint (c k Theme.GLASS-EDGE) there)))))
+    ; A 2 points wide edge inside the edge of a button, lighter at the top.
+    (sig hot! (Fn [Float64 Float64 Float64 Float64 Float64 (Ref Canvas.Ink) (Ref Canvas.Ink) Float64] Unit))
+    (defn hot! [x y w h corner light strong there]
+      (when (> there 0.01)
+        (Canvas.gradient! (+ x 1.0) (+ y 1.0) (- w 2.0) (- h 2.0) (max 1.0 (- corner 1.0)) 2.0 false &[(Canvas.Stop.init 0.0
+                                                                                                                         (Canvas.faint light there))
+                                                                                                       (Canvas.Stop.init 0.7
+                                                                                                                         (Canvas.faint light there))
+                                                                                                       (Canvas.Stop.init 1.0 (Canvas.faint strong
+                                                                                                                                           there))])))
+    ; A sign like a v, `size` wide, that points down, or up.
+    (sig chevron! (Fn [Float64 Float64 Float64 Float64 Bool (Ref Canvas.Ink)] Unit))
+    (defn chevron! [x y size thick down ink]
+      (let [a (/ size 2.0) b (if down (/ size 4.0) (/ size -4.0))] (Canvas.chain! &[(- x a) (- y b) x (+ y b) (+ x a) (- y b)] false thick ink)))
+
+    ; The bar of something that scrolls.
+    (sig bar! (Fn [(Ref Skin) (Ref Viskom) (Ref Node)] Unit))
+    (defn bar! [k u n]
+      (let [x (- (+ @(Node.x n) @(Node.w n)) BAR-WIDE) y (+ @(Node.y n) 1.0) h (- @(Node.h n) 2.0) w (- BAR-WIDE 1.0) t (Viskom.thumb n)
+            top (+ @(Node.y n) @(Array.nth &t 0)) long @(Array.nth &t 1)
+            held  (and (= @(Viskom.down u) @(Node.key n)) (= @(Viskom.grip u) Viskom.THUMB))
+            part! (fn [y h over]
+                    (do (Canvas.gradient! (+ x 0.5) y (- w 1.0) h 2.0 0.0 true (r k Theme.COMBO))
+                        (when over (Canvas.round! (+ x 0.5) y (- w 1.0) h 2.0 &(Canvas.Ink.init 1.0 1.0 1.0 0.28)))
+                        (Canvas.frame! (+ x 0.5) y (- w 1.0) h 2.0 1.0 (c k Theme.COMBO-EDGE))
+                        (Canvas.frame! (+ x 1.5) (+ y 1.0) (- w 3.0) (- h 2.0) 1.0 1.0
+                                       &(Canvas.Ink.init 1.0 1.0 1.0 (* 0.5 @(Theme.gloss (Skin.theme k)))))))
+            on    (fn [from to] (all (= @(Viskom.hover u) @(Node.key n)) (>= @(Viskom.x u) x) (>= @(Viskom.y u) from) (< @(Viskom.y u) to)))]
+        (do (Canvas.box! x y w h (c k Theme.BAR-TRACK))
+            (part! y BAR-WIDE (on y (+ y BAR-WIDE))) (part! (- (+ y h) BAR-WIDE) BAR-WIDE (on (- (+ y h) BAR-WIDE) (+ y h)))
+            (chevron! (+ x (/ w 2.0)) (+ y 8.5) 7.0 2.0 false (c k Theme.COMBO-ARROW))
+            (chevron! (+ x (/ w 2.0)) (- (+ y h) 8.5) 7.0 2.0 true (c k Theme.COMBO-ARROW))
+            (part! top long (or held (on top (+ top long))))
+            (when (> long 20.0)
+              (for [i 0 4]
+                (let [gy (+ (floor (+ top (/ long 2.0))) (- (* 2.0 (cast Float64 i)) 3.0))]
+                  (Canvas.box! (+ x 4.5) gy (- w 9.0) 1.0 (c k Theme.COMBO-EDGE))))))))
+
+    ; --- the parts -------------------------------------------------------------------------------------------
+
+    (sig button! (Fn [(Ref Skin) (Ref Viskom) (Ref Node)] Unit))
+    (defn button! [k u n]
+      (let [x @(Node.x n) y @(Node.y n) w @(Node.w n) h @(Node.h n) tone @(Node.tone n) coloured (and (> tone Viskom.PLAIN) (not (off? n)))
+            down (or (Viskom.pressed? u n) (is? n ON)) hot (glow u n 0 (and (Viskom.hovers? u n) (not down))) has (Viskom.focused? u n)
+            black (Canvas.Ink.init 0.0 0.0 0.0 1.0) white (Canvas.white) shade (shade-of k tone)
+            edge (cond (off? n) @(c k Theme.FACE-EDGE) coloured (Canvas.between shade &black 0.42) @(c k Theme.CONTROL-EDGE))
+            text (cond (off? n) (c k Theme.DISABLED) (not coloured) (c k Theme.TEXT) (= tone Viskom.CAUTION) &black &white)]
+        (do (when (not (off? n)) (Canvas.round! x (+ y 1.0) w h 3.0 &(Canvas.Ink.init 0.0 0.0 0.0 0.12)))
+            (when (and (is? n MAIN) (not (off? n))) (Canvas.frame! (- x 1.0) (- y 1.0) (+ w 2.0) (+ h 2.0) 4.0 1.0 &edge))
+            (if (off? n) (Canvas.round! x y w h 3.0 (c k Theme.LITE))
+              (do (when coloured (Canvas.round! x y w h 3.0 shade))
+                  (Canvas.gradient! x y w h 3.0 0.0 false (r k (if coloured
+                                                                 (cond down Theme.TONE-ACTIVE (> hot 0.5) Theme.TONE-HOVER Theme.TONE)
+                                                                 (cond down Theme.CONTROL-ACTIVE (> hot 0.5) Theme.CONTROL-HOVER Theme.CONTROL))))))
+            (Canvas.frame! x y w h 3.0 1.0 &edge)
+            (when (not (or down (off? n)))
+              (do (when (or (is? n MAIN) has)
+                    (let [light  (if coloured (Canvas.between shade &white 0.45) @(c k Theme.FOCUS-LITE))
+                          strong (if coloured (Canvas.between shade &white 0.2) @(c k Theme.FOCUS))]
+                      (hot! x y w h 3.0 &light &strong (- 1.0 hot))))
+                  (let [light  (if coloured (Canvas.between shade &white 0.55) @(c k Theme.HOT-LITE))
+                        strong (if coloured (Canvas.between shade &white 0.25) @(c k Theme.HOT))]
+                    (hot! x y w h 3.0 &light &strong hot))))
+            (if (= @(Node.icon n) 0) (label! k u n 1 text)
+              (let [room (+ 20.0 (Viskom.words-wide (Viskom.tree u) n (Node.text n))) from (floor (+ x (/ (- w room) 2.0)))]
+                (do (Icons.draw! @(Node.icon n) from (floor (+ y (/ (- h 16.0) 2.0))) 16.0 (off? n))
+                    (words! k u n (Node.text n) (+ from 20.0) (+ y (/ (- h @(Node.lead n)) 2.0)) 1000.0 text))))
+            (ring! k u n 3.0))))
+
+    (sig check! (Fn [(Ref Skin) (Ref Viskom) (Ref Node)] Unit))
+    (defn check! [k u n]
+      (let [x @(Node.x n) y (floor (+ @(Node.y n) (/ (- @(Node.h n) 13.0) 2.0))) round (= @(Node.kind n) Viskom.RADIO) corner (if round 6.5 2.0)
+            down (Viskom.pressed? u n) hot (if down 0.0 (glow u n 0 (Viskom.hovers? u n)))
+            on   (Motion.to! (Viskom.springs u) (+ 1 (* 8 @(Node.key n))) (if (is? n ON) 1.0 0.0))
+            mark &(Canvas.faint (c k (if (off? n) Theme.DISABLED Theme.MARK)) on)]
+        (do (if (off? n)
+              (Canvas.round! x y 13.0 13.0 corner (c k Theme.LITE))
+              (if down
+                (Canvas.round! x y 13.0 13.0 corner (c k Theme.CHECK-FROM))
+                (Canvas.gradient! x y 13.0 13.0 corner 0.0 false (r k Theme.CHECK))))
+            (Canvas.frame! x y 13.0 13.0 corner 1.0 (c k (if (off? n) Theme.FACE-EDGE Theme.CONTROL-EDGE)))
+            (when (> hot 0.01)
+              (Canvas.gradient! (+ x 1.0) (+ y 1.0) 11.0 11.0 (- corner 1.0) 1.5 false &[(Canvas.Stop.init 0.0
+                                                                                                           (Canvas.faint (c k Theme.HOT-LITE) hot))
+                                                                                         (Canvas.Stop.init 1.0 (Canvas.faint (c k Theme.HOT) hot))]))
+            (when (> on 0.01)
+              (if round (Canvas.circle! (+ x 6.5) (+ y 6.5) (* 2.7 on) mark)
+                (let [ox (+ x 1.0) oy (+ y 1.0)]
+                  (Canvas.filled! &[(+ ox 2.0) (+ oy 4.5) (+ ox 4.3) (+ oy 6.8) (+ ox 9.0) (+ oy 2.1) (+ ox 9.0) (+ oy 4.4) (+ ox 4.3) (+ oy 9.1)
+                                    (+ ox 2.0) (+ oy 6.8)]
+                                  mark))))
+            (label! k u n 0 (tone-of k n))
+            (ring! k u n 2.0))))
+
+    (sig area-back! (Fn [(Ref Skin) (Ref Node) Bool Bool] Unit))
+    (defn area-back! [k n has off]
+      (let [x @(Node.x n) y @(Node.y n) w @(Node.w n) h @(Node.h n)]
+        (do (Canvas.round! x y w h 3.0 (c k (if off Theme.FACE Theme.FIELD)))
+            (Canvas.frame! x y w h 3.0 1.0 (c k (cond (is? n BAD) Theme.DANGER off Theme.FACE-EDGE Theme.FIELD-EDGE)))
+            (when has (Canvas.frame! (- x 1.0) (- y 1.0) (+ w 2.0) (+ h 2.0) 4.0 2.0 (c k (if (is? n BAD) Theme.DANGER Theme.FOCUS)))))))
+
+    (sig combo! (Fn [(Ref Skin) (Ref Viskom) (Ref Node)] Unit))
+    (defn combo! [k u n]
+      (let [x (- (+ @(Node.x n) @(Node.w n)) 19.0) y (+ @(Node.y n) 2.0) h (- @(Node.h n) 4.0) open (Viskom.open? u @(Node.key n))]
+        (do (area-back! k n (or open (Viskom.focused? u n)) (off? n))
+            (if (off? n) (Canvas.round! x y 17.0 h 2.0 (c k Theme.LITE)) (Canvas.gradient! x y 17.0 h 2.0 0.0 false (r k Theme.COMBO)))
+            (let [hot (glow u n 0 (or open (Viskom.hovers? u n)))]
+              (when (> hot 0.01) (Canvas.round! x y 17.0 h 2.0 &(Canvas.Ink.init 1.0 1.0 1.0 (* 0.3 hot)))))
+            (Canvas.frame! x y 17.0 h 2.0 1.0 (c k (if (off? n) Theme.FACE-EDGE Theme.COMBO-EDGE)))
+            (chevron! (+ x 8.5) (+ y (/ h 2.0)) 7.4 2.0 true (c k (if (off? n) Theme.DISABLED Theme.COMBO-ARROW)))
+            (label! k u n 0 (tone-of k n)))))
+
+    (sig slider! (Fn [(Ref Skin) (Ref Viskom) (Ref Node)] Unit))
+    (defn slider! [k u n]
+      (let [x @(Node.x n) y @(Node.y n) w @(Node.w n) low @(Node.low n) high @(Node.top-value n)
+            part (if (= high low) 0.0 (clamp (/ (- @(Node.value n) low) (- high low)) 0.0 1.0)) at (floor (+ x (* part (- w 11.0)))) ty (+ y 2.0)
+            down (= @(Viskom.down u) @(Node.key n)) hot (glow u n 0 (or down (Viskom.hovers? u n)))
+            steps (if (> @(Node.step n) 0.0) (/ (- high low) @(Node.step n)) 10.0) ticks (if (<= steps 24.0) (rounded steps) 10)]
+        (do (Canvas.round! x (+ y 10.0) w 4.0 2.0 (c k Theme.FIELD)) (Canvas.frame! x (+ y 10.0) w 4.0 2.0 1.0 (c k Theme.FACE-EDGE))
+            (for [i 0 (+ ticks 1)]
+              (Canvas.box! (floor (+ (+ x 5.0) (* (- w 11.0) (/ (cast Float64 i) (cast Float64 ticks))))) (+ y 24.0) 1.0 4.0 (c k Theme.MUTED)))
+            (Canvas.round! at (+ ty 1.0) 11.0 21.0 2.0 &(Canvas.Ink.init 0.0 0.0 0.0 0.14))
+            (if (off? n)
+              (Canvas.round! at ty 11.0 21.0 2.0 (c k Theme.LITE))
+              (Canvas.gradient! at ty 11.0 21.0 2.0 0.0 false (r k (if down Theme.CONTROL-ACTIVE Theme.CONTROL))))
+            (when (> hot 0.01)
+              (do (Canvas.box! (+ at 1.0) (+ ty 1.0) 9.0 2.0 &(Canvas.faint (c k Theme.HOT-LITE) hot))
+                  (Canvas.box! (+ at 1.0) (+ ty 18.0) 9.0 2.0 &(Canvas.faint (c k Theme.HOT) hot))))
+            (Canvas.frame! at ty 11.0 21.0 2.0 1.0 (c k (if (off? n) Theme.FACE-EDGE Theme.CONTROL-EDGE)))
+            (ring! k u n 3.0))))
+
+    (sig progress! (Fn [(Ref Skin) (Ref Viskom) (Ref Node)] Unit))
+    (defn progress! [k u n]
+      (let [x @(Node.x n) y @(Node.y n) w @(Node.w n) h @(Node.h n) room (- w 6.0) tone @(Node.tone n) busy (is? n BUSY)
+            block! (fn [bx wide]
+                     (when (> wide 0.0)
+                       (if (= tone Viskom.GO)
+                         (Canvas.gradient! bx (+ y 3.0) wide (- h 6.0) 0.0 0.0 false (r k Theme.PROGRESS))
+                         (do (Canvas.box! bx (+ y 3.0) wide (- h 6.0) (shade-of k tone))
+                             (Canvas.gradient! bx (+ y 3.0) wide (- h 6.0) 0.0 0.0 false (r k Theme.TONE))))))]
+        (do (Canvas.round! x y w h 3.0 (c k Theme.FIELD)) (Canvas.frame! x y w h 3.0 1.0 (c k Theme.FACE-EDGE))
+            (Canvas.save!) (Canvas.clip! (+ x 3.0) y room h)
+            (if busy
+              (let [from (- (* (+ room 30.0) (- (/ @(Viskom.time u) 2.0) (floor (/ @(Viskom.time u) 2.0)))) 30.0)]
+                (for [i 0 3] (block! (+ (+ x 3.0) (+ from (* 10.0 (cast Float64 i)))) 8.0)))
+              (let [full (* room (clamp @(Node.value n) 0.0 1.0)) i 0]
+                (while (< (* 10.0 (cast Float64 i)) full)
+                  (do (block! (+ (+ x 3.0) (* 10.0 (cast Float64 i))) (min 8.0 (- full (* 10.0 (cast Float64 i))))) (set! i (+ i 1))))))
+            (Canvas.restore!))))
+
+    (sig tab! (Fn [(Ref Skin) (Ref Viskom) (Ref Node)] Unit))
+    (defn tab! [k u n]
+      (let [on (is? n ON) grown (if on 2.0 0.0) x (- @(Node.x n) grown) y @(Node.y n) w (+ @(Node.w n) (* 2.0 grown))
+            h (+ @(Node.h n) (if on 1.0 0.0)) hot (if on 1.0 (glow u n 0 (Viskom.hovers? u n)))]
+        (do (if on (Canvas.round! x y w h 3.0 (c k Theme.LITE)) (Canvas.gradient! x y w h 3.0 0.0 false (r k Theme.CONTROL)))
+            (Canvas.square! (bit-or Shapes.SQUARE-LEFT-BOTTOM Shapes.SQUARE-RIGHT-BOTTOM))
+            (Canvas.save!) (Canvas.clip! x y w (if on (- h 1.0) h)) (Canvas.frame! x y w (+ h 4.0) 3.0 1.0 (c k Theme.FACE-EDGE)) (Canvas.restore!)
+            (when (> hot 0.01)
+              (do (Canvas.save!) (Canvas.clip! x y w 3.0) (Canvas.round! x y w 12.0 3.0 &(Canvas.faint (c k Theme.HOT) hot)) (Canvas.restore!)))
+            (label! k u n 1 (tone-of k n))
+            (when (and (Viskom.focused? u n) @(Viskom.ring u)) (Canvas.frame! (+ x 2.0) (+ y 4.0) (- w 4.0) (- h 7.0) 2.0 1.0 (c k Theme.FOCUS))))))
+
+    ; A choice in a menu, and an option of a combo, which is the same but for its size.
+    (sig choice! (Fn [(Ref Skin) (Ref Viskom) (Ref Node)] Unit))
+    (defn choice! [k u n]
+      (let [x @(Node.x n) y @(Node.y n) w @(Node.w n) h @(Node.h n) plain (= @(Node.tone n) 1)
+            on   (and (= @(Viskom.hover u) @(Node.key n)) (not (off? n)))
+            open (Viskom.open? u @(Node.key n))
+            ink  (cond (off? n) (c k Theme.DISABLED)
+                       on (c k Theme.SELECT-TEXT)
+                       (if (= @(Node.tone n) Viskom.DANGER) (c k Theme.DANGER-INK) (c k Theme.TEXT)))]
+        (do (cond on (Canvas.round! x y w h (if plain 0.0 6.0) (c k Theme.SELECT))
+                  open (Canvas.round! x y w h 6.0 &(Canvas.faint (c k Theme.SELECT) 0.22))
+                  ())
+            (cond (/= @(Node.icon n) 0) (Icons.draw! @(Node.icon n) (+ x 4.0) (floor (+ y (/ (- h 16.0) 2.0))) 16.0 (off? n))
+                  (and (is? n ON) (not plain)) (Canvas.chain! &[(+ x 8.0) (+ y 12.0) (+ x 11.0) (+ y 15.0) (+ x 16.0) (+ y 9.0)] false 2.0 ink) ())
+            (label! k u n 0 ink)
+            (let [keys (Node.more n)]
+              (when (> (Array.length keys) 0)
+                (words! k u n keys (- (+ x w) (+ @(Node.right n) (Viskom.words-wide (Viskom.tree u) n keys))) (+ y (/ (- h @(Node.lead n)) 2.0))
+                        1000.0
+                        (cond on (c k Theme.SELECT-TEXT) (off? n) (c k Theme.DISABLED) (c k Theme.MUTED)))))
+            (when (is? n POPS) (Canvas.filled! &[(- (+ x w) 11.0) (+ y 8.0) (- (+ x w) 7.0) (+ y 12.0) (- (+ x w) 11.0) (+ y 16.0)] ink)))))
+
+    ; A window, and the button in its title bar.
+    (sig window! (Fn [(Ref Skin) (Ref Node)] Unit))
+    (defn window! [k n]
+      (let [x @(Node.x n) y @(Node.y n) w @(Node.w n) h @(Node.h n) front (is? n ON) whole (is? n CLIPS)
+            shade (* (if front 0.3 0.18) @(Theme.shadow (Skin.theme k)))]
+        (if whole (Canvas.box! x y w h (c k Theme.FACE))
+          (do (Canvas.panel! x y w h &(Canvas.Look.init (Canvas.nothing) (Canvas.nothing) 0.0 14.0 (Canvas.faint (c k Theme.SHADOW) shade) 26.0 12.0))
+              (Canvas.panel! x y w h
+                             &(Canvas.Look.init (Canvas.nothing) (Canvas.nothing) 0.0 14.0 (Canvas.faint (c k Theme.SHADOW) (* 0.5 shade)) 6.0 2.0))
+              (Canvas.gradient! x y w h 14.0 0.0 false (r k (if front Theme.FRAME Theme.FRAME-OFF)))
+              (Canvas.round! (+ x 3.0) (+ y 30.0) (- w 6.0) (- h 33.0) 11.0 (c k Theme.FACE))
+              (Canvas.square! (bit-or Shapes.SQUARE-LEFT-TOP Shapes.SQUARE-RIGHT-TOP))
+              (Canvas.frame! x y w h 14.0 1.0 (c k (if front Theme.FRAME-EDGE Theme.FRAME-EDGE-OFF)))))))
+    (sig title! (Fn [(Ref Skin) (Ref Viskom) Int] Unit))
+    (defn title! [k u i]
+      (let [n (Viskom.node u i) w (Viskom.node u @(Node.up n)) x @(Node.x w) y @(Node.y w) wide @(Node.w w) front (is? n ON) whole (is? w CLIPS)
+            icon @(Node.icon n) left (+ x (if (= icon 0) 10.0 30.0))
+            right (let [end (+ x wide)] (do (children (Viskom.tree u) i c (set! end (min end @(Node.x (Viskom.node u c))))) end))
+            room  (- right (+ left 6.0))]
+        (do (Canvas.gradient! x y wide 30.0 (if whole 0.0 14.0) 0.0 false (r k (if front Theme.TITLEBAR Theme.TITLEBAR-OFF)))
+            (unless whole (Canvas.square! (bit-or Shapes.SQUARE-LEFT-BOTTOM Shapes.SQUARE-RIGHT-BOTTOM)))
+            (unless whole
+              (do (Canvas.save!)
+                  (Canvas.clip! x y wide 29.0)
+                  (Canvas.frame! x y wide 60.0 14.0 1.0 (c k (if front Theme.FRAME-EDGE Theme.FRAME-EDGE-OFF)))
+                  (Canvas.clip! x y (- wide 14.0) 14.0)
+                  (Canvas.frame! (+ x 1.0) (+ y 1.0) (- wide 2.0) 60.0 13.0 1.0 &(Canvas.faint (c k Theme.RIM) 0.55))
+                  (Canvas.restore!)))
+            (when (/= icon 0) (Icons.draw! icon (+ x 9.0) (+ y 7.0) 16.0 false))
+            (words! k u n (Node.text n) (+ left 1.0) (+ y 8.0) room (c k Theme.CHROME-SHADOW))
+            (words! k u n (Node.text n) left (+ y 7.0) room (c k Theme.ON-CHROME)))))
+    (sig caption! (Fn [(Ref Skin) (Ref Viskom) (Ref Node)] Unit))
+    (defn caption! [k u n]
+      (let [x @(Node.x n) y @(Node.y n) sign @(Node.icon n) close (= sign Viskom.CLOSE-SIGN) front (is? n ON) hot (glow u n 0 (Viskom.hovers? u n))
+            down (Viskom.pressed? u n) ink (if close (Canvas.white) @(c k Theme.ON-CHROME)) corner (if (and close (not (is? n BAD))) 5.0 3.0)]
+        (do (Canvas.save!) (unless (or front (> hot 0.3)) (Canvas.fade! 0.7))
+            (Canvas.gradient! x y 21.0 21.0 corner 0.0 false (r k (if close Theme.CLOSE Theme.TITLEBAR)))
+            (unless close (Canvas.ramp! x y 21.0 21.0 corner &(Canvas.faint &ink 0.28) &(Canvas.faint &ink 0.0) 0.5 0.5))
+            (when (> hot 0.01) (Canvas.round! x y 21.0 21.0 corner &(Canvas.Ink.init 1.0 1.0 1.0 (* 0.22 hot))))
+            (when down (Canvas.round! x y 21.0 21.0 corner &(Canvas.Ink.init 0.0 0.0 0.0 0.25)))
+            (Canvas.frame! x y 21.0 21.0 corner 1.0 &ink)
+            (cond close
+                  (do (Canvas.line! (+ x 6.2) (+ y 6.2) (+ x 14.8) (+ y 14.8) 2.2 &ink)
+                      (Canvas.line! (+ x 14.8) (+ y 6.2) (+ x 6.2) (+ y 14.8) 2.2 &ink))
+                  (= sign Viskom.LARGE-SIGN)
+                  (do (Canvas.frame! (+ x 5.0) (+ y 5.0) 11.0 11.0 0.0 1.0 &ink) (Canvas.box! (+ x 5.0) (+ y 5.0) 11.0 3.0 &ink))
+                  (= sign Viskom.BACK-SIGN)
+                  (do (Canvas.frame! (+ x 7.0) (+ y 4.0) 9.0 9.0 0.0 1.0 &ink)
+                      (Canvas.box! (+ x 7.0) (+ y 4.0) 9.0 2.0 &ink)
+                      (Canvas.round! (+ x 4.0) (+ y 8.0) 9.0 9.0 0.0 (c k Theme.CHROME))
+                      (Canvas.frame! (+ x 4.0) (+ y 8.0) 9.0 9.0 0.0 1.0 &ink)
+                      (Canvas.box! (+ x 4.0) (+ y 8.0) 9.0 2.0 &ink))
+                  (Canvas.box! (+ x 5.0) (+ y 13.0) 7.0 3.0 &ink))
+            (Canvas.restore!))))
+
+    ; A button in the taskbar.
+    (sig task! (Fn [(Ref Skin) (Ref Viskom) (Ref Node)] Unit))
+    (defn task! [k u n]
+      (let [x @(Node.x n) y @(Node.y n) w @(Node.w n) h @(Node.h n) on (or (is? n ON) (Viskom.pressed? u n)) icon @(Node.icon n)
+            left (if (= icon 0) 8.0 28.0) gloss @(Theme.gloss (Skin.theme k))]
+        (do (Canvas.gradient! x y w h 3.0 0.0 false (r k (cond on Theme.TASK-ON (Viskom.hovers? u n) Theme.TASK-HOVER Theme.TASK)))
+            (if on
+              (Canvas.box! (+ x 2.0) (+ y 1.0) (- w 4.0) 1.5 &(Canvas.faint (c k Theme.SHADOW) 0.5))
+              (Canvas.box! (+ x 3.0) (+ y 1.0) (- w 6.0) 1.0 &(Canvas.Ink.init 1.0 1.0 1.0 (* 0.42 gloss))))
+            (Canvas.frame! x y w h 3.0 1.0 (c k Theme.CHROME-EDGE))
+            (when (/= icon 0) (Icons.draw! icon (+ x 7.0) (+ y 4.0) 16.0 false))
+            (let [room (- w (+ left 8.0)) ty (+ y (/ (- h @(Node.lead n)) 2.0))]
+              (do (words! k u n (Node.text n) (+ x (+ left 1.0)) (+ ty 1.0) room (c k Theme.CHROME-SHADOW))
+                  (words! k u n (Node.text n) (+ x left) ty room (c k Theme.ON-CHROME)))))))
+    ; The button that opens the Start menu.
+    (sig start! (Fn [(Ref Skin) (Ref Viskom) (Ref Node)] Unit))
+    (defn start! [k u n]
+      (let [x @(Node.x n) y @(Node.y n) w @(Node.w n) h @(Node.h n) open (Viskom.open? u @(Node.key n))
+            flag! (fn [fx fy rgb]
+                    (Canvas.filled! &[fx (+ fy 0.6) (+ fx 5.6) (- fy 0.6) (+ fx 5.0) (+ fy 5.0) (- fx 0.6) (+ fy 6.2)] &(Canvas.ink rgb 1.0)))]
+        (do (Canvas.gradient! x y w h 12.0 0.0 false
+                              (r k (cond (or open (Viskom.pressed? u n)) Theme.START-ON (Viskom.hovers? u n) Theme.START-HOVER Theme.START)))
+            (Canvas.square! (bit-or Shapes.SQUARE-LEFT-TOP Shapes.SQUARE-LEFT-BOTTOM))
+            (Canvas.ramp! (+ x 2.0) (+ y 2.0) (- w 8.0) 9.0 5.0 &(Canvas.Ink.init 1.0 1.0 1.0 0.32) &(Canvas.Ink.init 1.0 1.0 1.0 0.02) 0.0 1.0)
+            (let [fx (+ x 12.0) fy (+ y 8.0)]
+              (do (flag! fx fy 0xf25a2a)
+                  (flag! (+ fx 6.8) (- fy 0.8) 0x7cc83a)
+                  (flag! (- fx 0.9) (+ fy 7.2) 0x3f9af2)
+                  (flag! (+ fx 5.9) (+ fy 6.2) 0xffc92e)))
+            (words! k u n (Node.text n) (+ x 34.0) (+ y 6.5) 1000.0 &(Canvas.Ink.init 0.0 0.0 0.0 0.55))
+            (words! k u n (Node.text n) (+ x 33.0) (+ y 5.5) 1000.0 &(Canvas.white)))))
+    ; A picture on the desktop, with its name below it.
+    (sig desk-icon! (Fn [(Ref Skin) (Ref Viskom) (Ref Node)] Unit))
+    (defn desk-icon! [k u n]
+      (let [x @(Node.x n) y @(Node.y n) w @(Node.w n) on (is? n ON) hot (glow u n 0 (Viskom.hovers? u n))
+            text (shown-words u n (Node.text n) (- w 8.0))
+            wide (min (- w 4.0) (+ 8.0 (Viskom.words-wide (Viskom.tree u) n &text))) tx (floor (+ x (/ (- w wide) 2.0))) ty (+ y 56.0)
+            line (base k @(Node.font n) @(Node.size n) @(Node.lead n) ty) style (s k @(Node.font n) @(Node.size n))]
+        (do (Canvas.panel! (+ x (/ (- w 36.0) 2.0)) (+ y 40.0) 36.0 6.0
+                           &(Canvas.Look.init (Canvas.nothing) (Canvas.nothing) 0.0 3.0 (Canvas.Ink.init 0.0 0.0 0.0 0.3) 8.0 2.0))
+            (Icons.draw! @(Node.icon n) (floor (+ x (/ (- w 48.0) 2.0))) (+ y 4.0) 48.0 false)
+            (when (or on (> hot 0.01)) (Canvas.round! tx ty wide @(Node.lead n) 3.0 &(Canvas.faint (c k Theme.SELECT) (if on 1.0 (* 0.35 hot)))))
+            (unless on (Canvas.edged! &style (+ tx 5.0) (+ line 1.0) &text 0.0 &(Canvas.faint (c k Theme.CONTROL-EDGE) 0.9) &(Canvas.nothing)))
+            (Canvas.text! &style (+ tx 4.0) line &text &(Canvas.white))
+            (when (and (Viskom.focused? u n) @(Viskom.ring u)) (Canvas.frame! x y w @(Node.h n) 3.0 1.0 &(Canvas.white))))))
+
+    ; What somebody can start, in the Start menu: a program on the left, a place on the right, or what ends the session, at the bottom.
+    (sig program! (Fn [(Ref Skin) (Ref Viskom) (Ref Node)] Unit))
+    (defn program! [k u n]
+      (let [x @(Node.x n) y @(Node.y n) w @(Node.w n) h @(Node.h n) tone @(Node.tone n) on (and (= @(Viskom.hover u) @(Node.key n)) (not (off? n)))
+            size (cond (= tone Viskom.PROGRAM) 32.0 (= tone Viskom.PLACE) 24.0 20.0) left (+ x (if (= tone Viskom.ENDING) 6.0 12.0))
+            more (Node.more n)
+            two (> (Array.length more) 0) lead @(Node.lead n)
+            ink (cond on (c k Theme.SELECT-TEXT)
+                      (off? n) (c k Theme.DISABLED)
+                      (= tone Viskom.PLACE) (c k Theme.PLACES-TEXT)
+                      (= tone Viskom.ENDING) (c k Theme.ON-CHROME)
+                      (c k Theme.TEXT))
+            top (+ y (floor (/ (- h (if two (* 2.0 lead) lead)) 2.0))) from (+ left (+ size (if (= tone Viskom.ENDING) 6.0 12.0)))
+            room (- (+ x w) (+ from 6.0))]
+        (do (when on
+              (if (= tone Viskom.ENDING) (Canvas.round! x y w h 3.0 &(Canvas.Ink.init 1.0 1.0 1.0 0.25)) (Canvas.box! x y w h (c k Theme.SELECT))))
+            (Icons.draw! @(Node.icon n) left (+ y (floor (/ (- h size) 2.0))) size (off? n))
+            (words! k u n (Node.text n) from top room ink)
+            (when two
+              (let [plain (s k Viskom.NORMAL @(Node.size n))]
+                (do (Canvas.text! &plain from (base k Viskom.NORMAL @(Node.size n) lead (+ top lead)) more
+                                  (c k (if on Theme.SELECT-TEXT Theme.MUTED)))
+                    ()))))))
+    ; A picture that covers all of this box, from its middle.
+    (sig cover! (Fn [Int Float64 Float64 Float64 Float64] Unit))
+    (defn cover! [which x y w h]
+      (let [wide (Images.wide which) high (Images.high which) size (max (/ w wide) (/ h high)) part-w (/ w size) part-h (/ h size)]
+        (Canvas.part! which (/ (- wide part-w) 2.0) (/ (- high part-h) 2.0) part-w part-h x y w h &(Canvas.white))))
+    ; Green hills under a blue sky.
+    (sig wallpaper! (Fn [(Ref Skin) Float64 Float64 Float64 Float64] Unit))
+    (defn wallpaper! [k x y w h]
+      (if @(Theme.dark (Skin.theme k)) (Canvas.ramp! x y w h 0.0 (c k Theme.DESKTOP) (c k Theme.CHROME) 0.0 1.0)
+        (let [hill (fn [far near wave top]
+                     (let [points (the (Array Float64) [])]
+                       (do (for [i 0 49]
+                             (let [t (/ (cast Float64 i) 48.0)]
+                               (set! points (Array.push-back (Array.push-back points (+ x (* t w)))
+                                                             (+ y (* h (+ far (* near (Curves.sine (/ (+ wave (* 3.3 t)) TAU))))))))))
+                           (set! points (Array.push-back (Array.push-back points (+ x w)) (+ y h)))
+                           (set! points (Array.push-back (Array.push-back points x) (+ y h)))
+                           (Canvas.filled! &points &(Canvas.ink top 1.0)))))]
+          (do (Canvas.gradient! x y w h 0.0 0.0 false &[(Canvas.Stop.init 0.0 (Canvas.ink 0x2f6fdc 1.0))
+                                                        (Canvas.Stop.init 0.45 (Canvas.ink 0x8fbdf4 1.0))
+                                                        (Canvas.Stop.init 0.7 (Canvas.ink 0xd4e8fb 1.0))
+                                                        (Canvas.Stop.init 1.0 (Canvas.ink 0xd4e8fb 1.0))])
+              (hill 0.66 0.07 2.6 0x7cc444) (hill 0.74 0.1 0.4 0x57a82e)
+              (Canvas.ramp! x (+ y (* 0.6 h)) w (* 0.4 h) 0.0 &(Canvas.ink 0xe8ff9a 0.0) &(Canvas.ink 0x1c4a0c 0.32) 0.0 1.0)))))
+
+    ; The ink for what stands in a row of a list: white on one that is chosen while the keys are in the list.
+    (sig row-on (Fn [(Ref Viskom) (Ref Node)] Bool))
+    (defn row-on [u n] (let [f (Viskom.index-of u @(Viskom.focus u))] (and (is? n ON) (and (>= f 0) (= @(Node.up (Viskom.node u f)) @(Node.up n))))))
+    (sig item-ink (Fn [(Ref Skin) (Ref Viskom) Int] Canvas.Ink))
+    (defn item-ink [k u i]
+      (let [at i found -1]
+        (do (while (and (>= at 0) (< found 0))
+              (do (when (= @(Node.kind (Viskom.node u at)) Viskom.ITEM) (set! found at)) (set! at @(Node.up (Viskom.node u at)))))
+            (if (and (>= found 0) (row-on u (Viskom.node u (Int.max 0 found)))) @(c k Theme.SELECT-TEXT) @(tone-of k (Viskom.node u i))))))
+
+    (sig paint-node! (Fn [(Ref Skin) (Ref Viskom) Int (Ref (Fn [(Ptr Byte) Int Float64 Float64 Float64 Float64] Unit))] Unit))
+    (defn paint-node! [k u i draw]
+      (let [n (Viskom.node u i) kind @(Node.kind n) x @(Node.x n) y @(Node.y n) w @(Node.w n) h @(Node.h n) middle (+ y (/ (- h @(Node.lead n)) 2.0))
+            line-up (fn [x y h] (do (Canvas.box! x y 1.0 h (c k Theme.FACE-EDGE)) (Canvas.box! (+ x 1.0) y 1.0 h (c k Theme.LITE))))]
+        (do (cond (or (= kind Viskom.TEXT) (= kind Viskom.HEAD))
+                  (let [ink &(item-ink k u i) lines (Viskom.lines (Viskom.tree u) n)]
+                    (if (is? n WRAPS)
+                      (for [j 0 (Array.length &lines)]
+                        (let [span (Array.nth &lines j)]
+                          (words! k u n &(Array.slice (Node.text n) @(Letters.Span.from span) @(Letters.Span.to span)) (+ x @(Node.left n))
+                                  (+ (+ y @(Node.top n)) (* @(Node.lead n) (cast Float64 j))) 1.0e6 ink)))
+                      (label! k u n 0 (if (= kind Viskom.HEAD) (c k (if (off? n) Theme.DISABLED Theme.GROUP-TITLE)) ink))))
+                  (= kind Viskom.BUTTON) (button! k u n)
+                  (or (= kind Viskom.CHECK) (= kind Viskom.RADIO)) (check! k u n)
+                  (= kind Viskom.LINK)
+                  (let [hot (Viskom.hovers? u n) ink (c k (if (off? n) Theme.DISABLED Theme.LINK)) left (if (= @(Node.icon n) 0) 0.0 20.0)]
+                    (do (when (> left 0.0) (Icons.draw! @(Node.icon n) x (floor (+ y (/ (- h 16.0) 2.0))) 16.0 (off? n)))
+                        (words! k u n (Node.text n) (+ x @(Node.left n)) middle 1.0e6 ink)
+                        (when hot
+                          (Canvas.box! (+ x @(Node.left n)) (+ (base k @(Node.font n) @(Node.size n) @(Node.lead n) middle) 1.0)
+                                       (Viskom.words-wide (Viskom.tree u) n (Node.text n)) 1.0 ink))
+                        (ring! k u n 1.0)))
+                  (= kind Viskom.FIELD)
+                  (do (area-back! k n (Viskom.focused? u n) (off? n))
+                      (Canvas.save!)
+                      (Canvas.clip! (+ x 3.0) y (- w 6.0) h)
+                      (field-words! k u i)
+                      (Canvas.restore!))
+                  (= kind Viskom.AREA)
+                  (area-back! k n (let [f (Viskom.index-of u @(Viskom.focus u))] (and (>= f 0) (= @(Node.up (Viskom.node u f)) i))) (off? n))
+                  (= kind Viskom.WRITING) (field-words! k u i)
+                  (= kind Viskom.COMBO) (combo! k u n)
+                  (= kind Viskom.SLIDER) (slider! k u n)
+                  (= kind Viskom.PROGRESS) (progress! k u n)
+                  (= kind Viskom.TAB) (tab! k u n)
+                  (= kind Viskom.SHEET)
+                  (do (Canvas.round! x y w h 3.0 (c k Theme.LITE))
+                      (Canvas.square! Shapes.SQUARE-LEFT-TOP)
+                      (Canvas.frame! x y w h 3.0 1.0 (c k Theme.FACE-EDGE)))
+                  (= kind Viskom.GROUP-BOX)
+                  (let [wide (Viskom.words-wide (Viskom.tree u) n (Node.name n)) top (+ y 7.0)]
+                    (do (Canvas.save!)
+                        (Canvas.save!)
+                        (Canvas.clip! x (+ top 1.0) w h)
+                        (Canvas.frame! x top w (- h 7.0) 8.0 1.0 (c k Theme.GROUP-EDGE))
+                        (Canvas.restore!)
+                        (Canvas.clip! x top 9.0 1.0) (Canvas.frame! x top w (- h 7.0) 8.0 1.0 (c k Theme.GROUP-EDGE)) (Canvas.restore!)
+                        (Canvas.save!)
+                        (Canvas.clip! (+ x (+ 15.0 wide)) top w 1.0)
+                        (Canvas.frame! x top w (- h 7.0) 8.0 1.0 (c k Theme.GROUP-EDGE))
+                        (Canvas.restore!)
+                        (words! k u n (Node.name n) (+ x 12.0) y 1.0e6 (c k (if (off? n) Theme.DISABLED Theme.GROUP-TITLE)))))
+                  (= kind Viskom.LIST) (do (Canvas.box! x y w h (c k Theme.CONTENT)) (edged! x y w h 0.0 1.0 (c k Theme.FIELD-EDGE)))
+                  (= kind Viskom.ITEM)
+                  (do (cond (row-on u n) (Canvas.box! x y w h (c k Theme.SELECT))
+                            (is? n ON) (Canvas.box! x y w h (c k Theme.IDLE))
+                            (Viskom.hovers? u n) (Canvas.box! x y w h &(Canvas.faint (c k Theme.SELECT) 0.08))
+                            ())
+                      (when (/= @(Node.icon n) 0) (Icons.draw! @(Node.icon n) (+ x 4.0) (floor (+ y (/ (- h 16.0) 2.0))) 16.0 (off? n)))
+                      (label! k u n 0 &(item-ink k u i))
+                      (when (and (Viskom.focused? u n) @(Viskom.ring u)) (Canvas.frame! x y w h 0.0 1.0 &(Canvas.Ink.init 1.0 1.0 1.0 0.8))))
+                  (= kind Viskom.CELL)
+                  (let [more (if (= @(Node.icon n) 0) 0.0 20.0)]
+                    (do (when (> more 0.0) (Icons.draw! @(Node.icon n) (+ x 4.0) (floor (+ y (/ (- h 16.0) 2.0))) 16.0 false))
+                        (words! k u n (Node.text n) (+ (+ x more) @(Node.left n)) middle (- w (+ more (+ @(Node.left n) @(Node.right n))))
+                                &(item-ink k u i))))
+                  (= kind Viskom.COLUMN-HEAD)
+                  (let [hot (glow u n 0 (Viskom.hovers? u n)) v @(Node.value n)]
+                    (do (Canvas.gradient! x y w h 0.0 0.0 false (r k (if (Viskom.pressed? u n) Theme.CONTROL-ACTIVE Theme.CONTROL-HOVER)))
+                        (Canvas.box! x (- (+ y h) 1.0) w 1.0 (c k Theme.FACE-EDGE))
+                        (Canvas.box! x (- (+ y h) 2.0) w 1.0 &(Canvas.faint (c k Theme.FACE-EDGE) 0.5))
+                        (Canvas.box! x (- (+ y h) 3.0) w 1.0 &(Canvas.faint (c k Theme.FACE-EDGE) 0.25))
+                        (when (> hot 0.01) (Canvas.box! x (- (+ y h) 3.0) w 3.0 &(Canvas.faint (c k Theme.HOT) hot)))
+                        (line-up (- (+ x w) 2.0) (+ y 4.0) (- h 9.0))
+                        (words! k u n (Node.text n) (+ x 6.0) (- middle 1.0) (- w (if (= v 0.0) 12.0 24.0)) (c k Theme.TEXT))
+                        (when (/= v 0.0)
+                          (let [cx (- (+ x w) 11.0) cy (+ y 8.5) d (if (> v 0.0) -2.0 2.0)]
+                            (Canvas.filled! &[(- cx 4.0) (- cy d) (+ cx 4.0) (- cy d) cx (+ cy d)] (c k Theme.MUTED))))))
+                  (= kind Viskom.TOOL)
+                  (let [on (is? n ON) down (Viskom.pressed? u n) hot (glow u n 0 (Viskom.hovers? u n)) icon @(Node.icon n)
+                        words (> (Array.length (Node.text n)) 0)]
+                    (do (cond (or on down)
+                              (do (Canvas.gradient! x y w h 3.0 0.0 false (r k Theme.CONTROL-ACTIVE))
+                                  (Canvas.frame! x y w h 3.0 1.0 (c k Theme.FACE-EDGE)))
+                              (> hot 0.01)
+                              (do (Canvas.save!)
+                                  (Canvas.fade! hot)
+                                  (Canvas.gradient! x y w h 3.0 0.0 false (r k Theme.CONTROL-HOVER))
+                                  (Canvas.frame! x y w h 3.0 1.0 (c k Theme.FACE-EDGE))
+                                  (Canvas.restore!))
+                              ())
+                        (when (/= icon 0)
+                          (Icons.draw! icon (if words (+ x 4.0) (floor (+ x (/ (- w 16.0) 2.0)))) (floor (+ y (/ (- h 16.0) 2.0))) 16.0 (off? n)))
+                        (label! k u n 0 (tone-of k n))))
+                  (or (= kind Viskom.TOOLBAR) (= kind Viskom.MENUBAR))
+                  (do (Canvas.box! x y w h (c k Theme.FACE)) (Canvas.box! x (- (+ y h) 1.0) w 1.0 (c k Theme.FACE-EDGE)))
+                  (= kind Viskom.STATUS)
+                  (do (Canvas.box! x y w h (c k Theme.FACE))
+                      (Canvas.box! x y w 1.0 (c k Theme.FACE-EDGE))
+                      (Canvas.box! x (+ y 1.0) w 1.0 (c k Theme.LITE)))
+                  (= kind Viskom.MENU)
+                  (let [on (or (Viskom.open? u @(Node.key n)) (Viskom.hovers? u n))]
+                    (do (when on (Canvas.round! x (+ y 1.0) w (- h 3.0) 3.0 (c k Theme.SELECT)))
+                        (label! k u n 0 (c k (cond (off? n) Theme.DISABLED on Theme.SELECT-TEXT Theme.TEXT)))))
+                  (= kind Viskom.POPUP)
+                  (if (= @(Node.tone n) 1)
+                    (Canvas.panel! x y w h &(Canvas.Look.init @(c k Theme.FIELD) @(c k Theme.FIELD-EDGE) 1.0 0.0
+                                                              (Canvas.Ink.init 0.0 0.0 0.0 0.35) 10.0 4.0))
+                    (glass! k x y w h (if (= @(Node.tone n) 2) 12.0 10.0) (glow u n 0 true)))
+                  (= kind Viskom.TIP)
+                  (do (glass! k x y w h 6.0 (glow u n 0 true))
+                      (let [lines (Viskom.lines (Viskom.tree u) n)]
+                        (for [j 0 (Array.length &lines)]
+                          (let [span (Array.nth &lines j)]
+                            (words! k u n &(Array.slice (Node.text n) @(Letters.Span.from span) @(Letters.Span.to span)) (+ x @(Node.left n))
+                                    (+ (+ y @(Node.top n)) (* @(Node.lead n) (cast Float64 j))) 1.0e6 (c k Theme.TEXT))))))
+                  (= kind Viskom.CHOICE) (if (>= @(Node.tone n) Viskom.PROGRAM) (program! k u n) (choice! k u n))
+                  (= kind Viskom.DESK) (if (> @(Node.icon n) 0) (cover! (- @(Node.icon n) 1) x y w h) (wallpaper! k x y w h))
+                  (= kind Viskom.LINE)
+                  (if (> w h)
+                    (let [menu (= @(Node.kind (Viskom.node u @(Node.up n))) Viskom.POPUP) ly (floor (+ y (/ h 2.0)))]
+                      (do (Canvas.box! (if menu (+ x 6.0) x) ly (if menu (- w 12.0) w) 1.0 (c k Theme.FACE-EDGE))
+                          (unless menu (Canvas.box! x (+ ly 1.0) w 1.0 (c k Theme.LITE)))))
+                    (line-up (+ x 2.0) y h))
+                  (= kind Viskom.SPLIT)
+                  (let [hot (glow u n 0 (or (Viskom.hovers? u n) (= @(Viskom.down u) @(Node.key n))))]
+                    (do (Canvas.box! x y w h (c k Theme.FACE)) (when (> hot 0.01) (Canvas.box! x y w h &(Canvas.faint (c k Theme.HOT) (* 0.6 hot))))))
+                  (= kind Viskom.PANE) (Canvas.gradient! x y w h 0.0 0.0 false (r k Theme.PANE))
+                  (= kind Viskom.PANE-BODY)
+                  (do (Canvas.box! x y w h (c k Theme.CONTENT)) (Canvas.box! (+ x 1.0) y (- w 2.0) (- h 1.0) (c k Theme.CHROME-TINT)))
+                  (= kind Viskom.PANE-HEAD)
+                  (let [cx (- (+ x w) 14.0) cy (+ y 12.5) on (is? n ON)]
+                    (do (Canvas.gradient! x y w h 5.0 0.0 true (r k Theme.PANE-HEAD))
+                        (Canvas.square! (bit-or Shapes.SQUARE-LEFT-BOTTOM Shapes.SQUARE-RIGHT-BOTTOM))
+                        (label! k u n 0 (c k Theme.LINK))
+                        (Canvas.circle! cx cy 8.5 (c k (if (Viskom.hovers? u n) Theme.HOT Theme.CHEVRON-EDGE)))
+                        (Canvas.circle! cx cy 7.5 (c k Theme.CONTENT))
+                        (chevron! cx (- cy 2.0) 6.0 1.4 (not on) (c k Theme.LINK))
+                        (chevron! cx (+ cy 2.0) 6.0 1.4 (not on) (c k Theme.LINK))
+                        (ring! k u n 5.0)))
+                  (= kind Viskom.ICON) (Icons.draw! @(Node.icon n) x y w (off? n))
+                  (= kind Viskom.PICTURE) (Canvas.picture! @(Node.icon n) x y w h &(Canvas.white))
+                  (= kind Viskom.DRAWN) (do (Canvas.save!) (Canvas.clip! x y w h) (draw @(Node.id n) @(Node.item n) x y w h) (Canvas.restore!))
+                  (= kind Viskom.WINDOW) (window! k n)
+                  (= kind Viskom.TITLE) (title! k u i)
+                  (= kind Viskom.CAPTION) (caption! k u n)
+                  (= kind Viskom.TASKBAR)
+                  (do (Canvas.glass! x y w h 0.0 &(Canvas.Pane.init 1.0 0.0 0.0 0.0 1.0 true false) &(Canvas.nothing))
+                      (Canvas.gradient! x y w h 0.0 0.0 false (r k Theme.TASKBAR)))
+                  (= kind Viskom.TRAY)
+                  (do (Canvas.gradient! x y w h 0.0 0.0 false (r k Theme.TRAY))
+                      (Canvas.box! x y 1.0 h (c k Theme.CHROME-EDGE))
+                      (Canvas.box! (+ x 1.0) y 1.0 h (c k Theme.TRAY-EDGE)))
+                  (= kind Viskom.CLOCK)
+                  (do (words! k u n (Node.text n) (+ x 1.0) (+ middle 1.0) 1000.0 (c k Theme.CHROME-SHADOW))
+                      (words! k u n (Node.text n) x middle 1000.0 (c k Theme.ON-CHROME)))
+                  (= kind Viskom.TASK) (task! k u n)
+                  (= kind Viskom.START) (start! k u n)
+                  (= kind Viskom.DESK-ICON) (desk-icon! k u n)
+                  (= kind Viskom.START-HEAD)
+                  (do (Canvas.gradient! (+ x 1.0) (+ y 1.0) (- w 2.0) (- h 1.0) 11.0 0.0 false (r k Theme.START-HEAD))
+                      (Canvas.square! (bit-or Shapes.SQUARE-LEFT-BOTTOM Shapes.SQUARE-RIGHT-BOTTOM))
+                      (Canvas.round! (+ x 12.0) (+ y 9.0) 36.0 36.0 3.0 &(Canvas.Ink.init 1.0 1.0 1.0 0.85))
+                      (Canvas.round! (+ x 14.0) (+ y 11.0) 32.0 32.0 2.0 (c k Theme.CHROME-TINT))
+                      (Icons.draw! @(Node.icon n) (+ x 15.0) (+ y 12.0) 30.0 false)
+                      (words! k u n (Node.text n) (+ x 61.0) (+ middle 1.0) 1000.0 (c k Theme.CHROME-SHADOW))
+                      (words! k u n (Node.text n) (+ x 60.0) middle 1000.0 (c k Theme.ON-CHROME))
+                      (Canvas.ramp! (+ x 20.0) (- (+ y h) 2.0) (/ w 2.0) 2.0 0.0 &(Canvas.faint (c k Theme.HOT) 0.0) (c k Theme.HOT) 1.0 0.0)
+                      (Canvas.ramp! (+ x (/ w 2.0)) (- (+ y h) 2.0) (- (/ w 2.0) 20.0) 2.0 0.0 (c k Theme.HOT) &(Canvas.faint (c k Theme.HOT) 0.0) 1.0
+                                    0.0))
+                  (= kind Viskom.START-LIST)
+                  (Canvas.box! (if (= @(Node.tone n) 0) (+ x 1.0) x) y (- w 1.0) h
+                               &(if (= @(Node.tone n) 0) (Canvas.faint (c k Theme.CONTENT) 0.55) @(c k Theme.PLACES)))
+                  (= kind Viskom.START-FOOT)
+                  (do (Canvas.gradient! (+ x 1.0) y (- w 2.0) (- h 1.0) 11.0 0.0 false (r k Theme.START-FOOT))
+                      (Canvas.square! (bit-or Shapes.SQUARE-LEFT-TOP Shapes.SQUARE-RIGHT-TOP)))
+                  ())
+            (when (is? n BAR) (bar! k u n)))))
+
+    ; Draws everything, from the lowest to the highest, between `Canvas.begin!` and `Canvas.send!`. `draw` draws what is in a `Viskom.drawn` node: it gets
+    ; its id and its number, and the box where it is.
+    (sig paint! (Fn [(Ref Skin) (Ref Viskom) (Ref (Fn [(Ptr Byte) Int Float64 Float64 Float64 Float64] Unit))] Unit))
+    (defn paint! [k u draw]
+      (do (Canvas.save!) (Canvas.scale! @(Skin.dense k) @(Skin.dense k))
+          (Canvas.pointer! (* @(Skin.dense k) @(Viskom.x u)) (* @(Skin.dense k) @(Viskom.y u)))
+          (Canvas.box! 0.0 0.0 @(Tree.wide (Viskom.tree u)) @(Tree.high (Viskom.tree u)) (c k Theme.FACE))
+          (foreach [root &(Viskom.layers u)]
+            (for [i @root @(Node.end (Viskom.node u @root))]
+              (let [n (Viskom.node u i)]
+                (when (all (= @(Node.layer n) @root) (> (+ @(Node.x n) @(Node.w n)) @(Node.left-x n)) (> (+ @(Node.y n) @(Node.h n)) @(Node.left-y n))
+                           (< @(Node.x n) @(Node.under-x n)) (< @(Node.y n) @(Node.under-y n)))
+                  (let [clipped (or (> @(Node.left-x n) 0.0)
+                                    (or (> @(Node.left-y n) 0.0) (or (< @(Node.under-x n) 1.0e6) (< @(Node.under-y n) 1.0e6))))]
+                    (do (when clipped
+                          (do (Canvas.save!)
+                              (Canvas.clip! @(Node.left-x n) @(Node.left-y n) (- @(Node.under-x n) @(Node.left-x n))
+                                            (- @(Node.under-y n) @(Node.left-y n)))))
+                        (paint-node! k u i draw)
+                        (when clipped (Canvas.restore!))))))))
+          (Canvas.restore!)))))

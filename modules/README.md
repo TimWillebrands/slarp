@@ -37,13 +37,18 @@ Comments in the file explain its functions. `./slarp look modules/json.slarp 'Js
 | `adpcm.slarp` | `Adpcm` | Sound in 4 bits a sample, as IMA ADPCM |
 | [`music.slarp`](music.md) | `Music` | Choose phrases and tempo at bar lines and turn a score into timed notes |
 | `unix.slarp` | `Unix` | **Trusted.** Time, random numbers and sockets of macOS and Linux. Not for SlarpOS |
-| `native.slarp` | `Native` | **Trusted.** Loads a shared library and finds its functions, on macOS, Linux and Windows, for the bindings in `raylib/`, `filament/` and `jolt/` |
+| `native.slarp` | `Native` | **Trusted.** Loads a shared library and finds its functions, on macOS, Linux and Windows, for the bindings in `jolt/` and the window of `viskom/app.slarp` |
 | `exec.slarp` | `Exec` | **Trusted.** [Loads a part of your program](../docs/c.md#load-a-part-when-you-need-it) when you first call it, on macOS, Linux and Windows |
 | `clang.slarp` | `Clang` | **Trusted.** Reads a C header with Clang, for the programs that generate those bindings |
 | `parts.slarp` | `defparts` | [Operators](../docs/data-types.md#operators) for a type that is a few numbers of one kind, such as a point or a colour. Include it with `include`, as safe code can use it too |
 | `vec.slarp` | `Vec2` `Vec3` `Vec4` `Mat3` `Mat4` | **Trusted.** Vectors and matrices of `Float32` for graphics, with operators. They work the same in a [shader](../docs/gpu.md) |
 | `gpu.slarp` | `Gpu` | **Trusted.** [Shaders](../docs/gpu.md): `defkernel`, `defvertex`, `deffragment`, the functions that a shader can use, and a way to run them without a graphics processor |
 | `gpu/device.slarp` | `Gpu` | **Trusted.** The same, and the graphics processor: memory, textures, triangles and rays, through Metal or Vulkan. The other files of `gpu/` are parts of it. Not for SlarpOS |
+| `viskom/core.slarp` | `Viskom` | **Trusted.** The core of an [interface](../docs/viskom.md): parts, layout, keys, menus and text to edit, without a window or colours. `viskom/outline.slarp` says in words what there is to see, and `viskom/desk.slarp` has a desktop with windows in it |
+| `viskom/luna.slarp` | `Viskom.Luna` | **Trusted.** The look of it: Windows XP with a finish of glass, in four colours. `viskom/theme.slarp` has the colours and `viskom/icons.slarp` the icons |
+| `viskom/app.slarp` | `App` `Sdl` | **Trusted.** All of that in [a window](../docs/viskom.md#a-first-window) on macOS, Linux and Windows, with SDL 3. Not for SlarpOS |
+| `canvas.slarp` | `Canvas` | **Trusted.** [Flat drawing](../docs/lantern.md#draw-flat-shapes): boxes, lines, pictures, glass and text from a TrueType font. `canvas/brush.slarp` draws it with the processor, and `lantern/board.slarp` with the graphics processor |
+| `lantern/lantern.slarp` | `Lantern` | **Trusted.** [The lantern](../docs/lantern.md): a renderer of 3D scenes, with rays for shadows, bounced light and reflections, and flat drawing over it. Not for SlarpOS |
 | `gpu/v3d.slarp` | `V3d` | **Trusted.** A simulated V3D 4.2, the graphics processor of a Raspberry Pi 4, for tests |
 | `crypto/sha.slarp` | `Sha` `Hmac` | SHA-256, and HMAC with it |
 | `crypto/chacha.slarp` | `Chacha` `Poly` `Aead` | ChaCha20-Poly1305 |
@@ -83,4 +88,5 @@ These stay out, for now:
 `./slarp test modules/tests/crypto-test.slarp` runs one of [`tests/`](tests). `./nob.slarp os-test modules` runs all of them.
 `./slarp com modules/tests/speed.slarp -o build/speed && build/speed` says how long the large jobs of `picture.slarp` and `sound.slarp` take, with a check of what they gave.
 `speed-gpu.slarp` in the same folder does that for `picture/gpu.slarp`, next to `picture.slarp`.
+`./slarp modules/tests/viskom/app.slarp` opens a window that nobody sees, and presses and types in it. It needs SDL 3 and a graphics processor.
 `./slarp modules/tests/net/faults.slarp` makes one mistake after another in a copy of `net/`, and checks that a test fails for each.

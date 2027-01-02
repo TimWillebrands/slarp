@@ -1,0 +1,267 @@
+; A desktop: windows that somebody can move, size, hide and close, a taskbar, and a Start menu. It is a part as any other: its state is a value of
+; the program, its events go through `Desk.update`, and it has no window of a system under it. So the same desktop runs in a
+; window, in a test, and on a screen that it has for itself.
+;
+;   (Desk.screen &u
+;     (Desk.window &u &desk "notes" (Viskom.area &u "note" &note))
+;     (Desk.taskbar &u &desk "Anne" Icons.PERSON
+;       (do (Desk.program &u "open-notes" "Notes" "Write something down" Icons.EDIT))     ; the left side of the menu
+;       (do (Desk.place &u "open-files" "My Documents" Icons.FOLDER))                     ; the right side
+;       (do (Desk.ending &u "stop" "Turn off" Icons.POWER))                               ; the bottom
+;       (Desk.clock &u "12:30")))                                                         ; and what stands at the right of the bar
+;
+; and in the update of the program: (Desk.update desk &event).
+(include "parts.slarp")
+(include "icons.slarp")
+
+(defmodule Viskom
+  ; `frames` lie from the lowest to the highest. `chosen` is the picture on the desktop that is chosen, or -1.
+  (deftype Desk [frames (Array Desk.Frame) born Int wide Float64 high Float64 chosen Int])
+
+  (defmodule Desk
+    (use Basis)
+    (private place-of changed raised grips!)
+    ; `key`: which window it is, as long as it is there. `id` and `item`: how the program calls it.
+    (deftype Frame [key Int id (Ptr Byte) item Int title (Array Byte) icon Int x Float64 y Float64 w Float64 h Float64 small Bool large Bool])
+    (def BAR 30.0)                           ; how high the taskbar is
+    (def LEAST-W 160.0) (def LEAST-H 80.0)   ; a window is at least as large as this
+
+    (sig empty (Fn [] Desk))
+    (defn empty [] (Desk.init [] 0 1024.0 768.0 -1))
+    ; The place in `frames` of the window with this key, or -1.
+    (sig place-of (Fn [(Ref Desk) Int] Int))
+    (defn place-of [d key]
+      (let [found -1] (do (for [i 0 (Array.length (Desk.frames d))] (when (= @(Frame.key (Array.nth (Desk.frames d) i)) key) (set! found i))) found)))
+    ; The key of the window that the program calls this, or -1.
+    (sig find (Fn [(Ref Desk) (Ptr Byte) Int] Int))
+    (defn find [d id item]
+      (Array.reduce (Desk.frames d) -1 (fn [found f] (if (and (= @(Frame.item f) item) (Viskom.same-id? @(Frame.id f) id)) @(Frame.key f) found))))
+    (sig open? (Fn [(Ref Desk) (Ptr Byte) Int] Bool))
+    (defn open? [d id item] (>= (find d id item) 0))
+    ; The window in front: its key, or -1 if all of them are hidden.
+    (sig top (Fn [(Ref Desk)] Int))
+    (defn top [d] (Array.reduce (Desk.frames d) -1 (fn [found f] (if @(Frame.small f) found @(Frame.key f)))))
+    ; The same desktop with this window changed by `f`.
+    (sig changed (Fn [Desk Int (Fn [Frame] Frame)] Desk))
+    (defn changed [d key f]
+      (let [frames (Array.map (Desk.frames &d) (fn [x] (if (= @(Frame.key x) key) (f @x) @x)))] (Desk.set-frames d frames)))
+    ; With this window in front of the others, and not hidden.
+    (sig raised (Fn [Desk Int] Desk))
+    (defn raised [d key]
+      (let [i (place-of &d key)]
+        (if (< i 0) d
+          (let [frames (the (Array Frame) []) up (Frame.set-small @(Array.nth (Desk.frames &d) i) false)]
+            (do (foreach [f (Desk.frames &d)] (when (/= @(Frame.key f) key) (set! frames (Array.push-back frames @f))))
+                (Desk.set-frames d (Array.push-back frames up)))))))
+
+    ; --- what a program does with it ----------------------------------------------------------
+
+    ; Opens a window of this size, or brings the one that is called this to the front.
+    (sig open-item (Fn [Desk (Ptr Byte) Int (Array Byte) Int Float64 Float64] Desk))
+    (defn open-item [d id item title icon w h]
+      (let [key (find &d id item)]
+        (if (>= key 0) (raised (changed d key (fn [f] (Frame.set-title f @&title))) key)
+          (let [n @(Desk.born &d) step (* 26.0 (cast Float64 (mod n 8))) wide (min w (- @(Desk.wide &d) 20.0))
+                high (min h (- @(Desk.high &d) (+ BAR 20.0)))
+                x (min (+ 110.0 step) (max 0.0 (- @(Desk.wide &d) wide))) y (min (+ 40.0 step) (max 0.0 (- @(Desk.high &d) (+ BAR high))))
+                frames (Array.push-back @(Desk.frames &d) (Frame.init n id item title icon x y wide high false false))]
+            (Desk.set-born (Desk.set-frames d frames) (+ n 1))))))
+    (sig open (Fn [Desk (Ptr Byte) (Array Byte) Int Float64 Float64] Desk))
+    (defn open [d id title icon w h] (open-item d id 0 title icon w h))
+    (sig close (Fn [Desk (Ptr Byte) Int] Desk))
+    (defn close [d id item]
+      (let [key (find &d id item) frames (Array.filter (Desk.frames &d) (fn [f] (/= @(Frame.key f) key)))] (Desk.set-frames d frames)))
+
+    ; What an event does to the desktop. One that is not for it changes nothing, so every event can go through here first.
+    (sig update (Fn [Desk (Ref Viskom.Event)] Desk))
+    (defn update [d e]
+      (let [key @(Viskom.Event.item e) x @(Viskom.Event.x e) y @(Viskom.Event.y e) wide @(Desk.wide &d) high (- @(Desk.high &d) BAR)]
+        (Viskom.on e
+                   "desk-front" (raised d key)
+                   "desk-close" (let [frames (Array.filter (Desk.frames &d) (fn [f] (/= @(Frame.key f) key)))] (Desk.set-frames d frames))
+                   "desk-small" (changed d key (fn [f] (Frame.set-small f true)))
+                   "desk-large" (changed d key (fn [f] (let [now @(Frame.large &f)] (Frame.set-large f (not now)))))
+                   "desk-task" (if (= (top &d) key) (changed d key (fn [f] (Frame.set-small f true))) (raised d key))
+                   "desk-pick" (Desk.set-chosen d key)
+                   "desk-move" (changed d key (fn [f] (if @(Frame.large &f) f
+                                                        (let [nx (clamp (+ @(Frame.x &f) (- x 3.0)) (- 60.0 @(Frame.w &f)) (- wide 40.0))
+                                                              ny (clamp (+ @(Frame.y &f) y) 0.0 (- high 24.0))]
+                                                          (Frame.set-y (Frame.set-x f nx) ny)))))
+                   "desk-size"
+                   (let [side (bit-and key 15) which (/ key 16)]
+                     (changed d which (fn [f]
+                                        (let [fx @(Frame.x &f) fy @(Frame.y &f) w @(Frame.w &f) h @(Frame.h &f)
+                                              has (fn [bit] (/= (bit-and side bit) 0))
+                                              dx  (if (has 1) (min x (- w LEAST-W)) (if (has 2) (max (- x (- w 6.0)) (- LEAST-W w)) 0.0))
+                                              dy  (if (has 4)
+                                                    (max (- 0.0 fy) (min y (- h LEAST-H)))
+                                                    (if (has 8) (max (- y (- h 6.0)) (- LEAST-H h)) 0.0))]
+                                          (Frame.set-h (Frame.set-w (Frame.set-y (Frame.set-x f (if (has 1) (+ fx dx) fx)) (if (has 4) (+ fy dy) fy))
+                                                                    (if (has 1) (- w dx) (+ w dx)))
+                                                       (if (has 4) (- h dy) (+ h dy)))))))
+                   d)))
+    ; The screen has another size now.
+    (sig sized (Fn [Desk Float64 Float64] Desk))
+    (defn sized [d wide high] (Desk.set-high (Desk.set-wide d wide) high))
+
+    ; --- what there is to see --------------------------------------------------------------------
+
+    (defmacro screen [u :rest body] `(do (Desk.screen! %u) %@body (Viskom.leave! %u)))
+    (sig screen! (Fn [(Ref Viskom)] Unit))
+    (defn screen! [u]
+      (do (Viskom.box! u Viskom.DESK Viskom.STACK) (Viskom.put-lay! u Viskom.STRETCH) (Viskom.put-grow! u 1.0) (Viskom.put-solid! u true)))
+    ; The picture behind all windows, of canvas/images.slarp. It covers the whole screen, so a part of it falls off at two sides. Without one, or with
+    ; -1, there are green hills. Say it right behind the start of `screen`.
+    (sig wallpaper! (Fn [(Ref Viskom) Int] Unit))
+    (defn wallpaper! [u which] (Viskom.put-icon! u (+ which 1)))
+    ; The pictures on the desktop, below each other.
+    (defmacro icons [u :rest body]
+      `(do (Viskom.box! %u Viskom.BOX Viskom.COLUMN)
+           (Viskom.put-pad! %u 8.0)
+           (Viskom.put-gap! %u 8.0)
+           (flag! (Viskom.now %u) Viskom.GROUP true)
+           %@body
+           (Viskom.leave! %u)))
+    ; Number `item` of those; a second press sends its id.
+    (defmacro icon [u desk id item s icon] `(Viskom.desk-icon! %u "desk-pick" %id %item %(Viskom.words s) %icon (= @(Desk.chosen %desk) %item)))
+
+    ; What is in the window that the program calls `id`, when it is open and not hidden.
+    (defmacro window [u desk id :rest body] `(Desk.window-item %u %desk %id 0 %@body))
+    (defmacro window-item [u desk id item :rest body]
+      `(when (Desk.window! %u %desk %id %item) (do %@(Viskom.props-of u body) %@(Viskom.body-of body) (Viskom.leave! %u) (Viskom.leave! %u))))
+    (sig window! (Fn [(Ref Viskom) (Ref Desk) (Ptr Byte) Int] Bool))
+    (defn window! [u d id item]
+      (let [i (place-of d (find d id item))]
+        (if (< i 0) false
+          (let [f (Array.nth (Desk.frames d) i) key @(Frame.key f) front (= (top d) key) large @(Frame.large f) name (fn [s] (String.from-cstr s))]
+            (if @(Frame.small f) false
+              (do (Viskom.window! u "desk-front" key (Frame.title f) front)
+                  (Viskom.put-rank! u (+ Viskom.WINDOW-RANK i))
+                  (Viskom.put-side! u PINNED)
+                  (Viskom.put-clips! u large)
+                  (Viskom.put-px! u (if large 0.0 @(Frame.x f)))
+                  (Viskom.put-py! u (if large 0.0 @(Frame.y f)))
+                  (Viskom.put-wide! u (if large @(Desk.wide d) @(Frame.w f)))
+                  (Viskom.put-high! u (if large (- @(Desk.high d) BAR) @(Frame.h f)))
+                  (when large (do (Viskom.put-pad-x! u 0.0) (Viskom.put-bottom! u 0.0)))
+                  (Viskom.title! u "desk-move" key (Frame.title f) front)
+                  (Viskom.put-icon! u @(Frame.icon f))
+                  (flag! (Viskom.now u) HOLD true)
+                  (flag! (Viskom.now u) TWICE true)
+                  (Node.set-opens! (Viskom.now u) "desk-large")
+                  (Viskom.caption! u "desk-small" key Viskom.SMALL-SIGN &(name "Minimise") front)
+                  (Viskom.caption! u "desk-large" key (if large Viskom.BACK-SIGN Viskom.LARGE-SIGN) &(name (if large "Restore" "Maximise")) front)
+                  (Viskom.caption! u "desk-close" key Viskom.CLOSE-SIGN &(name "Close") front) (Viskom.leave! u)
+                  (unless large (grips! u key @(Frame.w f) @(Frame.h f)))
+                  (Viskom.box! u Viskom.FACE Viskom.COLUMN) (Viskom.put-grow! u 1.0) (Viskom.put-clips! u true)
+                  true))))))
+    ; The edges and corners of a window, to size it: which sides a grip moves is in its tone, 1 for the left, 2 the right, 4 the top and 8 the bottom.
+    (sig grips! (Fn [(Ref Viskom) Int Float64 Float64] Unit))
+    (defn grips! [u key w h]
+      (let [grip! (fn [side x y wide high]
+                    (do (Viskom.add! u Viskom.GRIP)
+                        (Viskom.id! u "desk-size" (+ side (* 16 key)))
+                        (let [n (Viskom.now u)]
+                          (do (Node.set-flags! n (bit-or FLOATS HOLD))
+                              (Node.set-side! n PINNED)
+                              (Node.set-rank! n @(Node.rank (Viskom.node u @(Node.up n))))
+                              (Node.set-tone! n side)
+                              (Node.set-px! n x)
+                              (Node.set-py! n y)
+                              (Node.set-wide! n wide)
+                              (Node.set-high! n high)))))]
+        (do (grip! 1 0.0 12.0 4.0 (- h 24.0))
+            (grip! 2 (- w 6.0) 34.0 6.0 (- h 46.0))
+            (grip! 4 12.0 0.0 (- w 24.0) 3.0)
+            (grip! 8 12.0 (- h 6.0) (- w 24.0) 6.0)
+            (grip! 5 0.0 0.0 8.0 8.0) (grip! 9 0.0 (- h 6.0) 12.0 6.0) (grip! 10 (- w 6.0) (- h 6.0) 6.0 6.0))))
+
+    ; The bar at the bottom: the Start button with its menu, a button for each window, and behind those a clock and what else there is.
+    ; The menu has three parts, each one expression: what somebody can start (`program`), where somebody can go (`place`), and `ending`.
+    (defmacro taskbar [u desk name picture programs places endings :rest tray]
+      `(do (Desk.taskbar! %u %desk)
+           (Viskom.press-start! %u)
+           (when (Viskom.popup! %u Viskom.BELOW)
+             (do (Desk.menu! %u %(Viskom.words name) %picture)
+                 %programs
+                 (Desk.menu-next! %u 1)
+                 %places
+                 (Desk.menu-next! %u 2)
+                 %endings
+                 (Desk.menu-end! %u)))
+           (Desk.tasks! %u %desk) (Desk.tray! %u) %@tray (Viskom.leave! %u) (Viskom.leave! %u)))
+    (sig taskbar! (Fn [(Ref Viskom) (Ref Desk)] Unit))
+    (defn taskbar! [u d]
+      (do (Viskom.box! u Viskom.TASKBAR Viskom.ROW)
+          (let [n (Viskom.now u)]
+            (do (Node.set-flags! n (bit-or FLOATS SOLID))
+                (Node.set-side! n PINNED)
+                (Node.set-rank! n 800)
+                (Node.set-py! n (- @(Desk.high d) BAR))
+                (Node.set-wide! n @(Desk.wide d))
+                (Node.set-high! n BAR)))))
+    (sig tasks! (Fn [(Ref Viskom) (Ref Desk)] Unit))
+    (defn tasks! [u d]
+      (let [front (top d)]
+        (do (Viskom.box! u Viskom.BOX Viskom.ROW)
+            (Viskom.put-grow! u 1.0)
+            (Viskom.put-gap! u 2.0)
+            (Viskom.put-pad-x! u 6.0)
+            (Viskom.put-clips! u true)
+            ; in the order in which they were opened, which does not change when one comes to the front
+            (for [key 0 @(Desk.born d)]
+              (let [i (place-of d key)]
+                (when (>= i 0)
+                  (let [f (Array.nth (Desk.frames d) i)]
+                    (do (Viskom.text-node! u Viskom.TASK (Frame.title f))
+                        (Viskom.id! u "desk-task" key)
+                        (flag! (Viskom.now u) (bit-or PRESS CUTS) true)
+                        (Viskom.put-icon! u @(Frame.icon f))
+                        (Viskom.put-high! u 24.0)
+                        (Viskom.put-least-w! u 40.0)
+                        (Viskom.put-most-w! u 160.0)
+                        (Viskom.put-grow! u 1.0)
+                        (Viskom.put-on! u (= front key)))))))
+            (Viskom.leave! u))))
+    (sig tray! (Fn [(Ref Viskom)] Unit))
+    (defn tray! [u]
+      (do (Viskom.box! u Viskom.TRAY Viskom.ROW)
+          (Viskom.put-high! u BAR)
+          (Viskom.put-gap! u 6.0)
+          (Viskom.put-left! u 12.0)
+          (Viskom.put-right! u 12.0)))
+    (defmacro clock [u s] `(Viskom.text-node! %u Viskom.CLOCK %(Viskom.words s)))
+
+    (sig menu! (Fn [(Ref Viskom) (Ref (Array Byte)) Int] Unit))
+    (defn menu! [u name picture]
+      (do (Node.set-tone! (Viskom.now u) 2)
+          (Viskom.put-wide! u 380.0)
+          (Viskom.text-node! u Viskom.START-HEAD name)
+          (Viskom.put-icon! u picture)
+          (Viskom.put-high! u 54.0)
+          (Viskom.put-font! u Viskom.TITLE-FONT)
+          (Viskom.put-size! u 15.0)
+          (Viskom.box! u Viskom.BOX Viskom.ROW)
+          (Viskom.put-lay! u Viskom.STRETCH)
+          (Viskom.box! u Viskom.START-LIST Viskom.COLUMN)
+          (Viskom.put-wide! u 190.0)
+          (Viskom.put-pad-y! u 4.0)))
+    (sig menu-next! (Fn [(Ref Viskom) Int] Unit))
+    (defn menu-next! [u part]
+      (do (Viskom.leave! u)
+          (if (= part 1)
+            (do (Viskom.box! u Viskom.START-LIST Viskom.COLUMN)
+                (Node.set-tone! (Viskom.now u) 1)
+                (Viskom.put-wide! u 190.0)
+                (Viskom.put-pad-y! u 4.0))
+            (do (Viskom.leave! u)
+                (Viskom.box! u Viskom.START-FOOT Viskom.ROW)
+                (Viskom.put-high! u 38.0)
+                (Viskom.put-push! u Viskom.END)
+                (Viskom.put-gap! u 4.0)
+                (Viskom.put-pad-x! u 12.0)))))
+    (sig menu-end! (Fn [(Ref Viskom)] Unit))
+    (defn menu-end! [u] (do (Viskom.leave! u) (Viskom.leave! u)))
+    (defmacro program [u id s more icon] `(Viskom.program! %u Viskom.PROGRAM %id %icon %(Viskom.words s) %(Viskom.words more)))
+    (defmacro place [u id s icon] `(Viskom.program! %u Viskom.PLACE %id %icon %(Viskom.words s) &[]))
+    (defmacro ending [u id s icon] `(Viskom.program! %u Viskom.ENDING %id %icon %(Viskom.words s) &[]))))

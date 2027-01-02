@@ -136,7 +136,7 @@ An `Int` has 64 bits in a shader too, and gives the same results. An `Int32` or 
 A matrix has its columns one after the other. `Mat4.perspective` gives the depth 1 to what is near and 0 to what is infinitely far: that is what
 [the picture for the depth](#triangles) expects.
 
-Your own types can have [operators](data-types.md#operators) in the same way, and those of [Raylib](raylib-api.md), [Jolt](jolt.md#operators) and [Filament](filament.md#find-a-call) have them.
+Your own types can have [operators](data-types.md#operators) in the same way, and those of [Jolt](jolt.md#operators) have them.
 
 ## Numbers
 
@@ -459,7 +459,7 @@ functions of [`gpu.slarp`](../modules/gpu.slarp) read it, for a program that has
 - Buffers of indices or corners for triangles, lines and points, stencils, several samples for a pixel, and other shaders than these three.
 - Work that a shader starts itself, more than one queue, and choosing between two graphics processors.
 - A device in [a lane or another thread](concurrency.md#vectors-lanes-or-a-shader). The first thread of the program has it, and waits in `finish!`.
-- Showing a picture in a window. [Raylib](raylib.md) and [Filament](filament.md) do that with shaders of their own.
+- Showing a picture in a window. [The lantern](lantern.md) does that, with a device of its own.
 - WebGPU: in a [WebAssembly module](webassembly.md) shaders run on the processor.
 - Mesa's driver that uses the processor (`llvmpipe`) crashes in `new-mesh` if it has vectors of 128 bits, as on every ARM processor, since Mesa 25.2 or earlier.
   Set `LP_NATIVE_VECTOR_WIDTH=256` for it.

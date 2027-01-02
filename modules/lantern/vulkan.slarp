@@ -1,0 +1,919 @@
+; The Vulkan 1.3 backend of device.slarp, on Linux and Windows. device.slarp documents each call.
+; Only this file and vk.slarp know Vulkan.
+;
+; An image stays in the GENERAL layout, and all pipelines share one pipeline layout.
+(include "basis.slarp")
+(include "vk.slarp")
+(include "device.slarp")
+(include "ahead.slarp")
+
+(defmodule Vulkan
+  (use Basis Device)
+  (private leave-out-dzn! surface swapchain swap-images swap-count swap-width swap-height swap-image acquired presentable swap-format
+           create-swapchain! destroy-swapchain! acquire! image-barrier!
+           pipeline-cache pipeline-cache-size new-pipelines-at cache-path open-pipeline-cache! keep-pipelines! tables layout samplers write-table!
+           create-tables! module-of new-pipeline make-pipelines-ahead! scene-cell frame-slots-at has-extension?
+           memory-type find-queue-family supports-extensions? pick-device! create-device! create-frame-slots! frame-slot-at
+           BATCHES batch batch-used batch-slot submit-immediate! recording graves graves-at bury! STAGING-SIZE stage! scratch! scratch-at tlas
+           tlas-buffer-at tlas-capacity)
+
+  (def instance 0) (def physical 0) (def device 0) (def queue 0) (def family 0)
+  (def timestamp-period  1.0)                ; nanoseconds per timestamp tick
+  (def scratch-alignment 256)                ; the alignment of a scratch address
+
+  ; Checks a VkResult. When a call fails there is nothing left to draw with.
+  (sig check (Fn [Int (Ptr Byte)] Unit))
+  (defn check [result what]
+    (when (/= result 0)
+      (do (eprint "lantern: ") (eprint what) (eprint " gives ") (let [n (Array.push-back (Int.to-string result) 0u8)] (eprint (Array.unsafe-raw &n)))
+          (eprint "\n") (panic "lantern: a Vulkan call failed"))))
+  ; The handle that a call creates: (created out (Vk.CreateFence device info 0 out))
+  (defmacro created [name call] `(let [cell [0] %name (raw cell)] (do (check %call %(str (car call))) @(Array.nth &cell 0))))
+
+  ; --- the device ------------------------------------------------------------
+
+  (def properties (static Byte 2048 16))
+  (sig device-name (Fn [] (Ptr Byte)))
+  (defn device-name [] (Pointer.add properties (Vk.PhysicalDeviceProperties2-at properties.deviceName.0)))
+  (defmacro property [name] `(number (+ (Pointer.address properties) (Vk.PhysicalDeviceProperties2-at %name))))
+
+  ; Set this in the environment, to anything, to trace rays without the hardware for it: to
+  ; test how the lantern does on a GPU that has none.
+  (register getenv (Fn [(Ptr Byte)] (Ptr Byte)))
+  (defn software-wanted? [] (not (Pointer.null? (getenv "TOVERLANTAARN_SOFTWARE_RAYS"))))
+  (defn ray-extensions [] ["VK_KHR_acceleration_structure" "VK_KHR_ray_query" "VK_KHR_deferred_host_operations"])
+  (sig has-extension? (Fn [Int Int (Ptr Byte)] Bool))
+  (defn has-extension? [list count name]
+    (let [i 0 length (+ (cstr-length name) 0)]
+      (do (while (and (< i count)
+                      (let [here (Pointer.at Byte (+ list (* i Vk.ExtensionProperties-size)))]
+                        (not (and (= (cstr-length here) length) (not (Pointer.null? (strstr here name)))))))
+            (set! i (+ i 1)))
+          (< i count))))
+  (sig supports-extensions? (Fn [Int (Ref (Array (Ptr Byte)))] Bool))
+  (defn supports-extensions? [candidate wanted]
+    (let [count [0] n (raw count)]
+      (do (Vk.EnumerateDeviceExtensionProperties candidate 0 n 0)
+          (let [list (Pointer.address (buffer Byte (* @(Array.nth &count 0) Vk.ExtensionProperties-size))) all true]
+            (do (Vk.EnumerateDeviceExtensionProperties candidate 0 n list)
+                (foreach [name wanted] (unless (has-extension? list @(Array.nth &count 0) @name) (set! all false)))
+                (release (Pointer.at Byte list))
+                all)))))
+  ; Picks a GPU: the one called `wanted`, else a discrete GPU, else any, and of two that are
+  ; alike the one that traces rays in hardware.
+  (sig pick-device! (Fn [(Ptr Byte)] Bool))
+  (defn pick-device! [wanted]
+    (let [count [0] n (raw count) best -1]
+      (do (Vk.EnumeratePhysicalDevices instance n 0)
+          (let [total @(Array.nth &count 0) devices (buffer Int (+ total 1))]
+            (do (Vk.EnumeratePhysicalDevices instance n (Pointer.address devices))
+                (for [i 0 total]
+                  (let [candidate (Pointer.get devices i) hardware (supports-extensions? candidate &(ray-extensions))]
+                    (do (Vk.memset properties 0i32 2048)
+                        (Pointer.set! (Pointer.at Int32 (Pointer.address properties)) 0 1000059001i32)
+                        (Vk.GetPhysicalDeviceProperties2 candidate (Pointer.address properties))
+                        (let [score (cond (< (property properties.apiVersion) 4206592) -1
+                                          (and (> (cstr-length wanted) 0) (not (Pointer.null? (strstr (device-name) wanted)))) 6
+                                          (= (property properties.deviceType) Vk.PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) (if hardware 5 4)
+                                          (= (property properties.deviceType) Vk.PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) (if hardware 3 2)
+                                          1)]
+                          (when (> score best)
+                            (do (set! best score) (set! physical candidate) (set! software-rays? (or (software-wanted?) (not hardware)))))))))
+                (release devices)))
+          (if (< best 0)
+            (say! "no GPU here has Vulkan 1.3")
+            (let [as-properties (Vk.PhysicalDeviceAccelerationStructurePropertiesKHR)]
+              (do (Vk.memset properties 0i32 2048)
+                  (Pointer.set! (Pointer.at Int32 (Pointer.address properties)) 0 1000059001i32)
+                  (unless software-rays? (Pointer.set! (Pointer.at Int (Pointer.address properties)) 1 as-properties))
+                  (Vk.GetPhysicalDeviceProperties2 physical (Pointer.address properties))
+                  (set! scratch-alignment (Int.max 1 (number (+ as-properties
+                                                                (Vk.PhysicalDeviceAccelerationStructurePropertiesKHR-at minAccelerationStructureScratchOffsetAlignment)))))
+                  true))))))
+
+  (sig find-queue-family (Fn [] Int))
+  (defn find-queue-family []
+    (let [count [0] n (raw count)]
+      (do (Vk.GetPhysicalDeviceQueueFamilyProperties physical n 0)
+          (let [list (Vk.room (* 16 Vk.QueueFamilyProperties-size)) i 0 both (+ Vk.QUEUE_GRAPHICS_BIT Vk.QUEUE_COMPUTE_BIT)]
+            (do (Pointer.set! (Pointer.at Int32 n) 0 (cast Int32 (Int.min 16 @(Array.nth &count 0))))
+                (Vk.GetPhysicalDeviceQueueFamilyProperties physical n list)
+                (while (/= (bit-and (number (+ list (* i Vk.QueueFamilyProperties-size))) both) both)
+                  (set! i (+ i 1)))
+                (set! timestamp-period (cast Float64 (Pointer.get (Pointer.at Float32 (+ (Pointer.address properties)
+                                                                                         (Vk.PhysicalDeviceProperties2-at properties.limits.timestampPeriod)))
+                                                                  0)))
+                i)))))
+
+  (sig create-device! (Fn [] Bool))
+  (defn create-device! []
+    (let [extensions (if software-rays? (the (Array (Ptr Byte)) []) (ray-extensions)) one [1f32]
+          ray-query-features (Vk.PhysicalDeviceRayQueryFeaturesKHR rayQuery 1)
+          as-features (Vk.PhysicalDeviceAccelerationStructureFeaturesKHR pNext ray-query-features accelerationStructure 1)
+          features13 (Vk.PhysicalDeviceVulkan13Features pNext (if software-rays? 0 as-features) synchronization2 1 dynamicRendering 1 maintenance4 1
+                                                        shaderDemoteToHelperInvocation 1)
+          features12 (Vk.PhysicalDeviceVulkan12Features pNext features13 bufferDeviceAddress 1 scalarBlockLayout 1 descriptorIndexing 1
+                                                        runtimeDescriptorArray 1 descriptorBindingPartiallyBound 1
+                                                        descriptorBindingSampledImageUpdateAfterBind 1
+                                                        descriptorBindingStorageImageUpdateAfterBind 1 shaderSampledImageArrayNonUniformIndexing 1
+                                                        hostQueryReset 1)
+          ; No more than the shaders use, as each of these leaves some GPUs out: an Intel UHD 770 can write to an image without a format in the
+          ; shader, and not read one.
+          features (Vk.PhysicalDeviceFeatures2 pNext features12 features.shaderInt64 1 features.shaderStorageImageWriteWithoutFormat 1
+                                               features.shaderSampledImageArrayDynamicIndexing 1 features.shaderStorageImageArrayDynamicIndexing 1
+                                               features.geometryShader 1)] ; for the number of a triangle in a fragment shader
+      (do (when (> window-extension-count 0) (set! extensions (Array.push-back extensions "VK_KHR_swapchain")))
+          (let [cell [0]
+                info (Vk.DeviceCreateInfo pNext features queueCreateInfoCount 1
+                                          pQueueCreateInfos (Vk.DeviceQueueCreateInfo queueFamilyIndex family queueCount 1 pQueuePriorities (raw one))
+                                          enabledExtensionCount (Array.length &extensions) ppEnabledExtensionNames (raw extensions))]
+            (if (/= (Vk.CreateDevice physical info 0 (raw cell)) 0)
+              (say! "this GPU lacks a feature that the renderer needs")
+              (do (set! device @(Array.nth &cell 0))
+                  (Vk.with-device! device)
+                  (Vk.GetDeviceQueue device family 0 (raw cell))
+                  (set! queue @(Array.nth &cell 0))
+                  true))))))
+
+  ; --- memory ----------------------------------------------------------------
+
+  (sig memory-type (Fn [Int Int] Int))
+  (defn memory-type [allowed wanted]
+    (let [all (Vk.PhysicalDeviceMemoryProperties) i 0 found -1]
+      (do (Vk.GetPhysicalDeviceMemoryProperties physical all)
+          (while (and (< i 32) (< found 0))
+            (let [flags (number (+ all (+ (Vk.PhysicalDeviceMemoryProperties-at memoryTypes.0.propertyFlags) (* i 8))))]
+              (do (when (and (and (/= (bit-and allowed (bit-shift-left 1 i)) 0) (= (bit-and flags wanted) wanted))
+                             (< i (number all)))
+                    (set! found i))
+                  (set! i (+ i 1)))))
+          found)))
+
+  (sig create-buffer! (Fn [Int Int] Buffer))
+  (defn create-buffer! [size location]
+    (let [usage        (+ (+ Vk.BUFFER_USAGE_TRANSFER_SRC_BIT Vk.BUFFER_USAGE_TRANSFER_DST_BIT)
+                          (+ (+ Vk.BUFFER_USAGE_STORAGE_BUFFER_BIT (+ Vk.BUFFER_USAGE_INDEX_BUFFER_BIT Vk.BUFFER_USAGE_INDIRECT_BUFFER_BIT))
+                             (+ Vk.BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
+                                (if software-rays? 0 (+ Vk.BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR
+                                                        Vk.BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR)))))
+          capacity     (Int.max size 16)
+          handle       (created out (Vk.CreateBuffer device (Vk.BufferCreateInfo size capacity usage usage) 0 out))
+          requirements (Vk.MemoryRequirements)]
+      (do (Vk.GetBufferMemoryRequirements device handle requirements)
+          (let [allowed (number (+ requirements (Vk.MemoryRequirements-at memoryTypeBits)))
+                type    (memory-type allowed (if (= location GPU-ONLY) Vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+                                               (if (= location READBACK) READBACK 6)))
+                memory  (created out (Vk.AllocateMemory device
+                                                        (Vk.MemoryAllocateInfo allocationSize (Pointer.get (Pointer.at Int requirements) 0)
+                                                                               memoryTypeIndex type
+                                                                               pNext (Vk.MemoryAllocateFlagsInfo flags 2)) 0 out))]
+            (do (check (Vk.BindBufferMemory device handle memory 0) "BindBufferMemory")
+                (Buffer.init handle memory (Vk.GetBufferDeviceAddress device (Vk.BufferDeviceAddressInfo buffer handle))
+                             (if (= location GPU-ONLY) 0 (created out (Vk.MapMemory device memory 0 -1 0 out))) capacity))))))
+  (sig destroy-buffer! (Fn [Buffer] Unit))
+  (defn destroy-buffer! [b]
+    (when (/= @(Buffer.handle &b) 0)
+      (do (Vk.DestroyBuffer device @(Buffer.handle &b) 0) (Vk.FreeMemory device @(Buffer.memory &b) 0))))
+
+  ; --- textures and descriptors ----------------------------------------------
+
+  ; The tables that every shader sees, as the shaders of Slarp want them (docs/gpu.md there): 0 textures, 1 samplers, 2 images, 3 volumes and
+  ; 4 images of volumes. A texture has the same place in each.
+  (def tables (static Int 1)) (def layout 0) (def samplers (static Int 4))
+  (sig write-table! (Fn [Int Int Int Int Int] Unit))
+  (defn write-table! [binding type index view sampler]
+    (Vk.UpdateDescriptorSets device 1
+                             (Vk.WriteDescriptorSet dstSet (Pointer.get tables 0) dstBinding binding dstArrayElement index descriptorCount 1
+                                                    descriptorType type
+                                                    pImageInfo
+                                                    (Vk.DescriptorImageInfo sampler sampler imageView view imageLayout Vk.IMAGE_LAYOUT_GENERAL))
+                             0 0))
+  (sig create-tables! (Fn [] Unit))
+  (defn create-tables! []
+    (let [bindings (Vk.room (* 5 Vk.DescriptorSetLayoutBinding-size)) sizes (Vk.room (* 5 Vk.DescriptorPoolSize-size))
+          flags [5i32 5i32 5i32 5i32 5i32]
+          kind  (fn [i]
+                  (cond (= i 1) Vk.DESCRIPTOR_TYPE_SAMPLER (or (= i 0) (= i 3)) Vk.DESCRIPTOR_TYPE_SAMPLED_IMAGE Vk.DESCRIPTOR_TYPE_STORAGE_IMAGE))
+          count (fn [i] (if (= i 1) 4 MAX-TEXTURES))]
+      (do (for [i 0 5]
+            (do (Vk.DescriptorSetLayoutBinding! (+ bindings (* i Vk.DescriptorSetLayoutBinding-size)) binding i
+                                                descriptorType (kind i) descriptorCount (count i) stageFlags Vk.SHADER_STAGE_ALL)
+                (Vk.DescriptorPoolSize! (+ sizes (* i Vk.DescriptorPoolSize-size)) type (kind i) descriptorCount (count i))))
+          (let [layout-cell [(created out (Vk.CreateDescriptorSetLayout device
+                                                                        (Vk.DescriptorSetLayoutCreateInfo flags 2 bindingCount 5 pBindings bindings
+                                                                                                          pNext (Vk.DescriptorSetLayoutBindingFlagsCreateInfo bindingCount
+                                                                                                                                                              5 pBindingFlags (raw flags)))
+                                                                        0 out))]
+                room        (created out (Vk.CreateDescriptorPool device
+                                                                  (Vk.DescriptorPoolCreateInfo flags 2 maxSets 1 poolSizeCount 5 pPoolSizes sizes) 0
+                                                                  out))]
+            (do (check (Vk.AllocateDescriptorSets device (Vk.DescriptorSetAllocateInfo descriptorPool room descriptorSetCount 1 pSetLayouts
+                                                                                       (raw layout-cell))
+                                                  (Pointer.address tables)) "AllocateDescriptorSets")
+                (set! layout (created out (Vk.CreatePipelineLayout device
+                                                                   (Vk.PipelineLayoutCreateInfo setLayoutCount 1 pSetLayouts (raw layout-cell)
+                                                                                                pushConstantRangeCount 1
+                                                                                                pPushConstantRanges (Vk.PushConstantRange stageFlags
+                                                                                                                                          Vk.SHADER_STAGE_ALL
+                                                                                                                                          size 128))
+                                                                   0 out)))))
+          ; 0 nearest, 1 linear, 2 linear and repeating, 3 nearest and repeating
+          (for [i 0 4]
+            (let [filter (if (or (= i 0) (= i 3)) 0 1) wrap (if (< i 2) 2 0)]
+              (do (Pointer.set! samplers i (created out (Vk.CreateSampler device
+                                                                          (Vk.SamplerCreateInfo magFilter filter minFilter filter mipmapMode filter
+                                                                                                addressModeU wrap addressModeV wrap addressModeW wrap
+                                                                                                maxLod 16.0) 0 out)))
+                  (write-table! 1 Vk.DESCRIPTOR_TYPE_SAMPLER i 0 (Pointer.get samplers i))))))))
+
+  (sig create-texture! (Fn [Int Int Int Int Int Int] Int))
+  (defn create-texture! [width height depth mips format use]
+    (let [usage        (+ (+ Vk.IMAGE_USAGE_TRANSFER_SRC_BIT Vk.IMAGE_USAGE_TRANSFER_DST_BIT)
+                          (+ Vk.IMAGE_USAGE_SAMPLED_BIT (cond (= use SAMPLED) 0 (= use TARGET) Vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+                                                              (= use DEPTH) Vk.IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT Vk.IMAGE_USAGE_STORAGE_BIT)))
+          aspect       (if (= use DEPTH) Vk.IMAGE_ASPECT_DEPTH_BIT Vk.IMAGE_ASPECT_COLOR_BIT)
+          handle       (created out (Vk.CreateImage device
+                                                    (Vk.ImageCreateInfo imageType (if (> depth 1) 2 1) format format extent.width width extent.height
+                                                                        height extent.depth depth
+                                                                        mipLevels mips arrayLayers 1 samples 1 usage usage) 0 out))
+          requirements (Vk.MemoryRequirements)]
+      (do (Vk.GetImageMemoryRequirements device handle requirements)
+          (let [size   (Pointer.get (Pointer.at Int requirements) 0)
+                memory (created out (Vk.AllocateMemory device
+                                                       (Vk.MemoryAllocateInfo allocationSize size
+                                                                              memoryTypeIndex (memory-type (number (+ requirements
+                                                                                                                      (Vk.MemoryRequirements-at memoryTypeBits)))
+                                                                                                           Vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+                                                       0 out))]
+            (do (check (Vk.BindImageMemory device handle memory 0) "BindImageMemory")
+                (let [view (created out (Vk.CreateImageView device
+                                                            (Vk.ImageViewCreateInfo image handle viewType (if (> depth 1) 2 1) format format
+                                                                                    subresourceRange.aspectMask aspect subresourceRange.levelCount
+                                                                                    mips subresourceRange.layerCount 1)
+                                                            0 out))
+                      p    (Texture.init handle memory view width height depth mips format size)
+                      n    (register-texture! p)]
+                  (do (write-table! (if (> depth 1) 3 0) Vk.DESCRIPTOR_TYPE_SAMPLED_IMAGE n view 0)
+                      (when (= use STORAGE) (write-table! (if (> depth 1) 4 2) Vk.DESCRIPTOR_TYPE_STORAGE_IMAGE n view 0))
+                      (let [c (immediate-commands!)]
+                        (do (Vk.CmdPipelineBarrier2 c (Vk.DependencyInfo imageMemoryBarrierCount 1 pImageMemoryBarriers
+                                                                         (Vk.ImageMemoryBarrier2 srcStageMask 65536 dstStageMask 65536 dstAccessMask
+                                                                                                 98304
+                                                                                                 newLayout Vk.IMAGE_LAYOUT_GENERAL image handle
+                                                                                                 srcQueueFamilyIndex -1 dstQueueFamilyIndex -1
+                                                                                                 subresourceRange.aspectMask aspect
+                                                                                                 subresourceRange.levelCount mips
+                                                                                                 subresourceRange.layerCount 1)))
+                            (when (= use STORAGE) (clear-texture! c n 0.0 0.0 0.0 0.0))))
+                      n)))))))
+  (sig destroy-texture! (Fn [Int] Unit))
+  (defn destroy-texture! [n]
+    (let [p (Textures.at (textures) n)]
+      (when (/= @(Texture.handle &p) 0)
+        (do (Vk.DestroyImageView device @(Texture.view &p) 0) (Vk.DestroyImage device @(Texture.handle &p) 0)
+            (Vk.FreeMemory device @(Texture.memory &p) 0)
+            (unregister-texture! n)))))
+  (sig clear-texture! (Fn [Int Int Float64 Float64 Float64 Float64] Unit))
+  (defn clear-texture! [c n r g b a]
+    (let [p (Textures.at (textures) n) colour [(cast Float32 r) (cast Float32 g) (cast Float32 b) (cast Float32 a)]]
+      (Vk.CmdClearColorImage c @(Texture.handle &p) Vk.IMAGE_LAYOUT_GENERAL (raw colour) 1
+                             (Vk.ImageSubresourceRange aspectMask 1 levelCount @(Texture.mips &p) layerCount 1))))
+
+  ; --- pipelines -------------------------------------------------------------
+
+  ; A driver takes seconds to compile the shaders. What it made of them is kept in a file in
+  ; the cache folder of the user, so only the first start on a machine waits for it: a cache of
+  ; the driver itself may be off, or full. The driver checks that the data is its own.
+  (register fopen (Fn [(Ptr Byte) (Ptr Byte)] (Ptr Byte)))
+  (register fwrite (Fn [(Ptr Byte) Int Int (Ptr Byte)] Int))
+  (register fclose (Fn [(Ptr Byte)] Int32))
+  (register rename (Fn [(Ptr Byte) (Ptr Byte)] Int32))
+  (register remove (Fn [(Ptr Byte)] Int32))
+  (def pipeline-cache 0) (def pipeline-cache-size 0)     ; its size in the file
+  (def new-pipelines-at -1)                  ; the frame that last created a pipeline, or -1 when the file has all
+  ; The path of the file with this at its end, or nothing where the system has no such folder.
+  (sig cache-path (Fn [(Ptr Byte)] (Array Byte)))
+  (defn cache-path [end]
+    (let [own (getenv "XDG_CACHE_HOME") home (getenv "HOME") windows (getenv "LOCALAPPDATA")
+          path (fn [folder rest]
+                 (String.append (String.append (String.from-cstr folder) &(String.from-cstr rest)) &(Array.push-back (String.from-cstr end) 0u8)))]
+      (cond (not (Pointer.null? windows)) (path windows "/slarp-lantern.pipelines")
+            (not (Pointer.null? own)) (path own "/slarp-lantern.pipelines")
+            (not (Pointer.null? home)) (path home "/.cache/slarp-lantern.pipelines")
+            [])))
+  (sig open-pipeline-cache! (Fn [] Unit))
+  (defn open-pipeline-cache! []
+    (let [path (cache-path "") kept (if (= (Array.length &path) 0) (Maybe.Nothing) (read-file (Array.unsafe-raw &path)))
+          bytes (match kept (Maybe.Just b) b (Maybe.Nothing) (the (Array Byte) [])) cell [0] out (raw cell)
+          open! (fn [size data] (Vk.CreatePipelineCache device (Vk.PipelineCacheCreateInfo initialDataSize size pInitialData data) 0 out))]
+      (do (if (= (open! (Array.length &bytes) (Pointer.address (Array.unsafe-raw &bytes))) 0)
+            (set! pipeline-cache-size (Array.length &bytes))
+            (check (open! 0 0) "CreatePipelineCache"))
+          (set! pipeline-cache @(Array.nth &cell 0)))))
+  ; Writes the file, once a frame has gone by that needed no new pipeline.
+  (sig keep-pipelines! (Fn [] Unit))
+  (defn keep-pipelines! []
+    (when (and (>= new-pipelines-at 0) (> frame-count (+ new-pipelines-at 1)))
+      (let [cell [0] path (cache-path "") beside (cache-path ".new")]
+        (do (set! new-pipelines-at -1)
+            (Vk.GetPipelineCacheData device pipeline-cache (raw cell) 0)
+            (when (and (> (Array.length &path) 0) (/= @(Array.nth &cell 0) pipeline-cache-size))
+              (let [data (buffer Byte (+ 16 @(Array.nth &cell 0))) file (fopen (Array.unsafe-raw &beside) "wb")]
+                (do (unless (Pointer.null? file)
+                      (do (Vk.GetPipelineCacheData device pipeline-cache (raw cell) (Pointer.address data))
+                          (let [size @(Array.nth &cell 0) whole (= (fwrite data 1 size file) size)]
+                            (do (fclose file)
+                                ; under its name only when it is whole
+                                (if (not whole) (do (remove (Array.unsafe-raw &beside)) ())
+                                  (when (/= (rename (Array.unsafe-raw &beside) (Array.unsafe-raw &path)) 0i32)      ; Windows does not replace a file
+                                    (do (remove (Array.unsafe-raw &path)) (rename (Array.unsafe-raw &beside) (Array.unsafe-raw &path)) ())))
+                                (set! pipeline-cache-size size)))))
+                    (release data))))))))
+
+  (sig module-of (Fn [(Ptr Byte)] Int))
+  (defn module-of [name]
+    (let [code (shader name)]
+      (created out
+               (Vk.CreateShaderModule device (Vk.ShaderModuleCreateInfo codeSize (Gpu.code-size code) pCode (address (Gpu.code-bytes code))) 0 out))))
+  ; The pipeline of a compute shader, from the address of its code. Several threads can do this at once: Vulkan takes care of the cache of
+  ; pipelines, and the structs are not in the ring of `Vk`, which is for one thread, but in memory of this call.
+  (sig new-pipeline (Fn [Int Int Int Int] Int))
+  (defn new-pipeline [device cache layout code]
+    (let [room (buffer Byte (+ Vk.ShaderModuleCreateInfo-size Vk.ComputePipelineCreateInfo-size)) about-module (address room)
+          about (+ about-module Vk.ShaderModuleCreateInfo-size) code (Pointer.at Byte code)]
+      (do (Vk.memset room 0i32 (+ Vk.ShaderModuleCreateInfo-size Vk.ComputePipelineCreateInfo-size))
+          (Vk.ShaderModuleCreateInfo! about-module codeSize (Gpu.code-size code) pCode (address (Gpu.code-bytes code)))
+          (let [module (created out (Vk.CreateShaderModule device about-module 0 out))]
+            (do (Vk.ComputePipelineCreateInfo! about layout layout stage.sType 18 stage.stage Vk.SHADER_STAGE_COMPUTE_BIT stage.module module
+                                               stage.pName (address "main"))
+                (let [pipeline (created out (Vk.CreateComputePipelines device cache 1 about 0 out))]
+                  (do (Vk.DestroyShaderModule device module 0) (release room) pipeline)))))))
+  (concurrent new-pipeline)
+  ; Begins with all that a picture may want.
+  (sig make-pipelines-ahead! (Fn [] Unit))
+  (defn make-pipelines-ahead! []
+    (let [of device cache pipeline-cache layout layout room [0]]
+      (do (when (/= ahead-at 0)
+            (do (set! room (Array.repeat Ahead.MOST 0))
+                (let [n (Pointer.call (Fn [Bool (Ptr Int)] Int) (Pointer.at Byte ahead-at) software-rays? (Array.unsafe-raw &room))]
+                  (set! room (Array.slice &room 0 n)))))
+          (unless (= ahead-at 0) (Ahead.begin! room (fn [code] (new-pipeline of cache layout code)))))))
+  (sig create-pipeline! (Fn [(Ptr Byte)] Int))
+  (defn create-pipeline! [name]
+    (let [code (address (shader name)) made (Ahead.take! code)]
+      (do (set! new-pipelines-at frame-count) (if (/= made 0) made (new-pipeline device pipeline-cache layout code)))))
+  ; A pipeline that draws triangles to an R32G32_UINT target with a depth buffer, where 1 is near
+  ; and 0 far. It has no vertex buffer: the vertex shader loads its vertex itself. Without a
+  ; fragment shader, "", it draws the depth alone.
+  (sig create-raster-pipeline! (Fn [(Ptr Byte) (Ptr Byte)] Int))
+  (defn create-raster-pipeline! [vertex fragment]
+    (let [target (/= (cstr-length fragment) 0) vertex-module (module-of vertex) fragment-module (if target (module-of fragment) 0)
+          formats [(cast Int32 Vk.FORMAT_R32G32_UINT)] dynamic [0i32 1i32] ; viewport and scissor
+          stages (Vk.room (* 2 Vk.PipelineShaderStageCreateInfo-size))]
+      (do (Vk.PipelineShaderStageCreateInfo! stages stage Vk.SHADER_STAGE_VERTEX_BIT module vertex-module pName (address "main"))
+          (Vk.PipelineShaderStageCreateInfo! (+ stages Vk.PipelineShaderStageCreateInfo-size) stage Vk.SHADER_STAGE_FRAGMENT_BIT module
+                                             fragment-module pName (address "main"))
+          (let [pipeline (created out (Vk.CreateGraphicsPipelines device pipeline-cache 1
+                                                                  (Vk.GraphicsPipelineCreateInfo layout layout stageCount (if target 2 1) pStages
+                                                                                                 stages
+                                                                                                 pNext (Vk.PipelineRenderingCreateInfo colorAttachmentCount
+                                                                                                                                       (if target 1 0)
+                                                                                                                                       pColorAttachmentFormats
+                                                                                                                                       (raw formats)
+                                                                                                                                       depthAttachmentFormat
+                                                                                                                                       Vk.FORMAT_D32_SFLOAT)
+                                                                                                 pVertexInputState
+                                                                                                 (Vk.PipelineVertexInputStateCreateInfo)
+                                                                                                 pInputAssemblyState
+                                                                                                 (Vk.PipelineInputAssemblyStateCreateInfo topology 3)
+                                                                                                 pViewportState
+                                                                                                 (Vk.PipelineViewportStateCreateInfo viewportCount
+                                                                                                                                     1 scissorCount 1)
+                                                                                                 pRasterizationState
+                                                                                                 (Vk.PipelineRasterizationStateCreateInfo lineWidth
+                                                                                                                                          1.0)
+                                                                                                 pMultisampleState
+                                                                                                 (Vk.PipelineMultisampleStateCreateInfo rasterizationSamples
+                                                                                                                                        1)
+                                                                                                 pDepthStencilState
+                                                                                                 (Vk.PipelineDepthStencilStateCreateInfo depthTestEnable
+                                                                                                                                         1 depthWriteEnable 1 depthCompareOp Vk.COMPARE_OP_GREATER)
+                                                                                                 pColorBlendState
+                                                                                                 (Vk.PipelineColorBlendStateCreateInfo attachmentCount
+                                                                                                                                       (if target
+                                                                                                                                         1
+                                                                                                                                         0)
+                                                                                                                                       pAttachments
+                                                                                                                                       (Vk.PipelineColorBlendAttachmentState colorWriteMask
+                                                                                                                                                                             15))
+                                                                                                 pDynamicState
+                                                                                                 (Vk.PipelineDynamicStateCreateInfo dynamicStateCount
+                                                                                                                                    2 pDynamicStates
+                                                                                                                                    (raw dynamic)))
+                                                                  0 out))]
+            (do (Vk.DestroyShaderModule device vertex-module 0)
+                (when target (Vk.DestroyShaderModule device fragment-module 0))
+                (set! new-pipelines-at frame-count)
+                pipeline)))))
+  ; Begins drawing, with every pixel of the target -1 and nothing near. A target of -1 is none.
+  (sig begin-raster! (Fn [Int Int Int Int Int] Unit))
+  (defn begin-raster! [c target depth w h]
+    (let [colour-view (if (< target 0) 0 (let [t (Textures.at (textures) target)] @(Texture.view &t))) depth-texture (Textures.at (textures) depth)
+          general Vk.IMAGE_LAYOUT_GENERAL]
+      (do (Vk.CmdBeginRendering c (Vk.RenderingInfo renderArea.extent.width w renderArea.extent.height h layerCount 1 colorAttachmentCount
+                                                    (if (< target 0) 0 1)
+                                                    pColorAttachments (Vk.RenderingAttachmentInfo imageView colour-view imageLayout general loadOp 1
+                                                                                                  storeOp 0
+                                                                                                  clearValue.color.int32.0 -1 clearValue.color.int32.1
+                                                                                                  -1)
+                                                    pDepthAttachment (Vk.RenderingAttachmentInfo imageView @(Texture.view &depth-texture) imageLayout
+                                                                                                 general loadOp 1 storeOp 1)))
+          (Vk.CmdSetViewport c 0 1 (Vk.Viewport y h width w height (- 0 h) maxDepth 1.0))      ; y goes up in a shader
+          (Vk.CmdSetScissor c 0 1 (Vk.Rect2D extent.width w extent.height h)))))
+  (sig end-raster! (Fn [Int] Unit))
+  (defn end-raster! [c] (Vk.CmdEndRendering c))
+  (sig bind-raster-pipeline! (Fn [Int Int] Unit))
+  (defn bind-raster-pipeline! [c pipeline]
+    (let [set [(Pointer.get tables 0)]] (do (Vk.CmdBindPipeline c 0 pipeline) (Vk.CmdBindDescriptorSets c 0 layout 0 1 (raw set) 0 0))))
+  (sig draw-triangles! (Fn [Int (Ref PushConstants) (Ref Buffer) Int Int Int Int] Unit))
+  (defn draw-triangles! [c push indices offset triangle-count first count]
+    (do (push-constants! c push)
+        (Vk.CmdBindIndexBuffer c @(Buffer.handle indices) offset 1)
+        (Vk.CmdDrawIndexed c (* 3 triangle-count) count 0 0 first)))
+  (sig destroy-pipeline! (Fn [Int] Unit))
+  (defn destroy-pipeline! [p] (when (/= p 0) (Vk.DestroyPipeline device p 0)))
+
+  ; --- a frame ---------------------------------------------------------------
+
+  (deftype FrameSlot [commands Int pool Int fence Int query-pool Int ring Buffer])
+  ; Those of the frames, and behind them one for each batch of immediate commands: its ring is what such a batch uploads.
+  (def frame-slots-at 0)
+  (def BATCHES        3)
+
+  (sig frame-slot-at (Fn [Int] FrameSlot))
+  (defn frame-slot-at [i] (Pointer.get (Pointer.at FrameSlot frame-slots-at) i))
+  (sig create-frame-slots! (Fn [] Unit))
+  (defn create-frame-slots! []
+    (do (set! frame-slots-at (Pointer.address (buffer FrameSlot (+ FRAMES-IN-FLIGHT BATCHES))))
+        (for [i 0 (+ FRAMES-IN-FLIGHT BATCHES)]
+          (let [command-pool (created out (Vk.CreateCommandPool device (Vk.CommandPoolCreateInfo queueFamilyIndex family) 0 out))]
+            (Pointer.set! (Pointer.at FrameSlot frame-slots-at) i (FrameSlot.init
+                                                                    (created out (Vk.AllocateCommandBuffers device (Vk.CommandBufferAllocateInfo commandPool
+                                                                                                                                                 command-pool
+                                                                                                                                                 commandBufferCount
+                                                                                                                                                 1)
+                                                                                                            out))
+                                                                    command-pool
+                                                                    (created out (Vk.CreateFence device (Vk.FenceCreateInfo flags 1) 0 out))
+                                                                    (created out (Vk.CreateQueryPool device (Vk.QueryPoolCreateInfo queryType 2
+                                                                                                                                    queryCount
+                                                                                                                                    MAX-TIMESTAMPS)
+                                                                                                     0 out))
+                                                                    (if (>= i FRAMES-IN-FLIGHT) (nothing) (create-buffer! RING-SIZE UPLOAD))))))))
+
+  (sig begin-commands! (Fn [(Ref FrameSlot)] Int))
+  (defn begin-commands! [s]
+    (do (check (Vk.ResetCommandPool device @(FrameSlot.pool s) 0) "ResetCommandPool")
+        (check (Vk.BeginCommandBuffer @(FrameSlot.commands s) (Vk.CommandBufferBeginInfo flags 1)) "BeginCommandBuffer")
+        @(FrameSlot.commands s)))
+  ; `shown`: it draws in the image of the window.
+  (sig submit! (Fn [(Ref FrameSlot) Bool] Unit))
+  (defn submit! [s shown]
+    (let [fence [@(FrameSlot.fence s)]]
+      (do (check (Vk.EndCommandBuffer @(FrameSlot.commands s)) "EndCommandBuffer")
+          (check (Vk.ResetFences device 1 (raw fence)) "ResetFences")
+          ; a frame that goes to the window waits for its image, and the window waits for the frame
+          (let [stage Vk.PIPELINE_STAGE_2_ALL_COMMANDS_BIT]
+            (check (Vk.QueueSubmit2 queue 1 (Vk.SubmitInfo2 commandBufferInfoCount 1
+                                                            waitSemaphoreInfoCount (if shown 1 0) signalSemaphoreInfoCount (if shown 1 0)
+                                                            pWaitSemaphoreInfos (if shown
+                                                                                  (Vk.SemaphoreSubmitInfo semaphore (Pointer.get acquired frame-slot)
+                                                                                                          stageMask stage)
+                                                                                  0)
+                                                            pSignalSemaphoreInfos (if shown
+                                                                                    (Vk.SemaphoreSubmitInfo semaphore
+                                                                                                            (Pointer.get presentable swap-image)
+                                                                                                            stageMask stage)
+                                                                                    0)
+                                                            pCommandBufferInfos (Vk.CommandBufferSubmitInfo commandBuffer @(FrameSlot.commands s)))
+                                    @(FrameSlot.fence s))
+                   "QueueSubmit2")))))
+  (sig wait-fence! (Fn [(Ref FrameSlot)] Unit))
+  (defn wait-fence! [s]
+    (let [fence [@(FrameSlot.fence s)]] (check (Vk.WaitForFences device 1 (raw fence) 1 -1) "WaitForFences")))
+
+  ; The immediate commands go to the GPU in batches, each with memory of its own for what it uploads. Nobody waits for an upload: the GPU
+  ; does the batches in the order that they come in, before the frame that is submitted next. Only who fills them faster than the GPU
+  ; empties them waits, for the oldest.
+  (def immediate 0)                          ; the commands of the batch that is open, or 0
+  (def batch 0) (def batch-used 0)           ; which one that is, and how many bytes of its memory are taken
+  (sig batch-slot (Fn [] FrameSlot))
+  (defn batch-slot [] (frame-slot-at (+ FRAMES-IN-FLIGHT batch)))
+  (sig immediate-commands! (Fn [] Int))
+  (defn immediate-commands! []
+    (do (when (= immediate 0)
+          (do (set! batch (mod (+ batch 1) BATCHES))
+              (let [s (batch-slot)] (do (wait-fence! &s) (set! batch-used 0) (set! immediate (begin-commands! &s))))))
+        immediate))
+  ; Submits the immediate commands.
+  (sig submit-immediate! (Fn [] Unit))
+  (defn submit-immediate! [] (when (/= immediate 0) (let [s (batch-slot)] (do (barrier! immediate) (submit! &s false) (set! immediate 0)))))
+  ; Submits them, and waits for all that there were.
+  (sig flush-immediate! (Fn [] Unit))
+  (defn flush-immediate! [] (do (submit-immediate!) (let [s (batch-slot)] (wait-fence! &s))))
+  (sig wait-idle! (Fn [] Unit))
+  (defn wait-idle! [] (do (flush-immediate!) (Vk.DeviceWaitIdle device) (unless recording (bury! frame-count))))
+
+  ; Acceleration structures that nobody uses any more, each with the frame that may have been the last to use it. They go when that one is done.
+  (deftype Grave [structure Int frame Int])
+  (list-of Graves Grave)
+  (def recording false)                      ; between `begin-frame!` and `end-frame!`
+  (def graves-at 0)
+  (sig graves (Fn [] (Ptr Graves.List)))
+  (defn graves [] (do (when (= graves-at 0) (set! graves-at (Pointer.address (Graves.make 16)))) (Pointer.at Graves.List graves-at)))
+  (sig destroy-blas! (Fn [Int] Unit))
+  (defn destroy-blas! [structure] (Graves.push! (graves) (Grave.init structure frame-count)))
+  ; Those that no frame after this one uses.
+  (sig bury! (Fn [Int] Unit))
+  (defn bury! [last]
+    (while (and (> (Graves.length (graves)) 0) (let [g (Graves.at (graves) 0)] (<= @(Grave.frame &g) last)))
+      (let [g (Graves.at (graves) 0)] (do (Vk.DestroyAccelerationStructureKHR device @(Grave.structure &g) 0) (Graves.cut! (graves) 0)))))
+
+  (sig barrier! (Fn [Int] Unit))
+  (defn barrier! [c]
+    (Vk.CmdPipelineBarrier2 c (Vk.DependencyInfo memoryBarrierCount 1 pMemoryBarriers
+                                                 (Vk.MemoryBarrier2 srcStageMask Vk.PIPELINE_STAGE_2_ALL_COMMANDS_BIT srcAccessMask
+                                                                    Vk.ACCESS_2_MEMORY_WRITE_BIT
+                                                                    dstStageMask Vk.PIPELINE_STAGE_2_ALL_COMMANDS_BIT dstAccessMask
+                                                                    (+ Vk.ACCESS_2_MEMORY_READ_BIT Vk.ACCESS_2_MEMORY_WRITE_BIT)))))
+
+  (sig begin-frame! (Fn [] Int))
+  (defn begin-frame! []
+    (do (submit-immediate!)
+        (set! frame-slot (mod frame-count FRAMES-IN-FLIGHT))
+        (set! recording  true)
+        (let [s (frame-slot-at frame-slot) times [0]]
+          (do (wait-fence! &s)
+              (bury! (- frame-count FRAMES-IN-FLIGHT))
+              (let [results (Vk.room (* 8 MAX-TIMESTAMPS)) base (* frame-slot MAX-TIMESTAMPS) n 0]
+                (do (while (and (< n MAX-TIMESTAMPS) (/= (Pointer.get pending-labels (+ base n)) 0)) (set! n (+ n 1)))
+                    (when (and (> n 0) (= (Vk.GetQueryPoolResults device @(FrameSlot.query-pool &s) 0 n (* 8 n) results 8 1) 0))
+                      (do (for [i 0 n]
+                            (do (Pointer.set! timestamps i       (/ (* timestamp-period (cast Float64 (- (Pointer.get (Pointer.at Int results) i)
+                                                                                                         (Pointer.get (Pointer.at Int results) 0))))
+                                                                    1000000.0))
+                                (Pointer.set! timestamp-labels i (Pointer.get pending-labels (+ base i)))))
+                          (set! timestamp-count n)))
+                    (for [i 0 MAX-TIMESTAMPS] (Pointer.set! pending-labels (+ base i) 0))))
+              (set! ring         @(Buffer.mapped (FrameSlot.ring &s)))
+              (set! ring-address @(Buffer.address (FrameSlot.ring &s)))
+              (set! ring-used 0) (set! written-timestamps 0)
+              (let [c (begin-commands! &s) set [(Pointer.get tables 0)]]
+                (do (Vk.CmdResetQueryPool c @(FrameSlot.query-pool &s) 0 MAX-TIMESTAMPS)
+                    (Vk.CmdBindDescriptorSets c 1 layout 0 1 (raw set) 0 0)
+                    (write-timestamp! c "begin")
+                    c))))))
+  (sig end-frame! (Fn [] Unit))
+  (defn end-frame! []
+    (let [s (frame-slot-at frame-slot)]
+      (do (submit-immediate!)
+          (barrier! @(FrameSlot.commands &s))
+          (submit! &s (>= swap-image 0))
+          (set! frame-count (+ frame-count 1))
+          (set! recording   false)
+          (when (>= swap-image 0)
+            (let [chain [swapchain] image [(cast Int32 swap-image)] ready [(Pointer.get presentable swap-image)]
+                  result (Vk.QueuePresentKHR queue (Vk.PresentInfoKHR waitSemaphoreCount 1 pWaitSemaphores (raw ready)
+                                                                      swapchainCount 1 pSwapchains (raw chain) pImageIndices (raw image)))]
+              (do (set! swap-image -1)
+                  ; another size, or a window that is gone: the next `show!` makes a new one
+                  (when (/= result 0) (set! swap-width 0)))))
+          (keep-pipelines!))))
+
+  (sig copy-from-ring! (Fn [Int Int (Ref Buffer) Int Int] Unit))
+  (defn copy-from-ring! [c offset to dst-offset size]
+    (let [s (frame-slot-at frame-slot)] (copy-buffer! c @(Buffer.handle (FrameSlot.ring &s)) offset @(Buffer.handle to) dst-offset size)))
+  (sig copy-buffer! (Fn [Int Int Int Int Int Int] Unit))
+  (defn copy-buffer! [c from src-offset to dst-offset size]
+    (when (> size 0) (Vk.CmdCopyBuffer c from to 1 (Vk.BufferCopy srcOffset src-offset dstOffset dst-offset size size))))
+
+  (sig write-timestamp! (Fn [Int (Ptr Byte)] Unit))
+  (defn write-timestamp! [c name]
+    (when (< written-timestamps MAX-TIMESTAMPS)
+      (let [s (frame-slot-at frame-slot)]
+        (do (Vk.CmdWriteTimestamp2 c Vk.PIPELINE_STAGE_2_ALL_COMMANDS_BIT @(FrameSlot.query-pool &s) written-timestamps)
+            (Pointer.set! pending-labels (+ (* frame-slot MAX-TIMESTAMPS) written-timestamps) (Pointer.address name))
+            (set! written-timestamps (+ written-timestamps 1))))))
+
+  (sig dispatch! (Fn [Int Int (Ref PushConstants) Int Int Int] Unit))
+  (defn dispatch! [c pipeline push x y z]
+    (do (use-pipeline! c pipeline push) (Vk.CmdDispatch c x y z)))
+  (sig use-pipeline! (Fn [Int Int (Ref PushConstants)] Unit))
+  (defn use-pipeline! [c pipeline push]
+    (let [data (Vk.room PUSH-SIZE)]
+      (do (write-push-constants! data push) (Vk.CmdPushConstants c layout Vk.SHADER_STAGE_ALL 0 PUSH-SIZE data) (Vk.CmdBindPipeline c 1 pipeline))))
+  (sig dispatch-indirect! (Fn [Int Int (Ref PushConstants) (Ref Buffer) Int] Unit))
+  (defn dispatch-indirect! [c pipeline push args at]
+    (do (use-pipeline! c pipeline push) (Vk.CmdDispatchIndirect c @(Buffer.handle args) at)))
+  ; For both shaders that draw a triangle: that of the corners has its arguments at 0, and that of the pixels at 80.
+  (sig push-constants! (Fn [Int (Ref PushConstants)] Unit))
+  (defn push-constants! [c push]
+    (let [data (Vk.room PUSH-SIZE)]
+      (do (write-push-constants! data push)
+          (Vk.CmdPushConstants c layout Vk.SHADER_STAGE_ALL 0 PUSH-SIZE data) (Vk.CmdPushConstants c layout Vk.SHADER_STAGE_ALL 80 PUSH-SIZE data))))
+
+  ; --- uploads ---------------------------------------------------------------
+
+  (def STAGING-SIZE 4194304)                 ; the memory of a batch, but for one with a larger upload
+  ; Puts these bytes in the memory of the batch that is open, or of the next one when there is no room. Gives where they are in the ring of `batch-slot`.
+  (sig stage! (Fn [(Ptr Byte) Int] Int))
+  (defn stage! [bytes size]
+    (do (immediate-commands!)
+        (let [s (batch-slot)]
+          (when (and (> batch-used 0) (> (+ batch-used size) @(Buffer.size (FrameSlot.ring &s)))) (do (submit-immediate!) (immediate-commands!) ())))
+        (let [s (batch-slot) wanted (Int.max STAGING-SIZE size) now @(FrameSlot.ring &s)]
+          ; the GPU is done with it: a batch begins after its fence. One that had to be large does not stay so.
+          (when (and (= batch-used 0) (/= @(Buffer.size &now) wanted))
+            (do (destroy-buffer! now)
+                (FrameSlot.set-ring! &s (create-buffer! wanted UPLOAD))
+                (Pointer.set! (Pointer.at FrameSlot frame-slots-at) (+ FRAMES-IN-FLIGHT batch) s))))
+        (let [s (batch-slot) at batch-used]
+          (do (Device.memcpy (Pointer.at Byte (+ at @(Buffer.mapped (FrameSlot.ring &s)))) bytes size)
+              (set! batch-used (* 16 (/ (+ (+ at size) 15) 16)))
+              at))))
+  (sig upload-buffer! (Fn [(Ref Buffer) Int (Ptr Byte) Int] Unit))
+  (defn upload-buffer! [to offset bytes size]
+    (when (> size 0)
+      (let [at (stage! bytes size) c (immediate-commands!) s (batch-slot)]
+        ; what came before may still read what this writes over
+        (do (barrier! c) (copy-buffer! c @(Buffer.handle (FrameSlot.ring &s)) at @(Buffer.handle to) offset size)))))
+  (sig clear-buffer! (Fn [(Ref Buffer)] Unit))
+  (defn clear-buffer! [b] (let [c (immediate-commands!)] (do (barrier! c) (Vk.CmdFillBuffer c @(Buffer.handle b) 0 -1 0))))
+  (sig upload-texture! (Fn [Int (Ptr Byte) Int] Unit))
+  (defn upload-texture! [n bytes size]
+    (let [p (Textures.at (textures) n) at (stage! bytes size) s (batch-slot) w @(Texture.width &p) h @(Texture.height &p) d @(Texture.depth &p)
+          general Vk.IMAGE_LAYOUT_GENERAL]
+      (let [c (immediate-commands!) image @(Texture.handle &p)]
+        (do (barrier! c)
+            (Vk.CmdCopyBufferToImage c @(Buffer.handle (FrameSlot.ring &s)) image general 1
+                                     (Vk.BufferImageCopy bufferOffset at imageSubresource.aspectMask 1 imageSubresource.layerCount 1
+                                                         imageExtent.width w imageExtent.height h imageExtent.depth d))
+            (for [i 1 @(Texture.mips &p)]
+              (do (barrier! c)
+                  (Vk.CmdBlitImage c image general image general 1
+                                   (Vk.ImageBlit srcSubresource.aspectMask 1 srcSubresource.mipLevel (- i 1) srcSubresource.layerCount 1
+                                                 srcOffsets.1.x (Int.max 1 (bit-shift-right w (- i 1))) srcOffsets.1.y
+                                                 (Int.max 1 (bit-shift-right h (- i 1))) srcOffsets.1.z 1
+                                                 dstSubresource.aspectMask 1 dstSubresource.mipLevel i dstSubresource.layerCount 1
+                                                 dstOffsets.1.x (Int.max 1 (bit-shift-right w i)) dstOffsets.1.y (Int.max 1 (bit-shift-right h i))
+                                                 dstOffsets.1.z 1)
+                                   1)))))))
+  (sig read-texture (Fn [Int (Ptr Bytes.List)] Unit))
+  (defn read-texture [n out]
+    (let [p (Textures.at (textures) n) w @(Texture.width &p) h @(Texture.height &p) size (* 4 (* w h)) readback (create-buffer! size READBACK)]
+      (do (wait-idle!)
+          (Vk.CmdCopyImageToBuffer (immediate-commands!) @(Texture.handle &p) Vk.IMAGE_LAYOUT_GENERAL @(Buffer.handle &readback) 1
+                                   (Vk.BufferImageCopy imageSubresource.aspectMask 1 imageSubresource.layerCount 1 imageExtent.width w
+                                                       imageExtent.height h imageExtent.depth 1))
+          (flush-immediate!)
+          (Bytes.resize! out size)
+          (Device.memcpy (Bytes.data out) (Pointer.at Byte @(Buffer.mapped &readback)) size)
+          (destroy-buffer! readback))))
+
+  ; --- acceleration structures -----------------------------------------------
+
+  (def scratch-at 0)
+  (def tlas 0) (def tlas-buffer-at 0) (def tlas-capacity 0)     ; the TLAS, its buffer, and for how many instances
+  (def scene-cell 0)                                             ; and where the CPU writes its address: see scene-at in device.slarp
+  ; Scratch memory for a build, at an aligned address.
+  (sig scratch! (Fn [Int] Int))
+  (defn scratch! [size]
+    (do (when (= scratch-at 0) (do (set! scratch-at (Pointer.address (buffer Buffer 1))) (Pointer.set! (Pointer.at Buffer scratch-at) 0 (nothing))))
+        (let [now (Pointer.get (Pointer.at Buffer scratch-at) 0)]
+          (when (< @(Buffer.size &now) (+ size scratch-alignment))
+            (do (wait-idle!) (destroy-buffer! now)
+                (Pointer.set! (Pointer.at Buffer scratch-at) 0 (create-buffer! (+ scratch-alignment (Int.max 16777216 (* 2 size))) GPU-ONLY)))))
+        (let [now (Pointer.get (Pointer.at Buffer scratch-at) 0)]
+          (* scratch-alignment (/ (+ @(Buffer.address &now) (- scratch-alignment 1)) scratch-alignment)))))
+
+  ; Describes a BLAS build: `build` is the address of a BuildGeometryInfo, `ranges` and
+  ; `counts` hold the triangle count of each geometry.
+  (deftype BlasBuild [build Int ranges Int counts Int geometry Int count Int])
+  (sig describe-blas (Fn [(Ptr Geometries.List)] BlasBuild))
+  (defn describe-blas [geometries]
+    (let [count (Geometries.length geometries) geometry (Vk.room (* count Vk.AccelerationStructureGeometryKHR-size)) ranges (Vk.room (* 16 count))
+          counts (Vk.room (* 4 count))]
+      (do (for [i 0 count]
+            (let [s (Geometries.at geometries i)]
+              (do (Vk.AccelerationStructureGeometryKHR! (+ geometry (* i Vk.AccelerationStructureGeometryKHR-size))
+                                                        geometryType 0 geometry.triangles.sType 1000150005 geometry.triangles.vertexFormat
+                                                        Vk.FORMAT_R32G32B32_SFLOAT
+                                                        geometry.triangles.vertexData.deviceAddress @(Geometry.positions &s)
+                                                        geometry.triangles.vertexStride 12
+                                                        geometry.triangles.maxVertex (- @(Geometry.vertex-count &s) 1) geometry.triangles.indexType 1
+                                                        geometry.triangles.indexData.deviceAddress @(Geometry.indices &s)
+                                                        flags (if @(Geometry.alpha-tested &s) 2 1))
+                  (Vk.AccelerationStructureBuildRangeInfoKHR! (+ ranges (* 16 i)) primitiveCount @(Geometry.triangle-count &s))
+                  (Pointer.set! (Pointer.at Int32 counts) i (cast Int32 @(Geometry.triangle-count &s))))))
+          (BlasBuild.init (Vk.AccelerationStructureBuildGeometryInfoKHR type 1 flags 4 geometryCount count pGeometries geometry) ranges counts
+                          geometry count))))
+  ; A VkAccelerationStructureBuildSizesInfoKHR as Ints: the size of the structure is at 2,
+  ; that of the scratch memory for a build at 4.
+  (sig build-sizes (Fn [Int Int] Int))
+  (defn build-sizes [build counts]
+    (let [sizes (Vk.AccelerationStructureBuildSizesInfoKHR)] (do (Vk.GetAccelerationStructureBuildSizesKHR device 1 build counts sizes) sizes)))
+  (sig blas-size (Fn [(Ptr Geometries.List)] Int))
+  (defn blas-size [geometries]
+    (let [p (describe-blas geometries)] (Pointer.get (Pointer.at Int (build-sizes @(BlasBuild.build &p) @(BlasBuild.counts &p))) 2)))
+  (sig build-blas! (Fn [(Ptr Geometries.List) (Ref Buffer) Int] Blas))
+  (defn build-blas! [geometries buffer offset]
+    (let [p (describe-blas geometries) sizes (Pointer.at Int (build-sizes @(BlasBuild.build &p) @(BlasBuild.counts &p))) size (Pointer.get sizes 2)
+          scratch   (scratch! (Pointer.get sizes 4))
+          structure (created out (Vk.CreateAccelerationStructureKHR device
+                                                                    (Vk.AccelerationStructureCreateInfoKHR buffer @(Buffer.handle buffer) offset
+                                                                                                           offset size size type 1)
+                                                                    0 out))
+          cell      [@(BlasBuild.ranges &p)]]
+      (do (Vk.AccelerationStructureBuildGeometryInfoKHR! @(BlasBuild.build &p) type 1 flags 4 geometryCount @(BlasBuild.count &p) pGeometries
+                                                         @(BlasBuild.geometry &p)
+                                                         dstAccelerationStructure structure scratchData.deviceAddress scratch)
+          (barrier! (immediate-commands!))
+          (Vk.CmdBuildAccelerationStructuresKHR (immediate-commands!) 1 @(BlasBuild.build &p) (raw cell))
+          (Blas.init structure (Vk.GetAccelerationStructureDeviceAddressKHR device
+                                                                            (Vk.AccelerationStructureDeviceAddressInfoKHR accelerationStructure
+                                                                                                                          structure))))))
+  (sig tlas-instances-size (Fn [Int] Int))
+  (defn tlas-instances-size [count] (* count Blocks.VulkanInstance.size))
+  (sig reset-tlas-instances! (Fn [Int (Ref Buffer)] Unit))
+  (defn reset-tlas-instances! [c instances] ())
+  (sig build-tlas! (Fn [Int (Ref Buffer) Int] Unit))
+  (defn build-tlas! [c instances count]
+    (let [geometry (Vk.AccelerationStructureGeometryKHR geometryType 2 geometry.instances.sType 1000150004 geometry.instances.data.deviceAddress
+                                                        @(Buffer.address instances))
+          build    (Vk.AccelerationStructureBuildGeometryInfoKHR type 0 flags 4 geometryCount 1 pGeometries geometry)]
+      (do (when (or (= tlas 0) (> count tlas-capacity))
+            (let [capacity (Int.max 4096 (* 2 count)) counts [(cast Int32 capacity)]
+                  size (Pointer.get (Pointer.at Int (build-sizes build (raw counts))) 2)]
+              (do (wait-idle!)
+                  (if (= tlas-buffer-at 0) (set! tlas-buffer-at (Pointer.address (buffer Buffer 1)))
+                    (do (Vk.DestroyAccelerationStructureKHR device tlas 0) (destroy-buffer! (Pointer.get (Pointer.at Buffer tlas-buffer-at) 0))))
+                  (let [b (create-buffer! size GPU-ONLY) handle @(Buffer.handle &b)]
+                    (do (Pointer.set! (Pointer.at Buffer tlas-buffer-at) 0 b) (set! tlas-capacity capacity)
+                        (set! tlas (created out (Vk.CreateAccelerationStructureKHR device
+                                                                                   (Vk.AccelerationStructureCreateInfoKHR buffer handle size size type
+                                                                                                                          0)
+                                                                                   0 out)))
+                        (Pointer.set! (Pointer.at Int scene-cell) 0
+                                      (Vk.GetAccelerationStructureDeviceAddressKHR device (Vk.AccelerationStructureDeviceAddressInfoKHR accelerationStructure
+                                                                                                                                        tlas))))))))
+          (let [counts [(cast Int32 tlas-capacity)] scratch (scratch! (Pointer.get (Pointer.at Int (build-sizes build (raw counts))) 4))
+                cell [(Vk.AccelerationStructureBuildRangeInfoKHR primitiveCount count)]]
+            (do (Vk.AccelerationStructureBuildGeometryInfoKHR! build type 0 flags 4 geometryCount 1 pGeometries geometry
+                                                               dstAccelerationStructure tlas scratchData.deviceAddress scratch)
+                (barrier! c)
+                (Vk.CmdBuildAccelerationStructuresKHR c 1 build (raw cell)))))))
+
+  ; --- the window ------------------------------------------------------------
+
+  (def surface 0) (def swapchain 0) (def swap-format 0)
+  (def swap-images (static Int 16)) (def swap-count 0) (def swap-width 0) (def swap-height 0)
+  (def swap-image  -1)                         ; the image that this frame draws in, or -1
+  (def acquired    (static Int 8))             ; a semaphore for each frame in flight: the image is ours
+  (def presentable (static Int 16))            ; and one for each image: it is ready to be shown
+
+  (sig window? (Fn [] Bool))
+  (defn window? [] (/= surface 0))
+  (sig open-window! (Fn [Int] Bool))
+  (defn open-window! [of]
+    (let [can [0] count [0]]
+      (do (check (Vk.GetPhysicalDeviceSurfaceSupportKHR physical family of (raw can)) "GetPhysicalDeviceSurfaceSupportKHR")
+          (if (= (bit-and @(Array.nth &can 0) 1) 0)
+            (say! "this GPU does not draw in the window")
+            (do (Vk.GetPhysicalDeviceSurfaceFormatsKHR physical of (raw count) 0)
+                (let [n (number (raw count)) list (Pointer.address (buffer Byte (* (+ n 1) Vk.SurfaceFormatKHR-size)))]
+                  (do (Vk.GetPhysicalDeviceSurfaceFormatsKHR physical of (raw count) list)
+                      ; the tone mapper has made sRGB already, so a format that does it again is wrong
+                      (for [i 0 n]
+                        (let [format (number (+ list (* i Vk.SurfaceFormatKHR-size)))]
+                          (when (and (= swap-format 0) (or (= format Vk.FORMAT_B8G8R8A8_UNORM) (= format Vk.FORMAT_R8G8B8A8_UNORM)))
+                            (set! swap-format format))))
+                      (release (Pointer.at Byte list))))
+                (for [i 0 FRAMES-IN-FLIGHT] (Pointer.set! acquired i (created out (Vk.CreateSemaphore device (Vk.SemaphoreCreateInfo) 0 out))))
+                (if (= swap-format 0) (say! "the window has no format of 8 bits") (do (set! surface of) true)))))))
+
+  (sig destroy-swapchain! (Fn [] Unit))
+  (defn destroy-swapchain! []
+    (do (for [i 0 swap-count] (Vk.DestroySemaphore device (Pointer.get presentable i) 0))
+        (set! swap-count 0)
+        (when (/= swapchain 0) (Vk.DestroySwapchainKHR device swapchain 0))
+        (set! swapchain 0)))
+  ; For the size that the window has now, or none while it has no size, as when it is minimised.
+  (sig create-swapchain! (Fn [Int Int] Unit))
+  (defn create-swapchain! [wide high]
+    (let [about (Vk.SurfaceCapabilitiesKHR) count [0]]
+      (do (Vk.DeviceWaitIdle device)
+          (destroy-swapchain!)
+          (check (Vk.GetPhysicalDeviceSurfaceCapabilitiesKHR physical surface about) "GetPhysicalDeviceSurfaceCapabilitiesKHR")
+          (let [least (number about) most (number (+ about 4)) w (number (+ about 8)) h (number (+ about 12))
+                own (= w 0xFFFFFFFF)]                 ; on Wayland the image says how large the window is
+            (do (set! swap-width (if own wide w)) (set! swap-height (if own high h))
+                (when (and (> swap-width 0) (> swap-height 0))
+                  (do (set! swapchain (created out (Vk.CreateSwapchainKHR device
+                                                                          (Vk.SwapchainCreateInfoKHR surface surface minImageCount (if (= most 0)
+                                                                                                                                     (Int.max 3 least)
+                                                                                                                                     (Int.min most (Int.max 3 least)))
+                                                                                                     imageFormat swap-format imageColorSpace 0
+                                                                                                     imageExtent.width swap-width imageExtent.height
+                                                                                                     swap-height imageArrayLayers 1
+                                                                                                     imageUsage Vk.IMAGE_USAGE_TRANSFER_DST_BIT
+                                                                                                     preTransform
+                                                                                                     (number (+ about (Vk.SurfaceCapabilitiesKHR-at currentTransform)))
+                                                                                                     compositeAlpha 1 presentMode
+                                                                                                     Vk.PRESENT_MODE_FIFO_KHR clipped 1)
+                                                                          0 out)))
+                      (check (Vk.GetSwapchainImagesKHR device swapchain (raw count) 0) "GetSwapchainImagesKHR")
+                      (assert (<= (number (raw count)) 16) "lantern: the window has too many images")
+                      (check (Vk.GetSwapchainImagesKHR device swapchain (raw count) (Pointer.address swap-images)) "GetSwapchainImagesKHR")
+                      (set! swap-count (number (raw count)))
+                      (for [i 0 swap-count]
+                        (Pointer.set! presentable i (created out (Vk.CreateSemaphore device (Vk.SemaphoreCreateInfo) 0 out)))))))))))
+
+  (sig close-window! (Fn [] Unit))
+  (defn close-window! []
+    (when (window?)
+      (do (Vk.DeviceWaitIdle device)
+          (destroy-swapchain!)
+          (for [i 0 FRAMES-IN-FLIGHT] (Vk.DestroySemaphore device (Pointer.get acquired i) 0))
+          (Vk.DestroySurfaceKHR instance surface 0)
+          (set! surface 0) (set! swap-format 0) (set! swap-width 0) (set! swap-height 0))))
+
+  ; Asks for the next image of the window. False when there is none: the window has another size now, or no size.
+  (sig acquire! (Fn [] Bool))
+  (defn acquire! []
+    (if (= swapchain 0) false
+      (let [image [0] result (Vk.AcquireNextImageKHR device swapchain -1 (Pointer.get acquired frame-slot) 0 (raw image))]
+        (if (or (= result 0) (= result Vk.SUBOPTIMAL_KHR))
+          (do (set! swap-image (number (raw image))) true)
+          false))))
+  (sig image-barrier! (Fn [Int Int Int Int] Unit))
+  (defn image-barrier! [c image from to]
+    (Vk.CmdPipelineBarrier2 c (Vk.DependencyInfo imageMemoryBarrierCount 1 pImageMemoryBarriers
+                                                 (Vk.ImageMemoryBarrier2 srcStageMask Vk.PIPELINE_STAGE_2_ALL_COMMANDS_BIT srcAccessMask
+                                                                         Vk.ACCESS_2_MEMORY_WRITE_BIT
+                                                                         dstStageMask Vk.PIPELINE_STAGE_2_ALL_COMMANDS_BIT dstAccessMask
+                                                                         (+ Vk.ACCESS_2_MEMORY_READ_BIT Vk.ACCESS_2_MEMORY_WRITE_BIT)
+                                                                         oldLayout from newLayout to image image srcQueueFamilyIndex -1
+                                                                         dstQueueFamilyIndex -1
+                                                                         subresourceRange.aspectMask 1 subresourceRange.levelCount 1
+                                                                         subresourceRange.layerCount 1))))
+  (sig show! (Fn [Int Int] Unit))
+  (defn show! [c n]
+    (let [p (Textures.at (textures) n) wide @(Texture.width &p) high @(Texture.height &p)]
+      (when (window?)
+        (do (when (or (/= wide swap-width) (/= high swap-height)) (create-swapchain! wide high))
+            (when (or (acquire!) (do (create-swapchain! wide high) (acquire!)))
+              (let [image (Pointer.get swap-images swap-image)]
+                (do (barrier! c)
+                    (image-barrier! c image 0 Vk.IMAGE_LAYOUT_GENERAL)
+                    (Vk.CmdBlitImage c @(Texture.handle &p) Vk.IMAGE_LAYOUT_GENERAL image Vk.IMAGE_LAYOUT_GENERAL 1
+                                     (Vk.ImageBlit srcSubresource.aspectMask 1 srcSubresource.layerCount 1 srcOffsets.1.x wide srcOffsets.1.y high
+                                                   srcOffsets.1.z 1
+                                                   dstSubresource.aspectMask 1 dstSubresource.layerCount 1 dstOffsets.1.x swap-width dstOffsets.1.y
+                                                   swap-height dstOffsets.1.z 1)
+                                     1)
+                    (image-barrier! c image Vk.IMAGE_LAYOUT_GENERAL Vk.IMAGE_LAYOUT_PRESENT_SRC_KHR))))))))
+
+  ; --- opening ---------------------------------------------------------------
+
+  ; Windows can have one more driver, dzn: Vulkan 1.1 on top of Direct3D 12, from a package that it installs by itself. It is too old for the lantern,
+  ; and with a driver of AMD the program often crashed in it when it only asked which GPUs there are. So the loader of Vulkan leaves it out,
+  ; unless somebody told the loader something else. Elsewhere there is no kernel32.dll.
+  (sig leave-out-dzn! (Fn [] Unit))
+  (defn leave-out-dzn! []
+    (let [name "VK_LOADER_DRIVERS_DISABLE" kernel (if (Pointer.null? (getenv name)) (Vk.dlopen "kernel32.dll" 2i32) 0)]
+      (when (/= kernel 0)
+        (do (Pointer.call (Fn [(Ptr Byte) (Ptr Byte)] Int32) (Pointer.at Byte (Vk.dlsym kernel "SetEnvironmentVariableA")) name "*dzn*") ()))))
+
+  (sig open! (Fn [(Ptr Byte)] Bool))
+  (defn open! [wanted]
+    (cond (/= device 0) true
+          (not (do (leave-out-dzn!) (Vk.load!))) (say! "this system has no Vulkan")
+          (let [cell [0] app-info (Vk.ApplicationInfo apiVersion 4206592 pApplicationName (address "Slarp"))]
+            (if (/= (Vk.CreateInstance (Vk.InstanceCreateInfo pApplicationInfo app-info enabledExtensionCount window-extension-count
+                                                              ppEnabledExtensionNames window-extensions)
+                                       0 (raw cell))
+                    0)
+              (say! "Vulkan does not start")
+              (do (set! instance @(Array.nth &cell 0))
+                  (Vk.with-instance! instance)
+                  (if (not (pick-device! wanted))
+                    false
+                    (do (set! family (find-queue-family))
+                        (if (not (create-device!))
+                          false
+                          (do (create-frame-slots!) (create-tables!) (open-pipeline-cache!)
+                              (unless software-rays?
+                                (let [cell (create-buffer! 16 UPLOAD)]
+                                  (do (set! scene-cell @(Buffer.mapped &cell)) (set! scene-at @(Buffer.address &cell)))))
+                              (make-pipelines-ahead!)
+                              true))))))))))

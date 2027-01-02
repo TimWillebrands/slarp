@@ -1,0 +1,762 @@
+; What a user interface is while it runs: the tree of the last picture, what the pointer and the keys do to it, and what comes of that. It has no
+; window, no colours and no clock: who shows it tells what the hand did, and gets back events.
+;
+; For every picture the program says again what there is to see (parts.slarp has the words for that), and gives every part its value. A part never
+; changes that value by itself: it sends an event, the program changes its own state, and the next picture shows it. What is only of the
+; hand lives here: where the pointer is, which part has the keys, what is open, how far a list is scrolled and where the caret is.
+(include "tree.slarp")
+(include "typing.slarp")
+(include "motion.slarp")
+
+; `path` and `born`: the containers that are open while a picture is made, and how many children each of them has. `last`: the node made last.
+; `open`: the keys of what has its floating thing open. The keys in `focus`, `hover` and `down` are 0 for nothing; `before` had the keys before a
+; dialog took them.
+(deftype Viskom [tree Viskom.Tree springs (Array Viskom.Motion.Spring) memory (Array Viskom.Memory) events (Array Viskom.Event) path (Array Int)
+                 born (Array Int) last Int
+                 open (Array Int) open-x Float64 open-y Float64 open-item Int
+                 focus Int before Int hover Int down Int ring Bool x Float64 y Float64 down-x Float64 down-y Float64 grip Int
+                 typing Viskom.Typing undo (Array Viskom.Typing) copied (Array Byte) moved Bool time Float64 still Float64 blink Float64 wish Int
+                 mac Bool])
+
+(defmodule Viskom
+  (use Basis)
+  (private hashed memory-of remembered! typing! changed! edit! drag! pop! tab! arrow! walk! scroll-by! bar! loose? shown! show-rect! restore! tip!
+           follow! menu-key! raise! can-tab?)
+  ; Something that somebody did. `id` is the action, as the program called it, and `item` which one, where there are more. What is new is in `on`
+  ; for what is on or off, in x (and y) for a number or a place, and in `text` for a text.
+  (deftype Event [id (Ptr Byte) item Int on Bool x Float64 y Float64 text (Array Byte)])
+  ; What stays of a thing from one picture to the next: how far it is scrolled, and how far it will be.
+  (deftype Memory [key Int slid Float64 to Float64 bar Bool seen Bool])
+  ; Keys that are no letter. Any other key is its letter as a small one, such as (cast Int \s).
+  (def LEFT-KEY 1001) (def RIGHT-KEY 1002) (def UP-KEY 1003) (def DOWN-KEY 1004) (def HOME-KEY 1005) (def END-KEY 1006) (def PAGE-UP 1007)
+  (def PAGE-DOWN 1008)
+  (def BACK-KEY 8) (def TAB-KEY 9) (def ENTER-KEY 13) (def ESCAPE-KEY 27) (def SPACE-KEY 32) (def DELETE-KEY 127)
+  (def F1-KEY 1101)                        ; and F2 is one more
+  ; What is held with it, together. COMMAND is Ctrl, or Cmd on a Mac.
+  (def SHIFT 1) (def COMMAND 2) (def ALT 4) (def CONTROL 8)
+  ; What the interface asks of who shows it, see `wish!`.
+  (def NO-WISH 0) (def COPY 1) (def PASTE 2)
+  ; What `grip` is while the pointer is down: nothing, the thumb of a bar, or how deep in the node it went down.
+  (def NO-GRIP 0) (def THUMB 1)
+  ; The kinds that this file knows; the others are in parts.slarp.
+  (def FACE 0) (def FIELD 5) (def WRITING 6) (def SLIDER 8) (def CHOICE 21) (def MENU 19) (def POPUP 20) (def LINK 26) (def WINDOW 31) (def SPLIT 38)
+  (def GRIP 55) (def KEYS 40) (def TIP 41) (def DRAWN 28) (def CAPTION 33)
+
+  ; What floats lies in this order: windows from 10 on, each with its own number, dialogs, what was opened, and tips.
+  (def WINDOW-RANK 10) (def DIALOG-RANK 900) (def POPUP-RANK 1000) (def TIP-RANK 2000)
+
+  (sig make (Fn [] Viskom))
+  (defn make []
+    (Viskom.init (Tree.init [] (Letters.none) 0.0 0.0) [] [] [] [] [] 0 [] 0.0 0.0 0 0 0 0 0 false -1.0 -1.0 0.0 0.0 NO-GRIP (Typing.behind []) [] []
+                 false 0.0 0.0 0.0 NO-WISH false))
+  (sig node (Fn [(Ref Viskom) Int] (Ref Node)))
+  (defn node [u i] (Viskom.at (Viskom.tree u) i))
+  (sig size (Fn [(Ref Viskom)] Int))
+  (defn size [u] (Viskom.count (Viskom.tree u)))
+
+  ; --- a picture is made -------------------------------------------------------------
+
+  ; 40 bits out of a key and the letters of an id.
+  (sig hashed (Fn [Int (Ptr Byte) Int] Int))
+  (defn hashed [from id item]
+    (let [h (bit-xor from 0x9E3779B9) i 0 stir (fn [h b] (bit-and (* (bit-xor h b) 0x1000193) 0xFFFFFFFFFF))]
+      (do (unless (Pointer.null? id) (while (/= (Pointer.get id i) 0u8) (do (set! h (stir h (cast Int (Pointer.get id i)))) (set! i (+ i 1)))))
+          (Int.max 1 (stir (stir h (bit-and item 255)) (bit-shift-right item 8))))))
+  (sig begin! (Fn [(Ref Viskom) Float64 Float64] Unit))
+  (defn begin! [u wide high]
+    (let [t (Viskom.tree u)]
+      (do (Tree.set-wide! t wide)
+          (Tree.set-high! t high)
+          (Keep.store! (Tree.nodes t) [])
+          (Keep.store! (Viskom.path u) [])
+          (Keep.store! (Viskom.born u) [])
+          (Motion.begin! (Viskom.springs u))
+          (foreach [m (Viskom.memory u)] (Memory.set-seen! m false))
+          (enter! u FACE))))
+  ; A node in the container that is open now. Everything about it can still be set, on `(now u)`, until the next one comes.
+  (sig add! (Fn [(Ref Viskom) Int] (Ref Node)))
+  (defn add! [u kind]
+    (let [depth (Array.length (Viskom.path u)) up (if (= depth 0) -1 @(Array.nth (Viskom.path u) (- depth 1))) i (size u) n (Viskom.blank)
+          nth-child (if (= depth 0) 0 @(Array.nth (Viskom.born u) (- depth 1)))]
+      (do (when (> depth 0) (Array.aset! (Viskom.born u) (- depth 1) (+ nth-child 1)))
+          (Node.set-kind! &n kind) (Node.set-up! &n up) (Node.set-end! &n (+ i 1))
+          (Node.set-layer! &n (if (< up 0) 0 @(Node.layer (node u up))))
+          (Node.set-key! &n (hashed (if (< up 0) 7 @(Node.key (node u up))) (Pointer.at Byte 0) (+ 1000000 nth-child)))
+          (Keep.add! (Tree.nodes (Viskom.tree u)) n)
+          (Viskom.set-last! u i)
+          (now u))))
+  (sig now (Fn [(Ref Viskom)] (Ref Node)))
+  (defn now [u] (node u @(Viskom.last u)))
+  ; Calls the node made last this. Its key comes from it, so what belongs to that thing stays with it when others come and go.
+  (sig id! (Fn [(Ref Viskom) (Ptr Byte) Int] Unit))
+  (defn id! [u id item]
+    (let [n (now u) up @(Node.up n)]
+      (do (Node.set-id! n id) (Node.set-item! n item) (Node.set-key! n (hashed (if (< up 0) 7 @(Node.key (node u up))) id item)))))
+  ; What comes next goes in a new node of this kind, until `leave!`.
+  (sig enter! (Fn [(Ref Viskom) Int] Unit))
+  (defn enter! [u kind]
+    (do (add! u kind) (Keep.add! (Viskom.path u) @(Viskom.last u)) (Keep.add! (Viskom.born u) 0)))
+  (sig leave! (Fn [(Ref Viskom)] Unit))
+  (defn leave! [u]
+    (let [stack (Keep.take! (Viskom.path u)) born (Keep.take! (Viskom.born u)) k (- (Array.length &stack) 1) i @(Array.nth &stack k) n (node u i)]
+      (do (Node.set-end! n (size u))
+          (Keep.store! (Viskom.path u) (Array.slice &stack 0 k)) (Keep.store! (Viskom.born u) (Array.slice &born 0 k))
+          ; what follows a floating thing belongs to what it is near, as `popup!` needs for the next one
+          (Viskom.set-last! u (if (and (is? n FLOATS) (>= @(Node.near n) 0)) @(Node.near n) i)))))
+
+  (sig index-of (Fn [(Ref Viskom) Int] Int))
+  (defn index-of [u key] (let [found -1] (do (when (/= key 0) (for [i 0 (size u)] (when (= @(Node.key (node u i)) key) (set! found i)))) found)))
+  (sig key-at (Fn [(Ref Viskom) Int] Int))
+  (defn key-at [u i] (if (< i 0) 0 @(Node.key (node u i))))
+
+  ; --- what floats ---------------------------------------------------------------------
+
+  (sig open? (Fn [(Ref Viskom) Int] Bool))
+  (defn open? [u key] (Array.any (Viskom.open u) (fn [k] (= @k key))))
+  ; Begins what floats beside the node made last, if that is open now: then what comes next is in it, until `leave!`.
+  (sig popup! (Fn [(Ref Viskom) Int] Bool))
+  (defn popup! [u side]
+    (let [near @(Viskom.last u) k @(Node.key (now u))]
+      (if (not (open? u k)) false
+        (do (enter! u POPUP)
+            (let [n (now u)]
+              (do (Node.set-near! n near)
+                  (Node.set-side! n side)
+                  (Node.set-item! n k)
+                  (Node.set-rank! n POPUP-RANK)
+                  (Node.set-flags! n (bit-or FLOATS SOLID))))
+            true))))
+  ; The same for what the right button opens where the pointer is, for the nodes whose `menu` has this id.
+  (sig context! (Fn [(Ref Viskom) (Ptr Byte)] Bool))
+  (defn context! [u id]
+    (let [k (hashed 1 id 0)]
+      (if (not (open? u k)) false
+        (do (enter! u POPUP)
+            (let [n (now u)]
+              (do (Node.set-side! n POINT)
+                  (Node.set-px! n @(Viskom.open-x u))
+                  (Node.set-py! n @(Viskom.open-y u))
+                  (Node.set-item! n k)
+                  (Node.set-rank! n POPUP-RANK)
+                  (Node.set-flags! n (bit-or FLOATS SOLID))))
+            true))))
+  (sig close-all! (Fn [(Ref Viskom)] Unit))
+  (defn close-all! [u] (Keep.store! (Viskom.open u) []))
+  ; What floats, and the picture itself, from the lowest to the highest: the numbers of their nodes.
+  (sig layers (Fn [(Ref Viskom)] (Array Int)))
+  (defn layers [u]
+    (let [out (the (Array Int) []) rank (fn [i] (if (= i 0) -1 @(Node.rank (node u i))))]
+      (do (for [i 0 (size u)]
+            (when (or (= i 0) (is? (node u i) FLOATS))
+              (let [k (Array.length &out)]
+                (do (set! out (Array.push-back out i))
+                    (while (and (> k 0) (> (rank @(Array.nth &out (Int.max 0 (- k 1)))) (rank i)))
+                      (do (Array.aset! &out k @(Array.nth &out (- k 1))) (set! k (- k 1)) (Array.aset! &out k i)))))))
+          out)))
+  ; The highest layer that lets nothing through, or 0.
+  (sig modal (Fn [(Ref Viskom)] Int))
+  (defn modal [u] (Array.reduce &(layers u) 0 (fn [found i] (if (is? (node u @i) MODAL) @i found))))
+  ; Is node i in the floating thing `root`, or in one that came out of it?
+  (sig within? (Fn [(Ref Viskom) Int Int] Bool))
+  (defn within? [u i root]
+    (let [k i found (= root 0)]
+      (do (while (and (not found) (>= k 0))
+            (do (when (= k root) (set! found true))
+                (set! k (let [n (node u k)] (if (and (is? n FLOATS) (>= @(Node.near n) 0)) @(Node.near n) @(Node.up n))))))
+          found)))
+  ; The keys of what has to stay open for node i: the floating things that it is in.
+  (sig chain (Fn [(Ref Viskom) Int] (Array Int)))
+  (defn chain [u i]
+    (let [out (the (Array Int) []) k (if (< i 0) 0 @(Node.layer (node u i)))]
+      (do (while (> k 0)
+            (let [n (node u k)]
+              (do (when (= @(Node.kind n) POPUP)
+                    (let [with [@(Node.item n)]] (do (foreach [x &out] (set! with (Array.push-back with @x))) (set! out with))))
+                  (set! k (if (and (= @(Node.kind n) POPUP) (>= @(Node.near n) 0)) @(Node.layer (node u @(Node.near n))) 0)))))
+          out)))
+  (sig pop! (Fn [(Ref Viskom) Int] Unit))
+  (defn pop! [u i]
+    (let [k (key-at u i) was (open? u k) keep (chain u i)] (Keep.store! (Viskom.open u) (if was keep (Array.push-back keep k)))))
+
+  ; --- what the pointer is on -----------------------------------------------------------
+
+  (sig loose? (Fn [(Ref Viskom) Int] Bool))
+  (defn loose? [u i]
+    (let [k i found false] (do (while (>= k 0) (do (when (is? (node u k) LOOSE) (set! found true)) (set! k @(Node.up (node u k))))) found)))
+  ; The highest node here that does something, or that lets nothing through; -1 for none.
+  (sig hit (Fn [(Ref Viskom) Float64 Float64] Int))
+  (defn hit [u x y]
+    (let [all-of-it (layers u) k (- (Array.length &all-of-it) 1) found -1 going true
+          does (bit-or (bit-or PRESS HOLD) (bit-or TYPES (bit-or SCROLLS SOLID)))]
+      (do (while (and going (>= k 0))
+            (let [root @(Array.nth &all-of-it k) i (- @(Node.end (node u root)) 1)]
+              (do (while (and going (>= i root))
+                    (let [n (node u i)]
+                      (do (when (all (= @(Node.layer n) root) (any (/= (bit-and @(Node.flags n) does) 0) (> (Array.length (Node.tip n)) 0)
+                                                                   (not (Pointer.null? @(Node.menu n)))) (Viskom.holds? n x y) (not (loose? u i)))
+                            (do (set! found i) (set! going false)))
+                          (set! i (- i 1)))))
+                  (when (is? (node u root) MODAL) (set! going false))
+                  (set! k (- k 1)))))
+          found)))
+  (sig hovers? (Fn [(Ref Viskom) (Ref Node)] Bool))
+  (defn hovers? [u n] (all (= @(Viskom.hover u) @(Node.key n)) (not (is? n OFF)) (or (= @(Viskom.down u) 0) (= @(Viskom.down u) @(Node.key n)))))
+  (sig pressed? (Fn [(Ref Viskom) (Ref Node)] Bool))
+  (defn pressed? [u n] (and (= @(Viskom.down u) @(Node.key n)) (= @(Viskom.hover u) @(Node.key n))))
+  (sig focused? (Fn [(Ref Viskom) (Ref Node)] Bool))
+  (defn focused? [u n] (= @(Viskom.focus u) @(Node.key n)))
+
+  ; --- what comes of it -----------------------------------------------------------------
+
+  (sig tell! (Fn [(Ref Viskom) (Ptr Byte) Int Bool Float64 Float64 (Array Byte)] Unit))
+  (defn tell! [u id item on x y text] (unless (Pointer.null? id) (Keep.add! (Viskom.events u) (Event.init id item on x y text))))
+  ; The next thing that somebody did, the oldest first.
+  (sig next! (Fn [(Ref Viskom)] (Maybe Event)))
+  (defn next! [u]
+    (let [all-of-them (Keep.take! (Viskom.events u)) n (Array.length &all-of-them)]
+      (if (= n 0) (Maybe.Nothing)
+        (let [first @(Array.nth &all-of-them 0)] (do (Keep.store! (Viskom.events u) (Array.slice &all-of-them 1 n)) (Maybe.Just first))))))
+  ; What who shows this has to do now: COPY what is in `copied`, or PASTE, which is `write!` with what was copied.
+  (sig wish! (Fn [(Ref Viskom)] Int))
+  (defn wish! [u] (let [w @(Viskom.wish u)] (do (Viskom.set-wish! u NO-WISH) w)))
+  ; Presses node i, as a click does.
+  (sig press! (Fn [(Ref Viskom) Int] Unit))
+  (defn press! [u i]
+    (let [n (node u i)]
+      (cond (is? n OFF) ()
+            (is? n POPS) (pop! u i)
+            (do (tell! u @(Node.id n) (if (all (= @(Node.kind n) CHOICE) (> @(Node.layer n) 0) (= @(Node.side (node u @(Node.layer n))) POINT))
+                                        @(Viskom.open-item u)
+                                        @(Node.item n)) (or (= @(Node.kind n) CAPTION) (not (is? n ON))) @(Node.value n) 0.0 [])
+                (when (= @(Node.kind n) CHOICE) (close-all! u))))))
+
+  ; --- typing ----------------------------------------------------------------------------
+
+  ; The text that a node holds for somebody to change.
+  (sig value-of (Fn [(Ref Node)] (Ref (Array Byte))))
+  (defn value-of [n] (if (= @(Node.kind n) WRITING) (Node.text n) (Node.more n)))
+  (sig typing! (Fn [(Ref Viskom) Typing] Unit))
+  (defn typing! [u t]
+    (let [new t now (Viskom.typing u)]
+      (do (Keep.store! (Typing.text now) (Keep.take! (Typing.text &new)))
+          (Typing.set-caret! now @(Typing.caret &new))
+          (Typing.set-anchor! now @(Typing.anchor &new))
+          (Viskom.set-blink! u @(Viskom.time u)) (Viskom.set-moved! u true))))
+  ; A new text in node i: the program hears of it.
+  (sig changed! (Fn [(Ref Viskom) Int Typing] Unit))
+  (defn changed! [u i t]
+    (let [n (node u i)]
+      (unless (String.= (Typing.text &t) (Typing.text (Viskom.typing u)))
+        (do (Keep.add! (Viskom.undo u) @(Viskom.typing u))
+            (when (> (Array.length (Viskom.undo u)) 200)
+              (Keep.store! (Viskom.undo u) (Array.slice (Viskom.undo u) 100 (Array.length (Viskom.undo u)))))
+            (tell! u @(Node.id n) @(Node.item n) true 0.0 0.0 @(Typing.text &t))
+            (typing! u t)))))
+  ; Gives the keys to node i, or with -1 to nothing.
+  (sig focus! (Fn [(Ref Viskom) Int] Unit))
+  (defn focus! [u i]
+    (when (/= (key-at u i) @(Viskom.focus u))
+      (do (Viskom.set-focus! u (key-at u i)) (Keep.store! (Viskom.undo u) []) (Viskom.set-moved! u true)
+          (when (and (>= i 0) (is? (node u i) TYPES))
+            (typing! u (let [v @(value-of (node u i))] (if (= @(Node.kind (node u i)) WRITING) (Typing.behind v) (Typing.on v))))))))
+  ; The place in the text of node i that lies nearest to this point.
+  (sig place-at (Fn [(Ref Viskom) Int Float64 Float64] Int))
+  (defn place-at [u i x y]
+    (let [n (node u i) t (Viskom.tree u) s (value-of n) far (/ (- x (- (+ @(Node.x n) @(Node.left n)) @(Node.slid n))) @(Node.size n))]
+      (if (/= @(Node.kind n) WRITING)
+        (if (is? n SECRET)
+          (Int.min (Array.length s) (Int.max 0 (rounded (/ far (Letters.width-of (Tree.widths t) @(Node.font n) 0x25CF)))))
+          (Letters.gap-at (Tree.widths t) @(Node.font n) s 0 (Array.length s) far))
+        (let [lines (Viskom.lines t n)
+              k     (Int.max 0 (Int.min (- (Array.length &lines) 1) (cast Int (floor (/ (- y (+ @(Node.y n) @(Node.top n))) @(Node.lead n))))))
+              line  (Array.nth &lines k)]
+          (Letters.gap-at (Tree.widths t) @(Node.font n) s @(Letters.Span.from line) @(Letters.Span.to line) far)))))
+  ; Where the caret is in node i, from its left top: x, and the top of its line.
+  (sig caret-place (Fn [(Ref Viskom) Int Int] (Array Float64)))
+  (defn caret-place [u i at]
+    (let [n (node u i) t (Viskom.tree u) s (value-of n)
+          wide (fn [from to] (* @(Node.size n) (Letters.width (Tree.widths t) @(Node.font n) s from to)))]
+      (if (/= @(Node.kind n) WRITING)
+        [(+ @(Node.left n)
+            (if (is? n SECRET) (* (cast Float64 at) (* @(Node.size n) (Letters.width-of (Tree.widths t) @(Node.font n) 0x25CF))) (wide 0 at)))
+         @(Node.top n)]
+        (let [lines (Viskom.lines t n) k (Letters.line-of &lines at)]
+          [(+ @(Node.left n) (wide @(Letters.Span.from (Array.nth &lines k)) at)) (+ @(Node.top n) (* @(Node.lead n) (cast Float64 k)))]))))
+  ; Somebody typed, or pasted, this.
+  (sig write! (Fn [(Ref Viskom) (Ref (Array Byte))] Unit))
+  (defn write! [u text]
+    (let [i (index-of u @(Viskom.focus u))]
+      (when (and (>= i 0) (and (is? (node u i) TYPES) (not (is? (node u i) OFF))))
+        (changed! u i (Typing.put (Viskom.typing u) &(Letters.clean text (= @(Node.kind (node u i)) WRITING) Typing.MOST))))))
+  ; A key in a text. False if it does nothing there.
+  (sig edit! (Fn [(Ref Viskom) Int Int Int] Bool))
+  (defn edit! [u i key with]
+    (let [n (node u i) t (Viskom.typing u) s (Typing.text t) has (fn [m] (/= (bit-and with m) 0)) keep (has SHIFT)
+          word (has (if @(Viskom.mac u) ALT COMMAND))
+          far (and @(Viskom.mac u) (has COMMAND)) lines (= @(Node.kind n) WRITING)
+          go!        (fn [at] (do (typing! u (Typing.to t at keep)) true))
+          line-side  (fn [end]
+                       (if (not lines)
+                         (if end (Array.length s) 0)
+                         (let [all-lines (Viskom.lines (Viskom.tree u) n) line (Array.nth &all-lines (Letters.line-of &all-lines @(Typing.caret t)))]
+                           (if end @(Letters.Span.to line) @(Letters.Span.from line)))))
+          other-line (fn [way]
+                       (let [p (caret-place u i @(Typing.caret t))]
+                         (place-at u i (- (+ @(Node.x n) @(Array.nth &p 0)) @(Node.slid n))
+                                   (sum @(Node.y n) @(Array.nth &p 1) (* @(Node.lead n) (+ 0.5 way))))))]
+      (cond (= key LEFT-KEY) (if far (go! (line-side false)) (do (typing! u (Typing.step t -1 word keep)) true))
+            (= key RIGHT-KEY) (if far (go! (line-side true)) (do (typing! u (Typing.step t 1 word keep)) true))
+            (= key HOME-KEY) (go! (if (has COMMAND) 0 (line-side false)))
+            (= key END-KEY) (go! (if (has COMMAND) (Array.length s) (line-side true)))
+            (and lines (= key UP-KEY)) (go! (if far 0 (other-line -1.0)))
+            (and lines (= key DOWN-KEY)) (go! (if far (Array.length s) (other-line 1.0)))
+            (and lines (= key PAGE-UP)) (go! (other-line -10.0))
+            (and lines (= key PAGE-DOWN)) (go! (other-line 10.0))
+            (= key BACK-KEY) (do (changed! u i (Typing.erase t -1 word)) true)
+            (= key DELETE-KEY) (do (changed! u i (Typing.erase t 1 word)) true)
+            (and lines (= key ENTER-KEY)) (do (changed! u i (Typing.put t &[\newline])) true)
+            (not (has COMMAND)) false
+            (= key (cast Int \a)) (do (typing! u (Typing.on @s)) true)
+            (or (= key (cast Int \c)) (= key (cast Int \x)))
+            (if (or (= (Typing.first t) (Typing.last t)) (is? n SECRET)) true
+              (do (Viskom.set-wish! u COPY) (Keep.store! (Viskom.copied u) (Typing.selected t))
+                  (when (= key (cast Int \x)) (changed! u i (Typing.put t &[])))
+                  true))
+            (= key (cast Int \v)) (do (Viskom.set-wish! u PASTE) true)
+            (= key (cast Int \z))
+            (let [old (Keep.take! (Viskom.undo u)) k (- (Array.length &old) 1)]
+              (do (when (>= k 0) (let [back @(Array.nth &old k)] (do (changed! u i back) (Keep.store! (Viskom.undo u) (Array.slice &old 0 k)))))
+                  true))
+            false)))
+
+  ; --- the pointer ---------------------------------------------------------------------
+
+  (sig memory-of (Fn [(Ref Viskom) Int] Int))
+  (defn memory-of [u key]
+    (let [found -1]
+      (do (for [i 0 (Array.length (Viskom.memory u))] (when (= @(Memory.key (Array.nth (Viskom.memory u) i)) key) (set! found i))) found)))
+  ; What is remembered of this thing; it is made if it is new.
+  (sig remembered! (Fn [(Ref Viskom) Int] (Ref Memory)))
+  (defn remembered! [u key]
+    (do (when (< (memory-of u key) 0) (Keep.add! (Viskom.memory u) (Memory.init key 0.0 0.0 false true)))
+        (let [m (Array.nth (Viskom.memory u) (memory-of u key))] (do (Memory.set-seen! m true) m))))
+  ; Scrolls node i so that it begins `to` further, in a moment or at once.
+  (sig scroll-to! (Fn [(Ref Viskom) Int Float64 Bool] Unit))
+  (defn scroll-to! [u i to now]
+    (let [n (node u i) m (remembered! u @(Node.key n)) place (clamp to 0.0 (max 0.0 (- @(Node.long n) @(Node.h n))))]
+      (do (Memory.set-to! m place) (when now (Memory.set-slid! m place)))))
+  (sig scroll-by! (Fn [(Ref Viskom) Int Float64] Unit))
+  (defn scroll-by! [u i by] (scroll-to! u i (+ by @(Memory.to (remembered! u (key-at u i)))) false))
+  ; The thumb in the bar of a node that scrolls: where it begins and how long it is, from the top of the node.
+  (sig thumb (Fn [(Ref Node)] (Array Float64)))
+  (defn thumb [n]
+    (let [track (max 0.0 (- @(Node.h n) (* 2.0 BAR-WIDE))) size (min track (max 14.0 (/ (* track @(Node.h n)) (max 1.0 @(Node.long n)))))
+          most (max 0.001 (- @(Node.long n) @(Node.h n)))]
+      [(+ BAR-WIDE (floor (/ (* (- track size) @(Node.slid n)) most))) (floor size)]))
+  (sig in-bar? (Fn [(Ref Node) Float64] Bool))
+  (defn in-bar? [n x] (and (is? n BAR) (>= x (- (+ @(Node.x n) @(Node.w n)) BAR-WIDE))))
+  (sig bar! (Fn [(Ref Viskom) Int Float64] Unit))
+  (defn bar! [u i y]
+    (let [n (node u i) far (- y @(Node.y n)) t (thumb n) from @(Array.nth &t 0) long @(Array.nth &t 1)]
+      (cond (< far BAR-WIDE) (scroll-by! u i -40.0) (> far (- @(Node.h n) BAR-WIDE)) (scroll-by! u i 40.0)
+            (< far from) (scroll-by! u i (* -0.9 @(Node.h n))) (> far (+ from long)) (scroll-by! u i (* 0.9 @(Node.h n)))
+            (do (Viskom.set-grip! u THUMB) (Viskom.set-down-y! u (- far from))))))
+
+  ; The pointer moved while it holds node i.
+  (sig drag! (Fn [(Ref Viskom) Int] Unit))
+  (defn drag! [u i]
+    (let [n (node u i) x @(Viskom.x u) y @(Viskom.y u)]
+      (cond (= @(Viskom.grip u) THUMB)
+            (let [t (thumb n) track (max 1.0 (- @(Node.h n) (+ (* 2.0 BAR-WIDE) @(Array.nth &t 1))))]
+              (scroll-to! u i (/ (* (- y (sum @(Node.y n) BAR-WIDE @(Viskom.down-y u))) (- @(Node.long n) @(Node.h n))) track) true))
+            (is? n TYPES) (typing! u (Typing.to (Viskom.typing u) (place-at u i x y) true))
+            (= @(Node.kind n) SLIDER)
+            (slide! u i (+ @(Node.low n) (* (- @(Node.top-value n) @(Node.low n)) (/ (- x (+ 6.0 @(Node.x n))) (max 1.0 (- @(Node.w n) 12.0))))))
+            (= @(Node.kind n) DRAWN) (tell! u @(Node.id n) @(Node.item n) false (- x @(Node.x n)) (- y @(Node.y n)) [])
+            (is? n HOLD)
+            (let [up (if (>= @(Node.up n) 0) (node u @(Node.up n)) n)]
+              (tell! u @(Node.id n) @(Node.item n) true (- (- x @(Viskom.down-x u)) @(Node.x up)) (- (- y @(Viskom.down-y u)) @(Node.y up)) []))
+            ())))
+  ; A new value for the slider i: on a step, and within its ends.
+  (sig slide! (Fn [(Ref Viskom) Int Float64] Unit))
+  (defn slide! [u i to]
+    (let [n (node u i) low @(Node.low n) step @(Node.step n)
+          v (clamp (if (> step 0.0) (+ low (* step (floor (+ 0.5 (/ (- to low) step))))) to) low @(Node.top-value n))]
+      (when (/= v @(Node.value n)) (do (Node.set-value! n v) (tell! u @(Node.id n) @(Node.item n) true v 0.0 [])))))
+
+  ; The pointer is here now.
+  (sig move! (Fn [(Ref Viskom) Float64 Float64] Unit))
+  (defn move! [u x y]
+    (when (or (/= x @(Viskom.x u)) (/= y @(Viskom.y u)))
+      (do (Viskom.set-x! u x) (Viskom.set-y! u y)
+          (let [i (hit u x y) k (key-at u i) held (index-of u @(Viskom.down u))]
+            (do (when (/= k @(Viskom.hover u)) (do (Viskom.set-hover! u k) (Viskom.set-still! u 0.0)))
+                (when (>= held 0) (drag! u held))
+                (when (and (>= i 0) (> (Array.length (Viskom.open u)) 0)) (follow! u i)))))))
+  ; With a menu open, the pointer opens the one that it comes on, and closes what came out of its neighbours.
+  (sig follow! (Fn [(Ref Viskom) Int] Unit))
+  (defn follow! [u i]
+    (let [n (node u i) inside (chain u i) deep (Array.length &inside)]
+      (when (and (or (and (= @(Node.kind n) CHOICE) (> deep 0))
+                     (and (= @(Node.kind n) MENU) (= @(Node.kind (node u (Int.max 0 (index-of u @(Array.nth (Viskom.open u) 0))))) MENU)))
+                 (not (open? u @(Node.key n))))
+        (Keep.store! (Viskom.open u) (if (and (is? n POPS) (not (is? n OFF))) (Array.push-back inside @(Node.key n)) inside)))))
+  ; The pointer left the window.
+  (sig away! (Fn [(Ref Viskom)] Unit))
+  (defn away! [u] (when (= @(Viskom.down u) 0) (do (Viskom.set-x! u -1.0) (Viskom.set-y! u -1.0) (Viskom.set-hover! u 0))))
+
+  (def LEFT-BUTTON 1) (def MIDDLE-BUTTON 2) (def RIGHT-BUTTON 3)
+  ; A button went down here, for the `times`th time in a short while.
+  (sig down! (Fn [(Ref Viskom) Float64 Float64 Int Int Int] Unit))
+  (defn down! [u x y button with times]
+    (do (move! u x y) (Viskom.set-ring! u false) (Viskom.set-still! u -1000.0)
+        (raise! u (hit u x y))
+        (let [i (hit u x y) inside (and (>= i 0) (> (Array.length &(chain u i)) 0))]
+          (cond (and (> (Array.length (Viskom.open u)) 0) (not inside)) (close-all! u)
+                (< i 0) (when (= (modal u) 0) (focus! u -1))
+                (= button RIGHT-BUTTON) (menu! u i)
+                (or (/= button LEFT-BUTTON) (is? (node u i) OFF)) ()
+                (let [n (node u i) twice (and (= (mod times 2) 0) (is? n TWICE))]
+                  (do (Viskom.set-down! u @(Node.key n))
+                      (Viskom.set-grip! u NO-GRIP)
+                      (Viskom.set-down-x! u (- x @(Node.x n)))
+                      (Viskom.set-down-y! u (- y @(Node.y n)))
+                      (cond (is? n FOCUS) (focus! u i) (and (= (bit-and @(Node.flags n) (bit-or PRESS HOLD)) 0) (not (in-bar? n x))) (focus! u -1) ())
+                      (cond (in-bar? n x) (bar! u i y)
+                            (is? n TYPES)
+                            (let [at (place-at u i x y)]
+                              (typing! u (cond (= times 2) (Typing.word-at (Viskom.typing u) at)
+                                               (> times 2) (Typing.on @(value-of n))
+                                               (Typing.to (Viskom.typing u) at (/= (bit-and with SHIFT) 0)))))
+                            (= @(Node.kind n) SLIDER) (drag! u i)
+                            (= @(Node.kind n) DRAWN) (tell! u @(Node.id n) @(Node.item n) true (- x @(Node.x n)) (- y @(Node.y n)) [])
+                            (is? n POPS) (pop! u i)
+                            twice (do (Viskom.set-down! u 0) (tell! u @(Node.opens n) @(Node.item n) true 0.0 0.0 []))
+                            ())))))))
+  ; A press in a window that is not in front sends the id of that window.
+  (sig raise! (Fn [(Ref Viskom) Int] Unit))
+  (defn raise! [u i]
+    (when (>= i 0)
+      (let [k @(Node.layer (node u i))]
+        (do (while (and (> k 0) (/= @(Node.kind (node u k)) WINDOW))
+              (set! k (let [n (node u k)]
+                        (if (>= @(Node.near n) 0)
+                          @(Node.layer (node u @(Node.near n)))
+                          (if (> @(Node.up n) 0) @(Node.layer (node u @(Node.up n))) 0)))))
+            (when (> k 0) (let [n (node u k)] (unless (is? n ON) (tell! u @(Node.id n) @(Node.item n) true 0.0 0.0 []))))))))
+  ; The right button: opens the menu of what is there, or of what that is in.
+  (sig menu! (Fn [(Ref Viskom) Int] Unit))
+  (defn menu! [u i]
+    (let [k i]
+      (do (while (and (>= k 0) (Pointer.null? @(Node.menu (node u k)))) (set! k @(Node.up (node u k))))
+          (when (and (>= k 0) (not (is? (node u k) OFF)))
+            (let [n (node u k)]
+              (do (when (and (is? n PRESS) (not (is? n ON))) (press! u k))
+                  (Viskom.set-open-x! u @(Viskom.x u))
+                  (Viskom.set-open-y! u @(Viskom.y u))
+                  (Viskom.set-open-item! u @(Node.item n))
+                  (Keep.store! (Viskom.open u) [(hashed 1 @(Node.menu n) 0)])))))))
+  (sig up! (Fn [(Ref Viskom) Float64 Float64 Int] Unit))
+  (defn up! [u x y button]
+    (do (move! u x y)
+        (when (= button LEFT-BUTTON)
+          (let [i (hit u x y) held (index-of u @(Viskom.down u))]
+            (do (Viskom.set-down! u 0)
+                (cond (or (< i 0) (is? (node u i) OFF)) ()
+                      (and (= i held) (all (is? (node u i) PRESS) (not (is? (node u i) POPS)) (= @(Viskom.grip u) NO-GRIP))) (press! u i)
+                      (all (>= held 0) (is? (node u (Int.max 0 held)) POPS) (/= i held) (= @(Node.kind (node u i)) CHOICE)) (press! u i)
+                      ())
+                (when (and (>= held 0) (and (is? (node u (Int.max 0 held)) HOLD) (not (is? (node u (Int.max 0 held)) TWICE))))
+                  (tell! u @(Node.opens (node u held)) @(Node.item (node u held)) true @(Node.value (node u held)) 0.0 []))
+                (Viskom.set-grip! u NO-GRIP))))))
+  ; The wheel, in points: down is more than 0. What is under the pointer scrolls, or what that is in.
+  (sig wheel! (Fn [(Ref Viskom) Float64] Unit))
+  (defn wheel! [u by]
+    (let [k (hit u @(Viskom.x u) @(Viskom.y u)) going true]
+      (while (and going (>= k 0))
+        (let [n (node u k)]
+          (if (and (is? n SCROLLS) (is? n BAR)) (do (scroll-by! u k by) (set! going false)) (set! k (if (is? n FLOATS) -1 @(Node.up n))))))))
+
+  ; --- the keys ------------------------------------------------------------------------
+
+  ; Can Tab come here? Of a group only the one that is chosen can, or the first one if none is.
+  (sig can-tab? (Fn [(Ref Viskom) Int Int] Bool))
+  (defn can-tab? [u i root]
+    (let [n (node u i) up @(Node.up n)]
+      (cond (or (not (is? n FOCUS)) (is? n OFF)) false
+            (not (and (within? u i root) (not (loose? u i)))) false
+            (or (< up 0) (not (is? (node u (Int.max 0 up)) GROUP))) true
+            (is? n ON) true
+            (let [first -1 chosen false]
+              (do (Viskom.children (Viskom.tree u) up c (let [m (node u c)]
+                                                          (when (and (is? m FOCUS) (not (is? m OFF)))
+                                                            (do (when (< first 0) (set! first c)) (when (is? m ON) (set! chosen true))))))
+                  (and (= first i) (not chosen)))))))
+  ; Gives the keys to the next part, or with -1 to the one before.
+  (sig tab! (Fn [(Ref Viskom) Int] Unit))
+  (defn tab! [u way]
+    (let [n (size u) from (index-of u @(Viskom.focus u))
+          root (let [m (modal u) own (if (< from 0) 0 @(Node.layer (node u from)))] (if (and (= m 0) (= @(Node.kind (node u own)) WINDOW)) own m))
+          i (if (< from 0) (if (> way 0) -1 n) from) k 0 found -1]
+      (do (while (and (< found 0) (< k n))
+            (do (set! i (mod (+ (+ i way) n) n)) (set! k (+ k 1))
+                (when (can-tab? u i root) (set! found i))))
+          (when (>= found 0) (focus! u found)))))
+  ; An arrow in a group: the next one that way gets the keys, and is chosen.
+  (sig arrow! (Fn [(Ref Viskom) Int Int] Bool))
+  (defn arrow! [u i key]
+    (let [up @(Node.up (node u i))]
+      (if (or (< up 0) (not (is? (node u (Int.max 0 up)) GROUP))) false
+        (let [n (node u i) way @(Node.way (node u up)) down (or (= key DOWN-KEY) (= key UP-KEY)) back (or (= key UP-KEY) (= key LEFT-KEY)) best -1
+              near 1.0e9 first -1 last -1
+              x (+ @(Node.x n) (/ @(Node.w n) 2.0)) y (+ @(Node.y n) (/ @(Node.h n) 2.0))]
+          (do (Viskom.children (Viskom.tree u) up c
+                               (let [m (node u c) dx (- (+ @(Node.x m) (/ @(Node.w m) 2.0)) x) dy (- (+ @(Node.y m) (/ @(Node.h m) 2.0)) y)
+                                     ahead (if down (if back (- 0.0 dy) dy) (if back (- 0.0 dx) dx)) aside (abs (if down dx dy))
+                                     far (+ ahead (* 4.0 aside))]
+                                 (when (and (is? m FOCUS) (not (is? m OFF)))
+                                   (do (when (< first 0) (set! first c)) (set! last c)
+                                       (when (all (> ahead 1.0) (< far near) (or (/= way Viskom.FLOW) (or down (< aside 2.0))))
+                                         (do (set! best c) (set! near far)))))))
+              (let [to (cond (= key HOME-KEY) first (= key END-KEY) last best)]
+                (if (or (< to 0) (= to i)) (or (= key HOME-KEY) (= key END-KEY))
+                  (do (focus! u to) (press! u to) true))))))))
+  ; A key while a menu is open.
+  (sig menu-key! (Fn [(Ref Viskom) Int] Unit))
+  (defn menu-key! [u key]
+    (let [top @(Array.nth (Viskom.open u) (- (Array.length (Viskom.open u)) 1)) root -1 h (index-of u @(Viskom.hover u))]
+      (do (for [i 0 (size u)] (when (and (= @(Node.kind (node u i)) POPUP) (= @(Node.item (node u i)) top)) (set! root i)))
+          (if (< root 0) (close-all! u)
+            (let [now (if (and (>= h 0) (= @(Node.layer (node u (Int.max 0 h))) root)) h -1) end @(Node.end (node u root))
+                  can (fn [k]
+                        (all (> k root) (< k end) (= @(Node.kind (node u k)) CHOICE) (not (is? (node u k) OFF)) (= @(Node.layer (node u k)) root)))
+                  go! (fn [from way]
+                        (let [k (+ from way)]
+                          (do (while (and (> k root) (and (< k end) (not (can k)))) (set! k (+ k way)))
+                              (when (can k) (Viskom.set-hover! u (key-at u k))))))
+                  near @(Node.near (node u root)) title (if (>= near 0) near root)]
+              (cond (= key DOWN-KEY) (go! (if (< now 0) root now) 1)
+                    (= key UP-KEY) (go! (if (< now 0) end now) -1)
+                    (= key HOME-KEY) (go! root 1)
+                    (= key END-KEY) (go! end -1)
+                    (= key ESCAPE-KEY)
+                    (do (Keep.store! (Viskom.open u) (chain u title))
+                        (when (> @(Node.layer (node u title)) 0) (Viskom.set-hover! u (key-at u title))))
+                    (and (= key RIGHT-KEY) (and (>= now 0) (is? (node u (Int.max 0 now)) POPS))) (pop! u now)
+                    (and (= key LEFT-KEY) (= @(Node.kind (node u title)) CHOICE))
+                    (do (Keep.store! (Viskom.open u) (chain u title)) (Viskom.set-hover! u (key-at u title)))
+                    (and (or (= key LEFT-KEY) (= key RIGHT-KEY)) (> (Array.length (Viskom.open u)) 0))
+                    (let [bar (index-of u @(Array.nth (Viskom.open u) 0))]
+                      (when (and (>= bar 0) (= @(Node.kind (node u (Int.max 0 bar))) MENU))
+                        (let [k bar up @(Node.up (node u bar)) before -1 after -1]
+                          (do (Viskom.children (Viskom.tree u) up c (when (and (= @(Node.kind (node u c)) MENU) (not (is? (node u c) OFF)))
+                                                                      (do (when (< c k) (set! before c))
+                                                                          (when (and (> c k) (< after 0)) (set! after c)))))
+                              (let [to (if (= key LEFT-KEY) before after)] (when (>= to 0) (Keep.store! (Viskom.open u) [(key-at u to)])))))))
+                    (or (= key ENTER-KEY) (= key SPACE-KEY)) (when (>= now 0) (press! u now))
+                    ()))))))
+  ; Presses the first node with this flag that the keys can reach.
+  (sig press-flag! (Fn [(Ref Viskom) Int] Bool))
+  (defn press-flag! [u flag]
+    (let [root (modal u) found -1]
+      (do (for [i 0 (size u)] (when (all (< found 0) (is? (node u i) flag) (not (is? (node u i) OFF)) (within? u i root)) (set! found i)))
+          (if (< found 0) false (do (press! u found) true)))))
+  ; A key went down, or came again while it is held. False if it does nothing here.
+  (sig key! (Fn [(Ref Viskom) Int Int] Bool))
+  (defn key! [u key with]
+    (let [i (index-of u @(Viskom.focus u)) types (and (>= i 0) (is? (node u (Int.max 0 i)) TYPES))
+          strong (or (/= (bit-and with (bit-or COMMAND CONTROL)) 0) (>= key F1-KEY))
+          short  (fn []
+                   (let [found -1]
+                     (do (when (= (modal u) 0)
+                           (for [k 0 (size u)]
+                             (let [n (node u k)] (when (all (= @(Node.kind n) KEYS) (= @(Node.tone n) key) (= @(Node.icon n) with)) (set! found k)))))
+                         (if (< found 0) false (do (press! u found) true)))))]
+      (do (Viskom.set-still! u -1000.0)
+          (cond (> (Array.length (Viskom.open u)) 0) (do (menu-key! u key) true)
+                (and types (and (not (is? (node u (Int.max 0 i)) OFF)) (edit! u i key with))) (do (Viskom.set-ring! u true) true)
+                (and strong (short)) true
+                (= key TAB-KEY) (do (Viskom.set-ring! u true) (tab! u (if (/= (bit-and with SHIFT) 0) -1 1)) true)
+                (= key ESCAPE-KEY) (press-flag! u ESCAPE)
+                (and (= key ENTER-KEY) (and (>= i 0) (is? (node u (Int.max 0 i)) TWICE)))
+                (do (tell! u @(Node.opens (node u i)) @(Node.item (node u i)) true 0.0 0.0 []) true)
+                (and (= key ENTER-KEY) (and types (not (Pointer.null? @(Node.opens (node u (Int.max 0 i)))))))
+                (do (tell! u @(Node.opens (node u i)) @(Node.item (node u i)) true 0.0 0.0 @(Typing.text (Viskom.typing u))) true)
+                (and (= key ENTER-KEY)
+                     (and (>= i 0) (and (is? (node u (Int.max 0 i)) PRESS) (not (is? (node u (Int.max 0 @(Node.up (node u (Int.max 0 i))))) GROUP)))))
+                (do (press! u i) true)
+                (= key ENTER-KEY) (press-flag! u MAIN)
+                types (short)
+                (and (= key SPACE-KEY) (and (>= i 0) (is? (node u (Int.max 0 i)) PRESS))) (do (Viskom.set-ring! u true) (press! u i) true)
+                (and (>= i 0) (= @(Node.kind (node u (Int.max 0 i))) SLIDER))
+                (let [n (node u i) step (if (> @(Node.step n) 0.0) @(Node.step n) (/ (- @(Node.top-value n) @(Node.low n)) 20.0)) v @(Node.value n)]
+                  (do (Viskom.set-ring! u true)
+                      (cond (or (= key LEFT-KEY) (= key DOWN-KEY)) (do (slide! u i (- v step)) true)
+                            (or (= key RIGHT-KEY) (= key UP-KEY)) (do (slide! u i (+ v step)) true)
+                            (= key HOME-KEY) (do (slide! u i @(Node.low n)) true)
+                            (= key END-KEY) (do (slide! u i @(Node.top-value n)) true)
+                            (short))))
+                (and (>= i 0) (and (all (>= key LEFT-KEY) (<= key END-KEY)) (arrow! u i key))) (do (Viskom.set-ring! u true) true)
+                (short) true
+                (all (>= key UP-KEY) (<= key PAGE-DOWN)) (walk! u i key)
+                false))))
+  ; A key that scrolls what the keys are in, or else the first thing that can.
+  (sig walk! (Fn [(Ref Viskom) Int Int] Bool))
+  (defn walk! [u from key]
+    (let [k from root (modal u)]
+      (do (while (and (>= k 0) (not (is? (node u (Int.max 0 k)) BAR))) (set! k @(Node.up (node u k))))
+          (when (< k 0) (for [i 0 (size u)] (when (all (< k 0) (is? (node u i) BAR) (within? u i root)) (set! k i))))
+          (if (< k 0) false
+            (let [n (node u k) page (* 0.9 @(Node.h n))]
+              (do (cond (= key UP-KEY) (scroll-by! u k -40.0)
+                        (= key DOWN-KEY) (scroll-by! u k 40.0)
+                        (= key PAGE-UP) (scroll-by! u k (- 0.0 page))
+                        (= key PAGE-DOWN) (scroll-by! u k page)
+                        (= key HOME-KEY) (scroll-to! u k 0.0 false) (scroll-to! u k @(Node.long n) false))
+                  true))))))
+
+  ; --- a picture is whole ----------------------------------------------------------------
+
+  ; Gives what scrolls its place from the last time.
+  (sig restore! (Fn [(Ref Viskom)] Unit))
+  (defn restore! [u]
+    (for [i 0 (size u)]
+      (let [n (node u i)]
+        (when (or (is? n SCROLLS) (is? n TYPES))
+          (let [m (remembered! u @(Node.key n))]
+            (do (Node.set-slid! n @(Memory.slid m)) (when (is? n SCROLLS) (Viskom.flag! n BAR @(Memory.bar m)))))))))
+  ; Scrolls what node i is in, so that this part of it can be seen: from `top`, `high` high, from the top of the node.
+  (sig show-rect! (Fn [(Ref Viskom) Int Float64 Float64] Unit))
+  (defn show-rect! [u i top high]
+    (let [k @(Node.up (node u i)) y (+ top @(Node.y (node u i)))]
+      (while (>= k 0)
+        (let [n (node u k)]
+          (do (when (is? n BAR)
+                (let [from (+ 2.0 @(Node.y n)) to (- (+ @(Node.y n) @(Node.h n)) 2.0)]
+                  (cond (< y from) (scroll-to! u k (- @(Node.slid n) (- from y)) false)
+                        (> (+ y high) to) (scroll-to! u k (+ @(Node.slid n) (min (- (+ y high) to) (- y from))) false)
+                        ())))
+              (set! k (if (is? n FLOATS) -1 @(Node.up n))))))))
+  ; After a key or a change: what has the keys comes in sight, with the caret in it.
+  (sig shown! (Fn [(Ref Viskom)] Unit))
+  (defn shown! [u]
+    (let [i (index-of u @(Viskom.focus u))]
+      (when (and @(Viskom.moved u) (>= i 0))
+        (let [n (node u i)]
+          (do (Viskom.set-moved! u false)
+              (if (not (is? n TYPES)) (show-rect! u i 0.0 @(Node.h n))
+                (let [p (caret-place u i @(Typing.caret (Viskom.typing u))) x @(Array.nth &p 0)]
+                  (if (= @(Node.kind n) WRITING) (show-rect! u i @(Array.nth &p 1) @(Node.lead n))
+                    (let [m (remembered! u @(Node.key n)) from @(Node.left n) to (- @(Node.w n) (+ 1.0 @(Node.right n)))
+                          all-wide (+ 1.0 @(Array.nth &(caret-place u i (Array.length (value-of n))) 0))
+                          s @(Memory.slid m) s1 (cond (< (- x s) from) (- x from) (> (- x s) to) (- x to) s)
+                          place (clamp s1 0.0 (max 0.0 (- all-wide to)))]
+                      (do (Memory.set-slid! m place) (Memory.set-to! m place) (Node.set-slid! n place)))))))))))
+  ; The words that come up where the pointer stands still.
+  (sig tip! (Fn [(Ref Viskom)] Unit))
+  (defn tip! [u]
+    (let [i (index-of u @(Viskom.hover u))]
+      (when (all (>= i 0) (>= @(Viskom.still u) TIP-AFTER) (= @(Viskom.down u) 0) (= (Array.length (Viskom.open u)) 0))
+        (let [words @(Node.tip (node u i))]
+          (when (> (Array.length &words) 0)
+            (let [n (add! u TIP)]
+              (do (Keep.store! (Node.text n) words)
+                  (Node.set-flags! n (bit-or FLOATS (bit-or LOOSE WRAPS)))
+                  (Node.set-side! n POINT)
+                  (Node.set-rank! n TIP-RANK)
+                  (Node.set-px! n @(Viskom.x u))
+                  (Node.set-py! n (+ 20.0 @(Viskom.y u)))
+                  (Node.set-layer! n @(Viskom.last u))
+                  (Node.set-most-w! n 300.0)
+                  (Node.set-left! n 6.0)
+                  (Node.set-right! n 6.0)
+                  (Node.set-top! n 3.0)
+                  (Node.set-bottom! n 3.0))))))))
+  (def TIP-AFTER 0.6)
+
+  ; The picture is whole: gives everything its place, and the keys to who should have them.
+  (sig finish! (Fn [(Ref Viskom)] Unit))
+  (defn finish! [u]
+    (do (tip! u) (leave! u)
+        (for [i 0 (size u)]
+          (when (is? (node u i) FLOATS)
+            (let [end @(Node.end (node u i)) from @(Node.layer (node u i))]
+              (for [k i end] (when (= @(Node.layer (node u k)) from) (Node.set-layer! (node u k) i))))))
+        (let [root (modal u) i (index-of u @(Viskom.focus u)) first -1]
+          (do (when (or (< i 0) (not (within? u i root)))
+                (let [back (index-of u @(Viskom.before u))]
+                  (if (and (>= back 0) (within? u back root)) (do (focus! u back) (Viskom.set-before! u 0))
+                    (do (when (and (>= i 0) (/= root 0)) (Viskom.set-before! u @(Viskom.focus u)))
+                        (focus! u -1)
+                        (when (/= root 0) (for [k root @(Node.end (node u root))] (when (and (< first 0) (can-tab? u k root)) (set! first k))))))))
+              (for [k 0 (size u)]
+                (let [n (node u k)]
+                  (when (is? n FIRST) (do (when (< (memory-of u @(Node.key n)) 0) (set! first k)) (remembered! u @(Node.key n)) ()))))
+              (when (>= first 0) (focus! u first))))
+        (let [i (index-of u @(Viskom.focus u))]
+          (when (and (>= i 0) (is? (node u (Int.max 0 i)) TYPES))
+            (let [v (value-of (node u i)) t (Viskom.typing u)]
+              (unless (String.= v (Typing.text t)) (typing! u (let [n (Array.length v) k (Int.min n @(Typing.caret t))] (Typing.init @v k k)))))))
+        (restore! u)
+        (let [k 0] (while (and (< k 3) (Viskom.lay! (Viskom.tree u))) (set! k (+ k 1))))
+        (for [i 0 (size u)]
+          (let [n (node u i)]
+            (when (is? n SCROLLS)
+              (let [m (remembered! u @(Node.key n)) most (max 0.0 (- @(Node.long n) @(Node.h n)))]
+                (do (Memory.set-bar! m (is? n BAR)) (Memory.set-slid! m @(Node.slid n)) (when (> @(Memory.to m) most) (Memory.set-to! m most)))))))
+        (shown! u)
+        (Keep.store! (Viskom.memory u) (Array.filter (Viskom.memory u) (fn [m] @(Memory.seen m))))
+        (Keep.store! (Viskom.open u) (Array.filter (Viskom.open u) (fn [k]
+                                                                     (let [there false]
+                                                                       (do (for [i 0 (size u)]
+                                                                             (when (and (= @(Node.kind (node u i)) POPUP)
+                                                                                        (= @(Node.item (node u i)) @k))
+                                                                               (set! there true)))
+                                                                           there)))))))
+
+  ; What the pointer should look like here.
+  (def ARROW 0) (def TEXT-BAR 1) (def HAND 2) (def SIDES 3) (def UP-DOWN 4) (def FALLS 5) (def RISES 6)
+  (sig cursor (Fn [(Ref Viskom)] Int))
+  (defn cursor [u]
+    (let [i (index-of u (if (= @(Viskom.down u) 0) @(Viskom.hover u) @(Viskom.down u)))]
+      (if (< i 0) ARROW
+        (let [n (node u i) k @(Node.kind n)]
+          (cond (is? n OFF) ARROW
+                (is? n TYPES) TEXT-BAR
+                (= k LINK) HAND
+                (= k SPLIT) (if (< @(Node.w n) @(Node.h n)) SIDES UP-DOWN)
+                (= k GRIP) (let [t @(Node.tone n)] (cond (or (= t 1) (= t 2)) SIDES (or (= t 4) (= t 8)) UP-DOWN (or (= t 5) (= t 10)) FALLS RISES))
+                ARROW)))))
+
+  ; --- time ---------------------------------------------------------------------------------
+
+  (sig caret-on? (Fn [(Ref Viskom)] Bool))
+  (defn caret-on? [u] (= (mod (cast Int (floor (* 2.0 (- @(Viskom.time u) @(Viskom.blink u))))) 2) 0))
+  ; Some seconds went by. True if there is something else to see now.
+  (sig step! (Fn [(Ref Viskom) Float64] Bool))
+  (defn step! [u seconds]
+    (let [types (let [i (index-of u @(Viskom.focus u))] (and (>= i 0) (is? (node u (Int.max 0 i)) TYPES))) was (caret-on? u) still @(Viskom.still u)
+          moving (Motion.step! (Viskom.springs u) seconds)]
+      (do (Viskom.set-time! u (+ @(Viskom.time u) seconds)) (Viskom.set-still! u (+ still seconds))
+          (foreach [m (Viskom.memory u)]
+            (let [far (- @(Memory.to m) @(Memory.slid m))]
+              (when (/= far 0.0)
+                (do (set! moving true)
+                    (Memory.set-slid! m (if (< (abs far) 0.75) @(Memory.to m) (+ @(Memory.slid m) (* far (min 1.0 (* seconds 20.0))))))))))
+          (any moving (and types (/= was (caret-on? u))) (and (< still TIP-AFTER) (>= @(Viskom.still u) TIP-AFTER)) (busy? u)))))
+  (sig busy? (Fn [(Ref Viskom)] Bool))
+  (defn busy? [u] (Array.any (Tree.nodes (Viskom.tree u)) (fn [n] (is? n BUSY))))
+  ; How many seconds nothing will change by itself: -1 for as long as nobody does anything.
+  (sig rest (Fn [(Ref Viskom)] Float64))
+  (defn rest [u]
+    (let [i      (index-of u @(Viskom.focus u))
+          moving (any (Array.any (Viskom.springs u) (fn [s] (not (Motion.still? s))))
+                      (Array.any (Viskom.memory u) (fn [m] (/= @(Memory.to m) @(Memory.slid m)))) (busy? u))
+          tip    (let [h (index-of u @(Viskom.hover u))]
+                   (and (>= h 0)
+                        (and (> (Array.length (Node.tip (node u (Int.max 0 h)))) 0)
+                             (and (< @(Viskom.still u) TIP-AFTER) (> @(Viskom.still u) -1.0)))))]
+      (cond moving 0.0 tip (max 0.01 (- TIP-AFTER @(Viskom.still u)))
+            (and (>= i 0) (is? (node u (Int.max 0 i)) TYPES))
+            (let [t (* 2.0 (- @(Viskom.time u) @(Viskom.blink u)))] (/ (+ 0.01 (- (+ 1.0 (floor t)) t)) 2.0))
+            -1.0))))

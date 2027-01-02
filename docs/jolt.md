@@ -1,7 +1,7 @@
 # Jolt
 
 Drop a ball on a floor and print where it comes to rest. [Jolt](https://github.com/jrouwe/JoltPhysics) works out
-how things move and hit each other. It draws nothing: use [Raylib](raylib.md) or [Filament](filament.md) for that.
+how things move and hit each other. It draws nothing: use [the lantern](lantern.md) for that.
 
 ## Build once
 

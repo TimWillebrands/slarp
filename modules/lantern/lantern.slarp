@@ -1,0 +1,546 @@
+; The lantern: renders the scene, frame by frame. `draw!` sets up a frame and
+; `record-passes!` has its passes in order; what each pass does is at the head of its shader
+; in shaders/.
+(include "basis.slarp")
+(include "device.slarp")
+(include "blocks.slarp")
+(include "scene.slarp")
+(include "particles.slarp")
+(include "flat.slarp")
+(include "shadow-maps.slarp")
+(include "noise.slarp")
+(include "shaders/all.slarp")
+
+(defmodule Lantern
+  (use Basis)
+  (private see-camera! see-sun-map! visibility-pipelines draw-visibility! sun-pipeline sun-maps-due draw-sun-maps! prepare-shadow-maps! place-sun-map!
+           sun-map-width real create-render-textures! set-camera! halton create-output-textures! destroy-textures! pipeline-for pass! pass-indirect!
+           screen-pass! timed! done! zeroed pipelines pipeline-count draw! record-passes!)
+
+  ; `constants` is the address of the frame constants as they are filled in: `draw!` copies
+  ; them to the ring buffer. What carries over from one frame to the next stays there.
+  (deftype State [scene Scene.State particles Particles.System constants Int
+                  render-width Int render-height Int output-width Int output-height Int
+                  frame-index           Int           ; frames rendered so far
+                  history-frames        Int              ; frames since the history was last reset
+                  output-history-frames Int                 ; the same for what does not depend on the render size
+                  irradiance-cache Device.Buffer light-grid Device.Buffer
+                  bounce-cache    Device.Buffer                ; the indirect light of the cells, once it is chosen
+                  render-textures (Ptr Numbers.List)        ; the textures at the render size
+                  output-textures (Ptr Numbers.List)])    ; the textures at the output size, the fog and the sky map
+
+  (def CACHE-SIZE 524288)                    ; cells in the irradiance cache: a power of two
+  ; The light grid around the camera, in cells of 4 metres; also in shaders/lighting.slarp.
+  (def LIGHT-GRID-WIDTH  48)
+  (def LIGHT-GRID-HEIGHT 16)
+  (def PROBE-TILE        16)                 ; pixels per screen probe, along each axis
+  (def ADAPTIVE-ARGS     64)                    ; the offset in the header of the cache of the indirect arguments for the adaptive probes: first for tracing, then for filtering
+  (def SKY-MAP-SIZE      256)
+  (def REFERENCE-VIEW    32)                     ; added to `debug_view`: see shaders/reference.slarp
+  (def GROUND-MAP-SIZE   256)                     ; as in shaders/fog.slarp
+  ; The shadow maps of the sun: how many, their pixels along a side, and the metres from their front to their back;
+  ; also in shaders/shadow-maps.slarp.
+  (def SUN-MAPS 3) (def SUN-MAP-SIZE 1536)
+  (def LIGHT-MAP-SIZE 128) (def LIGHT-MAPS-ACROSS 8)
+  ; The size of the froxel grid of the fog: a multiple of 16 by 2 by 8. `coarse-fog!` makes it
+  ; smaller for who chose that.
+  (def fog-width 160) (def fog-height 90) (def fog-depth 96)
+
+  (defn zeroed [size] (let [p (buffer Byte size)] (do (Vk.memset p 0i32 size) (Pointer.address p))))
+  (sig real (Fn [Int Int] Float64))
+  (defn real [at i] (cast Float64 (Pointer.get (Pointer.at Float32 at) i)))
+
+  (sig make (Fn [] State))
+  (defn make []
+    (State.init (Scene.make) (Particles.make) (zeroed Blocks.Frame.size) 0 0 0 0 0 0 0 (Device.nothing) (Device.nothing) (Device.nothing)
+                (Numbers.make 64) (Numbers.make 64)))
+
+  ; --- textures ---------------------------------------------------------------
+
+  ; Reads a field of the frame constants, and creates a texture under its name.
+  (defmacro frame-field [l field] `(Device.number (+ @(State.constants %l) (Blocks.Frame.offset %field))))
+  (defmacro new-texture! [l textures field w h d format use]
+    `(let [n (Device.create-texture! %w %h %d 1 %format %use)]
+       (do (Blocks.Frame.put! @(State.constants %l) %field n) (Numbers.push! %textures (cast Float64 n)))))
+  (defmacro swap-history! [l a b]
+    `(let [x (frame-field %l %a) y (frame-field %l %b)]
+       (do (Blocks.Frame.put! @(State.constants %l) %a y) (Blocks.Frame.put! @(State.constants %l) %b x))))
+  ; A history pair: the texture of this frame and the one of the previous frame, which
+  ; `swap-history!` exchanges.
+  (defmacro new-history-pair! [l textures a b w h d format]
+    `(do (new-texture! %l %textures %a %w %h %d %format Device.STORAGE) (new-texture! %l %textures %b %w %h %d %format Device.STORAGE)))
+  (sig destroy-textures! (Fn [(Ptr Numbers.List)] Unit))
+  (defn destroy-textures! [textures]
+    (do (for [i 0 (Numbers.length textures)] (Device.destroy-texture! (cast Int (Numbers.at textures i)))) (Numbers.clear! textures)))
+
+  ; Creates the textures at the render size.
+  (sig create-render-textures! (Fn [(Ref State) Int Int] Unit))
+  (defn create-render-textures! [l w h]
+    (let [frame @(State.constants l) textures @(State.render-textures l)
+          pw (/ (+ w (- PROBE-TILE 1)) PROBE-TILE) ph (/ (+ h (- PROBE-TILE 1)) PROBE-TILE)
+          half Vk.FORMAT_R16G16B16A16_SFLOAT]
+      (do (Device.wait-idle!)
+          (destroy-textures! textures)
+          (when (Device.rasterises?)
+            (do (new-texture! l textures visibility w h 1 Vk.FORMAT_R32G32_UINT Device.TARGET)
+                (new-texture! l textures visibility_depth w h 1 Vk.FORMAT_D32_SFLOAT Device.DEPTH)))
+          (new-texture! l textures albedo w h 1 Vk.FORMAT_R8G8B8A8_UNORM Device.STORAGE)
+          (new-texture! l textures material_params w h 1 Vk.FORMAT_R8G8B8A8_UNORM Device.STORAGE)
+          (new-texture! l textures emission w h 1 half Device.STORAGE)
+          (new-texture! l textures motion_vectors w h 1 Vk.FORMAT_R16G16_SFLOAT Device.STORAGE)
+          (new-history-pair! l textures normals prev_normals w h 1 Vk.FORMAT_R16G16B16A16_SNORM)
+          (new-history-pair! l textures depth prev_depth w h 1 Vk.FORMAT_R32_SFLOAT)
+          (new-texture! l textures direct_diffuse w h 1 half Device.STORAGE)
+          (new-texture! l textures direct_specular w h 1 half Device.STORAGE)
+          (new-texture! l textures shadow_raw w h 1 half Device.STORAGE)
+          (new-history-pair! l textures shadow prev_shadow w h 1 half)
+          (new-history-pair! l textures shadow_moments prev_shadow_moments w h 1 half)
+          (new-texture! l textures shadow_temp_a w h 1 half Device.STORAGE)
+          (new-texture! l textures shadow_temp_b w h 1 half Device.STORAGE)
+          ; the uniform probes, and as much space again for the adaptive ones: see
+          ; shaders/probes.slarp
+          (new-texture! l textures probe_radiance (* pw 8) (* ph 16) 1 half Device.STORAGE)
+          (new-texture! l textures probe_positions pw (* ph 2) 1 Vk.FORMAT_R32G32B32A32_SFLOAT Device.STORAGE)
+          (new-texture! l textures probe_irradiance (* pw 4) (* ph 2) 1 half Device.STORAGE)
+          (new-texture! l textures adaptive_probe_ranges pw ph 1 Vk.FORMAT_R32_SFLOAT Device.STORAGE)
+          (new-history-pair! l textures indirect prev_indirect w h 1 half)
+          (new-texture! l textures reflection_raw w h 1 half Device.STORAGE)
+          (new-history-pair! l textures reflection prev_reflection w h 1 half)
+          (new-texture! l textures scene_colour w h 1 half Device.STORAGE)
+          (Blocks.Frame.put! frame render_size w h)
+          (Blocks.Frame.put! frame probe_tile_size PROBE-TILE)
+          (State.set-render-width! l w) (State.set-render-height! l h)
+          (State.set-history-frames! l 0)
+          (Device.flush-immediate!))))
+  ; Creates the textures at the output size, with the fog and the sky map, which have a size
+  ; of their own. While these stay, the render size may change and hardly anybody sees it:
+  ; `taa_history` keeps the accumulated image.
+  (sig create-output-textures! (Fn [(Ref State) Int Int] Unit))
+  (defn create-output-textures! [l output-width output-height]
+    (let [frame @(State.constants l) textures @(State.output-textures l) half Vk.FORMAT_R16G16B16A16_SFLOAT]
+      (do (Device.wait-idle!)
+          (destroy-textures! textures)
+          (new-history-pair! l textures taa_output taa_history output-width output-height 1 half)
+          (new-texture! l textures bloom (/ (+ output-width 1) 2) (+ output-height 16) 1 half Device.STORAGE)
+          (new-history-pair! l textures sketch prev_sketch output-width output-height 1 Vk.FORMAT_R8G8B8A8_UNORM)
+          (new-texture! l textures wash (/ (+ output-width 1) 2) (/ (+ output-height 1) 2) 1 Vk.FORMAT_R8G8B8A8_UNORM Device.STORAGE)
+          (new-texture! l textures final_image output-width output-height 1 Vk.FORMAT_R8G8B8A8_UNORM Device.STORAGE)
+          (new-history-pair! l textures fog_scattering prev_fog_scattering fog-width fog-height fog-depth half)
+          (new-history-pair! l textures fog_indirect prev_fog_indirect (/ fog-width 2) (/ fog-height 2) (/ fog-depth 2) half)
+          (new-texture! l textures fog_integrated fog-width fog-height fog-depth half Device.STORAGE)
+          (new-texture! l textures fog_ground GROUND-MAP-SIZE GROUND-MAP-SIZE 1 half Device.STORAGE)
+          (new-texture! l textures fog_reach fog-width fog-height 1 Vk.FORMAT_R32_SFLOAT Device.STORAGE)
+          (new-texture! l textures sky_map SKY-MAP-SIZE SKY-MAP-SIZE 1 half Device.STORAGE)
+          (Blocks.Frame.put! frame output_size output-width output-height)
+          (Blocks.Frame.put! frame fog_size fog-width fog-height fog-depth)
+          (Blocks.Frame.put! frame fog_indirect_size (/ fog-width 2) (/ fog-height 2) (/ fog-depth 2))
+          (State.set-output-width! l output-width) (State.set-output-height! l output-height)
+          (State.set-output-history-frames! l 0)
+          (Device.flush-immediate!))))
+
+  ; The painting that the picture is, as somebody told it last: the address of a block Painting, or 0 before the first.
+  (def painting 0) (def painted-before false)
+  (sig painted? (Fn [] Bool))
+  (defn painted? [] (and (/= painting 0) (> (real (+ painting (Blocks.Painting.offset share)) 0) 0.0)))
+  (sig paint! (Fn [(Ref (Array Int))] Int))
+  (defn paint! [blobs]
+    (do (when (= painting 0) (set! painting (zeroed Blocks.Painting.size)))
+        (if (= (Array.length blobs) 0) (do (Blocks.Painting.put! painting share 0.0) ())
+          (do (Device.memcpy (Pointer.at Byte painting) (Pointer.at Byte @(Array.nth blobs 0)) (Int.min Blocks.Painting.size @(Array.nth blobs 1)))
+              ()))
+        0))
+
+  ; Takes the coarse grid or the fine one. Gives whether that is another than before.
+  (sig coarse-fog! (Fn [Bool] Bool))
+  (defn coarse-fog! [coarse]
+    (let [before fog-width]
+      (do (if coarse
+            (do (set! fog-width 112) (set! fog-height 64) (set! fog-depth 64))
+            (do (set! fog-width 160) (set! fog-height 90) (set! fog-depth 96)))
+          (/= before fog-width))))
+
+  ; --- opening ----------------------------------------------------------------
+
+  (sig open! (Fn [(Ref State) (Ptr Byte)] Bool))
+  (defn open! [l gpu-name]
+    (if (not (do (set! Device.shaders-at (Pointer.address (Pointer.of Shaders.code)))
+                 (set! Device.ahead-at   (Pointer.address (Pointer.of Shaders.put-ahead!)))
+                 (Device.open! gpu-name)))
+      false
+      (let [noise (Noise.pixels) n (Device.create-texture! Noise.SIZE Noise.SIZE 1 1 Vk.FORMAT_R8G8B8A8_UNORM Device.SAMPLED)]
+        (do (Device.upload-texture! n (Array.unsafe-raw &noise) (Array.length &noise))
+            (Blocks.Frame.put! @(State.constants l) blue_noise n)
+            ; the cache: a header with indirect arguments, and for each cell a key, the
+            ; frame it was last used, its irradiance and its sample point; then the update
+            ; list
+            (State.set-irradiance-cache! l (Device.create-buffer! (+ 256 (* CACHE-SIZE 48)) Device.GPU-ONLY))
+            (State.set-light-grid! l (Device.create-buffer! (* 128 (* LIGHT-GRID-WIDTH (* LIGHT-GRID-HEIGHT LIGHT-GRID-WIDTH))) Device.GPU-ONLY))
+            (Device.clear-buffer! (State.irradiance-cache l))
+            (Particles.reset! (State.scene l) (State.particles l))
+            true))))
+
+  ; --- a frame ----------------------------------------------------------------
+
+  (sig halton (Fn [Int Int] Float64))
+  (defn halton [i base]
+    (let [n i share 1.0 total 0.0]
+      (do (while (> n 0)
+            (do (set! share (/ share (cast Float64 base))) (set! total (+ total (* share (cast Float64 (mod n base))))) (set! n (/ n base))))
+          total)))
+
+  ; Sets the camera from 15 floats: its position, its right, up and forward axes, the
+  ; vertical field of view in degrees, the time and the time since the last frame.
+  (sig set-camera! (Fn [(Ref State) Int] Unit))
+  (defn set-camera! [l from]
+    (let [constants @(State.constants l) n @(State.frame-index l) tan-half-fov (Basis.tan (Basis.radians (* 0.5 (real from 12))))
+          tan-half-width (* tan-half-fov (/ (cast Float64 @(State.render-width l)) (cast Float64 @(State.render-height l))))
+          v              (fn [i] (Vec.init (real from i) (real from (+ i 1)) (real from (+ i 2))))
+          position (v 0) right (v 3) up (v 6) forward (v 9) r (times &right tan-half-width) u (times &up tan-half-fov)
+          keep-previous (fn [to at size] (do (Device.memcpy (Pointer.at Byte (+ constants to)) (Pointer.at Byte (+ constants at)) size) ()))]
+      (do (keep-previous (Blocks.Frame.offset prev_view_proj) (Blocks.Frame.offset view_proj) 64)
+          (keep-previous (Blocks.Frame.offset prev_camera_pos) (Blocks.Frame.offset camera_pos) 48)
+          (keep-previous (Blocks.Frame.offset prev_jitter) (Blocks.Frame.offset jitter) 8)
+          (Blocks.Frame.put! constants camera_pos @(Vec.x &position) @(Vec.y &position) @(Vec.z &position))
+          (Blocks.Frame.put! constants camera_right @(Vec.x &r) @(Vec.y &r) @(Vec.z &r))
+          (Blocks.Frame.put! constants camera_up @(Vec.x &u) @(Vec.y &u) @(Vec.z &u))
+          (Blocks.Frame.put! constants camera_forward @(Vec.x &forward) @(Vec.y &forward) @(Vec.z &forward))
+          ; the view-projection matrix: x and y, no depth, and the view depth as w
+          (let [cr (/ 1.0 tan-half-width) cu (/ 1.0 tan-half-fov)]
+            (Blocks.Frame.put! constants view_proj
+                               (* cr @(Vec.x &right)) (* cu @(Vec.x &up)) 0.0 @(Vec.x &forward)
+                               (* cr @(Vec.y &right)) (* cu @(Vec.y &up)) 0.0 @(Vec.y &forward)
+                               (* cr @(Vec.z &right)) (* cu @(Vec.z &up)) 0.0 @(Vec.z &forward)
+                               (- 0.0 (* cr (dot &right &position))) (- 0.0 (* cu (dot &up &position))) 0.0 (- 0.0 (dot &forward &position))))
+          (Blocks.Frame.put! constants pixel_angle (/ (* 2.0 tan-half-fov) (cast Float64 @(State.render-height l))))
+          (Blocks.Frame.put! constants detail_angle (/ tan-half-fov (cast Float64 (Int.max @(State.render-height l) @(State.output-height l)))))
+          (Blocks.Frame.put! constants time (real from 13)) (Blocks.Frame.put! constants delta_time (real from 14))
+          (let [sample (+ 1 (mod n 32))] (Blocks.Frame.put! constants jitter (- (halton sample 2) 0.5) (- (halton sample 3) 0.5)))
+          (when (= @(State.output-history-frames l) 0)
+            (do (keep-previous (Blocks.Frame.offset prev_view_proj) (Blocks.Frame.offset view_proj) 64)
+                (keep-previous (Blocks.Frame.offset prev_camera_pos) (Blocks.Frame.offset camera_pos) 48)))
+          (let [cell 4.0 corner (fn [x cells] (* cell (- (Basis.floor (/ x cell)) (/ cells 2.0))))]
+            (Blocks.Frame.put! constants light_grid_origin (corner @(Vec.x &position) (cast Float64 LIGHT-GRID-WIDTH))
+                               (corner @(Vec.y &position) (cast Float64 LIGHT-GRID-HEIGHT))
+                               (corner @(Vec.z &position) (cast Float64 LIGHT-GRID-WIDTH))))
+          (let [hour @(Scene.State.hour (State.scene l)) at (fn [o] (real (+ hour o) 0))
+                height (Basis.radians (at (Blocks.Hour.offset sun_height))) side (Basis.radians (at (Blocks.Hour.offset sun_direction)))]
+            (Blocks.Frame.put! constants sun_dir (* (cos height) (sin side)) (sin height) (* (cos height) (cos side)))))))
+
+  ; The passes between two calls of `done!` run at the same time, so none of them may need what
+  ; another of them writes. That fills the GPU: near its end a pass waits for its longest
+  ; rays, and the next can use what is idle by then. `done!` puts a barrier and a timestamp behind them. Only when
+  ; every pass is timed (`Device.time-passes`) they wait for each other, or the times would mean
+  ; nothing.
+  (sig timed! (Fn [Int (Ptr Byte)] Unit))
+  (defn timed! [c name] (when Device.time-passes (do (Device.barrier! c) (Device.write-timestamp! c name))))
+  (sig done! (Fn [Int (Ptr Byte)] Unit))
+  (defn done! [c name] (unless Device.time-passes (do (Device.barrier! c) (Device.write-timestamp! c name))))
+  ; Dispatches a pass over x by y by z workgroups. A pipeline is created when it is first used,
+  ; and kept.
+  (def pipelines (static Int 128)) (def pipeline-count 0)
+  (sig pipeline-for (Fn [(Ptr Byte)] Int))
+  (defn pipeline-for [name]
+    (let [i 0]
+      (do (while (and (< i pipeline-count) (/= (Pointer.get pipelines (* 2 i)) (Pointer.address name))) (set! i (+ i 1)))
+          (when (= i pipeline-count)
+            (do (Pointer.set! pipelines (* 2 i) (Pointer.address name)) (Pointer.set! pipelines (+ 1 (* 2 i)) (Device.create-pipeline! name))
+                (set! pipeline-count (+ i 1))))
+          (Pointer.get pipelines (+ 1 (* 2 i))))))
+  (sig pass! (Fn [Int (Ptr Byte) (Ref Device.PushConstants) Int Int Int] Unit))
+  (defn pass! [c name push x y z]
+    (do (Device.dispatch! c (pipeline-for name) push x y z) (timed! c name)))
+  ; The same with the workgroup counts from a buffer (indirect dispatch).
+  (sig pass-indirect! (Fn [Int (Ptr Byte) (Ref Device.PushConstants) (Ref Device.Buffer) Int] Unit))
+  (defn pass-indirect! [c name push args at]
+    (do (Device.dispatch-indirect! c (pipeline-for name) push args at) (timed! c name)))
+  ; The same over a texture of w by h, in workgroups of 8 by 8.
+  (sig screen-pass! (Fn [Int (Ptr Byte) (Ref Device.PushConstants) Int Int] Unit))
+  (defn screen-pass! [c name push w h] (pass! c name push (/ (+ w 7) 8) (/ (+ h 7) 8) 1))
+
+  ; --- shadow maps --------------------------------------------------------------
+
+  ; Which maps of the sun have to be drawn in this frame, a bit for each. The narrowest is new
+  ; in every frame, the next in every other and the widest in one of four, unless the sun itself
+  ; moved.
+  (def sun-maps-due 0)
+  ; Half the width of a map in metres.
+  (defn sun-map-width [i] (cond (= i 0) 12.0 (= i 1) 48.0 192.0))
+  ; Lays map `i` around the camera, mostly ahead of it. It moves in steps of whole texels, or the
+  ; edges of the shadows would shiver.
+  (sig place-sun-map! (Fn [Int Int Vec Vec Vec Vec Vec] Unit))
+  (defn place-sun-map! [constants i position forward right up sun]
+    (let [half (sun-map-width i) texel (/ (* 2.0 half) (cast Float64 SUN-MAP-SIZE)) at (plus &position &(times &forward (* 0.6 half)))
+          snapped (fn [x] (* texel (Basis.floor (/ x texel)))) x (snapped (dot &at &right)) y (snapped (dot &at &up)) z (dot &position &sun)]
+      (cond (= i 0) (Blocks.Frame.put! constants sun_place0 x y z half)
+            (= i 1) (Blocks.Frame.put! constants sun_place1 x y z half)
+            (Blocks.Frame.put! constants sun_place2 x y z half))))
+  ; Creates the maps on first use, decides what to trace and draw in this frame, and gives the
+  ; lights their maps. This is before the lights are uploaded.
+  (sig prepare-shadow-maps! (Fn [(Ref State) Int] Unit))
+  (defn prepare-shadow-maps! [l camera]
+    (let [constants @(State.constants l) s (State.scene l) n @(State.frame-index l)
+          at   (fn [field] (Vec.init (real (+ constants field) 0) (real (+ constants field) 1) (real (+ constants field) 2)))
+          new? (= (frame-field l light_maps) 0)]
+      (do (when new?
+            (let [textures (Numbers.make 8)]
+              (do (new-texture! l textures light_maps (* LIGHT-MAPS-ACROSS LIGHT-MAP-SIZE) (* (/ ShadowMaps.MAPS LIGHT-MAPS-ACROSS) LIGHT-MAP-SIZE) 1
+                                Vk.FORMAT_R16_SFLOAT Device.STORAGE)
+                  (new-texture! l textures sun_map0 SUN-MAP-SIZE SUN-MAP-SIZE 1 Vk.FORMAT_D32_SFLOAT Device.DEPTH)
+                  (new-texture! l textures sun_map1 SUN-MAP-SIZE SUN-MAP-SIZE 1 Vk.FORMAT_D32_SFLOAT Device.DEPTH)
+                  (new-texture! l textures sun_map2 SUN-MAP-SIZE SUN-MAP-SIZE 1 Vk.FORMAT_D32_SFLOAT Device.DEPTH)
+                  (Numbers.free textures)          ; they stay for good
+                  (Device.flush-immediate!))))
+          (when (or new? (= @(State.output-history-frames l) 0)) (ShadowMaps.reset!))
+          (ShadowMaps.update! @(Arrays.GpuArray.data (Scene.State.lights s)) @(Arrays.GpuArray.count (Scene.State.lights s)) camera n)
+          (Arrays.GpuArray.set-dirty! (Scene.State.lights s) true)
+          (let [sun (at (Blocks.Frame.offset sun_dir)) old-right (at (Blocks.Frame.offset sun_right))
+                turn (cross &sun &(Vec.init 0.0 (if (> @(Vec.y &sun) 0.999) 0.0 1.0) (if (> @(Vec.y &sun) 0.999) 1.0 0.0)))
+                right (times &turn (/ 1.0 (sqrt (dot &turn &turn)))) up (cross &right &sun) old-up (at (Blocks.Frame.offset sun_up))
+                stays (and (> (dot &right &old-right) 0.9999999) (> (dot &up &old-up) 0.9999999))]
+            (do (set! sun-maps-due (cond (or new? (or (not stays) (= @(State.output-history-frames l) 0))) 7 (= (mod n 2) 0) 3 (= (mod n 4) 1) 5 1))
+                (Blocks.Frame.put! constants sun_right @(Vec.x &right) @(Vec.y &right) @(Vec.z &right))
+                (Blocks.Frame.put! constants sun_up @(Vec.x &up) @(Vec.y &up) @(Vec.z &up))
+                (for [i 0 SUN-MAPS]
+                  (when (/= (bit-and sun-maps-due (bit-shift-left 1 i)) 0)
+                    (place-sun-map! constants i (at (Blocks.Frame.offset camera_pos)) (at (Blocks.Frame.offset camera_forward)) right up sun))))))))
+  (sig see-sun-map! (Fn [(Ref State) Int] Unit))
+  (defn see-sun-map! [l i]
+    (let [constants @(State.constants l) at (fn [o] (Vec.init (real (+ constants o) 0) (real (+ constants o) 1) (real (+ constants o) 2)))
+          place (at (cond (= i 0) (Blocks.Frame.offset sun_place0) (= i 1) (Blocks.Frame.offset sun_place1) (Blocks.Frame.offset sun_place2)))
+          right (at (Blocks.Frame.offset sun_right)) up (at (Blocks.Frame.offset sun_up)) half (sun-map-width i)
+          edge (fn [axis distance side] (let [point (times axis distance)] (Scene.see-before! &point (times axis side))))]
+      (do (Scene.see-all!)
+          (edge &right (- @(Vec.x &place) half) 1.0) (edge &right (+ @(Vec.x &place) half) -1.0)
+          (edge &up (- @(Vec.y &place) half) 1.0) (edge &up (+ @(Vec.y &place) half) -1.0))))
+  (def sun-pipeline 0)
+  (sig draw-sun-maps! (Fn [(Ref State) Int Int] Unit))
+  (defn draw-sun-maps! [l c at]
+    (do (when (= sun-pipeline 0) (set! sun-pipeline (Device.create-raster-pipeline! "see_from_sun" "")))
+        (for [i 0 SUN-MAPS]
+          (when (/= (bit-and sun-maps-due (bit-shift-left 1 i)) 0)
+            (let [push (Device.PushConstants.init at 0 0 i 0 0 0 0)]
+              (do (see-sun-map! l i)
+                  (Device.begin-raster! c -1 (cond (= i 0) (frame-field l sun_map0) (= i 1) (frame-field l sun_map1) (frame-field l sun_map2))
+                                        SUN-MAP-SIZE SUN-MAP-SIZE)
+                  (Device.bind-raster-pipeline! c sun-pipeline)
+                  (Scene.draw-groups! (State.scene l) c &push 9 true true)
+                  (Device.end-raster! c)))))
+        (timed! c "sun_maps")))
+
+  ; ints: the render size, the output size, the debug view (for whoever works on the lantern)
+  ; and, if it is there, whether to economise, with fewer rays in a frame: 1 does and 2 does
+  ; not, and 0 does on a GPU that has no hardware for rays. After that come the techniques that the
+  ; player chose, each 0 for the best looking: 1 for shadow maps, 1 for bounced light from the
+  ; cache, 1 for a quarter of the reflections, and 1 for coarser fog. Gives the index of the final image.
+  ; blobs: the camera (see `set-camera!`) and, if it is there, the four numbers of `thinning` (shaders/thinning.slarp).
+  (sig draw! (Fn [(Ref State) (Ref (Array Int)) (Ref (Array Int))] Int))
+  (defn draw! [l ints blobs]
+    (let [w @(Array.nth ints 0) h @(Array.nth ints 1) output-width @(Array.nth ints 2) output-height @(Array.nth ints 3)
+          constants @(State.constants l) s (State.scene l) chosen (fn [i] (if (> (Array.length ints) i) @(Array.nth ints i) 0))
+          reference (>= (chosen 4) REFERENCE-VIEW)
+          maps (and (= (chosen 6) 1) (and (Device.rasterises?) (not reference))) bounce (and (= (chosen 7) 1) (not reference))]
+      (do (when (or (coarse-fog! (= (chosen 9) 1)) (not (and (= output-width @(State.output-width l)) (= output-height @(State.output-height l)))))
+            (create-output-textures! l output-width output-height))
+          (when (not (and (= w @(State.render-width l)) (= h @(State.render-height l)))) (create-render-textures! l w h))
+          (swap-history! l normals prev_normals)
+          (swap-history! l depth prev_depth)
+          (swap-history! l shadow prev_shadow)
+          (swap-history! l shadow_moments prev_shadow_moments)
+          (swap-history! l indirect prev_indirect) (swap-history! l reflection prev_reflection) (swap-history! l fog_scattering prev_fog_scattering)
+          (swap-history! l fog_indirect prev_fog_indirect) (swap-history! l taa_output taa_history) (swap-history! l sketch prev_sketch)
+          (set-camera! l @(Array.nth blobs 0))
+          (let [thinning (fn [i] (if (> (Array.length blobs) 2) (real @(Array.nth blobs 2) i) 0.0))]
+            (Blocks.Frame.put! constants thinning (thinning 0) (thinning 1) (thinning 2) (thinning 3)))
+          (when maps (prepare-shadow-maps! l @(Array.nth blobs 0)))
+          (when (and bounce (= @(Device.Buffer.size (State.bounce-cache l)) 0))
+            (State.set-bounce-cache! l (Device.create-buffer! (* CACHE-SIZE 16) Device.GPU-ONLY)))
+          (when (and bounce (= (frame-field l cached_bounce) 0)) (do (Device.wait-idle!) (Device.clear-buffer! (State.irradiance-cache l))))
+          (Blocks.Frame.put! constants cached_bounce (if bounce 1 0))
+          (Blocks.Frame.put! constants quarter_reflections (if (= (chosen 8) 1) 1 0))
+          (Blocks.Frame.put! constants cache_bounce @(Device.Buffer.address (State.bounce-cache l)))
+          (let [c (Device.begin-frame!) cache @(Device.Buffer.address (State.irradiance-cache l)) hour (Device.ring-allocate! (+ Blocks.Hour.size 16))
+                sky (Device.ring-allocate! Blocks.Sky.size)]
+            (do (let [camera @(Array.nth blobs 0)]
+                  (do (Scene.update-billboards! s camera)
+                      (Particles.update! s (State.particles l) (real camera 14) camera)
+                      (Particles.update-motes! s (State.particles l) (real camera 13) camera)))
+                (let [wind-instances (Scene.wind-instances! s) count @(Arrays.GpuArray.count (Scene.State.tlas-instances s))]
+                  (do (Blocks.Frame.put! constants tlas_instances_in (Arrays.upload! c (Scene.State.tlas-instances s)))
+                      (Blocks.Frame.put! constants instances_in (Arrays.upload! c (Scene.State.instances s)))
+                      (Blocks.Frame.put! constants tlas_instances wind-instances)
+                      (Blocks.Frame.put! constants instances (+ wind-instances (Device.tlas-instances-size count)))
+                      (Blocks.Frame.put! constants instance_count count)))
+                (when Device.software-rays?
+                  (do (Scene.build-hierarchies! s)
+                      (Blocks.Frame.put! constants solid_nodes (Scene.upload-hierarchy! s c 0))
+                      (Blocks.Frame.put! constants shadowless_nodes (Scene.upload-hierarchy! s c 1))
+                      (Blocks.Frame.put! constants transparent_nodes (Scene.upload-hierarchy! s c 2))))
+                (Blocks.Frame.put! constants geometries (Arrays.upload! c (Scene.State.geometries s)))
+                (Blocks.Frame.put! constants materials (Arrays.upload! c (Scene.State.materials s)))
+                (Blocks.Frame.put! constants lights (Arrays.upload! c (Scene.State.lights s)))
+                (Blocks.Frame.put! constants bogs (Arrays.upload! c (Scene.State.bogs s)))
+                (Blocks.Frame.put! constants wakes (Arrays.upload! c (Scene.State.wakes s)))
+                (Blocks.Frame.put! constants bog_count @(Arrays.GpuArray.count (Scene.State.bogs s)))
+                (Blocks.Frame.put! constants wake_count @(Arrays.GpuArray.count (Scene.State.wakes s)))
+                (Device.memcpy (Pointer.at Byte (+ Device.ring hour)) (Pointer.at Byte @(Scene.State.hour s)) Blocks.Hour.size)
+                (Device.memcpy (Pointer.at Byte (+ Device.ring sky)) (Pointer.at Byte @(Scene.State.sky s)) Blocks.Sky.size)
+                (Blocks.Frame.put! constants hour (+ Device.ring-address hour)) (Blocks.Frame.put! constants sky (+ Device.ring-address sky))
+                (Blocks.Frame.put! constants painting
+                                   (if (not (painted?)) 0
+                                     (let [at (Device.ring-allocate! (+ Blocks.Painting.size 16))]
+                                       (do (Blocks.Painting.put! painting fresh (if painted-before 0.0 1.0))
+                                           (Device.memcpy (Pointer.at Byte (+ Device.ring at)) (Pointer.at Byte painting) Blocks.Painting.size)
+                                           (+ Device.ring-address at)))))
+                (set! painted-before (painted?))
+                (Blocks.Frame.put! constants light_grid @(Device.Buffer.address (State.light-grid l)))
+                (Blocks.Frame.put! constants cache_args cache)
+                (Blocks.Frame.put! constants cache_keys (+ cache 256))
+                (Blocks.Frame.put! constants cache_last_used (+ cache (+ 256 (* CACHE-SIZE 4))))
+                (Blocks.Frame.put! constants cache_irradiance (+ cache (+ 256 (* CACHE-SIZE 8))))
+                (Blocks.Frame.put! constants cache_points (+ cache (+ 256 (* CACHE-SIZE 24))))
+                (Blocks.Frame.put! constants cache_update_list (+ cache (+ 256 (* CACHE-SIZE 40))))
+                (Blocks.Frame.put! constants cache_size CACHE-SIZE)
+                (Blocks.Frame.put! constants light_count @(Arrays.GpuArray.count (Scene.State.lights s)))
+                (Blocks.Frame.put! constants frame_index @(State.frame-index l))
+                (Blocks.Frame.put! constants reset_history (if (= @(State.history-frames l) 0) 1 0))
+                (Blocks.Frame.put! constants reset_output_history (if (= @(State.output-history-frames l) 0) 1 0))
+                (Blocks.Frame.put! constants debug_view @(Array.nth ints 4))
+                (Blocks.Frame.put! constants economy (let [asked (chosen 5)] (if (or (= asked 1) (and (= asked 0) Device.software-rays?)) 1 0)))
+                (Blocks.Frame.put! constants fog_far 90.0)
+                (Blocks.Frame.put! constants scene Device.scene-at)
+                (let [at (Device.ring-allocate! Blocks.Frame.size)]
+                  (do (Device.memcpy (Pointer.at Byte (+ Device.ring at)) (Pointer.at Byte constants) Blocks.Frame.size)
+                      (Device.reset-tlas-instances! c (Scene.State.wind-instances s))
+                      ; the indirect arguments of the cache and the adaptive probes: zero
+                      ; groups to begin with, by 1 by 1
+                      (let [none (Device.ring-allocate! 16)]
+                        (do (for [i 0 4] (Pointer.set! (Pointer.at UInt32 (+ Device.ring none)) i (if (or (= i 1) (= i 2)) 1u32 0u32)))
+                            (Device.copy-from-ring! c none (State.irradiance-cache l) 0 16)
+                            (Device.copy-from-ring! c none (State.irradiance-cache l) ADAPTIVE-ARGS 16)
+                            (Device.copy-from-ring! c none (State.irradiance-cache l) (+ ADAPTIVE-ARGS 16) 16)))
+                      (Device.barrier! c)
+                      (let [push (Device.PushConstants.init (+ Device.ring-address at) 0 0 0 0 0 0 0)]
+                        (do (pass! c (cond Device.software-rays? "wind_soft" Device.metal? "wind_metal" "wind") &push
+                                   (/ (+ @(Arrays.GpuArray.count (Scene.State.tlas-instances s)) 63) 64) 1 1)
+                            (done! c "wind")))
+                      (unless Device.software-rays?
+                        (do (Device.build-tlas! c (Scene.State.wind-instances s) @(Arrays.GpuArray.count (Scene.State.tlas-instances s)))
+                            (Device.barrier! c)
+                            (Device.write-timestamp! c "tlas")))
+                      (record-passes! l c (+ Device.ring-address at) maps bounce)
+                      (Flat.record! c (+ Device.ring-address at) (frame-field l final_image) output-width output-height)))
+                (when (Device.window?) (Device.show! c (frame-field l final_image)))
+                (Device.end-frame!)
+                (Scene.end-frame! s)
+                (State.set-frame-index! l (+ @(State.frame-index l) 1)) (State.set-history-frames! l (+ @(State.history-frames l) 1))
+                (State.set-output-history-frames! l (+ @(State.output-history-frames l) 1))
+                (frame-field l final_image))))))
+
+  (sig see-camera! (Fn [(Ref State)] Unit))
+  (defn see-camera! [l]
+    (let [constants @(State.constants l) at (fn [o] (Vec.init (real (+ constants o) 0) (real (+ constants o) 1) (real (+ constants o) 2)))
+          position (at (Blocks.Frame.offset camera_pos)) forward (at (Blocks.Frame.offset camera_forward))
+          right (at (Blocks.Frame.offset camera_right)) up (at (Blocks.Frame.offset camera_up)) wide (dot &right &right) high (dot &up &up)
+          side (fn [axis sign size] (let [a (times axis (/ sign size))] (Scene.see-before! &position (plus &forward &a))))]
+      (do (Scene.see-all!) (Scene.see-before! &position (times &forward 1.0))
+          (side &right 1.0 wide) (side &right -1.0 wide) (side &up 1.0 high) (side &up -1.0 high))))
+  ; Finds the triangle that every pixel shows, by rasterising.
+  (def visibility-pipelines (static Int 2))
+  (sig draw-visibility! (Fn [(Ref State) Int (Ref Device.PushConstants) Int Int] Unit))
+  (defn draw-visibility! [l c push w h]
+    (do (when (= (Pointer.get visibility-pipelines 0) 0)
+          (do (Pointer.set! visibility-pipelines 0 (Device.create-raster-pipeline! "see_corner" "see_solid"))
+              (Pointer.set! visibility-pipelines 1 (Device.create-raster-pipeline! "see_corner" "see_cut_out"))))
+        (see-camera! l)
+        (Device.begin-raster! c (frame-field l visibility) (frame-field l visibility_depth) w h)
+        (for [i 0 2]
+          (do (Device.bind-raster-pipeline! c (Pointer.get visibility-pipelines i))
+              (Scene.draw-groups! (State.scene l) c push 15 (= i 0) (= i 1))))
+        (Device.end-raster! c) (timed! c "visibility")))
+
+  ; Records the passes of a frame, in order.
+  (sig record-passes! (Fn [(Ref State) Int Int Bool Bool] Unit))
+  (defn record-passes! [l c at maps bounce]
+    (let [w @(State.render-width l) h @(State.render-height l) output-width @(State.output-width l) output-height @(State.output-height l)
+          push (Device.PushConstants.init at 0 0 0 0 0 0 0) adaptive (Device.PushConstants.init at 1 0 0 0 0 0 0)
+          with (fn [a b step] (Device.PushConstants.init at a b step 0 0 0 0))
+          pw (/ (+ w (- PROBE-TILE 1)) PROBE-TILE) ph (/ (+ h (- PROBE-TILE 1)) PROBE-TILE)]
+      (do (when (Device.rasterises?)
+            (do (draw-visibility! l c &push w h)
+                (when maps (draw-sun-maps! l c at))
+                (done! c "visibility")))
+          ; the surfaces in view, the sky, the lights, and what the cache has to do
+          (screen-pass! c (if (Device.rasterises?) "gbuffer_visible" "gbuffer") &push w h)
+          (screen-pass! c "sky" &push SKY-MAP-SIZE SKY-MAP-SIZE)
+          (pass! c "light_grid" &push (/ (* LIGHT-GRID-WIDTH (* LIGHT-GRID-HEIGHT LIGHT-GRID-WIDTH)) 64) 1 1)
+          (pass! c "cache_evict" &push (/ CACHE-SIZE 64) 1 1)
+          (when maps
+            (do (for [t 0 ShadowMaps.turn-count]
+                  (let [part (with (Pointer.get ShadowMaps.turns (* 3 t)) (Pointer.get ShadowMaps.turns (+ (* 3 t) 1))
+                                   (Pointer.get ShadowMaps.turns (+ (* 3 t) 2)))]
+                    (Device.dispatch! c (pipeline-for "shadow_map") &part (/ LIGHT-MAP-SIZE 16) (/ LIGHT-MAP-SIZE 16) 1)))
+                (timed! c "shadow_map")))
+          (let [heights (with 0 0 0)] (screen-pass! c "fog_ground" &heights GROUND-MAP-SIZE GROUND-MAP-SIZE))
+          (done! c "surfaces")
+          ; the irradiance cache and the direct light
+          (pass-indirect! c (if maps "cache_update_maps" "cache_update") &push (State.irradiance-cache l) 0)
+          (screen-pass! c (if maps "direct_light_maps" "direct_light") &push w h)
+          (unless bounce (screen-pass! c "probe_place" &push pw ph))
+          (screen-pass! c "fog_reach" &push fog-width fog-height)
+          (let [smooth (with 1 0 0)] (screen-pass! c "fog_ground" &smooth GROUND-MAP-SIZE GROUND-MAP-SIZE))
+          (done! c "direct")
+          ; everything that looks up indirect light in the cache
+          (unless bounce
+            (do (pass! c "probe_trace" &push pw ph 1)
+                (pass-indirect! c "probe_trace" &adaptive (State.irradiance-cache l) ADAPTIVE-ARGS)))
+          (let [every (if (= (frame-field l quarter_reflections) 0) 1 2)]
+            (screen-pass! c "reflection" &push (/ (+ w (- every 1)) every) (/ (+ h (- every 1)) every)))
+          (pass! c "fog_indirect" &push (/ fog-width 16) (/ (+ fog-height 15) 16) (/ fog-depth 8))
+          (unless maps (screen-pass! c "shadow_temporal" &push w h))
+          (done! c "indirect")
+          (pass! c (if maps "fog_scatter_maps" "fog_scatter") &push (/ fog-width 8) (/ (+ fog-height 7) 8) (/ fog-depth 4))
+          (done! c "fog_scatter")
+          (unless bounce
+            (do (screen-pass! c "probe_filter" &push pw ph)
+                (pass-indirect! c "probe_filter" &adaptive (State.irradiance-cache l) (+ ADAPTIVE-ARGS 16))
+                (done! c "fog")))
+          (screen-pass! c (cond (>= (frame-field l debug_view) REFERENCE-VIEW) "reference" bounce "cached_bounce" "final_gather") &push w h)
+          (screen-pass! c "fog_integrate" &push fog-width fog-height)
+          (done! c "gather")
+          ; The filters read so much of the screen that together they are slower than apart.
+          (screen-pass! c (if (= (frame-field l quarter_reflections) 0) "reflection_denoise" "reflection_denoise_quarter") &push w h)
+          (done! c "filters")
+          (unless maps
+            (let [a (with (frame-field l shadow) (frame-field l shadow_temp_a) 1)
+                  b (with (frame-field l shadow_temp_a) (frame-field l shadow_temp_b) 2)
+                  d (with (frame-field l shadow_temp_b) (frame-field l shadow) 4)]
+              (do (screen-pass! c "shadow_filter" &a w h) (done! c "filters") (screen-pass! c "shadow_filter" &b w h) (done! c "filters")
+                  (screen-pass! c "shadow_filter" &d w h) (done! c "filters"))))
+          ; compositing and post-processing, each on top of the one before
+          (screen-pass! c "composite" &push w h) (done! c "composite")
+          (screen-pass! c "transparent" &push w h) (done! c "transparent")
+          (screen-pass! c "taa" &push output-width output-height) (done! c "taa")
+          (for [i 1 7]
+            (let [t (with i 0 0)]
+              (do (screen-pass! c "bloom" &t (bit-shift-right output-width i) (bit-shift-right output-height i)) (done! c "bloom"))))
+          (for [k 1 6]
+            (let [i (- 6 k) t (with i 1 0)]
+              (do (screen-pass! c "bloom" &t (bit-shift-right output-width i) (bit-shift-right output-height i)) (done! c "bloom"))))
+          (screen-pass! c "tonemap" &push output-width output-height) (done! c "tonemap")
+          (when (painted?)
+            (do (screen-pass! c "painting_sketch" &push output-width output-height) (done! c "painting_sketch")
+                (screen-pass! c "painting_wash" &push (/ (+ output-width 1) 2) (/ (+ output-height 1) 2)) (done! c "painting_wash")
+                (screen-pass! c "painting" &push output-width output-height) (done! c "painting"))))))
+
+  ; Runs a command of the program: DRAW and the emitters here, the rest in the scene.
+  (sig command! (Fn [(Ref State) Int (Ref (Array Int)) (Ref (Array Int))] Int))
+  (defn command! [l what ints blobs]
+    (let [s (State.scene l) done (Scene.command! s what ints blobs)]
+      (cond (= what Scene.DRAW) (draw! l ints blobs)
+            (>= what Shapes.SHEET) (Flat.command! what ints blobs)      ; flat drawing: shapes.slarp
+            (= what Scene.PAINTING) (paint! blobs)
+            (= what Scene.EMITTER) (Particles.add-emitter! s (State.particles l) ints blobs)
+            (= what Scene.EMITTER-COMMAND) (Particles.emitter-command! s (State.particles l) ints blobs)
+            (= what Scene.CLEAR)
+            (do (State.set-history-frames! l 0) (State.set-output-history-frames! l 0) (Particles.reset! s (State.particles l)) done)
+            done))))

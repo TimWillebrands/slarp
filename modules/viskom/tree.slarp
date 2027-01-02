@@ -1,0 +1,283 @@
+; The tree of a picture: what stands in it, and where. Who shows something adds the nodes again for every picture, a container before what
+; is in it, and `lay!` gives each of them its place. Nothing here knows of a screen, a mouse or a colour.
+;
+; The places are worked out in separate passes over the whole tree, each of them once: how wide everything wants to be, from the inside out; how
+; wide it gets, from the outside in; how high that makes it; and how high it gets, and where. So text breaks at the width that it really has.
+(include "canvas/letters.slarp")
+
+(defmodule Viskom
+  (deftype Tree [nodes (Array Node) widths (Array Float64) wide Float64 high Float64])
+  (use Basis)
+  (private line-wide widest share! needs-wide! give-wide! needs-high! place! solve! flow! has-room)
+  ; One thing in the picture. Lengths are in points, and -1 for one that is not said.
+  ;
+  ;   key       which thing it is, the same in every picture    up, end   its container, and the first node behind what is in it
+  ;   layer     the node of the floating thing that it is in    kind      what it is, for who draws it
+  ;   id, item  how the program calls it                        text, more, name, tip   its words, and others that it shows or says
+  ;   way       how its children lie: ROW COLUMN STACK FLOW     push, lay what they do with room that is left, along the way and across it
+  ;   own       its own `lay`, or -1 for that of the container  grow      how much of the room that is left it takes
+  ;   near, side   where a floating thing is                    flags     what it does, see below
+  ;   x y w h   where it is                                     need tight   how large it wants to be, and how small it can be
+  ;   long      how high all that is in it is                   left-x ... under-y   the part of the screen where it can be seen
+  (deftype Node [key Int up Int end Int layer Int kind Int id (Ptr Byte) item Int
+                 text (Array Byte) more (Array Byte) name (Array Byte) tip (Array Byte) opens (Ptr Byte) menu (Ptr Byte)
+                 way Int push Int lay Int own Int gap Float64 left Float64 top Float64 right Float64 bottom Float64
+                 wide Float64 high Float64 grow Float64 least-w Float64 least-h Float64 most-w Float64 most-h Float64
+                 font Int size Float64 lead Float64 flags Int tone Int icon Int
+                 value Float64 low Float64 top-value Float64 step Float64
+                 near Int side Int rank Int px Float64 py Float64 slid Float64
+                 x Float64 y Float64 w Float64 h Float64 need-w Float64 need-h Float64 tight-w Float64 tight-h Float64 long Float64
+                 left-x Float64 left-y Float64 under-x Float64 under-y Float64])
+  ; How children lie in their container: beside each other, below each other, over each other, or beside each other on as many lines as it takes.
+  (def ROW 0) (def COLUMN 1) (def STACK 2) (def FLOW 3)
+  ; Where they go when there is room left. STRETCH is only across the way, APART only along it.
+  (def BEGIN 0) (def MIDDLE 1) (def END 2) (def STRETCH 3) (def APART 4)
+  ; Where a floating thing is: at px, py in its container, below the node `near` (or above it, if there is no room), to the right of it
+  ; (or to the left), at the point px, py of the screen, or in the middle of it.
+  (def PINNED 0) (def BELOW 1) (def BESIDE 2) (def POINT 3) (def CENTRE 4)
+
+  ; What a node does, flags together.
+  (def PRESS   1)        ; it can be pressed
+  (def HOLD    2)        ; it follows the pointer while that is down
+  (def TYPES   4)        ; somebody can type in it
+  (def SCROLLS 8)        ; what is in it can be higher than it is
+  (def FOCUS   16)       ; the keys can go to it
+  (def CLIPS   32)       ; what is in it is not seen outside it
+  (def MODAL   64)       ; what is behind it does nothing for now
+  (def FLOATS  128)      ; it has a place of its own, over what stands there
+  (def WRAPS   256)      ; its text goes on as many lines as it needs
+  (def CUTS    512)      ; its text can lose its end, if there is too little room
+  (def SOLID   1024)     ; the pointer does not reach what lies under it
+  (def ASIDE   2048)     ; `more` stands to the right of the text, and takes room
+  (def ON      4096)     ; it is chosen, or checked
+  (def OFF     8192)     ; it does nothing now
+  (def MAIN    16384)    ; Enter presses it
+  (def BAD     32768)    ; what it holds is not right
+  (def FIRST   65536)    ; the keys go to it when it appears
+  (def GROUP   131072)   ; the arrows go from one of its children to the next
+  (def ESCAPE  262144)   ; Escape presses it
+  (def BAR     524288)   ; it is too low for what is in it, so it has a bar
+  (def TWICE   1048576)  ; a second press on it sends `opens`
+  (def SECRET  2097152)  ; its text is shown as dots
+  (def BUSY    4194304)  ; it is working, for how long is not known
+  (def LOOSE   8388608)  ; the pointer goes through it, and through what is in it
+  (def POPS    16777216) ; a press opens something that floats, and closes it again
+  (def AS-WIDE 33554432) ; a floating thing that is at least as wide as the node that it is near
+
+  ; How wide the bar of something that scrolls is.
+  (def BAR-WIDE 17.0)
+
+  (sig blank (Fn [] Node))
+  (defn blank []
+    (let [no (Pointer.at Byte 0)]
+      (Node.init 0 -1 0 0 0 no 0 [] [] [] [] no no COLUMN BEGIN STRETCH -1 0.0 0.0 0.0 0.0 0.0 -1.0 -1.0 0.0 0.0 0.0 1.0e6 1.0e6 Letters.TEXT 11.0
+                 14.0 0 0 0
+                 0.0 0.0 1.0 0.0 -1 PINNED 0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 1.0e6 1.0e6)))
+
+  (sig at (Fn [(Ref Tree) Int] (Ref Node)))
+  (defn at [t i] (Array.nth (Tree.nodes t) i))
+  (sig count (Fn [(Ref Tree)] Int))
+  (defn count [t] (Array.length (Tree.nodes t)))
+  (sig is? (Fn [(Ref Node) Int] Bool))
+  (defn is? [n flag] (/= (bit-and @(Node.flags n) flag) 0))
+  (sig flag! (Fn [(Ref Node) Int Bool] Unit))
+  (defn flag! [n flag on] (Node.set-flags! n (if on (bit-or @(Node.flags n) flag) (bit-and @(Node.flags n) (bit-not flag)))))
+
+  ; Runs the body for each child of node i that is not floating, with its number in c.
+  (defmacro children [t i c body]
+    `(let [%c (+ %i 1) last @(Node.end (at %t %i))]
+       (while (< %c last) (do (unless (is? (at %t %c) FLOATS) %body) (set! %c @(Node.end (at %t %c)))))))
+
+  ; --- text --------------------------------------------------------------------
+
+  (sig line-wide (Fn [(Ref Tree) (Ref Node) (Ref (Array Byte)) Int Int] Float64))
+  (defn line-wide [t n s from to] (* @(Node.size n) (Letters.width (Tree.widths t) @(Node.font n) s from to)))
+  ; How wide the words of a node are, in its own letters.
+  (sig words-wide (Fn [(Ref Tree) (Ref Node) (Ref (Array Byte))] Float64))
+  (defn words-wide [t n s] (line-wide t n s 0 (Array.length s)))
+  ; The widest line of a text that has more of them.
+  (sig widest (Fn [(Ref Tree) (Ref Node)] Float64))
+  (defn widest [t n]
+    (let [s (Node.text n) from 0 most 0.0 size (Array.length s)]
+      (do (for [i 0 (+ size 1)]
+            (when (or (= i size) (= (Letters.byte-at s i) 10)) (do (set! most (max most (line-wide t n s from i))) (set! from (+ i 1)))))
+          most)))
+  ; The lines of a node as it lies there now.
+  (sig lines (Fn [(Ref Tree) (Ref Node)] (Array Letters.Span)))
+  (defn lines [t n]
+    (let [s (Node.text n)]
+      (if (is? n WRAPS)
+        (Letters.wrap (Tree.widths t) @(Node.font n) s (/ (+ (has-room n) 0.01) @(Node.size n)) 100000)
+        [(Letters.Span.init 0 (Array.length s))])))
+  ; The room in a node for what is in it, across.
+  (sig has-room (Fn [(Ref Node)] Float64))
+  (defn has-room [n] (max 0.0 (- @(Node.w n) (sum @(Node.left n) @(Node.right n) (if (is? n BAR) BAR-WIDE 0.0)))))
+
+  ; --- along a row or a column ----------------------------------------------------
+
+  ; Gives the children of i their lengths along its way: `room` in all. What is left goes to those that grow, and what is missing comes from those that
+  ; can be smaller. Lengths are whole, and what that takes from one the next one gets.
+  (sig share! (Fn [(Ref Tree) Int Float64 Bool] Unit))
+  (defn share! [t i room across]
+    (let [need 0.0 tight 0.0 grow 0.0 k 0 late 0.0]
+      (do (children t i c (let [n (at t c)]
+                            (do (set! need  (+ need (if across @(Node.need-w n) @(Node.need-h n))))
+                                (set! tight (+ tight (if across @(Node.tight-w n) @(Node.tight-h n))))
+                                (set! grow (+ grow @(Node.grow n))) (set! k (+ k 1)))))
+          (let [more (- room (+ need (* @(Node.gap (at t i)) (cast Float64 (Int.max 0 (- k 1))))))]
+            (children t i c (let [n (at t c) own (if across @(Node.need-w n) @(Node.need-h n)) least (if across @(Node.tight-w n) @(Node.tight-h n))
+                                  most  (if across @(Node.most-w n) @(Node.most-h n))
+                                  exact (cond (and (> more 0.0) (> grow 0.0)) (min most (+ own (/ (* more @(Node.grow n)) grow)))
+                                              (and (< more 0.0) (> need tight))
+                                              (max least (+ own (/ (* (max more (- tight need)) (- own least)) (- need tight))))
+                                              own)
+                                  whole (floor (sum exact late 0.001))]
+                              (do (set! late (- (+ exact late) whole))
+                                  (if across (Node.set-w! n whole) (Node.set-h! n whole)))))))))
+
+  ; --- the passes --------------------------------------------------------------------
+
+  ; From the last node to the first, so a child comes before its container.
+  (sig needs-wide! (Fn [(Ref Tree)] Unit))
+  (defn needs-wide! [t]
+    (let [i (- (count t) 1)]
+      (while (>= i 0)
+        (let [n (at t i) way @(Node.way n)
+              words (if (= (Array.length (Node.text n)) 0) 0.0 (if (is? n WRAPS) (widest t n) (words-wide t n (Node.text n))))
+              aside (if (and (is? n ASIDE) (> (Array.length (Node.more n)) 0)) (+ 24.0 (words-wide t n (Node.more n))) 0.0)
+              need 0.0 tight 0.0 k 0 along (or (= way ROW) (= way FLOW)) sides (sum @(Node.left n) @(Node.right n) (if (is? n BAR) BAR-WIDE 0.0))]
+          (do (children t i c (let [m (at t c)]
+                                (do (set! need  (if along (+ need @(Node.need-w m)) (max need @(Node.need-w m))))
+                                    (set! tight (if (= way ROW) (+ tight @(Node.tight-w m)) (max tight @(Node.tight-w m))))
+                                    (set! k     (+ k 1)))))
+              (let [gaps      (if along (* @(Node.gap n) (cast Float64 (Int.max 0 (- k 1)))) 0.0)
+                    all-need  (+ sides (max (ceil (- (+ words aside) 0.001)) (+ need gaps)))
+                    all-tight (+ sides
+                                 (max (if (or (is? n WRAPS) (is? n CUTS)) 0.0 (ceil (- (+ words aside) 0.001))) (+ tight (if (= way ROW) gaps 0.0))))
+                    fixed @(Node.wide n) fit (fn [x] (max @(Node.least-w n) (min @(Node.most-w n) x)))]
+                (do (Node.set-need-w! n (if (>= fixed 0.0) fixed (fit all-need)))
+                    (Node.set-tight-w! n (if (>= fixed 0.0) fixed (min (fit all-need) (max @(Node.least-w n) all-tight))))))
+              (set! i (- i 1)))))))
+  (sig give-wide! (Fn [(Ref Tree) Int] Unit))
+  (defn give-wide! [t i]
+    (let [n (at t i) room (has-room n)]
+      (if (= @(Node.way n) ROW) (share! t i room true)
+        (children t i c (let [m (at t c) lay (if (>= @(Node.own m) 0) @(Node.own m) @(Node.lay n)) flows (= @(Node.way n) FLOW)]
+                          (Node.set-w! m (cond (>= @(Node.wide m) 0.0) @(Node.wide m)
+                                               (and (not flows) (= lay STRETCH)) (max @(Node.least-w m) (min @(Node.most-w m) room))
+                                               (min @(Node.need-w m) (max room @(Node.tight-w m))))))))))
+  ; Puts the children of a FLOW on lines, and gives how high those are together. With `place` they get their places too.
+  (sig flow! (Fn [(Ref Tree) Int Bool] Float64))
+  (defn flow! [t i place]
+    (let [n (at t i) room (has-room n) gap @(Node.gap n) x 0.0 y 0.0 line 0.0]
+      (do (children t i c (let [m (at t c)]
+                            (do (when (and (> x 0.0) (> (+ x @(Node.w m)) (+ room 0.01))) (do (set! x 0.0) (set! y (sum y line gap)) (set! line 0.0)))
+                                (when place
+                                  (do (Node.set-x! m (sum @(Node.x n) @(Node.left n) x))
+                                      (Node.set-y! m (- (sum @(Node.y n) @(Node.top n) y) @(Node.slid n)))
+                                      (Node.set-h! m @(Node.need-h m))))
+                                (set! x (sum x @(Node.w m) gap)) (set! line (max line @(Node.need-h m))))))
+          (+ y line))))
+  (sig needs-high! (Fn [(Ref Tree) Int] Unit))
+  (defn needs-high! [t i]
+    (let [n (at t i) way @(Node.way n) need 0.0 tight 0.0 k 0 sides (+ @(Node.top n) @(Node.bottom n))
+          words (cond (= (Array.length (Node.text n)) 0) 0.0
+                      (is? n WRAPS) (* @(Node.lead n) (cast Float64 (Array.length &(lines t n))))
+                      @(Node.lead n))]
+      (do (if (= way FLOW) (do (set! need (flow! t i false)) (set! tight need))
+            (children t i c (let [m (at t c)]
+                              (do (set! need  (if (= way COLUMN) (+ need @(Node.need-h m)) (max need @(Node.need-h m))))
+                                  (set! tight (if (= way COLUMN) (+ tight @(Node.tight-h m)) (max tight @(Node.tight-h m))))
+                                  (set! k     (+ k 1))))))
+          (let [gaps (if (= way COLUMN) (* @(Node.gap n) (cast Float64 (Int.max 0 (- k 1)))) 0.0) all-need (+ sides (max words (+ need gaps)))
+                fixed @(Node.high n)
+                fit   (fn [x] (max @(Node.least-h n) (min @(Node.most-h n) x)))]
+            (do (Node.set-long! n all-need)
+                (Node.set-need-h! n (if (>= fixed 0.0) fixed (fit all-need)))
+                (Node.set-tight-h! n (cond (>= fixed 0.0) fixed
+                                           (is? n SCROLLS) @(Node.least-h n)
+                                           (min (fit all-need) (max @(Node.least-h n) (+ sides (max words (+ tight gaps))))))))))))
+  ; Gives the children of i, which has its place, theirs.
+  (sig place! (Fn [(Ref Tree) Int] Unit))
+  (defn place! [t i]
+    (let [n (at t i) way @(Node.way n) room-w (has-room n) room-h (max 0.0 (- @(Node.h n) (+ @(Node.top n) @(Node.bottom n)))) scrolls (is? n SCROLLS)
+          clips (or scrolls (is? n CLIPS))
+          x (+ @(Node.x n) @(Node.left n)) y (- (+ @(Node.y n) @(Node.top n)) @(Node.slid n)) used 0.0 k 0
+          high (if scrolls (max room-h (- @(Node.long n) (+ @(Node.top n) @(Node.bottom n)))) room-h)]
+      (do (if (= way FLOW) (do (flow! t i true) ())
+            (do (when (= way COLUMN) (share! t i high false))
+                (children t i c (let [m (at t c)] (do (set! used (+ used (if (= way ROW) @(Node.w m) @(Node.h m)))) (set! k (+ k 1)))))
+                (let [free (max 0.0 (- (if (= way ROW) room-w high) (+ used (* @(Node.gap n) (cast Float64 (Int.max 0 (- k 1)))))))
+                      gap  (+ @(Node.gap n) (if (and (= @(Node.push n) APART) (> k 1)) (/ free (cast Float64 (- k 1))) 0.0))
+                      pen  (cond (= @(Node.push n) MIDDLE) (floor (/ free 2.0)) (= @(Node.push n) END) free 0.0)]
+                  (children t i c
+                            (let [m (at t c) lay (if (>= @(Node.own m) 0) @(Node.own m) @(Node.lay n))
+                                  off (fn [left] (cond (= lay MIDDLE) (floor (/ left 2.0)) (= lay END) left 0.0))]
+                              (do (unless (= way COLUMN)
+                                    (Node.set-h! m (cond (>= @(Node.high m) 0.0) @(Node.high m)
+                                                         (= lay STRETCH) (max @(Node.least-h m) (min @(Node.most-h m) high))
+                                                         (min @(Node.need-h m) (max high @(Node.tight-h m))))))
+                                  (Node.set-x! m (+ x (if (= way ROW) (floor pen) (off (- room-w @(Node.w m))))))
+                                  (Node.set-y! m (+ y (if (= way COLUMN) (floor pen) (off (- high @(Node.h m))))))
+                                  (unless (= way STACK) (set! pen (sum pen gap (if (= way ROW) @(Node.w m) @(Node.h m)))))))))))
+          (children t i c
+                    (let [m (at t c) in-x (+ @(Node.x n) (if clips 1.0 0.0)) in-y (+ @(Node.y n) (if clips 1.0 0.0))]
+                      (do (Node.set-left-x! m (if clips (max @(Node.left-x n) in-x) @(Node.left-x n)))
+                          (Node.set-left-y! m (if clips (max @(Node.left-y n) in-y) @(Node.left-y n)))
+                          (Node.set-under-x! m (if clips
+                                                 (min @(Node.under-x n) (- (+ @(Node.x n) @(Node.w n)) (if (is? n BAR) (+ 1.0 BAR-WIDE) 1.0)))
+                                                 @(Node.under-x n)))
+                          (Node.set-under-y! m (if clips (min @(Node.under-y n) (- (+ @(Node.y n) @(Node.h n)) 1.0)) @(Node.under-y n)))))))))
+
+  ; Everything in the floating thing `root`, or in the picture itself. Its width is known.
+  (sig solve! (Fn [(Ref Tree) Int] Unit))
+  (defn solve! [t root]
+    (let [end @(Node.end (at t root)) i (- end 1) mine (fn [k] (= @(Node.layer (at t k)) root))]
+      (do (for [k root end] (when (mine k) (give-wide! t k)))
+          (while (>= i root) (do (when (mine i) (needs-high! t i)) (set! i (- i 1)))))))
+  ; Where the floating thing i goes, in a picture of this size; all before it have their places.
+  (sig float! (Fn [(Ref Tree) Int] Unit))
+  (defn float! [t i]
+    (let [n (at t i) side @(Node.side n) wide (Tree.wide t) high (Tree.high t) near (if (>= @(Node.near n) 0) @(Node.near n) @(Node.up n))
+          a (at t near) up (at t @(Node.up n))
+          free (= side PINNED)]
+      (do (Node.set-w! n (if free @(Node.need-w n) (min @wide (max @(Node.need-w n) (if (is? n AS-WIDE) @(Node.w a) 0.0)))))
+          (solve! t i)
+          (let [w @(Node.w n) h (if free @(Node.need-h n) (min @high @(Node.need-h n))) ax @(Node.x a) ay @(Node.y a) aw @(Node.w a) ah @(Node.h a)
+                inside (fn [x size most] (max 0.0 (min x (- most size))))]
+            (do (Node.set-h! n h)
+                (Node.set-x! n (floor (cond free (+ @(Node.x up) @(Node.px n)) (= side BELOW) (inside (+ ax @(Node.px n)) w @wide)
+                                            (= side BESIDE) (if (<= (sum ax aw w) @wide) (+ ax aw) (max 0.0 (- ax w)))
+                                            (= side POINT) (inside @(Node.px n) w @wide) (/ (- @wide w) 2.0))))
+                (Node.set-y! n (floor (cond free (+ @(Node.y up) @(Node.py n))
+                                            (= side BELOW)
+                                            (if (or (<= (sum ay ah h @(Node.py n)) @high) (< ay h))
+                                              (inside (sum ay ah @(Node.py n)) h @high)
+                                              (- ay (+ h @(Node.py n))))
+                                            (= side BESIDE) (inside (+ ay @(Node.py n)) h @high)
+                                            (= side POINT) (inside @(Node.py n) h @high) (/ (- @high h) 2.5))))
+                (for [k i @(Node.end n)] (when (= @(Node.layer (at t k)) i) (place! t k))))))))
+
+  ; Gives every node its place in a picture of the size of the tree. True if something has to be as it was not thought to be, because a bar came or
+  ; went: then once more gives the right answer.
+  (sig lay! (Fn [(Ref Tree)] Bool))
+  (defn lay! [t]
+    (let [again false]
+      (do (when (> (count t) 0)
+            (let [root (at t 0)]
+              (do (needs-wide! t)
+                  (Node.set-w! root @(Tree.wide t)) (solve! t 0) (Node.set-h! root @(Tree.high t))
+                  (for [i 0 (count t)] (if (= @(Node.layer (at t i)) 0) (place! t i) (when (is? (at t i) FLOATS) (float! t i))))
+                  (for [i 0 (count t)]
+                    (let [n (at t i) most (max 0.0 (- @(Node.long n) @(Node.h n)))]
+                      (when (is? n SCROLLS)
+                        (let [bar (> most 0.5)]
+                          (do (when (/= bar (is? n BAR)) (do (flag! n BAR bar) (set! again true)))
+                              (when (> @(Node.slid n) most) (do (Node.set-slid! n most) (set! again true)))))))))))
+          again)))
+
+  ; Is this point in what can be seen of the node?
+  (sig holds? (Fn [(Ref Node) Float64 Float64] Bool))
+  (defn holds? [n x y]
+    (all (>= x (max @(Node.x n) @(Node.left-x n))) (>= y (max @(Node.y n) @(Node.left-y n)))
+         (< x (min (+ @(Node.x n) @(Node.w n)) @(Node.under-x n))) (< y (min (+ @(Node.y n) @(Node.h n)) @(Node.under-y n))))))
