@@ -33,9 +33,10 @@ C and systems
 - [Without an operating system](freestanding.md): what a kernel or a driver needs, and what is not there yet
 - [WebAssembly](webassembly.md): a module for a browser, Node.js or another program
 
-Graphics and physics
+Graphics, windows and physics
 
 - [Shaders](gpu.md): functions that run on the graphics processor, for compute, triangles and rays
+- [Viskom](viskom.md): a program with a window, buttons, menus and dialogs, or a desktop of your own
 - [The lantern](lantern.md): draw flat shapes, text and glass, or a 3D scene with light that bounces
 - [Jolt](jolt.md): let things fall, collide and come to rest
 

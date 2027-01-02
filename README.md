@@ -139,7 +139,7 @@ your `PATH`. [Start](docs/start.md) goes through this step by step.
 | `formal/` | Lean model of the ownership rules for the core of the language, with [a proof](docs/ownership.md#is-it-true) that a program that passes them never uses freed memory or frees twice. A second model has threads, with a proof that there is no data race |
 | `std/` | The standard library, also in Slarp |
 | [`jolt/`](jolt/README.md) | Things that fall and collide: Jolt Physics as the `Jolt` module |
-| `modules/` | [Modules to share](modules/README.md) between programs, that are not in `std/`: ciphers, a network, JSON, pictures, sound, shaders, a renderer |
+| `modules/` | [Modules to share](modules/README.md) between programs, that are not in `std/`: ciphers, a network, JSON, pictures, sound, shaders, a renderer, windows with buttons |
 | `docs/` | The documentation |
 | `examples/` | Small programs |
 | `bench/` | [Tasks for a coding agent](bench/README.md), to measure whether a change of the compiler or the documentation helps it |
@@ -162,6 +162,7 @@ your `PATH`. [Start](docs/start.md) goes through this step by step.
 | Call C, or be called by it | [C](docs/c.md) |
 | Write a kernel or a driver | [Without an operating system](docs/freestanding.md), [Raw memory and instructions](docs/memory.md) |
 | Call Slarp from a browser or Node.js | [WebAssembly](docs/webassembly.md) |
+| Make a program with a window, or a desktop | [Viskom](docs/viskom.md) |
 | Draw shapes or a 3D scene, or let things fall and collide | [The lantern](docs/lantern.md), [Jolt](docs/jolt.md) |
 | See where Slarp is going | [An operating system](docs/os.md) |
 | Format a file, find what can be simpler, or get colours in an editor | [Style](docs/style.md) |

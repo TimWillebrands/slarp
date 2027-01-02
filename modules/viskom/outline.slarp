@@ -1,0 +1,128 @@
+; The last picture of an interface in words, and the way to use it without a hand: for a test, for an agent, and later for who reads a screen aloud.
+; It is made of the same tree as the picture, so a program does nothing for it.
+;
+; `Outline.of` gives a row for each thing, with a tab between its parts, as a view of SlarpOS has them (slarpos/lib/view.slarp reads these rows):
+;
+;   KIND  ID  LABEL  VALUE  MORE
+;
+;   text            LABEL, and VALUE is off for something that cannot be used now
+;   head            LABEL, above what belongs together
+;   item     ID     LABEL. Somebody can press it. VALUE is on for one that is chosen or open, and MORE has the keys that do the same
+;   switch   ID     LABEL, and VALUE is on or off
+;   choice   ID     LABEL, and VALUE is what it is now. A press opens the others, each of them an item
+;   field    ID     LABEL, and VALUE is a text or a number that somebody can change
+;   meter           LABEL, and VALUE is 0 to 100
+;
+; The ID is the id in the program, and for one of many also its number, as in row#3. While a dialog is open only that is there.
+; `Outline.act!` takes the ID and a new VALUE. What comes of it is an event, as from a hand.
+(include "parts.slarp")
+
+(defmodule Viskom
+  (defmodule Outline
+    (use Basis)
+    (private word number numbered? row cells label reached)
+    (sig word (Fn [(Ptr Byte)] (Array Byte)))
+    (defn word [s] (String.from-cstr s))
+    (sig number (Fn [Float64] (Array Byte)))
+    (defn number [x] (if (= x (floor x)) (str (cast Int x)) (str x)))
+    ; Is this one of many, so that its number says which?
+    (sig numbered? (Fn [(Ref Viskom) (Ref Node)] Bool))
+    (defn numbered? [u n]
+      (let [kind @(Node.kind n) near (if (> @(Node.layer n) 0) @(Node.near (node u @(Node.layer n))) -1)]
+        (any (/= @(Node.item n) 0) (= kind ITEM) (= kind TAB) (= kind RADIO) (= kind COLUMN-HEAD)
+             (and (= kind CHOICE) (and (>= near 0) (= @(Node.kind (node u (Int.max 0 near))) COMBO))))))
+    ; What `act!` knows node n by.
+    (sig id-of (Fn [(Ref Viskom) (Ref Node)] (Array Byte)))
+    (defn id-of [u n] (cond (Pointer.null? @(Node.id n)) [] (numbered? u n) (str @(Node.id n) "#" @(Node.item n)) (word @(Node.id n))))
+    ; A tab or a new line in a part would make another row of it.
+    (sig row (Fn [(Ptr Byte) (Ref (Array Byte)) (Ref (Array Byte)) (Ref (Array Byte)) (Ref (Array Byte))] (Array Byte)))
+    (defn row [kind id label value more]
+      (let [out (word kind)]
+        (do (foreach [part &[@id @label @value @more]]
+              (do (set! out (Array.push-back out \tab)) (foreach [c part] (set! out (Array.push-back out (if (< @c \space) \space @c))))))
+            (Array.push-back out \newline))))
+    ; The words in the parts of node i, one after the other.
+    (sig cells (Fn [(Ref Viskom) Int] (Array Byte)))
+    (defn cells [u i]
+      (let [out (the (Array Byte) [])]
+        (do (for [k (+ i 1) @(Node.end (node u i))]
+              (let [s (Node.text (node u k))]
+                (when (> (Array.length s) 0) (set! out (String.append (if (> (Array.length &out) 0) (String.append-cstr out "  ") out) s)))))
+            out)))
+    ; What it is called: its name, or else the words on it, or else its tip.
+    (sig label (Fn [(Ref Viskom) Int] (Array Byte)))
+    (defn label [u i]
+      (let [n (node u i) own (or (= @(Node.kind n) WRITING) (= @(Node.kind n) COMBO)) up (node u (Int.max 0 @(Node.up n)))]
+        (cond (> (Array.length (Node.name n)) 0) @(Node.name n)
+              (and (= @(Node.kind n) WRITING) (> (Array.length (Node.name up)) 0)) @(Node.name up)
+              (and (not own) (> (Array.length (Node.text n)) 0)) @(Node.text n)
+              (and (= @(Node.kind n) ITEM) (> @(Node.end n) (+ i 1))) (cells u i)
+              @(Node.tip n))))
+    ; The layers that somebody can reach now: all of them, or from the highest dialog on.
+    (sig reached (Fn [(Ref Viskom)] (Array Int)))
+    (defn reached [u]
+      (let [all-of-them (layers u) from 0]
+        (do (for [k 0 (Array.length &all-of-them)] (when (is? (node u @(Array.nth &all-of-them k)) MODAL) (set! from k)))
+            (Array.slice &all-of-them from (Array.length &all-of-them)))))
+
+    ; The row for node i, or nothing if it says nothing.
+    (sig row-of (Fn [(Ref Viskom) Int] (Array Byte)))
+    (defn row-of [u i]
+      (let [n (node u i) kind @(Node.kind n) id (id-of u n) name (label u i) on (if (is? n ON) (word "on") (word "off")) none (word "")]
+        (cond (any (= kind CELL) (= kind TIP) (= kind KEYS)) none
+              (any (= kind FIELD) (= kind WRITING) (= kind SLIDER) (= kind COMBO) (= kind CHECK) (= kind RADIO))
+              (let [value (cond (= kind SLIDER) (number @(Node.value n))
+                                (= kind COMBO) @(Node.text n)
+                                (or (= kind CHECK) (= kind RADIO)) on
+                                (is? n SECRET) (word "***")
+                                @(Viskom.value-of n))]
+                (cond (is? n OFF) (row "text" &none &name &value &none)
+                      (= kind COMBO) (row "choice" &id &name &value &none)
+                      (or (= kind CHECK) (= kind RADIO)) (row "switch" &id &name &value &none)
+                      (row "field" &id &name &value &none)))
+              (= kind PROGRESS) (row "meter" &none &name &(if (is? n BUSY) (word "") (number (floor (+ 0.5 (* 100.0 @(Node.value n)))))) &none)
+              (is? n PRESS)
+              (if (is? n OFF)
+                (row "text" &none &name &on &none)
+                (row "item" &id &name
+                     &(if (or (is? n ON) (and (is? n POPS) (Viskom.open? u @(Node.key n)))) (if (= kind CAPTION) (word "") (word "on")) (word ""))
+                     (if (= kind CHOICE) (Node.more n) &none)))
+              (= (Array.length &name) 0) none
+              (any (= kind HEAD) (= kind GROUP-BOX) (= kind WINDOW)) (row "head" &none &name &none &none)
+              (= kind TITLE) none
+              (= (Array.length (Node.text n)) 0) none
+              (row "text" &none &name &none &none))))
+    ; All that is there, the lowest layer first.
+    (sig of (Fn [(Ref Viskom)] (Array Byte)))
+    (defn of [u]
+      (let [out (word "")]
+        (do (foreach [root &(reached u)]
+              (let [i @root]
+                (while (< i @(Node.end (node u @root)))
+                  (let [n (node u i)]
+                    (do (when (= @(Node.layer n) @root) (set! out (String.append out &(row-of u i))))
+                        (set! i (if (= @(Node.kind n) ITEM) (Int.max (+ i 1) @(Node.end n)) (+ i 1))))))))
+            out)))
+    ; The node with this ID that somebody can use now, or -1. The highest one counts.
+    (sig find (Fn [(Ref Viskom) (Ref (Array Byte))] Int))
+    (defn find [u id]
+      (let [found -1 can (bit-or (bit-or PRESS HOLD) TYPES)]
+        (do (foreach [root &(reached u)]
+              (for [i @root @(Node.end (node u @root))]
+                (let [n (node u i)]
+                  (when (all (= @(Node.layer n) @root) (/= (bit-and @(Node.flags n) can) 0) (not (is? n OFF)) (String.= &(id-of u n) id))
+                    (set! found i)))))
+            found)))
+    ; Uses the part with this ID: a new text for a field, a number for a slider, on or off for a switch. `open` is a second press. Anything else is a
+    ; press. False if there is no such part now, or if it cannot be that.
+    (sig act! (Fn [(Ref Viskom) (Ref (Array Byte)) (Ref (Array Byte))] Bool))
+    (defn act! [u id value]
+      (let [i (find u id)]
+        (if (< i 0) false
+          (let [n (node u i) kind @(Node.kind n)]
+            (cond (is? n TYPES) (do (Viskom.tell! u @(Node.id n) @(Node.item n) true 0.0 0.0 (Letters.clean value (= kind WRITING) Typing.MOST)) true)
+                  (= kind SLIDER) (match (String.to-float value) (Maybe.Just x) (do (Viskom.slide! u i x) true) (Maybe.Nothing) false)
+                  (and (or (= kind CHECK) (= kind RADIO)) (String.= value &(if (is? n ON) (word "on") (word "off")))) true
+                  (and (is? n TWICE) (String.= value &(word "open"))) (do (Viskom.tell! u @(Node.opens n) @(Node.item n) true 0.0 0.0 []) true)
+                  (is? n PRESS) (do (Viskom.press! u i) true)
+                  false)))))))

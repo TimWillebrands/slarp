@@ -1,7 +1,7 @@
 # The lantern
 
 Draw flat shapes, text and glass, or a 3D scene with light that bounces. The lantern is a renderer in Slarp, with its shaders. Nothing has to be built or
-downloaded for it.
+downloaded for it. For a window with buttons, start at [Viskom](viskom.md), which draws with it.
 
 | You want to draw | Include | On |
 | --- | --- | --- |
@@ -85,7 +85,7 @@ The same function `card`, with other lines around it:
 ```
 
 It prints 80000, as there are 4 bytes for each pixel. `Device.read-texture` is for a file or a test. In a window, give its surface to `Device.open-window!` after
-`Board.open!`, and every `Board.draw!` shows there.
+`Board.open!`, and every `Board.draw!` shows there. `modules/viskom/app.slarp` does that, with a window of SDL.
 
 ### Without a graphics processor
 

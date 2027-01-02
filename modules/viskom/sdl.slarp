@@ -1,0 +1,170 @@
+; SDL 3: a window, the keys, the pointer and the clipboard, on every system. Only this file knows SDL. The library is loaded while the program
+; runs, so without it `open!` gives false, and `why` says what is missing. It looks beside the program first and then in the system.
+(include "lantern/basis.slarp")
+(include "native.slarp")
+
+(defmodule Sdl
+  (use Basis)
+  (private calls name-list named full-names all-names ready find! here?)
+  ; The functions, in the order of this list. A call is (sdl PollEvent (Fn [(Ptr Int)] Bool) event).
+  (defndynamic name-list []
+    '(Init Quit GetError CreateWindow DestroyWindow GetWindowSizeInPixels GetWindowSize ShowWindow SetWindowTitle SetWindowMinimumSize PollEvent
+           PushEvent WaitEvent
+           WaitEventTimeout GetTicksNS StartTextInput StopTextInput SetTextInputArea SetClipboardText GetClipboardText free
+           Vulkan_GetInstanceExtensions Vulkan_CreateSurface
+           SetAppMetadata ShowSimpleMessageBox Metal_CreateView Metal_GetLayer CreateSystemCursor SetCursor CaptureMouse GetCurrentTime
+           TimeToDateTime))
+  (defndynamic named [name names i]
+    (cond (empty? names) (macro-error "sdl: that function is not in the list")
+          (= name (car names)) i
+          (named name (cdr names) (+ i 1))))
+  (def calls (static Int 64))
+  (defmacro sdl [name type :rest values]
+    `(Pointer.call %type (Pointer.at Byte (Pointer.get calls %(named name (name-list) 0))) %@values))
+  (defndynamic full-names [names] (if (empty? names) '() (cons (str (Symbol.concat 'SDL_ (car names))) (full-names (cdr names)))))
+  (defmacro all-names [] `[%@(full-names (name-list))])
+
+  (def INIT-VIDEO 0x20)
+  (def WINDOW-HIDDEN 8) (def WINDOW-RESIZABLE 0x20) (def WINDOW-DENSE 0x2000) (def WINDOW-VULKAN 0x10000000) (def WINDOW-METAL 0x20000000)
+
+  (sig why (Fn [] (Ptr Byte)))
+  (defn why []
+    (if ready
+      (sdl GetError (Fn [] (Ptr Byte)))
+      "SDL 3 is not here. Install it (brew install sdl3, apt install libsdl3-0), or put the library beside the program"))
+  (def ready false)
+  ; Finds the library. The second time it is there already.
+  (sig load! (Fn [] Bool))
+  (defn load! [] (do (unless ready (set! ready (find!))) ready))
+  (sig find! (Fn [] Bool))
+  (defn find! []
+    (let [text (String.from-cstr " ") names (all-names) found false name (Native.choose "libSDL3.0.dylib" "libSDL3.so.0" "SDL3.dll")]
+      (do (for [i 0 (Array.length &names)]
+            (set! text (String.append-cstr (String.append-cstr text (if (= i 0) "" " ")) @(Array.nth &names i))))
+          (set! text (Array.push-back text 0u8))
+          (foreach [folder &["./" "/opt/homebrew/lib/" "/usr/local/lib/" "/usr/lib/x86_64-linux-gnu/" "/usr/lib/aarch64-linux-gnu/" "/usr/lib/"]]
+            (let [path (String.append-cstr (String.from-cstr @folder) name)]
+              (when (not found)
+                (let [cstr (Array.push-back path 0u8)]
+                  (when (here? (Array.unsafe-raw &cstr)) (set! found (Native.load calls (Array.unsafe-raw &cstr) (Array.unsafe-raw &text))))))))
+          (when (and (not found) (Native.is-windows)) (set! found (Native.load calls name (Array.unsafe-raw &text))))
+          found)))
+  (sig here? (Fn [(Ptr Byte)] Bool))
+  (defn here? [path] (match (read-file path) (Maybe.Just _bytes) true (Maybe.Nothing) false))
+
+  (sig open! (Fn [] Bool))
+  (defn open! [] (and (load!) (sdl Init (Fn [UInt32] Bool) (cast UInt32 INIT-VIDEO))))
+  (sig close! (Fn [] Unit))
+  (defn close! [] (sdl Quit (Fn [] Unit)))
+  ; A window, or 0.
+  (sig window! (Fn [(Ptr Byte) Int Int Int] Int))
+  (defn window! [title wide high flags]
+    (sdl CreateWindow (Fn [(Ptr Byte) Int32 Int32 Int] Int) title (cast Int32 wide) (cast Int32 high) flags))
+  (sig show! (Fn [Int] Unit))
+  (defn show! [window] (do (sdl ShowWindow (Fn [Int] Bool) window) ()))
+  (sig title! (Fn [Int (Ptr Byte)] Unit))
+  (defn title! [window title] (do (sdl SetWindowTitle (Fn [Int (Ptr Byte)] Bool) window title) ()))
+  (sig least! (Fn [Int Int Int] Unit))
+  (defn least! [window wide high] (do (sdl SetWindowMinimumSize (Fn [Int Int32 Int32] Bool) window (cast Int32 wide) (cast Int32 high)) ()))
+  ; What this program is, for the system: call it before `open!`.
+  (sig introduce! (Fn [(Ptr Byte)] Unit))
+  (defn introduce! [name]
+    (when (load!) (do (sdl SetAppMetadata (Fn [(Ptr Byte) (Ptr Byte) (Ptr Byte)] Bool) name (Pointer.at Byte 0) (Pointer.at Byte 0)) ())))
+  ; Says something in a window of the system, and waits until somebody closed it.
+  (sig tell! (Fn [(Ptr Byte) (Ptr Byte)] Unit))
+  (defn tell! [title text] (do (sdl ShowSimpleMessageBox (Fn [UInt32 (Ptr Byte) (Ptr Byte) Int] Bool) 16u32 title text 0) ()))
+  ; Its size in pixels, and in the units of the pointer: [wide high wide high].
+  (sig sizes (Fn [Int] (Array Int)))
+  (defn sizes [window]
+    (let [cells [0i32 0i32 0i32 0i32] p (Array.unsafe-raw &cells)]
+      (do (sdl GetWindowSizeInPixels (Fn [Int (Ptr Int32) (Ptr Int32)] Bool) window p (Pointer.add p 1))
+          (sdl GetWindowSize (Fn [Int (Ptr Int32) (Ptr Int32)] Bool) window (Pointer.add p 2) (Pointer.add p 3))
+          [(cast Int (Pointer.get p 0)) (cast Int (Pointer.get p 1)) (cast Int (Pointer.get p 2)) (cast Int (Pointer.get p 3))])))
+  ; Whether keys come as text too, and where that text appears, for who writes with more keys than letters.
+  (sig type! (Fn [Int Bool] Unit))
+  (defn type! [window yes] (do (if yes (sdl StartTextInput (Fn [Int] Bool) window) (sdl StopTextInput (Fn [Int] Bool) window)) ()))
+  (sig type-at! (Fn [Int Int Int Int Int] Unit))
+  (defn type-at! [window x y w h]
+    (let [box [(cast Int32 x) (cast Int32 y) (cast Int32 w) (cast Int32 h)]]
+      (do (sdl SetTextInputArea (Fn [Int (Ptr Int32) Int32] Bool) window (Array.unsafe-raw &box) 0i32) ())))
+  (sig copy! (Fn [(Ptr Byte)] Unit))
+  (defn copy! [text] (do (sdl SetClipboardText (Fn [(Ptr Byte)] Bool) text) ()))
+  (sig clipboard (Fn [] (Array Byte)))
+  (defn clipboard []
+    (let [p (sdl GetClipboardText (Fn [] (Ptr Byte)))]
+      (if (Pointer.null? p) [] (let [text (String.from-cstr p)] (do (sdl free (Fn [(Ptr Byte)] Unit) p) text)))))
+  ; The pointer looks like this from now on: 0 an arrow, 1 a bar for text, 5 to 8 arrows to two sides, 11 a hand.
+  (def cursors (static Int 16))
+  (sig cursor! (Fn [Int] Unit))
+  (defn cursor! [which]
+    (do (when (= (Pointer.get cursors which) 0) (Pointer.set! cursors which (sdl CreateSystemCursor (Fn [Int32] Int) (cast Int32 which))))
+        (sdl SetCursor (Fn [Int] Bool) (Pointer.get cursors which))
+        ()))
+  ; While a button is down the pointer also counts outside the window.
+  (sig hold! (Fn [Bool] Unit))
+  (defn hold! [yes] (do (sdl CaptureMouse (Fn [Bool] Bool) yes) ()))
+  ; Nanoseconds since SDL started.
+  (sig now (Fn [] Int))
+  (defn now [] (sdl GetTicksNS (Fn [] Int)))
+
+  ; The time where this computer is: year, month, day, hour, minute, second, and the day of the week from 0 for Sunday.
+  ; All of them are 0 without SDL.
+  (sig time-here (Fn [] (Array Int)))
+  (defn time-here []
+    (let [cell [0] parts (Array.repeat 9 0i32)]
+      (do (when (load!)
+            (do (sdl GetCurrentTime (Fn [(Ptr Int)] Bool) (Array.unsafe-raw &cell))
+                (sdl TimeToDateTime (Fn [Int (Ptr Int32) Bool] Bool) @(Array.nth &cell 0) (Array.unsafe-raw &parts) true)
+                ()))
+          (Array.map &[0 1 2 3 4 5 7] (fn [i] (cast Int @(Array.nth &parts @i)))))))
+
+  ; What a window for Vulkan needs: the address of an array of C strings, and how many.
+  (sig vulkan-extensions (Fn [(Ptr Int32)] Int))
+  (defn vulkan-extensions [count] (sdl Vulkan_GetInstanceExtensions (Fn [(Ptr Int32)] Int) count))
+  ; The VkSurfaceKHR of the window, or 0.
+  (sig surface! (Fn [Int Int] Int))
+  (defn surface! [window instance]
+    (let [cell [0]]
+      (if (sdl Vulkan_CreateSurface (Fn [Int Int Int (Ptr Int)] Bool) window instance 0 (Array.unsafe-raw &cell)) @(Array.nth &cell 0) 0)))
+  ; The CAMetalLayer of the window, on macOS, or 0.
+  (sig metal-layer! (Fn [Int] Int))
+  (defn metal-layer! [window] (let [view (sdl Metal_CreateView (Fn [Int] Int) window)] (if (= view 0) 0 (sdl Metal_GetLayer (Fn [Int] Int) view))))
+
+  ; --- what happened ---------------------------------------------------------
+
+  ; An SDL_Event is 128 bytes. `poll!` and `wait!` put the next one here; the functions below read it, each only for its own kind.
+  (def event (static Int 16))
+  (def QUIT 0x100) (def EXPOSED 0x204) (def RESIZED 0x206) (def PIXELS-CHANGED 0x207) (def MOUSE-LEFT 0x20D) (def CLOSED 0x210)
+  (def DENSITY-CHANGED 0x214) (def KEY-DOWN 0x300) (def TEXT 0x303)
+  (def MOUSE-MOVED 0x400) (def MOUSE-DOWN 0x401) (def MOUSE-UP 0x402) (def WHEEL 0x403) (def USER 0x8000)
+  (sig poll! (Fn [] Bool))
+  (defn poll! [] (sdl PollEvent (Fn [(Ptr Int)] Bool) event))
+  ; Waits for the next one: this many thousandths of a second, or with -1 as long as it takes.
+  (sig wait! (Fn [Int] Bool))
+  (defn wait! [thousandths]
+    (if (< thousandths 0)
+      (sdl WaitEvent (Fn [(Ptr Int)] Bool) event)
+      (sdl WaitEventTimeout (Fn [(Ptr Int) Int32] Bool) event (cast Int32 thousandths))))
+  ; Puts an event behind the others, as if it came from the system: 16 words, of which the first is its kind. Any thread can call this.
+  (sig send! (Fn [(Ref (Array Int))] Unit))
+  (defn send! [words]
+    (do (assert (= (Array.length words) 16) "sdl: an event has 16 words") (sdl PushEvent (Fn [(Ptr Int)] Bool) (Array.unsafe-raw words)) ()))
+  ; Wakes who waits.
+  (sig wake! (Fn [] Unit))
+  (defn wake! [] (let [mine (Array.repeat 16 0)] (do (Array.aset! &mine 0 USER) (send! &mine))))
+  (sig int32-at (Fn [Int] Int))
+  (defn int32-at [at] (cast Int (Pointer.get (Pointer.at Int32 (+ (Pointer.address event) at)) 0)))
+  (sig byte-at (Fn [Int] Int))
+  (defn byte-at [at] (cast Int (Pointer.get (Pointer.at Byte (+ (Pointer.address event) at)) 0)))
+  (sig float-at (Fn [Int] Float64))
+  (defn float-at [at] (cast Float64 (Pointer.get (Pointer.at Float32 (+ (Pointer.address event) at)) 0)))
+  (defn kind [] (int32-at 0))
+  (defn key-place [] (int32-at 24))          ; a scancode: the place of the key, whatever is printed on it
+  (defn key-sign [] (int32-at 28))           ; a keycode: what is printed on it
+  (defn key-with [] (bit-and (int32-at 32) 0xFFFF))   ; Shift 3, Ctrl 0xC0, Alt 0x300, Cmd 0xC00
+  (sig typed (Fn [] (Ptr Byte)))
+  (defn typed [] (Pointer.at Byte (Pointer.get event 3)))
+  (defn mouse-x [] (float-at 28)) (defn mouse-y [] (float-at 32))
+  (defn button [] (byte-at 24))
+  (defn presses [] (byte-at 26))             ; the how manieth press in a short while this is
+  (defn wheel-y [] (float-at 28)))
