@@ -1,0 +1,81 @@
+; A map, that other languages call a dictionary or a hash table: values that you look up by a text. It remembers in which order
+; the keys came in.
+;
+;   (let [prices (Map.new) ...]
+;     (set! prices (Map.set prices &fish 12))
+;     (Map.get &prices &fish)                             ; (Maybe.Just 12)
+;     (set! count (Map.update count &word 0 (fn [n] (+ n 1))))
+;     (foreach [fish (Map.keys &prices)] ...))
+;
+; For another key, make a text of it: &(str x "," y).
+(deftype (Map a) (Rows [(Array (Array Byte)) (Array a) (Array Int)]))
+
+(defmodule Map
+  (private hash spot placed)
+  ; The rows are keys, values, and slots: those have the place of a key plus 1, or 0 where there is none. They are never more than
+  ; half full. Up to 8 keys there are no slots: to look at all keys is as quick then, and a small map costs little. It is a sum and no struct, as only a `match` can take one apart without copies.
+
+  (sig new (Fn [] (Map a)))
+  (defn new [] (Map.Rows (the (Array (Array Byte)) []) [] []))
+
+  (sig keys (Fn [(Ref (Map a))] (Ref (Array (Array Byte)))))
+  (defn keys [m] (match-ref m (Map.Rows k _ _) k))
+  ; In the same order.
+  (sig values (Fn [(Ref (Map a))] (Ref (Array a))))
+  (defn values [m] (match-ref m (Map.Rows _ v _) v))
+  (sig size (Fn [(Ref (Map a))] Int))
+  (defn size [m] (Array.length (keys m)))
+
+  (sig hash (Fn [(Ref (Array Byte))] Int))
+  (defn hash [s]
+    (let [h 5381 i 0 n (Array.length s)]
+      (do (while (< i n) (do (set! h (bit-and (+ (* h 33) (cast Int @(Array.nth s i))) 0x3fffffffffff)) (set! i (+ i 1))))
+          (bit-xor h (bit-shift-right h 17)))))
+
+  ; The slot that has this key, or the empty one where it would go.
+  (sig spot (Fn [(Ref (Array Int)) (Ref (Array (Array Byte))) (Ref (Array Byte))] Int))
+  (defn spot [slots all key]
+    (let [mask (- (Array.length slots) 1) i (bit-and (hash key) mask)]
+      (do (while (let [k @(Array.nth slots i)] (and (/= k 0) (not (String.= key (Array.nth all (- k 1)))))) (set! i (bit-and (+ i 1) mask)))
+          i)))
+
+  ; Slots for these keys, so many of them.
+  (sig placed (Fn [(Ref (Array (Array Byte))) Int] (Array Int)))
+  (defn placed [all room]
+    (let [slots (Array.repeat room 0)]
+      (do (for [i 0 (Array.length all)] (Array.aset! &slots (spot &slots all (Array.nth all i)) (+ i 1))) slots)))
+
+  ; The place of a key in `keys` and `values`, or -1. It stays the same.
+  (sig find (Fn [(Ref (Map a)) (Ref (Array Byte))] Int))
+  (defn find [m key]
+    (match-ref m
+      (Map.Rows all _ slots)
+      (if (> (Array.length slots) 0) (- @(Array.nth slots (spot slots all key)) 1)
+        (let [i (- (Array.length all) 1)] (do (while (and (>= i 0) (not (String.= key (Array.nth all i)))) (set! i (- i 1))) i)))))
+  (sig has (Fn [(Ref (Map a)) (Ref (Array Byte))] Bool))
+  (defn has [m key] (>= (find m key) 0))
+  ; A copy of the value with this key.
+  (sig get (Fn [(Ref (Map a)) (Ref (Array Byte))] (Maybe a)))
+  (defn get [m key] (let [i (find m key)] (if (< i 0) (Maybe.Nothing) (Maybe.Just @(Array.nth (values m) i)))))
+
+  ; With this value for this key, instead of the one that it had.
+  (sig set (Fn [(Map a) (Ref (Array Byte)) a] (Map a)))
+  (defn set [m key value]
+    (let [i (find &m key)]
+      (match m
+        (Map.Rows all values slots)
+        (if (>= i 0) (Map.Rows all (Array.aset values i value) slots)
+          (let [more (Array.push-back all @key) n (Array.length &more) room (Array.length &slots)]
+            (cond (and (= room 0) (<= n 8)) (Map.Rows more (Array.push-back values value) slots)
+                  (> (* 2 n) room) (let [wider (placed &more (if (= room 0) 32 (* 2 room)))] (Map.Rows more (Array.push-back values value) wider))
+                  (let [free (spot &slots &more key)] (Map.Rows more (Array.push-back values value) (Array.aset slots free n)))))))))
+
+  ; With f of the value that this key had, or else of `start`. Nothing is copied: (Map.update m &k [] (fn [xs] (Array.push-back xs x))).
+  (sig update (Fn [(Map a) (Ref (Array Byte)) a (Fn [a] a)] (Map a)))
+  (defn update [m key start f]
+    (let [i (find &m key)]
+      (if (< i 0) (set m key (f start))
+        (match m
+          (Map.Rows all values slots)
+          (let [old (replace! (Array.nth &values i) start)]
+            (do (replace! (Array.nth &values i) (f old)) (Map.Rows all values slots))))))))

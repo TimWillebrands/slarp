@@ -49,7 +49,7 @@ The name says what a lane is and how many there are.
 
 ## Operators
 
-`+`, `-` and `*` work on each lane, and wrap as [they do for one number](numbers.md#limits-and-conversions). `/` works on floats only.
+`+`, `-` and `*` work on each lane, and wrap as [they do for one number](numbers.md#overflow-limits-and-conversions). `/` works on floats only.
 `bit-and`, `bit-or`, `bit-xor` and `bit-not` work on integers and on masks. `bit-shift-left` and `bit-shift-right` take a vector of integers and one
 `Int`, the number of places for all lanes.
 
@@ -140,7 +140,7 @@ have the same mask: what `Float32x4.lt` gives fits in `Int32x4.select`.
 
 ## Other lanes
 
-`(cast Int32x4 v)` converts each lane as [`cast` does for one number](numbers.md#limits-and-conversions). The number of lanes stays the same, so you
+`(cast Int32x4 v)` converts each lane as [`cast` does for one number](numbers.md#overflow-limits-and-conversions). The number of lanes stays the same, so you
 can convert between `Float32x4`, `Int32x4` and `UInt32x4`, for example. To get lanes of another width, use `low`, `high` and `narrow`.
 
 ```clojure

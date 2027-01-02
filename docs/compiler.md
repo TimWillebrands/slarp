@@ -7,7 +7,7 @@ its own page:
 | --- | --- |
 | A form, a type, a rule about ownership, modules or macros | [Front end](front-end.md) |
 | What an error says, or `slarp check`, `sigs`, `look`, `eval` and `test` | [Diagnostics](diagnostics.md) |
-| `slarp fmt`, `lint` or `editor` | [fmt, lint and editor](diagnostics.md#fmt-lint-and-editor) |
+| `slarp fmt`, `lint`, `editor` or `docs` | [fmt, lint, editor and docs](diagnostics.md#fmt-lint-editor-and-docs) |
 | The machine code, a processor, or a system that programs run on | [Back end](back-end.md) |
 | These pages | [Add or change a page](#add-or-change-a-page) |
 

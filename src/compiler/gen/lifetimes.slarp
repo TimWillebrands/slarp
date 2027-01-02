@@ -3,7 +3,7 @@
   (use Tables Output Diagnostics Broken Facts Fixes Nodes Infer.Terms Types Drops Closures Data Numbers Near Source Expand.State)
   (private max-source source-count source-node source-lo source-hi source-next env-source
            find-source emit-at emit-made is-written last-in note-functions same-elements note-copy-fix looking-callee note-fn-copy may-end
-           may-go-before is-live is-alone)
+           may-go-before is-live is-loan loans may-copy-loan note-copies)
 
   ; By local, as env-moved is. The nodes are 0 if there is none to show.
   (def env-moved-at (static Int 10000))   ; the name that moved it out, or the fn that took it
@@ -140,18 +140,61 @@
   (sig is-live (Fn [Int] Bool))
   (defn is-live [i] (or (not (Pointer.get env-moved i)) (Pointer.get env-kept i)))
 
-  ; Is local i all that borrows from e?
-  (sig is-alone (Fn [Int Int] Bool))
-  (defn is-alone [i e]
+  ; Does local i borrow from e?
+  (sig is-loan (Fn [Int Int] Bool))
+  (defn is-loan [i e] (and (is-live i) (and (<= (Pointer.get env-lo i) e) (>= (Pointer.get env-hi i) e))))
+
+  ; How many locals and waiting arguments borrow from e?
+  (sig loans (Fn [Int] Int))
+  (defn loans [e]
     (let [k 0 j 0 count 0]
-      (do (while (< k env-count)
-            (do (when (and (is-live k) (and (<= (Pointer.get env-lo k) e) (>= (Pointer.get env-hi k) e))) (set! count (+ count 1)))
-                (set! k (+ k 1))))
+      (do (while (< k env-count) (do (when (is-loan k e) (set! count (+ count 1))) (set! k (+ k 1))))
           (while (< j arg-count)
             (do (when (and (<= (Pointer.get val-lo (Pointer.get arg-val j)) e) (>= (Pointer.get val-hi (Pointer.get arg-val j)) e))
                   (set! count (+ count 1)))
                 (set! j (+ j 1))))
-          (= count 1))))
+          count)))
+
+  ; Could local i have a copy of what it points to, so that it does not borrow from e?
+  (sig may-copy-loan (Fn [Int Int] Bool))
+  (defn may-copy-loan [i e]
+    (let [s (Pointer.get env-sym i) r (Pointer.get env-type i) at (Pointer.get env-bound-at i)]
+      (and (and (is-written s) (is-ref r)) (and (and (/= at 0) (= at (find-source i e))) (may-copy at s (ty-arg r))))))
+
+  ; Some locals borrow from e, and are still used. If copies are as good, this says how to make them, and gives true.
+  (sig note-copies (Fn [Int] Bool))
+  (defn note-copies [e]
+    (let [i 0 count 0 good true said 0]
+      (do (while (< i env-count)
+            (do (when (is-loan i e) (do (set! count (+ count 1)) (when good (set! good (may-copy-loan i e)))))
+                (set! i (+ i 1))))
+          (set! good (and good (and (> count 0) (= count (loans e)))))
+          (when good
+            (do (fact (if (= count 1) "fix: bind a copy: " "fix: bind copies: "))
+                (set! i 0)
+                (while (< i env-count)
+                  (do (when (is-loan i e)
+                        (do (when (> said 0) (emit " "))
+                            (emit-sym (Pointer.get env-sym i))
+                            (emit " @")
+                            (emit-form (Pointer.get env-bound-at i) part-room)
+                            (set! said (+ said 1))))
+                      (set! i (+ i 1))))
+                (emit ", and write ")
+                (set! i    0)
+                (set! said 0)
+                (while (< i env-count)
+                  (do (when (and (is-loan i e) (may-copy-loan i e))
+                        (let [s    (Pointer.get env-sym i)
+                              bare (and (= lent 0) (and (= cur-inst 0) (owns-nothing (ty-arg (Pointer.get env-type i)))))]
+                          (do (when (> said 0) (emit " and "))
+                              (when (not bare) (put \&))
+                              (emit-sym s)
+                              (emit (if bare " for @" " for "))
+                              (emit-sym s)
+                              (set! said (+ said 1)))))
+                      (set! i (+ i 1))))))
+          good)))
 
   ; Node n wants to take local e away, and a local or a waiting argument borrows from it.
   (sig note-borrowed (Fn [Int Int] Unit))
@@ -172,11 +215,12 @@
                   (do (fact "borrowed by ")
                       (if (>= by 0) (emit-sym by) (emit "a temporary"))
                       (emit-made at)
-                      (when (and (and (is-written by) (and (= how as-given) (is-alone i e)))
-                                 (may-end (Pointer.get env-bound-at i) (if (= taker 0) n taker)))
-                        (do (fact "fix: first end the let of ") (emit-sym by)
-                            (when (and copy (= taker 0)) (do (emit ", or copy ") (emit-sym s) (emit ": @&") (emit-sym s)))
-                            (set! copy false)))))
+                      (when (and (is-written by) (= how as-given))
+                        (let [ends (and (= (loans e) 1) (may-end (Pointer.get env-bound-at i) (if (= taker 0) n taker)))]
+                          (when (or ends (and (or (not copy) (= taker 0)) (note-copies e)))
+                            (do (when ends (do (fact "fix: first end the let of ") (emit-sym by)))
+                                (when (and copy (= taker 0)) (do (emit ", or copy ") (emit-sym s) (emit ": @&") (emit-sym s)))
+                                (set! copy false)))))))
                 (>= j 0)
                 (do (fact "borrowed by what comes before it") (emit-made (Pointer.get arg-at j)))
                 (do (set! i (- env-count 1))

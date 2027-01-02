@@ -190,7 +190,7 @@ $ slarp lint shop.slarp
 - **`sigs`** prints what the file defines, with the types that you left out.
 - **`look`** finds a definition by its name, wherever it is: in the file, in what it includes, or in the language. Use it instead of `grep`.
 - **`eval`** prints the value of each expression. It does not run `main`, and the file does not need one.
-- **`test`** runs every function whose name starts with `test-`, that has no parameters and gives a `Bool`.
+- **`test`** runs every function whose name starts with `test-` and that gives a `Bool`. It [makes inputs](commands.md#tests-with-parameters) for one with parameters.
 - **`fmt`** gives the file [the layout](style.md) that all Slarp has. This one had it already.
 - **`lint`** says what compiles and can be simpler. `slarp editor neovim` gives you [colours](style.md#editors), and works for `vim` and `vscode` too.
 

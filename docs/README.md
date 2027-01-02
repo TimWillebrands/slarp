@@ -1,11 +1,11 @@
 # Slarp docs <img src="slop-carp.svg" alt="" width="56" align="middle">
 
-Agents: read the [cheat sheet](cheatsheet.md), and ask `slarp` what a program or the library defines. It is quicker than `grep`, and knows the types:
+`slarp docs` prints this page, and what the pages have on anything: it is the `man` of Slarp. You do not have to know which page something is on.
 
 ```sh
-slarp look x.slarp 'Array.*' Maybe   # what x.slarp and its includes define: type, comment, place
-slarp check x.slarp                  # errors with their fix, and generic functions that do not work for every type
-slarp eval x.slarp '(f 1)'           # what an expression gives, without a main
+slarp docs 'read a file' map         # any words. This is what an agent needs, after the cheat sheet
+slarp docs ownership.md#copy         # a link of these pages
+slarp look '*sort*' 'Map.*'          # the functions of the library, with their type, comment and place
 ```
 
 Learn
@@ -45,6 +45,7 @@ Look up
 - [Commands](commands.md): every command of `slarp`, exit codes, targets
 - [Style](style.md): the layout of `slarp fmt`, what `slarp lint` finds, and colours for Neovim, Vim and VS Code
 - [Library](library.md): every function in `std/`
+- [Modules](../modules/README.md): JSON, XML, patterns, pictures, sound, ciphers and a network, in `modules/`
 - [Scripts](scripts.md): files, folders and other programs, instead of `sh`
 - [Errors](errors.md): every compiler message, its cause and the fix
 

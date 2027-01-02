@@ -263,7 +263,7 @@ For `argc` and older registrations that receive a C `int` as `Int`, use
 
 ## Command line arguments
 
-Give `main` the same parameters as in C. The first argument is at index 1. Index 0 depends on
+[`(Script.begin argc argv)`](scripts.md#begin-with-argc-and-argv) gives the arguments as Strings. Without it, give `main` the same parameters as in C. The first argument is at index 1. Index 0 depends on
 how the program was started: for a script it is the path of the script.
 
 ```clojure

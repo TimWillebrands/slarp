@@ -89,6 +89,7 @@ moved or replaced.
 x.slarp:5: error: still borrowed: xs
   in: (Array.push-back xs 4)
   borrowed by first, at x.slarp:4: (Array.nth &xs 0)
+  fix: bind a copy: first @(Array.nth &xs 0), and write first for @first
 ```
 
 And a reference cannot outlive what it points to.
@@ -399,7 +400,7 @@ A drop function that makes a new value of its own type never ends, because it ha
 | `used after move` | Did the first use need to own it? | Pass `&x` there, and let the function take a reference |
 | | Do both need their own value? | `@&x` for the first |
 | `moved in a loop` | The same questions, for every round | `&x`, or `set!` a new value in the loop |
-| `still borrowed` | Is the reference still needed? | End its `let` first, or copy what you need: `@(Array.nth &xs 0)` |
+| `still borrowed` | Is the reference still needed? | End its `let` first, or bind a copy of what you need: `first @(Array.nth &xs 0)` |
 | `reference outlives the value it borrows` | Who should own the result? | Return the value, not a reference |
 | | Was it a `set!`? | Declare what you borrow from before the variable |
 | | Of an array of closures, by a function that got it? | [Copy them in a loop](#filter-an-array-of-closures) |

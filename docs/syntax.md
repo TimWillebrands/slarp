@@ -86,7 +86,7 @@ Everything is an expression, and every body is one expression.
 | `(the T x)` | `x`, which must be a `T` |
 | `(show &x)` | [The value of `x` as text](data-types.md#show), an `(Array Byte)` |
 | `(str "a" n &x)` | [All of these as one text](data-types.md#str) |
-| `(cast T x)` | The number `x` [converted to numeric type `T`](numbers.md#limits-and-conversions), or each lane of a [vector](vectors.md#other-lanes) |
+| `(cast T x)` | The number `x` [converted to numeric type `T`](numbers.md#overflow-limits-and-conversions), or each lane of a [vector](vectors.md#other-lanes) |
 
 ```clojure
 (include "std.slarp")

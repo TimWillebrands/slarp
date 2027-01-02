@@ -8,6 +8,7 @@ layer over C. Functions that you do not use do not end up in your program. Ciphe
 | `std.slarp` | Everything on this page that the other rows do not have. It includes `malloc.slarp`, the allocator, `core.slarp` and `floats.slarp` | |
 | `core.slarp` | The same, without an allocator | [Your own allocator](memory.md#your-own-allocator) |
 | `process.slarp` | [Running programs](#running-programs) | `std.slarp` before it |
+| `map.slarp` | [Maps](#maps): values that you look up by a text | `std.slarp` before it |
 | `script.slarp` | [Scripts](scripts.md): files, folders, paths, the environment. It includes `process.slarp` | `std.slarp` before it |
 | `threads.slarp` | [Threads and lanes](#threads-and-lanes): all processors of the machine, locks, channels | `std.slarp` before it |
 | `cmd.slarp` | [Running programs without allocating](#without-allocating) | Nothing |
@@ -43,7 +44,7 @@ stops the program.
 | `Array.first` `Array.last` | `(Fn [(Ref (Array a))] (Maybe a))` | A copy of it, or `Nothing` if the array is empty |
 | `Array.any` `Array.all` | `(Fn [(Ref (Array a)) (Fn [(Ref a)] Bool)] Bool)` | Does the function say true to one of them, or to all? |
 
-`Array.sort-part` is the function behind `Array.sort`. It returns the positions in order.
+`Array.sort-part` is the function behind `Array.sort`. It puts the positions in order.
 
 ```clojure
 (include "std.slarp")
@@ -84,6 +85,49 @@ eel
 `refs` and `longest` [borrow](ownership.md#hold-a-reference) from `words`. The result of `Array.reduce`
 cannot be a bare reference, because it is a variable that changes. A struct with a reference in it can.
 
+## Maps
+
+`(include "map.slarp")`, after `std.slarp`, has a `Map`: values that you look up by a text. Other languages call it a hash map (`HashMap`), a hash table, a
+dictionary (`dict`) or an associative array. It is as quick for a million keys as for ten, and remembers the order in which they came in.
+
+| Function | Type | |
+| --- | --- | --- |
+| `Map.new` | `(Fn [] (Map a))` | |
+| `Map.set` | `(Fn [(Map a) (Ref (Array Byte)) a] (Map a))` | With this value for this key |
+| `Map.update` | `(Fn [(Map a) (Ref (Array Byte)) a (Fn [a] a)] (Map a))` | With the function applied to the value that the key had, or to this one if it had none. It copies nothing, so use this to count and to group |
+| `Map.get` | `(Fn [(Ref (Map a)) (Ref (Array Byte))] (Maybe a))` | A copy of the value |
+| `Map.has` | `(Fn [(Ref (Map a)) (Ref (Array Byte))] Bool)` | |
+| `Map.size` | `(Fn [(Ref (Map a))] Int)` | |
+| `Map.keys` `Map.values` | `(Fn [(Ref (Map a))] (Ref (Array (Array Byte))))` `(Fn [(Ref (Map a))] (Ref (Array a)))` | In the same order, the oldest first |
+| `Map.find` | `(Fn [(Ref (Map a)) (Ref (Array Byte))] Int)` | The place of a key in those two, or -1. `(Array.nth (Map.values &m) i)` lends the value |
+
+```clojure
+(include "std.slarp")
+(include "map.slarp")
+
+(defn main []
+  (let [count (Map.new) by-size (Map.new)]
+    (do (foreach [w &(String.words &(str "carp eel carp bream"))]
+          (let [word @w]
+            (do (set! count (Map.update count w 0 (fn [n] (+ n 1))))
+                (set! by-size (Map.update by-size &(str (Array.length w)) [] (fn [all] (Array.push-back all @&word)))))))
+        (for [i 0 (Map.size &count)]
+          (println-show &(str (Array.nth (Map.keys &count) i) " " (Array.nth (Map.values &count) i))))
+        (println-show &(Map.get &by-size &(str 4)))
+        (println-show &(Map.has &count &(str "pike")))
+        0)))
+```
+
+```text
+"carp 2"
+"eel 1"
+"bream 1"
+(Maybe.Just ["carp" "carp"])
+false
+```
+
+A key is a text. For something else, make a text of it: `&(str x "," y)`. You cannot take a key out.
+
 ## Maybe
 
 A value that can be missing: `(deftype (Maybe a) Nothing (Just [a]))`. Look inside with
@@ -109,7 +153,7 @@ A value that can be missing: `(deftype (Maybe a) Nothing (Just [a]))`. Look insi
 42 0
 ```
 
-## Text
+## Strings
 
 There are two kinds of text. A literal such as `"hi"` is a *C string*: a `(Ptr Byte)` that ends in
 a 0 byte and never changes. A *String* is an `(Array Byte)`: it has a length, can grow, and
@@ -164,7 +208,7 @@ The built-in [`(str "a" n &x)`](data-types.md#str) makes a String of any number 
 ## Numbers
 
 The compiler provides [numeric types, arithmetic and casts](numbers.md).
-The functions below work on `Int`. See [Output](#output) for printing other widths.
+The functions below work on `Int`. See [Output](#output-to-stdout-and-stderr) for printing other widths.
 [Vectors](vectors.md#functions) have separate functions, such as `Float32x4.sum`, which are built in.
 
 | Function | Type | |
@@ -180,7 +224,7 @@ The functions below work on `Int`. See [Output](#output) for printing other widt
 | `Float64.of-bits` `Float32.of-bits` | `(Fn [Int] Float64)` `(Fn [Int] Float32)` | The number that these bits make |
 | `Float64.is-finite` | `(Fn [Float64] Bool)` | False for infinity and NaN |
 
-## Output
+## Output to stdout and stderr
 
 | Function | Type | |
 | --- | --- | --- |
@@ -214,19 +258,24 @@ For pointers that C hands you. [Raw memory](memory.md#raw-memory) has the built-
 | `Pointer.null` | `(Fn [] (Ptr a))` | The null of C. Its type follows from where you use it, or from `(the (Ptr Int) (Pointer.null))` |
 | `Pointer.eq` | `(Fn [(Ptr a) (Ptr a)] Bool)` | Do they point to the same place? |
 
-## Input and files
+## Read and write files
 
 | Function | Type | |
 | --- | --- | --- |
 | `read-stdin` | `(Fn [] (Array Byte))` | Everything, until the end |
-| `read-file` | `(Fn [(Ptr Byte)] (Maybe (Array Byte)))` | `Nothing` if it cannot be opened |
-| `read-fd` | `(Fn [Int] (Array Byte))` | From an open file descriptor |
+| `read-file` | `(Fn [(Ptr Byte)] (Maybe (Array Byte)))` | `Nothing` if it cannot be opened or read, as with a folder |
+| `read-fd` | `(Fn [Int] (Array Byte))` | From an open file descriptor. An error halfway looks like the end of the file |
+| `read-noting` | `(Fn [Int (Ref (Array Int))] (Array Byte))` | The same, and puts a 1 in the array after such an error |
 | `write-file` | `(Fn [(Ptr Byte) (Ref (Array Byte))] Bool)` | Creates or replaces it. False if that fails |
 
-A read error halfway looks like the end of the file. [Safe code](safe-code.md) cannot use these: see
+The path is a C string, such as a literal or what is in `argv`. With `(include "script.slarp")` it can be a String: `(File.read &path)` gives a `Maybe`, and
+`(read-text path)` [stops the program](scripts.md#files-and-folders) with a message if it cannot. That file also has [the arguments](scripts.md#begin-with-argc-and-argv) of your
+program as Strings, folders and paths.
+
+[Safe code](safe-code.md) cannot use these: see
 [Files and programs for safe code](#files-and-programs-for-safe-code).
 
-## Stopping
+## Stopping with an exit code
 
 | Function | Type | |
 | --- | --- | --- |
@@ -521,13 +570,14 @@ The [memory order](concurrency.md#atomics) is in the name. An `AtomicBool` has t
 use files and programs by itself. It can only do what is allowed by a `Files` or a `Programs` that your code gave it. Every operation
 gives a [`Result`](#result), for `try`. Your own code can use all of this too. `system.slarp` includes `process.slarp`.
 
-### Files
+### Files of one directory
 
 A `Files` stands for one directory and everything in it.
 
 | Call | Gives | |
 | --- | --- | --- |
 | `Files.open` | `(Result Files System.Problem)` | `(Files.open "work")`: that directory, by any path your program can use. Not in safe code |
+| `Files.in-memory` | `Files` | `(Files.in-memory "a/b.txt" "text" "empty/" "")`: a directory that is only in memory, [for a test](#files-and-time-in-a-test) |
 | `Files.under` | `(Result Files System.Problem)` | `(Files.under &files "a/b")`: only that directory in it |
 | `Files.read-only` | `(Result Files System.Problem)` | `(Files.read-only &files)`: the same directory, without writing |
 | `Files.read` | `(Result (Array Byte) System.Problem)` | `(Files.read &files "a.txt")`: all of that file |
@@ -577,6 +627,58 @@ You cannot copy a `Files` with `@`: it owns the open directory, and closes it wh
 
 `Files` works on macOS, Linux and Windows. On another system `Files.open` gives `Denied`. On Windows a name
 with a `\` or a `:` in it also gives `Outside`, and a `Files` does not follow other kinds of links either, such as a junction.
+
+### Clock
+
+A `Clock` says what time it is, and can wait. Code that gets a `Clock`, and does not call `now` and `sleep` of `script.slarp` itself, works at any time that a test wants.
+
+| Function | Gives | |
+| --- | --- | --- |
+| `Clock.real` | `Clock` | The clock of the system. Not in safe code |
+| `Clock.at` | `Clock` | `(Clock.at 0)`: one that stands still, at so many microseconds after 1970 |
+| `Clock.now` | `Int` | `(Clock.now &clock)`: microseconds since 1970 |
+| `Clock.sleep` | | `(Clock.sleep &clock 500)`: waits for so many milliseconds. A clock that stands still is then that much later, at once |
+
+### Files and time in a test
+
+Code that takes a `Files` and a `Clock` needs no disk and no waiting in a test:
+
+```clojure
+; notes.slarp
+(include "std.slarp")
+(include "system.slarp")
+
+; Write this to the log of the day, behind what is there.
+(defn note [files clock text]
+  (let [name (str "day-" (/ (Clock.now clock) 86400000000) ".txt")
+        old  (Result.or (Files.read files &name) [])]
+    (Files.write files &name &(str &old text "\n"))))
+
+(sig test-note (Fn [(Ref (Array Byte)) (Ref (Array Byte))] Bool))
+(defn test-note [a b]
+  (let [files (Files.in-memory) clock (Clock.at 0)]
+    (do (note &files &clock a)
+        (note &files &clock b)
+        (String.= &(Result.or (Files.read &files "day-0.txt") []) &(str a "\n" b "\n")))))
+(defn test-midnight []
+  (let [files (Files.in-memory "day-0.txt" "first\n") clock (Clock.at 0)]
+    (do (Clock.sleep &clock 86400000)
+        (note &files &clock "second")
+        (String.= &(Result.or (Files.read &files "day-1.txt") []) &(str "second\n")))))
+```
+
+```sh
+$ slarp test notes.slarp
+ok test-note
+ok test-midnight
+0 of 2 failed
+```
+
+- `Files.in-memory` gets a path and its text, a path and its text, and so on. The directories on the way are there too. A path with a `/` at the end, and the text `""`, is an empty directory.
+- It answers as a real one does, also if something is wrong: `Missing` for a directory that is not there, `Denied` for a directory that you read as a file, `Outside` and `ReadOnly`.
+  `tests/worlds.slarp` does random things with both, and compares what they say. It never has a link in it, and is never full.
+- What you get from it with `Files.under` and `Files.read-only` sees the same files, as with a real one.
+- Nothing of it reaches a disk, so safe code can make one for its own tests.
 
 ### Programs
 

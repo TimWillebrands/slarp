@@ -231,30 +231,27 @@
 ; their order. less tells whether its first argument comes before its second.
 (sig Array.sort (Fn [(Ref (Array a)) (Fn [(Ref a) (Ref a)] Bool)] (Array a)))
 (defn Array.sort [xs less]
-  (let [order (Array.sort-part xs &less 0 (Array.length xs)) ys [] i 0]
-    (do (while (< i (Array.length &order))
-          (do (set! ys (Array.push-back ys @(Array.nth xs @(Array.nth &order i))))
-              (set! i  (+ i 1))))
+  (let [n (Array.length xs) order (Array.range 0 n) spare @&order ys [] i 0]
+    (do (Array.sort-part xs &less &order &spare 0 n)
+        (while (< i n) (do (set! ys (Array.push-back ys @(Array.nth xs @(Array.nth &order i)))) (set! i (+ i 1))))
         ys)))
 
-; Where the elements from low up to high are, in order. So each is copied once,
-; and what comes out cannot borrow from less.
-(sig Array.sort-part (Fn [(Ref (Array a)) (Ref (Fn [(Ref a) (Ref a)] Bool)) Int Int] (Array Int)))
-(defn Array.sort-part [xs less low high]
-  (cond (= low high) []
-        (= (+ low 1) high) [low]
-        (let [middle (/ (+ low high) 2)
-              a      (Array.sort-part xs less low middle)
-              b      (Array.sort-part xs less middle high)
-              order [] i 0 j 0]
-          (do (while (or (< i (Array.length &a)) (< j (Array.length &b)))
-                (if (or (= j (Array.length &b))
-                        (and (< i (Array.length &a))
-                             (not (less (Array.nth xs @(Array.nth &b j))
-                                        (Array.nth xs @(Array.nth &a i))))))
-                  (do (set! order (Array.push-back order @(Array.nth &a i))) (set! i (+ i 1)))
-                  (do (set! order (Array.push-back order @(Array.nth &b j))) (set! j (+ j 1)))))
-              order))))
+; Put the places in `order` from low up to high in the order of their elements. So each element is copied once,
+; and what comes out cannot borrow from less. It leaves something behind in that part of `spare`.
+(sig Array.sort-part (Fn [(Ref (Array a)) (Ref (Fn [(Ref a) (Ref a)] Bool)) (Ref (Array Int)) (Ref (Array Int)) Int Int] Unit))
+(defn Array.sort-part [xs less order spare low high]
+  (when (> (- high low) 1)
+    (let [middle (/ (+ low high) 2) i low j middle k low]
+      (do (Array.sort-part xs less order spare low middle)
+          (Array.sort-part xs less order spare middle high)
+          (when (less (Array.nth xs @(Array.nth order middle)) (Array.nth xs @(Array.nth order (- middle 1)))) ; or both halves are fine as they are
+            (do (while (< i middle) (do (Array.aset! spare i @(Array.nth order i)) (set! i (+ i 1))))
+                (set! i low)
+                (while (< i middle)
+                  (do (if (and (< j high) (less (Array.nth xs @(Array.nth order j)) (Array.nth xs @(Array.nth spare i))))
+                        (do (Array.aset! order k @(Array.nth order j)) (set! j (+ j 1)))
+                        (do (Array.aset! order k @(Array.nth spare i)) (set! i (+ i 1))))
+                      (set! k (+ k 1))))))))))
 
 ; So many copies of x.
 (sig Array.repeat (Fn [Int a] (Array a)))
@@ -317,6 +314,22 @@
             (while (and equal (< i len))
               (do (set! equal (= @(Array.nth a i) @(Array.nth b i))) (set! i (+ i 1)))))
           equal)))
+
+  ; The index behind this C string, if it is in s at this index. Otherwise -1.
+  (sig behind (Fn [(Ref (Array Byte)) Int (Ptr Byte)] Int))
+  (defn behind [s start c]
+    (let [i 0 left (- (Array.length s) start)]
+      (do (while (and (< i left) (and (/= (Pointer.get c i) 0u8) (= (Pointer.get c i) @(Array.nth s (+ start i))))) (set! i (+ i 1)))
+          (if (= (Pointer.get c i) 0u8) (+ start i) -1))))
+
+  ; How many bytes a and b have in common at their start.
+  (sig in-common (Fn [(Ref (Array Byte)) (Ref (Array Byte))] Int))
+  (defn in-common [a b]
+    (let [i 0 n (Int.min (Array.length a) (Array.length b)) p (Pointer.address (Array.unsafe-raw a)) q (Pointer.address (Array.unsafe-raw b))]
+      (do (when (= (bit-and (bit-or p q) 7) 0)
+            (while (and (<= (+ i 8) n) (= (word (+ p i)) (word (+ q i)))) (set! i (+ i 8))))
+          (while (and (< i n) (= @(Array.nth a i) @(Array.nth b i))) (set! i (+ i 1)))
+          i)))
 
   ; The index of the first c in s, from start on, or the length of s. start is not below 0.
   (sig next (Fn [(Ref (Array Byte)) Byte Int] Int))
@@ -465,9 +478,8 @@
 ; order that Array.sort wants.
 (sig String.< (Fn [(Ref (Array Byte)) (Ref (Array Byte))] Bool))
 (defn String.< [a b]
-  (let [i 0 n (Int.min (Array.length a) (Array.length b))]
-    (do (while (and (< i n) (= @(Array.nth a i) @(Array.nth b i))) (set! i (+ i 1)))
-        (if (< i n) (< @(Array.nth a i) @(Array.nth b i)) (< (Array.length a) (Array.length b))))))
+  (let [i (String.Words.in-common a b)]
+    (if (and (< i (Array.length a)) (< i (Array.length b))) (< @(Array.nth a i) @(Array.nth b i)) (< (Array.length a) (Array.length b)))))
 
 ; Filled up with spaces to this many bytes, behind it or in front of it. A longer text stays as it is.
 (sig String.pad (Fn [(Array Byte) Int] (Array Byte)))
@@ -486,12 +498,15 @@
         (String.append out &(String.slice &text (if below 1 0) size)))))
 
 ; (String.has &s "eel"), (String.starts &s "eel"), (String.ends &s "eel"), (String.is &s "eel"): is that in s, at its start,
-; at its end, or all of it? What to look for is a "literal", &text, \c or the [&folder "/"] parts of it.
+; at its end, or all of it? What to look for is a "literal", &text, \c or the [&folder "/"] parts of it. No String is made of a literal.
 (defndynamic str-ref [part] (if (array? part) `&(String.of %@part) `&(String.of %part)))
 (defmacro String.has [s part] `(>= (String.find %s %(str-ref part) 0) 0))
-(defmacro String.starts [s part] `(String.at %s 0 %(str-ref part)))
-(defmacro String.ends [s part] `(let [end %(str-ref part) all %s] (String.at all (- (Array.length all) (Array.length end)) end)))
-(defmacro String.is [s text] `(String.= %s %(str-ref text)))
+(defmacro String.starts [s part] (if (string? part) `(>= (String.Words.behind %s 0 %part) 0) `(String.at %s 0 %(str-ref part))))
+(defmacro String.ends [s part]
+  (if (string? part) `(let [all %s start (- (Array.length all) (cstr-length %part))] (and (>= start 0) (>= (String.Words.behind all start %part) 0)))
+    `(let [end %(str-ref part) all %s] (String.at all (- (Array.length all) (Array.length end)) end))))
+(defmacro String.is [s text]
+  (if (string? text) `(let [all %s] (= (String.Words.behind all 0 %text) (Array.length all))) `(String.= %s %(str-ref text))))
 
 (sig String.print (Fn [(Ref (Array Byte))] Unit))
 (defn String.print [s]
@@ -528,28 +543,32 @@
 
 ; ------------------------------------------------------------ input & files
 
-; Everything there is to read from a file descriptor. A read error ends it early. In small steps, as the allocator of a
-; kernel may have no more than that.
-(sig read-fd (Fn [Int] (Array Byte)))
-(defn read-fd [fd]
+; Everything there is to read from a file descriptor. A read error ends it early, and `failed` has a 1 in it then. In small steps,
+; as the allocator of a kernel may have no more than that.
+(sig read-noting (Fn [Int (Ref (Array Int))] (Array Byte)))
+(defn read-noting [fd failed]
   (let [s (the (Array Byte) []) room (alloc 4000) n 1]
     (do (while (> n 0)
           (do (set! n (c-read fd room 4000))
               (set! s (Array.append-raw s room n)))) ; nothing at the end, or after an error
         (dealloc room)
+        (when (< n 0) (Array.aset! failed 0 1))
         s)))
+
+(sig read-fd (Fn [Int] (Array Byte)))
+(defn read-fd [fd] (read-noting fd &[0]))
 
 (sig read-stdin (Fn [] (Array Byte)))
 (defn read-stdin [] (read-fd 0))
 
-; Nothing when the file cannot be opened.
+; Nothing when the file cannot be opened or read. That goes for a folder too.
 (sig read-file (Fn [(Ptr Byte)] (Maybe (Array Byte))))
 (defn read-file [path]
-  (let [fd (Int.from-c-int (c-open path 0))]
+  (let [fd (Int.from-c-int (c-open path 0)) failed [0]]
     (if (< fd 0)
       (Maybe.Nothing)
-      (let [s (read-fd fd)]
-        (do (c-close fd) (Maybe.Just s))))))
+      (let [s (read-noting fd &failed)]
+        (do (c-close fd) (if (= @(Array.nth &failed 0) 0) (Maybe.Just s) (Maybe.Nothing)))))))
 
 ; Create or replace a file. False when that fails.
 (sig write-file (Fn [(Ptr Byte) (Ref (Array Byte))] Bool))

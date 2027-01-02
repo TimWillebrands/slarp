@@ -1,0 +1,237 @@
+; slarp docs TOPIC ...: what the pages of docs/ say about something. docs/commands.md#docs says how to ask.
+;
+; A topic is a page, a link to a part of one, or any words. For words it goes through all pages, and gives the part that is about them, what
+; the tables have on a name with them in it, and where else to look. So nobody has to know on which page something is.
+;
+; The answer is Markdown, as the pages are. Manual makes a page for a terminal of it.
+(defmodule Guide
+  (private most len-max at-line is-fence level-of parts-of heading-of slug link-of is-code words-in count-in has-words rank piece cut block-end blocks
+           cell-end rows about page-called part-called outline)
+
+  ; The pages are in the order of docs/README.md, which has the ones for everybody first. A name is as it is in a link there.
+  (deftype Page [name (Array Byte) text (Array Byte)])
+  ; A heading and what is below it: up to the next one, and up to the next one that is not deeper.
+  (deftype Part [page Int low Int own Int whole Int level Int])
+  (def most    6000)    ; bytes of a part that nobody asked for by its name
+  (def len-max 1000000)
+
+  ; ---------------------------------------------------------- the pages
+
+  ; Where the line behind the one at i starts.
+  (sig at-line (Fn [(Ref (Array Byte)) Int] Int))
+  (defn at-line [text i] (Int.min (Array.length text) (+ (String.Words.next text \newline i) 1)))
+  (sig is-fence (Fn [(Ref (Array Byte)) Int] Bool))
+  (defn is-fence [text i] (String.at text i &(str "```")))
+  ; How many # the line at i starts with.
+  (sig level-of (Fn [(Ref (Array Byte)) Int] Int))
+  (defn level-of [text i]
+    (let [n 0 len (Array.length text)]
+      (do (while (and (< (+ i n) len) (= @(Array.nth text (+ i n)) \#)) (set! n (+ n 1)))
+          (if (and (< (+ i n) len) (= @(Array.nth text (+ i n)) \space)) n 0))))
+
+  ; All parts of all pages. A # in a block of code is no heading.
+  (sig parts-of (Fn [(Ref (Array Page))] (Array Part)))
+  (defn parts-of [pages]
+    (let [parts []]
+      (do (for [p 0 (Array.length pages)]
+            (let [text (Page.text (Array.nth pages p)) len (Array.length text) i 0 code false]
+              (while (< i len)
+                (do (when (is-fence text i) (set! code (not code)))
+                    (let [level (if code 0 (level-of text i))] (when (> level 0) (set! parts (Array.push-back parts (Part.init p i len len level)))))
+                    (set! i (at-line text i))))))
+          (for [i 0 (Array.length &parts)]
+            (let [part @(Array.nth &parts i) len (Array.length (Page.text (Array.nth pages (.page part)))) j (+ i 1)
+                  to (fn [parts k]
+                       (if (and (< k (Array.length parts)) (= @(Part.page (Array.nth parts k)) (.page part))) @(Part.low (Array.nth parts k)) len))]
+              (do (while (and (< (to &parts j) len) (> @(Part.level (Array.nth &parts j)) (.level part))) (set! j (+ j 1)))
+                  (Array.aset! &parts i (Part.init (.page part) (.low part) (to &parts (+ i 1)) (to &parts j) (.level part))))))
+          parts)))
+
+  (sig heading-of (Fn [(Ref (Array Page)) Part] (Array Byte)))
+  (defn heading-of [pages part]
+    (let [text (Page.text (Array.nth pages (.page part))) low (+ (.low part) (+ (.level part) 1))]
+      (String.slice text low (String.Words.next text \newline low))))
+  ; What a link has behind the # for a heading: small letters, - for a space, and nothing for most other characters.
+  (sig slug (Fn [(Ref (Array Byte))] (Array Byte)))
+  (defn slug [heading]
+    (let [out (the (Array Byte) [])]
+      (do (foreach [c heading]
+            (cond (= @c \space) (set! out (Array.push-back out \-))
+                  (or (is-code @c) (or (= @c \-) (= @c \_))) (set! out (Array.push-back out (Byte.lower @c)))
+                  ()))
+          out)))
+  ; The link to a part. The first one is the page.
+  (sig link-of (Fn [(Ref (Array Page)) Part] (Array Byte)))
+  (defn link-of [pages part]
+    (let [name (Page.name (Array.nth pages (.page part)))] (if (= (.level part) 1) @name (str name "#" &(slug &(heading-of pages part))))))
+
+  ; ---------------------------------------------------------- words
+
+  ; Is this a character of a word? A dot is not: there is a word map in Array.map.
+  (sig is-code (Fn [Byte] Bool))
+  (defn is-code [c] (or (Byte.is-letter c) (or (Byte.is-digit c) (> c \~))))
+
+  ; What to look for: in small letters, without what is around a word and the s at its end.
+  (sig words-in (Fn [(Ref (Array Byte))] (Array (Array Byte))))
+  (defn words-in [topic]
+    (let [words (the (Array (Array Byte)) [])]
+      (do (foreach [w &(String.words &(String.lower topic))]
+            (let [low 0 high (Array.length w)]
+              (do (while (and (< low high) (not (is-code @(Array.nth w low)))) (set! low (+ low 1)))
+                  (while (and (< low high) (or (= @(Array.nth w (- high 1)) \.) (= @(Array.nth w (- high 1)) \*))) (set! high (- high 1)))
+                  (when (and (> (- high low) 3) (and (= @(Array.nth w (- high 1)) \s) (/= @(Array.nth w (- high 2)) \s))) (set! high (- high 1)))
+                  (when (> high low) (set! words (Array.push-back words (String.slice w low high)))))))
+          ; the a of "read a file" says nothing
+          (if (Array.any &words (fn [w] (> (Array.length w) 1))) (Array.filter &words (fn [w] (> (Array.length w) 1))) words))))
+
+  ; How many words of the text from `low` up to `high` begin with this, if it is at most `limit`.
+  (sig count-in (Fn [(Ref (Array Byte)) Int Int (Ref (Array Byte)) Int] Int))
+  (defn count-in [text low high word limit]
+    (let [i low n (Array.length word) first @(Array.nth word 0) count 0]
+      (do (while (and (< count limit) (<= (+ i n) high))
+            (do (when (and (= (Byte.lower @(Array.nth text i)) first) (or (= i 0) (not (is-code @(Array.nth text (- i 1))))))
+                  (let [j 1]
+                    (do (while (and (< j n) (= (Byte.lower @(Array.nth text (+ i j))) @(Array.nth word j))) (set! j (+ j 1)))
+                        (when (= j n) (set! count (+ count 1))))))
+                (set! i (+ i 1))))
+          count)))
+  (sig has-words (Fn [(Ref (Array Byte)) Int Int (Ref (Array (Array Byte)))] Bool))
+  (defn has-words [text low high words] (Array.all words (fn [w] (> (count-in text low high w 1) 0))))
+
+  ; ---------------------------------------------------------- what is about these words
+
+  ; How much a part is about these words. Above all, how many of them it has, then how many are in its heading, and then how much of
+  ; its text they are. 0 if it has none.
+  (sig rank (Fn [(Ref (Array Page)) Part (Ref (Array (Array Byte)))] Int))
+  (defn rank [pages part words]
+    (let [text (Page.text (Array.nth pages (.page part))) low (.low part) end (String.Words.next text \newline low) score 0
+          size (Int.max 400 (- (.own part) low))]
+      (do (foreach [w words]
+            (let [n (count-in text low (.own part) w 100)]
+              (when (> n 0)
+                (set! score (+ score (+ (Int.min 250 (/ (* 20000 n) size)) (if (> (count-in text low end w 1) 0) 1500 1000)))))))
+          (if (= score 0) 0 (- score (* 10 (.page part)))))))
+
+  ; A piece of the text of a page. A link to another part of the page gets the name of it, as it is not on that page anymore.
+  (sig piece (Fn [(Ref (Array Page)) Part Int Int] (Array Byte)))
+  (defn piece [pages part low high]
+    (let [page (Array.nth pages (.page part))]
+      (String.replace &(String.slice (Page.text page) low high) &(str "](#") &(str "](" (Page.name page) "#"))))
+
+  ; The part from `low` up to `high`, as far as it fits, with its link behind its heading.
+  (sig cut (Fn [(Ref (Array Page)) Part Int Int] (Array Byte)))
+  (defn cut [pages part high limit]
+    (let [text (Page.text (Array.nth pages (.page part))) low (String.Words.next text \newline (.low part)) end high link (link-of pages part)]
+      (do (when (> (- high low) limit)
+            (do (set! end (+ low limit)) (while (/= @(Array.nth text (- end 1)) \newline) (set! end (- end 1)))))
+          (str &(String.slice text (.low part) low) " (" &link ")" &(piece pages part low end)
+               &(if (< end high) (str "\nThis is not all of it: slarp docs " &link "\n") (str ""))))))
+
+  ; The pieces of a part with one of these words in them: lines of a table, whole blocks of code, and paragraphs.
+  (sig block-end (Fn [(Ref (Array Byte)) Int Int] Int))
+  (defn block-end [text i high]
+    (let [end (at-line text i)]
+      (do (cond (= @(Array.nth text i) \|) ()
+                (is-fence text i)
+                (do (while (and (< end high) (not (is-fence text end))) (set! end (at-line text end))) (set! end (at-line text end)))
+                (while (and (< end high) (and (/= @(Array.nth text end) \newline) (and (/= @(Array.nth text end) \|) (not (is-fence text end)))))
+                  (set! end (at-line text end))))
+          (Int.min end high))))
+  (sig blocks (Fn [(Ref (Array Page)) Part (Ref (Array (Array Byte)))] (Array Byte)))
+  (defn blocks [pages part words]
+    (let [text (Page.text (Array.nth pages (.page part))) i (at-line text (.low part)) high (.own part) out (cut pages part i most) last -1]
+      (do (while (and (< i high) (< (Array.length &out) most))
+            (let [end (if (= @(Array.nth text i) \newline) (+ i 1) (block-end text i high))]
+              (do (when (Array.any words (fn [w] (> (count-in text i end w 1) 0)))
+                    (do (set! out (str &out (if (and (= last i) (= @(Array.nth text i) \|)) "" "\n") &(piece pages part i end))) (set! last end)))
+                  (set! i end))))
+          out)))
+
+  ; The first cell of a row of a table ends here. A bar in code is no end.
+  (sig cell-end (Fn [(Ref (Array Byte)) Int] Int))
+  (defn cell-end [text low]
+    (let [i (+ low 1) end (- (at-line text low) 1) code false]
+      (do (while (and (< i end) (or code (/= @(Array.nth text i) \|))) (do (when (= @(Array.nth text i) \`) (set! code (not code))) (set! i (+ i 1))))
+          i)))
+  ; The rows of tables that begin with code with these words in it, below the link to where they are, but not those of part `but`.
+  (sig rows (Fn [(Ref (Array Page)) (Ref (Array Part)) (Ref (Array (Array Byte))) Int] (Array Byte)))
+  (defn rows [pages parts words but]
+    (let [out (the (Array Byte) []) count 0]
+      (do (for [p 0 (Array.length parts)]
+            (let [part @(Array.nth parts p) text (Page.text (Array.nth pages (.page part))) i (.low part) high (.own part) first true]
+              (while (and (/= p but) (< i high))
+                (let [end (at-line text i)]
+                  (do (when (and (String.at text i &(str "| `"))
+                                 (has-words text i (cell-end text i) words))
+                        (do (set! count (+ count 1))
+                            (when (<= count 12)
+                              (set! out (str &out &(if first (str "\nIn " &(link-of pages part) ":\n\n") (str "")) &(piece pages part i end))))
+                            (set! first false)))
+                      (set! i end))))))
+          (if (> count 12) (str &out "\nAnd " (- count 12) " more.\n") out))))
+
+  ; What is in front of the second heading of a page, and its headings.
+  (sig outline (Fn [(Ref (Array Page)) (Ref (Array Part)) Int] (Array Byte)))
+  (defn outline [pages parts page]
+    (let [out (the (Array Byte) []) text (Page.text (Array.nth pages page)) name (Page.name (Array.nth pages page))]
+      (do (foreach [p parts]
+            (let [part @p]
+              (when (= (.page part) page)
+                (set! out (if (= (.level part) 1) (String.slice text 0 (.own part))
+                            (str &out &(String.slice text (.low part) (at-line text (.low part)))))))))
+          (str &out "\nOne part of it: slarp docs " name "#a-heading\n"))))
+
+  ; What all pages have on these words. Nothing if that is nothing.
+  (sig about (Fn [(Ref (Array Page)) (Ref (Array Part)) (Ref (Array (Array Byte)))] (Array Byte)))
+  (defn about [pages parts words]
+    (let [ranks (Array.map parts (fn [part] (rank pages @part words))) score &ranks
+          order (Array.sort &(Array.range 0 (Array.length parts)) (fn [a b] (> @(Array.nth score @a) @(Array.nth score @b))))
+          first @(Array.nth &order 0) best @(Array.nth parts first) top @(Array.nth &ranks first)
+          text    (Page.text (Array.nth pages (.page best)))
+          heading (has-words text (.low best) (String.Words.next text \newline (.low best)) words)
+          found (if (= top 0) (str "") (rows pages parts words (if heading first -1))) more (the (Array Byte) [])]
+      (if (= top 0) (str "")
+        (do (for [i 1 (Int.min 9 (Array.length &order))]
+              (let [k @(Array.nth &order i)]
+                (when (and (> @(Array.nth &ranks k) (Int.max 0 (- top 1000))) (> @(Part.page (Array.nth parts k)) 0))
+                  (set! more (str &more " " &(link-of pages @(Array.nth parts k)))))))
+            (str &(cond (and heading (= (.level best) 1)) (outline pages parts (.page best))
+                        heading (cut pages best (.whole best) most)
+                        (> (Array.length &found) 0) (str "")
+                        (blocks pages best words))
+                 &found &(if (> (Array.length &more) 0) (str "\nAlso:" &more "\n") (str "")))))))
+
+  ; ---------------------------------------------------------- a topic that says where something is
+
+  ; The page that is meant, or -1: ownership, ownership.md, docs/ownership.md, and a file:// link of Manual.
+  (sig page-called (Fn [(Ref (Array Page)) (Ref (Array Byte))] Int))
+  (defn page-called [pages name]
+    (let [best -1 size 0 wanted (str "/" name &(if (String.ends name ".md") (str "") (str ".md")))]
+      (do (for [p 0 (Array.length pages)]
+            (let [known (Page.name (Array.nth pages p)) own (str "/" &(String.replace known &(str "../") &(str "")))]
+              (when (and (> (Array.length &own) size) (String.ends &wanted &own)) (do (set! best p) (set! size (Array.length &own))))))
+          best)))
+  ; The part of this page with this heading, as a link has it, or else with these words in its heading. -1 if there is none.
+  (sig part-called (Fn [(Ref (Array Page)) (Ref (Array Part)) Int (Ref (Array Byte))] Int))
+  (defn part-called [pages parts page name]
+    (let [wanted (slug name) words (words-in &(String.replace name &[\-] &[\space])) exact -1 near -1]
+      (do (for [i 0 (Array.length parts)]
+            (let [part @(Array.nth parts i)]
+              (when (= (.page part) page)
+                (let [heading (heading-of pages part)]
+                  (do (when (and (< exact 0) (String.= &(slug &heading) &wanted)) (set! exact i))
+                      (when (and (< near 0) (has-words &heading 0 (Array.length &heading) &words)) (set! near i)))))))
+          (if (< exact 0) near exact))))
+
+  ; What the pages say about a topic, or "". `all`: of a page all of it, and not only the headings.
+  (sig answer (Fn [(Ref (Array Page)) (Ref (Array Byte)) Bool] (Array Byte)))
+  (defn answer [pages topic all]
+    (let [hash (String.Words.next topic \# 0) len (Array.length topic) parts (parts-of pages) page (page-called pages &(String.slice topic 0 hash))
+          name (String.slice topic (Int.min (+ hash 1) len) len)
+          part (if (or (< page 0) (= (Array.length &name) 0)) -1 (part-called pages &parts page &name))
+          ; a link with a heading that is not there is about that heading
+          words (words-in &(if (or (< page 0) (= hash len)) @topic (String.replace &name &[\-] &[\space])))]
+      (cond (>= part 0) (let [found @(Array.nth &parts part)] (cut pages found (.whole found) len-max))
+            (and (>= page 0) (= hash len)) (if all @(Page.text (Array.nth pages page)) (outline pages &parts page))
+            (= (Array.length &words) 0) (str "")
+            (about pages &parts &words)))))

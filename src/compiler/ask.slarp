@@ -1,10 +1,10 @@
 ; What the command asks for beside a program: the value of an expression, or a run
 ; of the tests. Both are the program with another function that starts it.
 (defmodule Ask
-  (use Tables Output Diagnostics Broken Nodes Reader Source Types Linker Expand.State Expand.Names
-       Expand.Survey Expand.Flatten Expand.Walk Infer.Terms Infer.Functions)
-  (private read-text add-text call add-main add-write add-expressions
-           add-test add-tests test-count)
+  (use Tables Output Diagnostics Broken Draws Nodes Reader Source Types Linker Expand.State Expand.Names
+       Expand.Survey Expand.Flatten Expand.Walk Infer.Terms Infer.Functions Near)
+  (private read-text add-text call add-main add-write add-alloc add-expressions
+           add-test add-tests add-tries test-count no-test draw-param draw-test settle-test first-test)
 
   (def for-program 0)
   (def for-sigs    1) ; see Sigs
@@ -21,6 +21,7 @@
   (def expanded         false) ; every name is in full
   (def expression-count 0)
   (def expressions      (static (Ptr (Ptr Byte)) 1)) ; that many C strings, or patterns for Look
+  (def input-count      1000)  ; how many inputs a test with parameters gets
 
   ; Does it matter which code is safe? Not to look at it. A list of types says that the file was
   ; checked, so for that it does, also at a second try.
@@ -105,6 +106,15 @@
             (if (> n 0) (set! done (+ done n)) (do (set! done len) (set! .written false))))))))
 "))
 
+  ; A program may have no memory of its own.
+  (sig add-alloc (Fn [] Unit))
+  (defn add-alloc []
+    (when (not (Pointer.get ns-value (intern-cstr "alloc")))
+      (add-text "
+(register alloc (Fn [Int] (Ptr Byte)) \"malloc\")
+(register dealloc (Fn [(Ptr Byte)] Unit) \"free\")
+")))
+
   ; ---------------------------------------------------------- the value of an expression
 
   ; (.say (.show x)) for every expression x, in the order they were given. (.show x)
@@ -113,11 +123,7 @@
   (sig add-expressions (Fn [] Unit))
   (defn add-expressions []
     (let [i (- expression-count 1) steps 0]
-      (do (when (not (Pointer.get ns-value (intern-cstr "alloc"))) ; show needs one
-            (add-text "
-(register alloc (Fn [Int] (Ptr Byte)) \"malloc\")
-(register dealloc (Fn [(Ptr Byte)] Unit) \"free\")
-"))
+      (do (add-alloc) ; show needs one
           (add-write)
           (add-text "
 (sig .say (Fn [(Array Byte)] Unit))
@@ -149,12 +155,12 @@
       (do (while (/= (Pointer.get ctx-parent c) 0) (set! c (Pointer.get ctx-parent c)))
           (= c (ctx-of-file 0)))))
 
-  ; Is form f a function without parameters with a name like test-..., in a module or not?
+  ; Is form f a function with a name like test-..., in a module or not?
   (sig is-test (Fn [Int] Bool))
   (defn is-test [f]
     (let [name (ns-defined-name f) params (next name)]
       (and (and (/= name 0) (and (node-is (value f) "defn") (is-own f)))
-           (and (and (= (kind params) k-arr) (= (value params) 0))
+           (and (= (kind params) k-arr)
                 (let [s (ns-word (value name))]
                   (source-starts (Pointer.get sym-off s) (Pointer.get sym-len s) "test-"))))))
 
@@ -168,6 +174,72 @@
                         (call ".end" (new-node k-list (new-node k-sym s line) line) line))
           (call ".test" (call "when" begin line) line))))
 
+  ; A function that is called test-..., and why it is no test: `why`, a type and `after`.
+  (sig no-test (Fn [Int Int (Ptr Byte) Int (Ptr Byte)] Unit))
+  (defn no-test [n s why t after]
+    (do (Pointer.set! node-val n 0)
+        (set! to-body  true)
+        (set! body-len 0)
+        (emit-line (line-of n)) (emit ": note: ") (emit-sym s) (emit " is not run, as ") (emit why)
+        (emit-term t) (emit after) (emit "\n")
+        (write-all 2 body body-len)
+        (set! to-body false)))
+
+  ; Write what makes parameter j of test f, function i. If it takes a reference, that is what it refers to.
+  (sig draw-param (Fn [Int Int Int] Bool))
+  (defn draw-param [f i j]
+    (let [t (tm-find (tm-param (tm-find (Pointer.get fn-scheme i)) j))]
+      (do (begin-draws)
+          (draw (if (= (tm-kind-of t) ty-ref) (tm-arg t) t) f (context-of f) 0))))
+
+  ; A test with parameters gets many inputs, see add-tests: what is called then is
+  ;   (.tries "x.slarp:3: test-a: " 100 &(fn [] (let [.p0 INPUT .p1 INPUT]
+  ;     (if .dry (do (when .loud (do (.says "xs = ") (.shows &.p0) (.says ", n = ") (.shows &.p1))) true) (test-a &.p0 .p1)))))
+  ; f is its defn, and i the function. Gives that form, or 0 if there is a type that no input can be made for.
+  (sig draw-test (Fn [Int Int] Int))
+  (defn draw-test [f i]
+    (let [n (tm-params (tm-find (Pointer.get fn-scheme i))) name (ns-defined-name f) params (value (next name)) p params path 0 off 0 k 0
+          at pos end src-end lines line j 0 ok true]
+      (do ; Twice: the first time it can make a name of a variant, whose text would be in between.
+        (text-begin)
+        (while (and ok (< j n)) (do (set! ok (draw-param f i j)) (set! j (+ j 1))))
+        (set! j    0)
+        (set! path (text-begin))
+        (text-file (/ (line-of f) line-base))
+        (set! off (text-begin))
+        (text-cstr "(.tries \"")
+        (while (< (+ path (+ k 1)) off)   ; on Windows there is a \ in it
+          (let [letter (Pointer.get src (+ path k))]
+            (do (when (or (= letter \\) (= letter \")) (text-put \\)) (text-put letter) (set! k (+ k 1)))))
+        (text-put \:) (text-int (mod (line-of f) line-base)) (text-cstr ": ") (text-sym (value name)) (text-cstr ": \" ")
+        (text-int input-count) (text-cstr " &(fn [] (let [")
+        (while (and ok (< j n))
+          (do (text-cstr ".p") (text-int j) (text-put \space)
+              (set! ok (draw-param f i j))
+              (text-put \space)
+              (set! j (+ j 1))))
+        (text-cstr "] (if .dry (do (when .loud (do")
+        (set! j 0)
+        (while (/= p 0)
+          (do (text-cstr " (.says \"") (when (> j 0) (text-cstr ", ")) (text-sym (value p)) (text-cstr " = \") (.shows &.p") (text-int j)
+              (text-put \))
+              (set! j (+ j 1))
+              (set! p (next p))))
+        (text-cstr ")) true) (") (text-sym (value name))
+        (set! j 0)
+        (while (< j n)
+          (do (text-cstr (if (= (tm-kind-of (tm-find (tm-param (tm-find (Pointer.get fn-scheme i)) j))) ty-ref) " &.p" " .p"))
+              (text-int j)
+              (set! j (+ j 1))))
+        (text-cstr ")))))")
+        (text-end)
+        (if (not ok) 0
+          (do (set! pos     off)
+              (set! src-end src-len)
+              (set! line    (line-of f))
+              (let [form (read-form)]
+                (do (set! pos at) (set! src-end end) (set! line lines) form)))))))
+
   ; Whether that is a test, inference knows: a function that gives something else than
   ; a Bool is not. n = (.test a). It becomes a, or ().
   (def test-count 0)
@@ -177,14 +249,299 @@
       (do (when (= (Pointer.get fn-state i) 0) (infer-scheme i))
           (let [result (tm-find (tm-arg (tm-find (Pointer.get fn-scheme i))))]
             (if (or (or (= result t-bool) (Pointer.get fn-lost i)) (and (Pointer.get fn-unsure i) (not (Infer.Expressions.known-term result))))
-              (do (set! test-count (+ test-count 1)) (Pointer.set! node-val n (value a)))
-              (do (Pointer.set! node-val n 0)
-                  (set! to-body  true)
-                  (set! body-len 0)
-                  (emit-line (line-of n)) (emit ": note: ") (emit-sym s) (emit " is not run, as it gives ")
-                  (emit-term result) (emit " and not Bool\n")
-                  (write-all 2 body body-len)
-                  (set! to-body false)))))))
+              (let [form (if (or (Pointer.get fn-lost i) (= (tm-params (tm-find (Pointer.get fn-scheme i))) 0)) (next (value end))
+                           (draw-test (Pointer.get fn-node i) i))]
+                (if (= form 0) (no-test n s "no input can be made for " stuck "")
+                  (do (set! test-count (+ test-count 1))
+                      (Pointer.set! node-next (value end) form)
+                      (Pointer.set! node-val n            (value a)))))
+              (no-test n s "it gives " result " and not Bool"))))))
+
+  ; The same for all of them, once the other functions are done. This is not a part of `infer`, which has to stay small.
+  (def first-test 0)
+  (sig settle-tests (Fn [] Unit))
+  (defn settle-tests []
+    (let [n first-test]
+      (while (/= n 0)
+        (do (when (and (= (kind n) k-list) (and (/= (value n) 0) (node-is (value n) ".test"))) (settle-test n (next (value n))))
+            (set! n (next n))))))
+
+  ; A test with parameters: .tries runs it with many inputs, in the process of that test. An input is made from numbers that
+  ; .pull gives, see Draws. They are on a tape, so the same input can be made again, and a smaller one from a tape with
+  ; less on it. Each step is a process again, that nobody hears: an input that panics is made smaller too. Where a new
+  ; process is not a copy of this one, which is on Windows, all of it happens in this process, and a panic ends that.
+  (sig add-tries (Fn [] Unit))
+  (defn add-tries []
+    (add-text "
+(register .copies (Fn [] Int) \"os_copies\")
+(register .quiet (Fn [Int Int] Unit) \"os_quiet\")
+(register .leave (Fn [Int] Unit) \"os_end\")
+(def .tape (static UInt64 4096))
+(def .kept (static UInt64 4096)) ; the smallest one that fails
+(def .ends (static Int 4096))    ; where the element of an array ends that starts here, or 0
+(def .taped 0)                   ; how much there is on the tape. What comes after it is 0
+(def .at 0)
+(def .fresh false)               ; write the tape, and do not read it
+(def .dry false)                 ; only make the input
+(def .loud false)                ; and say what it is
+(def .seed 0u64)
+(def .near 1)                    ; the numbers in a new input are below this, if it is not .wide
+(def .long 1)                    ; about how many elements there are in an array
+(def .wide false)                ; are there also very large numbers in it?
+(sig .random (Fn [] UInt64))
+(defn .random []
+  (do (set! .seed (bit-xor .seed (bit-shift-right .seed 12u64)))
+      (set! .seed (bit-xor .seed (bit-shift-left .seed 25u64)))
+      (set! .seed (bit-xor .seed (bit-shift-right .seed 27u64)))
+      (bit-shift-right (* .seed 2685821657736338717u64) 8u64)))
+(sig .chance (Fn [Int] Int))
+(defn .chance [limit] (cast Int (mod (.random) (cast UInt64 limit))))
+; The next number on the tape. `new` is what it is in a new input.
+(sig .pull (Fn [UInt64] UInt64))
+(defn .pull [new]
+  (let [here .at]
+    (do (set! .at (+ here 1))
+        (cond (>= here 4096) 0u64
+              .fresh (do (Pointer.set! .tape here new) (Pointer.set! .ends here 0) new)
+              (< here .taped) (do (Pointer.set! .ends here 0) (Pointer.get .tape here))
+              0u64))))
+(sig .below (Fn [Int] Int))
+(defn .below [limit] (cast Int (mod (.pull (if .fresh (cast UInt64 (.chance limit)) 0u64)) (cast UInt64 limit))))
+; Is there one more element? `last` is where the one before it starts, or -1. Gives where this one does, or -1.
+(sig .more (Fn [Int] Int))
+(defn .more [last]
+  (let [here .at]
+    (do (when (and (>= last 0) (< last 4096)) (Pointer.set! .ends last here))
+        (if (= (.pull (if (and .fresh (> (.chance (+ .long 1)) 0)) 1u64 0u64)) 0u64) -1 here))))
+; A number of so many bits, from 0 up.
+(sig .bits (Fn [Int Bool] UInt64))
+(defn .bits [count signed]
+  (let [most (if (= count 64) 18446744073709551615u64 (- (bit-shift-left 1u64 (cast UInt64 count)) 1u64))
+        new (cond (not .fresh) 0u64
+                  (= (.chance (cond .wide 2 (< count 32) 5 1000000)) 0)
+                  (let [kind (.chance 3)]
+                    (cond (= kind 0) (- most (cast UInt64 (.chance 6)))
+                          (= kind 1) (+ (bit-shift-left 1u64 (cast UInt64 (.chance count))) (cast UInt64 (.chance 3)))
+                          (bit-xor (.random) (bit-shift-left (.random) 32u64))))
+                  (and (> .own-numbers 0) (= (.chance 8) 0)) ; or one next to it
+                  (let [n (+ (.own-number (.chance .own-numbers)) (if (= (.chance 2) 0) 0 (- (.chance 3) 1)))]
+                    (cond (not signed) (cast UInt64 n) (> n 0) (cast UInt64 (- (* n 2) 1)) (cast UInt64 (* n -2))))
+                  (cast UInt64 (.chance .near)))]
+    (bit-and (.pull new) most)))
+(sig .natural (Fn [Int] Int))
+(defn .natural [count] (cast Int (.bits count false)))
+; 0, 1, -1, 2, -2 and so on, so that a smaller one on the tape is a simpler number.
+(sig .whole (Fn [Int] Int))
+(defn .whole [count]
+  (let [n (.bits count true) half (cast Int (bit-shift-right n 1u64))] (if (= (bit-and n 1u64) 0u64) (- 0 half) (+ half 1))))
+(sig .byte (Fn [] Int))
+(defn .byte []
+  (cast Int (bit-and (.pull (cast UInt64 (cond (not .fresh) 0
+                                               (and (> .own-bytes 0) (= (.chance 3) 0)) (.own-byte (.chance .own-bytes))
+                                               (and (< .near 256) (= (.chance 2) 0)) (.chance .near)
+                                               (.chance 256))))
+                     255u64)))
+; A letter, most of the time, as an array of bytes often is text. Up to 96 it is one of these, and then any byte.
+(sig .letter (Fn [] Int))
+(defn .letter []
+  (let [kind (if .fresh (.chance 12) 0)
+        new (cond (not .fresh) 0
+                  (= kind 0) (.chance 352)
+                  (and (< kind 5) (> .own-bytes 0)) (+ 96 (.own-byte (.chance .own-bytes)))
+                  (and (< kind 7) (> .own-letters 0)) (+ 96 (.own-letter (.chance .own-letters)))
+                  (= .near 4) (.chance 2)
+                  (.chance (if (= (.chance 3) 0) 96 28)))
+        i (cast Int (mod (.pull (cast UInt64 new)) 352u64))]
+    (cond (< i 26) (+ i 97) (= i 26) 32 (= i 27) 10 (< i 38) (+ i 20) (< i 64) (+ i 27) (< i 80) (- i 31) (< i 96) (- i 22) (- i 96))))
+(sig .real (Fn [] Float64))
+(defn .real []
+  (let [parts (.below 4) n (cast Float64 (.whole 64))]
+    (cond (= parts 0) n (= parts 1) (/ n 2.0) (= parts 2) (/ n 10.0) (/ n 1000.0))))
+(sig .says (Fn [(Ptr Byte)] Unit))
+(defn .says [text] (let [len 0] (do (while (/= (Byte.to-int (Pointer.get text len)) 0) (set! len (+ len 1))) (.words text len))))
+; Get ready for new input number i. Number 0 is the smallest there is, and they get larger.
+(sig .start-input (Fn [Int] Unit))
+(defn .start-input [i]
+  (do (set! .at    0)
+      (set! .taped 0)
+      (set! .fresh (> i 0))
+      (set! .seed  (* (cast UInt64 (+ i 1)) 11400714819323198485u64))
+      (.random)
+      (.random)
+      (let [size (mod i 100)]
+        (do (set! .wide (= (mod i 8) 7))
+            (set! .near (cond (= (mod i 4) 2) 4
+                              (= (mod i 8) 3) (bit-shift-left 2 (.chance 24))
+                              (+ 3 (* 2 size))))
+            (set! .long (+ 1 (.chance (+ 2 (/ size 6)))))
+            (when (= (mod i 16) 12) (set! .long (* .long 8)))))))
+; Make the input that is on the tape, and only that.
+(sig .make (Fn [(Ref (Fn [] Bool)) Bool] Unit))
+(defn .make [test loud]
+  (do (set! .dry true) (set! .loud loud) (set! .at 0) (test) (set! .dry false) (set! .loud false)))
+; How a step went: 0 well, 2 if the test gave false, 256 and a signal, so 270 if it took too long, or 512 and an exit code. 1 if there is no process.
+(def .step 0)
+(def .case 0) ; the input that it had then
+(sig .went (Fn [Int] Int))
+(defn .went [pid]
+  (let [done (.wait pid) signal (mod (Byte.to-int (Pointer.get .status 0)) 128) code (Byte.to-int (Pointer.get .status 1)) how 0 going true]
+    (if (< done 0) 1
+      (do (.tell 0 3)
+          (while going
+            (do (Pointer.set! .part 0 (Pointer.address .note))
+                (Pointer.set! .part 1 8)
+                (let [got (cast Int (cast Int32 (.readv (.side 0) .part 1))) note (Pointer.get .note 0) what (mod note 256)]
+                  (cond (or (/= got 8) (= what 3)) (set! going false)
+                        (/= (/ note 268435456) .step) ()
+                        (= what 4) (set! .case (mod (/ note 256) 1048576))
+                        (set! how what)))))
+          (cond (= how 1) 0 (= how 2) 2 (/= signal 0) (+ 256 signal) (+ 512 code))))))
+(sig .step-says (Fn [Int Int] Unit))
+(defn .step-says [i how] (.tell (+ (* .step 1048576) i) how))
+; Run the test with new inputs, from number i up to end.
+(sig .run-new (Fn [(Ref (Fn [] Bool)) Int Int] Int))
+(defn .run-new [test from end]
+  (do (set! .step (+ .step 1))
+      (let [pid (.again 0) i from]
+        (do (when (= pid 0)
+              (do (.quiet 5 1)
+                  (while (< i end)
+                    (do (.step-says i 4)
+                        (.quiet 5 0)
+                        (.start-input i)
+                        (when (not (test)) (do (.step-says i 2) (.leave 0)))
+                        (set! i (+ i 1))))
+                  (.step-says i 1)
+                  (.leave 0)))
+            (.went pid)))))
+; Run it with what is on the tape.
+(sig .run-tape (Fn [(Ref (Fn [] Bool))] Int))
+(defn .run-tape [test]
+  (if (= (.copies) 0) (do (set! .at 0) (if (test) 0 2))
+    (do (set! .step (+ .step 1))
+        (let [pid (.again 0)]
+          (do (when (= pid 0) (do (.quiet (if (= .how 270) 1 5) 1) (set! .at 0) (.step-says 0 (if (test) 1 2)) (.leave 0)))
+              (.went pid))))))
+(def .tried 0) ; how many smaller ones were tried
+(def .how 0)   ; how the test fails
+; Does it also fail like that with the tape as it is now? Then keep that one, or go back to the one that was kept.
+(sig .keeps (Fn [(Ref (Fn [] Bool)) Int] Bool))
+(defn .keeps [test taped]
+  (let [was .taped i 0]
+    (do (set! .tried (+ .tried 1))
+        (set! .taped taped)
+        (let [same (= (.run-tape test) .how)]
+          (do (if same
+                (do (.make test false)
+                    (when (< .at .taped) (set! .taped .at))
+                    (when (= .how 270) (set! .tried (+ .tried 99))) ; that took a second
+                    (while (< i .taped) (do (Pointer.set! .kept i (Pointer.get .tape i)) (set! i (+ i 1)))))
+                (do (set! .taped was)
+                    (while (< i was) (do (Pointer.set! .tape i (Pointer.get .kept i)) (set! i (+ i 1))))
+                    (when (= (.copies) 0) (.make test false)))) ; it ran in this process, so .ends is about that one
+              same)))))
+; The same without what is on the tape from `from` up to `to`.
+(sig .without (Fn [(Ref (Fn [] Bool)) Int Int] Bool))
+(defn .without [test from to]
+  (let [i to]
+    (do (while (< i .taped) (do (Pointer.set! .tape (- i (- to from)) (Pointer.get .tape i)) (set! i (+ i 1))))
+        (.keeps test (- .taped (- to from))))))
+; And with another number at i.
+(sig .with (Fn [(Ref (Fn [] Bool)) Int UInt64] Bool))
+(defn .with [test i n] (do (Pointer.set! .tape i n) (.keeps test .taped)))
+; Leave out elements, `count` at a time, from the last one back.
+(sig .fewer (Fn [(Ref (Fn [] Bool)) Int] Bool))
+(defn .fewer [test count]
+  (let [i (- .taped 1) found 0 to 0 any false]
+    (do (while (and (>= i 0) (< .tried 1000))
+          (do (when (and (< i .taped) (> (Pointer.get .ends i) 0))
+                (do (when (or (= found 0) (> (Pointer.get .ends i) to)) (set! to (Pointer.get .ends i)))
+                    (set! found (+ found 1))
+                    (when (= found count)
+                      (do (when (.without test i (if (< to .taped) to .taped)) (set! any true)) (set! found 0)))))
+              (set! i (- i 1))))
+        any)))
+; Make the number at i 0, and all that are the same as it.
+(sig .all-zero (Fn [(Ref (Fn [] Bool)) Int] Bool))
+(defn .all-zero [test i]
+  (let [n (Pointer.get .tape i) j (+ i 1) more false]
+    (do (while (< j .taped)
+          (do (when (= (Pointer.get .tape j) n) (do (set! more true) (Pointer.set! .tape j 0u64))) (set! j (+ j 1))))
+        (and more (.with test i 0u64)))))
+; Make the number at i as small as it can be: first from 0 up, as a large number can fail for a reason of its own, and then
+; down from there. What is odd stays odd: see .whole.
+(sig .smaller (Fn [(Ref (Fn [] Bool)) Int] Bool))
+(defn .smaller [test i]
+  (let [n (Pointer.get .tape i) odd (mod n 2u64) low 2u64 any false]
+    (if (= n 0u64) false
+      (if (or (.with test i 0u64) (and (> n 1u64) (.all-zero test i))) true
+        (do (while (and (< low 9223372036854775808u64) (< (- low odd) n))
+              (if (.with test i (- low odd)) (do (set! any true) (set! n (- low odd))) (set! low (* low 2u64))))
+            (let [by (* (/ (+ n 2u64) 4u64) 2u64)]
+              (while (and (> by 0u64) (and (< i .taped) (< .tried 1000)))
+                (if (and (> n by) (.with test i (- n by)))
+                  (do (set! any true) (set! n (- n by)))
+                  (set! by (* (/ by 4u64) 2u64)))))
+            (when (and (< i .taped) (and (> n 1u64) (.with test i (- n 1u64)))) (set! any true))
+            any)))))
+; Make the numbers at i and j smaller by as much, for a test that is about how far they are apart.
+(sig .closer (Fn [(Ref (Fn [] Bool)) Int Int] Bool))
+(defn .closer [test i j]
+  (let [least (if (< (Pointer.get .tape i) (Pointer.get .tape j)) (Pointer.get .tape i) (Pointer.get .tape j)) by (* (/ least 2u64) 2u64) any false]
+    (do (while (and (> by 0u64) (and (< j .taped) (< .tried 1000)))
+          (let [a (Pointer.get .tape i) b (Pointer.get .tape j)]
+            (if (and (and (>= a by) (>= b by)) (do (Pointer.set! .tape j (- b by)) (.with test i (- a by))))
+              (set! any true)
+              (set! by (* (/ by 4u64) 2u64)))))
+        any)))
+(sig .shrink (Fn [(Ref (Fn [] Bool))] Unit))
+(defn .shrink [test]
+  (let [going true count 64 i 0]
+    (do (set! .tried 0)
+        (while (and going (< .tried 1000))
+          (do (set! going false)
+              (set! count 64)
+              (while (> count 0) (do (when (.fewer test count) (set! going true)) (set! count (/ count 2))))
+              (set! i 0)
+              (while (and (< i .taped) (< .tried 1000)) (do (when (.smaller test i) (set! going true)) (set! i (+ i 1))))
+              (set! i 1)
+              (while (and (< i .taped) (< .tried 1000))
+                (do (when (.closer test (- i 1) i) (set! going true))
+                    (when (and (> i 1) (and (< i .taped) (.closer test (- i 2) i))) (set! going true))
+                    (set! i (+ i 1)))))))))
+; Run the test with so many inputs. `name` is where it is, and what it is called.
+(sig .tries (Fn [(Ptr Byte) Int (Ref (Fn [] Bool))] Bool))
+(defn .tries [name count test]
+  (let [above (Pointer.get .pair 0) i 0 how 0]
+    (do (if (= (.copies) 0)
+          (while (and (= how 0) (< i count))
+            (do (.start-input i) (set! .case i) (set! how (if (test) 0 2)) (set! i (+ i 1))))
+          (do (.open) ; its own, for the steps
+              (while (and (= how 0) (< i count))
+                (let [end (if (< (+ i 100) count) (+ i 100) count)] (do (set! how (.run-new test i end)) (set! i end))))))
+        (if (= how 0) (do (Pointer.set! .pair 0 above) true)
+          (do (.start-input .case)
+              (.make test false)
+              (set! .taped (if (< .at 4096) .at 4096))
+              (when (not .fresh) (set! .taped 0))
+              (set! .fresh false)
+              (let [j 0] (while (< j .taped) (do (Pointer.set! .kept j (Pointer.get .tape j)) (set! j (+ j 1)))))
+              (let [late (= how 270) again (do (set! .how how) (.run-tape test))]
+                (do (set! .how again)
+                    (when (> again 1) (.shrink test))
+                    (Pointer.set! .pair 0 above)
+                    (set! .used 0)
+                    (.says name)
+                    (.says (cond (= how 1) \"cannot start a process for \" late \"takes more than a second for \" \"fails for \"))
+                    (.make test true)
+                    (when (= again 0) (.says \", but only after the inputs before it\"))
+                    (.says \"\\n\")
+                    (.write 2 .text .used)
+                    (set! .used 0)
+                    ; Once more, and now everyone hears what it says.
+                    (when (not (or late (< again 2))) (do (.quiet 5 0) (set! .at 0) (test) ()))
+                    false)))))))
+"))
 
   ; Each test is a process of its own. So one that panics or traps is only the end of
   ; itself, and what it did to a global is gone. It says how it went on a socket that all
@@ -196,13 +553,15 @@
   ; hears -2.
   (sig add-tests (Fn [] Unit))
   (defn add-tests []
-    (let [f top-first steps 0 last 0]
+    (let [f top-first steps 0 last 0 drawn false literals 0]
       (do (while (/= f 0)
             (do (when (is-test f)
                   (let [step (add-test f)]
-                    (do (if (= last 0) (set! steps step) (Pointer.set! node-next last step))
+                    (do (when (/= (value (next (ns-defined-name f))) 0) (set! drawn true))
+                        (if (= last 0) (set! steps step) (Pointer.set! node-next last step))
                         (set! last step))))
                 (set! f (next f))))
+          (when drawn (set! literals (write-literals top-first))) ; before there is anything here that the program does not have
           (add-write)
           (add-text "
 (register .again (Fn [Int] Int) \"os_again\")
@@ -264,12 +623,16 @@
                       (= (mod note 256) 3) (set! going false)
                       (when (= how 0) (set! how (mod note 256)))))))
         how)))
+; Wait for the end of process pid, whose .status there is then. Gives pid, or less than 0 if that is no process.
+(sig .wait (Fn [Int] Int))
+(defn .wait [pid]
+  (let [none (Pointer.at Byte 0) done (if (< pid 0) pid (cast Int (cast Int32 (.wait4 -1 .status 0 none))))]
+    (do (while (and (/= done pid) (>= done 0)) (set! done (cast Int (cast Int32 (.wait4 -1 .status 0 none)))))
+        done)))
 (sig .judge (Fn [(Ptr Byte) Int] Unit))
 (defn .judge [name pid]
-  (let [none (Pointer.at Byte 0)
-        done (if (< pid 0) pid (cast Int (cast Int32 (.wait4 -1 .status 0 none))))]
-    (do (while (and (/= done pid) (>= done 0)) (set! done (cast Int (cast Int32 (.wait4 -1 .status 0 none)))))
-        (let [signal (mod (Byte.to-int (Pointer.get .status 0)) 128)
+  (let [done (.wait pid)]
+    (do (let [signal (mod (Byte.to-int (Pointer.get .status 0)) 128)
               code (Byte.to-int (Pointer.get .status 1))
               ended (and (>= done 0) (= signal 0))
               how (if (>= done 0) (.heard .count) 0)]
@@ -297,6 +660,8 @@
 (def .digits false)            ; was the last one a part of a number?
 (def .escape false)            ; was the last one a backslash that belongs to what comes next?
 (def .full false)              ; is the rest of this value left out?
+(def .needs 0)                 ; how many bytes the character still gets that the last one was a part of
+(def .lead 0)                  ; where that starts
 (sig .put (Fn [Int] Unit))
 (defn .put [c] (when (< .used 65535) (do (Pointer.set! .text .used (Int.to-byte c)) (set! .used (+ .used 1)))))
 (sig .words (Fn [(Ptr Byte) Int] Unit))
@@ -305,7 +670,7 @@
 (sig .telling (Fn [Int] Bool))
 (defn .telling [test] (if (and .child (= test .running)) (do (set! .used 0) true) false))
 (sig .value (Fn [] Unit))
-(defn .value [] (do (set! .start .used) (set! .unit .used) (set! .escape false) (set! .digits false) (set! .full false)))
+(defn .value [] (do (set! .needs 0) (set! .start .used) (set! .unit .used) (set! .escape false) (set! .digits false) (set! .full false)))
 (sig .is-here (Fn [(Ptr Byte)] Bool))
 (defn .is-here [to] (= (Pointer.address to) (Pointer.address .here)))
 ; Is there a reason to show more of a value?
@@ -313,6 +678,20 @@
 (defn .going [to] (not (and .full (.is-here to))))
 (sig .hex (Fn [Int] Unit))
 (defn .hex [n] (.put (+ n (if (< n 10) 48 87))))
+(sig .coded (Fn [Int] Unit))
+(defn .coded [c] (do (.put 92) (.put 120) (.hex (/ c 16)) (.hex (mod c 16))))
+; Set .needs for byte c, and count it too: 0 if it is no part of a character. If the one before it did not get all of its
+; bytes, those are no character either.
+(sig .join (Fn [Int] Unit))
+(defn .join [c]
+  (if (and (> .needs 0) (and (>= c 128) (< c 192)))
+    ()
+    (do (when (> .needs 0)
+          (let [a (Byte.to-int (Pointer.get .text .lead)) b (Byte.to-int (Pointer.get .text (+ .lead 1)))
+                d (Byte.to-int (Pointer.get .text (+ .lead 2))) n (- .used .lead)]
+            (do (set! .used .lead) (.coded a) (when (> n 1) (.coded b)) (when (> n 2) (.coded d)) (set! .unit .used))))
+        (set! .lead .used)
+        (set! .needs (cond (or (< c 194) (> c 244)) 0 (< c 224) 2 (< c 240) 3 4)))))
 ; One more byte of a value. False if it is not for this text.
 (sig .said (Fn [(Ptr Byte) Byte] Bool))
 (defn .said [to byte]
@@ -329,9 +708,11 @@
                       (set! .digits digit)))
                 (set! .escape (and (= c 92) (not .escape)))
                 ; show leaves these as they are, and a terminal does what they say.
+                (.join c)
                 (cond (= c 27) (do (.put 92) (.put 101))
-                      (or (< c 32) (= c 127)) (do (.put 92) (.put 120) (.hex (/ c 16)) (.hex (mod c 16)))
+                      (or (or (< c 32) (= c 127)) (and (>= c 128) (= .needs 0))) (.coded c)
                       (.put c))
+                (when (and (>= c 128) (> .needs 0)) (set! .needs (- .needs 1)))
                 (when (> (- .used .start) 300)
                   (do (set! .used .unit) (set! .full true) (.words \"...(more)\" 9)))))
           true))))
@@ -357,6 +738,8 @@
     (do (.number 1 .failed) (.print 1 \" of \") (.number 1 .count) (.print 1 \" failed\\n\")
         (if (and (and .written .out) (= .failed 0)) 0 1))))
 ")
+          (when drawn (do (add-alloc) (add-text (Pointer.add src literals)) (add-tries)))
+          (set! first-test steps)
           (add-main steps)
           ())))
 

@@ -159,7 +159,7 @@ else uses it, and otherwise as a copy: `@&xs`.
 | --- | --- | --- |
 | `used after move` | The value was given away, maybe in one branch only | Lend it with `&`, or give away a copy: `@&x` |
 | `moved in a loop` | The second round would have nothing left | Lend it with `&`, give away a copy with `@&x`, or `set!` it again in the loop |
-| `still borrowed` | Moved or replaced while a reference into it is in scope | End the `let` of the reference, or copy with `@` |
+| `still borrowed` | Moved or replaced while a reference into it is in scope | End the `let` of the reference, or bind a copy: `first @(Array.nth &xs 0)` |
 | `reference outlives the value it borrows` | A reference to a local or temporary, or a value that holds one, leaves its scope. Or a closure returns a reference to a value that it owns. Or `set!` to something that borrows from a newer local, or from the variable itself, as in `(set! hooks (Array.filter &hooks keep))` for an array of closures | Return the value itself. Capture a reference. Declare what you borrow from first. [Copy closures in a loop](ownership.md#filter-an-array-of-closures) |
 | `cannot move out of a closure` | A closure keeps what it captured | `@&x` or `&x` |
 | `cannot borrow a reference` | `&` on something that is a reference | Leave out the `&` |
@@ -296,7 +296,7 @@ that function, and below it which calls lead there and where the lanes or the th
 | Message | Cause | Fix |
 | --- | --- | --- |
 | `unbound symbol` | No variable with this name. In the code of a macro: not a parameter or a local of the macro. In what a macro made: a template and its caller [do not see each other's locals](macros.md#where-a-name-comes-from). In `private`: the module has no such name | In a template, `%x` |
-| `unknown function` | No function with this name. Also for a field or variant that does not exist. `quote` or `unquote`: a `'` or `%` outside a macro | See [Library](library.md) |
+| `unknown function` | No function with this name. Also for a field or variant that does not exist. `quote` or `unquote`: a `'` or `%` outside a macro | `slarp docs` with a word for what you need, such as `slarp docs map`, or `slarp look '*map*'` |
 | `a name cannot start with a dot` | `.name` is defined, or used as a value. Such names are for what `slarp eval` and `slarp test` [add to a program](commands.md#test) | Another name. As the head of a form it is [a field](data-types.md#a-field-by-its-name). As a word of a [command](library.md) it is fine: `(sh ls .git)` |
 | `already defined` | Two things with one name. A macro and a function count. Or the name of a form of the language, such as `mod`, `not` or `Pointer.at`: a call would never reach your definition. Or a macro with a name that is [taken](macros.md#when-it-goes-wrong) | Included files share your names. A [module](modules.md) keeps them apart |
 | `cannot set!` | A parameter, reference, captured value, function or `static` | Bind a new local with `let` |
@@ -366,7 +366,7 @@ A message from [`macro-error`](macros.md#deciding) has the text that the macro g
 | `bad include` | `include` and `include-safe` need one file name in quotes | |
 | `already included as trusted code` | Trusted code has the same file in an `include` and in an `include-safe`. One of the two is a mistake | Choose one |
 | `include not found`, `cannot read` | The file is not next to the file that includes it, and not in `std/` or `modules/` | |
-| `no tests` | [`slarp test`](commands.md#test) found nothing to run. A test is in the file itself, has a name that starts with `test-`, no parameters, and gives a `Bool` | |
+| `no tests` | [`slarp test`](commands.md#test) found nothing to run. A test is in the file itself, has a name that starts with `test-`, and gives a `Bool`. If it has parameters, it needs types that [an input can be made for](commands.md#tests-with-parameters) | |
 
 ## Text
 
@@ -393,6 +393,8 @@ A message from [`macro-error`](macros.md#deciding) has the text that the macro g
 | `cannot write to` with a path | You may not write there, or there is no room. Slarp needs to write temporary files in `TMPDIR` or `/tmp` |
 | `this would change the program, so fmt leaves it alone. That is a mistake in slarp` | What [`slarp fmt`](style.md#layout) made has other words than the source. Please report the file |
 | `this file is not from slarp editor, so it stays as it is` with a path | You or somebody else wrote it. Move it, or give [`slarp editor`](style.md#editors) another folder |
+| `the docs have no such page, see slarp docs` with a name | [`slarp docs`](commands.md#docs) prints the names. It reads `docs/` next to the program |
+| `this page has no heading with these words, see slarp docs PAGE` with the words | `slarp docs` with only the page prints its headings |
 | `there is no home folder, so give the folder of the editor` | `HOME` is not set, or `USERPROFILE` on Windows |
 | `cannot start VS Code to install this. Run slarp editor vscode FOLDER, and give VS Code the file that this makes` | The command `code` is not in your `PATH`. In VS Code, `Extensions: Install from VSIX...` takes the file |
 | `cannot find itself` | `slarp` starts itself for each part of the work. On Linux it needs `/proc` for that |
@@ -481,9 +483,19 @@ If a program exports its own `write`, that function prints the message on macOS,
 For these messages, an executable contains the names of its source files, as they were given to `slarp com`. The names of files in `std/` and
 `runtime/` start with that folder. So the executable does not show where Slarp is on your computer, and is the same as one that somebody else makes.
 
-A program that dies from another signal, which gives any other exit code above 128, prints no message. It followed a bad raw pointer, or its
-stack was full because of recursion.
+A program that dies from another signal, which gives any other exit code above 128, prints no message. It followed a bad raw pointer, or had
+[a stack overflow](#exit-code-139-stack-overflow-deep-recursion).
 
 If a test does not get to its end, [`slarp test`](commands.md#test) says how it ended: `test-x: stopped with exit code 1`, as
 after `panic`, or `test-x: killed by signal 5`, below the message of a check. With `cannot start a process` the system is
 out of processes or memory.
+
+### Exit code 139: stack overflow, deep recursion
+
+`exit code 139` without a message usually means that a function called itself too often, and that the size of the stack was not enough. That is 8 MB for the
+program and for each thread, and 16 MB for the program on Windows. On macOS and Linux, `ulimit -s` sets it for the program.
+
+- A call takes 16 bytes of the stack or more, for what it still needs after the calls that it makes. A small function can go 500,000 deep. One level of brackets in a parser
+  is several calls with more to keep, and can take 1000 bytes: then 8000 levels fill it.
+- If the input decides how deep it goes, count the depth, and give an error at a limit that you tested. Or keep what is still to do in an array, in a loop.
+- A tail call, the last thing that a function does, takes stack like any other. Write a loop.

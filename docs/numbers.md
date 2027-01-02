@@ -92,7 +92,7 @@ the same type it received.
 18446744073709551615
 ```
 
-## Limits and conversions
+## Overflow, limits and conversions
 
 The compiler checks integer literals when it reads them.
 
@@ -127,4 +127,4 @@ target precision. For example, adding `1f32` to `16777216f32` gives
 A [vector](vectors.md) holds 2 to 16 numbers of one type, for a loop that works on many of them.
 
 See [Operators](syntax.md#operators) for division, remainder and comparisons
-with NaN, and [Output](library.md#output) for printing numbers.
+with NaN, and [Output](library.md#output-to-stdout-and-stderr) for printing numbers.
