@@ -33,13 +33,9 @@ C and systems
 - [Without an operating system](freestanding.md): what a kernel or a driver needs, and what is not there yet
 - [WebAssembly](webassembly.md): a module for a browser, Node.js or another program
 
-Graphics, audio and physics
+Graphics and physics
 
 - [Shaders](gpu.md): functions that run on the graphics processor, for compute, triangles and rays
-- [Raylib](raylib.md): open a window, draw at the mouse and play a sound
-- [R3D](r3d.md): light a mesh and draw text over the scene
-- [Binding reference](raylib-api.md): look up a call, pass pointers and manage resources
-- [Filament](filament.md): draw a 3D scene with materials and light, in a window or without one
 - [Jolt](jolt.md): let things fall, collide and come to rest
 
 Look up
