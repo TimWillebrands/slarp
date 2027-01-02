@@ -90,6 +90,7 @@ Each part is a [module](modules.md) with its own file in `src/compiler/`.
 | `Declare` | [`declare.slarp`](../src/compiler/declare.slarp) | The top-level forms: types, globals and signatures |
 | `Settle` | [`settle.slarp`](../src/compiler/settle.slarp) | Give every type that is used its fields and layout, and generate each function |
 | `Linker` | [`linker.slarp`](../src/compiler/linker.slarp) | The names that the linker sees: what is registered, and what is exported |
+| `Draws` | [`draws.slarp`](../src/compiler/draws.slarp) | Code that makes an input of each type, for a test with parameters |
 | `Ask` | [`ask.slarp`](../src/compiler/ask.slarp) | The value of an expression, or a run of the tests: the same program with another `main` |
 | `Sigs` | [`sigs.slarp`](../src/compiler/sigs.slarp) | What a file defines, with the types |
 | `Look` | [`look.slarp`](../src/compiler/look.slarp) | Definitions by name: what they are, where they are, and what they reach |

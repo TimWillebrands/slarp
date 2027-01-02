@@ -51,7 +51,7 @@ that definition.
 
 | Safe code has to | Give it |
 | --- | --- |
-| Read or write files | A [`Files`](library.md#files), for one directory |
+| Read or write files | A [`Files`](library.md#files-of-one-directory), for one directory |
 | Run programs | A [`Programs`](library.md#programs), with the commands that it may run |
 | Know the time, a variable of the environment or the text on stdin | The text or the number, which your code reads |
 | Decide when to read that, or do one other thing | A closure |

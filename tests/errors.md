@@ -1109,7 +1109,7 @@ x.slarp:5: error: used after move: xs
 x.slarp:7: error: still borrowed: xs
   in: (eat xs)
   borrowed by first, at x.slarp:6: (Array.nth &xs 0)
-  fix: copy xs: @&xs
+  fix: bind a copy: first @(Array.nth &xs 0), and write first for @first, or copy xs: @&xs
 ```
 
 ```clojure
@@ -1125,6 +1125,7 @@ x.slarp:7: error: still borrowed: xs
 x.slarp:5: error: still borrowed: xs
   in: (set! xs [4])
   borrowed by first, at x.slarp:4: (Array.nth &xs 0)
+  fix: bind a copy: first @(Array.nth &xs 0), and write first for @first
 ```
 
 ```clojure
@@ -1298,7 +1299,7 @@ x.slarp:10: error: still borrowed: b
   fix: copy b: @&b
 ```
 
-A copy does not help in a `set!` of the same local, as that needs it to be free too.
+A copy of `xs` does not help in a `set!` of `xs`, as that needs it to be free too. A copy of the element does.
 
 ```clojure
 (sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (defn dealloc [p] ())
@@ -1313,6 +1314,7 @@ A copy does not help in a `set!` of the same local, as that needs it to be free 
 x.slarp:5: error: still borrowed: xs
   in: (Array.push-back xs 4)
   borrowed by first, at x.slarp:4: (Array.nth &xs 0)
+  fix: bind a copy: first @(Array.nth &xs 0), and write first for @first
 ```
 
 What is between two locals that are borrowed counts as borrowed too. Nothing borrows `b` here.
@@ -1417,6 +1419,202 @@ x.slarp:7: error: still borrowed: xs
   in: (eat xs)
   borrowed by x, at x.slarp:7: (Array.nth &xs 0)
   fix: copy xs: @&xs
+```
+
+If the one that borrows is still needed, it can have a copy. What owns something is lent then.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (defn dealloc [p] ())
+(defn main []
+  (let [xs [[1] [2]]
+        first (Array.nth &xs 0)]
+    (do (set! xs (Array.push-back xs [4]))
+        (Array.length first))))
+```
+
+```text
+x.slarp:5: error: still borrowed: xs
+  in: (Array.push-back xs [4])
+  borrowed by first, at x.slarp:4: (Array.nth &xs 0)
+  fix: bind a copy: first @(Array.nth &xs 0), and write &first for first
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(defn main []
+  (let [xs [[1] [2]]
+        first @(Array.nth &xs 0)]
+    (do (set! xs (Array.push-back xs [4]))
+        (Array.length &first))))
+```
+
+All of them, if there are more.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (defn dealloc [p] ())
+(defn main []
+  (let [xs [1 2]
+        a (Array.nth &xs 0)
+        b (Array.nth &xs 1)]
+    (do (set! xs (Array.aset (Array.aset xs 0 @b) 1 @a))
+        @(Array.nth &xs 0))))
+```
+
+```text
+x.slarp:6: error: still borrowed: xs
+  in: (Array.aset xs 0 @b)
+  borrowed by b, at x.slarp:5: (Array.nth &xs 1)
+  fix: bind copies: a @(Array.nth &xs 0) b @(Array.nth &xs 1), and write a for @a and b for @b
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(defn main []
+  (let [xs [1 2]
+        a @(Array.nth &xs 0)
+        b @(Array.nth &xs 1)]
+    (do (set! xs (Array.aset (Array.aset xs 0 b) 1 a))
+        @(Array.nth &xs 0))))
+```
+
+A name that owns something can be given away once, so that one is always lent: `@first` becomes `@&first`.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (sig dealloc (Fn [(Ptr Byte)] Unit)) (defn dealloc [p] ())
+(sig eat (Fn [(Array Int)] Int))
+(defn eat [xs] (Array.length &xs))
+(defn main []
+  (let [xs [[1] [2]]
+        first (Array.nth &xs 0)]
+    (do (set! xs [])
+        (+ (eat @first) (eat @first)))))
+```
+
+```text
+x.slarp:7: error: still borrowed: xs
+  in: (set! xs [])
+  borrowed by first, at x.slarp:6: (Array.nth &xs 0)
+  fix: bind a copy: first @(Array.nth &xs 0), and write &first for first
+```
+
+But not where a copy is no good. A `fn` would take it. The name is for two things, or gets another value. What it points to has a drop
+function, or holds a reference. Something else borrows that cannot have a copy. Or the reference goes further than the `let`.
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (defn dealloc [p] ())
+(defn main []
+  (let [xs [1 2]
+        a (Array.nth &xs 0)]
+    (do (set! xs [3])
+        ((fn [n] (+ n @a)) 1))))
+```
+
+```text
+x.slarp:5: error: still borrowed: xs
+  in: (set! xs [3])
+  borrowed by a, at x.slarp:4: (Array.nth &xs 0)
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (defn dealloc [p] ())
+(defn main []
+  (let [xs [1 2]
+        a (Array.nth &xs 0)]
+    (do (set! xs [3])
+        (let [a 4] (+ a 1)))))
+```
+
+```text
+x.slarp:5: error: still borrowed: xs
+  in: (set! xs [3])
+  borrowed by a, at x.slarp:4: (Array.nth &xs 0)
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (defn dealloc [p] ())
+(defn main []
+  (let [ys [1 2]
+        xs [1 2]
+        a (Array.nth &xs 0)]
+    (do (set! xs [3])
+        (set! a (Array.nth &ys 1))
+        @a)))
+```
+
+```text
+x.slarp:6: error: still borrowed: xs
+  in: (set! xs [3])
+  borrowed by a, at x.slarp:5: (Array.nth &xs 0)
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (defn dealloc [p] ())
+(deftype File [fd Int])
+(defn close [f] ())
+(implement drop File close)
+(defn main []
+  (let [xs [(File.init 1)]
+        a (Array.nth &xs 0)]
+    (do (set! xs [(File.init 3)])
+        @(File.fd a))))
+```
+
+```text
+x.slarp:8: error: still borrowed: xs
+  in: (set! xs [(File.init 3)])
+  borrowed by a, at x.slarp:7: (Array.nth &xs 0)
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (defn dealloc [p] ())
+(deftype View [r (Ref (Array Int))])
+(defn main []
+  (let [ys [1 2]
+        xs [(View.init &ys)]
+        a (Array.nth &xs 0)]
+    (do (set! xs [(View.init &ys)])
+        (Array.length @(View.r a)))))
+```
+
+```text
+x.slarp:7: error: still borrowed: xs
+  in: (set! xs [(View.init &ys)])
+  borrowed by a, at x.slarp:6: (Array.nth &xs 0)
+slarp: there may be errors in more functions than these
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (defn dealloc [p] ())
+(defn main []
+  (let [xs [1 2]
+        r &xs
+        a (Array.nth &xs 0)]
+    (do (set! xs [3])
+        (+ @a (Array.length r)))))
+```
+
+```text
+x.slarp:6: error: still borrowed: xs
+  in: (set! xs [3])
+  borrowed by a, at x.slarp:5: (Array.nth &xs 0)
+```
+
+```clojure
+(sig alloc (Fn [Int] (Ptr Byte))) (defn alloc [n] (Pointer.at Byte 0)) (defn dealloc [p] ())
+(sig pick (Fn [(Ref (Array Int))] (Ref Int)))
+(defn pick [ys]
+  (let [xs [1 2]
+        a (Array.nth &xs 0)]
+    (do (set! xs [3])
+        (if (> @a 1) a (Array.nth ys 0)))))
+(defn main [] @(pick &[1]))
+```
+
+```text
+x.slarp:6: error: still borrowed: xs
+  in: (set! xs [3])
+  borrowed by a, at x.slarp:5: (Array.nth &xs 0)
+slarp: there may be errors in more functions than these
 ```
 
 A local that a `fn` captured is no parameter.
@@ -7970,7 +8168,7 @@ ___
 | `(defmacro m [] '(offer erase)) (m)` | `not allowed in safe code: offer` |
 | `(defn f [] (Files.open "/"))` | `not allowed in safe code: Files.open-path` |
 | `(defn f [] (Files.open-path &[\/]))` | `private: Files.open-path` |
-| `(defn f [] (Files.Files.init 3i32 true))` | `private: Files.Files` |
+| `(defn f [] (Files.Files.init 3i32 true (Pointer.null) []))` | `private: Files.Files` |
 | `(defn f [files] (Files.Files.set-writable files true))` | `private: Files.Files` |
 | `(defn f [files] @(Files.Files.directory files))` | `private: Files.Files` |
 | `(defn f [files] (Files.enter files &[] 0 &[]))` | `private: Files.enter` |
@@ -7978,6 +8176,12 @@ ___
 | `(defn f [] (Programs.any))` | `not allowed in safe code: Programs.any` |
 | `(defn f [] (Programs.Programs.init []))` | `private: Programs.Programs` |
 | `(defn f [files] (Files.read files "a"))` | accepted |
+| `(defn f [] (Files.read &(Files.in-memory "a" "b") "a"))` | accepted |
+| `(defn f [] (Files.Files.store &(Files.in-memory)))` | `private: Files.Files` |
+| `(defn f [clock] (do (Clock.sleep clock 3) (Clock.now clock)))` | accepted |
+| `(defn f [] (Clock.now &(Clock.at 3)))` | accepted |
+| `(defn f [] (Clock.now &(Clock.real)))` | `not allowed in safe code: Clock.real` |
+| `(defn f [] (Clock.now &(Clock.Clock.init [])))` | `private: Clock.Clock` |
 | `(defn f [files path] (try [d (Files.under files path) r (Files.read-only &d)] (Files.write &r "a" &[])))` | accepted |
 | `(defn f [programs] (try [some (Programs.only programs (sh ls -l))] (Programs.output &some (sh ls -l x))))` | accepted |
 

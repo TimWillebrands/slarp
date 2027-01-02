@@ -4568,8 +4568,8 @@ Also without inference.
 ## fix: a let only ends if nothing else borrows
 
 ```diff
--(and (is-written by) (and (= how as-given) (is-alone i e)))
-+(and (is-written by) (= how as-given))
+-ends (and (= (loans e) 1) (may-end (Pointer.get env-bound-at i) (if (= taker 0) n taker)))
++ends (may-end (Pointer.get env-bound-at i) (if (= taker 0) n taker))
 ```
 
 ## fix: the let of a macro cannot end
@@ -5408,8 +5408,22 @@ Also without inference.
 ## a failed test: other bytes that a terminal obeys
 
 ```diff
--(or (< c 32) (= c 127)) (do (.put 92) (.put 120)
-+(< c 32) (do (.put 92) (.put 120)
+-(or (or (< c 32) (= c 127)) (and (>= c 128) (= .needs 0))) (.coded c)
++(or (< c 32) (and (>= c 128) (= .needs 0))) (.coded c)
+```
+
+## a failed test: a byte that is no character
+
+```diff
+-(or (or (< c 32) (= c 127)) (and (>= c 128) (= .needs 0))) (.coded c)
++(or (< c 32) (= c 127)) (.coded c)
+```
+
+## a failed test: a character without its last bytes
+
+```diff
+-(when (> .needs 0)
++(when false
 ```
 
 ## a failed test: a program without arrays
@@ -5471,8 +5485,8 @@ Also without inference.
 ## place: the end of a let does not help the types
 
 ```diff
--(and (= how as-given) (is-alone i e))
-+(is-alone i e)
+-(when (and (is-written by) (= how as-given))
++(when (is-written by)
 ```
 
 ## place: show has no type
@@ -7235,4 +7249,60 @@ Also without inference.
 ```diff
 -(push (if (= flags 0) 0 (from-outside b)))
 +(push (from-outside b))
+```
+
+## an input of a type that its module keeps to itself
+
+```diff
+-ok (may-name r c (is-safe-at f c))]
++ok true]
+```
+
+## an input of a type with a drop function
+
+```diff
+-(has-drop d) (do (set! stuck t) false)
++false (do (set! stuck t) false)
+```
+
+## the first side of an `or` in a test
+
+```diff
+-(node-is head "or") (watch (next a))
++(node-is head "or") (do (watch a) (watch (next a)))
+```
+
+## a copy for a reference that goes further than its `let`
+
+```diff
+-(do (set! lent (+ lent 1)) (stays n s true))
++(do (set! lent (+ lent 1)) true)
+```
+
+## a copy of what holds a reference
+
+```diff
+-(and (and (= bound 1) (can-copy t)) (and (not (may-borrow t)) (fits-copy form s)))
++(and (and (= bound 1) (can-copy t)) (fits-copy form s))
+```
+
+## a copy for a name that is for two things
+
+```diff
+-(and (and (= bound 1) (can-copy t)) (and (not (may-borrow t)) (fits-copy form s)))
++(and (can-copy t) (and (not (may-borrow t)) (fits-copy form s)))
+```
+
+## copies only where all that borrows can have one
+
+```diff
+-(set! good (and good (and (> count 0) (= count (loans e)))))
++(set! good (> count 0))
+```
+
+## a copy of what owns something is lent
+
+```diff
+-(and (= lent 0) (and (= cur-inst 0) (owns-nothing (ty-arg (Pointer.get env-type i)))))
++(= lent 0)
 ```

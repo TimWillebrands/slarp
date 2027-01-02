@@ -13,11 +13,12 @@ Every command of `slarp`, what it prints and how it exits. To try most of them o
 | `slarp ir x.slarp` | Prints [the IR](compiler.md#the-parts), the instructions that it compiles to. Without a file it reads stdin |
 | `slarp check x.slarp` | [Only looks for errors](#check), and says how to fix them. Also tries generic functions with other types |
 | `slarp sigs x.slarp` | [Prints what the file defines](#sigs), with the types |
-| `slarp look x.slarp 'Array.*'` | [Finds definitions](#look), with their type, place and comment, and what they reach outside the program |
+| `slarp look 'Array.*'` | [Finds definitions](#look) in the library, or also in a file that you name first, with their type, place and comment, and what they reach outside the program |
 | `slarp eval x.slarp '(f 1)'` | [Prints the value](#eval) of an expression |
-| `slarp test x.slarp` | [Runs the tests](#test) in the file |
+| `slarp test x.slarp` | [Runs the tests](#test) in the file, and [makes inputs](#tests-with-parameters) for those with parameters |
 | `slarp fmt x.slarp` | [Lays the file out](#fmt) as all Slarp is |
 | `slarp lint x.slarp` | [Finds what says less or more than it means](#lint) |
+| `slarp docs ownership copy` | [Prints a part of these docs](#docs) |
 | `slarp editor neovim` | [Teaches an editor](#editor) the colours of Slarp |
 
 `slarp ./check` runs a file that is called `check`.
@@ -46,13 +47,13 @@ It leaves out included files, and macros, which have no type. Use `look` for tho
 
 ## look
 
-`slarp look FILE PATTERN ...` finds definitions in the file and in everything it includes, such as the library. Use it instead of
-`grep`: it knows that `(defn total` in `(defmodule Shop` is `Shop.total`, and it finds what a macro defines.
+`slarp look PATTERN ...` finds definitions in the library, and `slarp look FILE PATTERN ...` in the file and in everything it includes. Use it instead
+of `grep`: it knows that `(defn total` in `(defmodule Shop` is `Shop.total`, and it finds what a macro defines.
 
 - A pattern is a full name. `*` stands for any text. Put such a pattern in quotes: `'Array.*'`, `'*total*'`. `Shop.Item.price` finds the type `Shop.Item`,
   because its line has the field.
 - For each definition it prints the name and the type as `sigs` does, the file and line, and the comment right above it or its `sig`. For a macro it
-  prints `defmacro` and the parameters. Private names are included, and marked `private`. Functions of the language itself, such as `Array.nth`, are
+  prints `defmacro` and the parameters. Private names are marked `private`. Those of an included file are only there if you give the whole name, as you cannot use them. Functions of the language itself, such as `Array.nth`, are
   marked `built in`. `look` does not find forms such as `let` and `+`.
 - If nothing fits a pattern, stderr says so, with the closest names, and the exit code is 1.
 
@@ -102,18 +103,18 @@ still an error, it goes to stderr, what `look` does know goes to stdout, and the
 
 ## test
 
-`slarp test FILE` runs every function in the file whose name starts with `test-`, that has no parameters, and that
-gives a `Bool`. The function may be in a module, and private. At the end `test` says how many failed. The exit code is 1 if
+`slarp test FILE` runs every function in the file whose name starts with `test-` and that gives a `Bool`. The function may be in a module, and private. If it has
+parameters, it gets [many inputs](#tests-with-parameters). At the end `test` says how many failed. The exit code is 1 if
 a test failed, and also if there are no tests.
 
 - If a test ends with a comparison that is false, stderr shows what it compared. The comparison can be in a branch of an `if`, `cond` or
-  `match`, and on either side of an `and`.
+  `match`, on either side of an `and`, and on the last side of an `or`.
   - For `=` and `String.=`, stderr says `got 7, wanted 8` if one of the two is written out: a number, `true`, `[1 2]`,
     or `&(String.from-cstr "carp")`. The one that is written out is the wanted one, whether it comes first or last.
   - Any other comparison is shown with its values, such as `(< 9 9) is false`. So is a call of a function with a name: `(fresh? (Fish.Carp 3)) is false`.
     A `not=` that you define yourself counts as such a function, because only its name says what it does.
   - Values look as with `show`, but end after 300 bytes: `[0 1 2 ...(more)`. Two values that only differ after that look the same.
-  - Control bytes, which a terminal would obey, are written as `\e`, or by number as `\x07`. In Slarp source you can write the first, but not the second.
+  - Control bytes, which a terminal would obey, are written as `\e`, or by number as `\x07`. So are bytes that are no UTF-8. In Slarp source you can write the first, but not the second.
   - If one of the values is a function or a raw pointer, or if the function that was called took it, stderr does not show the comparison.
   - If a test calls another test, only the outer one shows its comparison.
 - Tests of an included file do not run. So `shop-test.slarp` can include `shop.slarp`, with its `main`, and test it.
@@ -121,9 +122,46 @@ a test failed, and also if there are no tests.
   tests still run, and none sees a global that another one changed. On Windows each process starts the program from the beginning, so it makes the
   globals again.
 - `eval` and `test` add functions to the program, with names like `.main`, and the C functions `writev`, `os_again`,
-  `wait4`, `socketpair` and `readv`. For a program without `alloc`, `eval` adds `malloc` and `free` too. Neither command works
+  `wait4`, `socketpair` and `readv`, and for a test with parameters `os_copies`, `os_quiet` and `os_end`. For a program without `alloc`, `eval` adds `malloc` and `free` too, and so does a test with parameters. Neither command works
   for a program that registers one of these with another type. `eval` does not work either if the `alloc` of the program gives no memory.
-- If a function has a name that starts with `test-` and no parameters, but does not give a `Bool`, stderr says that it is not run.
+- If a function has a name that starts with `test-` but does not give a `Bool`, stderr says that it is not run.
+
+### Tests with parameters
+
+Give a test parameters, and `slarp test` makes inputs for it from their types. So you say what is true for each input, and do not think of the inputs yourself:
+
+```clojure
+; pages.slarp
+(include "std.slarp")
+(defn pages [rows size] (/ rows size))
+(sig test-pages (Fn [Int] Bool))
+(defn test-pages [rows] (or (< rows 0) (>= (* 10 (pages rows 10)) rows)))
+```
+
+```sh
+$ slarp test pages.slarp
+pages.slarp:5: test-pages: fails for rows = 1
+pages.slarp:5: test-pages: (>= 0 1) is false
+FAILED test-pages
+1 of 1 failed
+```
+
+- A test gets 1000 inputs, or as many as `slarp test FILE --inputs 5000` says. The first is the smallest there is: 0, `false`, `[]`, and the first variant of
+  a sum type. After that there are small and large ones. Some have the largest and the smallest numbers of their type, and many have numbers and characters that are written out in
+  your program: if it looks for a `\=`, there is text with a `=` in it.
+- If one fails, `slarp test` looks for a smaller one that fails in the same way, and shows that one: with fewer elements, and numbers closer to 0. Then the test runs once
+  more, with that input. Only this time you see what it prints, and what it compared.
+- A panic, an index outside an array, an exit and a test that takes more than 5 seconds count too, and get smaller in the same way.
+- The inputs are the same each time that you test the same program, so the same mistake gives the same answer. Write a test without parameters for an input that you want to keep.
+- There are inputs for numbers, `Bool`, arrays, structs, sum types, and a reference to one of these. Without a `sig`, the type is the one that Slarp infers. If any type will do, it is `Int`.
+  Text is an `(Array Byte)` with mostly letters in it. A float is never infinite or not a number. An array that is in three others is empty.
+- Random text is hardly ever `(1+2)*3`. If only such text gets anywhere, take a sum type with its parts, and make the text in the test:
+  `(deftype Part Open Close Plus (Number [Byte]))` and `(sig test-calc (Fn [(Array Part)] Bool))`.
+- There are none for a function, a raw pointer, a vector, a type with a drop function, and a type that the test cannot make itself, because it is
+  [private or opaque](modules.md) there. stderr says so, and the test does not run. Take the parts as parameters then, and make the value in the test.
+- Overflow is no error in Slarp, so a large number can give a negative sum. Take a smaller type if your function is not for such numbers: a `Byte` or an `Int16`, or `(mod n 1000)`.
+- `fails for n = 25, but only after the inputs before it` means that the test depends on a global that it changed before.
+- On Windows all inputs run in one process. So there is no limit on the time, and an input that stops the test is not shown.
 
 ## fmt
 
@@ -137,6 +175,26 @@ a test failed, and also if there are no tests.
 
 `slarp lint FILE ...` prints [what it finds](style.md#what-lint-finds) to stderr, with the line, the form and what to write instead. The exit code is 1 if it found something. It takes folders
 and `-` as `fmt` does, and changes nothing.
+
+## docs
+
+`slarp docs TOPIC ...` says what these pages have on each topic. It is the `man` of Slarp, and made from the same Markdown that you read now.
+
+```sh
+slarp docs                           # which pages there are
+slarp docs 'read a file' map         # any words: you do not have to know which page has them
+slarp docs still borrowed            # two topics. Put quotes around the words of one
+slarp docs ownership                 # a page: on a terminal all of it, and otherwise its headings
+slarp docs ownership.md#copy         # a part of a page, as a link here has it, or docs/ownership.md#copy as an error has it
+```
+
+- For words it prints the part that has them in its heading, the rows of tables about a name with them in it, such as `Array.sort`, and links to
+  where else to look. If no heading and no name has them, it prints the paragraphs of the best part that do.
+- Capitals do not matter, nor does an `s` at the end. `*` is for [`look`](#look), and does nothing here.
+- On a terminal the answer goes through `less`, or through the program in `PAGER`. A link there can be followed: with `less` 668 or later, Ctrl-O Ctrl-N goes
+  to the next link and Ctrl-O Ctrl-O opens it, and `q` goes back. Many terminals open a link that you click with Command or Ctrl. Without a terminal you get the Markdown.
+
+The pages come from `docs/` next to the program. The exit code is 1 if there is nothing on one of the topics, and stderr says which.
 
 ## editor
 

@@ -1,0 +1,116 @@
+; The Markdown of slarp docs as a page for a terminal, as `man` has them: headings and code stand out, lines are not too wide, a table is a
+; list, and a link is one that a terminal and `less` can open. It leads to the file, and slarp docs takes such an address as a topic.
+(defmodule Manual
+  (private wide hard link width inline wrapped cells is-item in-page)
+  (def wide 92)
+  (def hard 1u8) ; a space where a line cannot end, until the line is done: a colour or a link stays on one line
+
+  ; `base` is the address of the folder that the pages are in.
+  (sig link (Fn [(Ref (Array Byte)) (Ref (Array Byte)) (Ref (Array Byte))] (Array Byte)))
+  (defn link [base target text]
+    (str "\e]8;;" &(if (String.has target "://") (str "") @base) target "\e\\\e[4m" text "\e[24m\e]8;;\e\\"))
+
+  ; How many characters one sees of this: no escapes, and each character of UTF-8 once.
+  (sig width (Fn [(Ref (Array Byte))] Int))
+  (defn width [text]
+    (let [i 0 n 0 len (Array.length text)]
+      (do (while (< i len)
+            (let [c @(Array.nth text i)]
+              (cond (and (= c 27u8) (= @(Array.nth text (+ i 1)) \[)) (set! i (+ (String.Words.next text \m i) 1))
+                    (= c 27u8) (set! i (+ (String.Words.next text \\ i) 1))
+                    (do (when (/= (bit-and c 192u8) 128u8) (set! n (+ n 1))) (set! i (+ i 1))))))
+          n)))
+
+  ; Code, links, *words* and **words** in a line of Markdown.
+  (sig inline (Fn [(Ref (Array Byte)) (Ref (Array Byte))] (Array Byte)))
+  (defn inline [base text]
+    (let [out (the (Array Byte) []) i 0 len (Array.length text)
+          hardened (fn [s] (Array.map s (fn [c] (if (= @c \space) hard @c))))]
+      (do (while (< i len)
+            (let [c @(Array.nth text i) after (if (< (+ i 1) len) @(Array.nth text (+ i 1)) \space)
+                  code  (if (= c \`) (String.Words.next text \` (+ i 1)) len)
+                  ends  (if (= c \[) (String.find text &(str "](") i) -1)
+                  high  (if (> ends 0) (String.Words.next text \) ends) len)
+                  two   (if (and (= c \*) (= after \*)) (String.find text &(str "**") (+ i 2)) -1)
+                  one   (if (and (= c \*) (Byte.is-letter after)) (String.Words.next text \* (+ i 1)) len)
+                  image (if (and (= c \<) (String.at text i &(str "<img"))) (String.Words.next text \> i) len)]
+              (cond (< code len)
+                    (do (set! out (str &out "\e[36m" &(hardened &(String.slice text (+ i 1) code)) "\e[39m")) (set! i (+ code 1)))
+                    (< high len)
+                    (do (set! out (str &out &(link base &(String.slice text (+ ends 2) high)
+                                                   &(hardened &(inline base &(String.slice text (+ i 1) ends))))))
+                        (set! i   (+ high 1)))
+                    (> two 0) (do (set! out (str &out "\e[1m" &(hardened &(String.slice text (+ i 2) two)) "\e[22m")) (set! i (+ two 2)))
+                    (< one len) (do (set! out (str &out "\e[1m" &(hardened &(String.slice text (+ i 1) one)) "\e[22m")) (set! i (+ one 1)))
+                    (< image len) (set! i (+ image 1))
+                    (do (set! out (Array.push-back out c)) (set! i (+ i 1))))))
+          out)))
+
+  ; The name of a page in plain text, as Guide writes where else to look.
+  (sig in-page (Fn [(Ref (Array Byte))] Bool))
+  (defn in-page [word] (and (not (String.has word "\e")) (or (String.has word ".md#") (String.ends word ".md"))))
+
+  ; Lines of this text that are not too wide, with `first` in front of the first one and as much space in front of the others.
+  (sig wrapped (Fn [(Ref (Array Byte)) (Ref (Array Byte)) (Ptr Byte)] (Array Byte)))
+  (defn wrapped [base text first]
+    (let [out (str first) at (cstr-length first) start at fresh true]
+      (do (foreach [word &(String.words &(inline base text))]
+            (let [bare  (if (String.ends word ":") (String.slice word 0 (- (Array.length word) 1)) @word)
+                  shown (if (in-page &bare) (str &(link base &bare &bare) &(String.slice word (Array.length &bare) (Array.length word))) @word)
+                  n     (width word)]
+              (do (when (and (not fresh) (> (+ at (+ n 1)) wide))
+                    (do (set! out (str &out "\n" &(String.pad (str "") start))) (set! at start) (set! fresh true)))
+                  (when (not fresh) (do (set! out (Array.push-back out \space)) (set! at (+ at 1))))
+                  (set! out   (String.append out &shown))
+                  (set! at    (+ at n))
+                  (set! fresh false))))
+          (Array.push-back (Array.map &out (fn [c] (if (= @c hard) \space @c))) \newline))))
+
+  ; The cells of a row of a table. A bar in code is no end of one.
+  (sig cells (Fn [(Ref (Array Byte))] (Array (Array Byte))))
+  (defn cells [line]
+    (let [all (the (Array (Array Byte)) []) low 1 i 1 code false]
+      (do (while (< i (Array.length line))
+            (let [c @(Array.nth line i)]
+              (do (when (= c \`) (set! code (not code)))
+                  (when (and (= c \|) (not code)) (do (set! all (Array.push-back all (String.trim &(String.slice line low i)))) (set! low (+ i 1))))
+                  (set! i (+ i 1)))))
+          all)))
+
+  (sig is-item (Fn [(Ref (Array Byte))] Bool))
+  (defn is-item [line]
+    (or (String.starts line "- ") (and (> (Array.length line) 2) (and (Byte.is-digit @(Array.nth line 0)) (String.at line 1 &(str ". "))))))
+
+  (sig page (Fn [(Ref (Array Byte)) (Ref (Array Byte))] (Array Byte)))
+  (defn page [base markdown]
+    (let [out (the (Array Byte) []) lines (String.lines markdown) n (Array.length &lines) i 0 code false]
+      (do (while (< i n)
+            (let [line (Array.nth &lines i) next (if (< (+ i 1) n) @(Array.nth &lines (+ i 1)) (str ""))]
+              (do (set! i (+ i 1))
+                  (cond (String.starts line "```") (set! code (not code))
+                        code (set! out (str &out "       " line "\n"))
+                        (= (Array.length line) 0) (set! out (Array.push-back out \newline))
+                        (String.starts line "#")
+                        (let [title (inline base &(String.slice line (+ (String.Words.next line \space 0) 1) (Array.length line)))]
+                          (set! out (str &out "\e[1m" &(Array.map &title (fn [c] (if (= @c hard) \space @c))) "\e[0m\n")))
+                        (String.starts line "| ---") ()
+                        (String.starts line "|")
+                        (let [all (cells line) head (String.starts &next "| ---")]
+                          (if head
+                            (when (Array.all &all (fn [c] (> (Array.length c) 0)))
+                              (set! out (str &out "\e[2m" &(wrapped base &(String.join &all "  /  ") "   ") "\e[22m")))
+                            (for [k 0 (Array.length &all)]
+                              (when (> (Array.length (Array.nth &all k)) 0)
+                                (set! out (String.append out &(wrapped base (Array.nth &all k) (if (= k 0) "   " "       "))))))))
+                        ; a paragraph, or an item of a list: the lines up to the next thing
+                        (let [text @line going true]
+                          (do (while (and going (< i n))
+                                (let [more (Array.nth &lines i)]
+                                  (if (or (= (Array.length more) 0)
+                                          (or (is-item more) (or (String.starts more "|") (or (String.starts more "```") (String.starts more "#")))))
+                                    (set! going false)
+                                    (do (set! text (str &text " " more)) (set! i (+ i 1))))))
+                              (set! out (String.append out &(cond (String.starts &text "- ")
+                                                                  (wrapped base &(String.slice &text 2 (Array.length &text)) "   - ")
+                                                                  (wrapped base &text "   "))))))))))
+          out))))

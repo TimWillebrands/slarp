@@ -1,0 +1,160 @@
+; The inputs of a test that has parameters, for `slarp test`: code that makes a value of each type. Every choice in it is
+; a number that .pull gives. So the runner, in Ask, can make the same value again from the same numbers, and a smaller one
+; from smaller numbers.
+(defmodule Draws
+  (use Tables Nodes Source Numbers Types Expand.Names Infer.Terms Near Gen.Drops)
+  (private max-deep max-size size-from locals local draw-number draw-array draw-args draw-variant draw-data max-own own-bytes own-letters
+           own-numbers own-count own-used note-own-number note-own-text note-own-in write-own byte-list write-own-bytes)
+
+  (def max-deep  3)      ; an array in more arrays than this stays empty, or a type that has itself in it would never end
+  (def max-size  100000) ; of the code for one test
+  (def size-from 0)      ; where that starts in src
+  (def locals    0)      ; how many names it has
+  (def stuck     0)      ; the type that no input can be made for
+
+  ; A new name, .<letter><number>.
+  (sig local (Fn [Byte Int] Unit))
+  (defn local [letter id] (do (text-put \.) (text-put letter) (text-int id)))
+
+  (sig draw-number (Fn [Int] Bool))
+  (defn draw-number [t]
+    (do (cond (= t t-int) (text-cstr "(.whole 64)")
+              (= t t-f64) (text-cstr "(.real)")
+              (do (text-cstr "(cast ") (text-cstr (Pointer.get num-name t)) (text-put \space)
+                  (if (floating t) (text-cstr "(.real)")
+                    (do (text-cstr (cond (= t t-byte) "(.byte" (signed-int t) "(.whole " "(.natural "))
+                        (when (/= t t-byte) (text-int (Pointer.get num-bits t)))
+                        (text-put \))))
+                  (text-put \))))
+        true))
+
+  ; (let [.a1 [] .m1 (.more -1)] (do (while (>= .m1 0) (do (set! .a1 (Array.push-back .a1 ELEMENT)) (set! .m1 (.more .m1)))) .a1))
+  (sig draw-array (Fn [Int Int Int Int] Bool))
+  (defn draw-array [t f c deep]
+    (if (>= deep max-deep) (do (text-cstr "[]") true)
+      (let [id locals]
+        (do (set! locals (+ locals 1))
+            (text-cstr "(let [") (local \a id) (text-cstr " [] ") (local \m id) (text-cstr " (.more -1)] (do (while (>= ")
+            (local \m id) (text-cstr " 0) (do (set! ") (local \a id) (text-cstr " (Array.push-back ") (local \a id)
+            (text-put \space)
+            (let [ok (if (= (tm-find (tm-arg t)) t-byte) (do (text-cstr "(cast Byte (.letter))") true) (draw (tm-arg t) f c (+ deep 1)))]
+              (do (text-cstr ")) (set! ") (local \m id) (text-cstr " (.more ") (local \m id) (text-cstr ")))) ") (local \a id)
+                  (text-cstr "))")
+                  ok))))))
+
+  ; (Type.name ARGUMENTS...), for the count fields from field on.
+  (sig draw-args (Fn [Int Int Int Int Int Int Int] Bool))
+  (defn draw-args [t name field count f c deep]
+    (let [r (member-sym (def-of t) name) i 0 ok (may-name r c (is-safe-at f c))]
+      (do (if ok
+            (do (text-put \() (text-sym r)
+                (while (and ok (< i count))
+                  (do (text-put \space) (set! ok (draw (field-term t (+ field i)) f c deep)) (set! i (+ i 1))))
+                (text-put \)))
+            (set! stuck t))
+          ok)))
+
+  (sig draw-variant (Fn [Int Int Int Int Int] Bool))
+  (defn draw-variant [t v f c deep]
+    (draw-args t (Pointer.get variant-sym v) (Pointer.get variant-field v) (Pointer.get variant-fields v) f c deep))
+
+  ; A struct, or one of the variants of a sum.
+  (sig draw-data (Fn [Int Int Int Int] Bool))
+  (defn draw-data [t f c deep]
+    (let [d (def-of t) v (Pointer.get type-variant d) n (Pointer.get type-variants d) id locals i 0 ok true]
+      (cond (has-drop d) (do (set! stuck t) false)
+            (= (tm-kind-of t) ty-struct)
+            (draw-args t (intern-cstr "init") (Pointer.get variant-field v) (Pointer.get variant-fields v) f c deep)
+            (= n 1) (draw-variant t v f c deep)
+            (do (set! locals (+ locals 1))
+                (text-cstr "(let [") (local \k id) (text-cstr " (.below ") (text-int n) (text-cstr ")] (cond")
+                (while (and ok (< i n))
+                  (do (when (< (+ i 1) n) (do (text-cstr " (= ") (local \k id) (text-put \space) (text-int i) (text-put \))))
+                      (text-put \space)
+                      (set! ok (draw-variant t (+ v i) f c deep))
+                      (set! i  (+ i 1))))
+                (text-cstr "))")
+                ok))))
+
+  ; Write an expression that gives a value of type x, as the code of test f in context c may make it. If nothing can, that is
+  ; false, and `stuck` says for which type.
+  (sig draw (Fn [Int Int Int Int] Bool))
+  (defn draw [x f c deep]
+    (let [t (tm-find x) k (tm-kind-of t)]
+      (cond (> (- src-len size-from) max-size) (do (set! stuck t) false)
+            (= t t-bool) (do (text-cstr "(= (.below 2) 1)") true)
+            (numeric t) (draw-number t)
+            (or (= k tk-gen) (is-var t)) (draw-number t-int) ; any type will do
+            (= k ty-array) (draw-array t f c deep)
+            (is-data-kind k) (draw-data t f c deep)
+            (do (set! stuck t) false))))
+
+  (sig begin-draws (Fn [] Unit))
+  (defn begin-draws [] (do (set! size-from src-len) (set! locals 0) (set! stuck 0)))
+
+  ; ---------------------------------------------------------- what is in the program itself
+
+  ; A program that looks for \( or asks whether a number is below 1000 only shows what it does for an input with those in it. So
+  ; .pull often takes one of the bytes and numbers that are written out in the program.
+  (def own-bytes   (static Bool 256)) ; as \(
+  (def own-letters (static Bool 256)) ; in a string
+  (def max-own     64)
+  (def own-numbers (static Int 64))
+  (def own-count   0)
+
+  (sig own-used (Fn [] Int))
+  (defn own-used [] (if (< own-count max-own) own-count max-own))
+
+  ; What comes last in the program stays if there are too many. A file comes after what it includes, and the tests are in the last one.
+  (sig note-own-number (Fn [Int] Unit))
+  (defn note-own-number [x]
+    (let [i 0 used (own-used)]
+      (do (while (and (< i used) (/= (Pointer.get own-numbers i) x)) (set! i (+ i 1)))
+          (when (and (= i used) (or (> x 2) (< x -2)))
+            (do (Pointer.set! own-numbers (mod own-count max-own) x) (set! own-count (+ own-count 1)))))))
+
+  (sig note-own-text (Fn [Int Int] Unit))
+  (defn note-own-text [off len]
+    (let [i off]
+      (while (< i (+ off len))
+        (let [c (Pointer.get src i)]
+          (do (when (/= c \\) (Pointer.set! own-letters (Byte.to-int c) true)) (set! i (+ i (if (= c \\) 2 1))))))))
+
+  (sig note-own-in (Fn [Int] Unit))
+  (defn note-own-in [n]
+    (let [k (kind n)]
+      (cond (= k k-int) (note-own-number (value n))
+            (= k k-byte) (Pointer.set! own-bytes (bit-and (value n) 255) true)
+            (= k k-str) (note-own-text (value n) (Pointer.get node-len n))
+            (or (= k k-ref) (= k k-copy)) (note-own-in (value n))
+            (or (= k k-list) (= k k-arr)) (let [x (value n)] (while (/= x 0) (do (note-own-in x) (set! x (next x)))))
+            ())))
+
+  ; The function <name> that gives number i of these, and <name>s, that says how many there are.
+  (sig write-own (Fn [(Ptr Byte) (Ptr Int) Int] Unit))
+  (defn write-own [name own count]
+    (let [i 0]
+      (do (text-cstr "(def ") (text-cstr name) (text-cstr "s ") (text-int count) (text-cstr ")\n(sig ") (text-cstr name)
+          (text-cstr " (Fn [Int] Int))\n(defn ") (text-cstr name) (text-cstr " [i] (cond ")
+          (while (< i count)
+            (do (text-cstr "(= i ") (text-int i) (text-cstr ") ") (text-int (Pointer.get own i)) (text-cstr "i64 ") (set! i (+ i 1))))
+          (text-cstr "0))\n"))))
+  (def byte-list (static Int 256))
+  (sig write-own-bytes (Fn [(Ptr Byte) (Ptr Bool)] Unit))
+  (defn write-own-bytes [name set]
+    (let [count 0 i 0]
+      (do (while (< i 256)
+            (do (when (Pointer.get set i) (do (Pointer.set! byte-list count i) (set! count (+ count 1)))) (set! i (+ i 1))))
+          (write-own name byte-list count))))
+
+  ; Write these functions for the program that starts with top-level form f, without what comes from the library. Gives where they start in src.
+  (sig write-literals (Fn [Int] Int))
+  (defn write-literals [first]
+    (let [f first]
+      (do (while (/= f 0) (do (when (= (std-part (/ (line-of f) line-base)) 0) (note-own-in f)) (set! f (next f))))
+          (let [off (text-begin)]
+            (do (write-own-bytes ".own-byte" own-bytes)
+                (write-own-bytes ".own-letter" own-letters)
+                (write-own ".own-number" own-numbers (own-used))
+                (text-end)
+                off))))))

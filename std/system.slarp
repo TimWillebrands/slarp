@@ -9,6 +9,10 @@
 ; Both are private in a sealed module, so nobody else makes one. From one comes a
 ; narrower one, never a wider one. What an (offer ...) here does not name is not for
 ; safe code: docs/safe-code.md. Every operation gives a Result, for `try`.
+;
+; For a test there is a Files that is only in memory, and a Clock that stands still:
+;
+;   (let [files (Files.in-memory "notes/today.txt" "milk\n") clock (Clock.at 0)] ...)
 (include "process.slarp")
 
 (defmodule System
@@ -28,19 +32,35 @@
   (sealed)
   (private Files c-openat c-readlinkat c-faccessat c-uname names says system flag here-flag
            directory-flags write-flags open-in is-link is-there terminated is-step has steps
-           reason close enter read-all text open-path under-path read-path write-path)
-  (offer under-path read-only read-path write-path)
+           reason close enter read-all text open-path under-path read-path write-path
+           Store Entry opened walk only-memory size-of-store place-of found joined lend step-in memory read-in read-memory write-in write-memory)
+  (offer under-path read-only read-path write-path memory)
 
   ; An open directory. All that is done with it goes through that handle and not
   ; through a path, one name at a time, and no name is a link or `..`. So there is no
   ; moment between looking and opening, and it does not matter what the directory
   ; is called now.
-  (deftype Files [directory Int32 writable Bool])
+  ;
+  ; Or it is in memory. Then `store` is where, which is null for a real one, and `inside` is the path
+  ; of this directory in there. All that come from the same one have the same store.
+  (deftype Entry [path (Array Byte) text (Array Byte) folder Bool])
+  (deftype Store [users Int entries (Array Entry)])
+  (deftype Files [directory Int32 writable Bool store (Ptr Store) inside (Array Byte)])
 
   ; It owns the handle. So it cannot be copied with @: lend it, or make another one.
   (sig close (Fn [(Ref Files)] Unit))
-  (defn close [files] (do (c-close (cast Int @(Files.directory files))) ()))
+  (defn close [files]
+    (let [store @(Files.store files)]
+      (if (Pointer.null? store)
+        (do (c-close (cast Int @(Files.directory files))) ())
+        (let [left (- @(Store.users (Pointer.ref store)) 1)]
+          (do (Store.set-users! (Pointer.ref store) left)
+              (when (= left 0)
+                (do (Pointer.take store 0) (dealloc (Pointer.at Byte (Pointer.address store))))))))))
   (implement drop Files close)
+
+  (sig opened (Fn [Int32 Bool] Files))
+  (defn opened [fd writable] (Files.init fd writable (Pointer.null) []))
 
   ; ------------------------------------------------------------ the system
 
@@ -123,11 +143,77 @@
           (is-there directory name) (System.Problem.Denied @path)
           (System.Problem.Missing @path)))
 
+  ; ------------------------------------------------------------ in memory
+
+  (sig only-memory (Fn [(Ref Files)] Bool))
+  (defn only-memory [files] (not (Pointer.null? @(Files.store files))))
+
+  (sig size-of-store (Fn [] Int))
+  (defn size-of-store [] (let [nothing (Pointer.at Store 0)] (Pointer.address (Pointer.add nothing 1))))
+
+  (sig joined (Fn [(Ref (Array Byte)) (Ref (Array Byte))] (Array Byte)))
+  (defn joined [folder name] (if (= (Array.length folder) 0) @name (String.append (Array.push-back @folder \/) name)))
+
+  ; Where the entry with this path is, or -1.
+  (sig place-of (Fn [(Ref (Array Entry)) (Ref (Array Byte))] Int))
+  (defn place-of [entries path]
+    (let [i 0]
+      (do (while (and (< i (Array.length entries)) (not (String.= (Entry.path (Array.nth entries i)) path))) (set! i (+ i 1)))
+          (if (< i (Array.length entries)) i -1))))
+  (sig found (Fn [(Ref Files) (Ref (Array Byte))] Int))
+  (defn found [files path] (place-of (Store.entries (Pointer.ref @(Files.store files))) path))
+
+  ; One more with the same store.
+  (sig lend (Fn [(Ref Files) (Array Byte)] Files))
+  (defn lend [files inside]
+    (let [store @(Files.store files)]
+      (do (Store.set-users! (Pointer.ref store) (+ @(Store.users (Pointer.ref store)) 1)) (Files.init -1i32 @(Files.writable files) store inside))))
+
+  ; What `enter` does, for one that is in memory.
+  (sig step-in (Fn [(Ref Files) (Ref (Array (Array Byte))) Int (Ref (Array Byte))] (Result Files System.Problem)))
+  (defn step-in [files names n path]
+    (let [inside @(Files.inside files) i 0 at 0 folder true entries (Store.entries (Pointer.ref @(Files.store files)))]
+      (do (while (and (< i n) folder)
+            (do (set! inside (joined &inside (Array.nth names i)))
+                (set! at     (place-of entries &inside))
+                (set! folder (and (>= at 0) @(Entry.folder (Array.nth entries at))))
+                (set! i      (+ i 1))))
+          (cond folder (Result.Ok (lend files inside))
+                (< at 0) (Result.Err (System.Problem.Missing @path))
+                (Result.Err (System.Problem.Denied @path))))))
+
+  ; A Files that is only in memory, with these in it: a path, its text, a path, its text. A path with a / at
+  ; the end is an empty directory. Nothing of it is ever on a disk, so safe code can make one too.
+  (sig memory (Fn [(Array (Array Byte))] Files))
+  (defn memory [contents]
+    (let [entries (the (Array Entry) []) i 0]
+      (do (while (< i (Array.length &contents))
+            (let [path   (Array.nth &contents i)
+                  folder (and (> (Array.length path) 1) (= @(Array.nth path (- (Array.length path) 1)) \/))
+                  names  (Result.or (steps &(if folder (String.slice path 0 (- (Array.length path) 1)) @path)) [])
+                  inside (the (Array Byte) [])]
+              (do (assert (and (> (Array.length &names) 0) (or (not folder) (= (Array.length (Array.nth &contents (+ i 1))) 0)))
+                          "Files.in-memory: this is not a path that stays inside, or it is a directory with text")
+                  (for [k 0 (Array.length &names)]
+                    (do (set! inside (joined &inside (Array.nth &names k)))
+                        (let [at (place-of &entries &inside) last (= k (- (Array.length &names) 1)) is-folder (or folder (not last))]
+                          (if (< at 0)
+                            (set! entries (Array.push-back entries (Entry.init @&inside (if is-folder [] @(Array.nth &contents (+ i 1))) is-folder)))
+                            (assert (and is-folder @(Entry.folder (Array.nth &entries at))) "Files.in-memory: two things with the same path")))))
+                  (set! i (+ i 2)))))
+          (let [store (Pointer.at Store (Pointer.address (alloc (size-of-store))))]
+            (do (assert (not (Pointer.null? store)) "Files.in-memory: out of memory")
+                (Pointer.put! store 0 (Store.init 1 entries))
+                (Files.init -1i32 true store []))))))
+
   ; The directory that the first n names lead to.
   (sig enter (Fn [(Ref Files) (Ref (Array (Array Byte))) Int (Ref (Array Byte))] (Result Files System.Problem)))
   (defn enter [files names n path]
+    (if (only-memory files) (step-in files names n path) (walk files names n path)))
+  (sig walk (Fn [(Ref Files) (Ref (Array (Array Byte))) Int (Ref (Array Byte))] (Result Files System.Problem)))
+  (defn walk [files names n path]
     (let [writable @(Files.writable files)
-          here     (Files.init (open-in @(Files.directory files) &[\.] (directory-flags)) writable)
+          here     (opened (open-in @(Files.directory files) &[\.] (directory-flags)) writable)
           ok       (>= @(Files.directory &here) 0i32)
           i        0]
       (if (not ok)
@@ -136,7 +222,7 @@
               (let [fd (open-in @(Files.directory &here) (Array.nth names i) (directory-flags))]
                 (if (< fd 0i32)
                   (set! ok false)
-                  (do (set! here (Files.init fd writable)) (set! i (+ i 1)))))) ; closes the one before
+                  (do (set! here (opened fd writable)) (set! i (+ i 1)))))) ; closes the one before
             (if ok
               (Result.Ok here)
               (Result.Err (reason @(Files.directory &here) (Array.nth names i) path)))))))
@@ -158,7 +244,7 @@
     (if (= (system) 0)
       (Result.Err (System.Problem.Denied @path))
       (let [fd (c-openat (here-flag) (Array.unsafe-raw &(terminated path)) (flag 0x1100000 0x84000 0x90000 0x10000) 0 0 0 0 0 0)]
-        (cond (>= fd 0i32) (Result.Ok (Files.init fd true))
+        (cond (>= fd 0i32) (Result.Ok (opened fd true))
               (is-there (here-flag) path) (Result.Err (System.Problem.Denied @path))
               (Result.Err (System.Problem.Missing @path))))))
 
@@ -176,13 +262,21 @@
     (try [names (steps path)
           last  (Result.Ok (- (Array.length &names) 1))
           in    (enter files &names last path)]
-      (let [name (Array.nth &names last)
-            fd   (open-in @(Files.directory &in) name (flag 0x1000100 0x88000 0xA0000 0))] ; O_NOFOLLOW, O_CLOEXEC
-        (if (< fd 0i32)
-          (Result.Err (reason @(Files.directory &in) name path))
-          (let [text (read-all (cast Int fd))]
-            (do (c-close (cast Int fd))
-                (Maybe.ok-or text (System.Problem.Denied @path))))))))
+      (if (only-memory &in) (read-memory &in (Array.nth &names last) path) (read-in &in (Array.nth &names last) path))))
+  (sig read-in (Fn [(Ref Files) (Ref (Array Byte)) (Ref (Array Byte))] (Result (Array Byte) System.Problem)))
+  (defn read-in [in name path]
+    (let [fd (open-in @(Files.directory in) name (flag 0x1000100 0x88000 0xA0000 0))] ; O_NOFOLLOW, O_CLOEXEC
+      (if (< fd 0i32)
+        (Result.Err (reason @(Files.directory in) name path))
+        (let [text (read-all (cast Int fd))]
+          (do (c-close (cast Int fd))
+              (Maybe.ok-or text (System.Problem.Denied @path)))))))
+  (sig read-memory (Fn [(Ref Files) (Ref (Array Byte)) (Ref (Array Byte))] (Result (Array Byte) System.Problem)))
+  (defn read-memory [in name path]
+    (let [at (found in &(joined (Files.inside in) name)) entries (Store.entries (Pointer.ref @(Files.store in)))]
+      (cond (< at 0) (Result.Err (System.Problem.Missing @path))
+            @(Entry.folder (Array.nth entries at)) (Result.Err (System.Problem.Denied @path))
+            (Result.Ok @(Entry.text (Array.nth entries at))))))
 
   (sig write-path (Fn [(Ref Files) (Ref (Array Byte)) (Ref (Array Byte))] (Result Int System.Problem)))
   (defn write-path [files path s]
@@ -191,14 +285,29 @@
       (try [names (steps path)
             last  (Result.Ok (- (Array.length &names) 1))
             in    (enter files &names last path)]
-        (let [name (Array.nth &names last) fd (open-in @(Files.directory &in) name (write-flags))]
-          (if (< fd 0i32)
-            (Result.Err (if (is-link @(Files.directory &in) name) (System.Problem.Link @path) (System.Problem.Denied @path)))
-            (let [ok     (write-bytes (cast Int fd) (Array.unsafe-raw s) (Array.length s))
-                  closed (= (Int.from-c-int (c-close (cast Int fd))) 0)]
-              (if (and ok closed)
-                (Result.Ok (Array.length s))
-                (Result.Err (System.Problem.Denied @path)))))))))
+        (if (only-memory &in) (write-memory &in (Array.nth &names last) path s) (write-in &in (Array.nth &names last) path s)))))
+  (sig write-in (Fn [(Ref Files) (Ref (Array Byte)) (Ref (Array Byte)) (Ref (Array Byte))] (Result Int System.Problem)))
+  (defn write-in [in name path s]
+    (let [fd (open-in @(Files.directory in) name (write-flags))]
+      (if (< fd 0i32)
+        (Result.Err (if (is-link @(Files.directory in) name) (System.Problem.Link @path) (System.Problem.Denied @path)))
+        (let [ok     (write-bytes (cast Int fd) (Array.unsafe-raw s) (Array.length s))
+              closed (= (Int.from-c-int (c-close (cast Int fd))) 0)]
+          (if (and ok closed)
+            (Result.Ok (Array.length s))
+            (Result.Err (System.Problem.Denied @path)))))))
+  (sig write-memory (Fn [(Ref Files) (Ref (Array Byte)) (Ref (Array Byte)) (Ref (Array Byte))] (Result Int System.Problem)))
+  (defn write-memory [in name path s]
+    (let [whole (joined (Files.inside in) name) at (found in &whole) store @(Files.store in)]
+      (if (and (>= at 0) @(Entry.folder (Array.nth (Store.entries (Pointer.ref store)) at)))
+        (Result.Err (System.Problem.Denied @path))
+        (let [all (Pointer.take store 0)] ; only a local can change
+          (do (if (< at 0)
+                (let [more (Array.push-back (replace! (Store.entries &all) []) (Entry.init whole @s false))]
+                  (do (replace! (Store.entries &all) more) ()))
+                (do (replace! (Entry.text (Array.nth (Store.entries &all) at)) @s) ()))
+              (Pointer.put! store 0 all)
+              (Result.Ok (Array.length s)))))))
 
   ; A path is a "literal" or a reference to a String. A function would take one of the
   ; two, and safe code cannot turn a String into the other.
@@ -211,6 +320,10 @@
   (defmacro under [files path] `(under-path %files %(text path)))
   ; (Files.read files "a.txt"): all that is in the file.
   (defmacro read [files path] `(read-path %files %(text path)))
+  ; (Files.in-memory "a/b.txt" "text" "empty/" ""): a directory that is only in memory, with these in it. For tests.
+  (defndynamic owned [parts]
+    (if (empty? parts) '() (cons (if (string? (car parts)) `(String.from-cstr %(car parts)) `@%(car parts)) (owned (cdr parts)))))
+  (defmacro in-memory [:rest contents] `(memory [%@(owned contents)]))
   ; (Files.write files "a.txt" &s): create or replace it. The number of bytes.
   (defmacro write [files path s] `(write-path %files %(text path) %s)))
 
@@ -272,3 +385,41 @@
                       (do (os-close read)
                           (let [code (Command.wait &pids)]
                             (if (= code 0) (Result.Ok text) (Result.Err (System.Problem.Failed code))))))))))))))
+
+; The time, for code that you want to test, or that you do not trust. Real code gets a (Clock.real), and a test a Clock that
+; stands still until somebody sleeps on it: (Clock.at 0).
+(defmodule Clock
+  (sealed)
+  (private Clock c-clock c-usleep parts)
+  (offer now sleep at)
+
+  (register c-clock (Fn [(Ptr Int) (Ptr Byte)] Int32) "gettimeofday")
+  (register c-usleep (Fn [UInt32] Int32) "usleep")
+  (def parts (static Int 2))
+
+  ; What time it is for one that stands still, or nothing for the clock of the system.
+  (deftype Clock [still (Array Int)])
+
+  ; This is where the real time comes from, so it is not offered.
+  (sig real (Fn [] Clock))
+  (defn real [] (Clock.init []))
+  ; It is so many microseconds after 1970.
+  (sig at (Fn [Int] Clock))
+  (defn at [time] (Clock.init [time]))
+
+  ; Microseconds since 1970.
+  (sig now (Fn [(Ref Clock)] Int))
+  (defn now [clock]
+    (let [still (Clock.still clock)]
+      (if (> (Array.length still) 0) @(Array.nth still 0)
+        (do (Pointer.set! parts 1 0)
+            (c-clock parts (Pointer.null))
+            (+ (* 1000000 (Pointer.get parts 0)) (cast Int (cast Int32 (Pointer.get parts 1))))))))
+
+  ; Wait for so many milliseconds. On a clock that stands still it is that much later at once.
+  (sig sleep (Fn [(Ref Clock) Int] Unit))
+  (defn sleep [clock ms]
+    (let [still (Clock.still clock) left (* 1000 (Int.max ms 0))]
+      (if (> (Array.length still) 0) (Array.aset! still 0 (+ @(Array.nth still 0) left))
+        (while (> left 0)
+          (do (c-usleep (cast UInt32 (Int.min left 500000))) (set! left (- left 500000))))))))

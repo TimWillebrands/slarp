@@ -22,7 +22,6 @@ Comments in the file explain its functions. `./slarp look modules/json.slarp 'Js
 | `json.slarp` | `Json` | Reads JSON in place, or makes a value of it that you can change and write again |
 | `pattern.slarp` | `Pattern` | Finds and replaces patterns in text, as grep does: regular expressions |
 | `xml.slarp` | `Xml` | Reads XML and makes a value of it, to find elements, attributes and text in |
-| `table.slarp` | `Table` | Values that you look up by a text |
 | `cell.slarp` | `Cell` `List` | **Trusted.** A value in a place that stays, for state that a host holds, and a list that grows while others know it. Both check how you use them |
 | `pool.slarp` | `Pool` | **Trusted.** Things that come and go, such as enemies, each with a number that finds nothing anymore when it is gone |
 | `columns.slarp` | `defcolumns` | **Trusted.** A type with an array for each field, for vectors and [lanes](../docs/concurrency.md) |

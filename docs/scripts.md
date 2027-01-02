@@ -23,7 +23,7 @@ b: 1 lines
 
 A script stops at the first thing that goes wrong, says what, and gives an exit code that is not 0. You do not need a `set -e`.
 
-## Begin
+## Begin with argc and argv
 
 `main` takes the arguments of C, and `(Script.begin argc argv)` gives them as an `(Array (Array Byte))`, without the name of the script. It also
 makes sure that a script that is stopped takes its programs and its temporary folders with it. Do this first.
